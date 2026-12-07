@@ -1008,13 +1008,22 @@ mod tests {
 
     #[test]
     fn datetime_to_system_time_round_trips_post_and_pre_epoch() {
-        let post = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap()
-            + chrono::Duration::nanoseconds(123_456_789);
-        let post_st = datetime_to_system_time(post).expect("post-epoch fits SystemTime");
-        assert_eq!(chrono::DateTime::<Utc>::from(post_st), post);
+        let base = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap();
+        // 100ns-aligned sub-second values round-trip identically on all platforms, including
+        // Windows `FILETIME` (100ns resolution).
+        let aligned = base + chrono::Duration::nanoseconds(123_456_700);
+        let aligned_st = datetime_to_system_time(aligned).expect("post-epoch fits SystemTime");
+        assert_eq!(chrono::DateTime::<Utc>::from(aligned_st), aligned);
 
-        // Pre-epoch values with sub-second nanos are valid on Unix/macOS/Linux; if the host
-        // platform supports pre-epoch SystemTime, verify exact round-trip conversion.
+        let sub_100ns = base + chrono::Duration::nanoseconds(123_456_789);
+        let sub_100ns_st = datetime_to_system_time(sub_100ns).expect("post-epoch fits SystemTime");
+        #[cfg(windows)]
+        assert_eq!(chrono::DateTime::<Utc>::from(sub_100ns_st), aligned);
+        #[cfg(not(windows))]
+        assert_eq!(chrono::DateTime::<Utc>::from(sub_100ns_st), sub_100ns);
+
+        // Pre-epoch values with 100ns-aligned sub-second nanos round-trip whenever supported by
+        // the host platform's `SystemTime`.
         let pre = Utc.with_ymd_and_hms(1969, 12, 31, 23, 59, 59).unwrap()
             + chrono::Duration::nanoseconds(250_000_000);
         if let Some(pre_st) = datetime_to_system_time(pre) {
