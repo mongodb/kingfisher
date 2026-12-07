@@ -53,6 +53,7 @@ fn make_match(rule: Arc<Rule>, blob_id: BlobId, value: &str) -> Match {
                 end: SourcePoint { line: 1, column: value.len() },
             }),
         ),
+        utf16_columns: None,
         groups: SerializableCaptures {
             captures: smallvec![SerializableCapture {
                 name: None,

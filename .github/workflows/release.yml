@@ -517,7 +517,11 @@ jobs:
         if: inputs.crates_only
         run: cargo test --locked -p kingfisher-core -p kingfisher-rules -p kingfisher-scanner
       - name: Verify the prepared rule bundle before packaging
-        run: cargo run --locked -p kingfisher-rule-bundle -- --check
+        run: cargo run --locked -p kingfisher-rule-bundle --no-default-features -- --check
+      - name: Verify the scoped release notices
+        run: |
+          cargo fetch --locked
+          make check-notices
       - name: Package verified crates and plan all uploads (read-only)
         run: python3 scripts/publish-crates.py --package --tag "$RELEASE_TAG"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

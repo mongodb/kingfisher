@@ -5,6 +5,9 @@ description: "Follow an end-to-end workflow for detecting, validating, notifying
 
 # Secret-response workflow
 
+For an offline exercise before investigating a real account, follow the
+[synthetic credential tutorial](../blog/posts/2026-11-23-investigate-a-leaked-credential.md).
+
 This is a practical workflow for a fictional private repository,
 `https://github.com/example-org/checkout-service.git`. Replace that URL with the repository you
 are authorized to scan.

@@ -97,9 +97,9 @@ mod test {
             .assert()
             .success()
             .stdout(
-                contains("token=betterleaks-validation-token")
+                contains("grant_type=refresh_token&refresh_token=betterleaks-validation-token")
                     .and(contains("validation"))
-                    .and(contains("/identity/v1/oauth2/token/introspect")),
+                    .and(contains("https://api.ebay.com/identity/v1/oauth2/token\"")),
             );
     }
 

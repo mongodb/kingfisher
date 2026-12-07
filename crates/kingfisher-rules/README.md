@@ -10,7 +10,7 @@ secrets are detected without changing the Rust API.
 
 ```toml
 [dependencies]
-kingfisher-rules = "3.3.0"
+kingfisher-rules = "4.0.0"
 anyhow = "1"
 ```
 
@@ -104,10 +104,12 @@ load five medium-confidence, detection-only `kingfisher.connection-string.passwo
 by default. They restore connection-string and JDBC password coverage lost in 2.x. See the
 [exception rationale and coverage](data/kingfisher-rules.md).
 
-The complete bundled catalog contains 503 rules. Betterleaks `generic-api-key` is bundled at
+The complete bundled catalog contains 620 built-in rules (502 Betterleaks, 22 Veles, and 96
+first-party `kingfisher.*` rules — including the 5 connection-string password rules and 91 AI and
+developer-infrastructure provider rules bundled by default). Betterleaks `generic-api-key` is bundled at
 static low confidence, with its rejection filters retained and confidence-only branch removed
 during import. Default minimum medium confidence excludes it before native compilation,
-selecting 502 built-ins. Opt in with `get_builtin_rules(Some(Confidence::Low))`, CLI
+selecting 619 built-ins. Opt in with `get_builtin_rules(Some(Confidence::Low))`, CLI
 `--confidence low`, Python `Rules(confidence="low")`, or Node
 `Rules.load({ confidence: 'low' })`. `generic-credential-uri` stays medium; `generic-password`
 and `generic-username` remain excluded from the catalog. Generic rules are not all low confidence.
@@ -127,6 +129,15 @@ and source headers); null records an absent upstream NOTICE. `generated/NOTICES.
 readable attribution and license text preserved in the repository.
 These records document what was imported; they do not establish upstream authorship.
 
+## Migrating to 4.0
+
+Rules 4.0.0 adds a public `expr_semantics` field to `BetterleaksValidation`.
+Rust struct literals can set `expr_semantics: BetterleaksExprSemantics::Legacy` to
+preserve existing evaluator behavior. Existing Kingfisher YAML and Betterleaks TOML
+rule files require no changes. Pair rules `4.0.0` with core `3.0.0` (`gix` 0.91) and
+scanner `5.0.0` when sharing types across crates. See the
+[dependency migration guide](../../docs/LIBRARY.md#dependency-modernization-migration).
+
 ## Dependency modernization
 
 Version 3.2.1 retains the public rules 3.x API and loads existing Kingfisher YAML
@@ -134,7 +145,7 @@ and Betterleaks TOML without edits. The YAML implementation is now `yaml_serde`;
 loading APIs still return `anyhow::Result`, and `RulesError` variants are unchanged.
 Callers that explicitly downcast parser causes should use `yaml_serde::Error`
 instead of `serde_yaml::Error`; concrete parser sources are implementation details.
-Use core 2.0.0 and scanner 4.1.0 when depending on their exposed types. See the
+For 3.x consumers, pair with core 2.x and scanner 4.x; see the
 [dependency migration guide](../../docs/LIBRARY.md#dependency-modernization-migration).
 
 ## Migrating to 3.0
@@ -218,11 +229,10 @@ cargo run --locked -p kingfisher-rule-bundle
 cargo run --locked -p kingfisher-rule-bundle -- --check
 ```
 
-A Betterleaks release is preferred. The current bundle pins v2.0.0-rc.7 at
-`8f376ff9c31ed5309ac448fe601c5dd21b376155`, adding Mapbox secret tokens and updating
-Mapbox/Harness validation and analysis. All 22 selected Veles rules are retained.
+A Betterleaks release is preferred. The current bundle pins v2.0.0-rc.17 at
+`768c4b6a5c6fd9a85bff89435fa4750dd2d814fa`. 18 selected Veles rules are retained (four earlier Veles rules superseded by Betterleaks live validation were retired).
 The exact `config/betterleaks.toml` SHA-256 is
-`7c305ade42d5dbad4650b97cca0299f9c16d152ec555ae47bd6f321f049f82e5`.
+`abde07fa130370a889e5425aadaa986f08e4df26c51d096c8113a0016d648d77`.
 Its revision and expected digest live in `tools/rule-bundle/src/main.rs`;
 Veles selections and revision live in `data/veles-rules.yml`. Update the pins, run `--refresh`,
 review the provenance and license changes, and commit the generated artifacts together.

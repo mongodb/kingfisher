@@ -25,10 +25,15 @@ spec.loader.exec_module(launcher)
 
 
 def archive(name, version, source=b"unchanged runtime"):
+    files = {
+        "Cargo.toml": f'[package]\nname = "{name}"\nversion = "{version}"\n'.encode(),
+        "src/lib.rs": source,
+    }
+    files.update({path: notice.read_bytes()
+                  for path, notice in launcher.publisher.notice_sources(name).items()})
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w:gz") as tar:
-        for path, data in {"Cargo.toml": f'[package]\nname = "{name}"\nversion = "{version}"\n'.encode(),
-                           "src/lib.rs": source}.items():
+        for path, data in files.items():
             member = tarfile.TarInfo(f"{name}-{version}/{path}")
             member.size = len(data)
             tar.addfile(member, io.BytesIO(data))

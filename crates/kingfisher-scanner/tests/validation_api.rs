@@ -933,6 +933,38 @@ second.status == 200 ? {"result": "valid"} : {"result": "unknown"}
     assert_eq!(result.http_status, Some(200));
 }
 
+#[tokio::test]
+async fn betterleaks_sdk_analysis_retains_typed_evidence() {
+    let mut rule = syntax();
+    rule.validation = Some(
+        serde_json::from_value(serde_json::json!({
+            "type": "Betterleaks",
+            "content": {
+                "expr_semantics": "betterleaks",
+                "expression": r#"{
+                    "result": "valid",
+                    "analysis": {
+                        "sample": b"\xff",
+                        "start": date("2025-01-01"),
+                        "step": duration("30m")
+                    }
+                }"#,
+                "analyze": r#"let values = validation.analysis;
+                    {"metadata": {
+                        "next": values.start.Add(values.step).Format("15:04"),
+                        "last_byte": values.sample[0]
+                    }}"#,
+            }
+        }))
+        .unwrap(),
+    );
+    let validator = Validator::builder().build().unwrap();
+    let validated = validator.validate_findings(vec![finding(rule)]).await.remove(0);
+    assert_eq!(validated.outcome, ValidationOutcome::VerifiedActive);
+    let result = validator.analyze_validated(&validated).await.unwrap();
+    assert_eq!(result["metadata"], serde_json::json!({"next": "00:30", "last_byte": 255}));
+}
+
 #[cfg(not(feature = "validation"))]
 #[tokio::test]
 async fn betterleaks_missing_sdk_feature_is_not_a_rejected_credential() {

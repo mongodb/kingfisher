@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: LiteLLM Proxy Master or Virtual Key
+    id: kingfisher.litellm-proxy-api-key
+    pattern: |
+      (?xi)
+      \b
+      litellm
+      (?:.|[\n\r]){0,48}?
+      (?:secret|private|access|master|virtual|api|key|token|auth(?:orization)?)
+      (?:.|[\n\r]){0,24}?
+      [^A-Za-z0-9_-]
+      (?-i:(sk-[A-Za-z0-9_-]{20,80}))
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your-key, your_key, your-api-key, your_api_key, example, placeholder]
+    examples:
+      - 'LITELLM_MASTER_KEY="sk-6f486c35d2fafcf485279d3f1ef5e0ad0d671bf9952aa4f35295d2ba04e66f98"'
+      - 'LITELLM_API_KEY="sk-RwH9vVKb7Gqj1st_wE6fnNL8"'
+      - '{"litellmProxyApiKey": "sk-9P2-xkMa7qeBYXg6_uE0tNG8"}'
+      - 'litellm.proxy.master_key = "sk-RwH9vVKb7Gqj1st_wE6fnNL8"'
+      - 'litellm: { virtualKey: "sk-9P2-xkMa7qeBYXg6_uE0tNG8" }'
+    negative_examples:
+      - 'OPENAI_API_KEY="sk-RwH9vVKb7Gqj1st_wE6fnNL8"'
+      - 'LITELLM_MASTER_KEY="sk-your-key"'
+      - 'LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY}"'
+      - 'master_key = "sk-RwH9vVKb7Gqj1st_wE6fnNL8"'
+    references:
+      - https://docs.litellm.ai/docs/proxy/ui
+      - https://docs.litellm.ai/docs/proxy/api_key_auth
+      - https://docs.litellm.ai/docs/proxy/virtual_keys
+      - https://docs.litellm.ai/docs/proxy/configuration/api#6-revoke-the-key
+      - https://github.com/BerriAI/litellm/blob/f77bd937f7805486e0a6daa94e880e28de74a33e/litellm/proxy/management_endpoints/key_management_endpoints.py#L5789-L5797
+      - https://github.com/BerriAI/litellm/blob/f77bd937f7805486e0a6daa94e880e28de74a33e/LICENSE#L1-L8
+      - https://github.com/BerriAI/litellm/blob/5da7b2353e560e137bfff716fa7247692fed7883/litellm/proxy/management_endpoints/key_management_endpoints.py#L5228-L5252
+      - https://github.com/BerriAI/litellm/blob/5da7b2353e560e137bfff716fa7247692fed7883/litellm/proxy/management_endpoints/key_management_endpoints.py#L4893-L4918
+      - https://github.com/BerriAI/litellm/blob/5da7b2353e560e137bfff716fa7247692fed7883/LICENSE#L1-L8

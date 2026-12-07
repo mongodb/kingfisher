@@ -53,6 +53,8 @@ pub mod github;
 pub(crate) mod github_auth;
 pub mod gitlab;
 pub mod grpc_validation;
+#[cfg(test)]
+mod http_test_fixture;
 pub mod huggingface;
 pub mod inline_ignore;
 pub mod jira;

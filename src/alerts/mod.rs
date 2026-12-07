@@ -280,6 +280,7 @@ fn build_client() -> Result<Client> {
     Client::builder()
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("kingfisher/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .context("failed to build webhook reqwest::Client")
@@ -567,6 +568,7 @@ async fn post(client: &Client, url: &str, payload: &serde_json::Value) -> Result
         .json(payload)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .with_context(|| format!("POST to {} failed", redact_webhook(url)))?;
     let status = resp.status();
     if !status.is_success() {
@@ -1135,6 +1137,51 @@ mod tests {
             dispatch_with_context(&[sink], &[finding], &access_map, None, false).await;
 
             assert_eq!(server.received_requests().await.unwrap().len(), 0);
+        }
+
+        #[tokio::test]
+        async fn post_does_not_leak_webhook_secret_in_error_chain() {
+            // Bind and drop a local listener so the port refuses connections immediately.
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+
+            let secret = "SUPER_SECRET_WEBHOOK_TOKEN_998877";
+            let url = format!("http://127.0.0.1:{port}/services/T0/B0/{secret}?sig={secret}");
+            let client = build_client().unwrap();
+            let err = post(&client, &url, &serde_json::json!({"ok": true})).await.unwrap_err();
+            let full_chain = format!("{err:?}");
+            assert!(
+                !full_chain.contains(secret),
+                "webhook secret leaked in error chain: {full_chain}"
+            );
+            assert!(!err.to_string().contains(secret));
+        }
+
+        #[tokio::test]
+        async fn post_does_not_follow_redirects() {
+            let target = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&target)
+                .await;
+
+            let redirector = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(307).insert_header("location", target.uri().as_str()),
+                )
+                .expect(1)
+                .mount(&redirector)
+                .await;
+
+            let client = build_client().unwrap();
+            let err = post(&client, &redirector.uri(), &serde_json::json!({"ok": true}))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("307"));
+            assert_eq!(target.received_requests().await.unwrap().len(), 0);
         }
 
         #[tokio::test]

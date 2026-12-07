@@ -175,6 +175,7 @@ struct IgnoreLine {
     directive: bool,
     before: bool,
     after: bool,
+    can_skip: bool,
 }
 
 impl InlineIgnoreIndex {
@@ -183,27 +184,22 @@ impl InlineIgnoreIndex {
             return Self::default();
         }
         let mut lines = Vec::new();
-        let mut lengths = Vec::new();
-        let mut skippable = Vec::new();
         let mut start = 0;
-        for line in bytes.split(|&byte| byte == b'\n') {
+        let mut before = false;
+        for end in memchr::memchr_iter(b'\n', bytes).chain(std::iter::once(bytes.len())) {
+            let line = &bytes[start..end];
             let directive = line_has_directive(line, &config.tokens);
-            let skip = should_skip_for_directive_search(line);
-            let before = lines.last().is_some_and(|previous: &IgnoreLine| {
-                // The original backward search stops at an empty physical line.
-                *lengths.last().unwrap() > 0
-                    && (previous.directive || (*skippable.last().unwrap() && previous.before))
-            });
-            lines.push(IgnoreLine { start, directive, before, after: false });
-            lengths.push(line.len());
-            skippable.push(skip);
-            start += line.len() + 1;
+            let can_skip = should_skip_for_directive_search(line);
+            lines.push(IgnoreLine { start, directive, before, after: false, can_skip });
+            // Backward searches stop at an empty physical line.
+            before = !line.is_empty() && (directive || (can_skip && before));
+            start = end + 1;
         }
-        for index in (0..lines.len().saturating_sub(1)).rev() {
-            let next = &lines[index + 1];
+        let mut after = false;
+        for line in lines.iter_mut().rev() {
             // Forward searches skip empty lines and continue across encoded bodies.
-            lines[index].after =
-                next.directive || ((lengths[index + 1] == 0 || skippable[index + 1]) && next.after);
+            line.after = after;
+            after = line.directive || (line.can_skip && after);
         }
         Self { lines, byte_len: bytes.len() }
     }
@@ -229,7 +225,7 @@ fn should_skip_for_directive_search(line: &[u8]) -> bool {
         return true;
     }
 
-    if trimmed.iter().all(|&b| b == trimmed[0]) && matches!(trimmed[0], b'"' | b'\'' | b'`') {
+    if matches!(trimmed[0], b'"' | b'\'' | b'`') && trimmed.iter().all(|&b| b == trimmed[0]) {
         return true;
     }
 
@@ -249,18 +245,9 @@ fn should_skip_for_directive_search(line: &[u8]) -> bool {
 }
 
 fn ends_with_multiline_delimiter(trimmed: &[u8]) -> bool {
-    if trimmed.len() < 3 {
-        return false;
-    }
-
-    let last = *trimmed.last().unwrap();
-    if !matches!(last, b'"' | b'\'' | b'`') {
-        return false;
-    }
-
-    let count = trimmed.iter().rev().take_while(|&&ch| ch == last).count();
-
-    count >= 3
+    trimmed.last_chunk::<3>().is_some_and(|&[first, second, last]| {
+        matches!(last, b'"' | b'\'' | b'`') && first == last && second == last
+    })
 }
 
 fn looks_like_pem_boundary(trimmed: &[u8]) -> bool {
@@ -288,16 +275,6 @@ fn looks_like_encoded_secret_body(trimmed: &[u8]) -> bool {
         )
     });
     if is_base64ish {
-        return true;
-    }
-
-    let is_hexish = trimmed.iter().all(|&b| b.is_ascii_hexdigit());
-    if is_hexish {
-        return true;
-    }
-
-    let is_base32ish = trimmed.iter().all(|&b| matches!(b, b'A'..=b'Z' | b'2'..=b'7' | b'='));
-    if is_base32ish {
         return true;
     }
 
@@ -411,6 +388,7 @@ mod tests {
             "kingfisher:ignore\n\nYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4\nlast",
             "first\nYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4\n\nKingfisher:Ignore\nlast",
             "first\r\nYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4\r\ncustom:ignore\r\nlast",
+            "first\nsecret = ''''\n01234567:abcdefgh\n'''\nKingfisher:Ignore\n",
             "",
             "\n\n",
             "kingfisher:ignore",

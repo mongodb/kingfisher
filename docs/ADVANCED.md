@@ -536,7 +536,7 @@ kingfisher scan ./src --rule kingfisher.connection-string.password \
   --format toon --no-validate --no-update-check
 ```
 
-Kingfisher embeds 503 built-in rules from one prepared compressed bundle. Normal compilation
+Kingfisher embeds 620 built-in rules from one prepared compressed bundle. Normal compilation
 does not download rule sources. Exact upstream inputs, licenses, hashes, source revisions, and
 first-party rule provenance are recorded under `crates/kingfisher-rules/generated/`. Maintainers
 regenerate the bundle with `cargo run --locked -p kingfisher-rule-bundle`; `--refresh` fetches
@@ -554,11 +554,11 @@ candidate matching work. Production
 validation runs in Rust; Go and Betterleaks itself are not runtime dependencies. Provider endpoint
 overrides are exposed to Betterleaks validation environment variables.
 
-The pinned Betterleaks v2.0.0-rc.7 catalog uses both older namespaced helpers and newer
-expression helpers such as `type`, `string`, `int`, `toJSON`, `len`, `filter`, `all`, and
-`strings.splitTrim`. Kingfisher evaluates the imported validation expressions and preserves
-their provider-result checks. Upstream `analyze` expressions run only through explicit analysis,
-not ordinary validation; reviewed access-map handlers take precedence where configured.
+The pinned Betterleaks v2.0.0-rc.17 catalog uses namespaced and unqualified expression helpers
+including `strings.splitTrim`, `type`, `toJSON`, `filter`, `all`, `toPairs`, `fromPairs`, and `take`.
+Kingfisher evaluates the imported validation expressions and preserves their provider-result checks.
+Upstream `analyze` expressions run on explicit analysis requests. Reviewed access-map handlers take
+precedence where configured.
 Capture selection accepts both the v2 `valueGroup` field and the older `secretGroup` field
 in Betterleaks TOML.
 

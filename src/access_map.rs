@@ -5,6 +5,7 @@ use std::pin::Pin;
 
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use kingfisher_scanner::validation::betterleaks::BetterleaksAnalysisEvidence;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -333,6 +334,7 @@ pub(crate) struct CollectedAccessMapRequest {
     pub request: AccessMapRequest,
     pub finding_fingerprints: Vec<String>,
     pub fastly_activity: Option<FastlyValidationActivity>,
+    pub betterleaks_evidence: Option<BetterleaksAnalysisEvidence>,
 }
 
 /// Structured output describing the resolved identity and its risk profile.
@@ -699,7 +701,8 @@ pub(crate) async fn map_request_attempts_with_options(
 
     for request in requests {
         let (mut attempt, fp) =
-            dispatch_access_map_request(request, options.clone(), activity_before, None).await;
+            dispatch_access_map_request(request, options.clone(), activity_before, None, None)
+                .await;
 
         attempt.result.fingerprint = Some(fp);
         retain_prior_credential_activity(&mut attempt.result, activity_before);
@@ -726,6 +729,7 @@ pub(crate) async fn map_collected_requests_with_options(
             options.clone(),
             activity_before,
             collected.fastly_activity,
+            collected.betterleaks_evidence,
         )
         .await;
         let mut finding_fingerprints = collected.finding_fingerprints;
@@ -785,15 +789,17 @@ fn dispatch_access_map_request(
     options: BlastRadiusOptions,
     activity_before: DateTime<Utc>,
     fastly_activity: Option<FastlyValidationActivity>,
+    betterleaks_evidence: Option<BetterleaksAnalysisEvidence>,
 ) -> MappedRequestFuture {
     match request {
         AccessMapRequest::Betterleaks(request) => Box::pin(async move {
             let fingerprint = request.fingerprint.clone();
-            let mapped = finish_mapping(
-                betterleaks::map_access(*request).await,
-                "betterleaks",
-                "credential",
-            );
+            let result = if betterleaks_evidence.is_some() {
+                betterleaks::map_access_with_evidence(*request, betterleaks_evidence).await
+            } else {
+                betterleaks::map_access(*request).await
+            };
+            let mapped = finish_mapping(result, "betterleaks", "credential");
             (mapped, fingerprint)
         }),
         AccessMapRequest::Aws { access_key, secret_key, session_token, fingerprint } => {
@@ -1638,6 +1644,7 @@ mod tests {
                 },
                 finding_fingerprints: vec!["finding-a".into(), "finding-a".into()],
                 fastly_activity: None,
+                betterleaks_evidence: None,
             })
             .collect();
         let results = map_collected_requests_with_options(

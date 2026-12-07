@@ -49,7 +49,8 @@ use std::alloc::System;
 #[global_allocator]
 static GLOBAL: System = System;
 
-#[cfg(all(test, target_os = "linux"))]
+// Exercise the glibc startup regression through its ELF preinit hook.
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 mod allocator_startup_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -102,8 +103,8 @@ use kingfisher::{
 };
 use tempfile::TempDir;
 use tokio::runtime::Builder;
+use tracing::level_filters::LevelFilter;
 use tracing::{error, info, warn};
-use tracing_core::metadata::LevelFilter;
 use tracing_subscriber::{
     self, fmt, prelude::__tracing_subscriber_SubscriberExt, registry, util::SubscriberInitExt,
 };

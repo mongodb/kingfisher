@@ -250,3 +250,50 @@ def test_keyboard_interrupt_stops_pending_provider_work(operation, restricted_si
             diagnostics = diagnostics.decode("utf-8", errors="replace")
         pytest.fail(f"Interrupt subprocess timed out:\n{diagnostics}", pytrace=False)
     assert result.returncode == 0, result.stderr
+
+
+def test_scanner_max_input_bytes_enforces_per_input_cap_and_preserves_defaults(rules, tmp_path):
+    from kingfisher_sdk import ScanInput
+
+    default_scanner = Scanner(rules)
+    assert default_scanner.max_input_bytes is None
+
+    limit = len(mock.TOKEN.encode("utf-8"))
+    bounded = Scanner(rules, dedup=True, max_input_bytes=limit)
+    assert bounded.max_input_bytes == limit
+    facade = DetectionScanner(rules, max_input_bytes=limit)
+    assert facade.max_input_bytes == limit
+
+    oversized_bytes = (mock.TOKEN + "x").encode("utf-8")
+    oversized_file = tmp_path / "oversized.txt"
+    oversized_file.write_bytes(oversized_bytes)
+    exact_file = tmp_path / "exact.txt"
+    exact_file.write_bytes(mock.TOKEN.encode("utf-8"))
+
+    # Over-limit inputs fail cleanly across all scan entry points without poisoning reuse.
+    with pytest.raises(RuntimeError, match="max_input_bytes"):
+        bounded.scan(oversized_bytes)
+    with pytest.raises(RuntimeError, match="max_input_bytes"):
+        bounded.scan_with_attributes(oversized_bytes, {"path": "a.txt"})
+    with pytest.raises(RuntimeError, match="max_input_bytes"):
+        bounded.scan_file(oversized_file)
+    with pytest.raises(RuntimeError, match="max_input_bytes"):
+        bounded.scan_input(ScanInput(path="a.txt", data=oversized_bytes))
+    with pytest.raises(RuntimeError, match="max_input_bytes"):
+        bounded._native.scan_preparation(oversized_bytes)
+    with pytest.raises(RuntimeError, match="max_input_bytes"):
+        bounded._native.scan_preparation(file=oversized_file)
+    with pytest.raises(RuntimeError, match="max_input_bytes"):
+        facade.scan(oversized_bytes)
+
+    # Exact-limit inputs still succeed on the same scanner instance.
+    assert len(bounded.scan(mock.TOKEN)) == 1
+    assert len(bounded.scan_with_attributes(mock.TOKEN, {"path": "exact.txt"})) == 1
+    assert len(bounded.scan_file(exact_file)) == 1
+    assert len(facade.scan(mock.TOKEN)) == 1
+
+    for bad in (True, False, "10", 1.5):
+        with pytest.raises(TypeError, match="max_input_bytes"):
+            Scanner(rules, max_input_bytes=bad)
+    with pytest.raises(ValueError, match="max_input_bytes"):
+        Scanner(rules, max_input_bytes=-1)

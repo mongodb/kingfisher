@@ -377,6 +377,7 @@ fn max_file_size_applies_to_git_history_blobs() -> Result<()> {
     for packed in [false, true] {
         if packed {
             Command::new("git")
+                .args(["-c", "safe.bareRepository=all"])
                 .arg("-C")
                 .arg(&repo_path)
                 .args(["repack", "-ad"])

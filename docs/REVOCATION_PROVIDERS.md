@@ -15,10 +15,10 @@ disable. Kingfisher exposes a revoke action only when it has a bounded provider 
 review the target and operational impact before running it; revocation can interrupt workloads that
 still depend on the credential.
 
-Kingfisher supports direct revocation for selected built-in imported detectors and custom rules in
-the Kingfisher YAML or Betterleaks TOML formats. The generated catalog now has **42 revocation
-bindings** across **503 built-in rules**. A binding does not imply support for every
-credential format matched by that detector.
+Kingfisher supports direct revocation for selected built-in detectors and custom rules in
+the Kingfisher YAML or Betterleaks TOML formats. The built-in catalog ships **47 direct revocation
+bindings** across **620 built-in rules** (44 on imported rules plus 3 on bundled first-party
+provider rules). A binding does not imply support for every credential format matched by that detector.
 
 Reviewed operational actions live in the
 [capability overlay](../crates/kingfisher-rules/data/imported-rules-capabilities.yml), the authoritative
@@ -38,6 +38,7 @@ Coverage is credential-specific:
 | Hugging Face | Access / organization tokens: unauthenticated credentials report. | Always 202, even for nonexistent tokens: accepted, not proof of validity or completed invalidation. Existing behavior is unchanged. |
 | Vercel | Personal / integration tokens: current-token deletion. OAuth: app client ID (`VERCEL_APP_CLIENT_ID` or `NEXT_PUBLIC_VERCEL_APP_CLIENT_ID`) and `VERCEL_APP_CLIENT_SECRET`. AI Gateway: `VERCEL_OWNER_TOKEN`, `VERCEL_TEAM_ID`, `VERCEL_AI_GATEWAY_KEY_ID`, `VERCEL_AI_GATEWAY_KEY_VALUE`. | Existing personal/integration/OAuth behavior is unchanged; OAuth access-token revocation also revokes its associated refresh token. AI Gateway deletes one attested key, requires 204; masked `partialKey` is insufficient. The compromised-secret report endpoint is not used. |
 | Resend | Full-access `RESEND_ADMIN_API_KEY`, `RESEND_API_KEY_ID`, `RESEND_API_KEY_VALUE`; delete one key UUID. | Sending-only credentials cannot manage keys. Requires 200, `object: api_key`, exact ID, and boolean `deleted: true`. |
+| ElevenLabs | Disable the detected key with the provider's literal `api_key_name=self` selector and that same key in `xi-api-key`. | The key must permit self-disable. HTTP 200 with an empty response or a confirming JSON response establishes completion. [Disable API key](https://elevenlabs.io/docs/api-reference/api-keys/disable). |
 | RubyGems | Owner/manual or authorized-partner flow only; no automatic built-in action. | Owner deletes/rotates the individual key in the account UI. Partner reporting requires an authorized signature over the exact request body, not ordinary RubyGems credentials. Never substitute an account-wide reset. |
 | Twilio | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`; delete the detected `SK…` API key SID. | The detected value is an identifier, not the API-key secret. Requires 204; the binding targets US1 and needs matching regional management credentials. Does not rotate Auth Tokens. |
 | GitHub | PAT / fine-grained PAT / OAuth / refresh: existing unauthenticated credentials report. App user access tokens (`ghu_`): new report action. | Existing 202 success flags mean accepted, not confirmed completion or per-token validity. New `ghu_` reports return indeterminate / `unknown` on 202. Installation tokens (`ghs_`) are unsupported and rejected before HTTP. |

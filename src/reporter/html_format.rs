@@ -288,6 +288,10 @@ fn validation_status_class(outcome: kingfisher_core::ValidationOutcome) -> &'sta
     }
 }
 
+fn is_safe_http_url(raw: &str) -> bool {
+    url::Url::parse(raw.trim()).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+}
+
 fn finding_git_url(record: &FindingReporterRecord) -> Option<String> {
     record
         .finding
@@ -297,7 +301,8 @@ fn finding_git_url(record: &FindingReporterRecord) -> Option<String> {
             meta.get("file").and_then(|file| file.get("url")).or_else(|| meta.get("repository_url"))
         })
         .and_then(|url| url.as_str())
-        .map(|url| url.to_string())
+        .filter(|url| is_safe_http_url(url))
+        .map(|url| url.trim().to_string())
 }
 
 fn finding_git_identities_html(record: &FindingReporterRecord) -> String {
@@ -1148,6 +1153,42 @@ mod tests {
         );
         let html = render_findings_table(&[first, second], &[entry]);
         assert_eq!(html.matches("<time datetime=\"2026-01-02T03:04:05+00:00\">").count(), 2);
+    }
+
+    #[test]
+    fn html_source_links_reject_non_http_schemes() {
+        for bad_url in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+        ] {
+            let mut finding = sample_finding();
+            finding.finding.git_metadata = Some(serde_json::json!({
+                "repository_url": bad_url,
+                "file": { "url": bad_url }
+            }));
+            let html = render_findings_table(&[finding], &[]);
+            assert!(!html.contains("class=\"source-link\""), "unsafe URL rendered link: {bad_url}");
+            assert!(!html.contains("href="), "unsafe URL emitted href: {bad_url}");
+        }
+
+        for good_url in [
+            "https://example.test/repo/blob/main/src/example.rs#L42",
+            "http://example.test/repo/blob/main/src/example.rs#L42",
+        ] {
+            let mut finding = sample_finding();
+            finding.finding.git_metadata = Some(serde_json::json!({
+                "file": { "url": good_url }
+            }));
+            let html = render_findings_table(&[finding], &[]);
+            assert!(
+                html.contains("class=\"source-link\""),
+                "safe URL should render link: {good_url}"
+            );
+            assert!(html.contains(&format!("href=\"{good_url}\"")));
+        }
     }
 
     #[test]

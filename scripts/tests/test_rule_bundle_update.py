@@ -83,6 +83,45 @@ class RuleBundleHashTests(unittest.TestCase):
                     self.assertEqual((checkout / name).read_bytes(), (ROOT / name).read_bytes())
             self.assertGreater(UPDATE.verify_recorded_hashes(checkout), 0)
 
+    def test_update_mode_rebuilds_docs_via_uv_inline_script_or_skips_when_uv_missing(self):
+        manifest = {"rules": ["example"]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest_path = root / UPDATE.MANIFEST_RELATIVE
+            manifest_path.parent.mkdir(parents=True)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            for uv_path in ("/usr/bin/uv", None):
+                commands = []
+
+                def fake_which(name):
+                    if name == "cargo":
+                        return "/usr/bin/cargo"
+                    if name == "uv":
+                        return uv_path
+                    return None
+
+                with self.subTest(uv_path=uv_path), \
+                        patch.object(UPDATE, "ROOT", root), \
+                        patch.object(UPDATE, "MANIFEST", manifest_path), \
+                        patch.object(UPDATE.shutil, "which", side_effect=fake_which), \
+                        patch.object(UPDATE, "run", side_effect=commands.append), \
+                        patch("sys.argv", ["update-rule-bundle.py"]), \
+                        contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(UPDATE.main(), 0)
+
+                expected_docs_cmd = [
+                    "/usr/bin/uv",
+                    "run",
+                    str(root / "docs-site" / "scripts" / "mkdocs.py"),
+                    "build",
+                ]
+                if uv_path is None:
+                    self.assertNotIn(expected_docs_cmd, commands)
+                    self.assertIn("Skipped rendered docs: uv was not found on PATH.", output.getvalue())
+                else:
+                    self.assertIn(expected_docs_cmd, commands)
+
 
 if __name__ == "__main__":
     unittest.main()

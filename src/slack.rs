@@ -1,8 +1,11 @@
 use anyhow::{Context, Result};
 use futures::StreamExt;
+use kingfisher_scanner::validation::limits::{
+    NetworkLimits, ResourceConnectTimeout, ResourceTimeout,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 use tokio::io::AsyncWriteExt;
 use tracing::warn;
 use url::Url;
@@ -80,8 +83,62 @@ fn slack_token() -> Result<String> {
 fn slack_client(ignore_certs: bool) -> Result<Client> {
     Client::builder()
         .danger_accept_invalid_certs(ignore_certs)
+        .resource_connect_timeout(Duration::from_secs(30))
+        .resource_timeout(Duration::from_secs(30))
         .build()
         .context("Failed to build HTTP client")
+}
+
+fn is_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str().zip(b.host_str()).is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn is_trusted_slack_download_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    ["slack.com", "slack-files.com", "slack-edge.com"].iter().any(|domain| {
+        host.eq_ignore_ascii_case(domain)
+            || (host.len() > domain.len()
+                && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain)
+                && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+    })
+}
+
+fn is_allowed_slack_download_url(api_url: &Url, download_url: &Url) -> bool {
+    if !download_url.has_host()
+        || !download_url.username().is_empty()
+        || download_url.password().is_some()
+    {
+        return false;
+    }
+    if is_same_origin(api_url, download_url) {
+        return true;
+    }
+    download_url.scheme() == "https"
+        && download_url.host_str().is_some_and(is_trusted_slack_download_host)
+}
+
+fn slack_download_client(api_url: &Url, ignore_certs: bool) -> Result<Client> {
+    let expected_api = api_url.clone();
+    let mut builder = Client::builder()
+        .danger_accept_invalid_certs(ignore_certs)
+        .resource_connect_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.stop();
+            }
+            let target = attempt.url();
+            if target.scheme() == "https" || is_same_origin(&expected_api, target) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }));
+    if !NetworkLimits::current().no_timeouts {
+        builder = builder.read_timeout(Duration::from_secs(60));
+    }
+    builder.build().context("Failed to build Slack download HTTP client")
 }
 
 fn slack_api_error(error: Option<String>) -> anyhow::Error {
@@ -234,8 +291,9 @@ pub async fn download_messages_to_dir(
     let messages = search_messages(api_url, query, max_results, ignore_certs).await?;
     let mut paths = Vec::new();
     for msg in messages {
-        let ts = msg.ts.replace('.', "_");
-        let file = output_dir.join(format!("{}_{}.json", msg.channel.id, ts));
+        let channel_id = sanitize_filename_component(&msg.channel.id);
+        let ts = sanitize_filename_component(&msg.ts.replace('.', "_"));
+        let file = output_dir.join(format!("{}_{}.json", channel_id, ts));
         tokio::fs::write(&file, serde_json::to_vec(&msg)?).await?;
         paths.push((file, msg.permalink));
     }
@@ -251,9 +309,9 @@ pub async fn download_files_to_dir(
     max_file_size: Option<u64>,
 ) -> Result<Vec<(PathBuf, String)>> {
     tokio::fs::create_dir_all(output_dir).await?;
-    let files = search_files(api_url, query, max_results, ignore_certs).await?;
+    let files = search_files(api_url.clone(), query, max_results, ignore_certs).await?;
     let token = slack_token()?;
-    let client = slack_client(ignore_certs)?;
+    let client = slack_download_client(&api_url, ignore_certs)?;
     let mut paths = Vec::new();
 
     for file in files {
@@ -264,13 +322,27 @@ pub async fn download_files_to_dir(
             continue;
         };
 
+        let Ok(parsed_download_url) = Url::parse(download_url) else {
+            warn!("Skipping Slack file {} because its download URL is invalid", file.id);
+            continue;
+        };
+        if !is_allowed_slack_download_url(&api_url, &parsed_download_url) {
+            warn!(
+                "Skipping Slack file {} because its download URL is not a trusted Slack HTTPS origin",
+                file.id
+            );
+            continue;
+        }
+
         let response = client
-            .get(download_url)
+            .get(parsed_download_url)
             .bearer_auth(&token)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("Failed to download Slack file {}", file.id))?
             .error_for_status()
+            .map_err(reqwest::Error::without_url)
             .with_context(|| {
                 format!(
                     "Failed to download Slack file {}; ensure the token has the `files:read` scope",
@@ -348,14 +420,11 @@ mod tests {
         SlackFile, SlackPagination, download_files_to_dir, next_slack_page,
         sanitize_filename_component,
     };
-    use axum::{
-        Router,
-        body::{Body, Bytes},
-        http::{Response, StatusCode, header},
-        response::IntoResponse,
-        routing::get,
-    };
+    use bytes::Bytes;
     use futures::{Future, stream};
+    use http::{Response, StatusCode, header};
+    use http_body_util::{BodyExt, Full, StreamBody};
+    use hyper::body::Frame;
     use std::{convert::Infallible, ffi::OsString};
     use tempfile::TempDir;
     use tokio::sync::Mutex;
@@ -518,36 +587,26 @@ mod tests {
                 }}
             }}"#
         );
-        let app = Router::new()
-            .route(
-                "/search.files",
-                get(move || {
-                    let file_response = file_response.clone();
-                    async move {
-                        (
-                            StatusCode::OK,
-                            [(header::CONTENT_TYPE, "application/json")],
-                            file_response,
-                        )
-                            .into_response()
+        let file_response = Bytes::from(file_response);
+        let server = crate::http_test_fixture::serve(listener, move |request| {
+            let file_response = file_response.clone();
+            async move {
+                match request.uri().path() {
+                    "/search.files" => Response::builder()
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Full::new(file_response).boxed()),
+                    "/files/F456/download" => {
+                        let chunks = stream::iter([b"12345", b"67890"].map(|chunk| {
+                            Ok::<_, Infallible>(Frame::data(Bytes::from_static(chunk)))
+                        }));
+                        Response::builder().body(StreamBody::new(chunks).boxed())
                     }
-                }),
-            )
-            .route(
-                "/files/F456/download",
-                get(|| async {
-                    let chunks = stream::iter([
-                        Ok::<_, Infallible>(Bytes::from_static(b"12345")),
-                        Ok::<_, Infallible>(Bytes::from_static(b"67890")),
-                    ]);
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .body(Body::from_stream(chunks))
-                        .expect("streaming response")
-                }),
-            );
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("test server should run");
+                    _ => Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Full::default().boxed()),
+                }
+                .expect("test HTTP response")
+            }
         });
 
         let output = TempDir::new().expect("create temp dir");
@@ -566,5 +625,81 @@ mod tests {
 
         assert!(paths.is_empty());
         assert!(std::fs::read_dir(&output_dir).expect("read output dir").next().is_none());
+    }
+
+    #[tokio::test]
+    async fn download_files_to_dir_refuses_to_send_bearer_token_to_untrusted_host() {
+        let api_server = MockServer::start().await;
+        let untrusted = MockServer::start().await;
+        let file_response = serde_json::json!({
+            "ok": true,
+            "files": {
+                "matches": [{
+                    "id": "F789",
+                    "name": "secret.txt",
+                    "title": "secret.txt",
+                    "permalink": "https://example.slack.com/files/F789/secret.txt",
+                    "url_private_download": format!("{}/steal", untrusted.uri())
+                }],
+                "pagination": {"page": 1, "page_count": 1}
+            }
+        });
+        Mock::given(method("GET"))
+            .and(path("/search.files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(file_response))
+            .mount(&api_server)
+            .await;
+
+        let output = TempDir::new().expect("create temp dir");
+        let output_dir = output.path().to_path_buf();
+        let paths = with_slack_token(download_files_to_dir(
+            Url::parse(&format!("{}/", api_server.uri())).unwrap(),
+            "secret",
+            1,
+            false,
+            &output_dir,
+            None,
+        ))
+        .await
+        .unwrap();
+
+        assert!(paths.is_empty());
+        assert!(untrusted.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn download_messages_to_dir_sanitizes_channel_id_and_timestamp() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search.messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": {
+                    "matches": [{
+                        "permalink": "https://example.slack.com/archives/C1/p1",
+                        "text": "hello",
+                        "ts": "../1700.01",
+                        "channel": { "id": "../../C123", "name": "general" }
+                    }],
+                    "pagination": {"page": 1, "page_count": 1}
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let output = TempDir::new().unwrap();
+        let output_dir = output.path().to_path_buf();
+        let paths = with_slack_token(super::download_messages_to_dir(
+            Url::parse(&format!("{}/", server.uri())).unwrap(),
+            "hello",
+            1,
+            false,
+            &output_dir,
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].0.parent(), Some(output_dir.as_path()));
     }
 }

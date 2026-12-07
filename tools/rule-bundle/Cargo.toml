@@ -6,19 +6,27 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = ["refresh"]
+refresh = ["dep:reqwest", "dep:webpki-root-certs"]
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
 # Match the workspace's ZIP backend so feature unification does not change bundle bytes.
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+# Preserve the original vocabulary compression independently of the flate2 backend.
+miniz_oxide = "=0.9.1"
 regex.workspace = true
 regex-syntax = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 yaml_serde.workspace = true
 sha2.workspace = true
-toml = "1.2"
-ureq = { version = "3.5.2", default-features = false, features = ["native-tls"] }
+tiktoken-rs = "=0.12.1"
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"], optional = true }
+webpki-root-certs = { version = "1.0.12", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

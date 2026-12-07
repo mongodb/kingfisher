@@ -438,30 +438,33 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_repository_metadata_lookups_are_bounded_and_concurrent() {
+        use http::{Response, header};
+        use http_body_util::Full;
         use std::sync::atomic::{AtomicUsize, Ordering};
+
         let requests = Arc::new(AtomicUsize::new(0));
         let observed = requests.clone();
         let first_window = Arc::new(tokio::sync::Barrier::new(2));
-        let app = axum::Router::new().route(
-            "/{*path}",
-            axum::routing::get(move |uri: axum::http::Uri| {
-                let observed = Arc::clone(&observed);
-                let first_window = Arc::clone(&first_window);
-                async move {
-                    observed.fetch_add(1, Ordering::SeqCst);
-                    if uri.path().ends_with("repo-0") || uri.path().ends_with("repo-1") {
-                        // Neither response can arrive until both requests have
-                        // started. Do not infer concurrency from a short sleep.
-                        first_window.wait().await;
-                    }
-                    ([(axum::http::header::CONTENT_TYPE, "application/json")], r#"{"id":42}"#)
-                }
-            }),
-        );
         let listener =
             tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let server = crate::http_test_fixture::serve(listener, move |request| {
+            let observed = Arc::clone(&observed);
+            let first_window = Arc::clone(&first_window);
+            async move {
+                observed.fetch_add(1, Ordering::SeqCst);
+                let path = request.uri().path();
+                if path.ends_with("repo-0") || path.ends_with("repo-1") {
+                    // Neither response can arrive until both requests have
+                    // started. Do not infer concurrency from a short sleep.
+                    first_window.wait().await;
+                }
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(r#"{"id":42}"#.into()))
+                    .unwrap()
+            }
+        });
         let mut args = crate::direct_validate::create_minimal_scan_args();
         args.num_jobs = 2;
         args.input_specifier_args.github_api_url = base.parse().unwrap();

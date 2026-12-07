@@ -310,7 +310,7 @@ pub fn print_scan_summary(
             safe_println!(" |Bytes Scanned...............: {}", HumanBytes(totals.bytes_scanned));
             safe_println!(
                 " |Scan Duration...............: {}",
-                humantime::format_duration(duration)
+                crate::formatting::format_duration(duration)
             );
             safe_println!(" |Scan Date...................: {}", scan_date);
             safe_println!(" |Kingfisher Version..........: {}", &update_status.running_version);

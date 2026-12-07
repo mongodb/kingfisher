@@ -1,10 +1,11 @@
 ---
 date: 2026-11-19
-title: "Build Your Own Secret-Scanning Bot in Node.js — Git History Included"
+slug: build-your-own-secret-scanning-bot-in-nodejs--git-history-included
+title: "Embed secret scanning in Node.js with Kingfisher Workbench"
 description: >
-  Embed Kingfisher's native scanning engine in Node.js and build a pull request
-  bot that scans only what a branch changed, checks which leaked keys still
-  work, and annotates the diff.
+  Run the Kingfisher Workbench demo to see Git history scanning, a redacted
+  report, and credential validation against a local mock. Use the same native
+  Node.js SDK to build a pull request bot.
 categories:
   - Tutorials
 tags:
@@ -16,26 +17,70 @@ tags:
   - validation
 ---
 
-# Build Your Own Secret-Scanning Bot in Node.js — Git History Included
+# Embed secret scanning in Node.js with Kingfisher Workbench
 
-Delete a token from `config.env` and a scan of the working tree comes back
-clean. The token is still in Git history, one `git log -p` away from anyone who
-clones the repo. Off-the-shelf scanners usually make you pick a workflow, an
-output format, and a place for the results to go. When you embed the scanner,
-you make those choices.
+Kingfisher Workbench is a runnable Node.js app that scans a directory and its
+Git history, then presents the findings in a searchable, redacted HTML report.
+Its demo follows two synthetic tokens from detection through validation and
+lets you review a revocation request against a local mock provider.
+[Workbench source and setup](https://github.com/mongodb/kingfisher/tree/main/javascript/examples/kingfisher-workbench)
 
-The `kingfisher-secret-scanner` npm package runs the Kingfisher Rust engine
-in-process through Node-API. It reads Git objects directly, with no `git`
-binary required. It streams typed findings as each file finishes. It can ask
-providers whether a leaked key still works. Native work runs off the event
-loop, so a bot or web service keeps handling requests while it scans. It
-supports ESM and CommonJS and ships TypeScript declarations. Get it on [npm](https://www.npmjs.com/package/kingfisher-secret-scanner).
+Workbench runs the Rust engine inside Node.js through the
+`kingfisher-secret-scanner` SDK. The SDK reads Git objects directly and runs
+native work off the event loop. You can use the same SDK in a pull request bot,
+an editor extension, or a service. [Node.js SDK on npm](https://www.npmjs.com/package/kingfisher-secret-scanner)
 
 <!-- more -->
 
+<span id="see-it-all-in-kingfisher-workbench"></span>
+
+## Run the Workbench demo
+
+The demo creates a temporary Git repository and starts a mock provider on
+loopback. The report shows one synthetic token that is active in the working
+tree and one inactive token that survives only in Git history. Both values
+are redacted. Expand the history finding to see the commit associated with it.
+
+![Kingfisher Workbench report with redacted values, one active token, and one inactive history finding](https://raw.githubusercontent.com/mongodb/kingfisher/main/javascript/examples/kingfisher-workbench/screenshots/report-overview.png)
+
+*Workbench report from the synthetic demo captured with SDK 1.0.0.*
+
+To run it yourself, use Node.js 22.13.0 or later in the 22 series, 24, or 26.
+The fixture setup uses Git to create the example commits. From the
+`javascript` directory in a Kingfisher checkout, build the SDK and start the
+demo. [Native SDK build requirements](../../reference/javascript-bindings.md#build-and-test-from-a-checkout)
+
+```sh
+npm ci
+npm run build:debug
+node examples/kingfisher-workbench/scripts/checkout.mjs demo
+```
+
+Open the local URL printed in the terminal. Select **Revoke** on the active
+finding to see the per-credential confirmation. The screenshot shows the
+unchecked acknowledgement and disabled submit button. If you confirm in the
+demo, the mock changes an in-memory value for that synthetic token. Press
+Ctrl+C to stop the demo and remove its temporary repository and reports.
+
+![Workbench revocation confirmation for a synthetic token with acknowledgement unchecked](https://raw.githubusercontent.com/mongodb/kingfisher/main/javascript/examples/kingfisher-workbench/screenshots/report-revocation.png)
+
+## What to reuse in your app
+
+Use the scanning pipeline when you need to combine current files and Git
+history, scan content offline, and keep the source location with each finding.
+The scanner retains the full finding group so the validator can resolve
+credentials made up of multiple values. Workbench then builds the HTML report
+from redacted results. [Scanning and validation source](https://github.com/mongodb/kingfisher/blob/main/javascript/examples/kingfisher-workbench/src/agent.mjs)
+
+Normal Workbench scans default to offline detection and redacted output.
+Validation requires explicit opt-in. Revocation also requires a separate
+opt-in, the original validated result in the running process, and browser
+confirmation for each action. Saved HTML reports remain read-only.
+[Workbench architecture and scan options](https://github.com/mongodb/kingfisher/tree/main/javascript/examples/kingfisher-workbench)
+
 ## A pull request bot in under 30 lines
 
-Install the SDK in a project on Node.js 22.13 or later:
+Install the SDK in a project that runs one of the supported Node.js versions.
 
 ```sh
 npm install kingfisher-secret-scanner@latest
@@ -75,8 +120,8 @@ try {
 process.exitCode = blocking > 0 ? 1 : 0
 ```
 
-Wire it into a workflow. `fetch-depth: 0` gives the job the base branch to diff
-against:
+In GitHub Actions, set `fetch-depth: 0` so the job has the base branch for the
+diff.
 
 ```yaml
 on: pull_request
@@ -98,9 +143,7 @@ unreachable provider, or a rule with no live check. You could just as easily
 post a PR comment, open a ticket for `verified_active` findings only, or send
 them to Slack.
 
-A few things the bot gets right without extra code:
-
-- **It scans what changed, not the whole repo.** `mode: 'diff'` yields only the
+- **It scans changed files.** `mode: 'diff'` yields only the
   files whose content at `HEAD` differs from `sinceCommit`, so the check stays
   fast on large repositories. To also catch a key that was added and then
   removed within the branch, switch to `mode: 'history'` with the same
@@ -116,7 +159,7 @@ A few things the bot gets right without extra code:
 ## Find what's still in history
 
 A PR bot catches new leaks. To audit what has already landed, scan the working
-tree and every reachable commit with the same scanner:
+tree and commits reachable from `HEAD` with the same scanner.
 
 ```javascript
 import { Scanner, filesystem, gitInputs } from 'kingfisher-secret-scanner'
@@ -160,24 +203,5 @@ regexes for capture confirmation and rule filters. Create one scanner per
 process and reuse it, so you pay the compilation cost once. See the
 [matching architecture](../../reference/architecture.md).
 
-## See it all in Kingfisher Workbench
-
-Workbench is a small Node app built on the SDK. It scans the working tree and
-Git history, shows live progress, and turns results into a searchable, redacted
-HTML report. Its demo creates a temporary repository with two synthetic tokens.
-One is current and active. The other was removed from the working tree, still
-appears in history, and comes back inactive from a local mock provider.
-
-![Workbench's HTML report showing active and inactive synthetic token findings](https://raw.githubusercontent.com/mongodb/kingfisher/main/javascript/examples/kingfisher-workbench/screenshots/report-overview.png)
-
-From `javascript/` in a checkout with the native SDK built, run the demo and
-open the local URL it prints. The setup steps are in the [Workbench walkthrough](https://github.com/mongodb/kingfisher/blob/main/javascript/examples/kingfisher-workbench/README.md).
-
-```sh
-node examples/kingfisher-workbench/scripts/checkout.mjs demo
-```
-
-To try validation without contacting a real provider, run the
-[local validation example](https://github.com/mongodb/kingfisher/blob/main/javascript/examples/local-workflow.mjs).
-It scans a synthetic token, proves it's active against a mock server on
-localhost, and can revoke it.
+For a shorter example of validation with a synthetic token and a local mock,
+run the [standalone validation recipe](https://github.com/mongodb/kingfisher/blob/main/javascript/examples/local-workflow.mjs).

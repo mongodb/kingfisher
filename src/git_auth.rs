@@ -225,7 +225,7 @@ impl GitAuth {
         }
         .into();
         Ok(Some(Outcome {
-            identity: gix::sec::identity::Account {
+            credentials: gix::sec::identity::Credentials::UsernamePassword {
                 username: credential.username.clone(),
                 password: credential.password.clone(),
                 oauth_refresh_token: None,
@@ -254,7 +254,12 @@ mod tests {
     fn identity(auth: &GitAuth, url: &str) -> Option<(String, String)> {
         auth.credentials(Action::get_for_url(url))
             .expect("the native callback does not invoke fallible helpers")
-            .map(|outcome| (outcome.identity.username, outcome.identity.password))
+            .map(|outcome| match outcome.credentials {
+                gix::sec::identity::Credentials::UsernamePassword {
+                    username, password, ..
+                } => (username, password),
+                other => panic!("expected username/password credentials, got {other:?}"),
+            })
     }
 
     #[test]
@@ -791,8 +796,14 @@ mod tests {
                 ..Context::default()
             };
             let outcome = auth.credentials(Action::Get(context)).unwrap().unwrap();
-            assert_eq!(outcome.identity.username, "x-access-token");
-            assert_eq!(outcome.identity.password, "secret");
+            assert_eq!(
+                outcome.credentials,
+                gix::sec::identity::Credentials::UsernamePassword {
+                    username: "x-access-token".to_owned(),
+                    password: "secret".to_owned(),
+                    oauth_refresh_token: None,
+                }
+            );
         }
         for (url, protocol, host) in [
             (Some("https://evil/repo"), Some("https"), Some("github.com")),

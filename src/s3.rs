@@ -7,8 +7,9 @@ use aws_sdk_s3::{
     operation::list_objects_v2::ListObjectsV2Error, // modeled service error
 };
 use aws_types::region::Region;
+use kingfisher_scanner::validation::limits::{ResourceConnectTimeout, ResourceTimeout};
 use reqwest; // HTTP client for HEAD fallback
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, path::Path, time::Duration};
 use tracing::warn;
 
 use crate::object_cache::{ObjectCache, ObjectVersion};
@@ -209,31 +210,53 @@ where
 
                 // On error, extract the modeled service error
                 Err(err) => {
+                    let header_region = err
+                        .raw_response()
+                        .and_then(|resp| resp.headers().get("x-amz-bucket-region"))
+                        .map(str::trim)
+                        .filter(|region| !region.is_empty())
+                        .map(str::to_owned);
                     let svc_err: ListObjectsV2Error = err.into_service_error(); // from SdkError
 
                     // If the bucket must be addressed at another region...
                     if svc_err.code() == Some("PermanentRedirect") && !region_redirected {
                         region_redirected = true;
-                        // HEAD request to get x-amz-bucket-region header
-                        let url = format!("https://{bucket}.s3.amazonaws.com");
-                        let head = reqwest::Client::new()
-                            .head(&url)
-                            .send()
-                            .await
-                            .context("Failed to HEAD bucket for region")?;
-                        let region_str = head
-                            .headers()
-                            .get("x-amz-bucket-region")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("us-east-1")
-                            .to_string();
+                        let region_str = match header_region {
+                            Some(region) => Some(region),
+                            // Never leak custom-endpoint bucket names to public s3.amazonaws.com.
+                            None if endpoint.is_some() => None,
+                            None => {
+                                let url = format!("https://{bucket}.s3.amazonaws.com");
+                                let head = reqwest::Client::builder()
+                                    .redirect(reqwest::redirect::Policy::none())
+                                    .resource_connect_timeout(Duration::from_secs(30))
+                                    .resource_timeout(Duration::from_secs(30))
+                                    .build()
+                                    .context("Failed to build S3 region lookup HTTP client")?
+                                    .head(&url)
+                                    .send()
+                                    .await
+                                    .context("Failed to HEAD bucket for region")?;
+                                head.headers()
+                                    .get("x-amz-bucket-region")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::trim)
+                                    .filter(|region| !region.is_empty())
+                                    .map(str::to_owned)
+                            }
+                        };
 
-                        // Retain the original credential provider, including assumed roles.
-                        let conf =
-                            client.config().to_builder().region(Region::new(region_str)).build();
-                        client = Client::from_conf(conf);
-                        // Retry the same scoped page in the correct region.
-                        continue;
+                        if let Some(region_str) = region_str {
+                            // Retain the original credential provider, including assumed roles.
+                            let conf = client
+                                .config()
+                                .to_builder()
+                                .region(Region::new(region_str))
+                                .build();
+                            client = Client::from_conf(conf);
+                            // Retry the same scoped page in the correct region.
+                            continue;
+                        }
                     }
 
                     // Any other error is fatal
@@ -767,6 +790,69 @@ mod tests {
                 "bucket",
                 &S3ObjectFilters::default(),
                 |_, _| Ok(())
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn permanent_redirect_uses_response_region_header_and_avoids_public_head_for_custom_endpoint()
+     {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bucket/"))
+            .respond_with(
+                ResponseTemplate::new(301)
+                    .insert_header("x-amz-bucket-region", "eu-west-1")
+                    .set_body_string("<Error><Code>PermanentRedirect</Code></Error>"),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bucket/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let endpoint = server.uri();
+        visit_with_client_cached(
+            client(&server),
+            "bucket",
+            &S3ObjectFilters::default(),
+            None,
+            None,
+            Some(endpoint.as_str()),
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let no_header_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/private-bucket/"))
+            .respond_with(
+                ResponseTemplate::new(301)
+                    .set_body_string("<Error><Code>PermanentRedirect</Code></Error>"),
+            )
+            .expect(1)
+            .mount(&no_header_server)
+            .await;
+        let custom_endpoint = no_header_server.uri();
+        assert!(
+            visit_with_client_cached(
+                client(&no_header_server),
+                "private-bucket",
+                &S3ObjectFilters::default(),
+                None,
+                None,
+                Some(custom_endpoint.as_str()),
+                |_, _| Ok(()),
             )
             .await
             .is_err()

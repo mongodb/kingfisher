@@ -117,11 +117,11 @@ pub enum RepoType {
 }
 impl RepoType {
     fn user_query_value(&self) -> &'static str {
-        match self {
-            RepoType::All => "all",
-            RepoType::Source => "owner",
-            RepoType::Fork => "member",
-        }
+        // GitHub's /users/{username}/repos `type` parameter filters ownership
+        // (`all`, `owner`, `member`), not source-vs-fork status. Always fetch
+        // `all` and apply `matches_repo` on each repo's `fork` flag.
+        let _ = self;
+        "all"
     }
 
     fn org_query_value(&self) -> &'static str {
@@ -129,6 +129,14 @@ impl RepoType {
             RepoType::All => "all",
             RepoType::Source => "sources",
             RepoType::Fork => "forks",
+        }
+    }
+
+    fn matches_repo(&self, is_fork: bool) -> bool {
+        match self {
+            RepoType::All => true,
+            RepoType::Source => !is_fork,
+            RepoType::Fork => is_fork,
         }
     }
 }
@@ -438,6 +446,7 @@ async fn fetch_github_repos(
     api_base: &Url,
     path: &str,
     repo_type: &str,
+    repo_filter: &RepoType,
     auth: &GitHubAuth,
     action: &str,
     on_repo: &mut (dyn FnMut(&str, Option<u64>) -> Result<()> + Send),
@@ -459,10 +468,13 @@ async fn fetch_github_repos(
         if page_repos.is_empty() {
             break;
         }
-        for repo in &page_repos {
+        for repo in page_repos {
+            if !repo_filter.matches_repo(repo.fork) {
+                continue;
+            }
             on_repo(&repo.clone_url, repo.id)?;
+            repos.push(repo);
         }
-        repos.extend(page_repos);
         page += 1;
     }
 
@@ -888,6 +900,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
             &api_base,
             &format!("users/{username}/repos"),
             repo_specifiers.repo_filter.user_query_value(),
+            &repo_specifiers.repo_filter,
             &auth,
             "listing user repositories",
             &mut emit,
@@ -917,6 +930,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
             &api_base,
             &format!("orgs/{org_name}/repos"),
             repo_specifiers.repo_filter.org_query_value(),
+            &repo_specifiers.repo_filter,
             &auth,
             "listing organization repositories",
             &mut emit,
@@ -1493,6 +1507,66 @@ mod tests {
         .unwrap();
         assert_eq!(targets.len(), 1);
         assert_eq!(emitted, [(format!("{}/acme/first.git", server.uri()), 123)]);
+    }
+
+    #[tokio::test]
+    async fn user_repo_type_filters_sources_and_forks_using_fork_flag() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path, query_param},
+        };
+        for (repo_filter, expected_url, expected_id) in [
+            (RepoType::Source, "https://github.com/alice/source-repo.git", Some(10)),
+            (RepoType::Fork, "https://github.com/alice/forked-repo.git", Some(20)),
+        ] {
+            let server = MockServer::start().await;
+            let page1 = json!([
+                {"id": 10, "clone_url": "https://github.com/alice/source-repo.git", "fork": false},
+                {"id": 20, "clone_url": "https://github.com/alice/forked-repo.git", "fork": true}
+            ]);
+            for (page_number, body) in [("1", page1), ("2", json!([]))] {
+                Mock::given(method("GET"))
+                    .and(path("/users/alice/repos"))
+                    .and(query_param("type", "all"))
+                    .and(query_param("page", page_number))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            let specs = RepoSpecifiers {
+                user: vec!["alice".into()],
+                include_gists: false,
+                organization: vec![],
+                all_organizations: false,
+                repo_filter,
+                exclude_repos: vec![],
+            };
+            let mut emitted = Vec::new();
+            let urls = temp_env::async_with_vars(
+                [
+                    ("KF_GITHUB_TOKEN", None::<&str>),
+                    ("KF_GITHUB_APP_ID", None),
+                    ("KF_GITHUB_APP_INSTALLATION_ID", None),
+                    ("KF_GITHUB_APP_PRIVATE_KEY", None),
+                    ("KF_GITHUB_APP_PRIVATE_KEY_PATH", None),
+                ],
+                enumerate_repo_urls_with_metadata(
+                    &specs,
+                    Url::parse(&server.uri()).unwrap(),
+                    false,
+                    None,
+                    &mut |url, id| {
+                        emitted.push((url.to_string(), id));
+                        Ok(())
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(urls, vec![expected_url.to_string()]);
+            assert_eq!(emitted, vec![(expected_url.to_string(), expected_id)]);
+        }
     }
 
     async fn fetch_test_orgs(

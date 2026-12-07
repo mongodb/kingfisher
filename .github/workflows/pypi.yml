@@ -86,9 +86,19 @@ jobs:
             -D release-assets
 
       - name: Extract binaries
+        id: extract
         shell: bash
+        env:
+          USE_ARTIFACTS: ${{ inputs.use_artifacts }}
         run: |
           set -euo pipefail
+          # Public releases predating CLI notices use their original wheel builder.
+          require_notices=false
+          if [[ "$USE_ARTIFACTS" == true || -f third-party/cli/THIRD_PARTY_NOTICES ]]; then
+            require_notices=true
+          fi
+          echo "require_notices=$require_notices" >> "$GITHUB_OUTPUT"
+
           mkdir -p extracted
           for archive in release-assets/*; do
             name=$(basename "$archive")
@@ -106,6 +116,12 @@ jobs:
                 exit 1
                 ;;
             esac
+            if [[ "$require_notices" == true ]]; then
+              cmp LICENSE "$dir/notices/LICENSE"
+              cmp NOTICE "$dir/notices/NOTICE"
+              cmp third-party/cli/THIRD_PARTY_NOTICES "$dir/notices/THIRD_PARTY_NOTICES"
+              cmp third-party/kingfisher-vectorscan/NOTICE "$dir/notices/kingfisher-vectorscan-NOTICE"
+            fi
           done
 
           mkdir -p extracted/bin
@@ -118,9 +134,11 @@ jobs:
 
       - name: Build wheels
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          REQUIRE_NOTICES: ${{ steps.extract.outputs.require_notices }}
         run: |
           set -euo pipefail
-          version="${{ steps.version.outputs.version }}"
 
           linux_x64=$(find extracted -type f -name "kingfisher" | grep -m1 "linux-x64")
           linux_arm64=$(find extracted -type f -name "kingfisher" | grep -m1 "linux-arm64")
@@ -129,35 +147,21 @@ jobs:
           win_x64=$(find extracted -type f -name "kingfisher.exe" | grep -m1 "windows-x64")
           win_arm64=$(find extracted -type f -name "kingfisher.exe" | grep -m1 "windows-arm64")
 
-          scripts/build-pypi-wheel.sh \
-            --binary "$linux_x64" \
-            --version "$version" \
-            --plat-name manylinux_2_17_x86_64.musllinux_1_2_x86_64
+          build_wheel() {
+            local binary="$1" platform="$2"
+            local args=(--binary "$binary" --version "$RELEASE_VERSION" --plat-name "$platform")
+            if [[ "$REQUIRE_NOTICES" == true ]]; then
+              args+=(--notices-dir "$(dirname "$binary")/notices")
+            fi
+            scripts/build-pypi-wheel.sh "${args[@]}"
+          }
 
-          scripts/build-pypi-wheel.sh \
-            --binary "$linux_arm64" \
-            --version "$version" \
-            --plat-name manylinux_2_17_aarch64.musllinux_1_2_aarch64
-
-          scripts/build-pypi-wheel.sh \
-            --binary "$mac_x64" \
-            --version "$version" \
-            --plat-name macosx_10_9_x86_64
-
-          scripts/build-pypi-wheel.sh \
-            --binary "$mac_arm64" \
-            --version "$version" \
-            --plat-name macosx_11_0_arm64
-
-          scripts/build-pypi-wheel.sh \
-            --binary "$win_x64" \
-            --version "$version" \
-            --plat-name win_amd64
-
-          scripts/build-pypi-wheel.sh \
-            --binary "$win_arm64" \
-            --version "$version" \
-            --plat-name win_arm64
+          build_wheel "$linux_x64" manylinux_2_17_x86_64.musllinux_1_2_x86_64
+          build_wheel "$linux_arm64" manylinux_2_17_aarch64.musllinux_1_2_aarch64
+          build_wheel "$mac_x64" macosx_10_9_x86_64
+          build_wheel "$mac_arm64" macosx_11_0_arm64
+          build_wheel "$win_x64" win_amd64
+          build_wheel "$win_arm64" win_arm64
 
       - name: Verify all wheels are platform-specific
         shell: bash

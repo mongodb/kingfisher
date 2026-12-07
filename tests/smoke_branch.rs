@@ -45,7 +45,7 @@ fn staged_scan_does_not_require_a_git_executable() -> Result<()> {
     {
         let mut index = fixture::index(&repo)?;
         fixture::stage(&repo, &mut index, Path::new("secret.txt"))?;
-        index.write(Default::default())?;
+        index.write(Default::default(), Default::default())?;
     }
     Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
         .arg("scan")
@@ -98,7 +98,7 @@ fn staged_scan_path_filters_use_index_content() -> Result<()> {
         fs::write(path, if name == selected_path { selected } else { skipped })?;
         fixture::stage(&repo, &mut index, Path::new(name))?;
     }
-    index.write(Default::default())?;
+    index.write(Default::default(), Default::default())?;
     fs::write(repo_dir.join(selected_path), skipped)?;
     fs::write(repo_dir.join("selected/untracked.env"), skipped)?;
     let rules = temp.path().join("rules.yml");
@@ -169,7 +169,7 @@ fn staged_scan_uses_linked_worktree_index_and_head() -> Result<()> {
     fs::write(main_dir.join("main.txt"), SLACK_TOKEN_LINE)?;
     let mut main_index = fixture::index(&repo)?;
     fixture::stage(&repo, &mut main_index, Path::new("main.txt"))?;
-    main_index.write(Default::default())?;
+    main_index.write(Default::default(), Default::default())?;
 
     // These are the standard linked-worktree control files. Objects, refs and
     // indexes are still created by gix; no fixture subprocess is necessary.
@@ -185,7 +185,7 @@ fn staged_scan_uses_linked_worktree_index_and_head() -> Result<()> {
     let mut index = linked.index_from_tree(&linked_tree)?;
     fs::write(linked_dir.join("staged.txt"), GITHUB_TOKEN_LINE)?;
     fixture::stage(&linked, &mut index, Path::new("staged.txt"))?;
-    index.write(Default::default())?;
+    index.write(Default::default(), Default::default())?;
     fs::write(linked_dir.join("staged.txt"), b"unstaged worktree content")?;
 
     Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
@@ -238,7 +238,7 @@ fn staged_scan_supports_unborn_head_and_alternate_index() -> Result<()> {
     alternate.set_path(&alternate_path);
     fs::write(repo_dir.join("staged.txt"), GITHUB_TOKEN_LINE)?;
     fixture::stage(&repo, &mut alternate, Path::new("staged.txt"))?;
-    alternate.write(Default::default())?;
+    alternate.write(Default::default(), Default::default())?;
     let before = fs::read(&alternate_path)?;
     fs::write(repo_dir.join("staged.txt"), SLACK_TOKEN_LINE)?;
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"));

@@ -14,7 +14,7 @@ use tiktoken_rs::{CoreBPE, ENDOFPROMPT, ENDOFTEXT, FIM_MIDDLE, FIM_PREFIX, FIM_S
 #[path = "../build_support/tokenizer_data.rs"]
 mod data;
 
-const VOCABULARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cl100k-base.bin.gz"));
+const VOCABULARY: &[u8] = include_bytes!("../data/cl100k-base.bin.gz");
 
 // The cl100k splitting pattern from tiktoken-rs (MIT), src/tiktoken_ext/openai_public.rs.
 // Exhaustive vocabulary and Unicode parity tests below guard dependency upgrades.

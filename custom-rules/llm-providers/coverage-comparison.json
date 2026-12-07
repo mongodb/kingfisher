@@ -1,0 +1,1778 @@
+{
+  "metadata": {
+    "snapshot_date": "2026-11-28",
+    "catalog_sources": {
+      "betterleaks_rc_16": {
+        "tag": "v2.0.0-rc.16",
+        "revision": "feb20f2af35409ea28e8f3b61059d27796f28ab7",
+        "source": "https://raw.githubusercontent.com/betterleaks/betterleaks/feb20f2af35409ea28e8f3b61059d27796f28ab7/config/betterleaks.toml"
+      },
+      "betterleaks_rc_17": {
+        "tag": "v2.0.0-rc.17",
+        "revision": "768c4b6a5c6fd9a85bff89435fa4750dd2d814fa",
+        "source": "https://raw.githubusercontent.com/betterleaks/betterleaks/768c4b6a5c6fd9a85bff89435fa4750dd2d814fa/config/betterleaks.toml"
+      },
+      "betterleaks_stable": {
+        "tag": "v1.10.1",
+        "revision": "39d5bdcf34db54e944facac5cf6e8b03db5e2b99",
+        "source": "https://raw.githubusercontent.com/betterleaks/betterleaks/v1.10.1/config/betterleaks.toml"
+      },
+      "titus": {
+        "revision": "2e90f245f5c0fad57462d496107d3202ed52a9c2",
+        "source": "public Git tree paths for rule and validator filenames only",
+        "validation_caveat": "Named validator or fixture files are evidence of validation support, without a behavior or completeness claim."
+      },
+      "github_secret_scanning": {
+        "source": "https://docs.github.com/en/code-security/reference/secret-security/supported-secret-scanning-patterns",
+        "rows": 532,
+        "validation_caveat": "Public validity-check flag per supported credential pattern."
+      }
+    },
+    "comparisons_scope": "Only named providers receive catalog comparisons. The full extracted ranking rows are included as context. An empty entry means no explicit evidence in the checked snapshot.",
+    "provider_count": 57
+  },
+  "providers": {
+    "Modal": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_may_2026",
+          "name": "Modal",
+          "rank": 5
+        },
+        {
+          "source": "ramp_nov_2026_trending",
+          "name": "Modal",
+          "rank": 8,
+          "url": "https://modal.com"
+        },
+        {
+          "source": "ahrefs_oct_2026_ai",
+          "name": "Modal",
+          "rank": 49,
+          "url": "https://modal.com",
+          "growth": "+6% (this year vs last)"
+        },
+        {
+          "source": "arr_oct_2026",
+          "name": "Modal",
+          "rank": null,
+          "url": "https://www.arr.club/modal"
+        },
+        {
+          "source": "arr_sep_2026",
+          "name": "Modal",
+          "rank": 1,
+          "url": "https://www.arr.club/modal"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Modal ARR 2026: $1B Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/modal"
+        }
+      ]
+    },
+    "Daytona": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "daytona-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "daytona-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "arr_nov_2026",
+          "name": "Daytona",
+          "rank": null,
+          "url": "https://www.arr.club/daytona"
+        },
+        {
+          "source": "arr_oct_2026",
+          "name": "Daytona",
+          "rank": null,
+          "url": "https://www.arr.club/daytona"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Daytona ARR 2026: $100M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/daytona"
+        }
+      ]
+    },
+    "Baseten": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/baseten.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "ahrefs_oct_2026_ai",
+          "name": "Baseten",
+          "rank": 9,
+          "url": "https://baseten.co",
+          "growth": "+140% (this year vs last)"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Baseten ARR 2026: $600M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/baseten"
+        }
+      ]
+    },
+    "Blacksmith": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "arr_oct_2026",
+          "name": "Blacksmith",
+          "rank": null,
+          "url": "https://www.arr.club/blacksmith"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Blacksmith ARR 2026: $50M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/blacksmith"
+        }
+      ]
+    },
+    "Vast.ai": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/vastai.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "Vast.ai",
+          "rank": 11
+        }
+      ],
+      "arr_profile_evidence": []
+    },
+    "Prime Intellect": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": [
+        {
+          "title": "Prime Intellect ARR 2026: $100M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/prime-intellect"
+        }
+      ]
+    },
+    "E2B": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "e2b-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "arr_nov_2026",
+          "name": "E2B",
+          "rank": null,
+          "url": "https://www.arr.club/e2b"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "E2B ARR 2026: $120M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/e2b"
+        }
+      ]
+    },
+    "Browserbase": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": [
+        {
+          "title": "Browserbase ARR 2026: $3M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/browserbase"
+        }
+      ]
+    },
+    "Browser Use": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": [
+        {
+          "title": "Browser Use ARR 2026: Revenue Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/browser-use"
+        }
+      ]
+    },
+    "Fireworks AI": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/fireworksai.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": [
+        {
+          "title": "Fireworks AI ARR 2026: $1B Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/fireworks-ai"
+        }
+      ]
+    },
+    "Cerebras": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "cerebras-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "cerebras-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "cerebras-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/cerebras.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [
+        "pkg/validator/validators/cerebras.yaml"
+      ],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "ramp_nov_2026_trending",
+          "name": "Cerebras",
+          "rank": 2,
+          "url": "https://cerebras.ai"
+        }
+      ],
+      "arr_profile_evidence": []
+    },
+    "DeepSeek": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "deepseek-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "deepseek-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "deepseek-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/deepseek.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [
+        "pkg/validator/validators/deepseek.yaml"
+      ],
+      "github_secret_scanning": [
+        {
+          "id": "deepseek_api_key",
+          "provider": "DeepSeek",
+          "validity_check": true,
+          "push_protection": true,
+          "scope": "targeted"
+        }
+      ],
+      "market_ranks": [
+        {
+          "source": "ramp_ai_index_nov_2026",
+          "name": "DeepSeek",
+          "percent": 0.1966
+        },
+        {
+          "source": "arr_sep_2026",
+          "name": "DeepSeek",
+          "rank": null,
+          "url": "https://www.arr.club/deepseek"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "DeepSeek ARR 2026: $1B Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/deepseek"
+        }
+      ]
+    },
+    "MiniMax": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "minimax-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "minimax-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "minimax-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": [
+        {
+          "title": "MiniMax ARR 2026: Revenue Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/minimax"
+        }
+      ]
+    },
+    "Moonshot AI": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "kimi-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "kimi-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "kimi-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "arr_oct_2026",
+          "name": "Moonshot",
+          "rank": 2,
+          "url": "https://www.arr.club/moonshot"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Moonshot ARR 2026: $1B Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/moonshot"
+        }
+      ]
+    },
+    "Composio": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "composio-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": [
+        {
+          "title": "Composio ARR 2026: Revenue Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/composio"
+        }
+      ]
+    },
+    "Nango": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": [
+        {
+          "title": "Nango ARR 2026: $3M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/nango"
+        }
+      ]
+    },
+    "Pipedream": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "n8n": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": [
+        {
+          "title": "n8n ARR 2026: $100M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/n8n"
+        }
+      ]
+    },
+    "Mem0": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "mem0-api-key.1",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "mem0-api-key.1",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "mem0-api-key.1",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "LiteLLM": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Portkey": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Helicone": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": [
+        {
+          "title": "Helicone ARR 2026: $500K Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/helicone"
+        }
+      ]
+    },
+    "Firecrawl": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "firecrawl-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/firecrawl.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "Firecrawl",
+          "rank": 7
+        },
+        {
+          "source": "arr_sep_2026",
+          "name": "Firecrawl",
+          "rank": null,
+          "url": "https://www.arr.club/firecrawl"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Firecrawl ARR 2026: Revenue Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/firecrawl"
+        }
+      ]
+    },
+    "Exa": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/exaai.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [
+        "pkg/validator/exa_cassette_test.go",
+        "pkg/validator/testdata/exa/invalid.yaml",
+        "pkg/validator/testdata/exa/valid.yaml",
+        "pkg/validator/validators/exa.yaml"
+      ],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "Exa",
+          "rank": 10
+        },
+        {
+          "source": "brex_may_2026",
+          "name": "Exa",
+          "rank": 23
+        },
+        {
+          "source": "arr_oct_2026",
+          "name": "Exa",
+          "rank": null,
+          "url": "https://www.arr.club/exa"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Exa ARR 2026: $100M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/exa"
+        }
+      ]
+    },
+    "Convex": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Chroma": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Neon": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "neon-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "neon-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "neon-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [
+        {
+          "id": "neon_api_key",
+          "provider": "Neon",
+          "validity_check": false,
+          "push_protection": false,
+          "scope": "targeted"
+        },
+        {
+          "id": "neon_connection_uri",
+          "provider": "Neon",
+          "validity_check": false,
+          "push_protection": false,
+          "scope": "targeted"
+        }
+      ],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Turso": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Tinybird": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Qdrant": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Weaviate": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "ahrefs_oct_2026_ai",
+          "name": "Weaviate",
+          "rank": 31,
+          "url": "https://weaviate.io",
+          "growth": "+41% (this year vs last)"
+        }
+      ],
+      "arr_profile_evidence": []
+    },
+    "Hex": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "Hex",
+          "rank": 40
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Hex Technologies ARR 2026: Revenue Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/hex-technologies"
+        }
+      ]
+    },
+    "Inngest": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Trigger.dev": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Temporal": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "temporal-cloud-api-key.1",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "temporal-cloud-api-key.1",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "temporal-cloud-api-key.1",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [
+        {
+          "id": "temporal_cloud_api_key",
+          "provider": "Temporal",
+          "validity_check": false,
+          "push_protection": true,
+          "scope": "targeted"
+        }
+      ],
+      "market_ranks": [
+        {
+          "source": "arr_sep_2026",
+          "name": "Temporal",
+          "rank": null,
+          "url": "https://www.arr.club/temporal"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Temporal ARR 2026: $250M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/temporal"
+        }
+      ]
+    },
+    "Railway": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "arr_oct_2026",
+          "name": "Railway",
+          "rank": null,
+          "url": "https://www.arr.club/railway"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Railway ARR 2026: $100M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/railway"
+        }
+      ]
+    },
+    "Dagger": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Chainguard": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Infisical": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "ahrefs_oct_2026_saas",
+          "name": "Infisical",
+          "rank": 7,
+          "url": "https://infisical.com",
+          "growth": "+61% (this year vs last)"
+        }
+      ],
+      "arr_profile_evidence": []
+    },
+    "Amp": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "arr_nov_2026",
+          "name": "Amp",
+          "rank": null,
+          "url": "https://www.arr.club/amp"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Amp ARR 2026: $100M+ Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/amp"
+        }
+      ]
+    },
+    "CodeRabbit": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/coderabbit.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "CodeRabbit",
+          "rank": 15
+        },
+        {
+          "source": "arr_nov_2026",
+          "name": "CodeRabbit",
+          "rank": null,
+          "url": "https://www.arr.club/coderabbit"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "CodeRabbit ARR 2026: $100M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/coderabbit"
+        }
+      ]
+    },
+    "Lovable": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [
+        {
+          "id": "lovable_api_key",
+          "provider": "Lovable Labs",
+          "validity_check": false,
+          "push_protection": false,
+          "scope": "targeted"
+        }
+      ],
+      "market_ranks": [
+        {
+          "source": "brex_may_2026",
+          "name": "Lovable",
+          "rank": 14
+        },
+        {
+          "source": "ramp_nov_2026_market_share",
+          "name": "Lovable",
+          "rank": 2,
+          "url": "https://lovable.dev"
+        },
+        {
+          "source": "ahrefs_oct_2026_ai",
+          "name": "Lovable",
+          "rank": 5,
+          "url": "https://lovable.dev",
+          "growth": "+190% (this year vs last) Breakout"
+        },
+        {
+          "source": "arr_sep_2026",
+          "name": "Lovable",
+          "rank": null,
+          "url": "https://www.arr.club/lovable"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Lovable ARR 2026: $600M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/lovable"
+        }
+      ]
+    },
+    "Bolt.new": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "StackBlitz",
+          "rank": 36
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Bolt.new ARR 2026: $40M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/bolt-new"
+        }
+      ]
+    },
+    "Replit": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "Replit",
+          "rank": 9
+        },
+        {
+          "source": "brex_may_2026",
+          "name": "Replit",
+          "rank": 17
+        },
+        {
+          "source": "ramp_nov_2026_market_share",
+          "name": "Replit",
+          "rank": 6,
+          "url": "https://replit.com"
+        },
+        {
+          "source": "arr_oct_2026",
+          "name": "Replit",
+          "rank": 1,
+          "url": "https://www.arr.club/replit"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Replit ARR 2026: $1B Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/replit"
+        }
+      ]
+    },
+    "Attio": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "Attio",
+          "rank": 42
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Attio ARR 2026: $0 Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/attio"
+        }
+      ]
+    },
+    "Glean": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": [
+        {
+          "title": "Glean ARR 2026: $300M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/glean"
+        }
+      ]
+    },
+    "Hightouch": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": [
+        {
+          "title": "Hightouch ARR 2026: $100M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/hightouch"
+        }
+      ]
+    },
+    "Gumloop": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "LiveKit": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [],
+      "arr_profile_evidence": []
+    },
+    "Alchemy": {
+      "betterleaks_v2.0.0-rc.17": [],
+      "betterleaks_v2.0.0-rc.16": [],
+      "betterleaks_v1.10.1": [],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/alchemy.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [
+        "pkg/validator/validators/alchemy.yaml"
+      ],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "Alchemy",
+          "rank": 43
+        }
+      ],
+      "arr_profile_evidence": []
+    },
+    "Sentry": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "sentry-access-token",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        },
+        {
+          "id": "sentry-org-token",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        },
+        {
+          "id": "sentry-user-token",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "sentry-access-token",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        },
+        {
+          "id": "sentry-org-token",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        },
+        {
+          "id": "sentry-user-token",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "sentry-access-token",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        },
+        {
+          "id": "sentry-org-token",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        },
+        {
+          "id": "sentry-user-token",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/sentry.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [
+        "pkg/validator/validators/sentry.yaml"
+      ],
+      "github_secret_scanning": [
+        {
+          "id": "sentry_integration_token",
+          "provider": "Sentry",
+          "validity_check": false,
+          "push_protection": true,
+          "scope": "targeted"
+        },
+        {
+          "id": "sentry_organization_token",
+          "provider": "Sentry",
+          "validity_check": false,
+          "push_protection": true,
+          "scope": "targeted"
+        },
+        {
+          "id": "sentry_personal_token",
+          "provider": "Sentry",
+          "validity_check": true,
+          "push_protection": true,
+          "scope": "targeted"
+        },
+        {
+          "id": "sentry_user_app_auth_token",
+          "provider": "Sentry",
+          "validity_check": false,
+          "push_protection": true,
+          "scope": "targeted"
+        }
+      ],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "Sentry",
+          "rank": 33
+        }
+      ],
+      "arr_profile_evidence": []
+    },
+    "Greptile": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "greptile-api-key",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "greptile-api-key",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "greptile-api-key",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "arr_oct_2026",
+          "name": "Greptile",
+          "rank": null,
+          "url": "https://www.arr.club/greptile"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Greptile ARR 2026: Revenue Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/greptile"
+        }
+      ]
+    },
+    "ElevenLabs": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "elevenlabs-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "elevenlabs-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "elevenlabs-api-key",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/elevenlabs.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "ElevenLabs",
+          "rank": 37
+        },
+        {
+          "source": "brex_may_2026",
+          "name": "ElevenLabs",
+          "rank": 13
+        },
+        {
+          "source": "ramp_nov_2026_market_share",
+          "name": "ElevenLabs",
+          "rank": 4,
+          "url": "https://elevenlabs.io"
+        },
+        {
+          "source": "ahrefs_oct_2026_ai",
+          "name": "ElevenLabs",
+          "rank": 15,
+          "url": "https://elevenlabs.io",
+          "growth": "+85% (this year vs last) Breakout"
+        },
+        {
+          "source": "arr_nov_2026",
+          "name": "ElevenLabs",
+          "rank": null,
+          "url": "https://www.arr.club/elevenlabs"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "ElevenLabs ARR 2026: $700M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/elevenlabs"
+        }
+      ]
+    },
+    "Deepgram": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "deepgram-api-key",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "deepgram-api-key",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "deepgram-api-key",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/deepgram.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [
+        "pkg/validator/validators/deepgram.yaml"
+      ],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "Deepgram",
+          "rank": 19
+        },
+        {
+          "source": "ahrefs_oct_2026_ai",
+          "name": "Deepgram",
+          "rank": 40,
+          "url": "https://deepgram.com",
+          "growth": "+24% (this year vs last)"
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Deepgram ARR 2026: $100M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/deepgram"
+        }
+      ]
+    },
+    "AssemblyAI": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "assemblyai-api-key",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "assemblyai-api-key",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "assemblyai-api-key",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/assemblyai.yml",
+          "scope": "provider_filename"
+        }
+      ],
+      "titus_validation_evidence": [
+        "pkg/validator/validators/assemblyai.yaml"
+      ],
+      "github_secret_scanning": [],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "AssemblyAI",
+          "rank": 38
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "AssemblyAI ARR 2026: $50M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/assemblyai"
+        }
+      ]
+    },
+    "PlanetScale OAuth": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "planetscale-api-token",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "related_provider_credential"
+        },
+        {
+          "id": "planetscale-oauth-token",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        },
+        {
+          "id": "planetscale-password",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "related_provider_credential"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "planetscale-api-token",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "related_provider_credential"
+        },
+        {
+          "id": "planetscale-oauth-token",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        },
+        {
+          "id": "planetscale-password",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "related_provider_credential"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "planetscale-api-token",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "related_provider_credential"
+        },
+        {
+          "id": "planetscale-oauth-token",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        },
+        {
+          "id": "planetscale-password",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "related_provider_credential"
+        }
+      ],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/planetscale.yml",
+          "scope": "related_provider_only"
+        }
+      ],
+      "titus_validation_evidence": [],
+      "github_secret_scanning": [
+        {
+          "id": "planetscale_database_password",
+          "provider": "PlanetScale",
+          "validity_check": false,
+          "push_protection": true,
+          "scope": "related_provider_credential"
+        },
+        {
+          "id": "planetscale_oauth_token",
+          "provider": "PlanetScale",
+          "validity_check": false,
+          "push_protection": true,
+          "scope": "targeted"
+        },
+        {
+          "id": "planetscale_service_token",
+          "provider": "PlanetScale",
+          "validity_check": false,
+          "push_protection": true,
+          "scope": "related_provider_credential"
+        }
+      ],
+      "market_ranks": [
+        {
+          "source": "brex_may_2026",
+          "name": "PlanetScale",
+          "rank": 25
+        }
+      ],
+      "arr_profile_evidence": []
+    },
+    "Linear client secrets": {
+      "betterleaks_v2.0.0-rc.17": [
+        {
+          "id": "linear-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "related_provider_credential"
+        },
+        {
+          "id": "linear-client-secret",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v2.0.0-rc.16": [
+        {
+          "id": "linear-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "related_provider_credential"
+        },
+        {
+          "id": "linear-client-secret",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "betterleaks_v1.10.1": [
+        {
+          "id": "linear-api-key",
+          "has_validation": true,
+          "has_revocation": false,
+          "scope": "related_provider_credential"
+        },
+        {
+          "id": "linear-client-secret",
+          "has_validation": false,
+          "has_revocation": false,
+          "scope": "targeted"
+        }
+      ],
+      "titus": [
+        {
+          "rule_file": "pkg/rule/rules/linear.yml",
+          "scope": "related_provider_only"
+        }
+      ],
+      "titus_validation_evidence": [
+        "pkg/validator/validators/linear.yaml"
+      ],
+      "github_secret_scanning": [
+        {
+          "id": "linear_api_key",
+          "provider": "Linear",
+          "validity_check": false,
+          "push_protection": true,
+          "scope": "related_provider_credential"
+        },
+        {
+          "id": "linear_oauth_access_token",
+          "provider": "Linear",
+          "validity_check": false,
+          "push_protection": true,
+          "scope": "related_provider_credential"
+        }
+      ],
+      "market_ranks": [
+        {
+          "source": "brex_dec_2025",
+          "name": "Linear",
+          "rank": 29
+        },
+        {
+          "source": "brex_may_2026",
+          "name": "Linear",
+          "rank": 8
+        }
+      ],
+      "arr_profile_evidence": [
+        {
+          "title": "Linear ARR 2026: $100M Revenue, Growth & Milestones | ARR Club",
+          "url": "https://www.arr.club/linear"
+        }
+      ]
+    }
+  },
+  "ranking_rows": {
+    "brex_dec_2025": {
+      "url": "https://www.brex.com/journal/brex-benchmark-december-2025",
+      "metric": "annual growth score based on spend data",
+      "rows_reviewed": 50
+    },
+    "brex_may_2026": {
+      "url": "https://www.brex.com/journal/brex-benchmark-may-2026",
+      "metric": "momentum, scaling velocity and dollar growth acceleration",
+      "rows_reviewed": 25
+    },
+    "vertice_q3_2026": {
+      "url": "https://www.vertice.one/insights/fastest-growing-saas-vendors",
+      "metric": "year-over-year growth of new-contract spend",
+      "rows_reviewed": 10
+    },
+    "ramp_nov_2026_trending": {
+      "url": "https://ramp.com/data/top-saas-vendors-on-ramp-nov-2026",
+      "metric": "breakout growth relative to size",
+      "rows_reviewed": 10
+    },
+    "ramp_nov_2026_market_share": {
+      "url": "https://ramp.com/data/top-saas-vendors-on-ramp-nov-2026",
+      "metric": "growth in market share",
+      "rows_reviewed": 10
+    },
+    "ramp_ai_index_nov_2026": {
+      "url": "https://ramp.com/data/ai-index-nov-2026",
+      "metric": "October business adoption percent",
+      "rows_reviewed": 5
+    },
+    "ahrefs_oct_2026_saas": {
+      "url": "https://ahrefs.com/blog/fastest-growing-companies-and-startups/",
+      "metric": "year-over-year brand search growth",
+      "rows_reviewed": 50
+    },
+    "ahrefs_oct_2026_ai": {
+      "url": "https://ahrefs.com/blog/fastest-growing-ai-companies/",
+      "metric": "year-over-year brand search growth",
+      "rows_reviewed": 50
+    },
+    "arr_nov_2026": {
+      "url": "https://www.arr.club/rankings/2026/11",
+      "metric": "reported revenue and funding movements, not audited ARR",
+      "rows_reviewed": 247
+    },
+    "arr_oct_2026": {
+      "url": "https://www.arr.club/rankings/2026/10",
+      "metric": "reported revenue and funding movements, not audited ARR",
+      "rows_reviewed": 210
+    },
+    "arr_sep_2026": {
+      "url": "https://www.arr.club/rankings/2026/09",
+      "metric": "reported revenue and funding movements, not audited ARR",
+      "rows_reviewed": 146
+    }
+  }
+}

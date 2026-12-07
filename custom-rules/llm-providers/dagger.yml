@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Dagger Cloud Prefixed Token
+    id: kingfisher.dagger-cloud-token.prefixed
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (dag_[a-z0-9][a-z0-9-]{0,62}_[A-Za-z0-9_-]{32,64})
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: high
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 1
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [placeholder]
+    examples:
+      - 'DAGGER_CLOUD_TOKEN="dag_exampleorg_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'dagger.cloud_token = "dag_example-org_uTY8PLVkQ3Mc2UR7qHsqeGJbYvFz1aN5k8mR4tW2xY0"'
+      - 'dag_acme_uTY8PLVkQ3Mc2UR7qHsqeGJbYvFz1aN5k8mR4tW2xY0'
+    negative_examples:
+      - 'dag_daily_etl_pipeline_for_analytics_warehouse_production'
+      - 'dag_exampleorg_shorttoken123'
+      - 'dag_exampleorg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+      - 'example_dag_exampleorg_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+      - 'prefix-dag_exampleorg_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+      - 'dag_ExampleOrg_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+    references: &dagger_references
+      - https://docs.dagger.io/next/adopting/triggers/tekton/
+      - https://github.com/dagger/dagger/blob/221d0a272f912a78bbc52d5b5aba130ae9facddb/internal/cloud/auth/auth.go#L356-L370
+      - https://github.com/dagger/dagger/blob/221d0a272f912a78bbc52d5b5aba130ae9facddb/internal/cloud/auth/auth.go#L531-L546
+    validation: &dagger_validation
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^dag_[a-z0-9][a-z0-9-]{0,62}_[A-Za-z0-9_-]{32,64}$" ? (
+            let org = split(key, "_", 3)[1];
+            let r = http.post("https://api.dagger.cloud/query",
+              {"Authorization": "Basic " + base64.encode(bytes(key + ":")),
+               "Content-Type": "application/json", "Accept": "application/json"},
+              toJSON({"query": "query($name: String!) { org(name: $name) { id members { __typename } } }",
+                      "variables": {"name": org}}));
+            r.status == 200 && (type(r.json?.data?.org?.members) == "array" ||
+              (type(r.json?.errors) == "array" &&
+                any(r.json.errors, #?.message == "invalid API token type")))
+              ? {"result": "valid"}
+              : r.status == 401 && r.json?.message == "invalid API key"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "Dagger Cloud org-prefixed token required for validation"}
+
+  - name: Dagger Cloud Token
+    id: kingfisher.dagger-cloud-token
+    pattern: |-
+      (?xi)
+      \b
+      dagger
+      (?:.|[\n\r]){0,48}?
+      (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+      (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+      ["'\x60]? \]? [\t\x20]{0,16}
+      (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+      ["'\x60]?
+      (?-i:([A-Za-z0-9._~-]{24,128}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [dag_, your_api_key, your-api-key, replace_with, replace-with, example, placeholder]
+    examples:
+      - 'DAGGER_CLOUD_TOKEN="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'dagger: { cloudToken: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" }'
+    negative_examples:
+      - 'OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'DAGGER_CLOUD_TOKEN="your_api_key_here"'
+      - 'DAGGER_CLOUD_TOKEN="dag_exampleorg_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'cloud_token = "dag_exampleorg_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+    references: *dagger_references
+    validation: *dagger_validation

@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Trigger.dev Environment Secret Key
+    id: kingfisher.triggerdev-environment-secret
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (tr_(?:prod|dev|stg|prev(?:iew)?)_(?:sk_)?[A-Za-z0-9]{20,64})
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 1
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [your_key, your-key, example, placeholder]
+    examples:
+      - 'tr_prod_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+      - 'TRIGGER_SECRET_KEY="tr_preview_sk_qg8LuJB9fM2YCz76dESv3HwT5pKA"'
+    negative_examples:
+      - 'example_tr_prod_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+      - 'prefix-tr_prod_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+      - 'tr_prod_short'
+      - 'tr_prod_checkout_error_banner_v2_message'
+      - 'tr_pub_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+      - 'tr_pat_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+      - 'tr_previewing_sk_qg8LuJB9fM2YCz76dESv3HwT5pKA'
+    references:
+      - https://trigger.dev/docs/apikeys#preview-and-development-branches
+      - https://trigger.dev/docs/management/runs/list
+      - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/apps/webapp/app/routes/api.v1.runs.ts#L13-L50
+      - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/apps/webapp/app/services/apiAuth.server.ts#L588-L597
+      - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/LICENSE
+    depends_on_rule:
+      - rule_id: kingfisher.triggerdev-api-url
+        variable: API_URL
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          api_url: API_URL
+        expression: >-
+          let origin = trim(components["api_url"]?.secret ?? "");
+          let cloud = "https://api.trigger.dev";
+          let key = finding.secret;
+          origin in [cloud, cloud + "/", "\"" + cloud + "\"", "\"" + cloud + "/\"",
+            "'" + cloud + "'", "'" + cloud + "/'"] && key matches "^tr_(prod|dev|stg|prev(iew)?)_(sk_)?[A-Za-z0-9]{20,64}$" ? (
+            let r = http.get("https://api.trigger.dev/api/v1/runs?page%5Bsize%5D=1",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.data) == "array" && type(r.json?.pagination) == "map"
+              ? {"result": "valid"}
+              : r.status == 401 && r.json?.error == "Invalid API key" ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "Trigger.dev Cloud API URL and environment key required"}
+
+  - name: Trigger.dev Personal Access Token
+    id: kingfisher.triggerdev-personal-access-token
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (tr_pat_[0-9a-z]{40})
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: high
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [placeholder, example]
+    examples:
+      - 'TRIGGER_ACCESS_TOKEN=tr_pat_4k9m2p7r5t8w3x6y1z9a4b8c2d5e7f3g6h9j2k4m'
+    negative_examples:
+      - 'TRIGGER_ACCESS_TOKEN=tr_pat_placeholder'
+      - 'TRIGGER_ACCESS_TOKEN=tr_prod_fhZ85bX3a9QnHJmT3djG0WR5cDwU1vs2'
+      - 'prefix-tr_pat_4k9m2p7r5t8w3x6y1z9a4b8c2d5e7f3g6h9j2k4m'
+      - 'tr_pat_snake_case_identifier_with_underscores_12'
+    references:
+      - https://trigger.dev/changelog/preview-branches
+      - https://trigger.dev/docs/apikeys
+      - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/packages/cli-v3/src/apiClient.ts#L246-L265
+      - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/apps/webapp/app/routes/api.v2.whoami.ts#L11-L70
+      - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/LICENSE
+      - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/packages/cli-v3/LICENSE
+    depends_on_rule:
+      - rule_id: kingfisher.triggerdev-api-url
+        variable: API_URL
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          api_url: API_URL
+        expression: >-
+          let origin = trim(components["api_url"]?.secret ?? "");
+          let cloud = "https://api.trigger.dev";
+          let key = finding.secret;
+          origin in [cloud, cloud + "/", "\"" + cloud + "\"", "\"" + cloud + "/\"",
+            "'" + cloud + "'", "'" + cloud + "/'"] && key matches "^tr_pat_[0-9a-z]{40}$" ? (
+            let r = http.get("https://api.trigger.dev/api/v2/whoami",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.userId) == "string" && r.json.userId != "" &&
+              type(r.json?.email) == "string" && r.json.email != "" &&
+              r.json?.dashboardUrl in ["https://cloud.trigger.dev", "https://cloud.trigger.dev/"]
+              ? {"result": "valid"} : r.status == 401 && r.json?.error == "Invalid or Missing Access Token"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "Trigger.dev Cloud API URL and personal access token required"}
+
+  - name: Trigger.dev API URL
+    id: kingfisher.triggerdev-api-url
+    visible: false
+    confidence: medium
+    min_entropy: 0
+    pattern: |
+      (?xm)
+      ^ [\t\x20]{0,16} (?:export[\t\x20]{1,8})?
+      TRIGGER_API_URL [\t\x20]{0,16} = [\t\x20]{0,16} ([^\r\n]{1,256}) \r? $
+    examples:
+      - 'TRIGGER_API_URL=https://api.trigger.dev'
+      - 'export TRIGGER_API_URL="https://trigger.internal.example"'
+    negative_examples:
+      - 'OTHER_API_URL=https://api.trigger.dev'
+      - 'TRIGGER_API_URL='
+    references:
+      - https://trigger.dev/docs/manual-setup#self-hosted-instances
+      - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/docs/manual-setup.mdx#L68-L75

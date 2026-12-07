@@ -1,0 +1,58 @@
+provider	aliases	blast	leak	growth	precision	validation
+Modal	modal	5	5	5	4	3
+Daytona	daytona	5	5	4	5	5
+Baseten	baseten	5	5	4	5	5
+Blacksmith	blacksmith	5	4	4	3	4
+Vast.ai	vastai,vast	5	4	3	4	5
+Prime Intellect	primeintellect,primeapi	5	4	3	3	4
+E2B	e2b	5	5	4	4	3
+Browserbase	browserbase	5	5	4	4	5
+Browser Use	browseruse	4	5	4	3	3
+Fireworks AI	fireworks,fireworksai	4	5	4	4	5
+Cerebras	cerebras	4	5	4	5	5
+DeepSeek	deepseek	4	5	5	5	5
+MiniMax	minimax	4	5	5	5	5
+Moonshot AI	moonshot,kimi	4	5	4	5	5
+Composio	composio	5	5	4	5	5
+Nango	nango	5	5	3	3	2
+Pipedream	pipedream	5	5	3	3	2
+n8n	n8n	5	5	5	3	3
+Mem0	mem0	4	5	4	5	5
+LiteLLM	litellm	5	5	4	3	2
+Portkey	portkey	5	5	3	4	2
+Helicone	helicone	4	5	3	4	2
+Firecrawl	firecrawl	4	5	4	4	3
+Exa	exa,exaai	4	5	4	4	5
+Convex	convex	5	5	4	5	4
+Chroma	chroma,chromadb	5	5	3	3	5
+Neon	neon	5	5	4	4	5
+Turso	turso	5	5	3	4	4
+Tinybird	tinybird	5	5	3	4	2
+Qdrant	qdrant	5	5	3	3	3
+Weaviate	weaviate	5	5	3	3	3
+Hex	hexapi,hexworkspace,hexpersonal	5	4	3	5	3
+Inngest	inngest	5	5	4	5	2
+Trigger.dev	triggerdev	5	5	4	5	5
+Temporal	temporal	5	4	4	5	5
+Railway	railway	5	5	4	4	3
+Dagger	dagger	4	4	3	3	2
+Chainguard	chainguard	5	4	4	4	2
+Infisical	infisical	5	5	3	5	2
+Amp	amp,ampcode,sourcegraphamp	5	5	4	5	2
+CodeRabbit	coderabbit	4	4	4	4	2
+Lovable	lovable	5	5	5	5	5
+Bolt.new	boltnew,stackblitz	4	4	4	2	1
+Replit	replit	5	4	5	3	2
+Attio	attio	5	5	4	3	5
+Glean	glean	5	4	4	3	2
+Hightouch	hightouch	5	4	4	3	5
+Gumloop	gumloop	5	4	4	3	4
+LiveKit	livekit	5	5	4	3	3
+Alchemy	alchemy	4	5	4	4	5
+Sentry	sentry	5	5	4	5	5
+Greptile	greptile	5	5	4	5	3
+ElevenLabs	elevenlabs	4	5	5	5	5
+Deepgram	deepgram	4	5	4	4	5
+AssemblyAI	assemblyai	4	5	4	4	5
+PlanetScale OAuth	planetscaleoauth	5	5	3	5	5
+Linear client secrets	linearclientsecret	5	4	5	5	1

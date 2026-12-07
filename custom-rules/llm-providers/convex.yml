@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Convex Cloud Deploy or Project Key
+    id: kingfisher.convex-deploy-key
+    confidence: high
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_.:-]) (
+        (?: (?:dev|prod):[a-z0-9][a-z0-9-]{1,62} | project:[a-z0-9][a-z0-9-]{0,62}:[a-z0-9][a-z0-9-]{0,62} )
+        \| eyJ[A-Za-z0-9_+/-]{24,1024}={0,2}
+      ) (?: [\s"',;)\]}] | \z )
+    min_entropy: 3.5
+    examples:
+      - 'CONVEX_DEPLOY_KEY="prod:fictional-barn-493|eyJ2IjoxLCJkIjoiTGJhNjdTQzZYN2hBbmlLcjZiIiwicyI6IlFRa0hLbUJac1UifQ=="'
+      - 'CONVEX_DEPLOYMENT_TOKEN="dev:fictional-harbor-701|eyJ2IjoxLCJkIjoiVk1ad0xQOHNtdXVlSllWUnMiLCJzIjoibXE2aFY1R2xZMU5NVSJ9"'
+      - 'project:fictional-team:fictional-project|eyJ2IjoxLCJkIjoiUVB1RUNLZnRJbXhyWE1ZN3giLCJzIjoiYzJ5TFJ0cEFaRWRuVjJ3In0='
+    negative_examples:
+      - 'CONVEX_DEPLOYMENT=prod:fictional-barn-493'
+      - 'CONVEX_DEPLOY_KEY=prod:fictional-barn-493|eyJ2'
+      - 'prefix-prod:fictional-barn-493|eyJ2IjoxLCJkIjoiTGJhNjdTQzZYN2hBbmlLcjZiIiwicyI6IlFRa0hLbUJac1UifQ=='
+      - 'CONVEX_DEPLOY_KEY=proj:fictional-team:fictional-project|eyJ2IjoxLCJkIjoiUVB1RUNLZnRJbXhyWE1ZN3giLCJzIjoiYzJ5TFJ0cEFaRWRuVjJ3In0='
+      - 'CONVEX_DEPLOY_KEY=preview:fictional-team:fictional-project|eyJ2IjoxLCJkIjoiUVB1RUNLZnRJbXhyWE1ZN3giLCJzIjoiYzJ5TFJ0cEFaRWRuVjJ3In0='
+    references:
+      - https://docs.convex.dev/cli/deploy-key-types
+      - https://github.com/get-convex/convex-js/blob/843e4f0fb57c4064392f3b7415c7b67100708b0c/src/cli/lib/api.ts#L985-L1017
+      - https://github.com/get-convex/convex-js/blob/843e4f0fb57c4064392f3b7415c7b67100708b0c/src/cli/lib/deploymentSelection.ts#L205-L220
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^((dev|prod):[a-z0-9][a-z0-9-]{1,62}|project:[a-z0-9][a-z0-9-]{0,62}:[a-z0-9][a-z0-9-]{0,62})[|]eyJ[A-Za-z0-9_+/-]{24,1024}={0,2}$" ? (
+            let r = http.post("https://api.convex.dev/api/deployment/team_and_project_for_key",
+              {"Authorization": "Bearer " + key, "Content-Type": "application/json"}, toJSON({"deployKey": key}));
+            r.status == 200 && type(r.json?.team) == "string" && len(r.json.team) > 0 &&
+              type(r.json?.project) == "string" && len(r.json.project) > 0 ? {"result": "valid"} :
+              r.status == 401 && r.json?.code == "AuthenticationFailed" && r.json?.message == "Invalid Convex deploy key"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "invalid Convex cloud deploy key format"}
+
+  - name: Convex Preview Deploy Key
+    id: kingfisher.convex-preview-deploy-key
+    confidence: high
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_.:-]) ( preview:[a-z0-9][a-z0-9-]{0,62}(?::[a-z0-9][a-z0-9-]{0,62})?
+        \| eyJ[A-Za-z0-9_+/-]{24,1024}={0,2}
+      ) (?: [\s"',;)\]}] | \z )
+    min_entropy: 3.5
+    examples:
+      - 'CONVEX_DEPLOY_KEY="preview:fictional-team:fictional-project|eyJ2IjoxLCJkIjoiUUh0OXYzNXhpdGJiYVpJcSIsInMiOiJqcW1vcVM4ZXR4In0="'
+      - 'preview:fictional-otter-614|eyJ2IjoxLCJkIjoiUWZQYUxrdWlxS1JGQXd5cyIsInMiOiJWUHZQTnhNQkNBMkZPUTcifQ=='
+    negative_examples:
+      - 'CONVEX_DEPLOYMENT=preview:fictional-otter-614'
+      - 'CONVEX_DEPLOY_KEY=preview:fictional-team:fictional-project|<preview-key>'
+    references:
+      - https://docs.convex.dev/cli/deploy-key-types
+      - https://github.com/get-convex/convex-js/blob/843e4f0fb57c4064392f3b7415c7b67100708b0c/src/cli/lib/deployment.ts#L202-L213
+
+  - name: Convex CLI Access Token
+    id: kingfisher.convex-cli-access-token
+    confidence: medium
+    pattern: |
+      (?xi)
+      \b
+      convex
+      (?:.|[\n\r]){0,48}?
+      (?:access|personal|override|api|auth(?:orization)?|management)[._-]?
+      (?:token|key|secret)
+      (?:.|[\n\r]){0,24}?
+      [^A-Za-z0-9_/+|-]
+      (?-i:(eyJ[A-Za-z0-9_+/-]{24,1024}={0,2}))
+      (?:[^A-Za-z0-9_/+=-]|\z)
+    min_entropy: 3.5
+    examples:
+      - 'CONVEX_OVERRIDE_ACCESS_TOKEN="eyJ2IjoxLCJkIjoiTGJhNjdTQzZYN2hBbmlLcjZiIiwicyI6IlFRa0hLbUJac1UifQ=="'
+      - 'convex: { accessToken: "eyJ2IjoxLCJkIjoiTGJhNjdTQzZYN2hBbmlLcjZiIiwicyI6IlFRa0hLbUJac1UifQ==" }'
+    negative_examples:
+      - 'ACCESS_TOKEN="eyJ2IjoxLCJkIjoiTGJhNjdTQzZYN2hBbmlLcjZiIiwicyI6IlFRa0hLbUJac1UifQ=="'
+      - 'CONVEX_DEPLOY_KEY="prod:fictional-barn-493|eyJ2IjoxLCJkIjoiTGJhNjdTQzZYN2hBbmlLcjZiIiwicyI6IlFRa0hLbUJac1UifQ=="'
+      - 'CONVEX_OVERRIDE_ACCESS_TOKEN="${CONVEX_OVERRIDE_ACCESS_TOKEN}"'
+      - 'CONVEX_OVERRIDE_ACCESS_TOKEN="eyJ2xxxx"'
+    references:
+      - https://github.com/get-convex/convex-js/blob/843e4f0fb57c4064392f3b7415c7b67100708b0c/src/cli/lib/deploymentSelection.ts#L194-L204
+      - https://docs.convex.dev/management-api/list-personal-access-tokens
+      - https://docs.convex.dev/management-api/delete-personal-access-token
+      - https://github.com/get-convex/convex-backend/blob/2a87e186a81cad875f078e518c8313cac31df8ee/npm-packages/@convex-dev/platform/src/generatedManagementApi.ts#L573-L606
+      - https://github.com/get-convex/convex-backend/blob/2a87e186a81cad875f078e518c8313cac31df8ee/npm-packages/@convex-dev/platform/src/generatedManagementApi.ts#L613-L632
+      - https://github.com/get-convex/convex-backend/blob/2a87e186a81cad875f078e518c8313cac31df8ee/npm-packages/@convex-dev/platform/package.json#L29
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^eyJ[A-Za-z0-9_+/-]{24,1024}={0,2}$" ? (
+            let r = http.get("https://api.convex.dev/v1/list_personal_access_tokens?limit=1",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.items) == "array" && type(r.json?.pagination) == "map"
+              ? {"result": "valid"} : r.status == 401 && r.json?.code == "AccessTokenInvalid"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "invalid Convex access token format"}
+    revocation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^eyJ[A-Za-z0-9_+/-]{24,1024}={0,2}$" ? (
+            let r = http.post("https://api.convex.dev/v1/delete_personal_access_token",
+              {"Authorization": "Bearer " + key, "Content-Type": "application/json"}, toJSON({"id": key}));
+            r.status == 200 ? {"result": "revoked"} : revoke.unknown(r)
+          ) : {"result": "unknown", "reason": "invalid Convex access token format"}

@@ -78,7 +78,7 @@ For repository layout and project-specific guidance, see:
 
 ### JavaScript/TypeScript SDK Development
 
-This checkout prepares the stable **1.1.0** release of the
+This checkout prepares the stable **1.1.1** release of the
 `kingfisher-secret-scanner` npm SDK.
 Its version is independent of the CLI, Python SDK, and Rust crates. Use the
 checkout instructions below for SDK development.
@@ -123,13 +123,14 @@ make check-notices
 The generator derives the **exact locked third-party crate/version union** across
 **all workspace members, features and targets**, including normal/build dependencies
 and proc macros (also optional allocators and tools). Dev-only dependencies and
-first-party crates are excluded; stale Cargo entries are removed. Independent
-non-Cargo notices for the project, rule sources and Vectorscan are preserved, and
-the SDK's packaged notices are synchronized. Identical license/evidence texts are
-stored once using standard YAML anchors and aliases, preserving every original
-text and copyright notice offline. Do not replace required notices with URLs.
-These are distribution files, not imported JavaScript or embedded executable data;
-normal JS bundlers do not include them, although whole-directory deployment copies do.
+first-party crates are excluded. The root inventory is kept for auditing. The
+same command also generates separate notices for the release CLI, Python SDK and
+native npm packages from their locked dependency graphs. Each release notice
+prints identical license text once and lists the applicable crate versions above
+it. Distinct copyright text and incorporated material, including the rule
+catalog and Vectorscan, are preserved. The JavaScript-only npm package carries
+its project license and notice; the platform packages carry native attribution.
+The CLI PyPI wheels inherit the same license files as the binary archives.
 
 From `javascript/`, `npm run check:notices` provides the same read-only check. Missing,
 stale or incomplete license texts (including `NOT FOUND` placeholders) fail closed;
@@ -208,7 +209,7 @@ explain why.
 - After changing `docs-site/` sources, rebuild the site when practical:
 
 ```bash
-docs-site/.venv/bin/mkdocs build -f docs-site/mkdocs.yml
+uv run docs-site/scripts/mkdocs.py build
 ```
 
 ## Pull Request Checklist

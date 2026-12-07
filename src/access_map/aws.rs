@@ -9,23 +9,12 @@ use aws_credential_types::{
     Credentials,
     provider::{ProvideCredentials, SharedCredentialsProvider},
 };
-use aws_sdk_bedrock::Client as BedrockClient;
-use aws_sdk_dynamodb::Client as DynamoClient;
-use aws_sdk_ec2::Client as Ec2Client;
-use aws_sdk_ecr::Client as EcrClient;
 use aws_sdk_iam::{
     Client as IamClient,
     error::{ProvideErrorMetadata, SdkError},
     types::Role as IamRole,
 };
-use aws_sdk_kms::Client as KmsClient;
-use aws_sdk_lambda::Client as LambdaClient;
-use aws_sdk_rds::Client as RdsClient;
 use aws_sdk_s3::Client as S3Client;
-use aws_sdk_secretsmanager::Client as SecretsManagerClient;
-use aws_sdk_sns::Client as SnsClient;
-use aws_sdk_sqs::Client as SqsClient;
-use aws_sdk_ssm::Client as SsmClient;
 use aws_sdk_sts::Client as StsClient;
 use aws_smithy_types::{date_time::Format, retry::RetryConfig};
 use percent_encoding::percent_decode_str;
@@ -41,6 +30,17 @@ use super::{
     ResourceExposure, RoleBinding, RoleImpact, Severity, build_default_account_resource,
     build_recommendations,
 };
+
+mod bedrock;
+mod ec2;
+mod inventory;
+mod json_inventory;
+mod lambda;
+mod rds;
+mod sns;
+mod ssm;
+
+use bedrock::Client as BedrockClient;
 
 const MAX_DISCOVERED_ROLES: usize = 2_000;
 const MAX_AUTHORIZATION_PATHS: usize = 256;
@@ -2508,6 +2508,53 @@ fn record_inventory_probe(
     });
 }
 
+async fn collect_inventory_pages<Page: std::fmt::Debug + Send + Sync + 'static>(
+    config: &SdkConfig,
+    account_id: Option<&str>,
+    operation: inventory::Operation<Page>,
+    evidence: &mut AuthorizationEvidence,
+    risk_notes: &mut Vec<String>,
+    mut collect_page: impl FnMut(Page) -> Option<String>,
+) {
+    let service = operation.signing_name;
+    let method = format!("{service}.{}", operation.action);
+    let client = inventory::Client::new(config, operation);
+    let mut next_token = None;
+    for page in 1..=MAX_INVENTORY_PAGES {
+        match client.send(next_token.clone()).await {
+            Ok(result) => {
+                record_inventory_probe(evidence, service, &method, config, account_id, page, None);
+                let token = collect_page(result);
+                if token.as_deref().is_none_or(str::is_empty) || token == next_token {
+                    break;
+                }
+                if page == MAX_INVENTORY_PAGES {
+                    let region = config.region().map(|region| region.as_ref()).unwrap_or("global");
+                    evidence.limitations.push(format!(
+                        "{method} inventory in {region} stopped at {MAX_INVENTORY_PAGES} pages; additional resources may exist."
+                    ));
+                    break;
+                }
+                next_token = token;
+            }
+            Err(error) => {
+                let message = iam_error_message(&error);
+                record_inventory_probe(
+                    evidence,
+                    service,
+                    &method,
+                    config,
+                    account_id,
+                    page,
+                    Some(&message),
+                );
+                record_enumeration_error(service, &error, risk_notes);
+                break;
+            }
+        }
+    }
+}
+
 async fn enumerate_resources(
     config: &SdkConfig,
     permissions: &PermissionSummary,
@@ -2587,71 +2634,28 @@ async fn enumerate_resources(
     }
 
     if no_permissions || can_read(permissions, "ec2.") {
-        let ec2 = Ec2Client::new(config);
-        let mut pages = ec2.describe_instances().into_paginator().send();
-        let mut page_count = 0;
-        loop {
-            if page_count >= MAX_INVENTORY_PAGES {
-                evidence.limitations.push(format!(
-                    "ec2.DescribeInstances inventory in {} stopped at {MAX_INVENTORY_PAGES} pages; additional resources may exist.",
-                    config.region().map(|region| region.as_ref()).unwrap_or("global")
-                ));
-                break;
-            }
-            match pages.try_next().await {
-                Ok(Some(resp)) => {
-                    page_count += 1;
-                    record_inventory_probe(
-                        evidence,
-                        "ec2",
-                        "ec2.DescribeInstances",
-                        config,
-                        account_id,
-                        page_count,
-                        None,
-                    );
-                    let region = config
-                        .region()
-                        .map(|r| r.as_ref().to_string())
-                        .unwrap_or_else(|| "unknown-region".into());
-                    let account = account_id.unwrap_or("unknown-account");
-
-                    for reservation in resp.reservations() {
-                        for instance in reservation.instances() {
-                            if let Some(id) = instance.instance_id() {
-                                resources.push(ResourceExposure {
-                                    resource_type: "ec2_instance".into(),
-                                    name: format!(
-                                        "arn:{partition}:ec2:{}:{}:instance/{}",
-                                        region, account, id
-                                    ),
-                                    permissions: permissions_for_prefix(permissions, "ec2."),
-                                    risk: "medium".into(),
-                                    reason: "EC2 instance readable by the identity".into(),
-                                });
-                            }
-                        }
-                    }
-                    if resp.next_token().is_none_or(str::is_empty) {
-                        break;
-                    }
+        collect_inventory_pages(
+            config,
+            account_id,
+            ec2::DESCRIBE_INSTANCES,
+            evidence,
+            risk_notes,
+            |page| {
+                let region = config.region().map(|r| r.as_ref()).unwrap_or("unknown-region");
+                let account = account_id.unwrap_or("unknown-account");
+                for id in page.instance_ids {
+                    resources.push(ResourceExposure {
+                        resource_type: "ec2_instance".into(),
+                        name: format!("arn:{partition}:ec2:{region}:{account}:instance/{id}"),
+                        permissions: permissions_for_prefix(permissions, "ec2."),
+                        risk: "medium".into(),
+                        reason: "EC2 instance readable by the identity".into(),
+                    });
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    record_inventory_probe(
-                        evidence,
-                        "ec2",
-                        "ec2.DescribeInstances",
-                        config,
-                        account_id,
-                        page_count + 1,
-                        Some(iam_error_message(&err).as_str()),
-                    );
-                    record_enumeration_error("ec2", &err, risk_notes);
-                    break;
-                }
-            }
-        }
+                page.next_token
+            },
+        )
+        .await;
     }
 
     if include_global && (no_permissions || can_read(permissions, "iam.")) {
@@ -2668,256 +2672,121 @@ async fn enumerate_resources(
     }
 
     if no_permissions || can_read(permissions, "lambda.") {
-        let lambda = LambdaClient::new(config);
-        let mut pages = lambda.list_functions().into_paginator().send();
-        let mut page_count = 0;
-        loop {
-            if page_count >= MAX_INVENTORY_PAGES {
-                evidence.limitations.push(format!(
-                    "lambda.ListFunctions inventory in {} stopped at {MAX_INVENTORY_PAGES} pages; additional resources may exist.",
-                    config.region().map(|region| region.as_ref()).unwrap_or("global")
-                ));
-                break;
-            }
-            match pages.try_next().await {
-                Ok(Some(resp)) => {
-                    page_count += 1;
-                    record_inventory_probe(
-                        evidence,
-                        "lambda",
-                        "lambda.ListFunctions",
-                        config,
-                        account_id,
-                        page_count,
-                        None,
-                    );
-                    for function in resp.functions() {
-                        if let Some(arn) = function.function_arn() {
-                            resources.push(ResourceExposure {
-                                resource_type: "lambda_function".into(),
-                                name: arn.to_string(),
-                                permissions: permissions_for_prefix(permissions, "lambda."),
-                                risk: "medium".into(),
-                                reason: "Lambda visible; may imply code execution pathways".into(),
-                            });
-                        }
-                    }
-                    if resp.next_marker().is_none_or(str::is_empty) {
-                        break;
-                    }
+        collect_inventory_pages(
+            config,
+            account_id,
+            lambda::LIST_FUNCTIONS,
+            evidence,
+            risk_notes,
+            |page| {
+                for arn in page.function_arns {
+                    resources.push(ResourceExposure {
+                        resource_type: "lambda_function".into(),
+                        name: arn,
+                        permissions: permissions_for_prefix(permissions, "lambda."),
+                        risk: "medium".into(),
+                        reason: "Lambda visible; may imply code execution pathways".into(),
+                    });
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    record_inventory_probe(
-                        evidence,
-                        "lambda",
-                        "lambda.ListFunctions",
-                        config,
-                        account_id,
-                        page_count + 1,
-                        Some(iam_error_message(&err).as_str()),
-                    );
-                    record_enumeration_error("lambda", &err, risk_notes);
-                    break;
-                }
-            }
-        }
+                page.next_token
+            },
+        )
+        .await;
     }
 
     if no_permissions || can_read(permissions, "dynamodb.") {
-        let dynamo = DynamoClient::new(config);
-        let mut pages = dynamo.list_tables().into_paginator().send();
-        let mut page_count = 0;
-        loop {
-            if page_count >= MAX_INVENTORY_PAGES {
-                evidence.limitations.push(format!(
-                    "dynamodb.ListTables inventory in {} stopped at {MAX_INVENTORY_PAGES} pages; additional resources may exist.",
-                    config.region().map(|region| region.as_ref()).unwrap_or("global")
-                ));
-                break;
-            }
-            match pages.try_next().await {
-                Ok(Some(resp)) => {
-                    page_count += 1;
-                    record_inventory_probe(
-                        evidence,
-                        "dynamodb",
-                        "dynamodb.ListTables",
-                        config,
-                        account_id,
-                        page_count,
-                        None,
-                    );
-                    for table in resp.table_names() {
-                        resources.push(ResourceExposure {
-                            resource_type: "dynamodb_table".into(),
-                            name: aws_resource_arn(
-                                config,
-                                partition,
-                                account_id,
-                                "dynamodb",
-                                &format!("table/{table}"),
-                            )
-                            .unwrap_or_else(|| table.to_string()),
-                            permissions: permissions_for_prefix(permissions, "dynamodb."),
-                            risk: "medium".into(),
-                            reason: "DynamoDB table visible to the identity".into(),
-                        });
-                    }
-                    if resp.last_evaluated_table_name().is_none_or(str::is_empty) {
-                        break;
-                    }
+        collect_inventory_pages(
+            config,
+            account_id,
+            json_inventory::LIST_TABLES,
+            evidence,
+            risk_notes,
+            |page| {
+                for table in page.items {
+                    resources.push(ResourceExposure {
+                        resource_type: "dynamodb_table".into(),
+                        name: aws_resource_arn(
+                            config,
+                            partition,
+                            account_id,
+                            "dynamodb",
+                            &format!("table/{table}"),
+                        )
+                        .unwrap_or(table),
+                        permissions: permissions_for_prefix(permissions, "dynamodb."),
+                        risk: "medium".into(),
+                        reason: "DynamoDB table visible to the identity".into(),
+                    });
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    record_inventory_probe(
-                        evidence,
-                        "dynamodb",
-                        "dynamodb.ListTables",
-                        config,
-                        account_id,
-                        page_count + 1,
-                        Some(iam_error_message(&err).as_str()),
-                    );
-                    record_enumeration_error("dynamodb", &err, risk_notes);
-                    break;
-                }
-            }
-        }
+                page.next_token
+            },
+        )
+        .await;
     }
 
     if no_permissions || can_read(permissions, "kms.") {
-        let kms = KmsClient::new(config);
-        let mut pages = kms.list_keys().into_paginator().send();
-        let mut page_count = 0;
-        loop {
-            if page_count >= MAX_INVENTORY_PAGES {
-                evidence.limitations.push(format!(
-                    "kms.ListKeys inventory in {} stopped at {MAX_INVENTORY_PAGES} pages; additional resources may exist.",
-                    config.region().map(|region| region.as_ref()).unwrap_or("global")
-                ));
-                break;
-            }
-            match pages.try_next().await {
-                Ok(Some(resp)) => {
-                    page_count += 1;
-                    record_inventory_probe(
-                        evidence,
-                        "kms",
-                        "kms.ListKeys",
-                        config,
-                        account_id,
-                        page_count,
-                        None,
-                    );
-                    for key in resp.keys() {
-                        if let Some(id) = key.key_id() {
-                            let arn = key
-                                .key_arn()
-                                .map(ToString::to_string)
-                                .or_else(|| {
-                                    aws_resource_arn(
-                                        config,
-                                        partition,
-                                        account_id,
-                                        "kms",
-                                        &format!("key/{id}"),
-                                    )
-                                })
-                                .unwrap_or_else(|| id.to_string());
+        collect_inventory_pages(
+            config,
+            account_id,
+            json_inventory::LIST_KEYS,
+            evidence,
+            risk_notes,
+            |page| {
+                for key in page.items {
+                    let id = key.id;
+                    let arn = key
+                        .arn
+                        .or_else(|| {
+                            aws_resource_arn(
+                                config,
+                                partition,
+                                account_id,
+                                "kms",
+                                &format!("key/{id}"),
+                            )
+                        })
+                        .unwrap_or(id);
 
-                            resources.push(ResourceExposure {
-                                resource_type: "kms_key".into(),
-                                name: arn,
-                                permissions: permissions_for_prefix(permissions, "kms."),
-                                risk: "high".into(),
-                                reason:
-                                    "Identity can view KMS keys; possible cryptographic privilege paths"
-                                        .into(),
-                            });
-                        }
-                    }
-                    if resp.next_marker().is_none_or(str::is_empty) {
-                        break;
-                    }
+                    resources.push(ResourceExposure {
+                        resource_type: "kms_key".into(),
+                        name: arn,
+                        permissions: permissions_for_prefix(permissions, "kms."),
+                        risk: "high".into(),
+                        reason:
+                            "Identity can view KMS keys; possible cryptographic privilege paths"
+                                .into(),
+                    });
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    record_inventory_probe(
-                        evidence,
-                        "kms",
-                        "kms.ListKeys",
-                        config,
-                        account_id,
-                        page_count + 1,
-                        Some(iam_error_message(&err).as_str()),
-                    );
-                    record_enumeration_error("kms", &err, risk_notes);
-                    break;
-                }
-            }
-        }
+                page.next_token
+            },
+        )
+        .await;
     }
 
     if no_permissions || can_read(permissions, "secretsmanager.") {
-        let sm = SecretsManagerClient::new(config);
-        let mut pages = sm.list_secrets().into_paginator().send();
-        let mut page_count = 0;
-        loop {
-            if page_count >= MAX_INVENTORY_PAGES {
-                evidence.limitations.push(format!(
-                    "secretsmanager.ListSecrets inventory in {} stopped at {MAX_INVENTORY_PAGES} pages; additional resources may exist.",
-                    config.region().map(|region| region.as_ref()).unwrap_or("global")
-                ));
-                break;
-            }
-            match pages.try_next().await {
-                Ok(Some(resp)) => {
-                    page_count += 1;
-                    record_inventory_probe(
-                        evidence,
-                        "secretsmanager",
-                        "secretsmanager.ListSecrets",
-                        config,
-                        account_id,
-                        page_count,
-                        None,
-                    );
-                    for secret in resp.secret_list() {
-                        if let Some(arn) = secret.arn() {
-                            resources.push(ResourceExposure {
-                                resource_type: "secret".into(),
-                                name: arn.to_string(),
-                                permissions: permissions_for_prefix(permissions, "secretsmanager."),
-                                risk: "high".into(),
-                                reason: "Secret visible to the identity".into(),
-                            });
-                        }
-                    }
-                    if resp.next_token().is_none_or(str::is_empty) {
-                        break;
-                    }
+        collect_inventory_pages(
+            config,
+            account_id,
+            json_inventory::LIST_SECRETS,
+            evidence,
+            risk_notes,
+            |page| {
+                for arn in page.items {
+                    resources.push(ResourceExposure {
+                        resource_type: "secret".into(),
+                        name: arn,
+                        permissions: permissions_for_prefix(permissions, "secretsmanager."),
+                        risk: "high".into(),
+                        reason: "Secret visible to the identity".into(),
+                    });
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    record_inventory_probe(
-                        evidence,
-                        "secretsmanager",
-                        "secretsmanager.ListSecrets",
-                        config,
-                        account_id,
-                        page_count + 1,
-                        Some(iam_error_message(&err).as_str()),
-                    );
-                    record_enumeration_error("secretsmanager", &err, risk_notes);
-                    break;
-                }
-            }
-        }
+                page.next_token
+            },
+        )
+        .await;
     }
 
     if no_permissions || can_read(permissions, "sqs.") {
-        let sqs = SqsClient::new(config);
         let can_send = permissions
             .admin
             .iter()
@@ -2930,66 +2799,34 @@ async fn enumerate_resources(
                     || perm.starts_with("sqs.deletequeue")
                     || perm.starts_with("sqs.createqueue")
             });
-        let mut pages = sqs.list_queues().into_paginator().send();
-        let mut page_count = 0;
-        loop {
-            if page_count >= MAX_INVENTORY_PAGES {
-                evidence.limitations.push(format!(
-                    "sqs.ListQueues inventory in {} stopped at {MAX_INVENTORY_PAGES} pages; additional resources may exist.",
-                    config.region().map(|region| region.as_ref()).unwrap_or("global")
-                ));
-                break;
-            }
-            match pages.try_next().await {
-                Ok(Some(resp)) => {
-                    page_count += 1;
-                    record_inventory_probe(
-                        evidence,
-                        "sqs",
-                        "sqs.ListQueues",
-                        config,
-                        account_id,
-                        page_count,
-                        None,
-                    );
-                    for queue_url in resp.queue_urls() {
-                        resources.push(ResourceExposure {
-                            resource_type: "sqs_queue".into(),
-                            name: queue_url.to_string(),
-                            permissions: permissions_for_prefix(permissions, "sqs."),
-                            risk: if can_send { "high".into() } else { "medium".into() },
-                            reason: if can_send {
-                                "SQS queue visible and queue messages may be writable or destructive"
-                                    .into()
-                            } else {
-                                "SQS queue visible to the identity".into()
-                            },
-                        });
-                    }
-                    if resp.next_token().is_none_or(str::is_empty) {
-                        break;
-                    }
+        collect_inventory_pages(
+            config,
+            account_id,
+            json_inventory::LIST_QUEUES,
+            evidence,
+            risk_notes,
+            |page| {
+                for queue_url in page.items {
+                    resources.push(ResourceExposure {
+                        resource_type: "sqs_queue".into(),
+                        name: queue_url,
+                        permissions: permissions_for_prefix(permissions, "sqs."),
+                        risk: if can_send { "high".into() } else { "medium".into() },
+                        reason: if can_send {
+                            "SQS queue visible and queue messages may be writable or destructive"
+                                .into()
+                        } else {
+                            "SQS queue visible to the identity".into()
+                        },
+                    });
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    record_inventory_probe(
-                        evidence,
-                        "sqs",
-                        "sqs.ListQueues",
-                        config,
-                        account_id,
-                        page_count + 1,
-                        Some(iam_error_message(&err).as_str()),
-                    );
-                    record_enumeration_error("sqs", &err, risk_notes);
-                    break;
-                }
-            }
-        }
+                page.next_token
+            },
+        )
+        .await;
     }
 
     if no_permissions || can_read(permissions, "sns.") {
-        let sns = SnsClient::new(config);
         let can_publish = permissions
             .admin
             .iter()
@@ -3002,68 +2839,34 @@ async fn enumerate_resources(
                     || perm.starts_with("sns.deletetopic")
                     || perm.starts_with("sns.settopicattributes")
             });
-        let mut pages = sns.list_topics().into_paginator().send();
-        let mut page_count = 0;
-        loop {
-            if page_count >= MAX_INVENTORY_PAGES {
-                evidence.limitations.push(format!(
-                    "sns.ListTopics inventory in {} stopped at {MAX_INVENTORY_PAGES} pages; additional resources may exist.",
-                    config.region().map(|region| region.as_ref()).unwrap_or("global")
-                ));
-                break;
-            }
-            match pages.try_next().await {
-                Ok(Some(resp)) => {
-                    page_count += 1;
-                    record_inventory_probe(
-                        evidence,
-                        "sns",
-                        "sns.ListTopics",
-                        config,
-                        account_id,
-                        page_count,
-                        None,
-                    );
-                    for topic in resp.topics() {
-                        if let Some(arn) = topic.topic_arn() {
-                            resources.push(ResourceExposure {
-                                resource_type: "sns_topic".into(),
-                                name: arn.to_string(),
-                                permissions: permissions_for_prefix(permissions, "sns."),
-                                risk: if can_publish { "high".into() } else { "medium".into() },
-                                reason: if can_publish {
-                                    "SNS topic visible and publish or topic-management actions appear available"
-                                        .into()
-                                } else {
-                                    "SNS topic visible to the identity".into()
-                                },
-                            });
-                        }
-                    }
-                    if resp.next_token().is_none_or(str::is_empty) {
-                        break;
-                    }
+        collect_inventory_pages(
+            config,
+            account_id,
+            sns::LIST_TOPICS,
+            evidence,
+            risk_notes,
+            |page| {
+                for arn in page.topic_arns {
+                    resources.push(ResourceExposure {
+                        resource_type: "sns_topic".into(),
+                        name: arn,
+                        permissions: permissions_for_prefix(permissions, "sns."),
+                        risk: if can_publish { "high".into() } else { "medium".into() },
+                        reason: if can_publish {
+                            "SNS topic visible and publish or topic-management actions appear available"
+                                .into()
+                        } else {
+                            "SNS topic visible to the identity".into()
+                        },
+                    });
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    record_inventory_probe(
-                        evidence,
-                        "sns",
-                        "sns.ListTopics",
-                        config,
-                        account_id,
-                        page_count + 1,
-                        Some(iam_error_message(&err).as_str()),
-                    );
-                    record_enumeration_error("sns", &err, risk_notes);
-                    break;
-                }
-            }
-        }
+                page.next_token
+            },
+        )
+        .await;
     }
 
     if no_permissions || can_read(permissions, "rds.") {
-        let rds = RdsClient::new(config);
         let can_modify = permissions
             .admin
             .iter()
@@ -3076,73 +2879,34 @@ async fn enumerate_resources(
                     || perm.starts_with("rds.deletedbinstance")
                     || perm.starts_with("rds.restoredbinstance")
             });
-        let mut pages = rds.describe_db_instances().into_paginator().send();
-        let mut page_count = 0;
-        loop {
-            if page_count >= MAX_INVENTORY_PAGES {
-                evidence.limitations.push(format!(
-                    "rds.DescribeDBInstances inventory in {} stopped at {MAX_INVENTORY_PAGES} pages; additional resources may exist.",
-                    config.region().map(|region| region.as_ref()).unwrap_or("global")
-                ));
-                break;
-            }
-            match pages.try_next().await {
-                Ok(Some(resp)) => {
-                    page_count += 1;
-                    record_inventory_probe(
-                        evidence,
-                        "rds",
-                        "rds.DescribeDBInstances",
-                        config,
-                        account_id,
-                        page_count,
-                        None,
-                    );
-                    for db in resp.db_instances() {
-                        let name = db
-                            .db_instance_arn()
-                            .map(ToString::to_string)
-                            .or_else(|| db.db_instance_identifier().map(ToString::to_string));
-
-                        if let Some(name) = name {
-                            resources.push(ResourceExposure {
-                                resource_type: "rds_instance".into(),
-                                name,
-                                permissions: permissions_for_prefix(permissions, "rds."),
-                                risk: if can_modify { "high".into() } else { "medium".into() },
-                                reason: if can_modify {
-                                    "RDS instance visible and instance lifecycle changes appear possible"
-                                        .into()
-                                } else {
-                                    "RDS instance visible to the identity".into()
-                                },
-                            });
-                        }
-                    }
-                    if resp.marker().is_none_or(str::is_empty) {
-                        break;
-                    }
+        collect_inventory_pages(
+            config,
+            account_id,
+            rds::DESCRIBE_DB_INSTANCES,
+            evidence,
+            risk_notes,
+            |page| {
+                for name in page.instance_names {
+                    resources.push(ResourceExposure {
+                        resource_type: "rds_instance".into(),
+                        name,
+                        permissions: permissions_for_prefix(permissions, "rds."),
+                        risk: if can_modify { "high".into() } else { "medium".into() },
+                        reason: if can_modify {
+                            "RDS instance visible and instance lifecycle changes appear possible"
+                                .into()
+                        } else {
+                            "RDS instance visible to the identity".into()
+                        },
+                    });
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    record_inventory_probe(
-                        evidence,
-                        "rds",
-                        "rds.DescribeDBInstances",
-                        config,
-                        account_id,
-                        page_count + 1,
-                        Some(iam_error_message(&err).as_str()),
-                    );
-                    record_enumeration_error("rds", &err, risk_notes);
-                    break;
-                }
-            }
-        }
+                page.next_token
+            },
+        )
+        .await;
     }
 
     if no_permissions || can_read(permissions, "ecr.") {
-        let ecr = EcrClient::new(config);
         let can_push = permissions
             .admin
             .iter()
@@ -3156,73 +2920,34 @@ async fn enumerate_resources(
                     || perm.starts_with("ecr.deleterepository")
                     || perm.starts_with("ecr.createrepository")
             });
-        let mut pages = ecr.describe_repositories().into_paginator().send();
-        let mut page_count = 0;
-        loop {
-            if page_count >= MAX_INVENTORY_PAGES {
-                evidence.limitations.push(format!(
-                    "ecr.DescribeRepositories inventory in {} stopped at {MAX_INVENTORY_PAGES} pages; additional resources may exist.",
-                    config.region().map(|region| region.as_ref()).unwrap_or("global")
-                ));
-                break;
-            }
-            match pages.try_next().await {
-                Ok(Some(resp)) => {
-                    page_count += 1;
-                    record_inventory_probe(
-                        evidence,
-                        "ecr",
-                        "ecr.DescribeRepositories",
-                        config,
-                        account_id,
-                        page_count,
-                        None,
-                    );
-                    for repo in resp.repositories() {
-                        let name = repo
-                            .repository_arn()
-                            .map(ToString::to_string)
-                            .or_else(|| repo.repository_name().map(ToString::to_string));
-
-                        if let Some(name) = name {
-                            resources.push(ResourceExposure {
-                                resource_type: "ecr_repository".into(),
-                                name,
-                                permissions: permissions_for_prefix(permissions, "ecr."),
-                                risk: if can_push { "high".into() } else { "medium".into() },
-                                reason: if can_push {
-                                    "ECR repository visible and image push or policy changes appear possible"
-                                        .into()
-                                } else {
-                                    "ECR repository visible to the identity".into()
-                                },
-                            });
-                        }
-                    }
-                    if resp.next_token().is_none_or(str::is_empty) {
-                        break;
-                    }
+        collect_inventory_pages(
+            config,
+            account_id,
+            json_inventory::DESCRIBE_REPOSITORIES,
+            evidence,
+            risk_notes,
+            |page| {
+                for name in page.items {
+                    resources.push(ResourceExposure {
+                        resource_type: "ecr_repository".into(),
+                        name,
+                        permissions: permissions_for_prefix(permissions, "ecr."),
+                        risk: if can_push { "high".into() } else { "medium".into() },
+                        reason: if can_push {
+                            "ECR repository visible and image push or policy changes appear possible"
+                                .into()
+                        } else {
+                            "ECR repository visible to the identity".into()
+                        },
+                    });
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    record_inventory_probe(
-                        evidence,
-                        "ecr",
-                        "ecr.DescribeRepositories",
-                        config,
-                        account_id,
-                        page_count + 1,
-                        Some(iam_error_message(&err).as_str()),
-                    );
-                    record_enumeration_error("ecr", &err, risk_notes);
-                    break;
-                }
-            }
-        }
+                page.next_token
+            },
+        )
+        .await;
     }
 
     if no_permissions || can_read(permissions, "ssm.") {
-        let ssm = SsmClient::new(config);
         let can_read_values = permissions
             .admin
             .iter()
@@ -3246,106 +2971,50 @@ async fn enumerate_resources(
                     || perm.starts_with("ssm.deleteparameter")
                     || perm.starts_with("ssm.labelparameterversion")
             });
-        let mut pages = ssm.describe_parameters().into_paginator().send();
-        let mut page_count = 0;
-        loop {
-            if page_count >= MAX_INVENTORY_PAGES {
-                evidence.limitations.push(format!(
-                    "ssm.DescribeParameters inventory in {} stopped at {MAX_INVENTORY_PAGES} pages; additional resources may exist.",
-                    config.region().map(|region| region.as_ref()).unwrap_or("global")
-                ));
-                break;
-            }
-            match pages.try_next().await {
-                Ok(Some(resp)) => {
-                    page_count += 1;
-                    record_inventory_probe(
-                        evidence,
-                        "ssm",
-                        "ssm.DescribeParameters",
-                        config,
-                        account_id,
-                        page_count,
-                        None,
-                    );
-                    for parameter in resp.parameters() {
-                        if let Some(name) = parameter.name() {
-                            let reason = if can_modify && can_read_values {
-                                "SSM parameter visible and parameter values may be readable and writable"
-                            } else if can_modify {
-                                "SSM parameter visible and parameter metadata suggests write access"
-                            } else if can_read_values {
-                                "SSM parameter visible and parameter values may be readable"
-                            } else {
-                                "SSM parameter visible to the identity"
-                            };
+        collect_inventory_pages(
+            config,
+            account_id,
+            ssm::DESCRIBE_PARAMETERS,
+            evidence,
+            risk_notes,
+            |page| {
+                for name in page.parameter_names {
+                    let reason = if can_modify && can_read_values {
+                        "SSM parameter visible and parameter values may be readable and writable"
+                    } else if can_modify {
+                        "SSM parameter visible and parameter metadata suggests write access"
+                    } else if can_read_values {
+                        "SSM parameter visible and parameter values may be readable"
+                    } else {
+                        "SSM parameter visible to the identity"
+                    };
 
-                            resources.push(ResourceExposure {
-                                resource_type: "ssm_parameter".into(),
-                                name: aws_resource_arn(
-                                    config,
-                                    partition,
-                                    account_id,
-                                    "ssm",
-                                    &format!("parameter/{}", name.trim_start_matches('/')),
-                                )
-                                .unwrap_or_else(|| name.to_string()),
-                                permissions: permissions_for_prefix(permissions, "ssm."),
-                                risk: if can_modify || can_read_values {
-                                    "high".into()
-                                } else {
-                                    "medium".into()
-                                },
-                                reason: reason.into(),
-                            });
-                        }
-                    }
-                    if resp.next_token().is_none_or(str::is_empty) {
-                        break;
-                    }
+                    resources.push(ResourceExposure {
+                        resource_type: "ssm_parameter".into(),
+                        name: aws_resource_arn(
+                            config,
+                            partition,
+                            account_id,
+                            "ssm",
+                            &format!("parameter/{}", name.trim_start_matches('/')),
+                        )
+                        .unwrap_or(name),
+                        permissions: permissions_for_prefix(permissions, "ssm."),
+                        risk: if can_modify || can_read_values {
+                            "high".into()
+                        } else {
+                            "medium".into()
+                        },
+                        reason: reason.into(),
+                    });
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    record_inventory_probe(
-                        evidence,
-                        "ssm",
-                        "ssm.DescribeParameters",
-                        config,
-                        account_id,
-                        page_count + 1,
-                        Some(iam_error_message(&err).as_str()),
-                    );
-                    record_enumeration_error("ssm", &err, risk_notes);
-                    break;
-                }
-            }
-        }
+                page.next_token
+            },
+        )
+        .await;
     }
 
     Ok(resources)
-}
-
-/// Bedrock also supports bearer tokens. Resolve only SigV4 so ambient tokens cannot
-/// change which credential is being mapped, even when the SDK credentials provider fails.
-#[derive(Debug)]
-struct BedrockSigV4;
-
-impl aws_sdk_bedrock::config::auth::ResolveAuthScheme for BedrockSigV4 {
-    fn resolve_auth_scheme<'a>(
-        &'a self,
-        _params: &'a aws_sdk_bedrock::config::auth::Params,
-        _cfg: &'a aws_smithy_types::config_bag::ConfigBag,
-        _runtime_components: &'a aws_smithy_runtime_api::client::runtime_components::RuntimeComponents,
-    ) -> aws_smithy_runtime_api::client::auth::AuthSchemeOptionsFuture<'a> {
-        use aws_smithy_runtime_api::client::auth::{AuthSchemeOption, AuthSchemeOptionsFuture};
-
-        AuthSchemeOptionsFuture::ready(Ok(vec![
-            AuthSchemeOption::builder()
-                .scheme_id("sigv4".into())
-                .build()
-                .expect("SigV4 scheme ID is set"),
-        ]))
-    }
 }
 
 async fn enumerate_bedrock(
@@ -3361,12 +3030,9 @@ async fn enumerate_bedrock(
         );
         return Vec::new();
     };
-    let client = BedrockClient::from_conf(
-        aws_sdk_bedrock::config::Builder::from(config)
-            .auth_scheme_resolver(BedrockSigV4)
-            .retry_config(RetryConfig::disabled())
-            .build(),
-    );
+    // Inventory always signs with the configured AWS credentials, independent of bearer tokens.
+    let config = config.to_builder().retry_config(RetryConfig::disabled()).build();
+    let client = BedrockClient::new(&config);
     let resources =
         discover_bedrock(&client, region.as_ref(), BEDROCK_REQUEST_TIMEOUT, evidence).await;
 
@@ -3400,7 +3066,7 @@ async fn discover_bedrock(
     );
 
     let (catalog, mut probe) = bedrock_probe(
-        client.list_foundation_models().send(),
+        client.list_foundation_models(),
         "ListFoundationModels",
         region,
         None,
@@ -3408,8 +3074,11 @@ async fn discover_bedrock(
     )
     .await;
     if let Some(catalog) = catalog {
-        let mut summaries: Vec<_> = catalog.model_summaries().iter().collect();
-        summaries.sort_by_key(|model| model.model_id());
+        let mut summaries: Vec<_> = catalog
+            .model_summaries()
+            .filter_map(|model| Some((model.model_id()?, model.model_arn()?)))
+            .collect();
+        summaries.sort_by_key(|&(id, _)| id);
         probe.attributes.insert("model_count".into(), summaries.len().to_string());
         if summaries.len() > MAX_BEDROCK_MODELS {
             push_unique_note(
@@ -3420,13 +3089,13 @@ async fn discover_bedrock(
             );
         }
         // Availability sampling is independent of the resource display cap.
-        for model in &summaries {
-            models.insert(model.model_id().to_string(), model.model_arn().to_string());
+        for &(id, arn) in &summaries {
+            models.insert(id.to_string(), arn.to_string());
         }
-        for model in summaries.into_iter().take(MAX_BEDROCK_MODELS) {
+        for (_, arn) in summaries.into_iter().take(MAX_BEDROCK_MODELS) {
             resources.push(ResourceExposure {
                 resource_type: "bedrock_foundation_model".into(),
-                name: model.model_arn().to_string(),
+                name: arn.to_string(),
                 permissions: vec!["bedrock.listfoundationmodels".into()],
                 risk: "medium".into(),
                 reason: format!(
@@ -3443,11 +3112,7 @@ async fn discover_bedrock(
     for page in 0..MAX_BEDROCK_PROFILE_PAGES {
         let remaining = MAX_BEDROCK_PROFILES - profile_arns.len();
         let (profiles, mut probe) = bedrock_probe(
-            client
-                .list_inference_profiles()
-                .max_results(remaining as i32)
-                .set_next_token(next_token)
-                .send(),
+            client.list_inference_profiles(remaining as i32, next_token),
             "ListInferenceProfiles",
             region,
             None,
@@ -3458,11 +3123,12 @@ async fn discover_bedrock(
             record_bedrock_probe(probe, evidence);
             break;
         };
-        probe.attributes.insert(
-            "profile_count".into(),
-            profiles.inference_profile_summaries().len().to_string(),
-        );
-        if profiles.inference_profile_summaries().len() > remaining {
+        let summaries: Vec<_> = profiles
+            .inference_profile_summaries()
+            .filter_map(|profile| Some((profile.inference_profile_arn()?, profile)))
+            .collect();
+        probe.attributes.insert("profile_count".into(), summaries.len().to_string());
+        if summaries.len() > remaining {
             push_unique_note(
                 &mut evidence.limitations,
                 format!(
@@ -3471,19 +3137,19 @@ async fn discover_bedrock(
             );
         }
         record_bedrock_probe(probe, evidence);
-        for profile in profiles.inference_profile_summaries() {
+        for (arn, profile) in summaries {
             if profile_arns.len() >= MAX_BEDROCK_PROFILES {
                 break;
             }
-            if !profile_arns.insert(profile.inference_profile_arn().to_string()) {
+            if !profile_arns.insert(arn.to_string()) {
                 continue;
             }
             resources.push(ResourceExposure {
                 resource_type: "bedrock_inference_profile".into(),
-                name: profile.inference_profile_arn().to_string(),
+                name: arn.to_string(),
                 permissions: vec!["bedrock.listinferenceprofiles".into()],
                 risk: "medium".into(),
-                reason: format!("Inference profile visible in {region} (status: {}); inference access unverified", profile.status().as_str()),
+                reason: format!("Inference profile visible in {region} (status: {}); inference access unverified", profile.status()),
             });
             // Profiles may reveal model IDs even when ListFoundationModels is denied.
             // Do not issue requests in any destination regions of a cross-region profile.
@@ -3491,6 +3157,7 @@ async fn discover_bedrock(
                 if let Some(arn) = model.model_arn()
                     && arn.split(':').nth(3) == Some(region)
                     && let Some((_, id)) = arn.split_once(":foundation-model/")
+                    && !id.trim().is_empty()
                 {
                     models.entry(id.to_string()).or_insert_with(|| arn.to_string());
                 }
@@ -3522,7 +3189,7 @@ async fn discover_bedrock(
     }
     for (model_id, arn) in sample_bedrock_models(models) {
         let (availability, mut probe) = bedrock_probe(
-            client.get_foundation_model_availability().model_id(model_id).send(),
+            client.get_foundation_model_availability(model_id),
             "GetFoundationModelAvailability",
             region,
             Some(&arn),
@@ -3533,21 +3200,20 @@ async fn discover_bedrock(
             // Retain only status fields, never agreement error messages or response bodies.
             probe.attributes.insert(
                 "authorization_status".into(),
-                availability.authorization_status().as_str().to_string(),
+                availability.authorization_status().to_string(),
             );
             probe.attributes.insert(
                 "entitlement_availability".into(),
-                availability.entitlement_availability().as_str().to_string(),
+                availability.entitlement_availability().to_string(),
             );
             probe.attributes.insert(
                 "region_availability".into(),
-                availability.region_availability().as_str().to_string(),
+                availability.region_availability().to_string(),
             );
             if let Some(agreement) = availability.agreement_availability() {
-                probe.attributes.insert(
-                    "agreement_availability".into(),
-                    agreement.status().as_str().to_string(),
-                );
+                probe
+                    .attributes
+                    .insert("agreement_availability".into(), agreement.status().to_string());
             }
         }
         record_bedrock_probe(probe, evidence);
@@ -3582,16 +3248,13 @@ fn sample_bedrock_models(models: BTreeMap<String, String>) -> Vec<(String, Strin
     sample
 }
 
-async fn bedrock_probe<T, E>(
-    request: impl Future<Output = Result<T, SdkError<E>>>,
+async fn bedrock_probe<T>(
+    request: impl Future<Output = inventory::InventoryResult<T>>,
     method: &str,
     region: &str,
     resource: Option<&str>,
     request_timeout: Duration,
-) -> (Option<T>, AccessProbeEvidence)
-where
-    E: ProvideErrorMetadata,
-{
+) -> (Option<T>, AccessProbeEvidence) {
     let mut probe = AccessProbeEvidence {
         service: "bedrock".into(),
         method: method.into(),
@@ -3623,7 +3286,10 @@ where
                 Some("ResourceNotFoundException") => ("inconclusive", "ResourceNotFound"),
                 Some("ValidationException") => ("inconclusive", "ValidationError"),
                 _ if probe.http_status == Some(403) => ("restricted", "AccessDenied"),
-                _ => match error {
+                _ if inventory::response_decode_error(&error).is_some() => {
+                    ("inconclusive", "ResponseParseError")
+                }
+                _ => match error.as_ref() {
                     SdkError::TimeoutError(_) => ("inconclusive", "Timeout"),
                     SdkError::DispatchFailure(_) => ("inconclusive", "TransportError"),
                     SdkError::ConstructionFailure(_) => {
@@ -3801,8 +3467,10 @@ fn record_enumeration_error<
     risk_notes: &mut Vec<String>,
 ) {
     if !handle_access_denied(service, err, risk_notes) {
-        warn!("AWS access-map: failed to enumerate {service}: {err}");
-        push_unique_note(risk_notes, format!("AWS enumeration failed for {service}: {err}"));
+        let detail = inventory::response_decode_error(err)
+            .map_or_else(|| err.to_string(), ToString::to_string);
+        warn!("AWS access-map: failed to enumerate {service}: {detail}");
+        push_unique_note(risk_notes, format!("AWS enumeration failed for {service}: {detail}"));
     }
 }
 
@@ -3811,6 +3479,8 @@ fn is_access_denied(message: &str) -> bool {
     message.contains("accessdenied")
         || message.contains("unauthorizedoperation")
         || message.contains("notauthorized")
+        || message == "authorizationerror"
+        || message.starts_with("authorizationerror:")
 }
 
 fn iam_error_is_access_denied<
@@ -3885,24 +3555,85 @@ mod tests {
         matchers::{body_string_contains, method, path, path_regex, query_param},
     };
 
+    #[derive(Debug, Clone)]
+    struct PlainHttpTestConnector(reqwest::Client);
+
+    impl aws_smithy_runtime_api::client::http::HttpConnector for PlainHttpTestConnector {
+        fn call(
+            &self,
+            request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+        ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+            let client = self.0.clone();
+            aws_smithy_runtime_api::client::http::HttpConnectorFuture::new(async move {
+                let method =
+                    reqwest::Method::from_bytes(request.method().as_bytes()).map_err(|err| {
+                        aws_smithy_runtime_api::client::result::ConnectorError::user(Box::new(err))
+                    })?;
+                let mut req = client.request(method, request.uri());
+                for (name, value) in request.headers().iter() {
+                    req = req.header(name, value);
+                }
+                if let Some(bytes) = request.body().bytes() {
+                    req = req.body(bytes.to_vec());
+                }
+                let resp = req.send().await.map_err(|err| {
+                    aws_smithy_runtime_api::client::result::ConnectorError::io(Box::new(err))
+                })?;
+                let status =
+                    aws_smithy_runtime_api::http::StatusCode::try_from(resp.status().as_u16())
+                        .map_err(|err| {
+                            aws_smithy_runtime_api::client::result::ConnectorError::other(
+                                Box::new(err),
+                                None,
+                            )
+                        })?;
+                let mut out = aws_smithy_runtime_api::client::orchestrator::HttpResponse::new(
+                    status,
+                    aws_smithy_types::body::SdkBody::empty(),
+                );
+                for (name, value) in resp.headers() {
+                    if let Ok(value) = value.to_str() {
+                        out.headers_mut().append(name.as_str().to_owned(), value.to_owned());
+                    }
+                }
+                let body = resp.bytes().await.map_err(|err| {
+                    aws_smithy_runtime_api::client::result::ConnectorError::io(Box::new(err))
+                })?;
+                *out.body_mut() = aws_smithy_types::body::SdkBody::from(body);
+                Ok(out)
+            })
+        }
+    }
+
     fn bedrock_test_client(server: &MockServer) -> BedrockClient {
-        BedrockClient::from_conf(
-            aws_sdk_bedrock::Config::builder()
-                .behavior_version(BehaviorVersion::latest())
-                .region(aws_sdk_bedrock::config::Region::new("us-west-2"))
-                .credentials_provider(Credentials::new(
-                    "AKIAEXAMPLE",
-                    "test-secret",
-                    Some("test-session".into()),
-                    None,
-                    "test",
-                ))
-                .bearer_token(aws_sdk_bedrock::config::Token::new("unrelated-token", None))
-                .auth_scheme_resolver(BedrockSigV4)
-                .retry_config(RetryConfig::disabled())
-                .endpoint_url(server.uri())
-                .build(),
-        )
+        use aws_credential_types::{Token, provider::token::SharedTokenProvider};
+        use aws_smithy_runtime_api::client::http::{SharedHttpConnector, http_client_fn};
+
+        // Use a plain HTTP client without loading OS root certificates so local wiremock tests
+        // avoid macOS Security.framework/trustd contention under parallel test execution.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .tls_certs_only(std::iter::empty())
+            .build()
+            .expect("plain HTTP test client should build");
+        let connector = SharedHttpConnector::new(PlainHttpTestConnector(http));
+
+        let config = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(aws_config::Region::new("us-west-2"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                "AKIAEXAMPLE",
+                "test-secret",
+                Some("test-session".into()),
+                None,
+                "test",
+            )))
+            .token_provider(SharedTokenProvider::new(Token::new("unrelated-token", None)))
+            .http_client(http_client_fn(move |_, _| connector.clone()))
+            .retry_config(RetryConfig::disabled())
+            .endpoint_url(server.uri())
+            .build();
+        BedrockClient::new(&config)
     }
 
     fn bedrock_model(id: &str, region: &str) -> Value {
@@ -3983,6 +3714,62 @@ mod tests {
             );
             assert_eq!(request.headers["x-amz-security-token"], "test-session");
         }
+    }
+
+    #[tokio::test]
+    async fn bedrock_discovery_skips_entries_without_usable_identifiers() {
+        let server = MockServer::start().await;
+        let model = bedrock_model("amazon.valid", "us-west-2");
+        let profile_arn =
+            "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.amazon.valid";
+        Mock::given(method("GET"))
+            .and(path("/foundation-models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"modelSummaries": [
+                {"modelArn": "arn:aws:bedrock:us-west-2::foundation-model/amazon.missing-id"},
+                {"modelId": "amazon.missing-arn"},
+                {"modelId": "amazon.blank-arn", "modelArn": "  "},
+                model,
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/inference-profiles"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"inferenceProfileSummaries": [
+                {"status": "ACTIVE", "type": "SYSTEM_DEFINED", "inferenceProfileId": "us.amazon.missing-arn"},
+                {"status": "ACTIVE", "type": "SYSTEM_DEFINED", "inferenceProfileArn": ""},
+                {"status": "ACTIVE", "type": "SYSTEM_DEFINED", "inferenceProfileArn": profile_arn,
+                    "models": [{"modelArn": "arn:aws:bedrock:us-west-2::foundation-model/"}]},
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/foundation-model-availability/amazon.valid"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(bedrock_availability("amazon.valid", true)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut evidence = AuthorizationEvidence::default();
+        let resources = discover_bedrock(
+            &bedrock_test_client(&server),
+            "us-west-2",
+            BEDROCK_REQUEST_TIMEOUT,
+            &mut evidence,
+        )
+        .await;
+
+        let names: Vec<_> = resources.iter().map(|resource| resource.name.as_str()).collect();
+        assert_eq!(names, [model["modelArn"].as_str().unwrap(), profile_arn]);
+        assert_eq!(evidence.probes.len(), 3);
+        assert_eq!(evidence.probes[0].attributes["model_count"], "1");
+        assert_eq!(evidence.probes[1].attributes["profile_count"], "1");
+        assert!(evidence.probes.iter().all(|probe| probe.status == "accepted"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -4084,14 +3871,21 @@ mod tests {
         Mock::given(method("GET")).and(path("/inference-profiles"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"inferenceProfileSummaries": [bedrock_profile("us.amazon.model-a", vec![])]})))
             .expect(1).mount(&server).await;
+        // The default HTTPS client loads platform root certificates once per process on its
+        // first connection, which can outlast the probe timeout (notably on macOS).
+        Mock::given(method("GET"))
+            .and(path("/foundation-model-availability/warm-up"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(bedrock_availability("warm-up", true)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = bedrock_test_client(&server);
+        client.get_foundation_model_availability("warm-up".into()).await.unwrap();
         let mut evidence = AuthorizationEvidence::default();
-        let resources = discover_bedrock(
-            &bedrock_test_client(&server),
-            "us-west-2",
-            Duration::from_secs(1),
-            &mut evidence,
-        )
-        .await;
+        let resources =
+            discover_bedrock(&client, "us-west-2", Duration::from_secs(1), &mut evidence).await;
         assert_eq!(resources.len(), 1);
         assert_eq!(evidence.probes[0].status, "inconclusive");
         assert_eq!(evidence.probes[0].reason.as_deref(), Some("Timeout"));
@@ -4288,6 +4082,58 @@ mod tests {
         assert!(resources.is_empty());
         assert!(evidence.probes.is_empty());
         assert!(evidence.limitations.iter().any(|note| note.contains("no AWS region")));
+    }
+
+    #[tokio::test]
+    async fn query_inventory_reports_permission_denials_as_restricted() {
+        let server = MockServer::start().await;
+        for (action, code) in
+            [("ListTopics", "AuthorizationError"), ("DescribeDBInstances", "AccessDeniedException")]
+        {
+            Mock::given(method("POST"))
+                .and(body_string_contains(format!("Action={action}")))
+                .respond_with(ResponseTemplate::new(403).insert_header("content-type", "text/xml").set_body_string(format!(
+                    "<ErrorResponse><Error><Code>{code}</Code><Message>denied</Message></Error></ErrorResponse>"
+                )))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let config = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(aws_config::Region::new("us-west-2"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                "AKIAEXAMPLE",
+                "test-secret",
+                None,
+                None,
+                "test",
+            )))
+            .endpoint_url(server.uri())
+            .retry_config(RetryConfig::disabled())
+            .build();
+        let permissions = PermissionSummary {
+            read_only: vec!["sns.listtopics".into(), "rds.describedbinstances".into()],
+            ..Default::default()
+        };
+        let scope = AwsInventoryScope { account_id: None, partition: "aws", include_global: false };
+        let mut evidence = AuthorizationEvidence::default();
+        let mut risk_notes = Vec::new();
+        let resources =
+            enumerate_resources(&config, &permissions, scope, &[], &mut evidence, &mut risk_notes)
+                .await
+                .unwrap();
+        assert!(resources.is_empty());
+        assert_eq!(evidence.probes.len(), 2);
+        for (probe, service) in evidence.probes.iter().zip(["sns", "rds"]) {
+            assert_eq!(probe.service, service);
+            assert_eq!(probe.status, "restricted");
+            assert_eq!(probe.reason.as_deref(), Some("permission_denied"));
+            assert!(
+                risk_notes
+                    .contains(&format!("AWS enumeration incomplete: AccessDenied for {service}"))
+            );
+        }
     }
 
     #[tokio::test]
@@ -4600,6 +4446,87 @@ mod tests {
                 evidence.limitations.iter().any(|note| note.contains("stopped at")),
                 has_more
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn ec2_inventory_preserves_pages_on_duplicate_token_or_access_denial() {
+        const CURSOR: &str = "token+/&=";
+        for denied in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_string_contains("Action=DescribeInstances"))
+                .respond_with(move |request: &wiremock::Request| {
+                    let parameters = url::form_urlencoded::parse(&request.body)
+                        .collect::<BTreeMap<_, _>>();
+                    let instance = match parameters.get("NextToken").map(|token| token.as_ref()) {
+                        None => "i-first",
+                        Some(CURSOR) if denied => {
+                            return ResponseTemplate::new(403).set_body_raw(
+                                "<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>denied</Message></Error></Errors></Response>",
+                                "text/xml",
+                            );
+                        }
+                        Some(CURSOR) => "i-second",
+                        Some(_) => panic!("EC2 sent a different continuation token"),
+                    };
+                    ResponseTemplate::new(200).set_body_raw(
+                        format!(
+                            "<DescribeInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\"><reservationSet><item><instancesSet><item><instanceId>{instance}</instanceId></item><item/></instancesSet></item></reservationSet><nextToken>token+/&amp;=</nextToken></DescribeInstancesResponse>"
+                        ),
+                        "text/xml",
+                    )
+                })
+                .expect(2)
+                .mount(&server)
+                .await;
+            let config = SdkConfig::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(aws_config::Region::new("us-gov-west-1"))
+                .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                    "AKIAEXAMPLE",
+                    "test-secret",
+                    Some("test-session".into()),
+                    None,
+                    "test",
+                )))
+                .endpoint_url(server.uri())
+                .retry_config(RetryConfig::disabled())
+                .build();
+            let mut evidence = AuthorizationEvidence::default();
+            let mut notes = Vec::new();
+            let resources = enumerate_resources(
+                &config,
+                &classify_permissions(&["ec2.describeinstances".into()]),
+                AwsInventoryScope {
+                    account_id: Some("123456789012"),
+                    partition: "aws-us-gov",
+                    include_global: true,
+                },
+                &[],
+                &mut evidence,
+                &mut notes,
+            )
+            .await
+            .unwrap();
+
+            let names = resources.iter().map(|resource| resource.name.as_str()).collect::<Vec<_>>();
+            assert_eq!(names[0], "arn:aws-us-gov:ec2:us-gov-west-1:123456789012:instance/i-first");
+            assert_eq!(evidence.probes.len(), 2);
+            assert_eq!(evidence.probes[0].status, "accepted");
+            assert!(evidence.limitations.is_empty());
+            if denied {
+                assert_eq!(names.len(), 1);
+                assert_eq!(evidence.probes[1].status, "restricted");
+                assert_eq!(evidence.probes[1].reason.as_deref(), Some("permission_denied"));
+                assert!(notes.iter().any(|note| note.contains("AccessDenied for ec2")));
+            } else {
+                assert_eq!(
+                    names[1..],
+                    ["arn:aws-us-gov:ec2:us-gov-west-1:123456789012:instance/i-second"]
+                );
+                assert_eq!(evidence.probes[1].status, "accepted");
+            }
         }
     }
 

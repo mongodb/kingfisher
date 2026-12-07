@@ -37,7 +37,7 @@ def test_detection_opt_in_preserves_contract(rules):
     assert filtered.scan(encoded + b" # kingfisher:ignore") == []
     assert filtered.scan((TOKEN + b" # kingfisher:ignore").decode().encode("utf-16")) == []
     assert list(inspect.signature(Scanner.__init__).parameters) == [
-        "self", "rules", "base64", "dedup", "redact", "min_entropy", "policy",
+        "self", "rules", "base64", "dedup", "redact", "min_entropy", "policy", "max_input_bytes",
     ]
     assert list(inspect.signature(ScanInput).parameters) == [
         "path", "data", "file", "repository", "commit", "blob_id", "extraction_error",

@@ -36,13 +36,13 @@ mod veles;
 
 pub use rule::{
     BetterleaksAccessMap, BetterleaksAccessMapHandler, BetterleaksCapabilities, BetterleaksExpr,
-    BetterleaksRevocationBindings, BetterleaksValidation, ChecksumActual, ChecksumRequirement,
-    Confidence, DependsOnRule, EthereumValidation, GrpcRequest, GrpcValidation, HttpFallback,
-    HttpMultiStepRevocation, HttpRequest, HttpValidation, HttpValidationAuth, MultipartConfig,
-    MultipartPart, OAuth2Config, OAuth2PasswordCredentials, PatternRequirementContext,
-    PatternRequirements, PatternValidationResult, RULE_COMMENTS_PATTERN, ReportResponseData,
-    ResponseExtractor, ResponseMatcher, Revocation, RevocationStep, Rule, RuleSyntax, TlsMode,
-    Validation,
+    BetterleaksExprSemantics, BetterleaksRevocationBindings, BetterleaksValidation, ChecksumActual,
+    ChecksumRequirement, Confidence, DependsOnRule, EthereumValidation, GrpcRequest,
+    GrpcValidation, HttpFallback, HttpMultiStepRevocation, HttpRequest, HttpValidation,
+    HttpValidationAuth, MultipartConfig, MultipartPart, OAuth2Config, OAuth2PasswordCredentials,
+    PatternRequirementContext, PatternRequirements, PatternValidationResult, RULE_COMMENTS_PATTERN,
+    ReportResponseData, ResponseExtractor, ResponseMatcher, Revocation, RevocationStep, Rule,
+    RuleSyntax, TlsMode, Validation,
 };
 
 pub use rules::{Rules, RulesError};

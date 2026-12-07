@@ -1,0 +1,45 @@
+The regional EC2 and RDS inventory adapters incorporate and adapt endpoint
+partition data, endpoint rules, and query protocol handling from the AWS SDK
+for Rust, licensed under the Apache License, Version 2.0.
+
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+The checked-in partition data is reformatted from src/endpoint_lib.rs in
+aws-sdk-ec2 1.279.0 (AWS SDK revision c8e11bea896b54530c587c29ce30ebd6619af62a).
+The published archive SHA-256 is
+f8b5de33cfb8d56e96b072e096e43ae18a9a3025b071d990e6f39293a34299d8.
+The matching RDS endpoint rules are from aws-sdk-rds 1.162.0
+(AWS SDK revision 6043159ffbaef9c2029bc086659c7bdbc5c33e23).
+The published RDS archive SHA-256 is
+e9826264742829909d6c37700e774255244dccf8a37d41ff4c1bac895c449a7b.
+
+Additional operation and endpoint rules were adapted from these published
+AWS SDK for Rust crates (version, upstream Git revision, archive SHA-256).
+
+aws-sdk-bedrock 1.168.0
+6043159ffbaef9c2029bc086659c7bdbc5c33e23
+87164bf1e3d7f810dadc307aa5e0c312a403763c5cf4d4dd38ea62b402d6b4f1
+aws-sdk-dynamodb 1.139.0
+6043159ffbaef9c2029bc086659c7bdbc5c33e23
+22fedb4ba5f51528c2607fc0a4c8504c9a80852842e1599b4c2e40f928867336
+aws-sdk-ecr 1.140.0
+6043159ffbaef9c2029bc086659c7bdbc5c33e23
+35709a561fff9744fa91dad0b1c8bfcd3fa1d3c1041066fbaf00ae93f1b6ce56
+aws-sdk-kms 1.131.0
+6043159ffbaef9c2029bc086659c7bdbc5c33e23
+4c6309b510ca62e64bafb147a08413d81665fdcaa2b607423d348c576b5d4a89
+aws-sdk-lambda 1.158.0
+6043159ffbaef9c2029bc086659c7bdbc5c33e23
+ea90c7f101b913d02169f9f7070d97e20035e7639b10685b5f1c8346bf0fffc9
+aws-sdk-secretsmanager 1.128.0
+c8e11bea896b54530c587c29ce30ebd6619af62a
+d77ef7832d9e7c60fa7b8201bb2038ccc9821b6cf88746caab6dc1c8767882b5
+aws-sdk-sns 1.123.0
+6043159ffbaef9c2029bc086659c7bdbc5c33e23
+b4b05d2de1888d5bcb8d4e91feece4bc210131777cf44a1b304abd63def6de9e
+aws-sdk-sqs 1.121.0
+6043159ffbaef9c2029bc086659c7bdbc5c33e23
+8ac6b037404612693fdea5af7b93f1db74ad565a93fda0af0ace16473d89ce7b
+aws-sdk-ssm 1.136.0
+6043159ffbaef9c2029bc086659c7bdbc5c33e23
+915984b39468a5d9cf36d1813e1847a2fa67ab3ca9fda1a1e17735a30b6b1b24

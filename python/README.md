@@ -15,8 +15,7 @@ uv add kingfisher-secret-scanner
 
 The **PyPI distribution** is `kingfisher-secret-scanner`; the **Python import** is
 `kingfisher_sdk`. It coexists with the separately distributed `kingfisher-bin` CLI.
-The prepared SDK version is **1.7.0**. It adds cryptographic helpers for custom
-rules and preserves existing Python APIs.
+The prepared SDK version is **1.7.1**, with third-party notices scoped to the Python SDK.
 The SDK version is independent of the CLI and Rust library versions.
 
 SDK/runtime changes need a new PyPI version. The release workflow checks this
@@ -24,7 +23,7 @@ before native builds, while default manual runs remain test-only. Maintainers
 can check the prepared version without building or publishing:
 
 ```bash
-python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.0
+python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.1
 ```
 
 Explicit publication requires upstream `main`, `publish=true`, and matching
@@ -143,7 +142,9 @@ See the commented [cache example](examples/rule_cache.py) and
 
 Use `Rules(confidence="high")` to load only high-confidence rules, or
 `Rules(["company.yml"], builtins=False)` for a custom-only YAML/TOML catalog.
-`Scanner(base64=False)` disables Base64 detection. Leave native entropy thresholds
+`Scanner(base64=False)` disables Base64 detection, and `Scanner(max_input_bytes=...)`
+(also accepted by `DetectionScanner`) enforces an optional per-input byte cap before
+reading oversized files into memory. Leave native entropy thresholds
 at their defaults unless you intend to override every rule's threshold.
 
 `Scanner` and `DetectionScanner` enforce custom YAML `pattern_requirements`

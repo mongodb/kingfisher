@@ -1,14 +1,14 @@
 use std::{
     cell::RefCell,
     fs::File,
-    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
     thread,
 };
 
 use anyhow::{Context, Result};
 use bzip2_rs::DecoderReader;
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use tar::Archive;
 
 use super::{
@@ -63,7 +63,9 @@ pub fn scan_tar(
         return Ok(None);
     };
     file.rewind()?;
-    scan_tar_reader(file, path, compression, resources)
+    // TAR reads headers and small members separately. Buffer the opened file
+    // once, before the parser or decoder consumes the input.
+    scan_tar_reader(BufReader::new(file), path, compression, resources)
 }
 
 /// Parse a resident TAR or compressed TAR without writing the input to a file.
@@ -83,25 +85,21 @@ pub fn scan_tar_bytes(
 }
 
 fn scan_tar_reader(
-    reader: impl Read + Send,
+    reader: impl BufRead + Send,
     path: &Path,
     compression: TarCompression,
     resources: ResourceLimits,
 ) -> Result<Option<ScanArchive>> {
     match compression {
         TarCompression::Plain => scan_members(reader, path, resources, &RefCell::new(None)),
-        TarCompression::Gzip => {
-            scan_wrapped(GzDecoder::new(BufReader::new(reader)), path, resources)
-        }
-        TarCompression::Bzip2 => {
-            scan_wrapped(DecoderReader::new(BufReader::new(reader)), path, resources)
-        }
+        TarCompression::Gzip => scan_wrapped(GzDecoder::new(reader), path, resources),
+        TarCompression::Bzip2 => scan_wrapped(DecoderReader::new(reader), path, resources),
         TarCompression::Xz => scan_xz(reader, path, resources),
     }
 }
 
 fn scan_xz(
-    input: impl Read + Send,
+    mut input: impl BufRead + Send,
     path: &Path,
     resources: ResourceLimits,
 ) -> Result<Option<ScanArchive>> {
@@ -109,10 +107,9 @@ fn scan_xz(
     // reader while keeping ownership of both ends within this call.
     let (reader, mut writer) = io::pipe()?;
     thread::scope(|scope| {
-        let decoder =
-            thread::Builder::new().name("kingfisher-xz".into()).spawn_scoped(scope, move || {
-                lzma_rs::xz_decompress(&mut BufReader::new(input), &mut writer)
-            })?;
+        let decoder = thread::Builder::new()
+            .name("kingfisher-xz".into())
+            .spawn_scoped(scope, move || lzma_rs::xz_decompress(&mut input, &mut writer))?;
         let parsed = scan_wrapped(BufReader::new(reader), path, resources);
         // scan_wrapped drops the reader even when it declines a stream, so the
         // worker cannot remain blocked writing to an abandoned pipe.
@@ -353,7 +350,7 @@ fn scan_members(
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{self, Cursor, Write},
+        io::{self, Cursor, Read, Seek, Write},
         path::Path,
     };
 
@@ -361,8 +358,22 @@ mod tests {
 
     use super::{
         MAX_MEMBER_MEMORY, MAX_RETAINED_MEMORY, ScanArchive, ScanArchiveData, TarMemberError,
-        copy_tar_member, scan_tar,
+        copy_tar_member, scan_tar, scan_tar_bytes,
     };
+
+    // Bzip2-compressed USTAR with the same repeated member names and payloads as
+    // archive_bytes(). The bzip2 dependency provides decoding only.
+    const BZIP2_REPEATED_MEMBERS: &[u8] = &[
+        0x42, 0x5a, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59, 0x8e, 0x77, 0x6d, 0xc5, 0x00,
+        0x00, 0x90, 0xfb, 0x80, 0xc9, 0x80, 0x00, 0x40, 0x40, 0x01, 0xf7, 0x00, 0x40, 0x00, 0x6f,
+        0x21, 0x9e, 0x60, 0x08, 0x48, 0x20, 0x00, 0x72, 0x12, 0x94, 0x01, 0xea, 0x00, 0x00, 0x69,
+        0xa7, 0x94, 0x0a, 0x94, 0x44, 0x0f, 0x50, 0xd3, 0x46, 0x80, 0xd0, 0x0f, 0xde, 0x56, 0x2a,
+        0xad, 0x01, 0xce, 0xf9, 0x22, 0x30, 0xe1, 0x9a, 0xad, 0x65, 0xdc, 0x76, 0xac, 0xd4, 0x88,
+        0xa0, 0xa4, 0xf8, 0xd8, 0xc1, 0x79, 0x2f, 0x50, 0x8c, 0x95, 0x45, 0x5c, 0x93, 0x2d, 0xcb,
+        0x2b, 0x8b, 0x4a, 0x62, 0xed, 0x9d, 0x1e, 0xae, 0x75, 0x4e, 0x34, 0x23, 0xd3, 0xa9, 0x18,
+        0x9f, 0x5a, 0x2c, 0x18, 0xa8, 0x73, 0x14, 0x30, 0x18, 0x71, 0x4a, 0xcd, 0x04, 0x40, 0xfc,
+        0x5d, 0xc9, 0x14, 0xe1, 0x42, 0x42, 0x39, 0xdd, 0xb7, 0x14,
+    ];
 
     fn archive_bytes() -> anyhow::Result<Vec<u8>> {
         let mut archive = tar::Builder::new(Vec::new());
@@ -386,26 +397,33 @@ mod tests {
         let archive = archive_bytes()?;
         let mut xz = Vec::new();
         lzma_rs::xz_compress(&mut Cursor::new(&archive), &mut xz)?;
-        for (label, bytes) in
-            [("input.tgz", gzip(&archive)?), ("input.tar.xz", xz), ("input.tar", archive)]
-        {
+        for (label, bytes) in [
+            ("input.tgz", gzip(&archive)?),
+            ("input.tar.bz2", BZIP2_REPEATED_MEMBERS.to_vec()),
+            ("input.tar.xz", xz),
+            ("input.tar", archive),
+        ] {
             let mut file = tempfile::tempfile()?;
             file.write_all(&bytes)?;
-            let Some(ScanArchive::Members(members)) =
-                scan_tar(&mut file, Path::new(label), Default::default())?
-            else {
-                panic!("expected TAR members");
-            };
-            let members: Vec<_> = members.collect();
-            assert_eq!(members.len(), 2);
-            for (member, expected) in
-                members.iter().zip([b"first".as_slice(), b"second".as_slice()])
-            {
-                assert_eq!(member.name, format!("{label}!nested/entry.txt"));
-                let ScanArchiveData::Bytes(bytes) = &member.data else {
-                    panic!("small TAR member should stay in memory");
+            let path = Path::new(label);
+            for archive in [
+                scan_tar(&mut file, path, Default::default())?,
+                scan_tar_bytes(&bytes, path, Default::default())?,
+            ] {
+                let Some(ScanArchive::Members(members)) = archive else {
+                    panic!("expected TAR members");
                 };
-                assert_eq!(bytes, expected);
+                let members: Vec<_> = members.collect();
+                assert_eq!(members.len(), 2);
+                for (member, expected) in
+                    members.iter().zip([b"first".as_slice(), b"second".as_slice()])
+                {
+                    assert_eq!(member.name, format!("{label}!nested/entry.txt"));
+                    let ScanArchiveData::Bytes(bytes) = &member.data else {
+                        panic!("small TAR member should stay in memory");
+                    };
+                    assert_eq!(bytes, expected);
+                }
             }
         }
         Ok(())
@@ -414,13 +432,39 @@ mod tests {
     #[test]
     fn malformed_tar_header_preserves_the_raw_decoded_byte_stream() -> anyhow::Result<()> {
         let malformed = b"an incomplete TAR header";
+        let compressed = gzip(malformed)?;
+        let path = Path::new("input.tgz");
         let mut file = tempfile::tempfile()?;
-        file.write_all(&gzip(malformed)?)?;
-        let Some(ScanArchive::Raw(ScanArchiveData::Bytes(raw))) =
-            scan_tar(&mut file, Path::new("input.tgz"), Default::default())?
-        else {
-            panic!("expected exact raw fallback for malformed TAR");
-        };
+        file.write_all(&compressed)?;
+        for archive in [
+            scan_tar(&mut file, path, Default::default())?,
+            scan_tar_bytes(&compressed, path, Default::default())?,
+        ] {
+            let Some(ScanArchive::Raw(ScanArchiveData::Bytes(raw))) = archive else {
+                panic!("expected exact raw fallback for malformed TAR");
+            };
+            assert_eq!(raw, malformed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_plain_tar_preserves_the_original_file_fallback() -> anyhow::Result<()> {
+        let malformed = b"an incomplete TAR header";
+        let path = Path::new("input.tar");
+        let mut file = tempfile::tempfile()?;
+        file.write_all(malformed)?;
+        assert!(matches!(
+            scan_tar(&mut file, path, Default::default())?,
+            Some(ScanArchive::Original)
+        ));
+        assert!(matches!(
+            scan_tar_bytes(malformed, path, Default::default())?,
+            Some(ScanArchive::Original)
+        ));
+        file.rewind()?;
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)?;
         assert_eq!(raw, malformed);
         Ok(())
     }
@@ -498,7 +542,9 @@ mod tests {
         compressed[checksum] ^= 1;
         let mut file = tempfile::tempfile()?;
         file.write_all(&compressed)?;
-        assert!(scan_tar(&mut file, Path::new("input.tgz"), Default::default()).is_err());
+        let path = Path::new("input.tgz");
+        assert!(scan_tar(&mut file, path, Default::default()).is_err());
+        assert!(scan_tar_bytes(&compressed, path, Default::default()).is_err());
         Ok(())
     }
 }

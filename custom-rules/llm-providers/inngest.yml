@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Inngest Signing Key
+    id: kingfisher.inngest-signing-key
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (signkey-(?:prod|test|dev|branch)-[A-Za-z0-9]{24,80})
+      (?:[^A-Za-z0-9_.-]|\z)
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_key, your-key, example, placeholder]
+    examples:
+      - 'signkey-prod-zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+      - 'INNGEST_SIGNING_KEY=signkey-test-zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+      - 'INNGEST_SIGNING_KEY_FALLBACK="signkey-branch-37892d83775ab4adfd498e9a0b6eaf5ac2877dd6c531a34ddce3565a4ae065be"'
+    negative_examples:
+      - 'example_signkey-prod-zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+      - 'prefix-signkey-prod-zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+      - 'signkey-prod-ProductionSigningKeyPlaceholder'
+      - 'signkey-prod-zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc_incorrect'
+      - 'signkey-branch-37892d83775ab4adfd498e9a0b6eaf5ac2877dd6c531a34ddce3565a4ae065be_more'
+    references:
+      - https://www.inngest.com/docs/platform/signing-keys
+      - https://api-docs.inngest.com/authentication
+      - https://api-docs.inngest.com/v2/apps/GetApps
+      - https://www.inngest.com/docs/reference/go/dev-and-production#self-hosting
+      - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/src/helpers/consts.ts#L19-L24
+      - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/src/components/connect/config.ts#L40-L45
+      - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/package.json#L300
+    depends_on_rule:
+      - rule_id: kingfisher.inngest-signing-key.api-url
+        variable: API_URL
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          api_url: API_URL
+        expression: >-
+          let origin = trim(components["api_url"]?.secret ?? "");
+          let cloud = "https://api.inngest.com";
+          let key = finding.secret;
+          origin in [cloud, cloud + "/", "\"" + cloud + "\"", "\"" + cloud + "/\"",
+            "'" + cloud + "'", "'" + cloud + "/'"] && key matches "^signkey-(prod|test|dev|branch)-[A-Za-z0-9]{24,80}$" ? (
+            let r = http.get("https://api.inngest.com/v2/apps?limit=1",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.metadata?.fetchedAt) == "string" && r.json?.page?.limit == 1 &&
+              (r.json?.data == nil || type(r.json?.data) == "array") &&
+              (r.json?.page?.hasMore == nil || type(r.json?.page?.hasMore) == "bool")
+              ? {"result": "valid"}
+              : r.status == 401 && type(r.json?.errors) == "array" &&
+                  any(r.json.errors, #?.code == "authorization_header_missing" &&
+                    #?.message == "authorization header missing or invalid")
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "Inngest Cloud API URL and signing key required"}
+
+  - name: Inngest API URL
+    id: kingfisher.inngest-signing-key.api-url
+    visible: false
+    confidence: medium
+    min_entropy: 0
+    pattern: |
+      (?xm)
+      ^ [\t\x20]{0,16} (?:export[\t\x20]{1,8})?
+      INNGEST_(?:API_)?BASE_URL [\t\x20]{0,16} = [\t\x20]{0,16} ([^\r\n]{1,256}) \r? $
+    examples:
+      - 'INNGEST_API_BASE_URL=https://api.inngest.com'
+      - 'export INNGEST_BASE_URL="https://inngest.internal.example"'
+    negative_examples:
+      - 'INNGEST_EVENT_API_BASE_URL=https://inn.gs'
+      - 'INNGEST_BASE_URL='
+    references:
+      - https://www.inngest.com/docs/reference/go/dev-and-production#self-hosting
+      - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/src/helpers/consts.ts#L29-L35
+      - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/package.json#L300
+
+  - name: Inngest Event Key
+    id: kingfisher.inngest-event-key
+    pattern: |-
+      (?xi)
+      \b
+      inngest
+      (?:.|[\n\r]){0,48}?
+      event[._-]?(?:key|token|secret)
+      ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+      (?-i:([A-Za-z0-9._~-]{24,128}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [signkey-, your_api_key, your-api-key, replace_with, replace-with, example, placeholder]
+    examples:
+      - 'INNGEST_EVENT_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'new Inngest({ id: "example-app", eventKey: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" })'
+      - 'inngest: { event_key: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" }'
+    negative_examples:
+      - 'OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'INNGEST_EVENT_KEY="your_api_key_here"'
+      - 'new EventClient({ eventKey: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" })'
+    references:
+      - https://www.inngest.com/docs/events/creating-an-event-key
+      - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/src/components/Inngest.ts#L335-L339
+      - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/src/components/Inngest.ts#L1192-L1205
+      - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/package.json#L300

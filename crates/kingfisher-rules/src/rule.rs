@@ -117,21 +117,20 @@ fn redact_http_auth(http: &mut HttpValidation) {
     }
 }
 
+pub use crate::betterleaks::BetterleaksExprSemantics;
+
 /// A Betterleaks validation expression parsed at snapshot-generation time.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct BetterleaksValidation {
     /// Original Betterleaks expression retained for development-time inspection.
     #[cfg(debug_assertions)]
-    #[serde(default)]
     pub source: String,
-    #[serde(deserialize_with = "deserialize_betterleaks_expression")]
     pub expression: BetterleaksExpr,
+    /// Explicit opt-in to the upstream provider expression dialect.
+    #[serde(skip_serializing_if = "BetterleaksExprSemantics::is_legacy")]
+    pub expr_semantics: BetterleaksExprSemantics,
     /// Optional Betterleaks analysis program, evaluated only by explicit access mapping.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_betterleaks_expression"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub analyze: Option<BetterleaksExpr>,
     /// Betterleaks component rule ID to the Kingfisher dependency variable populated at runtime.
     #[serde(default)]
@@ -189,6 +188,7 @@ pub enum BetterleaksAccessMapHandler {
     Openai,
     Paypal,
     Pinecone,
+    Sendgrid,
     Sendinblue,
     Stripe,
     WeightsAndBiases,
@@ -378,7 +378,9 @@ pub enum Revocation {
     AWS,
     GCP,
     /// Explicit Betterleaks revocation program; never evaluated by scanning or validation.
-    Betterleaks(BetterleaksValidation),
+    Betterleaks(
+        #[serde(deserialize_with = "deserialize_betterleaks_revocation")] BetterleaksValidation,
+    ),
     Http(#[serde(deserialize_with = "deserialize_http_revocation")] HttpValidation),
     /// Multi-step HTTP revocation (up to 2 steps).
     /// Some services require looking up an ID before deletion.
@@ -398,40 +400,69 @@ impl Revocation {
     }
 }
 
-fn deserialize_betterleaks_expression<'de, D>(
-    deserializer: D,
-) -> std::result::Result<BetterleaksExpr, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Expression {
-        Ast(BetterleaksExpr),
-        Source(String),
-    }
-
-    match Expression::deserialize(deserializer)? {
-        Expression::Ast(expression) => Ok(expression),
-        Expression::Source(source) => {
-            let expression = crate::betterleaks::parse_custom_expression(&source)
-                .map_err(serde::de::Error::custom)?;
-            serde_json::from_value(expression).map_err(serde::de::Error::custom)
+impl<'de> Deserialize<'de> for BetterleaksValidation {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Expression {
+            Ast(BetterleaksExpr),
+            Source(String),
         }
+
+        #[derive(Deserialize)]
+        struct Content {
+            #[cfg(debug_assertions)]
+            #[serde(default)]
+            source: String,
+            expression: Expression,
+            #[serde(default)]
+            expr_semantics: BetterleaksExprSemantics,
+            analyze: Option<Expression>,
+            #[serde(default)]
+            components: BTreeMap<String, String>,
+            #[serde(default)]
+            capabilities: BetterleaksCapabilities,
+        }
+
+        let content = Content::deserialize(deserializer)?;
+        let parse = |expression| -> std::result::Result<BetterleaksExpr, D::Error> {
+            match expression {
+                Expression::Ast(expression) => Ok(expression),
+                Expression::Source(source) => {
+                    let expression = crate::betterleaks::parse_custom_provider_expression(
+                        &source,
+                        content.expr_semantics,
+                    )
+                    .map_err(serde::de::Error::custom)?;
+                    serde_json::from_value(expression).map_err(serde::de::Error::custom)
+                }
+            }
+        };
+        Ok(Self {
+            #[cfg(debug_assertions)]
+            source: content.source,
+            expression: parse(content.expression)?,
+            expr_semantics: content.expr_semantics,
+            analyze: content.analyze.map(parse).transpose()?,
+            components: content.components,
+            capabilities: content.capabilities,
+        })
     }
 }
 
-fn deserialize_optional_betterleaks_expression<'de, D>(
+fn deserialize_betterleaks_revocation<'de, D>(
     deserializer: D,
-) -> std::result::Result<Option<BetterleaksExpr>, D::Error>
+) -> std::result::Result<BetterleaksValidation, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    struct Expression(
-        #[serde(deserialize_with = "deserialize_betterleaks_expression")] BetterleaksExpr,
-    );
-    Option::<Expression>::deserialize(deserializer).map(|value| value.map(|value| value.0))
+    let content = BetterleaksValidation::deserialize(deserializer)?;
+    if !content.expr_semantics.is_legacy() {
+        return Err(serde::de::Error::custom("expr_semantics applies to validation and analysis"));
+    }
+    Ok(content)
 }
 
 fn deserialize_http_revocation<'de, D>(

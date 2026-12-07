@@ -243,6 +243,20 @@ pub async fn search_pages(
     Ok(pages)
 }
 
+fn sanitize_filename_component(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|ch| match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+
+    let trimmed = sanitized.trim_matches([' ', '.']);
+    if trimmed.is_empty() { "page".to_string() } else { trimmed.to_string() }
+}
+
 pub async fn download_pages_to_dir(
     confluence_url: Url,
     cql: &str,
@@ -250,15 +264,15 @@ pub async fn download_pages_to_dir(
     ignore_certs: bool,
     output_dir: &PathBuf,
 ) -> Result<Vec<(PathBuf, String)>> {
-    std::fs::create_dir_all(output_dir)?;
+    tokio::fs::create_dir_all(output_dir).await?;
     let pages = search_pages(confluence_url.clone(), cql, max_results, ignore_certs).await?;
     let mut paths = Vec::new();
     // `webui` is relative to the same context path as the API.
     let site_url = normalize_confluence_base(&confluence_url);
     let web_base = site_url.as_str().trim_end_matches('/').to_string();
     for page in pages {
-        let file = output_dir.join(format!("{}.json", page.id));
-        std::fs::write(&file, serde_json::to_vec(&page)?)?;
+        let file = output_dir.join(format!("{}.json", sanitize_filename_component(&page.id)));
+        tokio::fs::write(&file, serde_json::to_vec(&page)?).await?;
         let link = format!("{}{}", web_base, page.links.webui);
         paths.push((file, link));
     }
@@ -721,5 +735,35 @@ mod tests {
             .unwrap();
         assert_eq!(pages.len(), 2);
         assert!(!NetworkLimits::current().unlimited_results);
+    }
+
+    #[tokio::test]
+    async fn download_pages_to_dir_sanitizes_page_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [
+                    {"id": "../../escape", "title": "first", "_links": {"webui": "/pages/1"}}
+                ],
+                "_links": {}
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let output_dir = dir.path().to_path_buf();
+        let paths = with_confluence_token(super::download_pages_to_dir(
+            Url::parse(&server.uri()).unwrap(),
+            "type=page",
+            5,
+            false,
+            &output_dir,
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].0.parent(), Some(output_dir.as_path()));
     }
 }

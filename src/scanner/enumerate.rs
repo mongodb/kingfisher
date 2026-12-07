@@ -3214,7 +3214,7 @@ mod tests {
             index.dangerously_push_entry(Default::default(), *id, *flags, *mode, path.as_bstr());
         }
         index.sort_entries();
-        index.write(Default::default())?;
+        index.write(Default::default(), Default::default())?;
         Ok(())
     }
 
@@ -3390,7 +3390,7 @@ mod tests {
         // Reopening recognizes the sparse mode; writing adds its required sdir extension.
         let mut sparse = repo.open_index()?;
         assert!(sparse.is_sparse());
-        sparse.write(Default::default())?;
+        sparse.write(Default::default(), Default::default())?;
         let before = fs::read(repo.index_path())?;
         let result = staged_diff(&repo, None, None)?;
         let GitBlobSource::Precomputed(blobs) = result.blobs else {

@@ -16,11 +16,44 @@ const nonCargoSources = [
   'NOTICE',
   'crates/kingfisher-core/data/tokei-LICENSE-MIT',
   'crates/kingfisher-rules/generated/NOTICES.txt',
+  'third-party/aws-inventory/NOTICE',
+  'third-party/aws-inventory/LICENSE',
   'third-party/kingfisher-vectorscan/NOTICE',
   'third-party/kingfisher-vectorscan/LICENSE-VECTORSCAN',
   'third-party/kingfisher-vectorscan/LICENSE-APACHE',
   'third-party/kingfisher-vectorscan/LICENSE-MIT',
 ];
+const sdkSources = nonCargoSources.filter(source => !source.startsWith('third-party/aws-inventory/'));
+const artifacts = {
+  cli: {
+    name: 'Kingfisher CLI',
+    output: 'third-party/cli/THIRD_PARTY_NOTICES',
+    sources: nonCargoSources,
+    package: 'kingfisher-bin',
+    targets: [
+      'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl',
+      'x86_64-apple-darwin', 'aarch64-apple-darwin',
+      'x86_64-pc-windows-gnu', 'aarch64-pc-windows-gnullvm',
+    ],
+    features(target) {
+      return target.endsWith('-apple-darwin') ? ['--no-default-features', '--features', 'system-alloc'] : [];
+    },
+  },
+  node: {
+    name: 'Kingfisher Node.js native add-on',
+    output: 'javascript/THIRD_PARTY_NOTICES',
+    sources: sdkSources,
+    package: 'kingfisher-node',
+    targets: require('../javascript/scripts/targets.cjs').map(({ target }) => target),
+  },
+  python: {
+    name: 'Kingfisher Python SDK',
+    output: 'python/THIRD_PARTY_NOTICES',
+    sources: sdkSources,
+    package: 'kingfisher-python',
+    targets: ['all'],
+  },
+};
 function cargo(args, cwd = root) {
   return execFileSync('cargo', args, { cwd, encoding: 'utf8', maxBuffer: 128 * 1024 * 1024,
     env: { ...process.env, CARGO_NET_OFFLINE: 'true' } });
@@ -77,8 +110,8 @@ function inventory(text) {
   assert.equal(entries.size, [...cargoText.matchAll(/^- package_name:/gm)].length, 'Malformed notice inventory');
   return entries;
 }
-function dependencies(run = cargo) {
-  const meta = JSON.parse(run(['metadata', '--locked', '--offline', '--all-features', '--format-version', '1']));
+function dependencies(run = cargo, artifact, metadata) {
+  const meta = metadata ?? workspaceMetadata(run);
   const members = new Set(meta.workspace_members);
   const firstPartyNames = new Set(meta.packages.filter(pkg => members.has(pkg.id)).map(pkg => pkg.name));
   const packages = new Map();
@@ -89,8 +122,11 @@ function dependencies(run = cargo) {
   }
   // --workspace includes tools and future members; --all-features includes opt-in
   // validators/allocators. --target all is a union, not a cross-compilation.
-  const tree = run(['tree', '--locked', '--offline', '--workspace', '--all-features', '--target', 'all',
-    '--edges', 'normal,build', '--prefix', 'none', '--format', '{p}']);
+  const args = ['tree', '--locked', '--offline', '--edges', 'normal,build', '--prefix', 'none', '--format', '{p}'];
+  const tree = artifact
+    ? artifact.targets.map(target => run([...args, '-p', artifact.package, '--target', target,
+      ...(artifact.features?.(target) ?? [])])).join('\n')
+    : run([...args, '--workspace', '--all-features', '--target', 'all']);
   const expected = new Map();
   for (const match of tree.matchAll(/^([\w-]+) v([^\s]+)/gm)) {
     const key = `${match[1]}@${match[2]}`;
@@ -103,6 +139,9 @@ function dependencies(run = cargo) {
   }
   assert.ok(expected.size > 0, 'Cargo returned an empty dependency inventory');
   return expected;
+}
+function workspaceMetadata(run) {
+  return JSON.parse(run(['metadata', '--locked', '--offline', '--all-features', '--format-version', '1']));
 }
 function licenses(block) {
   const records = [];
@@ -267,27 +306,98 @@ function render(entries, supplementary = nonCargoSection()) {
     '# Each *text_... refers to the full verbatim text at &text_... in this file.\n' +
     [...entries].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, block]) => block).join('') + supplementary);
 }
+// Build a readable file without YAML escapes or aliases. A text can carry
+// distinct SPDX associations and source records, but its bytes appear once.
+function renderArtifact(name, entries, sources, base = root) {
+  const groups = new Map();
+  function add(text, label, subject) {
+    if (!groups.has(text)) groups.set(text, new Map());
+    const labels = groups.get(text);
+    if (!labels.has(label)) labels.set(label, new Set());
+    labels.get(label).add(subject);
+  }
+  for (const [key, block] of [...entries].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+    for (const { license, text } of licenses(block)) add(text, license, key);
+    for (const [, source, hash, quoted] of block.matchAll(/^  - source: ([^\n]+)\n    sha256: ([^\n]+)\n    text: ([^\n]+)$/gm)) {
+      const text = scalar(quoted);
+      assert.equal(sha256(text), scalar(hash), `Invalid license evidence hash: ${key}`);
+      add(text, `License evidence (${scalar(source)})`, key);
+    }
+  }
+  for (const source of sources) {
+    const text = fs.readFileSync(path.join(base, source), 'utf8');
+    assert.ok(text.trim(), `Empty attribution: ${source}`);
+    add(text, 'Incorporated material', source);
+  }
+
+  const separator = '-'.repeat(72);
+  const sections = [`Third-party licenses and attributions for ${name}\n`,
+    'Each entry lists the packages or sources that share the exact text below it.\n'];
+  for (const [text, labels] of groups) {
+    const header = [separator];
+    for (const [label, subjects] of labels) {
+      header.push(label);
+      let line = '  ';
+      for (const subject of subjects) {
+        const item = `${subject}; `;
+        if (line.length + item.length > 96 && line.length > 2) {
+          header.push(line.slice(0, -1));
+          line = '  ';
+        }
+        line += item;
+      }
+      header.push(line.slice(0, -2));
+    }
+    sections.push(`${header.join('\n')}\n\n${text}${text.endsWith('\n') ? '' : '\n'}`);
+  }
+  return sections.join('\n');
+}
+
+function artifactContents(artifact, entries, metadata, run = cargo) {
+  const expected = dependencies(run, artifact, metadata);
+  const selected = new Map([...expected.keys()].filter(key => entries.has(key)).map(key => [key, entries.get(key)]));
+  const overrides = Object.fromEntries(Object.entries(loadOverrides()).filter(([key]) => expected.has(key)));
+  validate(selected, expected, overrides);
+  return { output: renderArtifact(artifact.name, selected, artifact.sources), count: expected.size };
+}
+
 function main(argv = process.argv.slice(2)) {
-  assert.ok(argv.length === 1 && ['--check', '--generate', '--refresh'].includes(argv[0]), 'Use --check, --generate or --refresh');
   const file = path.join(root, 'THIRD_PARTY_NOTICES');
   const original = fs.readFileSync(file, 'utf8');
   const entries = inventory(original);
-  const expected = dependencies();
+  const metadata = workspaceMetadata(cargo);
+
+  if (argv.length === 4 && argv[0] === '--artifact' && argv[2] === '--output') {
+    assert.ok(Object.hasOwn(artifacts, argv[1]), `Unknown notice artifact: ${argv[1]}`);
+    const { output } = artifactContents(artifacts[argv[1]], entries, metadata);
+    fs.writeFileSync(argv[3], output);
+    return;
+  }
+
+  assert.ok(argv.length === 1 && ['--check', '--generate', '--refresh'].includes(argv[0]),
+    'Use --check, --generate, --refresh or --artifact cli|node|python --output PATH');
+  const expected = dependencies(cargo, undefined, metadata);
   if (argv[0] !== '--check') generate(entries, expected, { refresh: argv[0] === '--refresh' });
   validate(entries, expected);
   const output = render(entries);
-  const sdk = path.join(root, 'javascript', 'THIRD_PARTY_NOTICES');
+  const scoped = Object.values(artifacts).map(artifact => ({
+    artifact, ...artifactContents(artifact, entries, metadata),
+  }));
   if (argv[0] === '--check') {
     assert.equal(original, output, 'Non-Cargo notices/order are stale; run make notices');
-    assert.equal(fs.readFileSync(sdk, 'utf8'), output, 'SDK notices must match the shared inventory; run make notices');
+    for (const { artifact, output: content } of scoped) {
+      assert.equal(fs.readFileSync(path.join(root, artifact.output), 'utf8'), content,
+        `${artifact.output} is stale; run make notices`);
+    }
   } else {
     // No outputs are written until every license and source has passed checks.
     fs.writeFileSync(file, output);
-    fs.writeFileSync(sdk, output);
+    for (const { artifact, output: content } of scoped) fs.writeFileSync(path.join(root, artifact.output), content);
   }
   console.log(`Verified ${expected.size} exact third-party crate/version notices: all workspace members/features/platforms, normal + build + proc macros; dev-only and first-party crates excluded.`);
+  for (const { artifact, count } of scoped) console.log(`${artifact.name}: ${count} scoped entries in ${artifact.output}.`);
   console.log(`Unresolved license texts: 0. Preserved ${nonCargoSources.length} independent non-Cargo notice/license sources.`);
 }
 if (require.main === module) main();
 module.exports = { inventory, dependencies, validate, generate, placeholders, licenses, satisfies, entry, complete,
-  render, nonCargoSection, nonCargoSources, sha256, expandTexts, deduplicateTexts };
+  render, nonCargoSection, nonCargoSources, sha256, expandTexts, deduplicateTexts, renderArtifact };

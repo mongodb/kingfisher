@@ -8,7 +8,7 @@ snapshots, diffs, and staged changes directly from the repository.
 
 ```toml
 [dependencies]
-kingfisher-scanner = "4.1.0"
+kingfisher-scanner = "5.0.0"
 anyhow = "1"
 ```
 
@@ -66,6 +66,17 @@ The selected environment stays in the private credential snapshot. See the
 custom filters can use `Scanner::scan_blob_with_attributes` with caller-supplied
 `path`, `git.sha`, or other metadata. See the [library guide](../../docs/LIBRARY.md)
 and [rule format guide](../../docs/RULES.md).
+
+## Migrating to 5.0
+
+Use core `3.0.0`, rules `4.0.0`, and scanner `5.0.0` together when depending on
+these crates directly. Scanner 5.x re-exports core 3.x and rules 4.x types:
+public Git types under the `git` feature now come from `gix` 0.91, and
+`BetterleaksValidation` adds `expr_semantics` (`BetterleaksExprSemantics::Legacy`
+preserves existing evaluator behavior for Rust struct literals). Existing Kingfisher
+YAML and Betterleaks TOML rule files, scanner behavior, and Python/npm runtime APIs
+remain compatible. See the
+[dependency migration guide](../../docs/LIBRARY.md#dependency-modernization-migration).
 
 ## Migrating to 4.0
 
@@ -228,7 +239,7 @@ scratch allocation or reentrant borrowing errors; prefer `try_with`.
 Validation is disabled by default. Enable all supported validators and revocation:
 
 ```toml
-kingfisher-scanner = { version = "4.1.0", features = ["validation"] }
+kingfisher-scanner = { version = "5.0.0", features = ["validation"] }
 ```
 
 `validation` enables every supported family and its dependencies. Legacy

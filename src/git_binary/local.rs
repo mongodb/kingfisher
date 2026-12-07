@@ -36,7 +36,7 @@ struct AdvertisedRef {
 
 impl AdvertisedRef {
     fn item(&self) -> Item<'_> {
-        Item { full_ref_name: self.name.as_bstr(), target: self.id.as_ref(), object: None }
+        Item { full_ref_name: self.name.as_bstr(), target: Some(self.id.as_ref()), object: None }
     }
 }
 
@@ -53,7 +53,7 @@ pub(super) fn fetch(
     interrupt: &AtomicBool,
 ) -> Result<Vec<BString>> {
     check_interrupt(interrupt)?;
-    let source = gix::open_opts(source, destination.open_options().clone())
+    let source = gix::open_opts(source, destination.open_options().clone_without_trust())
         .context("Failed to open local Git source")?;
     ensure!(source.object_hash() == destination.object_hash(), "Git object hash formats differ");
     let advertised = advertised_refs(&source, interrupt)?;
@@ -314,7 +314,7 @@ fn prune_edits(
     let (forward, fixes) = MatchGroup::from_fetch_specs(specs.iter().map(RefSpec::to_ref))
         .match_lhs(advertised_names.iter().map(|name| Item {
             full_ref_name: name.as_bstr(),
-            target: null.as_ref(),
+            target: Some(null.as_ref()),
             object: None,
         }))
         .validated()
@@ -557,7 +557,7 @@ fn update_shallow(
         repository.shallow_file()?,
         gix::lock::acquire::Fail::Immediately,
         None,
-        0,
+        Default::default(),
     )
     .context("Failed to lock local Git shallow boundary")?;
     ensure!(
@@ -918,7 +918,7 @@ mod tests {
             destination.shallow_file().unwrap(),
             gix::lock::acquire::Fail::Immediately,
             None,
-            0,
+            Default::default(),
         )
         .unwrap();
         let error = fetch(&source_path, &destination, &selected, &interrupt).unwrap_err();

@@ -21,7 +21,7 @@ only when you pass `--config FILE` explicitly:
 kingfisher scan . --config ./kingfisher.yaml
 ```
 
-Add [`--preview`](basic-scanning.md#preview-a-scan) to inspect the inputs, filters, rule selection,
+Add [`--preview`](../usage/basic-scanning.md#preview-a-scan) to inspect the inputs, filters, rule selection,
 and internal-IP grants after config and CLI options are merged.
 
 A missing or malformed file is a fatal error — there is no silent fallback,

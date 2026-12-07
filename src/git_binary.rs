@@ -698,7 +698,7 @@ fn checkout(repo: &gix::Repository, interrupt: &AtomicBool) -> Result<()> {
         );
     }
     ensure!(!interrupt.load(Ordering::Relaxed), "Git checkout interrupted");
-    index.write(Default::default())?;
+    index.write(Default::default(), Default::default())?;
     Ok(())
 }
 

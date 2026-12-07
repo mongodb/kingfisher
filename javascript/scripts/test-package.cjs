@@ -32,11 +32,10 @@ async function main() {
     fs.writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'kingfisher-package-check', version: '0.0.0', private: true }));
     execFileSync(process.execPath, [npm, 'install', main, platform, '--ignore-scripts',
       '--offline', '--omit=optional', '--no-audit', '--no-fund'], { cwd: project, env, stdio: 'pipe' });
-    const { notices } = require('./check-release.cjs');
-    for (const name of [pkg.name, `${pkg.name}-${target.suffix}`]) {
+    const { checkPackageNotices } = require('./check-release.cjs');
+    for (const [name, native] of [[pkg.name, false], [`${pkg.name}-${target.suffix}`, true]]) {
       const installed = path.join(project, 'node_modules', name);
-      for (const notice of notices) assert.deepEqual(fs.readFileSync(path.join(installed, notice)),
-        fs.readFileSync(path.join(root, notice)), `Packed notice differs: ${name}/${notice}`);
+      checkPackageNotices(installed, native);
       assert.ok(fs.statSync(path.join(installed, 'README.md')).size > 0);
       assert.ok(!fs.existsSync(path.join(installed, 'PUBLISHING.md')), 'Maintainer runbook leaked into consumer package');
     }

@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Infisical Legacy Service Token
+    id: kingfisher.infisical-service-token
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_.-])
+      (st\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[0-9a-f]{32})
+      (?:[^A-Za-z0-9_.-]|\z)
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+    examples:
+      - 'st.86bf47e2-8a6c-4538-b50a-5839deeda727.5fe7239082bd46c17e4d8a95f21b3607'
+    negative_examples:
+      - 'example_st.86bf47e2-8a6c-4538-b50a-5839deeda727.5fe7239082bd46c17e4d8a95f21b3607'
+      - 'prefix-st.86bf47e2-8a6c-4538-b50a-5839deeda727.5fe7239082bd46c17e4d8a95f21b3607'
+      - 'foo.st.86bf47e2-8a6c-4538-b50a-5839deeda727.5fe7239082bd46c17e4d8a95f21b3607'
+      - 'st.86bf47e2-8a6c-4538-b50a-5839deeda727.5fe7239082bd46c17e4d8a95f21b3607_incorrect'
+    references:
+      - https://infisical.com/docs/internals/service-tokens
+      - https://github.com/Infisical/infisical/blob/2c3e7d20726c6f16bb653b916ddb72b5ca5f05cf/LICENSE#L1-L6
+      - https://github.com/Infisical/infisical/blob/2c3e7d20726c6f16bb653b916ddb72b5ca5f05cf/docs/internals/service-tokens.mdx#L20-L25
+      - https://github.com/Infisical/infisical/blob/70fb951b66d4dbeb9bad860e22ca04106dc574d3/backend/src/services/service-token/service-token-service.ts#L150-L172
+      - https://github.com/Infisical/infisical/blob/70fb951b66d4dbeb9bad860e22ca04106dc574d3/LICENSE#L1-L6
+
+  - name: Infisical Universal Auth Client Secret
+    id: kingfisher.infisical-universal-auth-client-secret
+    pattern: |-
+      (?xi)
+      \b infisical (?:.|[\n\r]){0,48}?
+      (?: secret | private | access | key | token | auth(?:orization)? )
+      (?:.|[\n\r]){0,24}?
+      [^0-9a-fA-F]
+      (?-i:([0-9a-f]{64})) (?: [^0-9a-fA-F] | \z )
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 8
+    examples:
+      - 'INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET="37892d83775ab4adfd498e9a0b6eaf5ac2877dd6c531a34ddce3565a4ae065be"'
+      - 'INFISICAL_CLIENT_SECRET="6f486c35d2fafcf485279d3f1ef5e0ad0d671bf9952aa4f35295d2ba04e66f98"'
+      - 'infisical.client_secret = "f3b72d01c86a59e4b0c1d82cb986f75ca247d0fa195e335b9741a6a8cbfe4d09"'
+      - |-
+        infisical:
+          universalAuth:
+            clientSecret: "37892d83775ab4adfd498e9a0b6eaf5ac2877dd6c531a34ddce3565a4ae065be"
+    negative_examples:
+      - 'OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET="your_api_key_here"'
+      - 'CLIENT_SECRET="6f486c35d2fafcf485279d3f1ef5e0ad0d671bf9952aa4f35295d2ba04e66f98"'
+      - 'INFISICAL_CLIENT_SECRET="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+    references:
+      - https://github.com/Infisical/infisical-ksp/blob/caf1f21f247aafc9204ef1e65b96443963ae398b/README.md#L129-L150
+      - https://github.com/Infisical/infisical-ksp/blob/caf1f21f247aafc9204ef1e65b96443963ae398b/LICENSE
+      - https://infisical.com/docs/documentation/platform/identities/universal-auth
+      - https://infisical.com/blog/secure-secrets-management-for-cursor-cloud-agents
+      - https://github.com/Infisical/infisical/blob/70fb951b66d4dbeb9bad860e22ca04106dc574d3/backend/src/services/identity-ua/identity-ua-service.ts#L829-L844
+      - https://github.com/Infisical/infisical/blob/70fb951b66d4dbeb9bad860e22ca04106dc574d3/LICENSE#L1-L6

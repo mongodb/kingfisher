@@ -286,7 +286,8 @@ kingfisher scan docker ghcr.io/owasp/wrongsecrets/wrongsecrets-master:latest-mas
 #    - Basic auth:     "user:pass"
 #    - Bearer only:    "TOKEN"
 export KF_DOCKER_TOKEN="AWS:$(aws ecr get-login-password --region us-east-1)"
-kingfisher scan docker some-private-registry.dkr.ecr.us-east-1.amazonaws.com/base/amazonlinux2023:latest
+kingfisher scan docker \
+  some-private-registry.dkr.ecr.us-east-1.amazonaws.com/base/amazonlinux2023:latest
 
 # 3) Or rely on your Docker CLI login/keychain:
 #    (e.g. aws ecr get-login-password … | docker login …)
@@ -626,7 +627,9 @@ kingfisher scan https://gitlab.com/group/project.git \
 kingfisher scan https://gitlab.com/group/project.git --repo-artifacts
 
 # Private projects or artifacts
-KF_GITLAB_TOKEN="glpat-…" kingfisher scan https://gitlab.com/group/private_project.git --repo-artifacts
+KF_GITLAB_TOKEN="glpat-…" \
+  kingfisher scan https://gitlab.com/group/private_project.git \
+    --repo-artifacts
 ```
 
 ### Scan a self-hosted (Omnibus / Cloud Native) GitLab instance
@@ -755,7 +758,10 @@ Use [`azure-blob`](#azure-blob-storage) for Azure Blob Storage containers.
 kingfisher scan azure --azure-organization my-org
 
 # Azure Repos Server example
-KF_AZURE_PAT="pat" kingfisher scan azure --azure-organization DefaultCollection --base-url https://ado.internal.example/tfs/
+KF_AZURE_PAT="pat" \
+  kingfisher scan azure \
+    --azure-organization DefaultCollection \
+    --base-url https://ado.internal.example/tfs/
 ```
 
 ### Scan specific Azure Repos projects
@@ -787,7 +793,10 @@ kingfisher scan azure --azure-organization my-org --list-only
 # list repositories for specific projects
 kingfisher scan azure --azure-project my-org/app --azure-project my-org/api --list-only
 # skip specific repositories while listing (supports glob patterns)
-kingfisher scan azure --azure-organization my-org --azure-exclude my-org/**/experimental-* --list-only
+kingfisher scan azure \
+  --azure-organization my-org \
+  --azure-exclude my-org/**/experimental-* \
+  --list-only
 ```
 
 ## Gitea
@@ -797,7 +806,10 @@ kingfisher scan azure --azure-organization my-org --azure-exclude my-org/**/expe
 ```bash
 kingfisher scan gitea --organization my-org
 # self-hosted example
-KF_GITEA_TOKEN="gtoken" kingfisher scan gitea --organization platform --api-url https://gitea.internal.example/api/v1/
+KF_GITEA_TOKEN="gtoken" \
+  kingfisher scan gitea \
+    --organization platform \
+    --api-url https://gitea.internal.example/api/v1/
 ```
 
 ### Scan Gitea user
@@ -840,7 +852,11 @@ kingfisher scan gitea --organization my-org --list-only
 # enumerate every organization visible to the authenticated user
 KF_GITEA_TOKEN="gtoken" kingfisher scan gitea --all-organizations --list-only
 # self-hosted example
-KF_GITEA_TOKEN="gtoken" kingfisher scan gitea --user johndoe --api-url https://gitea.internal.example/api/v1/ --list-only
+KF_GITEA_TOKEN="gtoken" \
+  kingfisher scan gitea \
+    --user johndoe \
+    --api-url https://gitea.internal.example/api/v1/ \
+    --list-only
 ```
 
 ## Bitbucket
@@ -920,7 +936,10 @@ kingfisher scan bitbucket --workspace my-team --list-only
 KF_BITBUCKET_TOKEN="$BITBUCKET_TOKEN" \
   kingfisher scan bitbucket --all-workspaces --list-only
 # filter out repositories using glob patterns
-kingfisher scan bitbucket --workspace my-team --bitbucket-exclude my-team/**/experimental-* --list-only
+kingfisher scan bitbucket \
+  --workspace my-team \
+  --bitbucket-exclude my-team/**/experimental-* \
+  --list-only
 ```
 
 ### Authenticate to Bitbucket

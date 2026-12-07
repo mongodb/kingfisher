@@ -1,9 +1,12 @@
 """Check native Linux packages without requiring RPM/DPKG or installing anything."""
 
 import copy
+import hashlib
 import importlib.util
+import io
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import tomllib
 import unittest
@@ -243,14 +246,42 @@ class WorkflowTests(unittest.TestCase):
                                 job.index("name: Move artifact to dist"))
 
 
-class PackageHeaderTests(unittest.TestCase):
+class PackageArtifactTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="linux packages ")
         self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name)
+        self.sources = self.directory / "repository"
+        self.notices = {}
+        for source, dest in packages.NOTICE_ASSETS.items():
+            path = self.sources / source
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = f"{source}\n".encode()
+            path.write_bytes(content)
+            self.notices[dest] = content
         for arch in ("x64", "arm64"):
             for suffix in ("deb", "rpm"):
                 (self.directory / f"kingfisher-linux-{arch}.{suffix}").touch()
+            self.write_linux_archive(arch)
+
+    @staticmethod
+    def write_tar(archive, entries):
+        for path, content in entries.items():
+            member = tarfile.TarInfo(path)
+            member.size = len(content)
+            archive.addfile(member, io.BytesIO(content))
+
+    def write_linux_archive(self, arch, notices=None):
+        if notices is None:
+            notices = {f"notices/{Path(dest).name}": data for dest, data in self.notices.items()}
+        with tarfile.open(self.directory / f"kingfisher-linux-{arch}.tgz", "w:gz") as archive:
+            self.write_tar(archive, notices)
+
+    def deb_payload(self, notices):
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w:") as archive:
+            self.write_tar(archive, {f".{dest}": data for dest, data in notices.items()})
+        return stream.getvalue()
 
     def outputs(self, arch="x64", version="2.11.0"):
         deb_arch, rpm_arch = packages.ARCHITECTURES[arch]
@@ -260,35 +291,62 @@ class PackageHeaderTests(unittest.TestCase):
             "kingfisher-bin <= 2.11.0-1\n",
             f"kingfisher = {version}-1\nkingfisher({rpm_arch}) = {version}-1\n"
             "kingfisher-bin = 2.11.0-1\n",
+            self.deb_payload(self.notices),
+            "8\n" + "".join(f"{dest}\t{hashlib.sha256(data).hexdigest()}\n"
+                            for dest, data in self.notices.items()),
         ]
 
     def check(self, outputs, arch="x64", version="2.11.0"):
         replies = [subprocess.CompletedProcess([], 0, stdout=output, stderr="") for output in outputs]
-        with patch.object(packages.subprocess, "run", side_effect=replies) as run:
+        with patch.object(packages, "ROOT", self.sources), \
+             patch.object(packages.subprocess, "run", side_effect=replies) as run:
             packages.check_packages(self.directory, arch, version)
         return run
 
-    def test_accepts_both_architectures_and_queries_only_headers(self):
+    def test_accepts_both_architectures_without_installing_packages(self):
         for arch in ("x64", "arm64"):
             with self.subTest(arch=arch):
                 run = self.check(self.outputs(arch), arch)
                 commands = [call.args[0] for call in run.call_args_list]
-                self.assertEqual(len(commands), 4)
+                self.assertEqual(len(commands), 6)
                 self.assertEqual(commands[0][:2], ["dpkg-deb", "--show"])
-                for command in commands[1:]:
+                for command in commands[1:4] + commands[5:]:
                     self.assertEqual(command[:2], ["rpm", "-qp"])
                 self.assertEqual(commands[2][2], "--obsoletes")
                 self.assertEqual(commands[3][2], "--provides")
+                self.assertEqual(commands[4][:2], ["dpkg-deb", "--fsys-tarfile"])
+                self.assertIn("%{FILEDIGESTS}", commands[5][3])
                 for command in commands:
                     self.assertEqual(Path(command[-1]).parent, self.directory)
                     self.assertIn(f"linux-{arch}.", command[-1])
-                for call in run.call_args_list:
+                for index, call in enumerate(run.call_args_list):
                     self.assertTrue(call.kwargs["check"])
-                    self.assertTrue(call.kwargs["text"])
+                    self.assertEqual(call.kwargs["text"], index != 4)
                     self.assertNotIn("shell", call.kwargs)
 
     def test_future_release_headers_keep_fixed_migration_alias(self):
         self.check(self.outputs(version="2.12.0"), version="2.12.0")
+
+    def test_rejects_missing_archived_license(self):
+        notices = {f"notices/{Path(dest).name}": data for dest, data in self.notices.items()}
+        del notices["notices/LICENSE"]
+        self.write_linux_archive("arm64", notices)
+        with self.assertRaisesRegex(ValueError, "Linux archive missing notices: notices/LICENSE"):
+            self.check(self.outputs("arm64"), "arm64")
+
+    def test_rejects_deb_notice_with_changed_bytes(self):
+        outputs = self.outputs()
+        notices = {**self.notices, "/usr/share/doc/kingfisher/THIRD_PARTY_NOTICES": b"old inventory"}
+        outputs[4] = self.deb_payload(notices)
+        with self.assertRaisesRegex(ValueError, "DEB notice does not match source: .*/THIRD_PARTY_NOTICES"):
+            self.check(outputs)
+
+    def test_rejects_rpm_notice_with_changed_bytes(self):
+        outputs = self.outputs()
+        contents = self.notices["/usr/share/doc/kingfisher/THIRD_PARTY_NOTICES"]
+        outputs[5] = outputs[5].replace(hashlib.sha256(contents).hexdigest(), "0" * 64)
+        with self.assertRaisesRegex(ValueError, "RPM notice digest does not match source: .*/THIRD_PARTY_NOTICES"):
+            self.check(outputs)
 
     def test_rejects_bad_deb_headers(self):
         for header in (

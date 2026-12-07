@@ -73,10 +73,10 @@ pub use utils::{find_closest_variable, process_captures};
 pub use validation_body::{ValidationResponseBody, as_str, clone_as_string, from_string};
 
 pub use http_validation::{
-    SSRF_BLOCKED_MESSAGE, SsrfBlockedError, build_request_builder, check_host_resolvable,
-    check_url_resolvable, generate_http_cache_key_parts, is_ssrf_safe_ip, parse_http_method,
-    process_headers, retry_multipart_request, retry_request, validate_response,
-    with_request_template_globals,
+    SSRF_BLOCKED_MESSAGE, SsrfBlockedError, SsrfSafeResolver, build_request_builder,
+    check_host_resolvable, check_url_resolvable, error_contains_ssrf_block,
+    generate_http_cache_key_parts, is_ssrf_safe_ip, parse_http_method, process_headers,
+    retry_multipart_request, retry_request, validate_response, with_request_template_globals,
 };
 
 pub use raw::{RawValidationOutcome, required_vars as raw_required_vars, validate_raw};

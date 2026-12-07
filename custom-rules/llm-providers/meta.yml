@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Meta Model API Key
+    id: kingfisher.meta-model-api-key
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (LLM_[0-9]{1,20}_[A-Za-z0-9_-]{20,64})
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [your_key, your-key, example, placeholder]
+    examples:
+      - 'MODEL_API_KEY="LLM_0000000000000000_bF7pdN6xkV4rH9tqJ1mC3zAuX2eL5gRW"'
+      - 'Authorization: Bearer LLM_0000000000000001_jN3Pc8a-rRW4X_AUsq5bp9D7wmzK2tHd'
+    negative_examples:
+      - 'LLM_0000000000000000_bF7.....gRW'
+      - 'LLM_metadata_bF7pdN6xkV4rH9tqJ1mC3zAuX2eL5gRW'
+      - 'LLM__bF7pdN6xkV4rH9tqJ1mC3zAuX2eL5gRW'
+      - 'prefix_LLM_0000000000000000_bF7pdN6xkV4rH9tqJ1mC3zAuX2eL5gRW'
+      - 'prefix-LLM_0000000000000000_bF7pdN6xkV4rH9tqJ1mC3zAuX2eL5gRW'
+    references:
+      - https://dev.meta.ai/docs/authentication
+      - https://dev.meta.ai/docs/api-reference/models/list-models
+      - https://dev.meta.ai/docs/api-reference/models/schemas
+      - https://dev.meta.ai/docs/error-handling
+      - https://github.com/meta-llama/llama-stack/blob/812498eed65dd154204194c1cf39aa0c1ff231ad/src/ogx/providers/remote/inference/meta/config.py#L14-L39
+      - https://github.com/meta-llama/llama-stack/blob/812498eed65dd154204194c1cf39aa0c1ff231ad/src/ogx/providers/remote/inference/meta/meta.py#L7-L28
+      - https://github.com/meta-llama/llama-stack/blob/812498eed65dd154204194c1cf39aa0c1ff231ad/src/ogx/providers/utils/inference/openai_mixin.py#L211-L221
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.get("https://api.meta.ai/v1/models",
+            {"Authorization": "Bearer " + finding.secret});
+          r.status == 200 && r.json?.object == "list" && type(r.json?.data) == "array"
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.error?.code == "invalid_api_key"
+              ? {"result": "invalid"} : validate.unknown(r)

@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: n8n Public API Key
+    id: kingfisher.n8n-api-key
+    pattern: |
+      (?xi)
+      \b
+      n8n
+      (?:.|[\n\r]){0,48}?
+      (?:api[._-]?(?:key|token)|apikey|secret|private|access|token|auth(?:orization)?)
+      (?:.|[\n\r]){0,24}?
+      [^A-Za-z0-9_.-]
+      (?-i:(eyJ[A-Za-z0-9_-]{16,128}\.eyJ[A-Za-z0-9_-]{16,1024}\.[A-Za-z0-9_-]{32,128}))
+      (?:[^A-Za-z0-9_.-]|\z)
+    confidence: high
+    min_entropy: 3.5
+    specificity: 10
+    examples:
+      - 'N8N_API_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhOWM0MDdkNi0xMmZlLTRhYmItOWMwZC1lODkxMzRiMmY2ZTciLCJpc3MiOiJuOG4iLCJqdGkiOiI1Zjk2ODlhYS00MDY5LTRmODEtYWRlZC00NWMzMGFmMDMyZDEiLCJpYXQiOjE3NjQ1MDkzMDMsImF1ZCI6InB1YmxpYy1hcGkifQ.Ro2mhT9nrsgdcpqfc2M96_JvOaxKf4b1XDd4C9zPXnI"'
+      - 'os.environ["N8N_API_KEY"] = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhOWM0MDdkNi0xMmZlLTRhYmItOWMwZC1lODkxMzRiMmY2ZTciLCJpc3MiOiJuOG4iLCJqdGkiOiI1Zjk2ODlhYS00MDY5LTRmODEtYWRlZC00NWMzMGFmMDMyZDEiLCJpYXQiOjE3NjQ1MDkzMDMsImF1ZCI6InB1YmxpYy1hcGkifQ.Ro2mhT9nrsgdcpqfc2M96_JvOaxKf4b1XDd4C9zPXnI"'
+      - 'n8n: { apiKey: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhOWM0MDdkNi0xMmZlLTRhYmItOWMwZC1lODkxMzRiMmY2ZTciLCJpc3MiOiJuOG4iLCJqdGkiOiI1Zjk2ODlhYS00MDY5LTRmODEtYWRlZC00NWMzMGFmMDMyZDEiLCJpYXQiOjE3NjQ1MDkzMDMsImF1ZCI6InB1YmxpYy1hcGkifQ.Ro2mhT9nrsgdcpqfc2M96_JvOaxKf4b1XDd4C9zPXnI" }'
+      - 'X-N8N-API-KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhOWM0MDdkNi0xMmZlLTRhYmItOWMwZC1lODkxMzRiMmY2ZTciLCJpc3MiOiJuOG4iLCJqdGkiOiI1Zjk2ODlhYS00MDY5LTRmODEtYWRlZC00NWMzMGFmMDMyZDEiLCJpYXQiOjE3NjQ1MDkzMDMsImF1ZCI6InB1YmxpYy1hcGkifQ.Ro2mhT9nrsgdcpqfc2M96_JvOaxKf4b1XDd4C9zPXnI'
+    negative_examples:
+      - 'N8N_API_KEY="${N8N_API_KEY}"'
+      - 'n8n.webhook_key = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhOWM0MDdkNi0xMmZlLTRhYmItOWMwZC1lODkxMzRiMmY2ZTciLCJpc3MiOiJuOG4iLCJqdGkiOiI1Zjk2ODlhYS00MDY5LTRmODEtYWRlZC00NWMzMGFmMDMyZDEiLCJpYXQiOjE3NjQ1MDkzMDMsImF1ZCI6InB1YmxpYy1hcGkifQ.Ro2mhT9nrsgdcpqfc2M96_JvOaxKf4b1XDd4C9zPXnI"'
+      - 'N8N_API_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjbGllbnRfaWQiOiJvdGhlcl9jbGllbnQifQ.truncated"'
+      - 'API_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhOWM0MDdkNi0xMmZlLTRhYmItOWMwZC1lODkxMzRiMmY2ZTciLCJpc3MiOiJuOG4iLCJqdGkiOiI1Zjk2ODlhYS00MDY5LTRmODEtYWRlZC00NWMzMGFmMDMyZDEiLCJpYXQiOjE3NjQ1MDkzMDMsImF1ZCI6InB1YmxpYy1hcGkifQ.Ro2mhT9nrsgdcpqfc2M96_JvOaxKf4b1XDd4C9zPXnI"'
+    references:
+      - https://docs.n8n.io/connect/n8n-api/authentication
+      - https://docs.n8n.io/connect/n8n-api/build-and-run/workflows#retrieve-all-workflows
+      - https://docs.n8n.io/connect/n8n-api/authentication#delete-an-api-key
+      - https://github.com/n8n-io/n8n/issues/21054
+      - https://github.com/n8n-io/n8n/issues/31011
+    depends_on_rule:
+      - rule_id: kingfisher.n8n-api-key.api-url
+        variable: API_URL
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          api_url: API_URL
+        expression: >-
+          let configured = trim(components["api_url"]?.secret ?? "");
+          let quoted = (configured startsWith "\"" && configured endsWith "\"") ||
+            (configured startsWith "'" && configured endsWith "'");
+          let url = quoted && len(configured) >= 2 ? configured[1:len(configured) - 1] : configured;
+          let key = finding.secret;
+          url matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.app\\.n8n\\.cloud(?:/api/v1)?/?$" &&
+            key matches "^eyJ[A-Za-z0-9_-]{16,128}\\.eyJ[A-Za-z0-9_-]{16,1024}\\.[A-Za-z0-9_-]{32,128}$" ? (
+            let claims = fromJSON(string(base64url.decode(split(key, ".")[1])));
+            claims?.iss == "n8n" && (claims?.aud == "public-api" || claims?.aud == ["public-api"]) ? (
+              let host = split(url, "/")[2];
+              let r = http.get("https://" + host +
+                "/api/v1/workflows?limit=1&excludePinnedData=true&name=__kingfisher_validation_probe_92e4c781__",
+                {"X-N8N-API-KEY": key, "Accept": "application/json"});
+              r.status == 200 && type(r.json?.data) == "array" && "nextCursor" in keys(r.json) &&
+                type(r.json?.nextCursor) in ["nil", "string"]
+                ? {"result": "valid"}
+                : r.status == 401 && (r.json?.message ?? "") == "Unauthorized"
+                  ? {"result": "invalid"} : validate.unknown(r)
+            ) : {"result": "skipped", "reason": "n8n Public API key claims required"}
+          ) : {"result": "skipped", "reason": "n8n Cloud URL and Public API key required"}
+
+  - name: n8n API URL
+    id: kingfisher.n8n-api-key.api-url
+    visible: false
+    confidence: medium
+    min_entropy: 0
+    pattern: |
+      (?xm)
+      ^[\t\x20]{0,16}(?:export[\t\x20]{1,8})?
+      N8N_API_URL[\t\x20]{0,16}=[\t\x20]{0,16}([^\r\n]{1,256})\r?$
+    examples:
+      - 'N8N_API_URL="https://example-tenant.app.n8n.cloud/api/v1"'
+      - 'export N8N_API_URL=http://localhost:5678/api/v1'
+    negative_examples:
+      - 'OTHER_API_URL=https://example-tenant.app.n8n.cloud'
+      - 'N8N_API_URL='
+    references:
+      - https://docs.n8n.io/connect/n8n-api/authentication/
+      - https://github.com/czlonkowski/n8n-mcp/blob/c8e7e467d48a7e98b967796d38ab9ae2a3542658/README.md#L417-L422
+      - https://github.com/czlonkowski/n8n-mcp/blob/c8e7e467d48a7e98b967796d38ab9ae2a3542658/LICENSE

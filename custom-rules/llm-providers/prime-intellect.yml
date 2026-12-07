@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Prime Intellect API Key
+    id: kingfisher.prime-intellect-api-key
+    confidence: medium
+    pattern: |
+      (?xi)
+      \b
+      (?:
+        prime[._-]?intellect (?:.|[\n\r]){0,48}?
+        (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+        | prime[._-]?(?:api[._-]?key|auth[._-]?token|secret[._-]?key|access[._-]?token)
+      )
+      (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+      ["'\x60]? \]? [\t\x20]{0,16}
+      (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+      ["'\x60]?
+      (?-i:([A-Za-z0-9._~-]{24,512}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [replace-with, replace_with, your-api-key, your_api_key]
+    examples:
+      - 'PRIME_API_KEY="X82Qe4M6TB3R1nbzeKC7Awv5PtFjcqHm"'
+      - 'primeIntellect: { apiKey: "X82Qe4M6TB3R1nbzeKC7Awv5PtFjcqHm" }'
+      - 'curl https://api.primeintellect.ai/api/v1/user/whoami -H "Authorization: Bearer X82Qe4M6TB3R1nbzeKC7Awv5PtFjcqHm"'
+    negative_examples:
+      - 'API_KEY="X82Qe4M6TB3R1nbzeKC7Awv5PtFjcqHm"'
+      - 'PRIME_API_KEY="replace-with-your-prime-key"'
+      - 'PRIME_API_KEY="${PRIME_API_KEY}"'
+      - 'prime_access_url = "https://api.primeintellect.ai/api/v1/user/whoami"'
+    references:
+      - https://github.com/PrimeIntellect-ai/prime-cli/blob/53dbfbe4fb21b2c3f49a8d3d0be4025fe91220ee/README.md#L103-L111
+      - https://docs.primeintellect.ai/api-reference/api-keys
+      - https://docs.primeintellect.ai/api-reference/user/get-whoami
+      - https://github.com/PrimeIntellect-ai/prime-cli/blob/53dbfbe4fb21b2c3f49a8d3d0be4025fe91220ee/packages/prime/src/prime_cli/commands/whoami.py#L56-L73
+      - https://github.com/PrimeIntellect-ai/prime-cli/blob/53dbfbe4fb21b2c3f49a8d3d0be4025fe91220ee/packages/prime/src/prime_cli/core/client.py#L85-L110
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^[A-Za-z0-9._~-]{24,512}={0,2}$" ? (
+            let r = http.get("https://api.primeintellect.ai/api/v1/user/whoami",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.data?.id) == "string" && len(r.json.data.id) > 0
+              ? {"result": "valid"} : r.status == 401 && r.json?.detail == "Invalid token"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "invalid Prime Intellect API key format"}
+
+  - name: Prime Intellect CLI Config API Key
+    id: kingfisher.prime-intellect-api-key.cli-config
+    confidence: medium
+    path: '(?:^|[/\\])\.prime[/\\]config\.json$'
+    pattern: |
+      (?x)
+      "api_key" [\t\x20]{0,16} : [\t\x20]{0,16}
+      "([A-Za-z0-9._~-]{24,512}={0,2})"
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [replace-with, replace_with, your-api-key, your_api_key, example, placeholder]
+    examples:
+      - '{"api_key":"X82Qe4M6TB3R1nbzeKC7Awv5PtFjcqHm","team_id":"fictional"}'
+    negative_examples:
+      - '{"other_api_key":"X82Qe4M6TB3R1nbzeKC7Awv5PtFjcqHm"}'
+      - '{"api_key":"replace-with-your-prime-key"}'
+    references:
+      - https://github.com/PrimeIntellect-ai/prime-cli/blob/53dbfbe4fb21b2c3f49a8d3d0be4025fe91220ee/packages/prime/src/prime_cli/core/config.py#L45-L50
+      - https://github.com/PrimeIntellect-ai/prime-cli/blob/53dbfbe4fb21b2c3f49a8d3d0be4025fe91220ee/packages/prime/src/prime_cli/core/config.py#L101-L109

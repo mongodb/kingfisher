@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Higgsfield API Secret in Combined Credentials
+    id: kingfisher.higgsfield.combined
+    pattern: |
+      (?xi)
+      (?:
+        \b authorization ["'\x60]? [\t\x20]{0,8} : [\t\x20]{0,8} ["'\x60]? key [\t\x20]{1,8}
+        | \b hf_(?:credentials|key|api_key) ["'\x60]? \]? [\t\x20]{0,8} [:=] [\t\x20]{0,8} ["'\x60]?
+        | higgsfield (?:.|[\n\r]){0,48}?
+          (?:secret|private|access|api|key|token|cred(?:ential)?s?|auth(?:orization)?)
+          (?:.|[\n\r]){0,24}? [^[:xdigit:]]
+      )
+      (?P<KEY_ID>[[:xdigit:]]{8}(?:-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}):
+      ([[:xdigit:]]{64})
+      (?:[^[:xdigit:]]|\z)
+    betterleaks_secret_group: 2
+    min_entropy: 3.2
+    confidence: medium
+    pattern_requirements:
+      min_digits: 2
+    examples:
+      - 'export HF_CREDENTIALS="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"'
+      - 'HF_KEY="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:9f1B2A6b5c07053edc0f914a37e4d623fe0257a32b8d951c4dae16c982b7e243"'
+      - '"Authorization": "Key b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"'
+      - 'HF_API_KEY=b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d'
+      - 'HIGGSFIELD_API_KEY="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"'
+      - |-
+        const client = createHiggsfieldClient({
+          credentials: 'b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d'
+        });
+    negative_examples:
+      - 'OTHER_KEY="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"'
+      - 'createOtherClient({ credentials: "b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d" });'
+      - 'Authorization: Bearer b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d'
+      - 'HF_KEY="not-a-uuid:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"'
+      - 'HF_KEY="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045"'
+      - 'HF_KEY="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d9"'
+    references:
+      - https://docs.higgsfield.ai/docs/authentication
+      - https://open.higgsfield.ai/quick-start
+      - https://open.higgsfield.ai/models/higgsfield-ai/soul/standard/api-reference
+      - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/client.ts#L190-L204
+      - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/auth.ts#L8-L29
+      - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/v2/client.ts#L117-L122
+      - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/types.ts#L71-L76
+      - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/README.md#L85-L93
+    validation: &higgsfield_validation
+      type: Http
+      content:
+        request:
+          method: GET
+          url: https://api.higgsfield.ai/v1/text2image/soul-styles
+          headers:
+            Authorization: 'Key {{ KEY_ID }}:{{ TOKEN }}'
+          response_matcher:
+            - type: StatusMatch
+              status: [200]
+            - type: HeaderMatch
+              header: content-type
+              expected: [application/json]
+            - type: JsonValid
+            - type: WordMatch
+              match_all_words: true
+              words: ['"id"', '"name"', '"preview_url"']
+
+  - name: Higgsfield API Secret in Split Credentials
+    id: kingfisher.higgsfield.split
+    pattern: |
+      (?xi)
+      (?:
+        \b hf_(?:api_)?secret | \b hf_api_key_secret | \b hf-secret
+        | \b higgsfield (?:.|[\n\r]){0,96}? (?:api[._-]?secret|secret|private[._-]?key)
+      )
+      (?:.|[\n\r]){0,24}?
+      [^[:xdigit:]:]
+      ([[:xdigit:]]{64})
+      (?:[^[:xdigit:]]|\z)
+    min_entropy: 3.2
+    confidence: medium
+    pattern_requirements:
+      min_digits: 2
+    examples:
+      - |-
+        HF_API_KEY=b60ff61c-afeb-43cc-ac3c-ee6bb4efd318
+        HF_API_SECRET=ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d
+      - |-
+        HF_API_KEY_SECRET=9f1B2A6b5c07053edc0f914a37e4d623fe0257a32b8d951c4dae16c982b7e243
+        HF_API_KEY_ID=b60ff61c-afeb-43cc-ac3c-ee6bb4efd318
+      - '{"hf-api-key": "b60ff61c-afeb-43cc-ac3c-ee6bb4efd318", "hf-secret": "ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"}'
+      - |-
+        const client = new HiggsfieldClient({
+          apiKey: 'b60ff61c-afeb-43cc-ac3c-ee6bb4efd318',
+          apiSecret: 'ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d'
+        });
+    negative_examples:
+      - 'API_SECRET=ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d'
+      - 'const client = new OtherClient({ apiKey: "b60ff61c-afeb-43cc-ac3c-ee6bb4efd318", apiSecret: "ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d" });'
+      - 'HF_API_SECRET=${HF_API_SECRET}'
+      - 'HF_API_SECRET=0000000000000000000000000000000000000000000000000000000000000000'
+      - 'HF_API_SECRET=9f1B2A6b5c07053edc0f914a37e4d623fe0257a32b8d951c4dae16c982b7e24g'
+    references:
+      - https://docs.higgsfield.ai/docs/authentication
+      - https://open.higgsfield.ai/models/soul-id/api-reference
+      - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/auth.ts#L8-L29
+      - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/client.ts#L190-L204
+      - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/v2/client.ts#L117-L122
+      - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/README.md#L325-L345
+    depends_on_rule:
+      - rule_id: kingfisher.higgsfield.key-id
+        variable: KEY_ID
+        within: 2L
+    validation: *higgsfield_validation
+
+  - name: Higgsfield API Key ID
+    id: kingfisher.higgsfield.key-id
+    visible: false
+    pattern: |
+      (?xi)
+      (?:
+        \b hf_api_key(?:_id)? | \b hf-api-key
+        | \b higgsfield (?:.|[\n\r]){0,112}? (?:api[._-]?key(?:[._-]?id)?|key[._-]?id)
+      )
+      (?:.|[\n\r]){0,24}?
+      [^[:xdigit:]]
+      ([[:xdigit:]]{8}(?:-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12})
+      (?:[^[:xdigit:]:]|\z)
+    min_entropy: 0
+    confidence: medium
+    examples:
+      - HF_API_KEY=b60ff61c-afeb-43cc-ac3c-ee6bb4efd318
+      - '"hf-api-key": "b60ff61c-afeb-43cc-ac3c-ee6bb4efd318"'
+      - |-
+        const client = new HiggsfieldClient({
+          apiSecret: 'ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d',
+          apiKey: 'b60ff61c-afeb-43cc-ac3c-ee6bb4efd318'
+        });
+    negative_examples:
+      - 'HF_API_KEY="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"'
+      - 'HF_API_KEY_ID="b60ff61c-afeb-43cc-ac3c-ee6bb4efd3180"'
+    references:
+      - https://docs.higgsfield.ai/docs/authentication
+      - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/auth.ts#L8-L29
+      - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/client.ts#L190-L204

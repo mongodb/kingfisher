@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
-use bollard::Docker as DockerClient;
+use bollard::{
+    Docker as DockerClient,
+    query_parameters::{ExportImageOptions, InspectImageOptions},
+};
 use futures::TryStreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
 use oci_client::Reference;
@@ -690,7 +693,7 @@ impl Docker {
             .negotiate_version()
             .await
             .context("negotiating Docker API version")?;
-        match client.inspect_image(image).await {
+        match client.inspect_image(image, None::<InspectImageOptions>).await {
             Ok(_) => {}
             Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {
                 return Err(LocalImageAbsent.into());
@@ -704,7 +707,7 @@ impl Docker {
             let tar_path = out_dir.join("local_image.tar");
             let client = client.with_timeout(Duration::from_secs(600));
             write_docker_api_export(
-                client.export_image(image),
+                client.export_image(image, None::<ExportImageOptions>),
                 &tar_path,
                 self.resources.limit(MAX_DOCKER_SINGLE_STREAM_DECOMPRESSED_BYTES),
             )

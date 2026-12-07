@@ -1,7 +1,8 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -380,7 +381,7 @@ impl DetailsReporter {
                 // Local origin URLs can embed clone credentials even though
                 // explicit GitUrl inputs cannot. Never copy those into reports.
                 let mut url = Url::parse(&raw).ok()?;
-                if url.host_str().is_none() || url.scheme() == "file" {
+                if url.host_str().is_none() || !matches!(url.scheme(), "http" | "https") {
                     return None;
                 }
                 url.set_username("").ok()?;
@@ -499,35 +500,24 @@ impl DetailsReporter {
         origin.iter().any(|o| matches!(o, Origin::GitRepo(_)))
     }
 
-    fn merge_origins_for_dedup(mut existing: ReportMatch, incoming: ReportMatch) -> ReportMatch {
+    fn merge_origins_for_dedup(existing: &mut ReportMatch, incoming: ReportMatch) {
         let existing_has_git = Self::origin_set_contains_git(&existing.origin);
         let incoming_has_git = Self::origin_set_contains_git(&incoming.origin);
         let prefer_git = existing_has_git || incoming_has_git;
-
-        if incoming_has_git && !existing_has_git {
-            existing = incoming.clone();
-        }
-
+        let replace = incoming_has_git && !existing_has_git;
         let mut origins = Vec::new();
-        let mut push_unique = |origin: &Origin| {
-            if !origins.iter().any(|existing| existing == origin) {
+        let first = if replace { &incoming.origin } else { &existing.origin };
+        for origin in first.iter().chain(incoming.origin.iter()) {
+            if (!prefer_git || matches!(origin, Origin::GitRepo(_))) && !origins.contains(origin) {
                 origins.push(origin.clone());
             }
-        };
-
-        for origin in existing.origin.iter().chain(incoming.origin.iter()) {
-            push_unique(origin);
         }
-
-        if prefer_git {
-            origins.retain(|origin| matches!(origin, Origin::GitRepo(_)));
+        if replace {
+            *existing = incoming;
         }
-
         if let Some(origin_set) = OriginSet::try_from_iter(origins) {
             existing.origin = origin_set;
         }
-
-        existing
     }
 
     /// If the given file path corresponds to a Confluence page downloaded to disk,
@@ -659,36 +649,64 @@ impl DetailsReporter {
             return matches;
         }
 
-        use std::collections::HashMap;
-        let mut by_fp: HashMap<(u64, String, String, Option<String>), ReportMatch> = HashMap::new();
+        use std::collections::{HashMap, hash_map::Entry};
+        let mut by_fp = HashMap::new();
 
         for rm in matches {
-            let key = (
-                Self::normalized_finding_fingerprint(&rm.m, &rm.origin),
-                rm.m.rule.id().to_string(),
+            let m = &rm.m;
+            let dependencies = (!m.dependent_captures.is_empty()
+                || !m.ambiguous_dependencies.is_empty()
+                || !m.dependency_candidates.is_empty())
+            .then(|| {
                 serde_json::to_string(&(
-                    &rm.m.dependent_captures,
-                    &rm.m.ambiguous_dependencies,
-                    &rm.m.dependency_candidates,
+                    &m.dependent_captures,
+                    &m.ambiguous_dependencies,
+                    &m.dependency_candidates,
                 ))
-                .expect("dependency maps serialize"),
-                self.datastore.lock().ok().and_then(|ds| ds.repository_dedup_scope(&rm.origin)),
+                .expect("dependency maps serialize")
+            });
+            let repository = if Self::origin_set_contains_git(&rm.origin) {
+                self.datastore.lock().ok().and_then(|ds| ds.repository_dedup_scope(&rm.origin))
+            } else {
+                None
+            };
+            let key = (
+                Self::normalized_finding_fingerprint(m, &rm.origin),
+                m.rule.id().to_string(),
+                dependencies,
+                repository,
             );
-            if let Some(existing) = by_fp.get_mut(&key) {
-                *existing = Self::merge_origins_for_dedup(existing.clone(), rm);
-                continue;
+            match by_fp.entry(key) {
+                Entry::Occupied(mut existing) => {
+                    Self::merge_origins_for_dedup(existing.get_mut(), rm);
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(rm);
+                }
             }
-            by_fp.insert(key, rm);
         }
         by_fp.into_values().collect()
+    }
+
+    fn output_sort_path(origin: &Origin) -> Cow<'_, str> {
+        match origin {
+            Origin::GitRepo(_) => origin.full_path().map(|path| {
+                Cow::Owned(
+                    path.into_os_string()
+                        .into_string()
+                        .unwrap_or_else(|path| path.to_string_lossy().into_owned()),
+                )
+            }),
+            _ => origin.blob_path().map(Path::to_string_lossy),
+        }
+        .unwrap_or_default()
     }
 
     fn matches_for_output(&self, args: &cli::commands::scan::ScanArgs) -> Result<Vec<ReportMatch>> {
         let mut matches = self.get_filtered_matches(args.include_hidden_findings)?;
         if !args.no_dedup {
-            matches = self.deduplicate_matches(matches, args.no_dedup);
-        }
-        if args.no_dedup {
+            matches = self.deduplicate_matches(matches, false);
+        } else if matches.iter().any(|rm| rm.origin.len() > 1) {
             let mut expanded = Vec::new();
             for rm in matches {
                 if rm.origin.len() > 1 {
@@ -704,33 +722,12 @@ impl DetailsReporter {
             matches = expanded;
         }
         matches.sort_by(|a, b| {
-            let path_a = a
-                .origin
-                .first()
-                .full_path()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let path_b = b
-                .origin
-                .first()
-                .full_path()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            path_a
-                .cmp(&path_b)
+            Self::output_sort_path(a.origin.first())
+                .cmp(&Self::output_sort_path(b.origin.first()))
                 .then_with(|| {
-                    a.m.location
-                        .resolved_source_span()
-                        .start
-                        .line
-                        .cmp(&b.m.location.resolved_source_span().start.line)
-                })
-                .then_with(|| {
-                    a.m.location
-                        .resolved_source_span()
-                        .start
-                        .column
-                        .cmp(&b.m.location.resolved_source_span().start.column)
+                    let first = a.m.location.resolved_source_span().start;
+                    let second = b.m.location.resolved_source_span().start;
+                    (first.line, first.column).cmp(&(second.line, second.column))
                 })
         });
         Ok(matches)
@@ -1014,6 +1011,7 @@ impl DetailsReporter {
                     line_end: source_span.end.line as u32,
                     local_file,
                     matched_value: raw_snippet,
+                    utf16_columns: rm.m.utf16_columns,
                 },
             },
         }
@@ -1074,7 +1072,7 @@ impl DetailsReporter {
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<Vec<FindingReporterRecord>> {
         let matches = self.matches_for_output(args)?;
-        Ok(matches.iter().map(|rm| self.build_finding_record(rm, args)).collect())
+        Ok(matches.into_iter().map(|rm| self.build_finding_record(&rm, args)).collect())
     }
 
     pub fn build_report_envelope(
@@ -1671,6 +1669,9 @@ pub struct SourceRegionHint {
     /// The reported (unredacted) value, used to confirm `local_file` still holds the
     /// scanned bytes before trusting it.
     pub matched_value: String,
+    /// Precomputed 0-based UTF-16 code-unit `(start, end_exclusive)` columns captured at
+    /// match time, used by SARIF when `local_file` is unavailable or modified.
+    pub utf16_columns: Option<(u32, u32)>,
 }
 
 impl From<finding_data::FindingDataEntry> for ReportMatch {
@@ -1977,6 +1978,7 @@ mod tests {
                 dependent_captures: std::collections::BTreeMap::new(),
                 ambiguous_dependencies: Default::default(),
                 dependency_candidates: Default::default(),
+                utf16_columns: None,
             },
             comment: None,
             match_confidence: Confidence::Medium,
@@ -1994,6 +1996,21 @@ mod tests {
         };
 
         (report_match, blob_path)
+    }
+
+    #[test]
+    fn merging_duplicate_origins_keeps_the_git_representative_in_either_order() {
+        let (git, _) = sample_report_match("git", StatusCode::OK.as_u16(), true);
+        let (mut file, _) = sample_report_match("file", StatusCode::BAD_REQUEST.as_u16(), false);
+        file.origin =
+            OriginSet::single(Origin::from_file(PathBuf::from("project").join("case.txt")));
+
+        for (mut first, second) in [(git.clone(), file.clone()), (file, git.clone())] {
+            DetailsReporter::merge_origins_for_dedup(&mut first, second);
+            assert_eq!(first.origin.len(), 1);
+            assert_eq!(first.origin.first(), git.origin.first());
+            assert_eq!(first.validation_response_status, StatusCode::OK.as_u16());
+        }
     }
 
     fn build_validation_response(
@@ -2644,6 +2661,7 @@ mod tests {
             None,
             Some(directory.path().to_string_lossy().into_owned()),
             Some(Url::from_directory_path(directory.path()).unwrap().to_string()),
+            Some("javascript://example.com/%0aalert(1)".to_string()),
         ] {
             if let Some(remote) = remote {
                 fixture::origin(&repo, &remote).unwrap();

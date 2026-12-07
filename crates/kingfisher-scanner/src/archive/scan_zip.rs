@@ -25,6 +25,24 @@ pub fn scan_zip<R: Read + Seek + Send + 'static>(
     magic_only: bool,
     resources: ResourceLimits,
 ) -> Result<ScanArchive> {
+    scan_zip_with_budget(
+        reader,
+        path,
+        file_size,
+        magic_only,
+        resources,
+        MAX_INMEM_ZIP_DECOMPRESSED_BYTES,
+    )
+}
+
+pub(crate) fn scan_zip_with_budget<R: Read + Seek + Send + 'static>(
+    reader: R,
+    path: &Path,
+    file_size: u64,
+    magic_only: bool,
+    resources: ResourceLimits,
+    max_decompressed_bytes: u64,
+) -> Result<ScanArchive> {
     let small_sniffed = magic_only && file_size <= MAX_INMEM_ZIP_ARCHIVE_BYTES as u64;
     let label = path.display().to_string();
     let mut zip = ZipArchive::new(BufReader::new(reader))?;
@@ -33,7 +51,7 @@ pub fn scan_zip<R: Read + Seek + Send + 'static>(
     let mut index = 0;
     let mut total = 0u64;
     let mut members = std::iter::from_fn(move || {
-        while index < zip.len() && !resources.reached(total, MAX_INMEM_ZIP_DECOMPRESSED_BYTES) {
+        while index < zip.len() && !resources.reached(total, max_decompressed_bytes) {
             let i = index;
             index += 1;
             let mut entry = match zip.by_index(i) {
@@ -57,13 +75,15 @@ pub fn scan_zip<R: Read + Seek + Send + 'static>(
                     continue;
                 }
             };
-            let remaining = MAX_INMEM_ZIP_DECOMPRESSED_BYTES.saturating_sub(total);
+            let remaining = resources
+                .limit(max_decompressed_bytes)
+                .map_or(u64::MAX, |limit| limit.saturating_sub(total));
             let mut output = ScanArchiveBuffer::default();
             let decoded = io::copy(&mut resources.reader(&mut entry, remaining), &mut output)
                 .and_then(|count| output.finish().map(|data| (count, data)));
             match decoded {
                 Ok((count, data)) => {
-                    total += count;
+                    total = total.saturating_add(count);
                     return Some(ScanArchiveMember { name: format!("{label}!{name}"), data });
                 }
                 Err(error) => {
@@ -256,6 +276,72 @@ mod tests {
         let size = file.metadata()?.len();
         assert!(
             scan_zip(file, Path::new("mixed.plan"), size, true, ResourceLimits::default()).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scan_zip_enforces_aggregate_limit_when_bounded_and_yields_all_when_unlimited() -> Result<()>
+    {
+        let entries = [
+            ("one.txt", b"0123456789".as_slice()),
+            ("two.txt", b"abcdefghij".as_slice()),
+            ("three.txt", b"klmnopqrst".as_slice()),
+        ];
+
+        let bounded_file = zip_with_entries(&entries)?;
+        let bounded_size = bounded_file.metadata()?.len();
+        let ScanArchive::Members(bounded_members) = scan_zip_with_budget(
+            bounded_file,
+            Path::new("bounded.zip"),
+            bounded_size,
+            false,
+            ResourceLimits { unlimited: false },
+            15,
+        )?
+        else {
+            panic!("expected ZIP members");
+        };
+        let bounded: Vec<_> = bounded_members
+            .map(|member| match member.data {
+                ScanArchiveData::Bytes(bytes) => (member.name, bytes),
+                _ => panic!("small member spilled to disk"),
+            })
+            .collect();
+        assert_eq!(
+            bounded,
+            [
+                ("bounded.zip!one.txt".to_owned(), b"0123456789".to_vec()),
+                ("bounded.zip!two.txt".to_owned(), b"abcde".to_vec()),
+            ]
+        );
+
+        let unlimited_file = zip_with_entries(&entries)?;
+        let unlimited_size = unlimited_file.metadata()?.len();
+        let ScanArchive::Members(unlimited_members) = scan_zip_with_budget(
+            unlimited_file,
+            Path::new("unlimited.zip"),
+            unlimited_size,
+            false,
+            ResourceLimits { unlimited: true },
+            15,
+        )?
+        else {
+            panic!("expected ZIP members");
+        };
+        let unlimited: Vec<_> = unlimited_members
+            .map(|member| match member.data {
+                ScanArchiveData::Bytes(bytes) => (member.name, bytes),
+                _ => panic!("small member spilled to disk"),
+            })
+            .collect();
+        assert_eq!(
+            unlimited,
+            [
+                ("unlimited.zip!one.txt".to_owned(), b"0123456789".to_vec()),
+                ("unlimited.zip!two.txt".to_owned(), b"abcdefghij".to_vec()),
+                ("unlimited.zip!three.txt".to_owned(), b"klmnopqrst".to_vec()),
+            ]
         );
         Ok(())
     }

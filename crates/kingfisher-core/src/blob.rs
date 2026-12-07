@@ -178,11 +178,13 @@ impl Blob<'_> {
     #[inline]
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         let temp_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let id = BlobId::new(&bytes);
-        let data = BlobData::Owned(encoding::decode(&bytes).unwrap_or(bytes));
-        let cell = OnceLock::new();
-        let _ = cell.set(id);
-        Blob { id: cell, data, temp_id }
+        if let Some(decoded) = encoding::decode(&bytes) {
+            let cell = OnceLock::new();
+            let _ = cell.set(BlobId::new(&bytes));
+            Blob { id: cell, data: BlobData::Owned(decoded), temp_id }
+        } else {
+            Blob { id: OnceLock::new(), data: BlobData::Owned(bytes), temp_id }
+        }
     }
 
     /// Create a new `Blob` with a pre-computed ID and owned data.
@@ -240,13 +242,12 @@ impl<'a> Blob<'a> {
     #[inline]
     pub fn from_borrowed(bytes: &'a [u8]) -> Self {
         let temp_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let id = BlobId::new(bytes);
-        let cell = OnceLock::new();
-        let _ = cell.set(id);
         if let Some(decoded) = encoding::decode(bytes) {
+            let cell = OnceLock::new();
+            let _ = cell.set(BlobId::new(bytes));
             Blob { id: cell, data: BlobData::Owned(decoded), temp_id }
         } else {
-            Blob { id: cell, data: BlobData::Borrowed(bytes), temp_id }
+            Blob { id: OnceLock::new(), data: BlobData::Borrowed(bytes), temp_id }
         }
     }
 }
@@ -551,5 +552,31 @@ mod tests {
         let blob = Blob::from_bytes(b"hello world".to_vec());
         assert_eq!(blob.len(), 11);
         assert_eq!(blob.bytes(), b"hello world");
+        assert_eq!(blob.id(), BlobId::new(b"hello world"));
+    }
+
+    #[test]
+    fn test_blob_lazy_id_preserves_pre_decode_hash() {
+        let utf8 = b"plain utf-8 content";
+        let owned = Blob::from_bytes(utf8.to_vec());
+        let borrowed = Blob::from_borrowed(utf8);
+        assert!(owned.id.get().is_none(), "UTF-8 owned blob should defer BlobId hashing");
+        assert!(borrowed.id.get().is_none(), "UTF-8 borrowed blob should defer BlobId hashing");
+        assert_eq!(owned.id(), BlobId::new(utf8));
+        assert_eq!(borrowed.id(), BlobId::new(utf8));
+
+        // UTF-16LE with BOM decodes to UTF-8, so BlobId must still hash the original raw bytes.
+        let mut utf16le = vec![0xFF, 0xFE];
+        for ch in "secret".encode_utf16() {
+            utf16le.extend_from_slice(&ch.to_le_bytes());
+        }
+        let expected_raw_id = BlobId::new(&utf16le);
+        let owned_u16 = Blob::from_bytes(utf16le.clone());
+        let borrowed_u16 = Blob::from_borrowed(&utf16le);
+        assert_eq!(owned_u16.bytes(), b"secret");
+        assert_eq!(borrowed_u16.bytes(), b"secret");
+        assert_eq!(owned_u16.id(), expected_raw_id);
+        assert_eq!(borrowed_u16.id(), expected_raw_id);
+        assert_ne!(expected_raw_id, BlobId::new(b"secret"));
     }
 }

@@ -477,12 +477,7 @@ async fn validated_fallback_globals(
             crate::cli::global::TlsMode::Off | crate::cli::global::TlsMode::Lax
         );
     let timeout = Duration::from_secs(args.timeout);
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .danger_accept_invalid_certs(use_lax_tls)
-        .timeout(timeout)
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()?;
+    let client = build_revoke_http_client(timeout, use_lax_tls, allow_internal_ips, false)?;
     let checked = kingfisher_scanner::validation::ValidationEngine::new(&client, parser)
         .http_fallbacks(true)
         .timeout(timeout)
@@ -649,26 +644,17 @@ pub async fn run_direct_revocation_detailed(
         debug!("Rule selector '{}' matches {} rules, trying all", args.rule, num_matching_rules);
     }
 
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .danger_accept_invalid_certs(
-            global_args.ignore_certs
-                || (global_args.http_fallbacks
-                    && matches!(
-                        global_args.tls_mode,
-                        crate::cli::global::TlsMode::Off | crate::cli::global::TlsMode::Lax
-                    )),
-        )
-        .timeout(Duration::from_secs(args.timeout))
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .gzip(true)
-        .deflate(true)
-        .brotli(true)
-        .build()
-        .context("Failed to build HTTP client")?;
+    let use_lax_tls = global_args.ignore_certs
+        || (global_args.http_fallbacks
+            && matches!(
+                global_args.tls_mode,
+                crate::cli::global::TlsMode::Off | crate::cli::global::TlsMode::Lax
+            ));
+    let timeout = Duration::from_secs(args.timeout);
+    let ssrf_client = build_revoke_http_client(timeout, use_lax_tls, false, true)?;
+    let internal_client = build_revoke_http_client(timeout, use_lax_tls, true, true)?;
 
     let parser = register_all(liquid::ParserBuilder::with_stdlib()).build()?;
-    let timeout = Duration::from_secs(args.timeout);
     let endpoint_overrides = ProviderEndpointOverrides::from_global_args(global_args)?;
 
     let mut prepared = Vec::new();
@@ -773,6 +759,7 @@ pub async fn run_direct_revocation_detailed(
 
     let mut results = Vec::new();
     for (rule_id, rule_name, revocation, globals, allow_internal_ips) in prepared {
+        let client = if allow_internal_ips { &internal_client } else { &ssrf_client };
         let (mut result, status) = match revocation.as_ref() {
             Revocation::AWS => {
                 let akid = get_global_var(&globals, "AKID")
@@ -851,7 +838,7 @@ pub async fn run_direct_revocation_detailed(
                         config,
                         &captures,
                         &globals,
-                        &client,
+                        client,
                         allow_internal_ips,
                     ),
                 )
@@ -889,7 +876,7 @@ pub async fn run_direct_revocation_detailed(
                 let result = execute_http_revocation_with_policy(
                     http_revocation,
                     &globals,
-                    &client,
+                    client,
                     &parser,
                     timeout,
                     args.retries,
@@ -903,7 +890,7 @@ pub async fn run_direct_revocation_detailed(
                 let result = execute_multi_step_revocation_with_policy(
                     multi_step,
                     &mut globals_mut,
-                    &client,
+                    client,
                     &parser,
                     timeout,
                     args.retries,
@@ -1047,9 +1034,55 @@ pub fn any_revoked(results: &[DirectRevocationResult]) -> bool {
     results.iter().any(|r| r.revoked)
 }
 
+fn build_revoke_http_client(
+    timeout: Duration,
+    use_lax_tls: bool,
+    allow_internal_ips: bool,
+    compressed: bool,
+) -> Result<Client> {
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(use_lax_tls)
+        .timeout(timeout)
+        .user_agent(GLOBAL_USER_AGENT.as_str());
+    if compressed {
+        builder = builder.gzip(true).deflate(true).brotli(true);
+    }
+    if !allow_internal_ips {
+        builder = builder.dns_resolver(std::sync::Arc::new(
+            kingfisher_scanner::validation::SsrfSafeResolver::new(false),
+        ));
+    }
+    builder.build().context("Failed to build HTTP client")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn revoke_http_client_enforces_connect_time_ssrf_resolver_unless_allowed() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        let url = format!("http://localhost:{}/probe", server.address().port());
+
+        for compressed in [false, true] {
+            let blocked =
+                build_revoke_http_client(Duration::from_secs(5), false, false, compressed).unwrap();
+            assert!(blocked.get(&url).send().await.is_err());
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        for compressed in [false, true] {
+            let allowed =
+                build_revoke_http_client(Duration::from_secs(5), false, true, compressed).unwrap();
+            let resp = allowed.get(&url).send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
     use kingfisher_rules::HttpValidation;
     use std::collections::{BTreeMap, BTreeSet};
 

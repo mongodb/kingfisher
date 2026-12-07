@@ -441,7 +441,7 @@ pub fn extract_zip_archive_in_memory_with_limits(
     archive_label: &str,
     resources: ResourceLimits,
 ) -> Result<Vec<(String, Vec<u8>)>> {
-    if data.len() > MAX_INMEM_ZIP_ARCHIVE_BYTES {
+    if resources.exceeds(data.len(), MAX_INMEM_ZIP_ARCHIVE_BYTES) {
         anyhow::bail!(
             "zip archive {archive_label} is {} bytes, exceeding {} byte in-memory cap",
             data.len(),
@@ -496,13 +496,14 @@ fn zip_entries_with_budget<R: Read + std::io::Seek>(
                 continue;
             }
             let logical = format!("{archive_label}!{file_name}");
-            let remaining = budget.saturating_sub(total);
+            let remaining =
+                resources.limit(budget).map_or(u64::MAX, |limit| limit.saturating_sub(total));
             let mut bytes = Vec::new();
             if let Err(e) = resources.reader(&mut file, remaining).read_to_end(&mut bytes) {
                 tracing::debug!("failed to decompress zip entry {logical}: {e}");
                 continue;
             }
-            total += bytes.len() as u64;
+            total = total.saturating_add(bytes.len() as u64);
             return Some((logical, bytes));
         }
         None

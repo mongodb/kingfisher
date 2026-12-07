@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: LiveKit API Secret
+    id: kingfisher.livekit-api-secret
+    pattern: |
+      (?xi)
+      \b
+      livekit
+      (?:.|[\n\r]){0,48}?
+      (?:api[._-]?)?secret
+      (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+      ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+      (?-i:([A-Za-z0-9_+/-]{24,128}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    min_entropy: 3.5
+    confidence: medium
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_api_secret, your-api-secret, replace_with, replace-with]
+    examples:
+      - 'LIVEKIT_API_SECRET="nVe6GfC9daH3MswW0kK8vjR4Lqt4PGbu"'
+      - '{"LIVEKIT_API_SECRET":"S4tQ6cU_8iR7aWjNz5M2EVdkhg910FBq"}'
+      - 'livekit: { apiSecret: "nVe6GfC9daH3MswW0kK8vjR4Lqt4PGbu" }'
+    negative_examples:
+      - 'API_SECRET="nVe6GfC9daH3MswW0kK8vjR4Lqt4PGbu"'
+      - 'LIVEKIT_API_SECRET="${LIVEKIT_API_SECRET}"'
+      - 'LIVEKIT_API_SECRET="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"'
+      - 'LIVEKIT_API_KEY="nVe6GfC9daH3MswW0kK8vjR4Lqt4PGbu"'
+    references:
+      - https://docs.livekit.io/frontends/reference/tokens-grants/
+      - https://docs.livekit.io/reference/other/roomservice-api/#listrooms
+      - https://github.com/livekit/livekit/blob/385aa40f9292fe1db8caad87301e4b285b7c198a/cmd/server/commands.go#L41-L47
+      - https://github.com/livekit/livekit/blob/385aa40f9292fe1db8caad87301e4b285b7c198a/pkg/service/roomservice.go#L112-L124
+      - https://github.com/livekit/livekit/blob/385aa40f9292fe1db8caad87301e4b285b7c198a/pkg/service/auth.go#L86-L102
+      - https://github.com/livekit/server-sdk-js/blob/e2a591213dd1223f6540e9ba3ade6182c8058388/packages/livekit-server-sdk/src/AccessToken.ts#L197-L215
+      - https://github.com/livekit/server-sdk-js/blob/e2a591213dd1223f6540e9ba3ade6182c8058388/packages/livekit-server-sdk/src/RoomServiceClient.ts#L159-L172
+      - https://github.com/livekit/server-sdk-js/blob/e2a591213dd1223f6540e9ba3ade6182c8058388/packages/livekit-server-sdk/src/ServiceBase.ts#L82-L91
+      - https://github.com/livekit/server-sdk-js/blob/e2a591213dd1223f6540e9ba3ade6182c8058388/packages/livekit-server-sdk/src/TwirpRPC.ts#L174-L205
+    depends_on_rule:
+      - rule_id: kingfisher.livekit-api-key-id
+        variable: KEY_ID
+        optional: true
+      - rule_id: kingfisher.livekit-api-url
+        variable: API_URL
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          key_id: KEY_ID
+          api_url: API_URL
+        expression: >-
+          let key = components["key_id"]?.secret ?? "";
+          let assignment = trim(components["api_url"]?.secret ?? "");
+          let url = assignment startsWith "\"" && assignment endsWith "\"" ?
+            trimSuffix(trimPrefix(assignment, "\""), "\"") :
+            assignment startsWith "'" && assignment endsWith "'" ?
+              trimSuffix(trimPrefix(assignment, "'"), "'") : assignment;
+          let secret = finding.secret;
+          let safe_url = url matches "^(wss|https)://[a-zA-Z0-9][a-zA-Z0-9-]{0,61}[a-zA-Z0-9]\\.livekit\\.cloud/?$";
+          let safe_key = key matches "^[A-Za-z0-9_-]{6,128}$";
+          let safe_secret = secret matches "^[A-Za-z0-9_+/-]{24,128}={0,2}$";
+          safe_url && safe_key && safe_secret ? (
+            let origin = trimSuffix(replace(url, "wss://", "https://"), "/");
+            let now = int(time.nowUnix());
+            let jwt_header = base64url.encode(bytes(toJSON({"alg": "HS256", "typ": "JWT"})));
+            let payload = base64url.encode(bytes(toJSON({"iss": key, "nbf": now - 5,
+              "exp": now + 60, "video": {"roomList": true}})));
+            let input = jwt_header + "." + payload;
+            let signature = base64url.encode(crypto.hmacSha256(bytes(secret), bytes(input)));
+            let r = http.post(origin + "/twirp/livekit.RoomService/ListRooms",
+              {"Authorization": "Bearer " + input + "." + signature, "Content-Type": "application/json"},
+              toJSON({"names": ["kingfisher-validation-probe.invalid"]}));
+            r.status == 200 && type(r.json?.rooms) == "array" ? {"result": "valid"} :
+              r.status == 401 && r.json?.code == "unauthenticated" ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "LiveKit Cloud URL, API key ID, and secret required"}
+
+  - name: LiveKit API Key ID
+    id: kingfisher.livekit-api-key-id
+    visible: false
+    confidence: medium
+    pattern: |
+      (?x)
+      \b LIVEKIT_API_KEY ["']? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["']?
+      ([A-Za-z0-9_-]{6,128}) (?: [\s"',;)\]}] | \z )
+    examples:
+      - 'LIVEKIT_API_KEY=API5JbkRr4zF92X'
+    negative_examples:
+      - 'LIVEKIT_API_SECRET=API5JbkRr4zF92X'
+    references:
+      - https://docs.livekit.io/deploy/agents/secrets/
+      - https://github.com/livekit/server-sdk-js/blob/e2a591213dd1223f6540e9ba3ade6182c8058388/packages/livekit-server-sdk/src/LiveKitAPI.ts#L77-L89
+
+  - name: LiveKit CLI Config API Secret
+    id: kingfisher.livekit-api-secret.cli-config
+    confidence: medium
+    path: '(?:^|[/\\])\.livekit[/\\]cli-config\.yaml$'
+    pattern: |
+      (?x)
+      \b api_secret ["']? [\t\x20]{0,16} : [\t\x20]{0,16} ["']?
+      ([A-Za-z0-9_+/-]{24,128}={0,2}) (?: [\s"',;\]}] | \z )
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_api_secret, your-api-secret, replace_with, replace-with, example, placeholder]
+    examples:
+      - '    api_secret: nVe6GfC9daH3MswW0kK8vjR4Lqt4PGbu'
+      - '    "api_secret": "S4tQ6cU_8iR7aWjNz5M2EVdkhg910FBq"'
+    negative_examples:
+      - '    api_key: API5JbkRr4zF92X'
+      - '    other_api_secret: nVe6GfC9daH3MswW0kK8vjR4Lqt4PGbu'
+      - '    api_secret: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    references:
+      - https://docs.livekit.io/reference/developer-tools/livekit-cli/auth/
+      - https://github.com/livekit/livekit-cli/blob/98ed33a518e41e5f853d213078641bf2b73a70a2/pkg/config/config.go#L32-L51
+
+  - name: LiveKit API URL
+    id: kingfisher.livekit-api-url
+    visible: false
+    confidence: medium
+    pattern: |
+      (?xm)
+      ^ [\t\x20]{0,16} (?: export [\t\x20]{1,8} )? LIVEKIT_URL
+      [\t\x20]{0,16} = [\t\x20]{0,16} ([^\r\n]{1,256}) \r? $
+    examples:
+      - 'LIVEKIT_URL=wss://research-example.livekit.cloud'
+      - 'LIVEKIT_URL=http://127.0.0.1:7880'
+    negative_examples:
+      - 'OTHER_URL=wss://research-example.livekit.cloud'
+    references:
+      - https://docs.livekit.io/deploy/agents/secrets/
+      - https://github.com/livekit/server-sdk-js/blob/e2a591213dd1223f6540e9ba3ade6182c8058388/packages/livekit-server-sdk/src/LiveKitAPI.ts#L77-L89

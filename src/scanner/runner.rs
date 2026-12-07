@@ -1750,19 +1750,20 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_timeout_opt_out_waits_for_late_network_response() {
+        use http::{Response, header};
+        use http_body_util::Full;
         use kingfisher_scanner::validation::limits::ResourceTimeout;
         use std::time::Duration;
 
-        let app = axum::Router::new().route(
-            "/",
-            axum::routing::get(|| async {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                "complete"
-            }),
-        );
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let server = crate::http_test_fixture::serve(listener, |_| async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(Full::new("complete".into()))
+                .unwrap()
+        });
         for no_limits in [false, true] {
             let request = super::scan_network_limits(no_limits, true).scope(async {
                 reqwest::Client::builder()

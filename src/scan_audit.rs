@@ -872,8 +872,12 @@ mod tests {
     }
 
     fn git_value(root: &Path, args: &[&str]) -> String {
-        let output =
-            std::process::Command::new("git").current_dir(root).args(args).output().unwrap();
+        let output = std::process::Command::new("git")
+            .args(["-c", "safe.bareRepository=all"])
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "git {args:?}: {}",

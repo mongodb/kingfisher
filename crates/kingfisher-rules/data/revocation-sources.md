@@ -25,6 +25,17 @@ unchanged; additions use the existing HTTP and expression engines.
 | Anthropic ordinary API key | Separate `ANTHROPIC_ADMIN_KEY`, `ANTHROPIC_API_KEY_ID`, `ANTHROPIC_API_KEY_VALUE`; set status inactive | 200, `type: api_key`, exact ID and `status: inactive`. No documented raw-key-to-ID lookup. Admin-key detection remains manual; ordinary-key management is not assumed to manage admin credentials. |
 | OpenAI project / service-account-owned API key | Separate `OPENAI_ADMIN_KEY`, `OPENAI_PROJECT_ID`, `OPENAI_API_KEY_ID`, `OPENAI_API_KEY_VALUE`; delete that key | 200, exact ID, `object: organization.project.api_key.deleted`, boolean `deleted: true`. Never deletes a service account. Legacy organization keys without a known project mapping need owner intervention. |
 | OpenAI admin API key | Separate `OPENAI_ADMIN_KEY`, `OPENAI_API_KEY_ID`, `OPENAI_API_KEY_VALUE`; admin-key deletion endpoint | 200, exact ID, `object: organization.admin_api_key.deleted`, boolean `deleted: true`. Project ID is not needed for `sk-admin-` candidates. |
+| ElevenLabs API key | Candidate self-disable via `POST /v1/workspaces/api-keys/disable?api_key_name=self` with `xi-api-key` | 200 with empty body, empty JSON object, or explicit JSON success without error fields; requires a workspace and key permitting holder-initiated disabling. |
+| AWS IAM access key (`aws-access-token`) | Typed `AWS` IAM `UpdateAccessKey`/`DeleteAccessKey` using detected access key ID and secret | Deactivates/deletes only the detected IAM access key when the key has IAM self-management permissions. |
+| Buildkite user access token | Candidate self-revoke via `DELETE /v2/access-token` with bearer token | 204 only. |
+| GitLab PAT (`gitlab-pat`, routable variants) | Candidate self-revoke via `DELETE {{ GITLAB_API_BASE_URL }}/personal_access_tokens/self` with `PRIVATE-TOKEN` | 204 only; defaults to `https://gitlab.com/api/v4` unless `GITLAB_API_BASE_URL` is supplied. |
+| Doppler API token | Candidate self-revoke via `POST /v3/auth/revoke` with `{"token": ...}` and bearer token | 200 only. |
+| crates.io API token | Candidate self-revoke via `DELETE /api/v1/tokens/current` with `Authorization` token | 204 only. |
+| DigitalOcean OAuth / PAT (`digitalocean-access-token`, `veles.secrets/digitaloceanapikey`) | Candidate self-revoke via `POST /v1/oauth/revoke` with bearer token and form-encoded `token` | 200 only. |
+| Heroku API key / OAuth token (`heroku-api-key`, `heroku-api-key-v2`, `veles.secrets/herokuplatformkey`) | Two-step `GET /oauth/authorizations` exact-token match to extract `id`, then `DELETE /oauth/tokens/{id}` | 200 only; fails closed if the authorization list does not contain an exact match for the candidate token. |
+| Twitch OAuth token (`twitch-api-token`) | Two-step `GET /oauth2/validate` to extract `client_id`, then `POST /oauth2/revoke` with `client_id` and `token` | 200 only. |
+| Cloudflare API token (`veles.secrets/cloudflareapitoken`) | Two-step `GET /client/v4/user/tokens/verify` to extract token `id`, then `DELETE /client/v4/user/tokens/{id}` | 200 with `"success":true`; requires a token permitted to delete itself. |
+| npm access token (`veles.secrets/npmjsaccesstoken`) | Two-step `GET /-/npm/v1/tokens` matching candidate prefix to extract token `key`, then `DELETE /-/npm/v1/tokens/token/{key}` | 200 or 204; requires a token permitted to list and delete its own token record. |
 
 For owner-ID flows, each `*_VALUE` must equal the current candidate **before any HTTP request**.
 This prevents a global ID/admin variable from deleting an unrelated key when several findings
@@ -101,6 +112,24 @@ semantics; requests/matchers above are independently authored, not copied implem
 - **Hugging Face:** existing request contract cross-checked against the [official OpenAPI](https://huggingface.co/.well-known/openapi.json);
   documentation project [Apache-2.0 license](https://github.com/huggingface/hub-docs/blob/main/LICENSE).
   No OpenAPI text or implementation is copied into the overlay.
+- **ElevenLabs (MIT):** [self-disable SDK](https://github.com/elevenlabs/elevenlabs-python/blob/a902350ee5da5a9dcffd03fd586766b0aef9d722/src/elevenlabs/workspaces/api_keys/raw_client.py#L20-L58),
+  [license](https://github.com/elevenlabs/elevenlabs-python/blob/a902350ee5da5a9dcffd03fd586766b0aef9d722/LICENSE),
+  [disable API](https://elevenlabs.io/docs/api-reference/api-keys/disable),
+  [self-disable policy](https://elevenlabs.io/docs/overview/administration/workspaces/api-keys#self-disabling-a-key).
+- **AWS:** vendor IAM documentation for [UpdateAccessKey](https://docs.aws.amazon.com/IAM/latest/APIReference/API_UpdateAccessKey.html) and [DeleteAccessKey](https://docs.aws.amazon.com/IAM/latest/APIReference/API_DeleteAccessKey.html); typed `AWS` revocation in `kingfisher-scanner` is independently authored first-party Rust code.
+- **Buildkite:** vendor REST API documentation for [revoke access token](https://buildkite.com/docs/apis/rest-api/access-token#revoke-the-current-token).
+- **GitLab:** vendor REST API documentation for [revoke current personal access token](https://docs.gitlab.com/api/personal_access_tokens/#revoke-a-personal-access-token).
+- **Doppler:** vendor API documentation for [auth revoke](https://docs.doppler.com/reference/auth-revoke).
+- **crates.io (Apache-2.0 / MIT):** [token revocation route](https://github.com/rust-lang/crates.io/blob/20aca20560c0f24b7f7e7f9100994f42e775e1c3/src/controllers/token.rs),
+  [Apache-2.0 license](https://github.com/rust-lang/crates.io/blob/20aca20560c0f24b7f7e7f9100994f42e775e1c3/LICENSE-APACHE),
+  [API tokens guide](https://crates.io/docs/api-tokens).
+- **DigitalOcean:** vendor OAuth documentation for [token revocation](https://docs.digitalocean.com/reference/api/oauth/#revoke-an-oauth-token).
+- **Heroku:** vendor Platform API documentation for [OAuth authorizations and token deletion](https://devcenter.heroku.com/articles/platform-api-reference#oauth-authorization).
+- **Twitch:** vendor Identity API documentation for [validate](https://dev.twitch.tv/docs/authentication/validate-tokens/) and [revoke OAuth tokens](https://dev.twitch.tv/docs/authentication/revoke-tokens/).
+- **Cloudflare:** vendor API documentation for [verify and delete user API tokens](https://developers.cloudflare.com/api/resources/user/subresources/tokens/).
+- **npm (CC-BY-4.0 / vendor docs):** [token API documentation](https://github.com/npm/api-documentation/blob/4a2650c2718193d6be1df4717a74a7e320b7068c/registry-tokens.md),
+  [CC-BY-4.0 license](https://github.com/npm/api-documentation/blob/4a2650c2718193d6be1df4717a74a7e320b7068c/LICENSE),
+  [npm token CLI docs](https://docs.npmjs.com/cli/v11/commands/npm-token).
 
 ## Verification
 

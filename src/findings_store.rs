@@ -45,6 +45,16 @@ fn origin_fp(os: &OriginSet) -> u64 {
     h.finish()
 }
 
+fn origin_sets_equal(a: &OriginSet, b: &OriginSet) -> bool {
+    a.len() == b.len() && a.iter().eq(b.iter())
+}
+
+fn update_dedup_field(hasher: &mut blake3::Hasher, tag: u8, bytes: &[u8]) {
+    hasher.update(&[tag]);
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
 fn dedup_origin_kind(origin: &OriginSet) -> &'static str {
     if origin.iter().any(|o| matches!(o, Origin::Extended(_))) { "ext" } else { "file_git" }
 }
@@ -66,7 +76,7 @@ pub struct FindingsStore {
     dedup_exact: FxHashSet<[u8; 32]>,
     blob_scoped_dependency_rule_ids: FxHashSet<String>,
     blob_meta: FxHashMap<BlobId, Arc<BlobMetadata>>,
-    origin_meta: FxHashMap<u64, Arc<OriginSet>>,
+    origin_meta: FxHashMap<u64, Vec<Arc<OriginSet>>>,
     docker_images: FxHashMap<PathBuf, String>,
     slack_links: FxHashMap<PathBuf, String>,
     teams_links: FxHashMap<PathBuf, String>,
@@ -317,28 +327,28 @@ impl FindingsStore {
                 let origin_kind = dedup_origin_kind(&origin);
 
                 let rule_id = m.rule.id().to_uppercase();
-                let mut key_string = if self.blob_scoped_dependency_rule_ids.contains(&rule_id) {
-                    format!("{}|{}|{}|{}", rule_id, origin_kind, snippet, blob_md.id.hex())
-                } else {
-                    format!("{}|{}|{}", rule_id, origin_kind, snippet)
-                };
+                let mut hasher = blake3::Hasher::new();
+                update_dedup_field(&mut hasher, b'r', rule_id.as_bytes());
+                update_dedup_field(&mut hasher, b'k', origin_kind.as_bytes());
+                update_dedup_field(&mut hasher, b's', snippet.as_bytes());
+                if self.blob_scoped_dependency_rule_ids.contains(&rule_id) {
+                    update_dedup_field(&mut hasher, b'b', blob_md.id.hex().as_bytes());
+                }
                 // Association is resolved before storage: keep distinct validation contexts,
                 // including a bare occurrence followed by a fully paired occurrence.
                 if !m.rule.syntax().depends_on_rule.is_empty() {
-                    key_string.push_str(
-                        &serde_json::to_string(&(
-                            &m.dependent_captures,
-                            &m.ambiguous_dependencies,
-                            &m.dependency_candidates,
-                        ))
-                        .expect("dependency maps serialize"),
-                    );
+                    let deps = serde_json::to_vec(&(
+                        &m.dependent_captures,
+                        &m.ambiguous_dependencies,
+                        &m.dependency_candidates,
+                    ))
+                    .expect("dependency maps serialize");
+                    update_dedup_field(&mut hasher, b'd', &deps);
                 }
                 if let Some(scope) = self.repository_dedup_scope(&origin) {
-                    key_string.push_str("|repository:");
-                    key_string.push_str(&scope);
+                    update_dedup_field(&mut hasher, b'p', scope.as_bytes());
                 }
-                let digest = *blake3::hash(key_string.as_bytes()).as_bytes();
+                let digest = *hasher.finalize().as_bytes();
 
                 if !self.dedup_exact.insert(digest) {
                     continue; // duplicate confirmed by its cryptographic digest
@@ -352,9 +362,17 @@ impl FindingsStore {
             let blob_arc =
                 self.blob_meta.entry(blob_md.id).or_insert_with(|| blob_md.clone()).clone();
 
-            // one Arc<OriginSet> per (hashed) OriginSet
-            let fp = origin_fp(&origin); // helper: u64 hash of OriginSet
-            let origin_arc = self.origin_meta.entry(fp).or_insert_with(|| origin.clone()).clone();
+            // one Arc<OriginSet> per equal OriginSet (verify equality on hash bucket hit)
+            let fp = origin_fp(&origin);
+            let bucket = self.origin_meta.entry(fp).or_default();
+            let origin_arc = if let Some(existing) =
+                bucket.iter().find(|existing| origin_sets_equal(existing, &origin))
+            {
+                Arc::clone(existing)
+            } else {
+                bucket.push(Arc::clone(&origin));
+                origin
+            };
 
             /*───────────────────────────────────────────────────────────────┐
             │ 3.  Core bookkeeping                                          │
@@ -753,6 +771,7 @@ mod tests {
                 ambiguous_dependencies: [("USER".into(), 2)].into(),
                 dependency_candidates: [("USER".into(), vec!["first".into(), "second".into()])]
                     .into(),
+                utf16_columns: None,
             },
         )
     }
@@ -928,5 +947,44 @@ mod tests {
         store.restore_spilled()?;
         assert_eq!(store.get_matches().len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn origin_pool_distinguishes_different_origins_sharing_a_hash_bucket() {
+        let rule = rule("custom.origin-collision", true, Vec::new());
+        let mut store = FindingsStore::new(std::env::temp_dir());
+        let origin_a = Arc::new(super::OriginSet::single(super::Origin::from_file("a.txt".into())));
+        let origin_b = Arc::new(super::OriginSet::single(super::Origin::from_file("b.txt".into())));
+
+        // Pre-seed origin_b's hash bucket with origin_a to simulate a 64-bit FxHasher collision.
+        let fp_b = super::origin_fp(&origin_b);
+        store.origin_meta.entry(fp_b).or_default().push(Arc::clone(&origin_a));
+
+        let mut msg_b = spill_message(Arc::clone(&rule), "token-b", 0);
+        msg_b.0 = Arc::clone(&origin_b);
+        store.record(vec![msg_b], false);
+
+        assert_eq!(store.get_matches().len(), 1);
+        assert!(super::origin_sets_equal(&store.get_matches()[0].0, &origin_b));
+        assert!(!super::origin_sets_equal(&store.get_matches()[0].0, &origin_a));
+    }
+
+    #[test]
+    fn dedup_keys_do_not_collide_across_pipe_and_repository_delimiters() {
+        let rule = rule("custom.delim", true, Vec::new());
+        let mut store = FindingsStore::new(std::env::temp_dir());
+        let repo_root = super::PathBuf::from("/tmp/repo-a");
+        store.register_repo_link(repo_root.clone(), "https://example.test/org/repo".into());
+
+        // Finding 1: outside any repo, secret literally contains "|repository:https://example.test/org/repo".
+        let msg_a =
+            spill_message(Arc::clone(&rule), "tok|repository:https://example.test/org/repo", 0);
+        // Finding 2: inside the repo, secret is "tok".
+        let mut msg_b = spill_message(Arc::clone(&rule), "tok", 0);
+        msg_b.0 =
+            Arc::new(super::OriginSet::single(super::Origin::from_git_repo(Arc::new(repo_root))));
+
+        store.record(vec![msg_a, msg_b], true);
+        assert_eq!(store.get_matches().len(), 2);
     }
 }

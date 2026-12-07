@@ -203,7 +203,11 @@ project and its readable ancestry. Broader scope is opt-in for both scanning and
 
 ```bash
 kingfisher blast-radius aws ./aws.json --aws-region us-east-1 --aws-region us-west-2
-kingfisher scan . --blast-radius --aws-region us-east-1 --gcp-project production-project --format toon
+kingfisher scan . \
+  --blast-radius \
+  --aws-region us-east-1 \
+  --gcp-project production-project \
+  --format toon
 kingfisher blast-radius gcp ./key.json --gcp-project production-project
 ```
 
@@ -606,7 +610,9 @@ License.
 #### Standalone example (MongoDB)
 
 ```bash
-printf '%s' 'mongodb+srv://user:pass@cluster.example.net/?retryWrites=true&w=majority' > ./mongodb.uri
+printf '%s' \
+  'mongodb+srv://user:pass@cluster.example.net/?retryWrites=true&w=majority' \
+  > ./mongodb.uri
 kingfisher blast-radius mongodb ./mongodb.uri --format json > mongodb.blast-radius.json
 ```
 
@@ -646,7 +652,9 @@ reported by the API.
 
 ```bash
 printf '%s' 'hf_example...' > ./huggingface.token
-kingfisher blast-radius huggingface ./huggingface.token --format json > huggingface.blast-radius.json
+kingfisher blast-radius huggingface ./huggingface.token \
+  --format json \
+  > huggingface.blast-radius.json
 ```
 
 #### Notes (Hugging Face)

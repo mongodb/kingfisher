@@ -4,10 +4,7 @@
 // and can be invoked with various argument combinations.
 
 use assert_cmd::Command;
-use predicates::{
-    prelude::PredicateBooleanExt,
-    str::{contains, is_match},
-};
+use predicates::{prelude::PredicateBooleanExt, str::contains};
 
 // =============================================================================
 // GitHub Scan Subcommand Tests
@@ -581,8 +578,8 @@ mod bitbucket {
             .assert()
             .success()
             .stdout(
-                is_match(r"kingfisher(\.exe)? scan bitbucket \[OPTIONS\]")
-                    .unwrap()
+                contains("kingfisher scan bitbucket [OPTIONS]")
+                    .or(contains("kingfisher.exe scan bitbucket [OPTIONS]"))
                     .and(contains("--list-only")),
             );
     }

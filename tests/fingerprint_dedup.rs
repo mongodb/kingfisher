@@ -55,6 +55,7 @@ fn make_match(fp: u64, rule_id: &str) -> Match {
                 end: SourcePoint { line: 1, column: 10 },
             }),
         ),
+        utf16_columns: None,
         groups: SerializableCaptures {
             captures: smallvec![SerializableCapture {
                 name: None,

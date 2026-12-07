@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Browser Use Cloud API Host
+    id: kingfisher.browser-use.api-host
+    visible: false
+    confidence: medium
+    pattern: |
+      (?x)
+      (?: \A | [\s"'=:(,] )
+      https://(api(?:\.eu)?\.browser-use\.com) (?: [/\s"',;)\]}] | \z )
+    examples:
+      - 'base_url="https://api.browser-use.com/api/v4"'
+      - 'base_url="https://api.eu.browser-use.com/api/v4"'
+    negative_examples:
+      - 'base_url="https://api.eu.browser-use.com.example.com/api/v4"'
+      - 'base_url="https://api.browser-use.com@example.com/api/v4"'
+      - 'base_url="https://example.com/https://api.browser-use.com/api/v4"'
+    references:
+      - https://docs.browser-use.com/cloud/eu-deployment
+      - https://github.com/browser-use/sdk/blob/d3af71abbb4c8c858bbb964de63f3af50a80a205/browser-use-node/src/v4/client.ts#L11-L15
+
+  - name: Browser Use Cloud API Key
+    id: kingfisher.browser-use.api-key
+    confidence: medium
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (bu_[A-Za-z0-9_-]{32,64})
+      (?:[^A-Za-z0-9_-]|\z)
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [your_key, your-key, example, placeholder]
+    examples:
+      - 'BROWSER_USE_API_KEY="bu_5yNH3oRt9vXw7CFDPzUwef61KJAVnqQ4"'
+      - 'X-Browser-Use-API-Key: bu_s36tZAqcg0vxSn9K8-WhPG2f6MWBEruN'
+    negative_examples:
+      - 'BROWSER_USE_API_KEY="bu_your_key_here"'
+      - 'BROWSER_USE_API_KEY="bu_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"'
+      - 'BROWSER_USE_API_KEY="other_bu_s36tZAqcg0vxSn9K8-WhPG2f6MWBEruN"'
+      - 'BROWSER_USE_API_KEY="prefix-bu_s36tZAqcg0vxSn9K8-WhPG2f6MWBEruN"'
+      - 'const char *name = "bu_backup_scheduler_config_v2_production";'
+      - 'BROWSER_USE_API_KEY="bu_shortKey1234567890Ab"'
+    references:
+      - https://github.com/browser-use/browser-use/blob/456ff150afb8fd09fc32db1a0d4d64bd85c505cd/README.md
+      - https://docs.browser-use.com/cloud/eu-deployment
+      - https://docs.browser-use.com/cloud/api-v4/sessions/list-sessions
+      - https://github.com/browser-use/sdk/blob/d3af71abbb4c8c858bbb964de63f3af50a80a205/browser-use-node/src/v4/client.ts#L11-L15
+      - https://github.com/browser-use/sdk/blob/d3af71abbb4c8c858bbb964de63f3af50a80a205/browser-use-node/src/v4/client.ts#L32-L44
+      - https://github.com/browser-use/sdk/blob/d3af71abbb4c8c858bbb964de63f3af50a80a205/browser-use-node/src/v4/resources/sessions.ts#L32-L38
+      - https://github.com/browser-use/sdk/blob/d3af71abbb4c8c858bbb964de63f3af50a80a205/browser-use-node/src/core/http.ts#L129-L132
+    depends_on_rule:
+      - rule_id: kingfisher.browser-use.api-host
+        variable: API_HOST
+        within: 5L
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          apiHost: API_HOST
+        expression: >-
+          let host = components["apiHost"]?.secret ?? "";
+          let key = finding.secret;
+          let url = host == "api.eu.browser-use.com" ? "https://api.eu.browser-use.com/api/v4/sessions?limit=1" :
+            host == "api.browser-use.com" ? "https://api.browser-use.com/api/v4/sessions?limit=1" : "";
+          url != "" && key matches "^bu_[A-Za-z0-9_-]{32,64}$" ? (
+            let r = http.get(url, {"X-Browser-Use-API-Key": key, "Accept": "application/json"});
+            let detail = r.json?.detail ?? "";
+            r.status == 200 && type(r.json?.sessions) == "array" ? {"result": "valid"} :
+              r.status == 401 && (detail startsWith "Invalid API key." || detail startsWith "Deleted API key.")
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "Browser Use requires a supported API host and key format"}

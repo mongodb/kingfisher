@@ -9,11 +9,15 @@ mod fingerprint;
 // Re-export public API
 pub use base64_decode::{DecodedData, get_base64_strings};
 pub use captures::{Group, Groups, SerializableCapture, SerializableCaptures};
+pub(crate) use conversion::compute_utf16_columns;
 pub use conversion::{Match, MatcherStats, OwnedBlobMatch};
 pub use filter::{rule_matches_example, rule_matches_example_ignoring_substrings};
 pub use fingerprint::compute_finding_fingerprint;
 
-use std::sync::{Arc, Mutex};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::Result;
 use http::StatusCode;
@@ -41,11 +45,23 @@ use self::{base64_decode::get_base64_strings as get_b64_strings, filter::filter_
 // The Git content gate must scan exactly the same segments to avoid false negatives.
 pub(crate) const MAX_CHUNK_SIZE: usize = 8 * 1024 * 1024; // 8 MiB per scan segment
 pub(crate) const CHUNK_OVERLAP: usize = 64 * 1024; // 64 KiB overlap to catch boundary matches
+const CHUNK_RIGHT_CONTEXT: usize = 4; // One UTF-8 code point or a newline plus another byte.
 const RAW_MATCH_LOOKBACK: usize = 4 * 1024; // Initial exact-confirmation suffix.
 const BASE64_SCAN_LIMIT: usize = 64 * 1024 * 1024; // skip expensive Base64 pass on huge blobs
 // Bound structural context checks on large generated/minified content.
 const CONTEXT_VERIFIER_MAX_LIMIT: usize = 2 * 1024 * 1024; // verify code context on blobs <= 2 MiB
 const CONTEXT_VERIFIER_MIN_LIMIT: usize = 0; // allow context verification starting at 0 bytes
+
+/// Cut the input into overlapping segments with right context for native regex assertions.
+pub(crate) fn scan_ranges(input_len: usize) -> impl DoubleEndedIterator<Item = Range<usize>> {
+    let step = MAX_CHUNK_SIZE - CHUNK_OVERLAP;
+    let additional_chunks = input_len.saturating_sub(MAX_CHUNK_SIZE).div_ceil(step);
+    let chunk_count = usize::from(input_len != 0) + additional_chunks;
+    (0..chunk_count).map(move |chunk| {
+        let start = chunk * step;
+        start..start.saturating_add(MAX_CHUNK_SIZE + CHUNK_RIGHT_CONTEXT).min(input_len)
+    })
+}
 
 #[inline]
 fn should_attempt_context_verification(blob_len: usize) -> bool {
@@ -104,15 +120,6 @@ pub struct BlobMatch<'a> {
     pub dependency_candidates: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Clone)]
-struct UserData {
-    /// A scratch vector for raw matches from Vectorscan, to minimize allocation
-    raw_matches_scratch: Vec<RawMatch>,
-
-    /// The length of the input being scanned
-    input_len: u64,
-}
-
 // -------------------------------------------------------------------------------------------------
 // Matcher
 // -------------------------------------------------------------------------------------------------
@@ -139,8 +146,8 @@ pub struct Matcher<'a> {
     /// The set of blobs that have been seen
     seen_blobs: &'a BlobIdMap<bool>,
 
-    /// Data passed to the Vectorscan callback
-    user_data: UserData,
+    /// Reused storage for raw matches from Vectorscan
+    raw_matches_scratch: Vec<RawMatch>,
 
     /// Rule profiler for measuring performance of individual rules
     profiler: Option<Arc<ConcurrentRuleProfiler>>,
@@ -152,6 +159,9 @@ pub struct Matcher<'a> {
     respect_ignore_if_contains: bool,
     /// Metadata acquisition is driven by the loaded expressions, computed once per worker.
     source_attribute_keys: std::collections::BTreeSet<String>,
+    /// True when loaded expressions reference at most the implicit `path` attribute,
+    /// allowing per-blob `BTreeMap` attribute allocation to be skipped completely.
+    path_only_source_attributes: bool,
 }
 
 /// This `Drop` implementation updates the `global_stats` with the local stats
@@ -204,11 +214,11 @@ impl<'a> Matcher<'a> {
         disable_inline_ignores: bool,
         respect_ignore_if_contains: bool,
     ) -> Result<Self> {
-        let raw_matches_scratch = Vec::new();
-        let user_data = UserData { raw_matches_scratch, input_len: 0 };
         let profiler = shared_profiler.or_else(|| {
             if enable_profiling { Some(Arc::new(ConcurrentRuleProfiler::new())) } else { None }
         });
+        let source_attribute_keys = rules_db.source_attribute_keys();
+        let path_only_source_attributes = source_attribute_keys.iter().all(|key| key == "path");
         Ok(Matcher {
             resources: crate::limits::ResourceLimits::default(),
             scanner_pool,
@@ -216,7 +226,7 @@ impl<'a> Matcher<'a> {
             local_stats: MatcherStats::default(),
             global_stats,
             seen_blobs,
-            user_data,
+            raw_matches_scratch: Vec::new(),
             profiler,
             inline_ignore_config: if disable_inline_ignores {
                 InlineIgnoreConfig::disabled()
@@ -224,22 +234,26 @@ impl<'a> Matcher<'a> {
                 InlineIgnoreConfig::new(extra_ignore_directives)
             },
             respect_ignore_if_contains,
-            source_attribute_keys: rules_db.source_attribute_keys(),
+            source_attribute_keys,
+            path_only_source_attributes,
         })
     }
 
     /// Exact replay gates are safe on a complete buffer. For segmented inputs, retain
     /// the original broad gates: an unbounded match can exceed the chunk overlap.
     fn scan_native_chunk(&mut self, bytes: &[u8], base: u64, segmented: bool) -> Result<()> {
+        // Vectorscan treats each block as a complete input, including `$` before a
+        // final newline. Only retain exact endpoints with real right context or at
+        // the actual end of the blob. The next segment covers the extra bytes.
+        let candidate_end = bytes.len().min(MAX_CHUNK_SIZE) as u64;
         self.scanner_pool.try_with(|scanner| {
             scanner.scan(bytes, |rule_id, _from, to, _flags| {
                 let index = rule_id as usize;
                 if index < self.rules_db.num_rules()
+                    && to <= candidate_end
                     && (!segmented || !self.rules_db.uses_vectorscan_prefilter(index))
                 {
-                    self.user_data
-                        .raw_matches_scratch
-                        .push(RawMatch { rule_id, end_idx: to + base });
+                    self.raw_matches_scratch.push(RawMatch { rule_id, end_idx: to + base });
                 }
                 kingfisher_vectorscan::Scan::Continue
             })
@@ -248,9 +262,7 @@ impl<'a> Matcher<'a> {
             if let Some(pool) = self.rules_db.chunked_prefilter_scanners() {
                 pool.try_with(|scanner| {
                     scanner.scan(bytes, |rule_id, _from, to, _flags| {
-                        self.user_data
-                            .raw_matches_scratch
-                            .push(RawMatch { rule_id, end_idx: to + base });
+                        self.raw_matches_scratch.push(RawMatch { rule_id, end_idx: to + base });
                         kingfisher_vectorscan::Scan::Continue
                     })
                 })??;
@@ -258,7 +270,7 @@ impl<'a> Matcher<'a> {
                 // A broad gate compilation failure must not suppress Rust replay.
                 for index in 0..self.rules_db.num_rules() {
                     if self.rules_db.uses_vectorscan_prefilter(index) {
-                        self.user_data.raw_matches_scratch.push(RawMatch {
+                        self.raw_matches_scratch.push(RawMatch {
                             rule_id: index.try_into().expect("rule count fits in u32"),
                             end_idx: base,
                         });
@@ -272,23 +284,14 @@ impl<'a> Matcher<'a> {
     #[cfg(test)]
     fn scan_bytes_raw(&mut self, input: &[u8], _filename: &str) -> Result<()> {
         // Remember previous peak automatically
-        let prev_capacity = self.user_data.raw_matches_scratch.capacity();
-        self.user_data.raw_matches_scratch.clear();
-        self.user_data.raw_matches_scratch.reserve(prev_capacity.max(64));
+        let prev_capacity = self.raw_matches_scratch.capacity();
+        self.raw_matches_scratch.clear();
+        self.raw_matches_scratch.reserve(prev_capacity.max(64));
 
-        self.user_data.input_len = input.len() as u64;
-
-        let mut offset: usize = 0;
-        while offset < input.len() {
-            let end = (offset + MAX_CHUNK_SIZE).min(input.len());
-            let slice = &input[offset..end];
-            let base = offset as u64;
-            self.scan_native_chunk(slice, base, input.len() > MAX_CHUNK_SIZE)?;
-
-            if end == input.len() {
-                break;
-            }
-            offset = end.saturating_sub(CHUNK_OVERLAP);
+        let segmented = input.len() > MAX_CHUNK_SIZE;
+        for range in scan_ranges(input.len()) {
+            let base = range.start as u64;
+            self.scan_native_chunk(&input[range], base, segmented)?;
         }
 
         Ok(())
@@ -300,7 +303,7 @@ impl<'a> Matcher<'a> {
         blob: &'b Blob,
         origin: &OriginSet,
         filename: &str,
-        source_attributes: &std::collections::BTreeMap<String, String>,
+        source_attributes: Option<&std::collections::BTreeMap<String, String>>,
         redact: bool,
         matches: &mut Vec<BlobMatch<'b>>,
         previous_matches: &mut FxHashMap<usize, MatchSpans>,
@@ -313,20 +316,42 @@ impl<'a> Matcher<'a> {
         'a: 'b,
     {
         let input = blob.bytes();
-        self.user_data.input_len = input.len() as u64;
-
-        // Build the same overlapping ranges as `scan_bytes_raw`, then process them in reverse.
-        // The old implementation collected every raw match and iterated that Vec in reverse;
-        // reversing ranges preserves that ordering while bounding scratch to one segment.
-        let mut ranges = Vec::new();
-        let mut offset = 0;
-        while offset < input.len() {
-            let end = (offset + MAX_CHUNK_SIZE).min(input.len());
-            ranges.push(offset..end);
-            if end == input.len() {
-                break;
+        if input.is_empty() {
+            return Ok(());
+        }
+        let segmented = input.len() > MAX_CHUNK_SIZE;
+        if !segmented {
+            self.raw_matches_scratch.clear();
+            self.scan_native_chunk(input, 0, false)?;
+            if self.raw_matches_scratch.is_empty() {
+                return Ok(());
             }
-            offset = end.saturating_sub(CHUNK_OVERLAP);
+            let mut seen_raw_match_ends: FxHashSet<(usize, usize)> = FxHashSet::default();
+            let mut seen_prefilter_rules: FxHashSet<usize> = FxHashSet::default();
+            let mut previous_full_matches: FxHashMap<usize, MatchSpans> = FxHashMap::default();
+            let mut filter_line_cache =
+                kingfisher_rules::betterleaks_filter::BetterleaksFilterLineCache::default();
+            let mut candidate_indexes = FxHashMap::default();
+            self.process_raw_matches(
+                blob,
+                origin,
+                filename,
+                source_attributes,
+                redact,
+                matches,
+                previous_matches,
+                seen_matches,
+                match_rule_indices,
+                betterleaks_path_prefiltered,
+                inline_ignore_index,
+                &mut seen_raw_match_ends,
+                &mut seen_prefilter_rules,
+                &mut previous_full_matches,
+                &mut candidate_indexes,
+                0..input.len(),
+                &mut filter_line_cache,
+            );
+            return Ok(());
         }
 
         let mut seen_raw_match_ends: FxHashSet<(usize, usize)> = FxHashSet::default();
@@ -335,15 +360,18 @@ impl<'a> Matcher<'a> {
         let mut filter_line_cache =
             kingfisher_rules::betterleaks_filter::BetterleaksFilterLineCache::default();
 
-        for range in ranges.into_iter().rev() {
+        // Process overlapping segments in reverse to preserve raw match order.
+        for range in scan_ranges(input.len()).rev() {
+            self.raw_matches_scratch.clear();
+            let base = range.start as u64;
+            let index_range = range.start.saturating_sub(RAW_MATCH_LOOKBACK)..range.end;
+            self.scan_native_chunk(&input[range], base, true)?;
+            if self.raw_matches_scratch.is_empty() {
+                continue;
+            }
             // Index only this segment and the initial confirmation lookback. Drop the indexes
             // after processing it so dense inputs cannot accumulate whole-blob regex spans.
             let mut candidate_indexes = FxHashMap::default();
-            let index_range = range.start.saturating_sub(RAW_MATCH_LOOKBACK)..range.end;
-            self.user_data.raw_matches_scratch.clear();
-            let base = range.start as u64;
-            self.scan_native_chunk(&input[range], base, input.len() > MAX_CHUNK_SIZE)?;
-
             self.process_raw_matches(
                 blob,
                 origin,
@@ -374,7 +402,7 @@ impl<'a> Matcher<'a> {
         blob: &'b Blob,
         origin: &OriginSet,
         filename: &str,
-        source_attributes: &std::collections::BTreeMap<String, String>,
+        source_attributes: Option<&std::collections::BTreeMap<String, String>>,
         redact: bool,
         matches: &mut Vec<BlobMatch<'b>>,
         previous_matches: &mut FxHashMap<usize, MatchSpans>,
@@ -389,7 +417,7 @@ impl<'a> Matcher<'a> {
             usize,
             kingfisher_scanner::primitives::CandidateMatchCache,
         >,
-        index_range: std::ops::Range<usize>,
+        index_range: Range<usize>,
         filter_line_cache: &mut kingfisher_rules::betterleaks_filter::BetterleaksFilterLineCache,
     ) where
         'a: 'b,
@@ -398,7 +426,7 @@ impl<'a> Matcher<'a> {
         // A source path does not change between candidate hits in this segment.
         // In particular, rejected rules must not recheck it for every endpoint.
         let mut matching_paths = FxHashMap::default();
-        for &RawMatch { rule_id, end_idx } in self.user_data.raw_matches_scratch.iter().rev() {
+        for &RawMatch { rule_id, end_idx } in self.raw_matches_scratch.iter().rev() {
             let rule_id_usize: usize = rule_id as usize;
             if betterleaks_path_prefiltered && rules_db.is_betterleaks_rule(rule_id_usize) {
                 continue;
@@ -467,7 +495,7 @@ impl<'a> Matcher<'a> {
                     false,
                     redact,
                     filename,
-                    Some(source_attributes),
+                    source_attributes,
                     self.profiler.as_ref(),
                     self.respect_ignore_if_contains,
                     &self.inline_ignore_config,
@@ -513,7 +541,7 @@ impl<'a> Matcher<'a> {
         self.scan_blob_with_language_hint(
             blob,
             origin,
-            || lang,
+            || lang.as_deref(),
             redact,
             no_dedup,
             no_base64,
@@ -522,11 +550,11 @@ impl<'a> Matcher<'a> {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn scan_blob_with_language_hint<'b>(
+    pub(crate) fn scan_blob_with_language_hint<'b, 'hint>(
         &mut self,
         blob: &'b Blob,
         origin: &OriginSet,
-        language_hint: impl FnOnce() -> Option<String>,
+        language_hint: impl FnOnce() -> Option<&'hint str>,
         redact: bool,
         no_dedup: bool,
         no_base64: bool,
@@ -545,34 +573,56 @@ impl<'a> Matcher<'a> {
         // global source prefilter, while rules from other sources are never governed by it.
         let mut source = None;
         let mut betterleaks_path_prefiltered = true;
-        for item in origin.iter() {
-            let Some(candidate) = item.blob_path() else {
-                continue;
-            };
-            let candidate = candidate.to_string_lossy();
-            let attributes =
-                filter::source_attributes(item, &candidate, &self.source_attribute_keys);
-            if !self.rules_db.is_source_prefiltered(&candidate, &attributes)? {
-                source = Some((candidate, attributes));
-                betterleaks_path_prefiltered = false;
-                break;
+        if self.path_only_source_attributes {
+            for item in origin.iter() {
+                let Some(candidate) = item.blob_path() else {
+                    continue;
+                };
+                let candidate = candidate.to_string_lossy();
+                if !self.rules_db.is_path_prefiltered(&candidate)? {
+                    source = Some((candidate, None));
+                    betterleaks_path_prefiltered = false;
+                    break;
+                }
+                if source.is_none() {
+                    source = Some((candidate, None));
+                }
             }
-            if source.is_none() {
-                source = Some((candidate, attributes));
+        } else {
+            for item in origin.iter() {
+                let Some(candidate) = item.blob_path() else {
+                    continue;
+                };
+                let candidate = candidate.to_string_lossy();
+                let attributes =
+                    filter::source_attributes(item, &candidate, &self.source_attribute_keys);
+                if !self.rules_db.is_source_prefiltered(&candidate, &attributes)? {
+                    source = Some((candidate, Some(attributes)));
+                    betterleaks_path_prefiltered = false;
+                    break;
+                }
+                if source.is_none() {
+                    source = Some((candidate, Some(attributes)));
+                }
             }
         }
         let (filename, source_attributes) = match source {
             Some(source) => source,
             None => {
                 let filename = "unknown_file";
-                let attributes = filter::source_attributes(
-                    origin.first(),
-                    filename,
-                    &self.source_attribute_keys,
-                );
-                betterleaks_path_prefiltered =
-                    self.rules_db.is_source_prefiltered(filename, &attributes)?;
-                (filename.into(), attributes)
+                if self.path_only_source_attributes {
+                    betterleaks_path_prefiltered = self.rules_db.is_path_prefiltered(filename)?;
+                    (filename.into(), None)
+                } else {
+                    let attributes = filter::source_attributes(
+                        origin.first(),
+                        filename,
+                        &self.source_attribute_keys,
+                    );
+                    betterleaks_path_prefiltered =
+                        self.rules_db.is_source_prefiltered(filename, &attributes)?;
+                    (filename.into(), Some(attributes))
+                }
             }
         };
         if betterleaks_path_prefiltered && !self.rules_db.has_non_betterleaks_rules() {
@@ -586,44 +636,46 @@ impl<'a> Matcher<'a> {
         let mut match_rule_indices: Vec<usize> = Vec::new();
 
         let mut matches = Vec::new();
-        for (rule_index, rule) in self.rules_db.path_only_rules_for_source(
-            &filename,
-            Some(&source_attributes),
-            blob.bytes(),
-        )? {
-            matches.push(BlobMatch {
-                rule,
-                blob_id: blob.id_ref(),
-                matching_input: &[],
-                matching_input_offset_span: OffsetSpan { start: 0, end: 0 },
-                association_offset_span: OffsetSpan { start: 0, end: 0 },
-                captures: SerializableCaptures {
-                    captures: smallvec::smallvec![SerializableCapture {
-                        name: Some(crate::util::intern("TOKEN")),
-                        match_number: 0,
-                        start: 0,
-                        end: 0,
-                        value: "".into(),
-                    }],
-                },
-                validation_response_body: None,
-                validation_response_status: StatusCode::CONTINUE,
-                validation_success: false,
-                validation_outcome: ValidationOutcome::NotAttempted,
-                calculated_entropy: 0.0,
-                is_base64: false,
-                dependent_captures: Default::default(),
-                ambiguous_dependencies: Default::default(),
-                dependency_candidates: Default::default(),
-            });
-            match_rule_indices.push(rule_index);
+        if self.rules_db.has_path_only_rules() {
+            for (rule_index, rule) in self.rules_db.path_only_rules_for_source(
+                &filename,
+                source_attributes.as_ref(),
+                blob.bytes(),
+            )? {
+                matches.push(BlobMatch {
+                    rule,
+                    blob_id: blob.id_ref(),
+                    matching_input: &[],
+                    matching_input_offset_span: OffsetSpan { start: 0, end: 0 },
+                    association_offset_span: OffsetSpan { start: 0, end: 0 },
+                    captures: SerializableCaptures {
+                        captures: smallvec::smallvec![SerializableCapture {
+                            name: Some(crate::util::intern("TOKEN")),
+                            match_number: 0,
+                            start: 0,
+                            end: 0,
+                            value: "".into(),
+                        }],
+                    },
+                    validation_response_body: None,
+                    validation_response_status: StatusCode::CONTINUE,
+                    validation_success: false,
+                    validation_outcome: ValidationOutcome::NotAttempted,
+                    calculated_entropy: 0.0,
+                    is_base64: false,
+                    dependent_captures: Default::default(),
+                    ambiguous_dependencies: Default::default(),
+                    dependency_candidates: Default::default(),
+                });
+                match_rule_indices.push(rule_index);
+            }
         }
         if matches!(native_scan, NativeScan::Required) {
             self.scan_and_process_raw_matches(
                 blob,
                 origin,
                 &filename,
-                &source_attributes,
+                source_attributes.as_ref(),
                 redact,
                 &mut matches,
                 &mut previous_matches,
@@ -697,7 +749,7 @@ impl<'a> Matcher<'a> {
                         true,
                         redact,
                         &filename,
-                        Some(&source_attributes),
+                        source_attributes.as_ref(),
                         self.profiler.as_ref(),
                         self.respect_ignore_if_contains,
                         &self.inline_ignore_config,
@@ -805,11 +857,9 @@ impl<'a> Matcher<'a> {
         }
 
         // --- opportunistic capacity cap ---------------------------------
-        if self.user_data.raw_matches_scratch.capacity()
-            > self.user_data.raw_matches_scratch.len() * 4
-        {
+        if self.raw_matches_scratch.capacity() > self.raw_matches_scratch.len() * 4 {
             // Release excess scratch capacity before the next blob; shrinking can reallocate.
-            self.user_data.raw_matches_scratch.shrink_to_fit();
+            self.raw_matches_scratch.shrink_to_fit();
         }
 
         Ok(ScanResult::New(matches))
@@ -1202,10 +1252,10 @@ fn associate_betterleaks_components<'a>(
 /// The gate is subtractive only when the parser actually runs and rejects
 /// a match. If the parser is unavailable (too-large blob, parser error),
 /// all matches are kept — never silently dropped.
-fn maybe_apply_markup_context_gate<'a>(
+fn maybe_apply_markup_context_gate<'a, 'hint>(
     rules_db: &RulesDatabase,
     blob: &'a Blob,
-    language_hint: impl FnOnce() -> Option<String>,
+    language_hint: impl FnOnce() -> Option<&'hint str>,
     matches: &mut Vec<BlobMatch<'a>>,
     match_rule_indices: &[usize],
 ) {
@@ -1218,7 +1268,7 @@ fn maybe_apply_markup_context_gate<'a>(
     let Some(hint) = language_hint() else {
         return;
     };
-    let language = match Language::from_hint(&hint) {
+    let language = match Language::from_hint(hint) {
         Some(lang @ (Language::Html | Language::Css)) => lang,
         _ => return,
     };
@@ -2254,7 +2304,7 @@ mod test {
             // ── property 1: dedup – each (rule,end) is unique ──────
 
             let mut coords = FxHashSet::default();
-            for RawMatch{rule_id, end_idx} in &m.user_data.raw_matches_scratch {
+            for RawMatch{rule_id, end_idx} in &m.raw_matches_scratch {
                 assert!(
                     coords.insert((*rule_id, *end_idx)),
                     "duplicate raw-match detected for coords ({rule_id},{end_idx})"
@@ -2343,10 +2393,7 @@ mod test {
             true,
         )?;
         matcher.scan_bytes_raw(input.as_bytes(), "fname")?;
-        assert_eq!(
-            matcher.user_data.raw_matches_scratch,
-            vec![RawMatch { rule_id: 0, end_idx: 9 },]
-        );
+        assert_eq!(matcher.raw_matches_scratch, vec![RawMatch { rule_id: 0, end_idx: 9 },]);
         Ok(())
     }
 
@@ -2879,16 +2926,44 @@ yaml_Q7mZ2pL9xR4vN8kT\nveles_Q7mZ2pL9xR4vN8kT"
 
         // first scan
         m.scan_bytes_raw(buf, "buf1")?;
-        let first_len = m.user_data.raw_matches_scratch.len();
+        let first_len = m.raw_matches_scratch.len();
 
         // second scan over the same buffer
         m.scan_bytes_raw(buf, "buf1")?;
-        let second_len = m.user_data.raw_matches_scratch.len();
+        let second_len = m.raw_matches_scratch.len();
 
         // we should still only have two unique raw matches recorded
         assert_eq!(first_len, 2);
         assert_eq!(second_len, 2);
         Ok(())
+    }
+
+    #[test]
+    fn scan_ranges_include_right_context_in_both_directions() {
+        let step = MAX_CHUNK_SIZE - CHUNK_OVERLAP;
+        let cases: &[(usize, &[(usize, usize)])] = &[
+            (0, &[]),
+            (1, &[(0, 1)]),
+            (MAX_CHUNK_SIZE, &[(0, MAX_CHUNK_SIZE)]),
+            (MAX_CHUNK_SIZE + 1, &[(0, MAX_CHUNK_SIZE + 1), (step, MAX_CHUNK_SIZE + 1)]),
+            (
+                MAX_CHUNK_SIZE + step,
+                &[(0, MAX_CHUNK_SIZE + CHUNK_RIGHT_CONTEXT), (step, MAX_CHUNK_SIZE + step)],
+            ),
+            (
+                MAX_CHUNK_SIZE + step + 1,
+                &[
+                    (0, MAX_CHUNK_SIZE + CHUNK_RIGHT_CONTEXT),
+                    (step, MAX_CHUNK_SIZE + step + 1),
+                    (2 * step, MAX_CHUNK_SIZE + step + 1),
+                ],
+            ),
+        ];
+        for &(length, expected) in cases {
+            let expected = expected.iter().map(|&(start, end)| start..end);
+            assert!(scan_ranges(length).eq(expected.clone()));
+            assert!(scan_ranges(length).rev().eq(expected.rev()));
+        }
     }
 
     #[test]
@@ -2929,7 +3004,7 @@ yaml_Q7mZ2pL9xR4vN8kT\nveles_Q7mZ2pL9xR4vN8kT"
             &blob,
             &origin,
             "prefilter-chunks.txt",
-            &std::collections::BTreeMap::new(),
+            None,
             false,
             &mut matches,
             &mut FxHashMap::default(),
@@ -3072,6 +3147,51 @@ yaml_Q7mZ2pL9xR4vN8kT\nveles_Q7mZ2pL9xR4vN8kT"
         let mut starts: Vec<_> = found.iter().map(|m| m.matching_input_offset_span.start).collect();
         starts.sort_unstable();
         assert_eq!(starts, vec![boundary_start, later_start]);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_blob_respects_end_anchor_across_chunk_boundary() -> Result<()> {
+        const HASH: &[u8; 64] = b"90c797c0324b5ed886d2996bf55edcae8c9506c6aa8eb8bcbe578e53fcf937e5";
+        const EOF_KEY: &[u8; 56] = b"08be44e8615342401e2f211f504449f5b38ce50fb1b7f6211a56d807";
+
+        let rule = compatibility_rule(
+            "acme.hex-key",
+            r"(?:^|[^0-9a-fA-F])([0-9a-f]{56})(?:$|[^0-9a-fA-F])",
+            Confidence::High,
+            None,
+            vec![],
+            true,
+        );
+        for boundary in [MAX_CHUNK_SIZE, MAX_CHUNK_SIZE + CHUNK_RIGHT_CONTEXT] {
+            let mut input = vec![b' '; boundary - EOF_KEY.len()];
+            input.extend_from_slice(HASH);
+            input.push(b'\n');
+            assert!(
+                scan_owned_test_rules(vec![rule.clone()], &input)?.is_empty(),
+                "the scan boundary at {boundary} ends inside a 64-character hash"
+            );
+        }
+
+        let key_start = MAX_CHUNK_SIZE - EOF_KEY.len();
+        let mut input = vec![b' '; key_start];
+        input.extend_from_slice(&HASH[..EOF_KEY.len()]);
+        input.extend_from_slice(b" \nkey: ");
+        let eof_key_start = input.len();
+        input.extend_from_slice(EOF_KEY);
+        let mut spans: Vec<_> = scan_owned_test_rules(vec![rule], &input)?
+            .into_iter()
+            .map(|finding| finding.matching_input_offset_span)
+            .collect();
+        spans.sort_unstable_by_key(|span| span.start);
+        assert_eq!(
+            spans,
+            [
+                OffsetSpan::from_range(key_start..MAX_CHUNK_SIZE),
+                OffsetSpan::from_range(eof_key_start..input.len()),
+            ],
+            "a real delimiter at a chunk boundary and the true EOF both end a key"
+        );
         Ok(())
     }
 

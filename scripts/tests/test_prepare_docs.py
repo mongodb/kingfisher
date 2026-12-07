@@ -15,6 +15,12 @@ spec = importlib.util.spec_from_file_location(
 prepare_docs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prepare_docs)
 
+mkdocs_spec = importlib.util.spec_from_file_location(
+    "docs_site_mkdocs", ROOT / "docs-site/scripts/mkdocs.py"
+)
+docs_site_mkdocs = importlib.util.module_from_spec(mkdocs_spec)
+mkdocs_spec.loader.exec_module(docs_site_mkdocs)
+
 
 class PrepareDocsTests(unittest.TestCase):
     def test_javascript_guide_and_source_links_are_mapped(self):
@@ -193,6 +199,38 @@ class PrepareDocsTests(unittest.TestCase):
             )
             self.assertNotIn("](docs/LIBRARY.md", generated)
             self.assertEqual(source.read_text(encoding="utf-8"), content)
+
+
+class DocsSiteUvScriptTests(unittest.TestCase):
+    def test_docs_scripts_declare_pep723_inline_metadata_and_no_requirements_file(self):
+        self.assertFalse((ROOT / "docs-site/requirements.txt").exists())
+        mkdocs_script = (ROOT / "docs-site/scripts/mkdocs.py").read_text(encoding="utf-8")
+        prepare_script = (ROOT / "docs-site/scripts/prepare-docs.py").read_text(encoding="utf-8")
+        for script in (mkdocs_script, prepare_script):
+            self.assertIn("# /// script", script)
+            self.assertIn("# ///", script)
+        for dependency in ("mkdocs-material", "mkdocs-minify-plugin", "mkdocs-rss-plugin", "pyyaml"):
+            self.assertIn(dependency, mkdocs_script)
+
+    def test_mkdocs_wrapper_injects_default_config_only_when_appropriate(self):
+        default_config = str(ROOT / "docs-site/mkdocs.yml")
+        self.assertEqual(
+            docs_site_mkdocs.build_command(["build", "--strict"])[-2:],
+            ["-f", default_config],
+        )
+        self.assertEqual(
+            docs_site_mkdocs.build_command(["serve"])[-2:],
+            ["-f", default_config],
+        )
+        for args in (
+            ["build", "-f", "custom.yml"],
+            ["build", "--config-file=custom.yml"],
+            ["build", "--help"],
+            ["--help"],
+        ):
+            with self.subTest(args=args):
+                cmd = docs_site_mkdocs.build_command(args)
+                self.assertNotIn(default_config, cmd)
 
 
 if __name__ == "__main__":

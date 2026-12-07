@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Glean API Token
+    id: kingfisher.glean-api-token
+    pattern: |-
+      (?xi)
+      \b
+      (?:
+        glean
+        (?:.|[\n\r]){0,48}?
+        (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+        | [a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be\.glean\.com
+        (?:.|[\n\r]){0,96}?
+        (?:token|auth(?:orization)?|bearer)
+      )
+      (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+      ["'\x60]? \]? [\t\x20]{0,16}
+      (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+      ["'\x60]?
+      (?-i:(eyJ[A-Za-z0-9_-]{8,240}\.[A-Za-z0-9_-]{8,2400}\.[A-Za-z0-9_-]{20,800}|[A-Za-z0-9_-][A-Za-z0-9_+./-]{19,511}={0,2}))
+      (?: [\s"'\x60,;)\]}] | \z )
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains:
+        - your-api-token
+        - your_api_token
+        - your-indexing-api-token
+        - your_indexing_api_token
+        - replace-with
+        - replace_with
+    examples:
+      - 'GLEAN_API_TOKEN="V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS"'
+      - 'GLEAN_INDEXING_API_TOKEN="j4N8papj6uytTU.7kMx8qr5x3pqBEX-U2bN9PYJ"'
+      - '"GLEAN_API_TOKEN": "j4N8papj6uytTU.7kMx8qr5x3pqBEX-U2bN9PYJ"'
+      - 'Glean(api_token="V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS")'
+      - 'Glean(server_url="https://acme-be.glean.com", api_token="V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS")'
+      - 'new Glean({ serverURL: "https://acme-be.glean.com", apiToken: "j4N8papj6uytTU.7kMx8qr5x3pqBEX-U2bN9PYJ" })'
+      - 'curl -X POST https://acme-be.glean.com/rest/api/v1/checkdatasourceauth -H "Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2FjbWUtYmUuZ2xlYW4uY29tL29hdXRoIiwic3ViIjoic3ludGhldGljLXVzZXIiLCJzY29wZSI6Im9wZW5pZCBlbWFpbCJ9.k9Lm2Np4Qr6St8Uv0Wx2Yz4Ab6Cd8Ef0Gh2Ij4Kl6Mn8Op0Qr2St4Uv6Wx8Yz0Ab"'
+      - '{"server_url": "https://acme-be.glean.com", "token": "V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS"}'
+    negative_examples:
+      - 'GLEAN_API_TOKEN=your-api-token'
+      - 'GLEAN_API_TOKEN=${GLEAN_API_TOKEN}'
+      - 'GLEAN_SERVER_URL="https://acme-be.glean.com"'
+      - 'GLEAN_TOKEN_URL="https://acme-be.glean.com/oauth/token"'
+      - 'OTHER_API_TOKEN="V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS"'
+      - 'OtherClient(api_token="V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS")'
+    references:
+      - https://developers.glean.com/get-started/authentication
+      - https://developers.glean.com/api-info/client/authentication/overview
+      - https://developers.glean.com/api/client-api/authentication/checkdatasourceauth
+      - https://github.com/gleanwork/api-client-python/blob/1e8e1821d175f43b6529611595614c2af65facc3/LICENSE
+      - https://github.com/gleanwork/api-client-python/blob/1e8e1821d175f43b6529611595614c2af65facc3/src/glean/api_client/sdk.py#L138-L154
+      - https://github.com/gleanwork/api-client-python/blob/1e8e1821d175f43b6529611595614c2af65facc3/src/glean/api_client/sdkconfiguration.py#L19-L21
+      - https://github.com/gleanwork/api-client-python/blob/1e8e1821d175f43b6529611595614c2af65facc3/src/glean/api_client/client_authentication.py#L47-L84
+      - https://github.com/gleanwork/api-client-python/blob/1e8e1821d175f43b6529611595614c2af65facc3/src/glean/api_client/models/checkdatasourceauthresponse.py#L22-L29
+      - https://github.com/gleanwork/api-client-typescript/blob/ce64c8ed9bb419a1b1b2fd5e0c889e4a75864bff/LICENSE
+      - https://github.com/gleanwork/api-client-typescript/blob/ce64c8ed9bb419a1b1b2fd5e0c889e4a75864bff/src/lib/config.ts#L14-L34
+      - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/LICENSE
+      - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/config/config.go#L42-L83
+      - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/config/config.go#L151-L160
+      - https://github.com/gleanwork/glean-indexing-sdk/blob/ee846524264723549ef24dd32ef4324844268f9e/LICENSE
+      - https://github.com/gleanwork/glean-indexing-sdk/blob/ee846524264723549ef24dd32ef4324844268f9e/README.md#L58-L65
+    depends_on_rule:
+      - rule_id: kingfisher.glean-api-token.server-url
+        variable: GLEAN_SERVER_URL
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          server_url: GLEAN_SERVER_URL
+        expression: >-
+          let token = finding.secret;
+          let parts = split(token, ".");
+          let is_jwt = len(parts) == 3 &&
+            parts[0] matches "^eyJ[A-Za-z0-9_-]{8,240}$" &&
+            parts[1] matches "^eyJ[A-Za-z0-9_-]{8,2397}$" &&
+            len(parts[1]) % 4 != 1 &&
+            parts[2] matches "^[A-Za-z0-9_-]{20,800}$";
+          let raw = trim(components["server_url"]?.secret ?? "");
+          let raw_lower = lower(raw);
+          let from_instance = raw_lower startsWith "glean_instance";
+          let stripped = raw_lower startsWith "glean_server_url"
+            ? trim(trimPrefix(trim(trimPrefix(raw_lower, "glean_server_url")), "="))
+            : from_instance
+              ? trim(trimPrefix(trim(trimPrefix(raw_lower, "glean_instance")), "="))
+              : raw_lower;
+          let unquoted = stripped startsWith "\"" && stripped endsWith "\""
+            ? trimPrefix(trimSuffix(stripped, "\""), "\"")
+            : stripped startsWith "'" && stripped endsWith "'"
+              ? trimPrefix(trimSuffix(stripped, "'"), "'")
+              : stripped;
+          let val = trimSuffix(trim(unquoted), "/");
+          let comp_origin = val == "" ? ""
+            : from_instance
+              ? (val matches "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$" ? "https://" + val + "-be.glean.com" : "")
+              : (val startsWith "https://" ? val : "https://" + val);
+          let payload_str = is_jwt ? string(base64url.decode(parts[1])) : "";
+          let jwt_claims = payload_str startsWith "{" && payload_str endsWith "}" &&
+            (lower(payload_str) contains "-be.glean.com/oauth")
+            ? fromJSON(payload_str) : nil;
+          let jwt_iss = type(jwt_claims?.iss) == "string" ? lower(trimSuffix(jwt_claims.iss, "/")) : "";
+          let is_glean_oauth_jwt = jwt_iss matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com/oauth$";
+          let jwt_origin = is_glean_oauth_jwt ? trimSuffix(jwt_iss, "/oauth") : "";
+          let origin = raw != "" ? comp_origin : jwt_origin;
+          !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com$")
+            ? {"result": "skipped", "reason": "Glean backend server URL (https://<instance>-be.glean.com) required"} : (
+              let r = http.post(origin + "/rest/api/v1/checkdatasourceauth",
+                {"Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"},
+                "{}");
+              r.status == 200 && type(r.json) == "map" &&
+                "unauthorizedDatasourceInstances" in keys(r.json) &&
+                type(r.json.unauthorizedDatasourceInstances) == "array"
+                ? {"result": "valid"}
+                : r.status == 401 && is_glean_oauth_jwt &&
+                  ((r.body contains "Not allowed") || (r.body contains "Invalid Secret"))
+                  ? {"result": "invalid"}
+                  : validate.unknown(r)
+            )
+
+  - name: Glean CLI Config Token
+    id: kingfisher.glean-api-token.cli-config
+    confidence: medium
+    path: '(?:^|[/\\])(?:\.glean[/\\]config\.json|glean-cli[/\\][0-9a-f]{16}[/\\]tokens\.json)$'
+    pattern: |-
+      (?x)
+      "(?:access_)?token" [\t\x20]{0,16} : [\t\x20]{0,16}
+      "(eyJ[A-Za-z0-9_-]{8,240}\.[A-Za-z0-9_-]{8,2400}\.[A-Za-z0-9_-]{20,800}|[A-Za-z0-9_-][A-Za-z0-9_+./-]{19,511}={0,2})"
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your-api-token, your_api_token, replace-with, replace_with]
+    examples:
+      - '{"token":"V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS","server_url":"https://acme-be.glean.com"}'
+      - '{"access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2FjbWUtYmUuZ2xlYW4uY29tL29hdXRoIiwic3ViIjoic3ludGhldGljLXVzZXIifQ.k9Lm2Np4Qr6St8Uv0Wx2Yz4Ab6Cd8Ef0Gh2Ij4Kl6Mn8Op0Qr2St4Uv6Wx8Yz0Ab"}'
+    negative_examples:
+      - '{"other_token":"V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS"}'
+      - '{"token":"your-api-token"}'
+    references:
+      - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/LICENSE
+      - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/config/config.go#L42-L47
+      - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/auth/storage.go#L15-L23
+      - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/auth/storage.go#L61-L67
+    depends_on_rule:
+      - rule_id: kingfisher.glean-api-token.server-url
+        variable: GLEAN_SERVER_URL
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          server_url: GLEAN_SERVER_URL
+        expression: >-
+          let token = finding.secret;
+          let parts = split(token, ".");
+          let is_jwt = len(parts) == 3 &&
+            parts[0] matches "^eyJ[A-Za-z0-9_-]{8,240}$" &&
+            parts[1] matches "^eyJ[A-Za-z0-9_-]{8,2397}$" &&
+            len(parts[1]) % 4 != 1 &&
+            parts[2] matches "^[A-Za-z0-9_-]{20,800}$";
+          let raw = trim(components["server_url"]?.secret ?? "");
+          let raw_lower = lower(raw);
+          let from_instance = raw_lower startsWith "glean_instance";
+          let stripped = raw_lower startsWith "glean_server_url"
+            ? trim(trimPrefix(trim(trimPrefix(raw_lower, "glean_server_url")), "="))
+            : from_instance
+              ? trim(trimPrefix(trim(trimPrefix(raw_lower, "glean_instance")), "="))
+              : raw_lower;
+          let unquoted = stripped startsWith "\"" && stripped endsWith "\""
+            ? trimPrefix(trimSuffix(stripped, "\""), "\"")
+            : stripped startsWith "'" && stripped endsWith "'"
+              ? trimPrefix(trimSuffix(stripped, "'"), "'")
+              : stripped;
+          let val = trimSuffix(trim(unquoted), "/");
+          let comp_origin = val == "" ? ""
+            : from_instance
+              ? (val matches "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$" ? "https://" + val + "-be.glean.com" : "")
+              : (val startsWith "https://" ? val : "https://" + val);
+          let payload_str = is_jwt ? string(base64url.decode(parts[1])) : "";
+          let jwt_claims = payload_str startsWith "{" && payload_str endsWith "}" &&
+            (lower(payload_str) contains "-be.glean.com/oauth")
+            ? fromJSON(payload_str) : nil;
+          let jwt_iss = type(jwt_claims?.iss) == "string" ? lower(trimSuffix(jwt_claims.iss, "/")) : "";
+          let is_glean_oauth_jwt = jwt_iss matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com/oauth$";
+          let jwt_origin = is_glean_oauth_jwt ? trimSuffix(jwt_iss, "/oauth") : "";
+          let origin = raw != "" ? comp_origin : jwt_origin;
+          !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com$")
+            ? {"result": "skipped", "reason": "Glean backend server URL (https://<instance>-be.glean.com) required"} : (
+              let r = http.post(origin + "/rest/api/v1/checkdatasourceauth",
+                {"Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"},
+                "{}");
+              r.status == 200 && type(r.json) == "map" &&
+                "unauthorizedDatasourceInstances" in keys(r.json) &&
+                type(r.json.unauthorizedDatasourceInstances) == "array"
+                ? {"result": "valid"}
+                : r.status == 401 && is_glean_oauth_jwt &&
+                  ((r.body contains "Not allowed") || (r.body contains "Invalid Secret"))
+                  ? {"result": "invalid"}
+                  : validate.unknown(r)
+            )
+
+  - name: Glean Server URL
+    id: kingfisher.glean-api-token.server-url
+    visible: false
+    confidence: medium
+    min_entropy: 0
+    pattern: |-
+      (?xi)
+      (?: \A | [\s"'\x60=:(,] )
+      (
+        https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be\.glean\.com
+        | \b glean_(?:server_url|instance) [\t\x20]* = [\t\x20]* [^\s,;)\]}]{1,160}
+      )
+      (?: \z | [/\s"'\x60,;)\]}] )
+    examples:
+      - 'GLEAN_SERVER_URL=https://acme-be.glean.com'
+      - 'export GLEAN_SERVER_URL="acme-be.glean.com"'
+      - 'GLEAN_INSTANCE=acme'
+      - '"server_url": "https://acme-be.glean.com"'
+      - 'Glean(server_url="https://acme-be.glean.com", api_token="placeholder")'
+    negative_examples:
+      - 'https://acme-be.glean.com.evil.example/'
+      - 'https://acme-be.glean.com@evil.example/'
+      - 'http://acme-be.glean.com/'
+      - 'https://evil.example/https://acme-be.glean.com/'
+      - 'OTHER_SERVER_URL=https://example.invalid'
+    references:
+      - https://developers.glean.com/get-started/authentication
+      - https://github.com/gleanwork/api-client-python/blob/1e8e1821d175f43b6529611595614c2af65facc3/src/glean/api_client/sdkconfiguration.py#L19-L21
+      - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/config/config.go#L58-L83
+      - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/config/config.go#L151-L160

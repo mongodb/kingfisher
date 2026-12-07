@@ -82,7 +82,7 @@ def test_original_signatures_and_file_contract(scanner, tmp_path):
         "cancellation: 'CancellationToken | None' = None) -> 'list[Finding]'"
     )
     assert list(inspect.signature(Scanner.__init__).parameters) == [
-        "self", "rules", "base64", "dedup", "redact", "min_entropy", "policy",
+        "self", "rules", "base64", "dedup", "redact", "min_entropy", "policy", "max_input_bytes",
     ]
     assert list(inspect.signature(Scanner.scan_file).parameters) == [
         "self", "path", "timeout", "cancellation",

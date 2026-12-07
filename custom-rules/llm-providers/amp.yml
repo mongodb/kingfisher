@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Amp Access Token
+    id: kingfisher.amp-access-token
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (sgamp_[A-Za-z0-9_-]{20,128})
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: high
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [leaked_token, your_token, your-token, example, placeholder]
+    examples:
+      - 'AMP_API_KEY="sgamp_FUk9w2BvHJ6xYq4dG7Nmse5rzAC3LtnQ"'
+      - 'Authorization: Bearer sgamp_vP4Vf3BJpC_7eY6XsQMW9gDK5-rHt8ZA'
+    negative_examples:
+      - 'AMP_API_KEY="sgamp_leaked_token_here"'
+      - 'AMP_API_KEY="sgamp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"'
+      - 'example_sgamp_FUk9w2BvHJ6xYq4dG7Nmse5rzAC3LtnQ'
+      - 'prefix-sgamp_FUk9w2BvHJ6xYq4dG7Nmse5rzAC3LtnQ'
+    references:
+      - https://ampcode.com/docs/cli/execute-mode#non-interactive-environments
+      - https://ampcode.com/security#revoke-a-leaked-access-token
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^sgamp_[A-Za-z0-9_-]{20,128}$" ? (
+            let r = http.get("https://ampcode.com/api/user",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.id) == "string" && r.json.id startsWith "user_"
+              ? {"result": "valid"}
+              : r.status == 401 && r.json?.status == 401 && r.json?.message == "unauthorized"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "invalid Amp token format"}
+    revocation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^sgamp_[A-Za-z0-9_-]{20,128}$" ? (
+            let r = http.post("https://ampcode.com/api/revoke",
+              {"Authorization": "Bearer " + key, "Content-Type": "application/json"});
+            let body = trim(r.body);
+            r.status == 204 || (r.status == 200 && (body == "" ||
+                (type(r.json) == "map" && (len(r.json) > 0 || body == "{}") &&
+                  r.json?.error == nil && r.json?.success != false)))
+              ? {"result": "revoked"} : revoke.unknown(r)
+          ) : {"result": "unknown", "reason": "invalid Amp token format"}
+
+  - name: Amp Personal Access Token
+    id: kingfisher.amp-personal-access-token
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (amp_pat_[0-9a-f]{64}_[0-9a-f]{8})
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: high
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [example, placeholder]
+    examples:
+      - 'AMP_API_KEY="amp_pat_3a9f0c1d4b8e2765190a4c7e8f3b2d615c0e9a4f7b1d83264e9a0c5f2b7d1e84_9c4e1a7f"'
+      - 'Authorization: Bearer amp_pat_7b2d9e4f1a8c36052e9b4d7a1c8f30564b2e9a7c1d8f03652a4c9e7b1d0f8326_4a8b2c6d'
+    negative_examples:
+      - 'AMP_API_KEY="amp_pat_short_12345678"'
+      - 'AMP_API_KEY="amp_pat_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_aaaaaaaa"'
+      - 'example_amp_pat_3a9f0c1d4b8e2765190a4c7e8f3b2d615c0e9a4f7b1d83264e9a0c5f2b7d1e84_9c4e1a7f'
+      - 'prefix-amp_pat_3a9f0c1d4b8e2765190a4c7e8f3b2d615c0e9a4f7b1d83264e9a0c5f2b7d1e84_9c4e1a7f'
+      - 'amp_pat_3a9f0c1d4b8e2765190a4c7e8f3b2d615c0e9a4f7b1d83264e9a0c5f2b7d1e84_9c4e1a7f0'
+    references:
+      - https://ampcode.com/settings/tokens
+      - https://ampcode.com/docs/cli/execute-mode#non-interactive-environments

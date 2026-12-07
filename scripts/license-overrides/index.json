@@ -84,51 +84,51 @@
         }
       ]
     },
-    "blake3@1.8.7": {
+    "blake3@1.8.9": {
       "declaredLicense": "CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception",
-      "crateChecksum": "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae",
-      "vcsRevision": "f3149ec5bb5449af877ba20377a11008ff499fa2",
+      "crateChecksum": "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6",
+      "vcsRevision": "3d2992d47ca48a023da9f20dd458d1dadc3ab895",
       "licenses": [
         {
           "license": "Apache-2.0",
           "file": "license-00fcc7a934ddbc9ece2a.txt",
-          "source": "https://docs.rs/crate/blake3/1.8.7/source/LICENSE_A2",
+          "source": "https://docs.rs/crate/blake3/1.8.9/source/LICENSE_A2",
           "sha256": "00fcc7a934ddbc9ece2a7cc063ac788e284b703b1d705ccbba72d462aa97921e",
           "pathInCrate": "LICENSE_A2"
         }
       ],
       "reason": "Verbatim selected license from the exact cached crate, or its .cargo_vcs_info.json-pinned upstream revision. A complete permitted OR alternative is selected; all required AND components are retained."
     },
-    "bollard-stubs@1.53.1-rc.29.3.1": {
+    "bollard-stubs@1.57.0-rc.29.10.0": {
       "declaredLicense": "Apache-2.0",
-      "crateChecksum": "ce412eb6f7096743011dc3cb5c674caeb24ced61d8c498fe07cf7998a4fea889",
-      "vcsRevision": "2094713a48ea9fded7189cef4283f1cbd8ef944a",
+      "crateChecksum": "4edd6528266409ad65492caf727ef923b58159296bbae0d95907a978d418b102",
+      "vcsRevision": "0d105641ec6ccb40e792d40eb3258eae505c436f",
       "licenses": [
         {
           "license": "Apache-2.0",
           "file": "license-9231b34da0d3ca12b312.txt",
-          "source": "https://raw.githubusercontent.com/fussybeaver/bollard/2094713a48ea9fded7189cef4283f1cbd8ef944a/LICENSE",
+          "source": "https://raw.githubusercontent.com/fussybeaver/bollard/0d105641ec6ccb40e792d40eb3258eae505c436f/LICENSE",
           "sha256": "9231b34da0d3ca12b3122afbdcb91637a5bc91c3195fa74c871b8fe73c821e0e"
         }
       ],
       "reason": "Verbatim selected license from the exact cached crate, or its .cargo_vcs_info.json-pinned upstream revision. A complete permitted OR alternative is selected; all required AND components are retained."
     },
-    "brotli@9.1.1": {
+    "brotli@9.1.5": {
       "declaredLicense": "BSD-3-Clause AND MIT",
-      "crateChecksum": "627b7cfb0578f0eafce087a90fcd40add1231900b69e4d4de2d456260a4f5d81",
-      "vcsRevision": "a3cb9311ac6874a379c56b62b61885cc09a5c0d1",
+      "crateChecksum": "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86",
+      "vcsRevision": "b23eafa2124658637e4f13306173f4443ab21175",
       "licenses": [
         {
           "license": "MIT",
           "file": "license-3d180008e36922a4e8da.txt",
-          "source": "https://docs.rs/crate/brotli/9.1.1/source/LICENSE.MIT",
+          "source": "https://docs.rs/crate/brotli/9.1.5/source/LICENSE.MIT",
           "sha256": "3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94",
           "pathInCrate": "LICENSE.MIT"
         },
         {
           "license": "BSD-3-Clause",
           "file": "license-c0c56f26d9c051cac4d2.txt",
-          "source": "https://docs.rs/crate/brotli/9.1.1/source/LICENSE.BSD-3-Clause",
+          "source": "https://docs.rs/crate/brotli/9.1.5/source/LICENSE.BSD-3-Clause",
           "sha256": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae",
           "pathInCrate": "LICENSE.BSD-3-Clause"
         }
@@ -149,20 +149,6 @@
         }
       ],
       "reason": "Verbatim selected license from the exact cached crate, or its .cargo_vcs_info.json-pinned upstream revision. A complete permitted OR alternative is selected; all required AND components are retained."
-    },
-    "dua-core@4.2.0": {
-      "declaredLicense": "MIT",
-      "crateChecksum": "d687862f3206e7c660daeb6ab0200c65e58fccd7e508819e4bd9949304c640a8",
-      "vcsRevision": "2eeb1e88e7fbc2423b1b1d363be926731c94f82e",
-      "licenses": [
-        {
-          "license": "MIT",
-          "file": "license-61a0c6474f57e5e67c4c.txt",
-          "source": "https://raw.githubusercontent.com/Byron/dua-cli/2eeb1e88e7fbc2423b1b1d363be926731c94f82e/LICENSE",
-          "sha256": "61a0c6474f57e5e67c4c1aa5684d1acf5bd775f98ad3f888791117f9cf62b18c"
-        }
-      ],
-      "reason": "The dua-core crate declares MIT but omits its workspace license text. Preserve the verbatim MIT license from the repository revision pinned by its .cargo_vcs_info.json; verify the exact crate archive checksum and revision before reuse."
     },
     "encoding_rs@0.8.44": {
       "declaredLicense": "(Apache-2.0 OR MIT) AND BSD-3-Clause",
@@ -256,71 +242,71 @@
       ],
       "reason": "Verbatim selected license from the exact cached crate, or its .cargo_vcs_info.json-pinned upstream revision. A complete permitted OR alternative is selected; all required AND components are retained."
     },
-    "mongodb-internal-macros@3.10.1": {
+    "mongodb-internal-macros@3.10.2": {
       "declaredLicense": "Apache-2.0",
-      "crateChecksum": "bd97b470151aea4f92331b5d3d3803e734777cee86a171ebbd083d6956c4c3dd",
-      "vcsRevision": "0cfc10553d115285a458d13430797d5d2d486368",
+      "crateChecksum": "3c017252390a069993944881e7c411c2cc68a614cadb12a92a3da6f56b2f8da8",
+      "vcsRevision": "2bde36dba3e8ea75dd3a60dda0321816a7f916ce",
       "licenses": [
         {
           "license": "Apache-2.0",
           "file": "license-0d6fc0c55c9aa0369217.txt",
-          "source": "https://raw.githubusercontent.com/mongodb/mongo-rust-driver/0cfc10553d115285a458d13430797d5d2d486368/LICENSE",
+          "source": "https://raw.githubusercontent.com/mongodb/mongo-rust-driver/2bde36dba3e8ea75dd3a60dda0321816a7f916ce/LICENSE",
           "sha256": "0d6fc0c55c9aa03692171f5373ba6d878aca44a77438ab4fafd3e63f43b816ca"
         }
       ],
       "reason": "Verbatim license omitted from the published crate; archived from its exact .cargo_vcs_info.json upstream revision. All upstream attribution and license text is retained."
     },
-    "mongodb@3.10.1": {
+    "mongodb@3.10.2": {
       "declaredLicense": "Apache-2.0",
-      "crateChecksum": "3ea2d64bd31b98421057b171d28cf4b342d39a925fa49bc5d52dea74a1810965",
-      "vcsRevision": "0cfc10553d115285a458d13430797d5d2d486368",
+      "crateChecksum": "526a3c2997c705268a415b470c16f97566dbe50ddf7e3bbe546d2f6f6b3782fc",
+      "vcsRevision": "2bde36dba3e8ea75dd3a60dda0321816a7f916ce",
       "licenses": [
         {
           "license": "Apache-2.0",
           "file": "license-0d6fc0c55c9aa0369217.txt",
-          "source": "https://raw.githubusercontent.com/mongodb/mongo-rust-driver/0cfc10553d115285a458d13430797d5d2d486368/LICENSE",
+          "source": "https://raw.githubusercontent.com/mongodb/mongo-rust-driver/2bde36dba3e8ea75dd3a60dda0321816a7f916ce/LICENSE",
           "sha256": "0d6fc0c55c9aa03692171f5373ba6d878aca44a77438ab4fafd3e63f43b816ca"
         }
       ],
       "reason": "Verbatim license omitted from the published crate; archived from its exact .cargo_vcs_info.json upstream revision. All upstream attribution and license text is retained."
     },
-    "napi-build@2.6.0": {
+    "napi-build@2.7.0": {
       "declaredLicense": "MIT",
-      "crateChecksum": "b899b545d3aa6dca985939059f258c5488d34e4ecf39c274e20009748f4b846d",
-      "vcsRevision": "a94cef33f62e74682963dd085e283f52dcec2600",
+      "crateChecksum": "adb4c45ca811160461dba7eccc68b66702ddb5c9f30afb16007caac3c0eb6e2a",
+      "vcsRevision": "7c3a64925749715400e29d51c36395a9d4ed3783",
       "licenses": [
         {
           "license": "MIT",
           "file": "license-3f1ce66533302df3a32e.txt",
-          "source": "https://raw.githubusercontent.com/napi-rs/napi-rs/a94cef33f62e74682963dd085e283f52dcec2600/LICENSE",
+          "source": "https://raw.githubusercontent.com/napi-rs/napi-rs/7c3a64925749715400e29d51c36395a9d4ed3783/LICENSE",
           "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215"
         }
       ],
       "reason": "Verbatim license omitted from the published crate; archived from its exact .cargo_vcs_info.json upstream revision."
     },
-    "napi-derive-backend@7.0.1": {
+    "napi-derive-backend@8.0.0": {
       "declaredLicense": "MIT",
-      "crateChecksum": "314cd6ca42bd978fd8bae84b4137e1322bbf3e83552fca8dbd7d18034188ff3a",
-      "vcsRevision": "cda88ea649a2e182e0b6f7ec9cb8a6db7758b47d",
+      "crateChecksum": "32477ed34450779386e6aaa3b33bcf3916035b7de0fee68b73716f65a3894003",
+      "vcsRevision": "7c3a64925749715400e29d51c36395a9d4ed3783",
       "licenses": [
         {
           "license": "MIT",
           "file": "license-3f1ce66533302df3a32e.txt",
-          "source": "https://raw.githubusercontent.com/napi-rs/napi-rs/cda88ea649a2e182e0b6f7ec9cb8a6db7758b47d/LICENSE",
+          "source": "https://raw.githubusercontent.com/napi-rs/napi-rs/7c3a64925749715400e29d51c36395a9d4ed3783/LICENSE",
           "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215"
         }
       ],
       "reason": "Verbatim license omitted from the published crate; archived from its exact .cargo_vcs_info.json upstream revision. All upstream attribution and license text is retained."
     },
-    "napi-derive@3.7.1": {
+    "napi-derive@3.7.2": {
       "declaredLicense": "MIT",
-      "crateChecksum": "94c8098ed9d61a1bbd019519c637817531b0e24023ef4b5678f2f0cbe24bed9c",
-      "vcsRevision": "cda88ea649a2e182e0b6f7ec9cb8a6db7758b47d",
+      "crateChecksum": "d3f284288c8a2a4a66519e24dcc0cbfa1b7e0abc37bdd073185c68276f08f3d3",
+      "vcsRevision": "7c3a64925749715400e29d51c36395a9d4ed3783",
       "licenses": [
         {
           "license": "MIT",
           "file": "license-3f1ce66533302df3a32e.txt",
-          "source": "https://raw.githubusercontent.com/napi-rs/napi-rs/cda88ea649a2e182e0b6f7ec9cb8a6db7758b47d/LICENSE",
+          "source": "https://raw.githubusercontent.com/napi-rs/napi-rs/7c3a64925749715400e29d51c36395a9d4ed3783/LICENSE",
           "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215"
         }
       ],
@@ -340,15 +326,15 @@
       ],
       "reason": "Verbatim license omitted from the published crate; archived from its exact .cargo_vcs_info.json upstream revision."
     },
-    "napi@3.16.2": {
+    "napi@3.16.3": {
       "declaredLicense": "MIT",
-      "crateChecksum": "567c62b9c2d0fae123713f766686ad66a2c75b45ba3ee01ed8b06a7e99bc435b",
-      "vcsRevision": "cda88ea649a2e182e0b6f7ec9cb8a6db7758b47d",
+      "crateChecksum": "3638796ff28754eaeca96cda32e0c4e2e30b83d0e53f32a4537d6a8bcf15f532",
+      "vcsRevision": "7c3a64925749715400e29d51c36395a9d4ed3783",
       "licenses": [
         {
           "license": "MIT",
           "file": "license-3f1ce66533302df3a32e.txt",
-          "source": "https://raw.githubusercontent.com/napi-rs/napi-rs/cda88ea649a2e182e0b6f7ec9cb8a6db7758b47d/LICENSE",
+          "source": "https://raw.githubusercontent.com/napi-rs/napi-rs/7c3a64925749715400e29d51c36395a9d4ed3783/LICENSE",
           "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215"
         }
       ],

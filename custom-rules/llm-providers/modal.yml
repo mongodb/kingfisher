@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Modal Token Secret
+    id: kingfisher.modal-token-secret
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (as-[A-Za-z0-9]{20,40})
+      (?:[^A-Za-z0-9_-]|\z)
+    min_entropy: 3.5
+    confidence: medium
+    pattern_requirements:
+      min_digits: 1
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [your_secret, your-secret, your_token, your-token, example, placeholder]
+    examples:
+      - 'MODAL_TOKEN_SECRET="as-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A"'
+      - 'token_secret = "as-F8kq5Xw9sU3A2L6c47nBCgmpdvV1zR0Q"'
+    negative_examples:
+      - 'MODAL_TOKEN_SECRET=as-your-secret'
+      - 'MODAL_TOKEN_ID=ak-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A'
+      - 'AS-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A'
+      - 'prefix-as-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A'
+      - 'const name = "as-AuthenticationServiceTokenName";'
+    references:
+      - https://modal.com/docs/sdk/py/latest/config
+      - https://github.com/modal-labs/modal-client/blob/8591af414cddf1eb0b85bcf4ed49016d1bd188f3/py/modal/client.py#L58-L72
+      - https://github.com/modal-labs/modal-client/blob/8591af414cddf1eb0b85bcf4ed49016d1bd188f3/py/modal/client.py#L281-L292
+    depends_on_rule:
+      - rule_id: kingfisher.modal-token-id
+        variable: TOKEN_ID
+        within: 3L
+        optional: true
+    validation:
+      type: Grpc
+      content:
+        request:
+          url: https://api.modal.com/modal.client.ModalClient/ClientHello
+          headers:
+            content-type: application/grpc
+            te: trailers
+            x-modal-token-id: '{{ TOKEN_ID }}'
+            x-modal-token-secret: '{{ TOKEN }}'
+            x-modal-client-type: '1'
+            x-modal-client-version: '1.0.0'
+          body: "\u0000\u0000\u0000\u0000\u0000"
+          response_matcher:
+            - type: HeaderMatch
+              header: grpc-status
+              expected: ['0']
+
+  - name: Modal Token ID
+    id: kingfisher.modal-token-id
+    visible: false
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (ak-[A-Za-z0-9]{20,40})
+      (?:[^A-Za-z0-9_-]|\z)
+    min_entropy: 3.5
+    confidence: medium
+    pattern_requirements:
+      min_digits: 1
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [your_token, your-token, example, placeholder]
+    examples:
+      - 'MODAL_TOKEN_ID="ak-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A"'
+    negative_examples:
+      - 'MODAL_TOKEN_ID=ak-your-token-id'
+      - 'MODAL_TOKEN_SECRET=as-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A'
+      - 'prefix-ak-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A'
+    references:
+      - https://github.com/modal-labs/modal-client/blob/8591af414cddf1eb0b85bcf4ed49016d1bd188f3/py/modal/config.py#L21-L30
+
+  - name: Modal OAuth Client Secret
+    id: kingfisher.modal-oauth-client-secret
+    pattern: |
+      (?xi)
+      \b
+      modal
+      (?:.|[\n\r]){0,48}?
+      (?:oauth[._-]?)?client[._-]?secret
+      (?:[._-](?:prod|dev|staging|stage|test|live))?
+      ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+      (?-i:([A-Za-z0-9._~-]{24,256}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    min_entropy: 3.5
+    confidence: medium
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_client_secret, your-client-secret, replace_with, replace-with]
+    examples:
+      - 'MODAL_OAUTH_CLIENT_SECRET="m0PVG4WvYx8F1q6srdQc2tkNMZ9fhYdK"'
+      - 'modal: { oauthClientSecret: "m0PVG4WvYx8F1q6srdQc2tkNMZ9fhYdK" }'
+    negative_examples:
+      - 'MODAL_OAUTH_CLIENT_SECRET="${MODAL_OAUTH_CLIENT_SECRET}"'
+      - 'OTHER_OAUTH_CLIENT_SECRET="m0PVG4WvYx8F1q6srdQc2tkNMZ9fhYdK"'
+      - 'MODAL_OAUTH_REFRESH_TOKEN="m0PVG4WvYx8F1q6srdQc2tkNMZ9fhYdK"'
+    references:
+      - https://modal.com/docs/sdk/py/latest/config
+      - https://github.com/modal-labs/modal-client/blob/0896b2959820424ec1b50c6d7e7db7e51bb06d5f/py/modal/client.py#L344-L362
+      - https://github.com/modal-labs/modal-client/blob/0896b2959820424ec1b50c6d7e7db7e51bb06d5f/py/modal/client.py#L458-L474
+
+  - name: Modal Proxy Token Secret
+    id: kingfisher.modal-proxy-token-secret
+    pattern: |
+      (?xi)
+      (?:
+        \b modal (?:.|[\n\r]){0,48}? (?:proxy|webhook|secret|token|auth(?:orization)?) (?:.|[\n\r]){0,24}?
+        | (?:\A|[^A-Za-z0-9_-]) (?-i:wk-[A-Za-z0-9]{16,64}) \.
+      )
+      (?-i:(ws-[A-Za-z0-9]{20,64})) (?: [^A-Za-z0-9_-] | \z )
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [replace, example, placeholder]
+    examples:
+      - 'Modal-Secret: ws-uh4nJTegM83a2Qk9YC7PdsXgV6zDwmR5'
+      - 'MODAL_PROXY_SECRET="ws-uh4nJTegM83a2Qk9YC7PdsXgV6zDwmR5"'
+      - 'Authorization: Bearer wk-yP83dSq9GB4JrT67Va1xm2nFhN6WU0Cs.ws-qGsVmR8GPn64eW9Q2xYaTcB07dZjUw3K'
+    negative_examples:
+      - 'Something-Else: ws-uh4nJTegM83a2Qk9YC7PdsXgV6zDwmR5'
+      - 'Modal-Secret: ws-replace'
+    references:
+      - https://modal.com/docs/guide/webhook-proxy-auth
+      - https://modal.com/docs/cli/latest/workspace
+      - https://github.com/modal-labs/modal-client/blob/8591af414cddf1eb0b85bcf4ed49016d1bd188f3/py/modal/cli/workspace.py#L129-L149
+
+  - name: Modal OAuth Refresh Token
+    id: kingfisher.modal-oauth-refresh-token
+    pattern: |
+      (?xi)
+      \b
+      modal
+      (?:.|[\n\r]){0,48}?
+      (?:oauth[._-]?)?refresh[._-]?token
+      (?:[._-](?:prod|dev|staging|stage|test|live))?
+      ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+      (?-i:([A-Za-z0-9._~-]{24,1024}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    min_entropy: 3.5
+    confidence: medium
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_token, your-token, replace_with, replace-with]
+    examples:
+      - 'MODAL_OAUTH_REFRESH_TOKEN="T5vfBr8qL2wnrxN6zD3PS49fM7cGVejH"'
+      - 'modal: { oauthRefreshToken: "T5vfBr8qL2wnrxN6zD3PS49fM7cGVejH" }'
+    negative_examples:
+      - 'MODAL_OAUTH_REFRESH_TOKEN=your_token_here'
+      - 'OTHER_OAUTH_REFRESH_TOKEN="T5vfBr8qL2wnrxN6zD3PS49fM7cGVejH"'
+      - 'MODAL_OAUTH_CLIENT_SECRET="T5vfBr8qL2wnrxN6zD3PS49fM7cGVejH"'
+    references:
+      - https://modal.com/docs/sdk/py/latest/config
+      - https://github.com/modal-labs/modal-client/blob/8591af414cddf1eb0b85bcf4ed49016d1bd188f3/py/modal/client.py#L341-L363
+
+  - name: Modal Profile OAuth Client Secret
+    id: kingfisher.modal-oauth-client-secret.profile
+    path: '(?:^|[/\\])\.modal\.toml$'
+    pattern: |
+      (?x)
+      \b oauth_client_secret ["']? [\t\x20]{0,16} = [\t\x20]{0,16} ["']
+      ([A-Za-z0-9._~-]{24,256}={0,2}) ["']
+    min_entropy: 3.5
+    confidence: medium
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_client_secret, your-client-secret, replace_with, replace-with]
+    examples:
+      - 'oauth_client_secret = "m0PVG4WvYx8F1q6srdQc2tkNMZ9fhYdK"'
+    negative_examples:
+      - 'oauth_client_id = "m0PVG4WvYx8F1q6srdQc2tkNMZ9fhYdK"'
+      - 'oauth_client_secret = "your_client_secret_here"'
+    references:
+      - https://modal.com/docs/sdk/py/latest/config
+      - https://github.com/modal-labs/modal-client/blob/0896b2959820424ec1b50c6d7e7db7e51bb06d5f/py/modal/config.py#L378-L385
+      - https://github.com/modal-labs/modal-client/blob/0896b2959820424ec1b50c6d7e7db7e51bb06d5f/py/modal/config.py#L440-L479
+
+  - name: Modal Profile OAuth Refresh Token
+    id: kingfisher.modal-oauth-refresh-token.profile
+    path: '(?:^|[/\\])\.modal\.toml$'
+    pattern: |
+      (?x)
+      \b oauth_refresh_token ["']? [\t\x20]{0,16} = [\t\x20]{0,16} ["']
+      ([A-Za-z0-9._~-]{24,1024}={0,2}) ["']
+    min_entropy: 3.5
+    confidence: medium
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_refresh_token, your-refresh-token, your_token, your-token, replace_with, replace-with]
+    examples:
+      - 'oauth_refresh_token = "T5vfBr8qL2wnrxN6zD3PS49fM7cGVejH"'
+    negative_examples:
+      - 'oauth_client_id = "T5vfBr8qL2wnrxN6zD3PS49fM7cGVejH"'
+      - 'oauth_refresh_token = "your_refresh_token_here"'
+    references:
+      - https://modal.com/docs/sdk/py/latest/config
+      - https://github.com/modal-labs/modal-client/blob/0896b2959820424ec1b50c6d7e7db7e51bb06d5f/py/modal/config.py#L378-L385
+      - https://github.com/modal-labs/modal-client/blob/0896b2959820424ec1b50c6d7e7db7e51bb06d5f/py/modal/config.py#L440-L479

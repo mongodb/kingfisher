@@ -183,6 +183,8 @@ struct Record {
     ambiguous_dependencies: std::collections::BTreeMap<String, usize>,
     #[serde(default)]
     dependency_candidates: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    utf16_columns: Option<(u32, u32)>,
 }
 
 /// Serialize the internal values by reference. Report serializers can redact
@@ -214,7 +216,7 @@ impl Serialize for SpillMessage<'_> {
                 value: c.raw_value(),
             })
             .collect();
-        let mut record = serializer.serialize_struct("Record", 21)?;
+        let mut record = serializer.serialize_struct("Record", 22)?;
         record.serialize_field("origins", origins)?;
         record.serialize_field("blob_id", &blob.id)?;
         record.serialize_field("num_bytes", &blob.num_bytes)?;
@@ -236,6 +238,7 @@ impl Serialize for SpillMessage<'_> {
         record.serialize_field("dependent_captures", &m.dependent_captures)?;
         record.serialize_field("ambiguous_dependencies", &m.ambiguous_dependencies)?;
         record.serialize_field("dependency_candidates", &m.dependency_candidates)?;
+        record.serialize_field("utf16_columns", &m.utf16_columns)?;
         record.end()
     }
 }
@@ -282,6 +285,7 @@ impl Record {
             dependent_captures: self.dependent_captures,
             ambiguous_dependencies: self.ambiguous_dependencies,
             dependency_candidates: self.dependency_candidates,
+            utf16_columns: self.utf16_columns,
         };
         Ok((Arc::new(origins), Arc::new(blob), m))
     }

@@ -8,14 +8,14 @@
         <div>
           <p class="kf-eyebrow"><span class="kf-dot"></span> OPEN SOURCE SECURITY · BUILT BY MONGODB</p>
           <h1 id="kf-title" tabindex="-1">Find the secret.<br>Understand <em>the risk.</em></h1>
-          <p class="kf-lead">Find exposed credentials. Validate what’s live. Revoke supported secrets — from the CLI, Rust, Python, or the Node.js SDK. All open source.</p>
+          <p class="kf-lead">Kingfisher is an open source secret scanner built in Rust. Find exposed credentials, validate what works, map access, and explicitly revoke supported credentials. Use the CLI or embed the engine in Rust, Python, or Node.js.</p>
           <div class="kf-actions">
             <a class="kf-button kf-button--primary" href="{{ 'viewer/' | url }}">Open report viewer <span aria-hidden="true">↗</span></a>
             <a class="kf-button kf-button--outline" href="{{ 'rules/builtin-rules/' | url }}">Explore detection rules <span aria-hidden="true">→</span></a>
           </div>
           <p><a class="kf-text-link" href="{{ 'reference/library/' | url }}">Rust library →</a> &nbsp; · &nbsp; <a class="kf-text-link" href="{{ 'reference/python-bindings/' | url }}">Python SDK →</a> &nbsp; · &nbsp; <a class="kf-text-link" href="{{ 'reference/javascript-bindings/' | url }}">Node SDK →</a></p>
-          <p class="kf-hero__note">Credential revocation, free and open source. Among the open-source tools in our comparison, Kingfisher and Betterleaks 2.0 include built-in revocation for supported credentials, with no enterprise subscription required.</p>
-          <a class="kf-text-link" href="{{ 'reference/comparison/' | url }}">See the comparison <span aria-hidden="true">→</span></a>
+          <p class="kf-hero__note">Live validation, access mapping, and supported credential revocation ship under Apache-2.0. There is no separate paid tier.</p>
+          <a class="kf-text-link" href="{{ 'comparisons/' | url }}">Choose a secret scanner <span aria-hidden="true">→</span></a>
         </div>
         <div class="kf-console" aria-label="Illustrative Kingfisher triage preview">
           <div class="kf-console__bar"><span class="kf-console__brand">◈ &nbsp; kingfisher</span><span class="kf-preview-label">ILLUSTRATIVE REPORT</span></div>
@@ -48,8 +48,8 @@
         <article class="kf-tool kf-tool--rules">
           <div class="kf-tool__top"><span class="kf-tool-icon" aria-hidden="true">⌕</span><span class="kf-kicker">EXPLORE DETECTION COVERAGE</span></div>
           <h3>Know exactly<br>what you can find.</h3>
-          <p>Browse the built-in catalog from Betterleaks and Veles. Search by provider and compare confidence, live validation, and direct revocation support.</p>
-          <div class="kf-rule-preview" aria-label="Examples of detection coverage"><div><code>github-pat</code><span>GitHub</span></div><div><code>aws-access-token</code><span>AWS</span></div><div><code>mongodb-connection-string</code><span>MongoDB</span></div></div>
+          <p>Browse all 620 built-in rules from Betterleaks, Veles, and first-party Kingfisher rules, including 352 with live validation and 47 with direct revocation.</p>
+          <div class="kf-rule-preview" aria-label="Examples of detection coverage"><div><code>betterleaks.github-pat</code><span>GitHub</span></div><div><code>betterleaks.aws-access-token</code><span>AWS</span></div><div><code>betterleaks.mongodb-connection-string</code><span>MongoDB</span></div></div>
           <div class="kf-tool__footer"><a class="kf-button kf-button--dark" href="{{ 'rules/builtin-rules/' | url }}">Browse detection rules <span aria-hidden="true">→</span></a></div>
           <a class="kf-text-link" href="{{ 'rules/overview/' | url }}">Build your own custom rules <span aria-hidden="true">→</span></a>
         </article>
@@ -64,6 +64,15 @@
         <article><span class="kf-step">03 / RESPOND</span><h3>Move toward containment.</h3><p>Investigate findings visually and revoke supported credentials through provider-specific CLI workflows.</p><a href="{{ 'features/revocation/' | url }}">See revocation support →</a></article>
       </div>
     </div></section>
+
+    <section class="kf-section kf-wrap" aria-labelledby="choose-title">
+      <div class="kf-section-heading"><div><p class="kf-eyebrow">CHOOSE YOUR WORKFLOW</p><h2 id="choose-title">Compare the tools.<br>Try an investigation.</h2></div><p>Review the tradeoffs, check the evidence, and follow a worked example with synthetic data.</p></div>
+      <div class="kf-capabilities">
+        <article><h3>Kingfisher vs Gitleaks</h3><p>Compare repository scanning, live validation, credential response, and embedding options.</p><a href="{{ 'comparisons/kingfisher-vs-gitleaks/' | url }}">Read the Gitleaks comparison →</a></article>
+        <article><h3>Kingfisher vs TruffleHog</h3><p>Compare live checks, credential analysis, deployment, and published scan runtimes.</p><a href="{{ 'comparisons/kingfisher-vs-trufflehog/' | url }}">Read the TruffleHog comparison →</a></article>
+        <article><h3>Investigate a leaked credential</h3><p>Run an offline scan, inspect a synthetic report, and learn when to validate, map access, and revoke.</p><a href="{{ 'blog/2026/11/23/investigate-a-leaked-credential/' | url }}">Follow the investigation →</a></article>
+      </div>
+    </section>
 
     <section class="kf-section kf-wrap kf-start" aria-labelledby="rust-title">
       <div>
@@ -115,13 +124,13 @@ print(f"{len(findings)} findings")</code></pre>
       <div>
         <p class="kf-eyebrow">JAVASCRIPT · TYPESCRIPT · NODE-API</p>
         <h2 id="node-title">Use Kingfisher<br>from Node.js.</h2>
-        <p>The <code>kingfisher-secret-scanner</code> npm SDK calls the same core, rules, and scanner crates in your Node.js process. It is independently versioned from the CLI, Python SDK, and Rust crates. The prepared stable release is <strong>1.1.0</strong>.</p>
+        <p>The <code>kingfisher-secret-scanner</code> npm SDK calls the same core, rules, and scanner crates in your Node.js process. It is independently versioned from the CLI, Python SDK, and Rust crates. The prepared stable release is <strong>1.1.1</strong>.</p>
         <p>Compose local and Git inputs, explicit content transforms, offline detection, and redacted reports. Validation and revocation stay separate, explicit operations. Supports Node 22, 24 and 26, minimum 22.13.0.</p>
         <a class="kf-text-link" href="{{ 'reference/javascript-bindings/' | url }}">Node SDK guide and platform requirements →</a>
-        <p><a href="https://github.com/mongodb/kingfisher/tree/main/javascript/examples/kingfisher-workbench">Kingfisher Workbench: a complete SDK showcase</a> · <a href="https://github.com/mongodb/kingfisher/tree/main/javascript/examples">Runnable examples</a></p>
+        <p><a href="{{ 'blog/2026/11/19/build-your-own-secret-scanning-bot-in-nodejs--git-history-included/' | url }}">Kingfisher Workbench walkthrough</a> · <a href="https://github.com/mongodb/kingfisher/tree/main/javascript/examples">Runnable examples</a></p>
       </div>
       <div class="kf-terminal">
-        <div class="kf-console__bar"><span>SCAN CONTENT</span><span>NPM SDK · 1.1.0</span></div>
+        <div class="kf-console__bar"><span>SCAN CONTENT</span><span>NPM SDK · 1.1.1</span></div>
         <pre><code><span>// Load and compile rules once, then reuse the scanner</span>
 import { Scanner } from "kingfisher-secret-scanner";
 

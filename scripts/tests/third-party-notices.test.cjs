@@ -82,7 +82,27 @@ test('committed notices stay compact and preserve all expanded crate records', (
   assert.ok(Buffer.byteLength(compact) < Buffer.byteLength(expanded) / 3, 'Regenerate notices rather than shipping repeated license text');
   assert.deepEqual(notices.inventory(compact), notices.inventory(expanded));
   assert.equal(notices.deduplicateTexts(expanded), compact);
-  assert.equal(fs.readFileSync(path.join(root, 'javascript/THIRD_PARTY_NOTICES'), 'utf8'), compact);
+  for (const file of ['third-party/cli/THIRD_PARTY_NOTICES', 'javascript/THIRD_PARTY_NOTICES', 'python/THIRD_PARTY_NOTICES']) {
+    const scoped = fs.readFileSync(path.join(root, file), 'utf8');
+    assert.ok(scoped.startsWith('Third-party licenses and attributions for Kingfisher'));
+    assert.ok(Buffer.byteLength(scoped) < Buffer.byteLength(compact));
+  }
+});
+
+test('artifact notices print exact common text once and identify every applicable package', () => {
+  const text = 'Exact upstream text.\r\nCopyright Alice.\n';
+  const distinct = text.replace('Alice', 'Bob');
+  const records = new Map([
+    ['a@1.0.0', block(pkg('a'), [{ license: 'MIT', text }])],
+    ['b@1.0.0', block(pkg('b'), [{ license: 'MIT', text }])],
+    ['c@1.0.0', block(pkg('c'), [{ license: 'MIT', text: distinct }])],
+    ['d@1.0.0', block(pkg('d'), [{ license: 'Apache-2.0', text }])],
+  ]);
+  const output = notices.renderArtifact('example', records, []);
+  assert.equal(output.split(text).length - 1, 1);
+  assert.equal(output.split(distinct).length - 1, 1);
+  assert.ok(output.includes(`MIT\n  a@1.0.0; b@1.0.0\nApache-2.0\n  d@1.0.0\n\n${text}`));
+  assert.ok(output.includes(`MIT\n  c@1.0.0\n\n${distinct}`));
 });
 
 test('dependency scope follows every workspace member/feature/platform with normal/build and proc-macro edges', () => {

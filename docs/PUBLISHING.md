@@ -22,22 +22,28 @@ The manifests currently prepare these releases; a Git tag does not override Carg
 
 | Package | Version | Published targets |
 | ------- | ------- | ----------------- |
-| `kingfisher-core` | `2.1.0` | `kingfisher_core` library |
-| `kingfisher-rules` | `3.3.0` | `kingfisher_rules` library |
-| `kingfisher-scanner` | `4.1.0` | `kingfisher_scanner` library |
-| `kingfisher-bin` | `2.20.0` | `kingfisher` executable and library |
+| `kingfisher-core` | `3.0.0` | `kingfisher_core` library |
+| `kingfisher-rules` | `4.0.0` | `kingfisher_rules` library |
+| `kingfisher-scanner` | `5.0.0` | `kingfisher_scanner` library |
+| `kingfisher-bin` | `2.21.0` | `kingfisher` executable and library |
 
 The Python SDK (`kingfisher-secret-scanner`) is independently versioned at
-`1.7.0` in `crates/kingfisher-python/Cargo.toml`. Python modules share that version.
-The prepared npm SDK uses **1.1.0** in `crates/kingfisher-node/Cargo.toml` and
+`1.7.1` in `crates/kingfisher-python/Cargo.toml`. Python modules share that version.
+The prepared npm SDK uses **1.1.1** in `crates/kingfisher-node/Cargo.toml` and
 `javascript/package.json`, with six same-version native packages. Versions remain
 independent, but release triggers share the coordinated build gate below.
 
 The libraries follow semantic versioning and do not inherit the CLI version.
+Core 3.0.0 and scanner 5.0.0 migrate public Git types (`gix::ObjectId`, `gix::date::Time`,
+and `gix::Error`) to `gix` 0.91. Rules 4.0.0 adds a public `expr_semantics` field to
+`BetterleaksValidation`, and scanner 5.0.0 exposes the updated core and rule types.
+Upgrade core, rules, and scanner together when sharing types across them. Rust struct
+literals can use `BetterleaksExprSemantics::Legacy` to preserve existing evaluator
+behavior; existing YAML/TOML rule files use that default without edits.
+
 Rules 3.3.0 and scanner 4.1.0 add opt-in cryptographic custom-rule helpers,
 including ECDH, ECDSA, AES-GCM, key derivation, and Ed25519; CLI 2.20.0 embeds
-them. Existing YAML/TOML rules and SDK call signatures remain compatible. Core
-is unchanged and remains at 2.0.0.
+them. Existing YAML/TOML rules and SDK call signatures remain compatible.
 
 Core 2.0.0 and scanner 4.0.0 migrate public Git types to `gix` 0.90;
 scanner 4.0.0 also exposes `jsonwebtoken` 12 decoding keys under `validation`. The root
@@ -90,7 +96,7 @@ Makefile targets mount this directory read-only; source builds remain explicit.
 After publishing, consumers can install the CLI with:
 
 ```sh
-cargo install --locked kingfisher-bin --version 2.19.1
+cargo install --locked kingfisher-bin --version 2.21.0
 ```
 
 This installs the `kingfisher` command. See [library usage](LIBRARY.md#quick-start)
@@ -154,8 +160,7 @@ python3 scripts/update-rule-bundle.py --check
 The wrapper requires Python 3.9+ and Cargo on PATH. On Windows, `py -3` can replace `python3`.
 It finds the workspace relative to its own location, so an absolute script path works from
 any directory. It checks Rust formatting, invokes the existing Rust generator, verifies all
-artifacts, and runs the rules and generator tests. Update modes also rebuild the site when
-the docs-site virtual environment contains MkDocs; otherwise they report the skipped render.
+artifacts, and runs the rules and generator tests. Update modes also rebuild the site via `uv` when `uv` is on PATH; otherwise they report the skipped render.
 Every failing command stops the workflow. Fix formatting with `cargo fmt --all` before retrying.
 `--check` leaves generated files alone; Cargo still writes build/test outputs. Cargo dependencies
 and native prerequisites may require network access even when rule sources come from the archive.
@@ -542,7 +547,7 @@ OIDC or tag-write permission. Build runners remain read-only. Use those exact
 publisher pins for local publishing setup as well; consumer runtime support is
 separate. Self-hosted publishers are unsupported.
 
-The prepared SDK version is **1.1.0**. Synchronize the Node crate, all seven npm
+The prepared SDK version is **1.1.1**. Synchronize the Node crate, all seven npm
 manifests, `Cargo.lock` and `javascript/package-lock.json`, then regenerate rule
 provenance after lockfile changes. Merge the reviewed version bump into upstream
 `main`. **An npm release tag is required**; merging alone does not authorize npm

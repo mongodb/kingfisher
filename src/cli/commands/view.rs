@@ -1,25 +1,23 @@
 use std::{
     collections::HashMap,
-    io::Read,
+    convert::Infallible,
+    io::{ErrorKind, Read},
     net::SocketAddr,
     net::TcpListener as StdTcpListener,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::OnceLock,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow};
-use axum::{
-    Router,
-    body::Body,
-    extract::State,
-    http::{HeaderValue, StatusCode, Uri, header},
-    response::Response,
-    routing::get,
-};
 use bytes::Bytes;
 use flate2::read::GzDecoder;
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
+use http_body_util::Full;
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
-use tracing::{info, warn};
+use tracing::{error, info, trace, warn};
 
 pub const DEFAULT_PORT: u16 = 7890;
 
@@ -124,11 +122,6 @@ pub struct ViewArgs {
 
     #[arg(skip)]
     pub report_bytes: Option<Vec<u8>>,
-}
-
-#[derive(Clone)]
-struct AppState {
-    report: Option<Vec<u8>>,
 }
 
 fn addr_in_use_error(port: u16, flag_name: &str) -> anyhow::Error {
@@ -271,8 +264,9 @@ async fn load_and_combine_reports(paths: &[PathBuf]) -> Result<Vec<u8>> {
 
 /// Run the `kingfisher view` subcommand.
 pub async fn run(args: ViewArgs) -> Result<()> {
-    let report = if let Some(report_bytes) = args.report_bytes.as_ref() {
-        Some(report_bytes.clone())
+    let open_browser = args.open_browser || !args.reports.is_empty() || args.report_bytes.is_some();
+    let report = if let Some(report_bytes) = args.report_bytes {
+        Some(report_bytes)
     } else if !args.reports.is_empty() {
         let paths = resolve_report_paths(&args.reports).await?;
         if paths.is_empty() {
@@ -296,82 +290,128 @@ pub async fn run(args: ViewArgs) -> Result<()> {
     let address: SocketAddr =
         listener.local_addr().context("Failed to read local listener address")?;
 
-    let url = format!("http://{}:{}", address.ip(), address.port());
+    let url = viewer_url(address);
 
     info!(%address, "Starting blast-radius viewer");
     eprintln!("Serving blast-radius viewer at {} (Ctrl+C to stop)", url);
 
-    let open_browser = args.open_browser || !args.reports.is_empty() || args.report_bytes.is_some();
     if open_browser {
-        let url = url.clone();
         tokio::task::spawn_blocking(move || {
-            if let Err(err) = webbrowser::open(&url) {
+            if let Err(err) = open_report_in_browser(&url) {
                 warn!(%err, "Failed to open browser for blast-radius viewer");
             }
         });
     }
 
-    let state = Arc::new(AppState { report });
+    serve(listener, report.map(Bytes::from)).await
+}
 
-    let app = Router::new()
-        .route("/", get(serve_index))
-        .route("/report", get(serve_report))
-        .route("/favicon.ico", get(serve_favicon))
-        .fallback(get(serve_asset))
-        .with_state(state);
+#[cfg(target_os = "macos")]
+fn open_report_in_browser(url: &str) -> Result<()> {
+    use std::process::Command;
 
-    axum::serve(listener, app).await?;
+    // Resolve any path ambiguity outside the caller's working tree.
+    let output = Command::new("/usr/bin/open").current_dir("/").arg(url).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let fallback = Command::new("/usr/bin/open")
+        .current_dir("/")
+        .args(["-b", "com.apple.Safari", url])
+        .output()?;
+    anyhow::ensure!(
+        fallback.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fallback.stderr).trim()
+    );
     Ok(())
 }
 
-async fn serve_index() -> Response {
-    serve_asset_at("index.html").unwrap_or_else(not_found)
+#[cfg(not(target_os = "macos"))]
+fn open_report_in_browser(url: &str) -> Result<()> {
+    Ok(webbrowser::open(url)?)
 }
 
-async fn serve_favicon() -> Response {
-    Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .body(Body::empty())
-        .map(apply_security_headers)
-        .unwrap_or_else(|_| internal_error())
-}
+async fn serve(listener: TcpListener, report: Option<Bytes>) -> ! {
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(err) => {
+                if !matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionReset
+                ) {
+                    error!("Report viewer accept error: {err}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                continue;
+            }
+        };
 
-async fn serve_asset(uri: Uri) -> Response {
-    let path = uri.path().trim_start_matches('/');
-    if path.is_empty() {
-        return serve_index().await;
+        let report = report.clone();
+        tokio::spawn(async move {
+            let service = service_fn(move |request: Request<Incoming>| {
+                let response =
+                    serve_request(request.method(), request.uri().path(), report.as_ref());
+                std::future::ready(Ok::<_, Infallible>(response))
+            });
+            // Browsers use HTTP/1.1 for this plain-text loopback viewer.
+            let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
+            if let Err(err) = connection.await {
+                trace!("Failed to serve report viewer connection: {err:#}");
+            }
+        });
     }
+}
+
+fn serve_request(method: &Method, path: &str, report: Option<&Bytes>) -> Response<Full<Bytes>> {
+    if method != Method::GET && method != Method::HEAD {
+        let mut response = Response::new(Full::default());
+        *response.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+        response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET,HEAD"));
+        response.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        return response;
+    }
+
+    let (status, body, content_type) = match path {
+        "/favicon.ico" => (StatusCode::NO_CONTENT, Bytes::new(), None),
+        _ => {
+            let resource = if path == "/report" {
+                report.map(|bytes| (bytes, content_type_for("report.json")))
+            } else {
+                viewer_asset(path)
+            };
+            match resource {
+                Some((bytes, content_type)) => (StatusCode::OK, bytes.clone(), Some(content_type)),
+                None => (StatusCode::NOT_FOUND, Bytes::from_static(b"Not found"), None),
+            }
+        }
+    };
+
+    // HEAD describes the same representation as GET, including its content length.
+    let length =
+        if body.is_empty() { HeaderValue::from_static("0") } else { HeaderValue::from(body.len()) };
+    let mut response =
+        Response::new(Full::new(if method == Method::HEAD { Bytes::new() } else { body }));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    if let Some(content_type) = content_type {
+        headers.insert(header::CONTENT_TYPE, content_type);
+    }
+    apply_security_headers(headers);
+    headers.insert(header::CONTENT_LENGTH, length);
+    response
+}
+
+fn viewer_asset(path: &str) -> Option<(&'static Bytes, HeaderValue)> {
+    let path = path.trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
     if !is_safe_path(path) {
-        return not_found();
+        return None;
     }
-
-    serve_asset_at(path).unwrap_or_else(not_found)
-}
-
-async fn serve_report(State(state): State<Arc<AppState>>) -> Response {
-    if let Some(report) = &state.report {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type_for("report.json"))
-            .body(Body::from(report.clone()))
-            .map(apply_security_headers)
-            .unwrap_or_else(|_| internal_error());
-    }
-
-    not_found()
-}
-
-fn serve_asset_at(path: &str) -> Option<Response> {
-    let contents = viewer_assets().get(path)?;
-    let body = Body::from(contents.clone());
-    let content_type = content_type_for(path);
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .body(body)
-        .map(apply_security_headers)
-        .ok()
+    Some((viewer_assets().get(path)?, content_type_for(path)))
 }
 
 fn content_type_for(path: &str) -> HeaderValue {
@@ -395,25 +435,7 @@ fn is_safe_path(path: &str) -> bool {
     candidate.components().all(|comp| matches!(comp, std::path::Component::Normal(_)))
 }
 
-fn not_found() -> Response {
-    Response::builder()
-        .status(StatusCode::NOT_FOUND)
-        .body(Body::from("Not found"))
-        .map(apply_security_headers)
-        .unwrap_or_else(|_| internal_error())
-}
-
-fn internal_error() -> Response {
-    Response::builder()
-        .status(StatusCode::INTERNAL_SERVER_ERROR)
-        .body(Body::from("Internal server error"))
-        .map(apply_security_headers)
-        .unwrap()
-}
-
-fn apply_security_headers(response: Response) -> Response {
-    let mut response = response;
-    let headers = response.headers_mut();
+fn apply_security_headers(headers: &mut HeaderMap) {
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
@@ -424,16 +446,27 @@ fn apply_security_headers(response: Response) -> Response {
             "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'",
         ),
     );
-    response
+}
+
+fn viewer_url(address: SocketAddr) -> String {
+    format!("http://{address}")
 }
 
 fn expand_tilde(path: &Path) -> Result<PathBuf> {
     let path_str = path.to_string_lossy();
-    if path_str == "~" || path_str.starts_with("~/") {
-        let home = std::env::var("HOME")
+    let suffix = if path_str == "~" {
+        Some("")
+    } else {
+        path_str.strip_prefix("~/").or_else(|| path_str.strip_prefix("~\\"))
+    };
+
+    if let Some(rest) = suffix {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
             .context("Could not resolve home directory for tilde-expanded path")?;
-        let trimmed = path_str.trim_start_matches("~/");
-        return Ok(PathBuf::from(home).join(trimmed));
+        let home_path = PathBuf::from(home);
+        return Ok(if rest.is_empty() { home_path } else { home_path.join(rest) });
     }
 
     Ok(path.to_path_buf())
@@ -443,11 +476,76 @@ fn expand_tilde(path: &Path) -> Result<PathBuf> {
 mod tests {
     use std::io::Write;
 
+    use bytes::Bytes;
     use flate2::{Compression, write::GzEncoder};
+    use http::{Method, StatusCode, Version, header};
+    use tokio::net::TcpListener;
 
     use super::{
-        VIEWER_BUNDLE_MAGIC, decompress_viewer_bundle, ensure_port_available, is_report_extension,
+        VIEWER_BUNDLE_MAGIC, decompress_viewer_bundle, ensure_port_available, expand_tilde,
+        is_report_extension, serve, viewer_url,
     };
+
+    #[tokio::test]
+    async fn viewer_http_routes_preserve_response_contract() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let report = Bytes::from_static(b"{\"findings\":[]}\n");
+        let server = tokio::spawn(serve(listener, Some(report.clone())));
+        let client = reqwest::Client::builder().no_proxy().http1_only().build().unwrap();
+        let endpoint = format!("http://{address}");
+
+        let get = client.get(format!("{endpoint}//index.html?query=1")).send().await.unwrap();
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(get.version(), Version::HTTP_11);
+        let headers = get.headers().clone();
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::PRAGMA], "no-cache");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert!(
+            headers[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .contains("object-src 'none'")
+        );
+        let index = get.bytes().await.unwrap();
+        assert!(index.starts_with(b"<!doctype html>"));
+
+        let head = client.head(format!("{endpoint}/")).send().await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], index.len().to_string());
+        assert_eq!(head.headers()[header::CONTENT_TYPE], headers[header::CONTENT_TYPE]);
+        assert!(head.bytes().await.unwrap().is_empty());
+
+        let get_report = client.get(format!("{endpoint}/report")).send().await.unwrap();
+        assert_eq!(get_report.status(), StatusCode::OK);
+        assert_eq!(get_report.headers()[header::CONTENT_TYPE], "application/json; charset=utf-8");
+        assert_eq!(get_report.bytes().await.unwrap(), report);
+
+        for path in ["//report", "/%69ndex.html"] {
+            let missing = client.get(format!("{endpoint}{path}")).send().await.unwrap();
+            assert_eq!(missing.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(missing.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(missing.bytes().await.unwrap(), "Not found");
+        }
+
+        let favicon = client.head(format!("{endpoint}/favicon.ico")).send().await.unwrap();
+        assert_eq!(favicon.status(), StatusCode::NO_CONTENT);
+        assert_eq!(favicon.headers()[header::CONTENT_LENGTH], "0");
+        assert!(favicon.bytes().await.unwrap().is_empty());
+
+        for path in ["/", "/missing"] {
+            let invalid_method =
+                client.request(Method::POST, format!("{endpoint}{path}")).send().await.unwrap();
+            assert_eq!(invalid_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(invalid_method.headers()[header::ALLOW], "GET,HEAD");
+            assert!(!invalid_method.headers().contains_key(header::CACHE_CONTROL));
+            assert!(invalid_method.bytes().await.unwrap().is_empty());
+        }
+        server.abort();
+    }
 
     #[test]
     fn decompress_viewer_bundle_rejects_trailing_data() {
@@ -483,5 +581,45 @@ mod tests {
         assert!(is_report_extension(std::path::Path::new("report.sarif")));
         assert!(is_report_extension(std::path::Path::new("report.SARIF")));
         assert!(!is_report_extension(std::path::Path::new("report.txt")));
+    }
+
+    #[test]
+    fn viewer_url_brackets_ipv6_addresses() {
+        let v4: std::net::SocketAddr = "127.0.0.1:7890".parse().unwrap();
+        let v6: std::net::SocketAddr = "[::1]:7890".parse().unwrap();
+        assert_eq!(viewer_url(v4), "http://127.0.0.1:7890");
+        assert_eq!(viewer_url(v6), "http://[::1]:7890");
+    }
+
+    #[test]
+    fn expand_tilde_handles_bare_tilde_and_separators() {
+        let expected_home = std::path::PathBuf::from("/tmp/kingfisher-home");
+        temp_env::with_vars(
+            [("HOME", Some("/tmp/kingfisher-home")), ("USERPROFILE", None::<&str>)],
+            || {
+                assert_eq!(expand_tilde(std::path::Path::new("~")).unwrap(), expected_home);
+                assert_eq!(
+                    expand_tilde(std::path::Path::new("~/reports/out.json")).unwrap(),
+                    expected_home.join("reports/out.json")
+                );
+                assert_eq!(
+                    expand_tilde(std::path::Path::new("~\\reports")).unwrap(),
+                    expected_home.join("reports")
+                );
+                assert_eq!(
+                    expand_tilde(std::path::Path::new("~other/reports")).unwrap(),
+                    std::path::PathBuf::from("~other/reports")
+                );
+            },
+        );
+        temp_env::with_vars(
+            [("HOME", None::<&str>), ("USERPROFILE", Some("/tmp/win-home"))],
+            || {
+                assert_eq!(
+                    expand_tilde(std::path::Path::new("~")).unwrap(),
+                    std::path::PathBuf::from("/tmp/win-home")
+                );
+            },
+        );
     }
 }

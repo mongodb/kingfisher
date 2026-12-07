@@ -228,5 +228,5 @@ pub enum RulesListOutputFormat {
 crate::cli::impl_value_enum_display!(RulesListOutputFormat);
 
 fn parse_duration_arg(value: &str) -> Result<Duration, String> {
-    humantime::parse_duration(value).map_err(|err| err.to_string())
+    crate::formatting::parse_duration(value)
 }

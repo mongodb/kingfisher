@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use crate::{
     decompress::looks_like_zip,
     limits::ResourceLimits,
-    matcher::{CHUNK_OVERLAP, MAX_CHUNK_SIZE},
+    matcher::{MAX_CHUNK_SIZE, scan_ranges},
     scanner_pool::ScannerPool,
 };
 const BASE64_SCAN_LIMIT: usize = 64 * 1024 * 1024;
@@ -282,12 +282,11 @@ impl<'a> GitContentFilter<'a> {
             None
         };
 
-        let mut offset = 0;
-        while offset < bytes.len() {
-            let end = (offset + MAX_CHUNK_SIZE).min(bytes.len());
+        for range in scan_ranges(bytes.len()) {
+            let chunk = &bytes[range];
             let mut found = false;
             self.scanners.try_with(|scanner| {
-                scanner.scan(&bytes[offset..end], |rule, _, _, _| {
+                scanner.scan(chunk, |rule, _, _, _| {
                     if (rule as usize) < self.num_rules {
                         found = true;
                         kingfisher_vectorscan::Scan::Terminate
@@ -301,7 +300,7 @@ impl<'a> GitContentFilter<'a> {
             }
             if let Some(scanners) = &chunked_prefilters {
                 scanners.try_with(|scanner| {
-                    scanner.scan(&bytes[offset..end], |rule, _, _, _| {
+                    scanner.scan(chunk, |rule, _, _, _| {
                         if (rule as usize) < self.num_rules {
                             found = true;
                             kingfisher_vectorscan::Scan::Terminate
@@ -314,10 +313,6 @@ impl<'a> GitContentFilter<'a> {
                     return Ok(NeedsScan);
                 }
             }
-            if end == bytes.len() {
-                break;
-            }
-            offset = end - CHUNK_OVERLAP;
         }
 
         if !self.base64
@@ -385,6 +380,7 @@ mod tests {
     use kingfisher_vectorscan::{BlockDatabase, Flag, Pattern};
 
     use super::*;
+    use crate::matcher::CHUNK_OVERLAP;
 
     fn filter(base64: bool, archives: bool) -> GitContentFilter<'static> {
         let db = BlockDatabase::new(vec![Pattern::new(

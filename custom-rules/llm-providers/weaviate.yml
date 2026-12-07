@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Weaviate Database API Key
+    id: kingfisher.weaviate-api-key
+    pattern: |-
+      (?xi)
+      \b
+      weaviate
+      (?:.|[\n\r]){0,48}?
+      (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+      (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+      ["'\x60]? \]? [\t\x20]{0,16}
+      (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+      ["'\x60]?
+      (?-i:([A-Za-z0-9._~+/-]{24,256}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_api_key, your-api-key, replace_with, replace-with, example, placeholder]
+    examples:
+      - 'WEAVIATE_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'weaviate.api_key = "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'weaviate: { apiKey: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" }'
+      - 'curl https://cluster.weaviate.network/v1/schema -H "Authorization: Bearer zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+    negative_examples:
+      - 'OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'WEAVIATE_API_KEY="your_api_key_here"'
+      - 'settings.api_key = "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'WEAVIATE_API_KEY_URL="https://cluster.weaviate.network/v1/schema"'
+    references:
+      - https://docs.weaviate.io/cloud/manage-clusters/authentication
+      - https://docs.weaviate.io/weaviate/quickstart
+      - https://docs.weaviate.io/weaviate/config-refs/collections
+      - https://github.com/weaviate/weaviate-python-client/blob/21cc0f7167524300e0c5ce5be61a5556e10ec510/weaviate/connect/v4.py#L201-L209
+    depends_on_rule:
+      - rule_id: kingfisher.weaviate-api-key.url
+        variable: WEAVIATE_URL
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          url: WEAVIATE_URL
+        expression: >-
+          let assignment = trim(components["url"]?.secret ?? "");
+          let name = assignment startsWith "WEAVIATE_HOSTNAME" ? "WEAVIATE_HOSTNAME" : "WEAVIATE_URL";
+          let input = trim(trimPrefix(trim(trimPrefix(assignment, name)), "="));
+          let value = lower(trimSuffix(
+            input startsWith "\"" && input endsWith "\"" ? trimPrefix(trimSuffix(input, "\""), "\"") :
+            input startsWith "'" && input endsWith "'" ? trimPrefix(trimSuffix(input, "'"), "'") : input, "/"));
+          let origin = value startsWith "https://" ? value : "https://" + value;
+          !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:[.][a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){0,4}[.]weaviate[.](?:cloud|network)(?::443)?$")
+            ? {"result": "skipped", "reason": "Weaviate Cloud HTTPS cluster origin required"} : (
+              let url = origin + "/v1/schema";
+              let anon = http.get(url, {"Accept": "application/json"});
+              anon.status != 401 || anon.json?.code != 401 || !(lower(anon.json?.message ?? "") startsWith "anonymous access not enabled")
+                ? validate.unknown(anon) : (
+                  let r = http.get(url, {"Authorization": "Bearer " + finding.secret, "Accept": "application/json"});
+                  let errors = type(r.json?.error) == "array" ? r.json.error : [];
+                  r.status == 200 && type(r.json) == "map" && "classes" in keys(r.json) &&
+                    (r.json.classes == nil || (type(r.json.classes) == "array" &&
+                      all(r.json.classes, type(#) == "map" && type(#?.class) == "string")))
+                    ? {"result": "valid"}
+                    : r.status == 401 && ((lower(r.json?.message ?? "") startsWith "unauthorized: invalid api key") ||
+                      any(errors, type(#) == "map" && (lower(#?.message ?? "") startsWith "unauthorized: invalid api key")))
+                      ? {"result": "invalid"} : validate.unknown(r)
+                )
+            )
+
+  - name: Weaviate Database URL
+    id: kingfisher.weaviate-api-key.url
+    visible: false
+    confidence: medium
+    min_entropy: 0
+    pattern: |
+      (?xm)
+      ^ [\t\x20]* (?:export[\t\x20]+)? ((?:WEAVIATE_URL|WEAVIATE_HOSTNAME) [\t\x20]* = [^\r\n]*) \r? $
+    examples:
+      - 'WEAVIATE_URL=https://cluster-example.c0.us-west3.gcp.weaviate.cloud'
+      - 'WEAVIATE_HOSTNAME=cluster-example.weaviate.network'
+      - 'export WEAVIATE_URL="http://localhost:8080"'
+      - 'WEAVIATE_URL='
+    negative_examples:
+      - 'OTHER_URL=https://cluster-example.weaviate.network'
+    references:
+      - https://docs.weaviate.io/weaviate/connections/connect-cloud
+      - https://github.com/weaviate/weaviate-python-client/blob/21cc0f7167524300e0c5ce5be61a5556e10ec510/weaviate/connect/helpers.py#L57-L67

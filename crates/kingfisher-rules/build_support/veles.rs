@@ -24,6 +24,8 @@ struct CapabilityOverlay {
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuleCapabilities {
+    #[serde(default)]
+    references: Vec<String>,
     revocation: Option<yaml_serde::Value>,
 }
 
@@ -190,6 +192,7 @@ where
             .find(|rule| rule.id == primary_id)
             .with_context(|| format!("Veles adapter {id} did not emit its primary rule"))?;
         primary.revocation = capabilities.revocation;
+        primary.references.extend(capabilities.references);
         for rule in &mut imported {
             for reference in &mut rule.references {
                 *reference = reference.replace("{revision}", &config.revision);

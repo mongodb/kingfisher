@@ -113,7 +113,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Build maintainer tool
-        run: cargo build --locked -p kingfisher-rule-bundle
+        run: cargo build --locked -p kingfisher-rule-bundle --no-default-features
       - name: Verify artifacts with network disabled
         run: sudo unshare --net target/debug/kingfisher-rule-bundle --check
 

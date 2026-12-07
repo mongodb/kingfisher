@@ -29,6 +29,29 @@ Expression bindings use the existing `Betterleaks` revocation engine and supplie
 variables. Existing YAML/TOML and existing primary actions are unchanged. Unsupported credential
 families do not gain account-wide deletion or mutation failover.
 
+## Provider validation provenance
+
+The operational overlays below implement the published provider contracts. The pinned code
+shows how the vendor sends requests or interprets their response schema. Local fixtures and
+synthetic probes establish the observed status and error classification. The overlay contains
+Kingfisher expressions and does not redistribute the referenced implementations.
+
+| Existing detector | Vendor implementation and source license |
+| --- | --- |
+| `daytona-api-key` | The TypeScript API client implements the current-key bearer read and models the key record. [Request](https://github.com/daytonaio/daytona/blob/01c502bb1f1ff8f2885d0cd490e043736083dca8/libs/api-client/src/api/api-keys-api.ts#L216-L244), [key record](https://github.com/daytonaio/daytona/blob/01c502bb1f1ff8f2885d0cd490e043736083dca8/libs/api-client/src/models/api-key-list.ts#L17-L46), [Apache-2.0](https://github.com/daytonaio/daytona/blob/01c502bb1f1ff8f2885d0cd490e043736083dca8/libs/api-client/LICENSE). |
+| `sentry-access-token`, `sentry-org-token`, `sentry-user-token` | The Sentry CLI 2.25.0 (BSD-3-Clause) and official Sentry API documentation specify `GET /api/0/` with optional `auth` and a string scope array; observed synthetic-token probes against `https://sentry.io/api/0/` returned HTTP 401 `Invalid token` for legacy/personal tokens and HTTP 401 `Invalid org token` for organization tokens (while an anonymous probe returned public HTTP 200 with `auth: null`). [Current credentials API](https://docs.sentry.io/api/users/retrieve-the-current-credentials/), [CLI request](https://github.com/getsentry/sentry-cli/blob/5e91aca685e6f680e13aa4b311007c1d94f51cef/src/api.rs#L563-L567), [CLI response](https://github.com/getsentry/sentry-cli/blob/5e91aca685e6f680e13aa4b311007c1d94f51cef/src/api.rs#L2295-L2313), [BSD-3-Clause](https://github.com/getsentry/sentry-cli/blob/5e91aca685e6f680e13aa4b311007c1d94f51cef/LICENSE). |
+| `elevenlabs-api-key` | The Python SDK sets `xi-api-key`, reads the current user, and implements credential-specific self-disable. [Header](https://github.com/elevenlabs/elevenlabs-python/blob/a902350ee5da5a9dcffd03fd586766b0aef9d722/src/elevenlabs/core/client_wrapper.py#L33-L42), [user request](https://github.com/elevenlabs/elevenlabs-python/blob/a902350ee5da5a9dcffd03fd586766b0aef9d722/src/elevenlabs/user/raw_client.py#L21-L49), [self-disable request](https://github.com/elevenlabs/elevenlabs-python/blob/a902350ee5da5a9dcffd03fd586766b0aef9d722/src/elevenlabs/workspaces/api_keys/raw_client.py#L20-L58), [MIT](https://github.com/elevenlabs/elevenlabs-python/blob/a902350ee5da5a9dcffd03fd586766b0aef9d722/LICENSE). |
+| `deepgram-api-key` | The Python SDK sends `Authorization: Token …` for API-key auth and decodes a project list. [Header](https://github.com/deepgram/deepgram-python-sdk/blob/7bb602334316f6fa5ee02a4771ca77dc0e96514a/src/deepgram/core/client_wrapper.py#L42-L52), [project request](https://github.com/deepgram/deepgram-python-sdk/blob/7bb602334316f6fa5ee02a4771ca77dc0e96514a/src/deepgram/manage/v1/projects/raw_client.py#L29-L58), [MIT](https://github.com/deepgram/deepgram-python-sdk/blob/7bb602334316f6fa5ee02a4771ca77dc0e96514a/LICENSE). |
+| `assemblyai-api-key` | The Go SDK sets the raw key in `Authorization` and reads a filtered transcript page. On December 1, 2026, the transcript endpoint returned 409 with an explicit disabled-or-deleted-key error after dashboard deletion. A synthetic key returned 401 with the missing-or-invalid-token error. The vendor announced the key-specific error on October 7, 2026. [Header](https://github.com/AssemblyAI/assemblyai-go-sdk/blob/4e4ab7d55fcd1c7b5502d044da88b8b3e545539b/assemblyai.go#L122-L139), [list request](https://github.com/AssemblyAI/assemblyai-go-sdk/blob/4e4ab7d55fcd1c7b5502d044da88b8b3e545539b/transcript.go#L187-L208), [MIT](https://github.com/AssemblyAI/assemblyai-go-sdk/blob/4e4ab7d55fcd1c7b5502d044da88b8b3e545539b/LICENSE), [vendor changelog](https://www.assemblyai.com/changelog#deleted-api-key-error-fix). |
+| `greptile-api-key` | The vendor CLI 3.8.0 (MIT) implements the cloud identity check in its published bundle at `package/dist/greptile.js`. Its public Git repository contains the installer and README. [Vendor sign-in docs](https://www.greptile.com/docs/code-review/greptile-cli#sign-in), [pinned installer repository](https://github.com/greptileai/cli/tree/7ecf571512567faf3cf496775ee131468a45c03a), [versioned npm artifact (MIT)](https://registry.npmjs.org/greptile/-/greptile-3.8.0.tgz) with integrity `sha512-niUbKwmBFzxdrBevOqf/0g+Tgg3DFwy38DnjranVCCv01bTKTIuSopeO5L8bpl0ycNegIa7lZsQYBHMFBGYFBg==`. |
+| `planetscale-oauth-token` | The Go SDK shows the current-user path and response. PlanetScale documents the OAuth scope and bearer authorization separately. [Current user](https://github.com/planetscale/planetscale-go/blob/437243fcb33fabdeb5fdf98f2c5e699df862a181/planetscale/users.go#L9-L42), [Apache-2.0](https://github.com/planetscale/planetscale-go/blob/437243fcb33fabdeb5fdf98f2c5e699df862a181/LICENSE), [OAuth contract](https://api.planetscale.com/v1/openapi-spec). |
+
+For Linear, the SDK configures GraphQL authentication with an API key or an OAuth access
+token. The client secret belongs to the separate token exchange and remains detection-only.
+[Linear SDK authentication](https://github.com/linear/linear/blob/2440c73cfd297aec89c85d5e46ea2c7068d4b0ba/packages/sdk/src/client.ts#L42-L69),
+[MIT](https://github.com/linear/linear/blob/2440c73cfd297aec89c85d5e46ea2c7068d4b0ba/LICENSE),
+[Linear token exchange](https://linear.app/developers/oauth-2-0-authentication#client-credentials-tokens).
+
 ## Format
 
 ```yaml
@@ -41,6 +64,7 @@ betterleaks:
     authoritative: true | false
     validation: Assumed | JWT | MongoDB | CredentialUri | { type: Ethereum, content: private_key | public_key | mnemonic }
     validation_override: 'Betterleaks validation expression'
+    references: [https://vendor.example/api-contract]
     filter_override: 'Betterleaks filter expression'
     tls_mode: strict | lax | off
     access_map:
@@ -56,12 +80,17 @@ betterleaks:
         NAME: finding.secret | components.component-rule-id
 veles:
   secrets/upstream-plugin-id:
+    references: [https://vendor.example/revocation-contract]
     revocation:
       # Kingfisher revocation definition
 ```
 
 ## Fields
 
+- `references` adds vendor documentation, SDK permalinks, or compatible protocol sources to the
+  imported detector's `references`. Generated Betterleaks rules also link to their exact rule
+  block in the pinned MIT-licensed catalog. Veles retains its pinned detector and validator source
+  links. Add a reference for each supplied validation, revocation, or access-map contract.
 - `bare` derives a context-free token pattern from the upstream Betterleaks capture. It defaults
   to `false` and is accepted only for supported single-capture layouts; unsupported upstream
   changes fail the build.
@@ -75,7 +104,9 @@ veles:
   `mnemonic` material. `CredentialUri` uses a named `URI` capture, validates HTTPS URIs with
   Basic Auth, dispatches supported database schemes to their typed validators, and leaves other
   unsupported URI schemes unvalidated.
-- `validation_override` replaces an upstream Betterleaks validation expression.
+- `validation_override` supplies the effective Betterleaks validation expression for an
+  imported detector. Keep the binding limited to an existing upstream detector and retire it
+  when the pinned upstream version provides the same authentication and result classification.
 - `filter_override` adds a filter to the upstream Betterleaks filter expression. A filter returning
   true discards the finding.
 - `tls_mode` declares how strictly the rule's validator should verify TLS certificates. Valid
@@ -102,10 +133,12 @@ silently replacing an earlier capability.
 
 Veles source-precedence filters suppress only matching credential formats. Git credential
 suppression also requires a Veles-covered path and complete HTTPS URL; unrelated host suffixes,
-HTTP URLs, explicit ports, and empty usernames keep their Betterleaks coverage. OpenRouter's
-uppercase prefix remains with Betterleaks because Veles covers only the lowercase prefix.
-Heroku tokens ending in `-` also remain with Betterleaks because Veles requires a trailing
-word boundary.
+HTTP URLs, explicit ports, and empty usernames keep their Betterleaks coverage. Heroku tokens
+ending in `-` also remain with Betterleaks because Veles requires a trailing word boundary. When
+Betterleaks adds equivalent or stronger live validation for an overlapping provider, the
+corresponding Veles selection and suppression filter are retired (for example,
+`secrets/grokxaiapikey`, `secrets/openrouter`, `secrets/postmanapikey`, and `secrets/sendgrid`,
+with SendGrid access-map dispatch carried on `betterleaks.sendgrid-api-token`).
 
 ## Bare token detection (Betterleaks only)
 
