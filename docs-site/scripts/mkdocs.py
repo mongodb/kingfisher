@@ -13,6 +13,7 @@
 Examples:
     uv run docs-site/scripts/mkdocs.py build
     uv run docs-site/scripts/mkdocs.py build --strict
+    uv run docs-site/scripts/mkdocs.py build -f custom.yml
     uv run docs-site/scripts/mkdocs.py serve
 """
 
@@ -39,15 +40,15 @@ def _has_help_flag(args: list[str]) -> bool:
 
 def build_command(argv: list[str]) -> list[str]:
     args = list(argv)
-    cmd = [sys.executable, "-m", "mkdocs", *args]
     if (
         args
         and args[0] in CONFIG_SUBCOMMANDS
         and not _has_config_flag(args[1:])
         and not _has_help_flag(args[1:])
     ):
-        cmd.extend(["-f", str(DEFAULT_CONFIG)])
-    return cmd
+        # Click uses the last value for repeated options, including compact short flags.
+        args[1:1] = ["-f", str(DEFAULT_CONFIG)]
+    return [sys.executable, "-m", "mkdocs", *args]
 
 
 def main(argv: list[str] | None = None) -> int:

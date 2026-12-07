@@ -215,12 +215,12 @@ class DocsSiteUvScriptTests(unittest.TestCase):
     def test_mkdocs_wrapper_injects_default_config_only_when_appropriate(self):
         default_config = str(ROOT / "docs-site/mkdocs.yml")
         self.assertEqual(
-            docs_site_mkdocs.build_command(["build", "--strict"])[-2:],
-            ["-f", default_config],
+            docs_site_mkdocs.build_command(["build", "--strict"])[3:],
+            ["build", "-f", default_config, "--strict"],
         )
         self.assertEqual(
-            docs_site_mkdocs.build_command(["serve"])[-2:],
-            ["-f", default_config],
+            docs_site_mkdocs.build_command(["serve"])[3:],
+            ["serve", "-f", default_config],
         )
         for args in (
             ["build", "-f", "custom.yml"],
@@ -231,6 +231,12 @@ class DocsSiteUvScriptTests(unittest.TestCase):
             with self.subTest(args=args):
                 cmd = docs_site_mkdocs.build_command(args)
                 self.assertNotIn(default_config, cmd)
+
+    def test_mkdocs_wrapper_preserves_compact_configuration_flags(self):
+        for flag in ("-fcustom.yml", "-qfcustom.yml"):
+            with self.subTest(flag=flag):
+                cmd = docs_site_mkdocs.build_command(["build", flag])
+                self.assertEqual(cmd[-1], flag)
 
 
 if __name__ == "__main__":
