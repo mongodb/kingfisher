@@ -420,13 +420,13 @@ rules:
         let custom_snapshots = [r#"
 rules:
   - name: Custom API key
-    id: custom.mongodb.example-api-key
+    id: custom.example.api-key
     pattern: token
     confidence: high
     validation: { type: Http, content: {} }
     revocation: { type: Http, content: {} }
   - name: Custom helper
-    id: custom.mongodb.example-helper
+    id: custom.example.helper
     pattern: helper
     visible: false
 "#];
@@ -457,7 +457,7 @@ rules:
         assert!(page.contains("<th>Source</th>"));
         assert!(page.contains("<tr data-source=\"builtin\" data-visibility=\"visible\">"));
         assert!(page.contains(
-            "<tr data-source=\"custom-llm-providers\" data-visibility=\"visible\">\n<td><code>custom.mongodb.example-api-key</code></td>\n<td>Custom (llm-providers)</td>"
+            "<tr data-source=\"custom-llm-providers\" data-visibility=\"visible\">\n<td><code>custom.example.api-key</code></td>\n<td>Custom (llm-providers)</td>"
         ));
         assert!(
             page.contains("<tr data-source=\"custom-llm-providers\" data-visibility=\"helper\">")

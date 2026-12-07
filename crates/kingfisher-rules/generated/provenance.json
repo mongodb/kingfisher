@@ -27,7 +27,7 @@
     "LICENSE": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
     "crates/kingfisher-rules/Cargo.toml": "be48913319f4bf02a324b42108ef71192ebb88684cfb2608911f42fdd2b5d31a",
     "crates/kingfisher-rules/build_support/betterleaks.rs": "b65fbe0a9cb1f85c9688e584692fbc48d319a1a2bc2d9f9d70016e8a36d66c0b",
-    "crates/kingfisher-rules/build_support/builtin_docs.rs": "87873e57358b1003840d35cd9d2148ea452dc55b57801fc9839f9c04f1726403",
+    "crates/kingfisher-rules/build_support/builtin_docs.rs": "dfb870ebaec0a37dbde38efe0813aa835aad9c6dac5049e4d4424140a32d4924",
     "crates/kingfisher-rules/build_support/imported_capabilities.rs": "0517715c211437050087289f79e94881dd75d6552827354457a9a224d9d45317",
     "crates/kingfisher-rules/build_support/tokenizer_data.rs": "bf59883d98e15bbb7bd220c7c2397e00f110faa2467f22fcbb60571c6ac6745a",
     "crates/kingfisher-rules/build_support/veles.rs": "6fdcaa74970fedaaa5b5b0394289e8c451aef9ed72e86dfe4e2d1d2aa8db198b",
