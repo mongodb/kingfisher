@@ -1,6 +1,9 @@
 //! Filesystem enumeration and Git repository opening for application scans.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 pub use crate::git_repo_enumerator::{
     GitBlobSource, GitRepoEnumerator, GitRepoResult, GitRepoWithMetadataEnumerator,
@@ -121,6 +124,7 @@ pub type Output = Sender<FoundInput>;
 
 struct VisitorBuilder<'t> {
     max_file_size: Option<u64>,
+    modified_after: Option<SystemTime>,
     defer_file_size: bool,
     extract_archives: bool,
     extraction_depth: Option<usize>,
@@ -135,6 +139,7 @@ where
     fn build(&mut self) -> Box<dyn ignore::ParallelVisitor + 's> {
         Box::new(Visitor {
             max_file_size: self.max_file_size,
+            modified_after: self.modified_after,
             defer_file_size: self.defer_file_size,
             extract_archives: self.extract_archives,
             extraction_depth: self.extraction_depth,
@@ -146,6 +151,7 @@ where
 
 struct Visitor<'t> {
     max_file_size: Option<u64>,
+    modified_after: Option<SystemTime>,
     defer_file_size: bool,
     extract_archives: bool,
     extraction_depth: Option<usize>,
@@ -185,20 +191,52 @@ impl<'t> ignore::ParallelVisitor for Visitor<'t> {
         // On Unix the walker reports an explicitly named symlink's target type but its
         // metadata describes the link. Preserve the eager walk's treatment of root links.
         let defer_file_size = self.defer_file_size && (cfg!(windows) || entry.depth() > 0);
-        let (file_type, num_bytes) = match entry.file_type().filter(|_| defer_file_size) {
-            // The scan validates the type and size on the file it opens later.
-            Some(file_type) => (file_type, 0),
-            None => match entry.metadata() {
-                Ok(md) => (md.file_type(), md.len()),
-                Err(e) => {
-                    debug!("Skipping {}: {e}", path.display());
-                    return WalkState::Continue;
+        let (file_type, num_bytes, modified) = match entry.file_type() {
+            // Directories and symlinks never need eager metadata when size checks are deferred,
+            // and files can defer size validation to open time unless --modified-after is set.
+            Some(file_type)
+                if defer_file_size && (!file_type.is_file() || self.modified_after.is_none()) =>
+            {
+                (file_type, 0, None)
+            }
+            _ => {
+                // Direct Windows inputs follow root links, matching `ExplicitWindowsPath`.
+                let metadata = if cfg!(windows) && self.defer_file_size && entry.depth() == 0 {
+                    std::fs::metadata(path).map_err(ignore::Error::from)
+                } else {
+                    entry.metadata()
+                };
+                match metadata {
+                    Ok(md) => {
+                        let modified = self.modified_after.and_then(|_| match md.modified() {
+                            Ok(ts) => Some(ts),
+                            Err(e) => {
+                                debug!(
+                                    "Could not read modification time for {}: {e}",
+                                    path.display()
+                                );
+                                None
+                            }
+                        });
+                        (md.file_type(), md.len(), modified)
+                    }
+                    Err(e) => {
+                        debug!("Skipping {}: {e}", path.display());
+                        return WalkState::Continue;
+                    }
                 }
-            },
+            }
         };
 
         if file_type.is_file() {
-            if self.file_too_big(num_bytes) {
+            if let (Some(cutoff), Some(mtime)) = (self.modified_after, modified)
+                && mtime <= cutoff
+            {
+                debug!(
+                    "Skipping {}: modified at or before --modified-after cutoff",
+                    path.display()
+                );
+            } else if self.file_too_big(num_bytes) {
                 debug!("Skipping {}: size {num_bytes} too big", path.display());
             } else {
                 self.found_file(FileResult {
@@ -225,6 +263,7 @@ pub struct FilesystemEnumerator {
     walk_builder: WalkBuilder,
     gitignore_builder: GitignoreBuilder,
     max_file_size: Option<u64>,
+    modified_after: Option<SystemTime>,
     collect_git_metadata: bool,
     enumerate_git_history: bool,
     extract_archives: bool,
@@ -249,6 +288,7 @@ impl FilesystemEnumerator {
         }
 
         let max_file_size = args.content_filtering_args.max_file_size_bytes();
+        let modified_after = args.content_filtering_args.modified_after_system_time();
         builder.follow_links(Self::DEFAULT_FOLLOW_LINKS);
         builder.standard_filters(false);
 
@@ -256,6 +296,7 @@ impl FilesystemEnumerator {
             walk_builder: builder,
             gitignore_builder: GitignoreBuilder::new(""),
             max_file_size,
+            modified_after,
             collect_git_metadata: args.input_specifier_args.commit_metadata,
             enumerate_git_history: Self::DEFAULT_ENUMERATE_GIT_HISTORY,
             extract_archives: !args.content_filtering_args.no_extract_archives,
@@ -294,6 +335,11 @@ impl FilesystemEnumerator {
 
     pub fn max_filesize(&mut self, max_filesize: Option<u64>) -> &mut Self {
         self.max_file_size = max_filesize;
+        self
+    }
+
+    pub fn modified_after(&mut self, modified_after: Option<SystemTime>) -> &mut Self {
+        self.modified_after = modified_after;
         self
     }
 
@@ -368,6 +414,7 @@ impl FilesystemEnumerator {
     fn run_with_visitor(&self, output: Output, defer_file_size: bool) -> Result<()> {
         let mut visitor_builder = VisitorBuilder {
             max_file_size: self.max_file_size,
+            modified_after: self.modified_after,
             defer_file_size,
             extract_archives: self.extract_archives,
             extraction_depth: self.extraction_depth,
@@ -551,6 +598,82 @@ mod tests {
         gix::init(&repo_path)?;
 
         assert!(open_git_repo(&repo_path.join(".git"))?.is_some());
+
+        Ok(())
+    }
+
+    #[test]
+    fn filesystem_enumerator_filters_files_by_modified_after() -> Result<()> {
+        use clap::Parser;
+        use std::time::Duration;
+
+        let temp = tempdir()?;
+        let root = temp.path();
+        let nested_dir = root.join("nested").join("deep");
+        std::fs::create_dir_all(&nested_dir)?;
+
+        let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let older_time = cutoff - Duration::from_secs(60);
+        let newer_time = cutoff + Duration::from_secs(60);
+
+        let old_file = root.join("old.txt");
+        let exact_file = root.join("exact.txt");
+        let new_file = root.join("new.txt");
+        let nested_new_file = nested_dir.join("deep_new.txt");
+        let nested_old_file = nested_dir.join("deep_old.txt");
+
+        for (path, mtime) in [
+            (&old_file, older_time),
+            (&exact_file, cutoff),
+            (&new_file, newer_time),
+            (&nested_new_file, newer_time),
+            (&nested_old_file, older_time),
+        ] {
+            let file = std::fs::File::create(path)?;
+            file.set_modified(mtime)?;
+        }
+
+        // Parse a default ScanArgs targeting `root` with `--modified-after`.
+        let cmd = crate::cli::CommandLineArgs::try_parse_from([
+            "kingfisher",
+            "scan",
+            root.to_str().unwrap(),
+            "--git-history",
+            "none",
+            "--modified-after",
+            "1700000000",
+        ])?;
+        let crate::cli::global::Command::Scan(scan_cmd) = cmd.command else { panic!() };
+        let crate::cli::commands::scan::ScanOperation::Scan(args) = scan_cmd.into_operation()?
+        else {
+            panic!()
+        };
+
+        for deferred in [false, true] {
+            let mut enumerator = FilesystemEnumerator::new(&[root], &args)?;
+            enumerator.threads(2);
+            let (tx, rx) = crossbeam_channel::unbounded();
+            if deferred {
+                enumerator.run_with_deferred_file_size(tx)?;
+            } else {
+                enumerator.run(tx)?;
+            }
+            let mut found_files: Vec<PathBuf> = rx
+                .into_iter()
+                .filter_map(|item| match item {
+                    FoundInput::File(file) => Some(file.path),
+                    _ => None,
+                })
+                .collect();
+            found_files.sort();
+
+            let mut expected = vec![nested_new_file.clone(), new_file.clone()];
+            expected.sort();
+            assert_eq!(
+                found_files, expected,
+                "deferred={deferred}: only files strictly newer than cutoff should be emitted"
+            );
+        }
 
         Ok(())
     }

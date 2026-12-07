@@ -529,6 +529,18 @@ impl InputSpecifierArgs {
             || self.all_azure_projects
     }
 
+    /// Return true when any non-local scan source has been configured.
+    pub fn has_non_local_inputs(&self) -> bool {
+        !self.git_url.is_empty()
+            || self.has_repository_discovery()
+            || !self.github_event_user.is_empty()
+            || !self.huggingface_bucket.is_empty()
+            || self.has_artifact_sources()
+            || self.s3_bucket.is_some()
+            || self.gcs_bucket.is_some()
+            || self.azure_blob.is_some()
+    }
+
     /// Return true when any scan input has been specified.
     pub fn has_any_input(&self) -> bool {
         !self.path_inputs.is_empty()
@@ -785,6 +797,18 @@ pub struct ContentFilteringArgs {
     #[arg(global = true, long = "extraction-depth", default_value_t = 2, value_parser = clap::value_parser!(usize))]
     pub extraction_depth: usize,
 
+    /// Only scan local files modified after this timestamp (requires --git-history none).
+    /// Accepts RFC 3339 / ISO 8601 timestamps (e.g. 2026-04-01T12:00:00Z, 2026-04-01)
+    /// or Unix epoch seconds (e.g. 1775044800). Naive dates and timestamps use UTC.
+    /// Checked via filesystem metadata before opening files.
+    #[arg(
+        global = true,
+        long = "modified-after",
+        value_name = "TIMESTAMP",
+        value_parser = parse_modified_after
+    )]
+    pub modified_after: Option<chrono::DateTime<chrono::Utc>>,
+
     /// If true, do NOT scan binary files
     #[arg(global = true, long = "no-binary", default_value_t = false)]
     pub no_binary: bool,
@@ -799,6 +823,11 @@ impl ContentFilteringArgs {
             Some((self.max_file_size_mb * 1024.0 * 1024.0) as u64)
         }
     }
+
+    /// Convert the `--modified-after` cutoff into a `SystemTime` for filesystem comparisons.
+    pub fn modified_after_system_time(&self) -> Option<std::time::SystemTime> {
+        self.modified_after.and_then(datetime_to_system_time)
+    }
 }
 
 fn parse_max_file_size(value: &str) -> Result<f64, String> {
@@ -807,6 +836,109 @@ fn parse_max_file_size(value: &str) -> Result<f64, String> {
         return Err("file size must be finite and nonnegative (0 = unlimited)".into());
     }
     Ok(value)
+}
+
+/// Convert a UTC `DateTime` into a `SystemTime` using checked arithmetic so
+/// out-of-range values never panic across platforms.
+pub fn datetime_to_system_time(dt: chrono::DateTime<chrono::Utc>) -> Option<std::time::SystemTime> {
+    let secs = dt.timestamp();
+    let nanos = dt.timestamp_subsec_nanos();
+    let extra_secs = i64::from(nanos / 1_000_000_000);
+    let rem_nanos = nanos % 1_000_000_000;
+    let secs = secs.checked_add(extra_secs)?;
+    if secs >= 0 {
+        std::time::SystemTime::UNIX_EPOCH
+            .checked_add(std::time::Duration::new(secs as u64, rem_nanos))
+    } else if rem_nanos == 0 {
+        std::time::SystemTime::UNIX_EPOCH
+            .checked_sub(std::time::Duration::new(secs.unsigned_abs(), 0))
+    } else {
+        let abs_secs = secs.unsigned_abs() - 1;
+        let sub_nanos = 1_000_000_000 - rem_nanos;
+        std::time::SystemTime::UNIX_EPOCH.checked_sub(std::time::Duration::new(abs_secs, sub_nanos))
+    }
+}
+
+/// Parse a `--modified-after` timestamp into UTC.
+///
+/// Supports:
+/// - RFC 3339 / ISO 8601 with timezone offset (e.g. `2026-04-01T12:00:00Z`, `2026-04-01T08:00:00-04:00`,
+///   `2026-04-01T08:00:00-0400`)
+/// - ISO 8601 date-only (`YYYY-MM-DD`, interpreted as `00:00:00Z` UTC)
+/// - ISO 8601 naive datetime (`YYYY-MM-DDTHH:MM:SS[.f]` or `YYYY-MM-DD HH:MM:SS[.f]`, interpreted as UTC)
+/// - Non-negative Unix epoch seconds (`1775044800` or `1775044800.5`)
+pub fn parse_modified_after(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("--modified-after timestamp cannot be empty".into());
+    }
+
+    let parsed = parse_modified_after_datetime(s).ok_or_else(|| {
+        format!(
+            "invalid --modified-after timestamp '{raw}': expected RFC 3339 / ISO 8601 \
+             (e.g. 2026-04-01T12:00:00Z or 2026-04-01) or Unix epoch seconds (e.g. 1775044800)"
+        )
+    })?;
+
+    if datetime_to_system_time(parsed).is_none() {
+        return Err(format!(
+            "--modified-after timestamp '{raw}' is outside the supported system time range"
+        ));
+    }
+
+    Ok(parsed)
+}
+
+fn parse_modified_after_datetime(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+
+    // Accept ISO 8601 offsets without a colon (e.g. `date +%Y-%m-%dT%H:%M:%S%z` on macOS/BSD).
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dt%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f%z"] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(s, fmt) {
+            return Some(dt.with_timezone(&chrono::Utc));
+        }
+    }
+
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return date.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc());
+    }
+
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dt%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(ndt.and_utc());
+        }
+    }
+
+    parse_unix_epoch_seconds(s)
+}
+
+fn parse_unix_epoch_seconds(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let (secs_str, frac_str) = match s.split_once('.') {
+        Some((secs, frac)) => (secs, Some(frac)),
+        None => (s, None),
+    };
+    if secs_str.is_empty() || !secs_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs: i64 = secs_str.parse().ok()?;
+    let nanos: u32 = match frac_str {
+        None => 0,
+        Some(frac) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut scaled = 0u32;
+            let mut mult = 100_000_000u32;
+            for b in frac.bytes().take(9) {
+                scaled += u32::from(b - b'0') * mult;
+                mult /= 10;
+            }
+            scaled
+        }
+    };
+    chrono::DateTime::from_timestamp(secs, nanos)
 }
 
 impl ContentFilteringArgs {
@@ -819,6 +951,74 @@ impl ContentFilteringArgs {
             None
         } else {
             Some(self.extraction_depth)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn parse_modified_after_accepts_supported_formats() {
+        let expected = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap();
+        assert_eq!(parse_modified_after("2026-04-01T12:00:00Z").unwrap(), expected);
+        assert_eq!(parse_modified_after("2026-04-01T08:00:00-04:00").unwrap(), expected);
+        assert_eq!(parse_modified_after("2026-04-01T08:00:00-0400").unwrap(), expected);
+        assert_eq!(parse_modified_after("2026-04-01 12:00:00Z").unwrap(), expected);
+        assert_eq!(parse_modified_after("2026-04-01T12:00:00").unwrap(), expected);
+        assert_eq!(parse_modified_after("2026-04-01 12:00:00").unwrap(), expected);
+        assert_eq!(parse_modified_after("  2026-04-01T12:00:00Z  ").unwrap(), expected);
+        assert_eq!(parse_modified_after(&expected.timestamp().to_string()).unwrap(), expected);
+
+        let midnight = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+        assert_eq!(parse_modified_after("2026-04-01").unwrap(), midnight);
+
+        let fractional = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap()
+            + chrono::Duration::milliseconds(500);
+        assert_eq!(parse_modified_after("2026-04-01T12:00:00.5Z").unwrap(), fractional);
+        assert_eq!(
+            parse_modified_after(&format!("{}.5", expected.timestamp())).unwrap(),
+            fractional
+        );
+        assert_eq!(
+            parse_modified_after("0").unwrap(),
+            Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn parse_modified_after_rejects_invalid_inputs() {
+        for raw in [
+            "",
+            "   ",
+            "not-a-timestamp",
+            "2026-02-30",
+            "2026/04/01",
+            "-100",
+            "1775044800.",
+            ".5",
+            "1775044800.12.34",
+            "9999999999999999999999999999",
+        ] {
+            assert!(parse_modified_after(raw).is_err(), "expected error for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn datetime_to_system_time_round_trips_post_and_pre_epoch() {
+        let post = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap()
+            + chrono::Duration::nanoseconds(123_456_789);
+        let post_st = datetime_to_system_time(post).expect("post-epoch fits SystemTime");
+        assert_eq!(chrono::DateTime::<Utc>::from(post_st), post);
+
+        // Pre-epoch values with sub-second nanos are valid on Unix/macOS/Linux; if the host
+        // platform supports pre-epoch SystemTime, verify exact round-trip conversion.
+        let pre = Utc.with_ymd_and_hms(1969, 12, 31, 23, 59, 59).unwrap()
+            + chrono::Duration::nanoseconds(250_000_000);
+        if let Some(pre_st) = datetime_to_system_time(pre) {
+            assert_eq!(chrono::DateTime::<Utc>::from(pre_st), pre);
         }
     }
 }

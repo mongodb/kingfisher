@@ -220,6 +220,7 @@ mod tests {
                 no_extract_archives: false,
                 extraction_depth: 2,
                 exclude: Vec::new(), // Exclude patterns
+                modified_after: None,
                 no_binary: true,
             },
             confidence: ConfidenceLevel::Medium,

@@ -323,6 +323,7 @@ async fn preview_rejects_invalid_patterns_and_incompatible_operations() -> Resul
         (&[".", "--enable-internal-ips-for", "["], "--enable-internal-ips-for"),
         (&[".", "--rule", "preview.missing"], "preview.missing"),
         (&[".", "--since-hours", "1", "--git-history", "none"], "--since-hours"),
+        (&[".", "--modified-after", "2026-04-01T00:00:00Z"], "--git-history none"),
         (&[".", "--endpoint", "bogus"], "--endpoint"),
         (&[".", "--validation-rps-rule", "x"], "--validation-rps-rule"),
         (&["missing/input"], "path does not exist"),
@@ -371,5 +372,25 @@ async fn preview_describes_validators_with_provider_endpoints() -> Result<()> {
         ),
         "{stdout}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_displays_normalized_modified_after_timestamp() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    write_simple_rules(root.path())?;
+    let mut command = scan(root.path());
+    command.args([
+        ".",
+        "--preview",
+        "--no-update-check",
+        "--git-history",
+        "none",
+        "--modified-after",
+        "2026-04-01T12:00:00-04:00",
+    ]);
+    let stdout = assert_success(&run(command).await?);
+    assert!(stdout.contains("Modified after"), "{stdout}");
+    assert!(stdout.contains("2026-04-01T16:00:00Z"), "{stdout}");
     Ok(())
 }

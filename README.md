@@ -184,6 +184,12 @@ kingfisher scan /path/to/code \
     --no-validate \
     --format json
 
+# Only local files modified after a timestamp (skips older files via metadata before opening)
+kingfisher scan /path/to/code \
+    --git-history none \
+    --modified-after 2026-04-01T12:00:00Z \
+    --format toon
+
 # Staged changes, archives, or office documents
 kingfisher scan . \
     --staged \

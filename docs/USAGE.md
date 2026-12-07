@@ -655,6 +655,43 @@ scope and retained safeguards.
 kingfisher scan /some/file --max-file-size 500
 ```
 
+### Scan only files modified after a timestamp (`--modified-after`)
+
+Use `--modified-after <TIMESTAMP>` with `--git-history none` to scan only local files whose
+modification time (`mtime`) is strictly after `<TIMESTAMP>`. Kingfisher checks filesystem metadata
+before opening or reading each file, avoiding unnecessary I/O and endpoint-security (EDR)
+file-open overhead on large repositories, agent worktrees, and incremental local scans.
+
+Accepted timestamp formats:
+
+- RFC 3339 / ISO 8601 with timezone offset (for example `2026-04-01T12:00:00Z`, `2026-04-01T08:00:00-04:00`, or `2026-04-01T08:00:00-0400`)
+- ISO 8601 date-only (`YYYY-MM-DD`, interpreted as `00:00:00Z` UTC) or naive datetime (`YYYY-MM-DDTHH:MM:SS`, interpreted as UTC)
+- Non-negative Unix epoch seconds (for example `1775044800` or `1775044800.5`)
+
+```bash
+# Scan only files modified after a UTC timestamp
+kingfisher scan ./repo --git-history none --modified-after 2026-04-01T12:00:00Z
+
+# Scan files modified after an ISO 8601 date (UTC midnight) or timezone-offset timestamp
+kingfisher scan ./repo --git-history none --modified-after 2026-04-01
+kingfisher scan ./repo --git-history none --modified-after 2026-04-01T08:00:00-04:00
+
+# Scan an agent worktree for files touched since task start (TOON output)
+TASK_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# ... run task ...
+kingfisher scan ./worktree --git-history none --modified-after "$TASK_START" --format toon
+
+# Filter using Unix epoch seconds, or preview the normalized UTC cutoff first
+kingfisher scan ./repo --git-history none --modified-after 1775044800
+kingfisher scan ./repo --git-history none --modified-after 1775044800 --preview
+```
+
+`--modified-after` applies only to local filesystem scans (and `--pre-commit-files`). It cannot
+be combined with Git history scanning (`--git-history full`), Git ref/diff options (`--staged`,
+`--since-commit`, `--since-hours`, `--branch`, `--branch-root`, `--branch-root-commit`), stdin
+(`-`), or remote sources. See [Scan only recently modified local files](ADVANCED.md#scan-only-recently-modified-local-files)
+for semantics and comparisons with `--since-hours`.
+
 ### Scan using a rule _family_ with one flag
 
 _(prefix matching: `--rule betterleaks.aws` loads the Betterleaks AWS family)_

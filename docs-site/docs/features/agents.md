@@ -71,6 +71,9 @@ kingfisher scan . --staged --quiet --no-update-check
 # Scan changes since a branch point (CI)
 kingfisher scan . --since-commit origin/main --format json
 
+# Scan only files modified in an agent worktree since task start (metadata-only skip for older files)
+kingfisher scan ./worktree --git-history none --modified-after "$TASK_START" --format toon
+
 # Exit codes for automated decision-making:
 # 0   = no findings
 # 200 = findings discovered

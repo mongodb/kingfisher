@@ -19,6 +19,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Add `--modified-after <TIMESTAMP>` (with `--git-history none`) to scan only local files
+  modified after a given RFC 3339/ISO 8601 timestamp or Unix epoch, checking filesystem
+  metadata before opening files ([#591](https://github.com/mongodb/kingfisher/issues/591)).
 - Add optional `max_input_bytes` per-input byte limits to Python `Scanner` and `DetectionScanner`
   (preserving unlimited defaults) with bounded file reads before loading oversized files into memory.
 

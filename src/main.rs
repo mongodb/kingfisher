@@ -900,6 +900,17 @@ async fn async_main(
                             "Launching with {} concurrent scan jobs. Use --jobs to override.",
                             &scan_args.num_jobs
                         );
+                        if scan_args.content_filtering_args.modified_after.is_some()
+                            && scan_args
+                                .input_specifier_args
+                                .path_inputs
+                                .iter()
+                                .any(is_stdin_placeholder)
+                        {
+                            anyhow::bail!(
+                                "--modified-after only applies to local filesystem files and cannot be used with stdin ('-')"
+                            );
+                        }
                         if should_stage_stdin(
                             &scan_args.input_specifier_args,
                             std::io::stdin().is_terminal(),

@@ -272,6 +272,13 @@ fn write_content_filters(out: &mut impl Write, args: &ScanArgs) -> io::Result<()
     } else {
         write_field(out, "Maximum file size", "unlimited")?;
     }
+    if let Some(modified_after) = filters.modified_after {
+        write_field(
+            out,
+            "Modified after",
+            modified_after.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        )?;
+    }
     write_field(out, "Binary files", if filters.no_binary { "excluded" } else { "included" })?;
     if filters.no_extract_archives {
         write_field(out, "Content extraction", "disabled")?;

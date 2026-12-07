@@ -1840,6 +1840,7 @@ mod tests {
                 exclude: Vec::new(),
                 no_extract_archives: false,
                 extraction_depth: 2,
+                modified_after: None,
                 no_binary: false,
             },
             confidence: ConfidenceLevel::Medium,

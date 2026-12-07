@@ -266,6 +266,7 @@ async fn check_validation_cache_and_depvars(
             no_binary: true,
             no_extract_archives: false,
             exclude: Vec::new(), // Exclude patterns
+            modified_after: None,
         },
         confidence: ConfidenceLevel::Low,
         disk_offload: spill_across_chunks,

@@ -701,6 +701,7 @@ pub(crate) fn create_minimal_scan_args() -> crate::cli::commands::scan::ScanArgs
             no_extract_archives: true,
             extraction_depth: 2,
             exclude: Vec::new(),
+            modified_after: None,
             no_binary: true,
         },
         confidence: ConfidenceLevel::Low, // Load all rules regardless of confidence
