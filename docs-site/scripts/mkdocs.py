@@ -25,6 +25,27 @@ import sys
 DOCS_SITE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = DOCS_SITE_DIR / "mkdocs.yml"
 CONFIG_SUBCOMMANDS = {"build", "gh-deploy", "serve"}
+GLOBAL_LONG_FLAGS = {"--quiet", "--verbose", "--color", "--no-color"}
+GLOBAL_SHORT_FLAGS = frozenset("qv")
+
+
+def _is_global_flag(arg: str) -> bool:
+    if arg in GLOBAL_LONG_FLAGS:
+        return True
+    return (
+        len(arg) >= 2
+        and arg[0] == "-"
+        and not arg.startswith("--")
+        and set(arg[1:]) <= GLOBAL_SHORT_FLAGS
+    )
+
+
+def _find_config_subcommand_index(args: list[str]) -> int | None:
+    for index, arg in enumerate(args):
+        if _is_global_flag(arg):
+            continue
+        return index if arg in CONFIG_SUBCOMMANDS else None
+    return None
 
 
 def _has_config_flag(args: list[str]) -> bool:
@@ -40,14 +61,15 @@ def _has_help_flag(args: list[str]) -> bool:
 
 def build_command(argv: list[str]) -> list[str]:
     args = list(argv)
+    subcommand_index = _find_config_subcommand_index(args)
     if (
-        args
-        and args[0] in CONFIG_SUBCOMMANDS
-        and not _has_config_flag(args[1:])
-        and not _has_help_flag(args[1:])
+        subcommand_index is not None
+        and not _has_config_flag(args[subcommand_index + 1 :])
+        and not _has_help_flag(args[subcommand_index + 1 :])
     ):
         # Click uses the last value for repeated options, including compact short flags.
-        args[1:1] = ["-f", str(DEFAULT_CONFIG)]
+        insert_at = subcommand_index + 1
+        args[insert_at:insert_at] = ["-f", str(DEFAULT_CONFIG)]
     # The wrapper shares the package's name; exclude the working directory from imports.
     return [sys.executable, "-I", "-m", "mkdocs", *args]
 

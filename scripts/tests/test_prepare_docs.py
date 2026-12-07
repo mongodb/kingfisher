@@ -223,10 +223,22 @@ class DocsSiteUvScriptTests(unittest.TestCase):
             docs_site_mkdocs.build_command(["serve"])[4:],
             ["serve", "-f", default_config],
         )
+        self.assertEqual(
+            docs_site_mkdocs.build_command(["--quiet", "build", "--strict"])[4:],
+            ["--quiet", "build", "-f", default_config, "--strict"],
+        )
+        self.assertEqual(
+            docs_site_mkdocs.build_command(["-qv", "--no-color", "serve"])[4:],
+            ["-qv", "--no-color", "serve", "-f", default_config],
+        )
         for args in (
             ["build", "-f", "custom.yml"],
             ["build", "--config-file=custom.yml"],
             ["build", "--help"],
+            ["--quiet", "build", "-f", "custom.yml"],
+            ["--quiet", "build", "--help"],
+            ["--quiet", "--help", "build"],
+            ["-V", "build"],
             ["--help"],
         ):
             with self.subTest(args=args):
