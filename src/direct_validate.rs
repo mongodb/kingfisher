@@ -22,7 +22,7 @@ use crate::{
     cli::{commands::validate::ValidateArgs, global::GlobalArgs},
     liquid_filters::register_all,
     provider_endpoints::{ProviderEndpointOverrides, hydrate_endpoint_globals_for_rule},
-    rule_loader::RuleLoader,
+    rule_loader::{RuleLoader, resolve_retired_rule_id},
     rules::{Validation, rule::Rule},
     template_vars::extract_template_vars,
     validation::{
@@ -105,6 +105,9 @@ pub(crate) fn find_rules_by_selector<'a>(
     }
 
     if matches.is_empty() {
+        if let Some(rule) = resolve_retired_rule_id(selector, rules) {
+            return Ok(vec![rule]);
+        }
         bail!(
             "No rule found matching '{}'. Use `kingfisher rules list` to see available rules.",
             selector
@@ -318,10 +321,7 @@ pub async fn run_direct_validation(
     let allow_internal_ips = rule_internal_ip_policy.allows(matching_rules[0]);
     // Determine if we should use lax TLS for non-HTTP validators
     // For direct validation (explicit user command), lax mode applies globally
-    let use_lax_tls = matches!(
-        global_args.tls_mode,
-        crate::cli::global::TlsMode::Off | crate::cli::global::TlsMode::Lax
-    );
+    let use_lax_tls = global_args.tls_mode != crate::cli::global::TlsMode::Strict;
 
     // Do not follow redirects while sending credentials.
     let client = build_direct_http_client(
@@ -942,10 +942,14 @@ mod tests {
         let loaded =
             RuleLoader::new().load_builtins(true).load(&create_minimal_scan_args()).unwrap();
 
-        for selector in ["betterleaks.aws-access-token", "aws-access-token"] {
+        for (selector, id) in [
+            ("betterleaks.aws-access-token", "betterleaks.aws-access-token"),
+            ("aws-access-token", "betterleaks.aws-access-token"),
+            ("veles.secrets/postmanapikey", "betterleaks.postman-api-token"),
+        ] {
             let matches = find_rules_by_selector(selector, loaded.id_to_rule()).unwrap();
             assert_eq!(matches.len(), 1);
-            assert_eq!(matches[0].id(), "betterleaks.aws-access-token");
+            assert_eq!(matches[0].id(), id);
         }
     }
 

@@ -1221,15 +1221,24 @@ mod test {
         let ids: Vec<&str> = rules.rules.keys().map(String::as_str).collect();
 
         let mut unresolved = Vec::new();
-        for (family, selectors) in crate::legacy_aliases::legacy_aliases() {
+        for (alias, selectors) in crate::legacy_aliases::legacy_aliases() {
+            let exact = alias.starts_with("veles.");
+            if exact {
+                assert_eq!(
+                    selectors.len(),
+                    1,
+                    "retired ID {alias} must have one exact replacement"
+                );
+            }
             for selector in selectors {
                 let matched = ids.iter().any(|id| {
                     *id == selector
-                        || (id.starts_with(selector.as_str())
+                        || (!exact
+                            && id.starts_with(selector.as_str())
                             && matches!(id.as_bytes().get(selector.len()), Some(b'.' | b'-')))
                 });
                 if !matched {
-                    unresolved.push(format!("{family} -> {selector}"));
+                    unresolved.push(format!("{alias} -> {selector}"));
                 }
             }
         }

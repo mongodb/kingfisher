@@ -1,7 +1,7 @@
 //! Strict, binary-safe adapters for Kingfisher's opt-in cryptographic expression helpers.
 //!
-//! Legacy Betterleaks helpers retain their existing coercions and return encodings in
-//! the parent module. Never interpolate argument values into errors here.
+//! The parent module handles legacy Betterleaks helpers and their return encodings.
+//! Never interpolate argument values into errors here.
 
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{
@@ -221,7 +221,7 @@ fn arity(args: &[Value], min: usize, max: usize) -> Result<()> {
     Ok(())
 }
 
-fn bytes(args: &[Value], index: usize) -> Result<&[u8]> {
+pub(super) fn bytes(args: &[Value], index: usize) -> Result<&[u8]> {
     match args.get(index) {
         Some(Value::Bytes(bytes)) => Ok(bytes),
         Some(Value::String(text)) => Ok(text.as_bytes()),

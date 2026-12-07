@@ -263,55 +263,31 @@ impl ValidationClients {
         // deadline. Configure its clients under that policy as well.
         NetworkLimits { no_timeouts: timeout.is_zero(), ..NetworkLimits::current() }.sync_scope(
             || {
-                let ssrf_resolver =
-                    Arc::new(kingfisher_scanner::validation::SsrfSafeResolver::new(false));
-                let strict = Client::builder()
-                    .user_agent(GLOBAL_USER_AGENT.as_str())
-                    .danger_accept_invalid_certs(false)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .dns_resolver(Arc::clone(&ssrf_resolver))
-                    .resource_timeout(timeout)
-                    .build()?;
-
-                let strict_internal = Client::builder()
-                    .user_agent(GLOBAL_USER_AGENT.as_str())
-                    .danger_accept_invalid_certs(false)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .resource_timeout(timeout)
-                    .build()?;
-
-                let lax = Client::builder()
-                    .user_agent(GLOBAL_USER_AGENT.as_str())
-                    .danger_accept_invalid_certs(true)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .dns_resolver(ssrf_resolver)
-                    .resource_timeout(timeout)
-                    .build()?;
-
-                let lax_internal = Client::builder()
-                    .user_agent(GLOBAL_USER_AGENT.as_str())
-                    .danger_accept_invalid_certs(true)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .resource_timeout(timeout)
-                    .build()?;
-
-                let credential_uri = build_credential_uri_client_with_ssrf(timeout, false, false)?;
-                let credential_uri_internal =
-                    build_credential_uri_client_with_ssrf(timeout, false, true)?;
-                let credential_uri_lax =
-                    build_credential_uri_client_with_ssrf(timeout, true, false)?;
-                let credential_uri_lax_internal =
-                    build_credential_uri_client_with_ssrf(timeout, true, true)?;
+                let build_client = |tls_mode, allow_internal_ips| {
+                    build_validation_http_client(
+                        Client::builder().user_agent(GLOBAL_USER_AGENT.as_str()),
+                        timeout,
+                        tls_mode != TlsMode::Strict,
+                        allow_internal_ips,
+                    )
+                };
+                let build_uri_client = |tls_mode, allow_internal_ips| {
+                    build_credential_uri_client_with_ssrf(
+                        timeout,
+                        tls_mode != TlsMode::Strict,
+                        allow_internal_ips,
+                    )
+                };
                 Ok(Self {
                     oauth2_tokens: Default::default(),
-                    strict,
-                    strict_internal,
-                    credential_uri,
-                    credential_uri_internal,
-                    credential_uri_lax,
-                    credential_uri_lax_internal,
-                    lax,
-                    lax_internal,
+                    strict: build_client(TlsMode::Strict, false)?,
+                    strict_internal: build_client(TlsMode::Strict, true)?,
+                    credential_uri: build_uri_client(TlsMode::Strict, false)?,
+                    credential_uri_internal: build_uri_client(TlsMode::Strict, true)?,
+                    credential_uri_lax: build_uri_client(TlsMode::Lax, false)?,
+                    credential_uri_lax_internal: build_uri_client(TlsMode::Lax, true)?,
+                    lax: build_client(TlsMode::Lax, false)?,
+                    lax_internal: build_client(TlsMode::Lax, true)?,
                     global_mode,
                     allow_internal_ips,
                     rule_internal_ip_policy: RuleInternalIpPolicy::default(),
@@ -415,11 +391,9 @@ impl ValidationClients {
     /// This is useful for non-HTTP validators (Postgres, MySQL, etc.) that need to
     /// configure their own TLS settings.
     pub fn should_use_lax(&self, rule_tls_mode: Option<kingfisher_rules::TlsMode>) -> bool {
-        match self.global_mode {
-            TlsMode::Off => true,
-            TlsMode::Lax => matches!(rule_tls_mode, Some(kingfisher_rules::TlsMode::Lax)),
-            TlsMode::Strict => false,
-        }
+        self.global_mode == TlsMode::Off
+            || (self.global_mode == TlsMode::Lax
+                && rule_tls_mode == Some(kingfisher_rules::TlsMode::Lax))
     }
 }
 
@@ -429,7 +403,16 @@ pub(crate) fn build_credential_uri_client_with_ssrf(
     use_lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<Client> {
-    let mut builder = Client::builder()
+    build_validation_http_client(Client::builder(), timeout, use_lax_tls, allow_internal_ips)
+}
+
+fn build_validation_http_client(
+    builder: reqwest::ClientBuilder,
+    timeout: Duration,
+    use_lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<Client> {
+    let mut builder = builder
         .danger_accept_invalid_certs(use_lax_tls)
         .redirect(reqwest::redirect::Policy::none())
         .resource_timeout(timeout);

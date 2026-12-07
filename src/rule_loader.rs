@@ -229,11 +229,17 @@ impl LoadedRules {
                 }
             }
 
-            // A Kingfisher 1.x selector that matched nothing is far more likely to
-            // be a stale CI config or `rules.disabled` entry than a typo, because
-            // 2.0 renamed every built-in rule. Fall back to the alias table so
-            // those keep working, and tell the operator what to migrate to.
-            if !matched_any && let Some(replacements) = kingfisher_rules::replacements_for(selector)
+            if !matched_any && let Some(rule) = resolve_retired_rule_id(selector, &self.id_to_rule)
+            {
+                matched_any = true;
+                if seen.insert(rule.id().to_owned()) {
+                    resolved.push(rule);
+                }
+            }
+
+            if !matched_any
+                && selector.starts_with(kingfisher_rules::LEGACY_RULE_PREFIX)
+                && let Some(replacements) = kingfisher_rules::replacements_for(selector)
             {
                 for replacement in replacements {
                     for (id, rule) in &self.id_to_rule {
@@ -391,8 +397,22 @@ impl LoadedRules {
     }
 }
 
-/// Warn once per selector that a Kingfisher 1.x rule ID was resolved through the
-/// alias table.
+/// Resolve an exact retired Veles ID when the original rule was not loaded.
+pub(crate) fn resolve_retired_rule_id<'a>(
+    selector: &str,
+    rules: &'a BTreeMap<String, Rule>,
+) -> Option<&'a Rule> {
+    if !selector.starts_with("veles.") {
+        return None;
+    }
+    let replacements = kingfisher_rules::replacements_for(selector)?;
+    let [id] = replacements else { return None };
+    let rule = rules.get(id)?;
+    warn_legacy_selector_once(selector, replacements);
+    Some(rule)
+}
+
+/// Warn once per selector that a retired rule ID was resolved through the alias table.
 ///
 /// Selector resolution runs for both the enabled and excluded lists, and may run
 /// more than once per scan, so the warning is deduplicated to keep it actionable
@@ -413,9 +433,8 @@ fn warn_legacy_selector_once(selector: &str, replacements: &[String]) {
     }
 
     warn!(
-        "Rule selector `{}` is a Kingfisher 1.x ID. Kingfisher 2.0 renamed the built-in \
-         catalog; resolving it as `{}` for now. Update your configuration - this fallback \
-         will be removed in a future release.",
+        "Rule selector `{}` has been retired; resolving it as `{}`. Update your configuration \
+         to use the current rule ID.",
         selector,
         replacements.join("`, `")
     );
@@ -491,6 +510,8 @@ mod tests {
             "betterleaks.aws-access-token",
             "betterleaks.aws-secret-access-key",
             "betterleaks.microsoft-teams-webhook",
+            "betterleaks.postman-api-token",
+            "betterleaks.sendgrid-api-token",
             "veles.secrets/slackappleveltoken",
             "betterleaks.slack-bot-token",
         ] {
@@ -534,6 +555,28 @@ mod tests {
             loaded.resolve_enabled_rules().unwrap().into_iter().map(Rule::id).collect();
 
         assert_eq!(ids, vec!["betterleaks.microsoft-teams-webhook"]);
+    }
+
+    #[test]
+    fn retired_veles_ids_still_select_and_exclude_their_replacements() {
+        let mut loaded = catalog_shaped_rules(Some(vec![
+            "veles.secrets/postmanapikey",
+            "veles.secrets/sendgrid",
+        ]));
+        let enabled = |loaded: &LoadedRules| {
+            loaded
+                .resolve_enabled_rules()
+                .unwrap()
+                .into_iter()
+                .map(|rule| rule.id().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            enabled(&loaded),
+            ["betterleaks.postman-api-token", "betterleaks.sendgrid-api-token"]
+        );
+        loaded.excluded_rule_ids = vec!["veles.secrets/sendgrid".into()];
+        assert_eq!(enabled(&loaded), ["betterleaks.postman-api-token"]);
     }
 
     #[test]

@@ -29,7 +29,7 @@ use crate::{
     },
     liquid_filters::register_all,
     provider_endpoints::{ProviderEndpointOverrides, hydrate_endpoint_globals_for_rule},
-    rule_loader::RuleLoader,
+    rule_loader::{RuleLoader, resolve_retired_rule_id},
     template_vars::extract_template_vars,
     validation::GLOBAL_USER_AGENT,
     validation::aws::{
@@ -263,6 +263,9 @@ fn find_rules_by_selector<'a>(
     }
 
     if matches.is_empty() {
+        if let Some(rule) = resolve_retired_rule_id(selector, rules) {
+            return Ok(vec![rule]);
+        }
         bail!(
             "No rule found matching '{}'. Use `kingfisher rules list` to see available rules.",
             selector
@@ -1486,6 +1489,17 @@ mod tests {
 
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].id(), "kingfisher.github.1");
+    }
+
+    #[test]
+    fn find_rules_resolves_exact_retired_veles_id() {
+        let id = "betterleaks.sendgrid-api-token";
+        let rules = BTreeMap::from([(id.to_owned(), make_test_rule(id, "SendGrid Token"))]);
+
+        let matched = find_rules_by_selector("veles.secrets/sendgrid", &rules).unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id(), id);
+        assert!(find_rules_by_selector("veles.secrets/sendgrid-extra", &rules).is_err());
     }
 
     #[test]

@@ -14,53 +14,30 @@ use reqwest::{Client, Url, redirect::Policy};
 use rsa::{BoxedUint, PublicKey, pkcs1::RsaPublicKeyRef, pkcs8::der::Decode};
 use serde::Deserialize;
 use sha2::{Sha256, Sha384, Sha512};
-use std::sync::{Arc, LazyLock, Once};
-
-/// Global redirect-free client with strict TLS validation and connect-time SSRF protection.
-static STRICT_CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
-        .redirect(Policy::none())
-        .danger_accept_invalid_certs(false)
-        .dns_resolver(Arc::new(SsrfSafeResolver::new(false)))
-        .build()
-        .expect("failed to build strict Client")
-});
-
-/// Global redirect-free client with strict TLS validation when internal IPs are permitted.
-static STRICT_INTERNAL_CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
-        .redirect(Policy::none())
-        .danger_accept_invalid_certs(false)
-        .build()
-        .expect("failed to build strict internal Client")
-});
-
-/// Global redirect-free client with lax TLS validation and connect-time SSRF protection.
-static LAX_CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
-        .redirect(Policy::none())
-        .danger_accept_invalid_certs(true)
-        .dns_resolver(Arc::new(SsrfSafeResolver::new(false)))
-        .build()
-        .expect("failed to build lax Client")
-});
-
-/// Global redirect-free client with lax TLS validation when internal IPs are permitted.
-static LAX_INTERNAL_CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
-        .redirect(Policy::none())
-        .danger_accept_invalid_certs(true)
-        .build()
-        .expect("failed to build lax internal Client")
-});
+use std::sync::{Arc, Once, OnceLock};
 
 fn get_client(lax_tls: bool, allow_internal_ips: bool) -> &'static Client {
-    match (lax_tls, allow_internal_ips) {
+    static STRICT_CLIENT: OnceLock<Client> = OnceLock::new();
+    static STRICT_INTERNAL_CLIENT: OnceLock<Client> = OnceLock::new();
+    static LAX_CLIENT: OnceLock<Client> = OnceLock::new();
+    static LAX_INTERNAL_CLIENT: OnceLock<Client> = OnceLock::new();
+
+    let cache = match (lax_tls, allow_internal_ips) {
         (false, false) => &STRICT_CLIENT,
         (false, true) => &STRICT_INTERNAL_CLIENT,
         (true, false) => &LAX_CLIENT,
         (true, true) => &LAX_INTERNAL_CLIENT,
-    }
+    };
+    cache.get_or_init(|| {
+        let mut builder = Client::builder()
+            .https_only(true)
+            .redirect(Policy::none())
+            .danger_accept_invalid_certs(lax_tls);
+        if !allow_internal_ips {
+            builder = builder.dns_resolver(Arc::new(SsrfSafeResolver::new(false)));
+        }
+        builder.build().expect("failed to build JWT validation client")
+    })
 }
 
 static JWT_CRYPTO_PROVIDER: Once = Once::new();

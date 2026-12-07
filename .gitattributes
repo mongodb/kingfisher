@@ -21,6 +21,7 @@
 /crates/kingfisher-*/Cargo.toml text eol=lf
 /crates/kingfisher-*/LICENSE text eol=lf
 /custom-rules/llm-providers/*.yml text eol=lf
+/custom-rules/llm-providers/PROVENANCE.md text eol=lf
 /docs-site/docs/rules/builtin-rules.md text eol=lf
 # Release legal files are byte-checked against the sealed cross-platform staging tree.
 /THIRD_PARTY_NOTICES text eol=lf

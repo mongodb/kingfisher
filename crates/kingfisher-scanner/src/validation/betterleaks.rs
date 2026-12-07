@@ -2767,19 +2767,22 @@ fn unknown_result(response: &Value, revocation: bool, allow_skipped: bool) -> Va
 fn hmac_sha1(args: &[Value]) -> Result<Vec<u8>> {
     // Alibaba STS signs requests with the legacy HMAC-SHA1 protocol and expects
     // its 160-bit output. This is compatibility authentication, not new hashing.
-    let mut mac =
-        Hmac::<Sha1>::new_from_slice(&args.first().map(Value::as_bytes).unwrap_or_default())
-            .context("HMAC-SHA1 key")?;
-    mac.update(&args.get(1).map(Value::as_bytes).unwrap_or_default());
+    let (key, message) = hmac_arguments(args)?;
+    let mut mac = Hmac::<Sha1>::new_from_slice(key).context("HMAC-SHA1 key")?;
+    mac.update(&message.as_bytes());
     Ok(mac.finalize().into_bytes().to_vec())
 }
 
 fn hmac_sha256(args: &[Value]) -> Result<Vec<u8>> {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(&args.first().map(Value::as_bytes).unwrap_or_default())
-            .context("HMAC-SHA256 key")?;
-    mac.update(&args.get(1).map(Value::as_bytes).unwrap_or_default());
+    let (key, message) = hmac_arguments(args)?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).context("HMAC-SHA256 key")?;
+    mac.update(&message.as_bytes());
     Ok(mac.finalize().into_bytes().to_vec())
+}
+
+fn hmac_arguments(args: &[Value]) -> Result<(&[u8], &Value)> {
+    let [_, message] = args else { bail!("HMAC requires a key and a message") };
+    Ok((crypto::bytes(args, 0)?, message))
 }
 
 fn query_escape(value: &str) -> String {
@@ -2825,6 +2828,14 @@ mod tests {
 
     fn program(source: &str) -> BetterleaksValidation {
         serde_json::from_value(serde_json::json!({"expression": source})).unwrap()
+    }
+
+    #[test]
+    fn hmac_does_not_default_or_coerce_a_key() {
+        for args in [vec![], vec![Value::Month(1), Value::String("message".into())]] {
+            assert!(hmac_sha1(&args).is_err());
+            assert!(hmac_sha256(&args).is_err());
+        }
     }
 
     #[tokio::test]

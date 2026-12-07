@@ -1,12 +1,12 @@
-//! Kingfisher 1.x → 2.x rule-selector aliases.
+//! Rule-selector aliases for retired Kingfisher and Veles rules.
 //!
 //! Kingfisher 2.0 replaced the hand-maintained `kingfisher.*` catalog with rules
 //! imported from Betterleaks and Veles, which renamed essentially every rule ID.
 //! Existing `--rule` flags, `rules.disabled` config entries, and CI pipelines all
 //! reference the old IDs.
 //!
-//! This module maps a legacy rule-ID *family* to the 2.x selectors covering the
-//! same provider, so those references keep working (with a deprecation warning)
+//! This module maps a legacy rule-ID *family* or an exact retired Veles ID to
+//! current selectors covering the same provider, so those references keep working
 //! instead of hard-failing.
 //!
 //! The table doubles as Kingfisher's **coverage drift guard**: every alias target
@@ -42,7 +42,7 @@ fn parse() -> Result<BTreeMap<String, Vec<String>>> {
     Ok(parsed.aliases)
 }
 
-/// The full legacy-family → 2.x-selector table.
+/// The full table of legacy families and retired Veles IDs to current selectors.
 pub fn legacy_aliases() -> &'static BTreeMap<String, Vec<String>> {
     static ALIASES: std::sync::OnceLock<BTreeMap<String, Vec<String>>> = std::sync::OnceLock::new();
     ALIASES.get_or_init(|| parse().expect("embedded legacy rule alias table must parse"))
@@ -68,10 +68,10 @@ pub fn legacy_family(selector: &str) -> Option<&str> {
     }
 }
 
-/// 2.x selectors replacing a legacy `kingfisher.*` selector, if any are known.
+/// Current selectors replacing a legacy `kingfisher.*` selector or an exact retired Veles ID.
 pub fn replacements_for(selector: &str) -> Option<&'static [String]> {
-    let family = legacy_family(selector)?;
-    legacy_aliases().get(family).map(Vec::as_slice)
+    let key = if selector.starts_with("veles.") { selector } else { legacy_family(selector)? };
+    legacy_aliases().get(key).map(Vec::as_slice)
 }
 
 #[cfg(test)]

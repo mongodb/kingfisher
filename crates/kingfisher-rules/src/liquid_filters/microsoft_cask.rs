@@ -1,7 +1,7 @@
 //! Short-form legacy CASK checksums, following Microsoft Security Utilities (MIT).
 //!
-//! Wire format: https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/LegacyCommonAnnotatedSecurityKey.cs#L38-L68
-//! Marvin32: https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/security_utilities_rust/src/microsoft_security_utilities_core/marvin.rs#L35-L97
+//! Wire format: <https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/LegacyCommonAnnotatedSecurityKey.cs#L38-L68>
+//! Marvin32: <https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/security_utilities_rust/src/microsoft_security_utilities_core/marvin.rs#L35-L97>
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use liquid_core::{

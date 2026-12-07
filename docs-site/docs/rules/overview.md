@@ -14,6 +14,9 @@ and a retirement condition; it is not a shortcut around upstream contribution.
 When Betterleaks provides equivalent detection and live validation, its detector is preferred
 and the redundant Veles detector can be retired after compatibility review. Detection-only
 overlap does not replace Veles validation or operational capabilities.
+The retired IDs `veles.secrets/postmanapikey` and `veles.secrets/sendgrid` still resolve in
+rule selectors and `rules.disabled`. Use `betterleaks.postman-api-token` and
+`betterleaks.sendgrid-api-token` in new configurations.
 
 Kingfisher embeds **620 built-in rules** in the default binary (**551 visible detectors** and
 **69 hidden component/helper rules**; **352** with live validation and **47** with direct

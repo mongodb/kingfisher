@@ -270,8 +270,9 @@ pub async fn download_pages_to_dir(
     // `webui` is relative to the same context path as the API.
     let site_url = normalize_confluence_base(&confluence_url);
     let web_base = site_url.as_str().trim_end_matches('/').to_string();
-    for page in pages {
-        let file = output_dir.join(format!("{}.json", sanitize_filename_component(&page.id)));
+    for (index, page) in pages.into_iter().enumerate() {
+        let file =
+            output_dir.join(format!("{index}-{}.json", sanitize_filename_component(&page.id)));
         tokio::fs::write(&file, serde_json::to_vec(&page)?).await?;
         let link = format!("{}{}", web_base, page.links.webui);
         paths.push((file, link));
@@ -281,6 +282,42 @@ pub async fn download_pages_to_dir(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn pages_with_colliding_sanitized_ids_keep_separate_exports() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [
+                    {"id": "page/name", "title": "First", "_links": {"webui": "/pages/first"}},
+                    {"id": "page\\name", "title": "Second", "_links": {"webui": "/pages/second"}}
+                ],
+                "_links": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let output_dir = tempfile::tempdir().unwrap();
+        let paths = with_confluence_token(super::download_pages_to_dir(
+            Url::parse(&server.uri()).unwrap(),
+            "type=page",
+            10,
+            false,
+            &output_dir.path().to_path_buf(),
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(paths.len(), 2);
+        assert_ne!(paths[0].0, paths[1].0);
+        for ((path, url), (id, webui)) in
+            paths.iter().zip([("page/name", "/pages/first"), ("page\\name", "/pages/second")])
+        {
+            assert_eq!(url, &format!("{}{webui}", server.uri()));
+            let content = tokio::fs::read(path).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&content).unwrap()["id"], id);
+        }
+    }
+
     #[tokio::test]
     async fn empty_permission_filtered_pages_do_not_hide_later_results() {
         let server = wiremock::MockServer::start().await;

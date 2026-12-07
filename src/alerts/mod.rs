@@ -305,6 +305,10 @@ fn host_matches(host: &str, suffix: &str) -> bool {
 ///   on-host webhook receivers without exposing webhooks-in-the-clear on a
 ///   network.
 pub fn validate_webhook_url(url: &str) -> Result<()> {
+    parse_webhook_url(url).map(drop)
+}
+
+fn parse_webhook_url(url: &str) -> Result<url::Url> {
     let parsed = url::Url::parse(url)
         .with_context(|| format!("invalid webhook URL `{}`", redact_for_log(url)))?;
     let scheme = parsed.scheme();
@@ -331,7 +335,7 @@ pub fn validate_webhook_url(url: &str) -> Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(parsed)
 }
 
 /// True when `host` resolves unambiguously to the local machine — i.e. the
@@ -563,8 +567,9 @@ fn matches_finding_filter(
 }
 
 async fn post(client: &Client, url: &str, payload: &serde_json::Value) -> Result<()> {
+    let destination = parse_webhook_url(url)?;
     let resp = client
-        .post(url)
+        .post(destination)
         .json(payload)
         .send()
         .await
@@ -1147,7 +1152,7 @@ mod tests {
             drop(listener);
 
             let secret = "SUPER_SECRET_WEBHOOK_TOKEN_998877";
-            let url = format!("http://127.0.0.1:{port}/services/T0/B0/{secret}?sig={secret}");
+            let url = format!("https://127.0.0.1:{port}/services/T0/B0/{secret}?sig={secret}");
             let client = build_client().unwrap();
             let err = post(&client, &url, &serde_json::json!({"ok": true})).await.unwrap_err();
             let full_chain = format!("{err:?}");
@@ -1156,6 +1161,16 @@ mod tests {
                 "webhook secret leaked in error chain: {full_chain}"
             );
             assert!(!err.to_string().contains(secret));
+        }
+
+        #[tokio::test]
+        async fn post_rejects_non_loopback_cleartext() {
+            let client = build_client().unwrap();
+            let err =
+                post(&client, "http://example.invalid/hook", &serde_json::json!({"ok": true}))
+                    .await
+                    .unwrap_err();
+            assert!(err.to_string().contains("uses cleartext"));
         }
 
         #[tokio::test]

@@ -21187,10 +21187,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Kingfisher first-party detector exceptions (Apache-2.0) =====
+===== Kingfisher first-party rules and detector exceptions (Apache-2.0) =====
 
-Source: crates/kingfisher-rules/data/kingfisher-rules.yml
-Per-rule exception reasons and upstream migration conditions are recorded in provenance.json.
+Sources: crates/kingfisher-rules/data/kingfisher-rules.yml, custom-rules/llm-providers/*.yml
+Per-rule origins, exception reasons, and upstream migration conditions are recorded in
+provenance.json and custom-rules/llm-providers/PROVENANCE.md.
 
                                  Apache License
                            Version 2.0, January 2004
