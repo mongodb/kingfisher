@@ -1084,15 +1084,20 @@ mod test {
             assert!(matches!(rule.validation, Some(Validation::Http(_))));
         }
 
-        for id in [
-            "veles.secrets/grokxaiapikey",
-            "veles.secrets/openrouter",
-            "veles.secrets/postmanapikey",
-            "veles.secrets/sendgrid",
+        for (id, replacement) in [
+            ("veles.secrets/grokxaiapikey", "betterleaks.xai-api-key"),
+            ("veles.secrets/openrouter", "betterleaks.openrouter-api-key"),
+            ("veles.secrets/postmanapikey", "betterleaks.postman-api-token"),
+            ("veles.secrets/sendgrid", "betterleaks.sendgrid-api-token"),
         ] {
             assert!(
                 !rules.rules.contains_key(id),
                 "{id} was retired in favor of live-validated Betterleaks detection"
+            );
+            assert_eq!(
+                crate::legacy_aliases::replacements_for(id).unwrap(),
+                [replacement],
+                "{id} must still resolve to its replacement"
             );
         }
 

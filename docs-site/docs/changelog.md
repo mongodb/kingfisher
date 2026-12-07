@@ -52,7 +52,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Preserve separate Confluence exports when page IDs sanitize to the same filename.
-- Keep retired Postman and SendGrid Veles rule IDs working as selectors and exclusions.
+- Keep retired Grok, OpenRouter, Postman, and SendGrid Veles IDs working as selectors and exclusions.
 - Honor `--allow-internal-ips`, `--enable-rule-internal-ips`, and `--enable-internal-ips-for`
   for HTTPS `CredentialUri` hostnames during `kingfisher validate`.
 - Compute accurate 1-based UTF-16 start/end columns for SARIF findings when line-span

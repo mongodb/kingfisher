@@ -271,6 +271,8 @@ aliases:
   upcloud: [betterleaks.upcloud]
   upstage: [betterleaks.upstage]
   valtown: [betterleaks.val-town-api-token.1]
+  veles.secrets/grokxaiapikey: [betterleaks.xai-api-key]
+  veles.secrets/openrouter: [betterleaks.openrouter-api-key]
   veles.secrets/postmanapikey: [betterleaks.postman-api-token]
   veles.secrets/sendgrid: [betterleaks.sendgrid-api-token]
   vercel: [betterleaks.vercel]
