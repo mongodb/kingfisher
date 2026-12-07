@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -215,11 +216,11 @@ class DocsSiteUvScriptTests(unittest.TestCase):
     def test_mkdocs_wrapper_injects_default_config_only_when_appropriate(self):
         default_config = str(ROOT / "docs-site/mkdocs.yml")
         self.assertEqual(
-            docs_site_mkdocs.build_command(["build", "--strict"])[3:],
+            docs_site_mkdocs.build_command(["build", "--strict"])[4:],
             ["build", "-f", default_config, "--strict"],
         )
         self.assertEqual(
-            docs_site_mkdocs.build_command(["serve"])[3:],
+            docs_site_mkdocs.build_command(["serve"])[4:],
             ["serve", "-f", default_config],
         )
         for args in (
@@ -237,6 +238,28 @@ class DocsSiteUvScriptTests(unittest.TestCase):
             with self.subTest(flag=flag):
                 cmd = docs_site_mkdocs.build_command(["build", flag])
                 self.assertEqual(cmd[-1], flag)
+
+    def test_mkdocs_wrapper_does_not_shadow_the_package(self):
+        command = docs_site_mkdocs.build_command(["--help"])
+        module_index = command.index("-m")
+        cwd = Path(docs_site_mkdocs.__file__).parent
+        # Check resolution without executing the module, which could recurse on regression.
+        result = subprocess.run(
+            [
+                *command[:module_index],
+                "-c",
+                "from importlib.util import find_spec; "
+                "from pathlib import Path; "
+                "spec = find_spec('mkdocs'); "
+                "print(bool(spec and spec.origin and Path(spec.origin).resolve() == Path('mkdocs.py').resolve()))",
+            ],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.stdout.strip(), "False")
 
 
 if __name__ == "__main__":

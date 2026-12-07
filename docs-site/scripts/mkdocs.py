@@ -48,7 +48,8 @@ def build_command(argv: list[str]) -> list[str]:
     ):
         # Click uses the last value for repeated options, including compact short flags.
         args[1:1] = ["-f", str(DEFAULT_CONFIG)]
-    return [sys.executable, "-m", "mkdocs", *args]
+    # The wrapper shares the package's name; exclude the working directory from imports.
+    return [sys.executable, "-I", "-m", "mkdocs", *args]
 
 
 def main(argv: list[str] | None = None) -> int:
