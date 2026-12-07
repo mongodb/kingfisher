@@ -332,6 +332,7 @@ struct PyDetectionPolicy {
 struct PyScanner {
     scanner: Scanner,
     detection: Option<kingfisher_scanner::context::DetectionOptions>,
+    max_input_bytes: Option<usize>,
 }
 #[pymethods]
 impl PyScanner {
@@ -353,8 +354,11 @@ impl PyScanner {
         py.detach(|| {
             control.check()?;
             let blob = match (&data, &file) {
-                (Some(data), _) => kingfisher_scanner::Blob::from_borrowed(data),
-                (_, Some(file)) => kingfisher_scanner::Blob::from_file(file)?,
+                (Some(data), _) => {
+                    self.check_input_size(data.len())?;
+                    kingfisher_scanner::Blob::from_borrowed(data)
+                }
+                (_, Some(file)) => self.read_blob_file(file)?,
                 _ => unreachable!(),
             };
             let source_path = file.as_ref().map(|file| file.to_string_lossy());
@@ -376,7 +380,8 @@ impl PyScanner {
     }
 
     #[new]
-    #[pyo3(signature = (rules, base64, dedup, redact, min_entropy, *, policy=None))]
+    #[pyo3(signature = (rules, base64, dedup, redact, min_entropy, *, policy=None, max_input_bytes=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rules: &PyRules,
         base64: bool,
@@ -384,6 +389,7 @@ impl PyScanner {
         redact: bool,
         min_entropy: Option<f32>,
         policy: Option<PyDetectionPolicy>,
+        max_input_bytes: Option<usize>,
     ) -> PyResult<Self> {
         if min_entropy.is_some_and(|v| !v.is_finite() || !(0.0..=8.0).contains(&v)) {
             return Err(PyValueError::new_err("min_entropy must be between 0 and 8"));
@@ -407,6 +413,7 @@ impl PyScanner {
                     min_entropy_override: min_entropy,
                 },
             ),
+            max_input_bytes,
         })
     }
     #[pyo3(signature = (data, *, timeout=None, cancellation=None))]
@@ -431,6 +438,7 @@ impl PyScanner {
         let control = scan_control(timeout, cancellation.map(|token| token.token.clone()))?;
         py.detach(|| {
             control.check()?;
+            self.check_input_size(data.len())?;
             let blob = kingfisher_scanner::Blob::from_borrowed(&data);
             let output = self.scanner.scan_blob_with_context_and_attributes_and_control(
                 &blob,
@@ -459,7 +467,7 @@ impl PyScanner {
         let control = scan_control(timeout, cancellation.map(|token| token.token.clone()))?;
         py.detach(|| {
             control.check()?;
-            let blob = kingfisher_scanner::Blob::from_file(&path)?;
+            let blob = self.read_blob_file(&path)?;
             self.detect(&blob, &path.to_string_lossy(), &control)
         })
         .map_err(scan_error)
@@ -476,6 +484,7 @@ impl PyScanner {
         let control = scan_control(timeout, cancellation.map(|token| token.token.clone()))?;
         py.detach(|| {
             control.check()?;
+            self.check_input_size(data.len())?;
             let blob = kingfisher_scanner::Blob::from_borrowed(&data);
             self.detect(&blob, &path, &control)
         })
@@ -487,6 +496,38 @@ impl PyScanner {
 }
 
 impl PyScanner {
+    fn check_input_size(&self, len: usize) -> anyhow::Result<()> {
+        if let Some(limit) = self.max_input_bytes
+            && len > limit
+        {
+            anyhow::bail!("input exceeds max_input_bytes ({limit} bytes)");
+        }
+        Ok(())
+    }
+
+    fn read_blob_file(
+        &self,
+        path: &std::path::Path,
+    ) -> anyhow::Result<kingfisher_scanner::Blob<'static>> {
+        let Some(limit) = self.max_input_bytes else {
+            return Ok(kingfisher_scanner::Blob::from_file(path)?);
+        };
+        use std::io::Read;
+        let file = std::fs::File::open(path)?;
+        if let Ok(meta) = file.metadata()
+            && meta.is_file()
+            && meta.len() > limit as u64
+        {
+            anyhow::bail!("input exceeds max_input_bytes ({limit} bytes)");
+        }
+        let mut data = Vec::new();
+        file.take((limit as u64).saturating_add(1)).read_to_end(&mut data)?;
+        if data.len() > limit {
+            anyhow::bail!("input exceeds max_input_bytes ({limit} bytes)");
+        }
+        Ok(kingfisher_scanner::Blob::from_bytes(data))
+    }
+
     fn detect(
         &self,
         blob: &kingfisher_scanner::Blob,

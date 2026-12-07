@@ -215,13 +215,16 @@ async fn request_rate_limit_applies_between_fallback_attempts() {
         .await;
     let rule =
         document(format!("{}/primary", server.uri()), format!("{}/secondary", server.uri()), true);
+    // A new connection can take time to reach the mock after the rate limiter grants its slot.
+    // Use an interval that leaves room for connection setup and scheduling delays.
     let output =
-        run(rule, "validate", vec!["--fallbacks".into(), "--validation-rps".into(), "10".into()])
+        run(rule, "validate", vec!["--fallbacks".into(), "--validation-rps".into(), "2".into()])
             .await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let times = times.lock().unwrap();
     assert_eq!(times.len(), 2);
-    assert!(times[1].duration_since(times[0]) >= Duration::from_millis(80));
+    let elapsed = times[1].duration_since(times[0]);
+    assert!(elapsed >= Duration::from_millis(350), "fallback requests arrived {elapsed:?} apart");
 }
 
 #[tokio::test]

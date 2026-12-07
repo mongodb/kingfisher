@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Hightouch API Key
+    id: kingfisher.hightouch-api-key
+    pattern: |
+      (?xi)
+      \b
+      hightouch
+      (?:.|[\n\r]){0,48}?
+      (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+      (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+      ["'\x60]? \]? [\t\x20]{0,16}
+      (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+      ["'\x60]?
+      (?-i:([[:alnum:]_-][[:alnum:]_+./-]{19,255}={0,2}))
+      (?: [\s"'\x60,;)\]}] | \z )
+    confidence: medium
+    min_entropy: 3.5
+    examples:
+      - 'HIGHTOUCH_API_KEY="5HxCrrM7tPQF36KjwYZ9q4Gnp2LMs9U6zW5mRkXT"'
+      - '"HIGHTOUCH_API_KEY": "H8by4LdUqN2mkE-gQ9jzaSC7Yt3v5P0nxWA84raKEj"'
+      - 'process.env["HIGHTOUCH_API_KEY"] = "H8by4LdUqN2mkE-gQ9jzaSC7Yt3v5P0nxWA84raKEj"'
+      - 'hightouch: { apiToken: "5HxCrrM7tPQF36KjwYZ9q4Gnp2LMs9U6zW5mRkXT" }'
+      - 'curl https://api.hightouch.com/api/v1/sources -H "Authorization: Bearer 5HxCrrM7tPQF36KjwYZ9q4Gnp2LMs9U6zW5mRkXT"'
+    negative_examples:
+      - 'HIGHTOUCH_API_KEY=YOUR_API_KEY_HERE'
+      - 'HIGHTOUCH_API_KEY=${HIGHTOUCH_API_KEY}'
+      - 'OTHER_API_KEY="5HxCrrM7tPQF36KjwYZ9q4Gnp2LMs9U6zW5mRkXT"'
+      - 'analytics.api_key = "H8by4LdUqN2mkE-gQ9jzaSC7Yt3v5P0nxWA84raKEj"'
+      - 'HIGHTOUCH_API_KEY_URL="https://api.hightouch.com/api/v1/sources"'
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains:
+        - your_api_key
+        - your-api-key
+        - replace_with
+        - replace-with
+    references:
+      - https://hightouch.com/playbooks/automate-hightouch-syncs-with-github-actions
+      - https://docs.hightouch.com/api-reference/sources/list-sources
+      - https://docs.hightouch.com/developer-tools/api-guide
+      - https://github.com/hightouchio/cli/blob/df1d526cac2e8f3338a183f1afd6522074adfa1d/src/commands/sources.ts#L13-L22
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.get("https://api.hightouch.com/api/v1/sources?limit=1",
+            {"Authorization": "Bearer " + finding.secret, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.data) == "array" &&
+            all(r.json.data, type(#) == "map" && type(#?.id) in ["int", "float"] && type(#?.type) == "string")
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.message == "Authentication error" && r.json?.details == "Token is invalid"
+              ? {"result": "invalid"} : validate.unknown(r)

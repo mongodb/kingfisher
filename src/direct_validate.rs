@@ -22,7 +22,7 @@ use crate::{
     cli::{commands::validate::ValidateArgs, global::GlobalArgs},
     liquid_filters::register_all,
     provider_endpoints::{ProviderEndpointOverrides, hydrate_endpoint_globals_for_rule},
-    rule_loader::RuleLoader,
+    rule_loader::{RuleLoader, resolve_retired_rule_id},
     rules::{Validation, rule::Rule},
     template_vars::extract_template_vars,
     validation::{
@@ -105,6 +105,9 @@ pub(crate) fn find_rules_by_selector<'a>(
     }
 
     if matches.is_empty() {
+        if let Some(rule) = resolve_retired_rule_id(selector, rules) {
+            return Ok(vec![rule]);
+        }
         bail!(
             "No rule found matching '{}'. Use `kingfisher rules list` to see available rules.",
             selector
@@ -315,27 +318,21 @@ pub async fn run_direct_validation(
 
     // Resolve one rule before creating clients or sending credentials
     let matching_rules = vec![find_validation_rule(&args.rule, loaded.id_to_rule())?];
+    let allow_internal_ips = rule_internal_ip_policy.allows(matching_rules[0]);
     // Determine if we should use lax TLS for non-HTTP validators
     // For direct validation (explicit user command), lax mode applies globally
-    let use_lax_tls = matches!(
-        global_args.tls_mode,
-        crate::cli::global::TlsMode::Off | crate::cli::global::TlsMode::Lax
-    );
+    let use_lax_tls = global_args.tls_mode != crate::cli::global::TlsMode::Strict;
 
     // Do not follow redirects while sending credentials.
-    let client = Client::builder()
-        .danger_accept_invalid_certs(use_lax_tls)
-        .timeout(Duration::from_secs(args.timeout))
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
-        .gzip(true)
-        .deflate(true)
-        .brotli(true)
-        .build()
-        .context("Failed to build HTTP client")?;
-    let credential_uri_client = crate::validation::build_credential_uri_client(
+    let client = build_direct_http_client(
         Duration::from_secs(args.timeout),
         use_lax_tls,
+        allow_internal_ips,
+    )?;
+    let credential_uri_client = crate::validation::build_credential_uri_client_with_ssrf(
+        Duration::from_secs(args.timeout),
+        use_lax_tls,
+        allow_internal_ips,
     )
     .context("Failed to build credential URI HTTP client")?;
 
@@ -540,7 +537,7 @@ pub async fn run_direct_validation(
                 .http_request_gate(http_gate.as_ref().map(|gate| {
                     gate as &dyn kingfisher_scanner::validation::engine::HttpRequestGate
                 }))
-                .allow_internal_ips(rule_internal_ip_policy.allows(rule))
+                .allow_internal_ips(allow_internal_ips)
                 .use_lax_tls(use_lax_tls)
                 .validate(rule, &globals)
                 .await;
@@ -704,6 +701,7 @@ pub(crate) fn create_minimal_scan_args() -> crate::cli::commands::scan::ScanArgs
             no_extract_archives: true,
             extraction_depth: 2,
             exclude: Vec::new(),
+            modified_after: None,
             no_binary: true,
         },
         confidence: ConfidenceLevel::Low, // Load all rules regardless of confidence
@@ -819,9 +817,47 @@ pub fn any_actionable(results: &[DirectValidationResult]) -> bool {
     results.iter().any(|r| r.validation_outcome.is_actionable())
 }
 
+fn build_direct_http_client(
+    timeout: Duration,
+    use_lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<Client> {
+    let mut builder = Client::builder()
+        .danger_accept_invalid_certs(use_lax_tls)
+        .timeout(timeout)
+        .user_agent(GLOBAL_USER_AGENT.as_str())
+        .redirect(reqwest::redirect::Policy::none())
+        .gzip(true)
+        .deflate(true)
+        .brotli(true);
+    if !allow_internal_ips {
+        builder = builder
+            .dns_resolver(Arc::new(kingfisher_scanner::validation::SsrfSafeResolver::new(false)));
+    }
+    builder.build().context("Failed to build HTTP client")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_http_client_enforces_connect_time_ssrf_resolver_unless_allowed() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        let url = format!("http://localhost:{}/probe", server.address().port());
+
+        let blocked = build_direct_http_client(Duration::from_secs(5), false, false).unwrap();
+        assert!(blocked.get(&url).send().await.is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let allowed = build_direct_http_client(Duration::from_secs(5), false, true).unwrap();
+        let resp = allowed.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn direct_http_credential_uri_preserves_sanitized_validator_errors() {
@@ -907,10 +943,14 @@ mod tests {
         let loaded =
             RuleLoader::new().load_builtins(true).load(&create_minimal_scan_args()).unwrap();
 
-        for selector in ["betterleaks.aws-access-token", "aws-access-token"] {
+        for (selector, id) in [
+            ("betterleaks.aws-access-token", "betterleaks.aws-access-token"),
+            ("aws-access-token", "betterleaks.aws-access-token"),
+            ("veles.secrets/postmanapikey", "betterleaks.postman-api-token"),
+        ] {
             let matches = find_rules_by_selector(selector, loaded.id_to_rule()).unwrap();
             assert_eq!(matches.len(), 1);
-            assert_eq!(matches[0].id(), "betterleaks.aws-access-token");
+            assert_eq!(matches[0].id(), id);
         }
     }
 

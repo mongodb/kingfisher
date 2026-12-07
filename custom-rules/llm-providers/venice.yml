@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Venice.ai Prefixed API Key
+    id: kingfisher.venice-api-key.prefixed
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      ((?:VENICE_(?:INFERENCE|ADMIN)_KEY_|VENICE-(?:INFERENCE|ADMIN)-KEY-)[A-Za-z0-9_-]{42})
+      (?:\z|[^A-Za-z0-9_+/=-])
+    confidence: high
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 1
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [example, placeholder]
+    examples:
+      - 'VENICE_INFERENCE_KEY_RXzeC9a9AILLM9JjRtde7AhRkrJoXVazJ4fumsSgQQ'
+      - 'Authorization: Bearer VENICE_ADMIN_KEY_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg'
+      - 'export VENICE_API_KEY="VENICE-INFERENCE-KEY-nu25V3wVT2Gl8-CG8KxMgjWbda9HNNgDzwIUXvVxFw"'
+      - 'VENICE_ADMIN_KEY="VENICE-ADMIN-KEY-rxmxDlUfVVGWBMWqwMYPKF4NqUOszdNTaNWdy-H2oA"'
+    negative_examples:
+      - 'VENICE_ADMIN_KEY_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avar'
+      - 'VENICE_ADMIN_KEY_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avargx'
+      - 'VENICE_ADMIN_KEY_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg='
+      - 'VENICE_ADMIN-KEY_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg'
+      - 'venice-admin-key-6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg'
+      - 'prefix-VENICE_ADMIN_KEY_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg'
+      - 'vapi_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg'
+    references: &venice_references
+      - https://docs.venice.ai/guides/getting-started/generating-api-key#key-format
+      - https://docs.venice.ai/guides/getting-started/managing-api-keys
+      - https://docs.venice.ai/api-reference/endpoint/api_keys/rate_limits
+      - https://github.com/veniceai/venice-cli/blob/d3ce90c5a3a727cd92c69dfffede6ad0d9e859a0/src/lib/account-api.ts#L305-L310
+      - https://github.com/veniceai/venice-cli/blob/d3ce90c5a3a727cd92c69dfffede6ad0d9e859a0/src/lib/api.ts#L278-L291
+      - https://github.com/veniceai/api-docs/blob/7e10c82563f7273ca31b3f1451d48a538846a2a8/swagger.yaml#L12288-L12401
+    validation: &venice_validation
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.get("https://api.venice.ai/api/v1/api_keys/rate_limits",
+            {"Authorization": "Bearer " + finding.secret});
+          r.status == 200 && type(r.json?.data?.accessPermitted) == "bool" &&
+            type(r.json?.data?.apiTier?.id) == "string" && type(r.json?.data?.rateLimits) == "array"
+            ? {"result": "valid"}
+            : r.status == 401 && (r.json?.error == "Authentication failed" ||
+                r.json?.code == "AUTHENTICATION_FAILED")
+              ? {"result": "invalid"} : validate.unknown(r)
+
+  - name: Venice.ai Legacy API Key
+    id: kingfisher.venice-api-key.legacy
+    pattern: |
+      (?xi)
+      \b
+      venice
+      (?:.|[\n\r]){0,48}?
+      (?:secret|private|access|api|inference|admin|key|token|auth(?:orization)?)
+      (?:.|[\n\r]){0,24}?
+      [^A-Za-z0-9_/-]
+      (?-i:([A-Za-z0-9_-]{42}))
+      (?:[^A-Za-z0-9_/-]|\z)
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      min_uppercase: 1
+      min_lowercase: 1
+    examples:
+      - 'export VENICE_API_KEY="6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg"'
+      - '{"veniceApiKey": "rxmxDlUfVVGWBMWqwMYPKF4NqUOszdNTaNWdy-H2oA"}'
+      - 'VENICE_ADMIN_KEY=nu25V3wVT2Gl8-CG8KxMgjWbda9HNNgDzwIUXvVxFw'
+      - 'curl https://api.venice.ai/api/v1/models -H "Authorization: Bearer 6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg"'
+    negative_examples:
+      - '6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg'
+      - 'OTHER_API_KEY=6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg'
+      - 'VENICE_API_KEY=6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avargX'
+      - 'VENICE_API_KEY=6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ/Zw4avarg'
+      - 'VENICE_API_KEY=VENICE_INFERENCE_KEY_RXzeC9a9AILLM9JjRtde7AhRkrJoXVazJ4fumsSgQQ'
+      - 'VENICE_API_KEY=${VENICE_API_KEY}'
+    references: *venice_references
+    validation: *venice_validation

@@ -144,6 +144,32 @@ def verify_existing(local_bytes, name, version, info):
                          f"{', '.join(changed)}. Bump its version and dependent requirements.")
 
 
+def notice_sources(name):
+    """Map archive legal paths to their checked-in source files."""
+    package = Path() if name == "kingfisher-bin" else Path("crates") / name
+    paths = ["LICENSE"]
+    if name == "kingfisher-core":
+        paths.append("data/tokei-LICENSE-MIT")
+    elif name == "kingfisher-rules":
+        paths.extend(("generated/NOTICES.txt", "data/cl100k-LICENSE.txt",
+                      "data/wordfreq-LICENSE.txt", "data/wordfreq-NOTICE.md"))
+    elif name == "kingfisher-bin":
+        paths.extend(("NOTICE", "third-party/cli/THIRD_PARTY_NOTICES",
+                      "third-party/aws-inventory/LICENSE", "third-party/aws-inventory/NOTICE",
+                      "third-party/kingfisher-vectorscan/NOTICE", "third-party/kingfisher-vectorscan/LICENSE-VECTORSCAN",
+                      "third-party/kingfisher-vectorscan/LICENSE-APACHE", "third-party/kingfisher-vectorscan/LICENSE-MIT"))
+    return {path: ROOT / package / path for path in paths}
+
+
+def verify_notices(name, files):
+    if "THIRD_PARTY_NOTICES" in files:
+        raise ValueError(f"{name} ships the workspace-wide inventory in its source archive")
+    for path, source in notice_sources(name).items():
+        expected = source.read_bytes()
+        if not expected or files.get(path) != expected:
+            raise ValueError(f"{name} has missing or modified licensing text: {path}")
+
+
 def make_plan(metadata, package_dir):
     packages = {package["name"]: package for package in metadata["packages"]}
     plan = []
@@ -155,7 +181,7 @@ def make_plan(metadata, package_dir):
         version = package["version"]
         archive = package_dir / f"{name}-{version}.crate"
         data = archive.read_bytes()
-        archive_contents(data, name, version)
+        verify_notices(name, archive_contents(data, name, version))
         info = published_version(name, version)
         if info is not None:
             verify_existing(data, name, version, info)

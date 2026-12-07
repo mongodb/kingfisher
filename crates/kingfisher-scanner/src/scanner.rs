@@ -474,8 +474,8 @@ impl Scanner {
             return Ok(Vec::new());
         }
 
-        // Create location mapping for line/column info
-        let loc_mapping = LocationMapping::new(bytes);
+        // Lazily compute location mapping only when a finding actually needs line/column info.
+        let loc_mapping: std::cell::OnceCell<LocationMapping> = std::cell::OnceCell::new();
 
         // Process matches through regex
         let mut findings: Vec<_> = path_only_rules
@@ -754,7 +754,9 @@ impl Scanner {
 
                     // Build the finding
                     let offset_span = OffsetSpan::from_range(offset_start..offset_end);
-                    let source_span = loc_mapping.get_source_span(&offset_span);
+                    let source_span = loc_mapping
+                        .get_or_init(|| LocationMapping::new(bytes))
+                        .get_source_span(&offset_span);
 
                     let secret = String::from_utf8_lossy(secret_bytes).to_string();
 
@@ -834,6 +836,11 @@ impl Scanner {
                 source_attributes,
             )?;
             findings.extend(b64_findings);
+        }
+
+        control.check()?;
+        if findings.is_empty() {
+            return Ok(Vec::new());
         }
 
         #[cfg(feature = "context")]
@@ -975,12 +982,12 @@ impl Scanner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn scan_base64_content(
+    fn scan_base64_content<'b>(
         &self,
-        blob: &Blob,
+        blob: &'b Blob<'_>,
         path: &str,
         betterleaks_path_prefiltered: bool,
-        loc_mapping: &LocationMapping,
+        loc_mapping: &std::cell::OnceCell<LocationMapping<'b>>,
         seen_matches: &mut FxHashSet<u64>,
         control: &ScanControl,
         #[cfg(feature = "context")] options: Option<&crate::context::DetectionOptions>,
@@ -1184,7 +1191,9 @@ impl Scanner {
                     }
 
                     let offset_span = OffsetSpan::from_range(item.pos_start..item.pos_end);
-                    let source_span = loc_mapping.get_source_span(&offset_span);
+                    let source_span = loc_mapping
+                        .get_or_init(|| LocationMapping::new(bytes))
+                        .get_source_span(&offset_span);
 
                     let secret = String::from_utf8_lossy(secret_bytes).to_string();
 

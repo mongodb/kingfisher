@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Nango Environment API Key
+    id: kingfisher.nango-environment-api-key
+    pattern: |
+      (?xi)
+      \b
+      nango
+      (?:.|[\n\r]){0,48}?
+      (?:secret|private|access|api[._-]?key|apikey|token|auth(?:orization)?)
+      (?:.|[\n\r]){0,24}?
+      [^[:xdigit:]-]
+      ([[:xdigit:]]{8}-[[:xdigit:]]{4}-4[[:xdigit:]]{3}-[89abAB][[:xdigit:]]{3}-[[:xdigit:]]{12})
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: medium
+    min_entropy: 3.3
+    pattern_requirements:
+      min_digits: 2
+    examples:
+      - 'NANGO_SECRET_KEY="a9c407d6-12fe-4abb-9c0d-e89134b2f6e7"'
+      - '{"nangoApiKey": "47eeb18a-91b6-4b7c-ac5f-c08a3d1e009c"}'
+      - 'NANGO_SECRET_KEY_PROD=47eeb18a-91b6-4b7c-ac5f-c08a3d1e009c'
+      - 'os.environ["NANGO_SECRET_KEY_DEV"] = "a9c407d6-12fe-4abb-9c0d-e89134b2f6e7"'
+      - 'const nango = new Nango({ secretKey: "a9c407d6-12fe-4abb-9c0d-e89134b2f6e7" });'
+      - 'curl https://api.nango.dev/connections -H "Authorization: Bearer 47eeb18a-91b6-4b7c-ac5f-c08a3d1e009c"'
+    negative_examples:
+      - '47eeb18a-91b6-4b7c-ac5f-c08a3d1e009c'
+      - 'NANGO_CONNECTION_ID="a9c407d6-12fe-4abb-9c0d-e89134b2f6e7"'
+      - 'NANGO_PUBLIC_KEY="a9c407d6-12fe-4abb-9c0d-e89134b2f6e7"'
+      - 'NANGO_SECRET_KEY="47eeb18a-91b6-5b7c-ac5f-c08a3d1e009c"'
+      - 'NANGO_API_KEY="a9c407d6-12fe-4abb-7c0d-e89134b2f6e7"'
+      - 'os.environ["SECRET_KEY"] = "a9c407d6-12fe-4abb-9c0d-e89134b2f6e7"'
+    references:
+      - https://nango.dev/docs/reference/backend/http-api/api-keys
+      - https://nango.dev/docs/reference/backend/http-api/connections/list
+      - https://nango.dev/docs/reference/functions/functions-cli#cli-authentication
+      - https://nango.dev/blog/how-to-turn-any-api-into-an-mcp-server-for-agents/
+    depends_on_rule:
+      - rule_id: kingfisher.nango-environment-api-key.api-url
+        variable: NANGO_HOST
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          api_url: NANGO_HOST
+        expression: >-
+          let origin = trim(components["api_url"]?.secret ?? "");
+          let cloud = "https://api.nango.dev";
+          let key = finding.secret;
+          origin in [cloud, cloud + "/", "\"" + cloud + "\"", "\"" + cloud + "/\"",
+            "'" + cloud + "'", "'" + cloud + "/'"] &&
+            key matches "(?i)^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$" ? (
+              let r = http.get("https://api.nango.dev/connections?limit=1&connectionId=__kingfisher_validation_probe_5b99a0ec__",
+                {"Authorization": "Bearer " + key, "Accept": "application/json"});
+              r.status == 200 && type(r.json?.connections) == "array" && len(r.json.connections) <= 1 &&
+                all(r.json.connections, type(#) == "map" && type(#.connection_id) == "string" &&
+                  type(#.provider_config_key) == "string")
+                ? {"result": "valid"}
+                : r.status == 401 && r.json?.error?.code == "unknown_account"
+                  ? {"result": "invalid"} : validate.unknown(r)
+            ) : {"result": "skipped", "reason": "Nango Cloud API origin and environment key required"}
+
+  - name: Nango API Origin
+    id: kingfisher.nango-environment-api-key.api-url
+    visible: false
+    min_entropy: 0
+    confidence: medium
+    pattern: |
+      (?xm)
+      ^[\t\x20]{0,16}(?:export[\t\x20]{1,8})?
+      NANGO_(?:HOST(?:PORT)?|API_URL)[\t\x20]{0,16}=[\t\x20]{0,16}([^\r\n]{1,256})\r?$
+    examples:
+      - 'NANGO_HOST=https://api.nango.dev'
+      - 'export NANGO_HOSTPORT="http://localhost:3003"'
+      - 'NANGO_API_URL=https://nango.internal.example'
+    negative_examples:
+      - 'OTHER_API_URL=https://api.nango.dev'
+      - 'NANGO_HOST='
+    references:
+      - https://nango.dev/docs/reference/backend/http-api/connections/list
+      - https://nango.dev/docs/reference/functions/functions-cli#cli-authentication

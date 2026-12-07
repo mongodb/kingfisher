@@ -1,8 +1,8 @@
-# Kingfisher 1.x -> 2.x rule-selector aliases.
+# Rule-selector aliases for the retired Kingfisher 1.x catalog and Veles IDs.
 #
-# Generated with assistance and hand-curated. Each key is a Kingfisher 1.x rule-ID
-# family (the `<family>` in `kingfisher.<family>.<n>`). Each value is a list of 2.x
-# selectors that cover the same provider.
+# Hand-curated. Keys are Kingfisher 1.x rule-ID families (the `<family>` in
+# `kingfisher.<family>.<n>`) or full retired Veles IDs. Each value lists the
+# current selectors that cover the same provider; Veles entries name one exact ID.
 #
 # Two jobs:
 #  1. `--rule kingfisher.<family>.<n>` and `rules.disabled` entries from 1.x configs
@@ -213,7 +213,7 @@ aliases:
   polar: [betterleaks.polar]
   polymarket: [betterleaks.polymarket]
   posthog: [betterleaks.posthog]
-  postman: [betterleaks.postman-api-token, veles.secrets/postmanapikey]
+  postman: [betterleaks.postman-api-token]
   prefect: [betterleaks.prefect]
   privateai: [betterleaks.privateai]
   proof: [betterleaks.proof]
@@ -237,7 +237,7 @@ aliases:
   scalr: [betterleaks.scalr]
   segment: [betterleaks.segment]
   sendbird: [betterleaks.sendbird]
-  sendgrid: [betterleaks.sendgrid-api-token, veles.secrets/sendgrid]
+  sendgrid: [betterleaks.sendgrid-api-token]
   sendinblue: [betterleaks.sendinblue]
   sentry: [betterleaks.sentry]
   settlemint: [betterleaks.settlemint]
@@ -271,6 +271,10 @@ aliases:
   upcloud: [betterleaks.upcloud]
   upstage: [betterleaks.upstage]
   valtown: [betterleaks.val-town-api-token.1]
+  veles.secrets/grokxaiapikey: [betterleaks.xai-api-key]
+  veles.secrets/openrouter: [betterleaks.openrouter-api-key]
+  veles.secrets/postmanapikey: [betterleaks.postman-api-token]
+  veles.secrets/sendgrid: [betterleaks.sendgrid-api-token]
   vercel: [betterleaks.vercel]
   wakatime: [betterleaks.wakatime]
   wandb: [betterleaks.weights-and-biases-api-key]

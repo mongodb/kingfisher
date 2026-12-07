@@ -1,6 +1,6 @@
 [package]
 name = "kingfisher-scanner"
-version = "4.1.0"
+version = "5.0.0"
 description = "High-level scanning API for Kingfisher secret scanner"
 edition.workspace = true
 rust-version.workspace = true
@@ -46,6 +46,7 @@ validation = [
     "validation-jwt",
     "validation-database",
     "validation-grpc",
+    "serde_json/raw_value",
     "dep:reqwest",
     "dep:tokio",
     "dep:crossbeam-skiplist",
@@ -61,6 +62,7 @@ validation = [
     "dep:sha2",
     "dep:futures",
     "dep:chrono",
+    "dep:jiff",
     "dep:url",
     "dep:percent-encoding",
     "dep:rustls",
@@ -79,7 +81,6 @@ validation = [
     "dep:aws-smithy-http-client",
     "dep:aws-smithy-runtime-api",
     "dep:aws-smithy-types",
-    "dep:byteorder",
     "dep:rand",
     "dep:pem",
     "dep:aws-lc-rs",
@@ -109,8 +110,8 @@ validation-all = ["validation"]
 
 [dependencies]
 # Internal dependencies
-kingfisher-core = { version = "2.1.0", path = "../kingfisher-core" }
-kingfisher-rules = { version = "3.3.0", path = "../kingfisher-rules", features = ["__scanner-internals"] }
+kingfisher-core = { version = "3.0.0", path = "../kingfisher-core" }
+kingfisher-rules = { version = "4.0.0", path = "../kingfisher-rules", features = ["__scanner-internals"] }
 
 # Error handling
 anyhow.workspace = true
@@ -151,25 +152,25 @@ base64.workspace = true
 tracing.workspace = true
 
 # ---- Optional Git enumeration ----
-gix = { version = "0.90", default-features = false, features = ["max-performance", "revision", "index"], optional = true }
+gix = { version = "0.91", default-features = false, features = ["max-performance", "revision", "index"], optional = true }
 
 # ---- Optional context and content dependencies ----
 cssparser = { version = "0.38.0", default-features = false, optional = true }
 tl = { version = "0.7.8", optional = true }
 memchr = { version = "2.8", optional = true }
-rusqlite = { version = "0.42", features = ["bundled", "hooks", "limits"], optional = true }
-lopdf = { version = "0.47", default-features = false, optional = true }
+rusqlite = { version = "0.43", features = ["bundled", "hooks", "limits"], optional = true }
+lopdf = { version = "0.48", default-features = false, optional = true }
 
 # ---- Optional archive dependencies ----
 bzip2-rs = { version = "0.1.2", optional = true }
-cfb = { version = "0.16", optional = true }
+cfb = { version = "0.17", optional = true }
 flate2 = { version = "1.1.11", optional = true }
 lzma-rs = { version = "0.3.0", optional = true }
 memmap2 = { version = "0.9.12", optional = true }
-tar = { version = "0.4.46", optional = true }
+tar = { version = "0.4.46", default-features = false, optional = true }
 tempfile = { version = "3.27", optional = true }
 uuid = { workspace = true, features = ["v4"], optional = true }
-zip = { version = "9.5.1", default-features = false, features = ["deflate", "deflate64", "time"], optional = true }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64"], optional = true }
 
 # ---- Optional validation dependencies ----
 
@@ -181,19 +182,20 @@ zeroize = { workspace = true, optional = true }
 
 # HTTP validation
 futures = { version = "0.3.34", optional = true }
-h2 = { version = "0.4.20", optional = true }
-bytes = { version = "1.12.1", optional = true }
+h2 = { version = "0.4.21", optional = true }
+bytes = { version = "1.12.2", optional = true }
 reqwest = { version = "0.13", default-features = false, features = [
-    "json", "gzip", "brotli", "deflate", "form", "query", "stream", "http2", "rustls", "multipart"
+    "json", "gzip", "brotli", "deflate", "form", "query", "http2", "rustls", "multipart"
 ], optional = true }
 tokio = { version = "1.54", features = ["net", "time", "sync", "io-util"], optional = true }
 liquid = { version = "0.26", optional = true }
 liquid-core = { version = "0.26", optional = true }
-quick-xml = { version = "0.42", features = ["serde", "serialize"], optional = true }
+quick-xml = { version = "0.42", features = ["serialize"], optional = true }
 md-5 = { version = "0.11", optional = true }
 sha1 = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
-chrono = { version = "0.4.45", optional = true }
+chrono = { version = "0.4.45", default-features = false, features = ["now"], optional = true }
+jiff = { version = "1.1.0", optional = true }
 hmac = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 pem = { version = "4.0.0", optional = true }
@@ -206,25 +208,24 @@ jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_
 # PSS support is unconditional in RSA 0.10.
 rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"], optional = true }
 hex = { workspace = true, optional = true }
-url = { version = "2.5.8", optional = true }
-mongodb = { version = "3.10.1", default-features = false, features = ["rustls-tls-aws-lc", "aws-auth", "compat-3-0-0", "dns-resolver"], optional = true }
+url = { version = "2.5.9", optional = true }
+mongodb = { version = "3.10.2", default-features = false, features = ["rustls-tls-aws-lc", "aws-auth", "compat-3-0-0", "dns-resolver"], optional = true }
 # Keep compression and TLS without the unused custom-row/value derive macros.
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "tls12", "aws-lc-rs"], optional = true }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"], optional = true }
 tokio-postgres-rustls = { version = "0.14.0", optional = true }
-rustls = { version = "0.23.46", optional = true }
+rustls = { version = "0.23.48", optional = true }
 rustls-native-certs = { version = "0.8.5", optional = true }
 tokio-rustls = { version = "0.26.6", optional = true }
 # AWS validation
-aws-config = { version = "1.13.2", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-config = { version = "1.13.4", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aws-credential-types = { version = "1.3.1", optional = true }
-aws-sdk-iam = { version = "1.135.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
-aws-sdk-sts = { version = "1.126.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-sdk-iam = { version = "1.141.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-sdk-sts = { version = "1.130.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aws-types = { version = "1.7.0", optional = true }
-aws-smithy-http-client = { version = "1.5.2", optional = true }
-aws-smithy-runtime-api = { version = "1.21.0", optional = true }
-aws-smithy-types = { version = "1.9.4", optional = true }
-byteorder = { version = "1.5", optional = true }
+aws-smithy-http-client = { version = "1.5.3", optional = true }
+aws-smithy-runtime-api = { version = "1.22.1", optional = true }
+aws-smithy-types = { version = "1.9.5", optional = true }
 rand = { version = "0.10", optional = true }
 
 [target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]

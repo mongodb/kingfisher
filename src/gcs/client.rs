@@ -3,12 +3,13 @@
 //! Credential discovery, signing, token reuse and refresh remain entirely with
 //! gcloud-auth; this module only adds authentication headers to storage requests.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use futures::Stream;
 use gcloud_auth::{
     credentials::CredentialsFile, project::Config, token::DefaultTokenSourceProvider,
 };
+use kingfisher_scanner::validation::limits::{NetworkLimits, ResourceConnectTimeout};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{RequestBuilder, Response, StatusCode, header::AUTHORIZATION};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -73,8 +74,14 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) fn new(config: ClientConfig) -> Self {
+        let mut builder =
+            reqwest::Client::builder().resource_connect_timeout(Duration::from_secs(30));
+        if !NetworkLimits::current().no_timeouts {
+            builder = builder.read_timeout(Duration::from_secs(60));
+        }
+        let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http: reqwest::Client::new(),
+            http,
             endpoint: format!("{}/storage/v1", config.storage_endpoint.trim_end_matches('/')),
             token_source: config.token_source_provider.map(|provider| provider.token_source()),
         }

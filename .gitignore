@@ -14,6 +14,9 @@
 !testdata/parsers/scan_findings_baseline.json
 !testdata/parsers/tree_sitter_capture_baseline.json
 !scripts/license-overrides/index.json
+!/src/access_map/aws/inventory/partitions.json
+!/crates/kingfisher-rules/src/fixtures/crypto-known-answers.json
+!/custom-rules/llm-providers/coverage-comparison.json
 *.jsonl
 *.bson
 .prettierrc
@@ -256,6 +259,10 @@ rust-project.json
 # MkDocs build output
 docs-site/site/
 docs-site/docs/viewer/
+
+# Local console database and SQLite sidecars
+/console/data/console.sqlite
+/console/data/console.sqlite-*
 
 .codegraph/
 # Created by https://www.toptal.com/developers/gitignore/api/python

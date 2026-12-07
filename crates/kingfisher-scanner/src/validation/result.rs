@@ -36,6 +36,7 @@ pub struct ValidationResult {
     pub response_body: String,
     /// Structured Betterleaks analysis. May contain secrets; omitted from Debug and serialization.
     pub analysis_data: Option<serde_json::Value>,
+    pub(crate) betterleaks_evidence: Option<super::betterleaks::BetterleaksAnalysisEvidence>,
     pub(crate) accepted_http_endpoint: Option<(usize, usize, reqwest::Url)>,
     pub(crate) accepted_http_fallback: Option<String>,
     pub(crate) input_diagnostics: Vec<super::preparation::CredentialInputDiagnostic>,
@@ -57,10 +58,18 @@ impl ValidationResult {
             http_status: None,
             response_body: String::new(),
             analysis_data: None,
+            betterleaks_evidence: None,
             accepted_http_endpoint: None,
             accepted_http_fallback: None,
             input_diagnostics: Vec::new(),
         }
+    }
+    #[cfg(feature = "__cli-internals")]
+    #[doc(hidden)]
+    pub fn take_betterleaks_evidence(
+        &mut self,
+    ) -> Option<super::betterleaks::BetterleaksAnalysisEvidence> {
+        self.betterleaks_evidence.take()
     }
     pub(crate) fn skipped(reason: ValidationReason) -> Self {
         Self { reason: Some(reason), ..Self::outcome(ValidationOutcome::Skipped) }

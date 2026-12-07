@@ -30,14 +30,17 @@ Install Kingfisher, scan a target, and inspect the results.
 === "Script (Linux/macOS)"
 
     ```bash
-    curl -sSL https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.sh | bash
+    curl -sSL \
+        https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.sh | bash
     ```
 
 === "PowerShell (Windows)"
 
     ```powershell
     Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.ps1' -OutFile install-kingfisher.ps1
+    Invoke-WebRequest `
+        -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.ps1' `
+        -OutFile install-kingfisher.ps1
     ./install-kingfisher.ps1
     ```
 
@@ -110,6 +113,7 @@ kingfisher scan /path/to/code --format json --output findings.json
 
 - [Basic Scanning](../usage/basic-scanning.md) — full scanning guide with all options
 - [Platform Integrations](../usage/integrations.md) — GitHub, GitLab, S3, Docker, Slack, and more
+- [Rules Catalog](../rules/builtin-rules.md) — browse all 620 built-in rules (551 visible detectors, 69 helpers) with confidence, live validation (352), and revocation (47) metadata
 - [Custom Rules](../rules/overview.md) — load Kingfisher YAML or Betterleaks TOML and create custom detections
 - [Blast Radius](../features/blast-radius.md) — blast radius mapping for 43 providers
 - [Report Viewer & Triager](../features/report-viewer.md) — local and hosted viewer for Kingfisher, Gitleaks, and TruffleHog JSON reports

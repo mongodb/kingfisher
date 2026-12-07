@@ -73,7 +73,7 @@ SUDO_CMD := $(shell command -v sudo 2>/dev/null)
 .PHONY: \
         default help release crates kingfisher-secret-scanner npm create-dockerignore setup-zig \
         ubuntu-x64 ubuntu-arm64 linux-x64 linux-arm64 linux linux-all \
-        darwin-arm64 darwin-x64 darwin-dev darwin darwin-all \
+        setup-darwin darwin-arm64 darwin-x64 darwin-dev darwin darwin-all \
         require-windows-host windows-x64 windows-arm64 windows-test-x64 windows-test-arm64 windows-test windows \
         all list-archives prepare-release-notices check-docker check-rust clean tests audit-deps fuzz \
         dockerfile docs-build docs-serve docs-clean notices check-notices yaml-fmt
@@ -129,11 +129,16 @@ create-dockerignore:
 	@printf '%s\n' target/ .git/ .vscode/ bin/ > .dockerignore
 
 DARWIN_FEATURES := system-alloc
+DARWIN_RELEASE_PGO ?= 0
+LINUX_RELEASE_OPT_LEVEL ?=
+RELEASE_LINKER_ICF ?= 0
+RELEASE_ICF_FLAGS := -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe
 
 prepare-release-notices:
 	@mkdir -p target/release/notices
+	@cp LICENSE target/release/notices/LICENSE
 	@cp NOTICE target/release/notices/NOTICE
-	@cp THIRD_PARTY_NOTICES target/release/notices/THIRD_PARTY_NOTICES
+	@cp third-party/cli/THIRD_PARTY_NOTICES target/release/notices/THIRD_PARTY_NOTICES
 	@cp third-party/kingfisher-vectorscan/NOTICE target/release/notices/kingfisher-vectorscan-NOTICE
 
 
@@ -244,17 +249,29 @@ ubuntu-x64 ubuntu-arm64: setup-zig prepare-release-notices   # ensures Zig & car
 
 	$(MAKE) list-archives
 
-darwin-arm64 darwin-x64: prepare-release-notices
-	@echo "Checking Rust for darwin-$(BUILD_ARCH)..."
+# Installing a missing prerequisite can otherwise upgrade installed dependents such as Rust.
+setup-darwin:
+	@echo "Checking Rust for macOS builds..."
 	@$(MAKE) check-rust || ( \
 		echo "Rust not found or out-of-date. Installing via Homebrew..." && \
-		brew install rust \
+		brew install rust && $(MAKE) check-rust \
 	)
-	@brew list cmake >/dev/null 2>&1 || brew install cmake
-	@if [ "$${VECTORSCAN_BUILD_FROM_SOURCE:-0}" = "1" ]; then brew install boost ragel; fi
-	@brew install gcc libpcap pkg-config sqlite coreutils gnu-tar
+	@set -- cmake gcc libpcap pkg-config sqlite coreutils gnu-tar; \
+	if [ "$${VECTORSCAN_BUILD_FROM_SOURCE:-0}" = "1" ]; then set -- "$$@" boost ragel; fi; \
+	for formula do \
+		if ! brew list --formula --versions "$$formula" >/dev/null 2>&1; then \
+			HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install "$$formula" || exit $$?; \
+		fi; \
+	done
+
+darwin-arm64 darwin-x64: setup-darwin prepare-release-notices
 	@rustup target add $(BUILD_TARGET)
-	cargo build --release --target $(BUILD_TARGET) --features $(DARWIN_FEATURES)
+	@if [ "$(DARWIN_RELEASE_PGO)" = "1" ]; then \
+	    rustup component add llvm-tools; \
+	    python3 scripts/build-macos-release.py --target $(BUILD_TARGET) --features $(DARWIN_FEATURES) --target-dir target; \
+	else \
+	    cargo build --locked --release --target $(BUILD_TARGET) --no-default-features --features $(DARWIN_FEATURES); \
+	fi
 	@cd target/$(BUILD_TARGET)/release && \
 		find ./$(PROJECT_NAME) -type f -not -name "*.d" -not -name "*.rlib" -exec shasum -a 256 {} \; > CHECKSUM.txt
 	@mkdir -p target/release
@@ -269,7 +286,7 @@ darwin-arm64 darwin-x64: prepare-release-notices
 	$(MAKE) list-archives
 
 darwin-dev:
-	cargo build --profile=dev --target aarch64-apple-darwin --features $(DARWIN_FEATURES)
+	cargo build --profile=dev --target aarch64-apple-darwin --no-default-features --features $(DARWIN_FEATURES)
 
 require-windows-host:
 ifeq ($(IS_WINDOWS_HOST),1)
@@ -364,7 +381,11 @@ windows-x64: require-windows-host prepare-release-notices
 	    echo "WINDOWS_ONLY_DEPS=1 set; skipping cargo build and packaging."; \
 	    exit 0; \
 	  fi; \
-	  "$$CARGO_BIN" build --release --target x86_64-pc-windows-gnu; \
+	  if [ "$(RELEASE_LINKER_ICF)" = "1" ]; then \
+	    "$$CARGO_BIN" rustc --locked --release --target x86_64-pc-windows-gnu --bin $(PROJECT_NAME) -- $(RELEASE_ICF_FLAGS); \
+	  else \
+	    "$$CARGO_BIN" build --release --target x86_64-pc-windows-gnu --locked; \
+	  fi; \
 	  mkdir -p target/release; \
 	  cp target/x86_64-pc-windows-gnu/release/$(PROJECT_NAME).exe target/release/$(PROJECT_NAME).exe; \
 	  cd target/release; \
@@ -447,7 +468,11 @@ windows-arm64: require-windows-host prepare-release-notices
 	    echo "WINDOWS_ONLY_DEPS=1 set; skipping cargo build and packaging."; \
 	    exit 0; \
 	  fi; \
-	  "$$CARGO_BIN" build --release --target aarch64-pc-windows-gnullvm; \
+	  if [ "$(RELEASE_LINKER_ICF)" = "1" ]; then \
+	    "$$CARGO_BIN" rustc --locked --release --target aarch64-pc-windows-gnullvm --bin $(PROJECT_NAME) -- $(RELEASE_ICF_FLAGS); \
+	  else \
+	    "$$CARGO_BIN" build --release --target aarch64-pc-windows-gnullvm --locked; \
+	  fi; \
 	  mkdir -p target/release; \
 	  cp target/aarch64-pc-windows-gnullvm/release/$(PROJECT_NAME).exe target/release/$(PROJECT_NAME).exe; \
 	  cd target/release; \
@@ -539,10 +564,14 @@ linux-x64 linux-arm64: check-docker create-dockerignore prepare-release-notices
 	    set -- -v "$${VECTORSCAN_PREBUILT_DIR}:/vectorscan-prebuilt:ro" \
 	      -e VECTORSCAN_PREBUILT_DIR=/vectorscan-prebuilt; \
 	  fi; \
+	  if [ -n "$(LINUX_RELEASE_OPT_LEVEL)" ]; then \
+	    set -- "$$@" -e "CARGO_PROFILE_RELEASE_OPT_LEVEL=$(LINUX_RELEASE_OPT_LEVEL)"; \
+	  fi; \
 	  docker run --pull=always --platform $(DOCKER_PLATFORM) --rm \
           "$$@" -v "$$(pwd):/src" -w /src \
           -e VECTORSCAN_BUILD_FROM_SOURCE -e CARGO_BUILD_JOBS \
           -e CARGO_INCREMENTAL -e CARGO_PROFILE_DEV_DEBUG -e CARGO_PROFILE_TEST_DEBUG \
+          -e RELEASE_LINKER_ICF=$(RELEASE_LINKER_ICF) \
           rust:1.99.0-alpine3.23 sh -eu -c '\
 		apk add --no-cache \
 		    bash \
@@ -563,8 +592,13 @@ linux-x64 linux-arm64: check-docker create-dockerignore prepare-release-notices
 		\
 		export PKG_CONFIG_ALLOW_CROSS=1 && \
 		export RUSTFLAGS="-C target-feature=+crt-static" && \
+		if [ "$$RELEASE_LINKER_ICF" = "1" ]; then \
+		    apk add --no-cache lld && \
+		    cargo rustc --locked --release --target $(BUILD_TARGET) --bin $(PROJECT_NAME) -- $(RELEASE_ICF_FLAGS); \
+		else \
+		    cargo build --locked --release --target $(BUILD_TARGET); \
+		fi && \
 		\
-		cargo build --locked --release --target $(BUILD_TARGET) && \
 		cd target/$(BUILD_TARGET)/release && \
 	    sha256sum kingfisher > CHECKSUM.txt && \
 	    cp -R /src/target/release/notices . && \
@@ -720,24 +754,18 @@ fuzz:
 
 # =============  DOCUMENTATION  =============
 
-DOCS_REQUIREMENTS := docs-site/requirements.txt
-
 docs-build:
 	@echo "📝 Preparing documentation…"
-	@uv run --with-requirements $(DOCS_REQUIREMENTS) \
-		python3 docs-site/scripts/prepare-docs.py
+	@uv run docs-site/scripts/prepare-docs.py
 	@echo "🔨 Building site…"
-	@cd docs-site && uv run --with-requirements requirements.txt \
-		mkdocs build
+	@uv run docs-site/scripts/mkdocs.py build
 	@echo "✅ Site built at docs-site/site/"
 
 docs-serve:
 	@echo "📝 Preparing documentation…"
-	@uv run --with-requirements $(DOCS_REQUIREMENTS) \
-		python3 docs-site/scripts/prepare-docs.py
+	@uv run docs-site/scripts/prepare-docs.py
 	@echo "🌐 Starting dev server at http://127.0.0.1:8000/"
-	@cd docs-site && uv run --with-requirements requirements.txt \
-		mkdocs serve
+	@uv run docs-site/scripts/mkdocs.py serve
 
 docs-clean:
 	@rm -rf docs-site/site

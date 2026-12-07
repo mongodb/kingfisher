@@ -9,6 +9,10 @@ authoritative Kingfisher documentation for each task.
 
 | Goal | Documentation |
 |---|---|
+| Choose a scanner for your workflow | [Scanner selection guide](../docs-site/docs/comparisons/index.md) |
+| Compare Kingfisher with Gitleaks | [Kingfisher vs Gitleaks](../docs-site/docs/comparisons/kingfisher-vs-gitleaks.md) |
+| Compare Kingfisher with TruffleHog | [Kingfisher vs TruffleHog](../docs-site/docs/comparisons/kingfisher-vs-trufflehog.md) |
+| Practice investigating a leaked credential | [Synthetic investigation tutorial](../docs-site/docs/blog/posts/2026-11-23-investigate-a-leaked-credential.md) |
 | Install or upgrade Kingfisher | [Installation](INSTALLATION.md) |
 | Run a first scan or understand scan output | [Usage](USAGE.md) |
 | Scan a hosted service or developer platform | [Integrations](INTEGRATIONS.md) |

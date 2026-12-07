@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Tinybird API Token
+    id: kingfisher.tinybird-api-token
+    pattern: |-
+      (?xi)
+      \b
+      (?:
+        tinybird (?:.|[\n\r]){0,64}?
+        (?:branch[._-]?)?(?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+        | tb[._-]?(?:branch[._-]?|api[._-]?)?token
+      )
+      (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+      ["'\x60]? \]? [\t\x20]{0,16}
+      (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+      ["'\x60]?
+      (?-i:(
+        (?:e30|eyJ[A-Za-z0-9_-]{4,240})\.[A-Za-z0-9_-]{24,2048}\.[A-Za-z0-9_-]{43}
+        | [A-Za-z0-9._~-]{24,256}={0,2}
+      )) (?: [\s"'\x60,;)\]}] | \z )
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_api_key, your-api-key, your_token, your-token, replace_with, replace-with]
+    examples:
+      - 'TB_TOKEN="p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'process.env["TINYBIRD_BRANCH_TOKEN"] = "p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc";'
+      - 'const client = new Tinybird({ token: "p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" });'
+      - |-
+        const client = new TinybirdClient({
+          baseUrl: "https://api.tinybird.co",
+          token: "p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc",
+        });
+      - 'curl https://api.tinybird.co/v0/tokens -H "Authorization: Bearer p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'TINYBIRD_TOKEN="e30.eyJ3b3Jrc3BhY2VfaWQiOiI2ZjNkYjcwZC05OTUxLTRhODAtOWFhYy1kZWFkYmVlZjAwMDAiLCJuYW1lIjoic3ludGhldGljLXRpbnliaXJkLWZpeHR1cmUiLCJleHAiOjE3MDAwMDAwMDAsInNjb3BlcyI6W3sidHlwZSI6IlBJUEVTOlJFQUQiLCJyZXNvdXJjZSI6ImRhaWx5X3JlcXVlc3RzIiwiZml4ZWRfcGFyYW1zIjp7Im9yZ19pZCI6InNhbXBsZSIsInJlZ2lvbiI6InRlc3QiLCJ3b3Jrc3BhY2UiOiJmaXh0dXJlIn19LHsidHlwZSI6IkRBVEFTT1VSQ0VTOlJFQUQiLCJyZXNvdXJjZSI6IndlZWtseV91c2FnZSIsImZpbHRlciI6Im9yZ2FuaXphdGlvbl9pZCA9IHNhbXBsZSJ9XX0.lu8Eg5kRHQzK9Ztc4Zj0o_og-YaOnr5j2EQuErtdRlc"'
+    negative_examples:
+      - 'OTHER_API_KEY="p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'const client = new OtherClient({ token: "p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" });'
+      - 'TB_TOKEN="your_api_key_here"'
+    references:
+      - https://www.tinybird.co/docs/forward/core-concepts/tokens
+      - https://www.tinybird.co/docs/forward/core-concepts/jwt#jwt-algorithm
+      - https://www.tinybird.co/docs/api-reference/token-api
+      - https://www.tinybird.co/docs/forward/query-data/sql-api
+      - https://www.tinybird.co/docs/forward/quickstarts/typescript-sdk
+      - https://github.com/tinybirdco/tinybird-sdk-typescript/blob/b1a12c05a13ad9c9b00c8352ae8dfa8bce80aad6/src/client/base.ts#L40-L47
+      - https://github.com/tinybirdco/tinybird-sdk-typescript/blob/b1a12c05a13ad9c9b00c8352ae8dfa8bce80aad6/src/client/preview.ts#L147-L171
+      - https://github.com/tinybirdco/tinybird-sdk-typescript/blob/b1a12c05a13ad9c9b00c8352ae8dfa8bce80aad6/src/client/preview.ts#L179-L188

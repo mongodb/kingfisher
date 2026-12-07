@@ -1,11 +1,11 @@
 ---
 title: "JavaScript and TypeScript SDK"
-description: "Explore Kingfisher's upcoming stable Node SDK (1.1.0) with native Node-API detection, validation, revocation, and VS Code workspace extensions."
+description: "Explore Kingfisher's stable Node SDK (1.1.1) with native Node-API detection, validation, revocation, and VS Code workspace extensions."
 ---
 
 # Kingfisher for JavaScript and TypeScript
 
-This guide covers the prepared stable release **1.1.0** of the
+This guide covers the prepared stable release **1.1.1** of the
 `kingfisher-secret-scanner` npm SDK.
 It exposes Kingfisher's Rust components in-process through napi-rs and Node-API.
 Install with npm and import/require `kingfisher-secret-scanner` in JavaScript. No
@@ -86,7 +86,7 @@ After publication, create an application directory and run:
 
 ```sh
 npm init -y
-npm install kingfisher-secret-scanner@1.1.0 --ignore-scripts
+npm install kingfisher-secret-scanner@1.1.1 --ignore-scripts
 ```
 
 Use `import { Scanner } from 'kingfisher-secret-scanner'` in a `.mjs` file,
@@ -567,13 +567,13 @@ All six native artifacts and seven exact tarballs verified on the supported
 runtime matrix are required for publication.
 
 After locked native dependency changes, use `make notices` from the repository
-root to regenerate the exact third-party crate/version union across all workspace
-members, features and targets, including normal/build dependencies and proc macros.
-It excludes dev-only/first-party crates, removes stale Cargo entries and preserves
-independent non-Cargo notices. Use pinned `cargo-bundle-licenses` **4.2.0** and
-fetched Cargo dependencies. Run `npm run check:notices` from `javascript/` (or root
-`make check-notices`) for a read-only check; missing, stale or incomplete license
-texts fail closed. See the
+root to regenerate the workspace inventory and the Node SDK's platform notice
+bundle. The Node bundle covers normal and build dependencies, proc macros, and
+bundled materials for all six native targets. Each platform package ships this
+bundle as `THIRD_PARTY_NOTICES`. The JavaScript facade ships the project license
+and notice. Use pinned `cargo-bundle-licenses` **4.2.0** and fetched Cargo
+dependencies. Run `npm run check:notices` from `javascript/` or `make check-notices`
+from the root to verify the license texts. See the
 [contributor notices workflow](https://github.com/mongodb/kingfisher/blob/main/CONTRIBUTING.md#third-party-license-notices).
 
 ## Publish with npm trusted publishing

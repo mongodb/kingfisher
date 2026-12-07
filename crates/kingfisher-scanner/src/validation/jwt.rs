@@ -1,4 +1,6 @@
-use super::http_validation::{SsrfBlockedError, check_url_resolvable};
+use super::http_validation::{
+    SsrfBlockedError, SsrfSafeResolver, check_url_resolvable, error_contains_ssrf_block,
+};
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
@@ -12,28 +14,30 @@ use reqwest::{Client, Url, redirect::Policy};
 use rsa::{BoxedUint, PublicKey, pkcs1::RsaPublicKeyRef, pkcs8::der::Decode};
 use serde::Deserialize;
 use sha2::{Sha256, Sha384, Sha512};
-use std::sync::{LazyLock, Once};
+use std::sync::{Arc, Once, OnceLock};
 
-/// Global redirect-free client with strict TLS validation.
-static STRICT_CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
-        .redirect(Policy::none())
-        .danger_accept_invalid_certs(false)
-        .build()
-        .expect("failed to build strict Client")
-});
+fn get_client(lax_tls: bool, allow_internal_ips: bool) -> &'static Client {
+    static STRICT_CLIENT: OnceLock<Client> = OnceLock::new();
+    static STRICT_INTERNAL_CLIENT: OnceLock<Client> = OnceLock::new();
+    static LAX_CLIENT: OnceLock<Client> = OnceLock::new();
+    static LAX_INTERNAL_CLIENT: OnceLock<Client> = OnceLock::new();
 
-/// Global redirect-free client with lax TLS validation (accepts any cert).
-static LAX_CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
-        .redirect(Policy::none())
-        .danger_accept_invalid_certs(true)
-        .build()
-        .expect("failed to build lax Client")
-});
-
-fn get_client(lax_tls: bool) -> &'static Client {
-    if lax_tls { &LAX_CLIENT } else { &STRICT_CLIENT }
+    let cache = match (lax_tls, allow_internal_ips) {
+        (false, false) => &STRICT_CLIENT,
+        (false, true) => &STRICT_INTERNAL_CLIENT,
+        (true, false) => &LAX_CLIENT,
+        (true, true) => &LAX_INTERNAL_CLIENT,
+    };
+    cache.get_or_init(|| {
+        let mut builder = Client::builder()
+            .https_only(true)
+            .redirect(Policy::none())
+            .danger_accept_invalid_certs(lax_tls);
+        if !allow_internal_ips {
+            builder = builder.dns_resolver(Arc::new(SsrfSafeResolver::new(false)));
+        }
+        builder.build().expect("failed to build JWT validation client")
+    })
 }
 
 static JWT_CRYPTO_PROVIDER: Once = Once::new();
@@ -91,7 +95,7 @@ pub async fn validate_jwt_with(
 ) -> Result<(bool, String)> {
     ensure_crypto_provider();
 
-    let client = get_client(lax_tls);
+    let client = get_client(lax_tls, allow_internal_ips);
     let claims: Claims = {
         let payload_b64 = token.split('.').nth(1).ok_or_else(|| anyhow!("invalid JWT format"))?;
         let payload_json = URL_SAFE_NO_PAD
@@ -175,11 +179,13 @@ pub async fn validate_jwt_with(
     let issuer_url = normalize_issuer_url(&issuer)?;
     let config_url =
         format!("{}/.well-known/openid-configuration", issuer_url.as_str().trim_end_matches('/'));
-    let cfg_resp = client
-        .get(&config_url)
-        .send()
-        .await
-        .map_err(|e| anyhow!("issuer discovery failed: {e}"))?;
+    let cfg_resp = match client.get(&config_url).send().await {
+        Ok(resp) => resp,
+        Err(e) if error_contains_ssrf_block(&e) => {
+            return Ok((false, "issuer resolves to non-public or reserved IP".to_string()));
+        }
+        Err(e) => return Err(anyhow!("issuer discovery failed: {e}")),
+    };
 
     if !cfg_resp.status().is_success() {
         return Ok((false, format!("issuer discovery failed: {}", cfg_resp.status())));
@@ -214,7 +220,13 @@ pub async fn validate_jwt_with(
         return Err(anyhow!("jwks uri unresolvable: {e}"));
     }
 
-    let jwks_resp = client.get(url).send().await.map_err(|e| anyhow!("jwks fetch failed: {e}"))?;
+    let jwks_resp = match client.get(url).send().await {
+        Ok(resp) => resp,
+        Err(e) if error_contains_ssrf_block(&e) => {
+            return Ok((false, "jwks_uri resolves to non-public or reserved IP".to_string()));
+        }
+        Err(e) => return Err(anyhow!("jwks fetch failed: {e}")),
+    };
     if !jwks_resp.status().is_success() {
         return Ok((false, format!("jwks fetch failed: {}", jwks_resp.status())));
     }

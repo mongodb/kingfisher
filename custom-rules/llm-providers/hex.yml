@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Hex Personal or Workspace API Token
+    id: kingfisher.hex-api-token
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (hxt[pw]_[0-9a-f]{96})
+      (?:[^A-Za-z0-9_.-]|\z)
+    confidence: high
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+    examples:
+      - 'hxtp_e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057'
+      - 'HEX_API_TOKEN=hxtw_cf3147ba658923d0cf3147ba658923d0cf3147ba658923d0cf3147ba658923d0cf3147ba658923d0cf3147ba658923d0'
+    negative_examples:
+      - 'example_hxtp_e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057'
+      - 'prefix-hxtp_e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057'
+      - 'hxtp_e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057_incorrect'
+    references:
+      - https://learn.hex.tech/docs/api-integrations/api/overview
+      - https://learn.hex.tech/docs/api-integrations/api/reference
+      - https://github.com/hex-inc/airflow-provider-hex/blob/e2c48b1afd2cfd2c126abd978667763f47221669/airflow_provider_hex/hooks/hex.py#L42-L51
+      - https://github.com/hex-inc/airflow-provider-hex/blob/e2c48b1afd2cfd2c126abd978667763f47221669/airflow_provider_hex/hooks/hex.py#L73-L86
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.get("https://app.hex.tech/api/v1/projects?limit=1", {"Authorization": "Bearer " + finding.secret});
+          r.status == 200 && type(r.json?.values) == "array" && type(r.json?.pagination) == "map"
+            ? {"result": "valid"}
+            : r.status == 401 && trim(r.body) == "Unauthorized"
+              ? {"result": "invalid"} : validate.unknown(r)

@@ -55,6 +55,8 @@ RUN apk add --no-cache ca-certificates curl openssh-client tar \
     && install -d -o app -g app /app /var/lib/kingfisher
 
 COPY --from=builder /out/kingfisher /usr/local/bin/kingfisher
+COPY --chmod=0644 LICENSE NOTICE third-party/cli/THIRD_PARTY_NOTICES /usr/share/doc/kingfisher/
+COPY --chmod=0644 third-party/kingfisher-vectorscan/NOTICE /usr/share/doc/kingfisher/kingfisher-vectorscan-NOTICE
 
 WORKDIR /app
 USER 10001:10001

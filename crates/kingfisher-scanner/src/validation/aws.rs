@@ -36,7 +36,6 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::config_bag::ConfigBag;
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use aws_types::region::Region;
-use byteorder::{BigEndian, ByteOrder};
 use http::{
     StatusCode,
     header::{HeaderValue, USER_AGENT},
@@ -1409,7 +1408,7 @@ pub fn aws_key_to_account_number(aws_key_id: &str) -> Result<String, Box<dyn std
     data[2..8].copy_from_slice(&decoded[0..6]);
 
     // Interpret data as a big-endian u64
-    let z = BigEndian::read_u64(&data);
+    let z = u64::from_be_bytes(data);
 
     // Define the mask
     const MASK: u64 = 0x7FFFFFFFFF80;

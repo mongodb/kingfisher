@@ -505,6 +505,7 @@ pub(super) fn scan_preflight(
         args.check_pre_commit_options()?;
     }
     args.content_filtering_args.path_selection.check()?;
+    validate_modified_after(args)?;
     validate_history_scope(args)?;
     let exclude_globset = crate::build_exclude_globset(&args.content_filtering_args.exclude)?;
     let skip_regexes = args
@@ -532,6 +533,38 @@ pub(super) fn scan_preflight(
         validation_rate_limiter,
         provider_endpoints,
     })
+}
+
+fn validate_modified_after(args: &scan::ScanArgs) -> Result<()> {
+    if args.content_filtering_args.modified_after.is_none() {
+        return Ok(());
+    }
+    let input = &args.input_specifier_args;
+    if input.has_non_local_inputs() {
+        bail!("--modified-after only applies to local filesystem scans");
+    }
+    if input.path_inputs.iter().any(|path| path.as_os_str() == "-") {
+        bail!(
+            "--modified-after only applies to local filesystem files and cannot be used with stdin ('-')"
+        );
+    }
+    if input.staged
+        || input.since_commit.is_some()
+        || input.since_hours.is_some()
+        || input.branch.is_some()
+        || input.branch_root
+        || input.branch_root_commit.is_some()
+    {
+        bail!(
+            "--modified-after only applies to local filesystem files and cannot be combined with Git ref or diff options"
+        );
+    }
+    if input.git_history != crate::cli::commands::github::GitHistoryMode::None {
+        bail!(
+            "--modified-after only applies to local filesystem files and requires --git-history none"
+        );
+    }
+    Ok(())
 }
 
 fn validate_history_scope(args: &scan::ScanArgs) -> Result<()> {
@@ -1750,19 +1783,20 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_timeout_opt_out_waits_for_late_network_response() {
+        use http::{Response, header};
+        use http_body_util::Full;
         use kingfisher_scanner::validation::limits::ResourceTimeout;
         use std::time::Duration;
 
-        let app = axum::Router::new().route(
-            "/",
-            axum::routing::get(|| async {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                "complete"
-            }),
-        );
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let server = crate::http_test_fixture::serve(listener, |_| async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(Full::new("complete".into()))
+                .unwrap()
+        });
         for no_limits in [false, true] {
             let request = super::scan_network_limits(no_limits, true).scope(async {
                 reqwest::Client::builder()
@@ -1847,5 +1881,103 @@ mod tests {
 
         let snapshot = super::audit_snapshot_for_root(&args, &root, None, false).unwrap();
         assert!(snapshot.clone_mode.is_none());
+    }
+
+    fn parse_scan_args(argv: &[&str]) -> crate::cli::commands::scan::ScanArgs {
+        let command_line = crate::cli::CommandLineArgs::try_parse_from(argv).unwrap();
+        match command_line.command {
+            crate::cli::global::Command::Scan(command) => match command.into_operation().unwrap() {
+                crate::cli::commands::scan::ScanOperation::Scan(args) => args,
+                crate::cli::commands::scan::ScanOperation::ListRepositories(_) => {
+                    panic!("expected scan operation")
+                }
+            },
+            _ => panic!("expected scan command"),
+        }
+    }
+
+    #[test]
+    fn validate_modified_after_enforces_local_no_history_scope() {
+        let ok = parse_scan_args(&[
+            "kingfisher",
+            "scan",
+            ".",
+            "--git-history",
+            "none",
+            "--modified-after",
+            "2026-04-01T00:00:00Z",
+        ]);
+        assert!(super::validate_modified_after(&ok).is_ok());
+
+        // Requires --git-history none
+        let full_history = parse_scan_args(&[
+            "kingfisher",
+            "scan",
+            ".",
+            "--modified-after",
+            "2026-04-01T00:00:00Z",
+        ]);
+        let err = super::validate_modified_after(&full_history).unwrap_err();
+        assert!(err.to_string().contains("--git-history none"), "{err}");
+
+        // Rejects stdin
+        let stdin = parse_scan_args(&[
+            "kingfisher",
+            "scan",
+            "-",
+            "--git-history",
+            "none",
+            "--modified-after",
+            "2026-04-01T00:00:00Z",
+        ]);
+        let err = super::validate_modified_after(&stdin).unwrap_err();
+        assert!(err.to_string().contains("stdin"), "{err}");
+
+        // Rejects Git diff / ref options
+        for extra in [
+            &["--staged"][..],
+            &["--since-commit", "HEAD~1"][..],
+            &["--since-hours", "2"][..],
+            &["--branch", "main"][..],
+            &["--branch", "main", "--branch-root"][..],
+            &["--branch", "main", "--branch-root-commit", "HEAD~1"][..],
+        ] {
+            let mut argv = vec![
+                "kingfisher",
+                "scan",
+                ".",
+                "--git-history",
+                "none",
+                "--modified-after",
+                "2026-04-01T00:00:00Z",
+            ];
+            argv.extend_from_slice(extra);
+            let args = parse_scan_args(&argv);
+            let err = super::validate_modified_after(&args).unwrap_err();
+            assert!(err.to_string().contains("Git ref or diff options"), "extra={extra:?}: {err}");
+        }
+
+        // Rejects non-local inputs
+        for non_local in [
+            &["--git-url", "https://example.com/org/repo.git"][..],
+            &["--s3-bucket", "my-bucket"][..],
+            &["--github-user", "octocat"][..],
+        ] {
+            let mut argv = vec![
+                "kingfisher",
+                "scan",
+                "--git-history",
+                "none",
+                "--modified-after",
+                "2026-04-01T00:00:00Z",
+            ];
+            argv.extend_from_slice(non_local);
+            let args = parse_scan_args(&argv);
+            let err = super::validate_modified_after(&args).unwrap_err();
+            assert!(
+                err.to_string().contains("local filesystem scans"),
+                "non_local={non_local:?}: {err}"
+            );
+        }
     }
 }

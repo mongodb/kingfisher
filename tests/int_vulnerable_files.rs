@@ -163,6 +163,7 @@ impl TestContext {
                 no_binary: true,
                 no_extract_archives: false,
                 exclude: Vec::new(), // Exclude patterns
+                modified_after: None,
             },
             confidence: ConfidenceLevel::Low,
             disk_offload: false,
@@ -349,6 +350,7 @@ impl TestContext {
                 no_binary: true,
                 no_extract_archives: false,
                 exclude: Vec::new(), // Exclude patterns
+                modified_after: None,
             },
             confidence: ConfidenceLevel::Low,
             disk_offload: false,

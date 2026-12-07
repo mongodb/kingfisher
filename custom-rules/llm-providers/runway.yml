@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Runway API Key
+    id: kingfisher.runway-api-key
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (key_[0-9a-f]{128})
+      (?:[^A-Za-z0-9_-]|\z)
+    min_entropy: 3.4
+    confidence: high
+    pattern_requirements:
+      min_digits: 2
+    examples:
+      - RUNWAYML_API_SECRET=key_f3e3893749f2da59142327b8f447bbd1be6173d230567d088a5887a69b8e85189af79b636941f9584681842386b4f2ab67c4d720a03a88c89dd9365bf1c2a990
+    negative_examples:
+      - RUNWAYML_API_SECRET=your_api_key_here
+      - key_f3e3893749f2da59142327b8f447bbd1be6173d230567d088a5887a69b8e85189af79b636941f9584681842386b4f2ab67c4d720a03a88c89dd9365bf1c2a99
+      - key_f3e3893749f2da59142327b8f447bbd1be6173d230567d088a5887a69b8e85189af79b636941f9584681842386b4f2ab67c4d720a03a88c89dd9365bf1c2a990a
+      - prefix-key_f3e3893749f2da59142327b8f447bbd1be6173d230567d088a5887a69b8e85189af79b636941f9584681842386b4f2ab67c4d720a03a88c89dd9365bf1c2a990
+      - key_f3e3893749f2da59142327b8f447bbd1be6173d230567d088a5887a69b8e85189af79b636941f9584681842386b4f2ab67c4d720a03a88c89dd9365bf1c2a990-suffix
+    references:
+      - https://docs.dev.runwayml.com/errors/troubleshooting/#youre-receiving-a-401-unauthorized-response
+      - https://docs.dev.runwayml.com/api/
+      - https://github.com/runwayml/sdk-python/blob/aa4befe9d2e0106719b0b0d9fd8f03152584d437/src/runwayml/resources/organization/organization.py#L60-L80
+      - https://github.com/runwayml/sdk-python/blob/aa4befe9d2e0106719b0b0d9fd8f03152584d437/src/runwayml/_client.py#L393-L406
+    validation:
+      type: Http
+      content:
+        request:
+          method: GET
+          url: https://api.dev.runwayml.com/v1/organization
+          headers:
+            Authorization: 'Bearer {{ TOKEN }}'
+            X-Runway-Version: '2024-11-06'
+          response_matcher:
+            - type: StatusMatch
+              status: [200]
+            - type: HeaderMatch
+              header: content-type
+              expected: [application/json]
+            - type: JsonValid
+            - type: WordMatch
+              words: ['"tier"', '"creditBalance"']
+              match_all_words: true

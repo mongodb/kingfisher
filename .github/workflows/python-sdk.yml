@@ -218,6 +218,8 @@ jobs:
           PY
           # Bundle GNU/LLVM runtime DLLs; do not rely on MSYS2 at installation.
           uv run --no-project --with delvewheel delvewheel repair --add-path "$(cygpath -w "$MINGW_PREFIX/bin")" --wheel-dir dist-python unrepaired/*.whl
+      - name: Verify wheel attribution
+        run: python python/check_artifact_notices.py wheel dist-python
       - name: Install wheel into an isolated environment
         shell: bash
         run: |
@@ -346,6 +348,8 @@ jobs:
           cargo test --locked -p kingfisher-scanner --features context --test context
       - name: Build source distribution
         run: uv run --no-project --with maturin==1.16.0 maturin sdist --out dist-python
+      - name: Verify source distribution attribution
+        run: python3 python/check_artifact_notices.py sdist dist-python
       - name: Build and test from sdist with oldest Python
         shell: bash
         run: |

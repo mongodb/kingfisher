@@ -5,10 +5,10 @@ For native JavaScript/TypeScript and VS Code embedding, see the [Node SDK](JAVAS
 
 [← Back to README](../README.md)
 
-The prepared library releases are **kingfisher-core 2.1.0**,
-**kingfisher-rules 3.3.0**, and **kingfisher-scanner 4.1.0**.
+The prepared library releases are **kingfisher-core 3.0.0**,
+**kingfisher-rules 4.0.0**, and **kingfisher-scanner 5.0.0**.
 They require Rust **1.99** or newer and are versioned independently of the
-`kingfisher-bin` CLI, currently **2.20.0**. See [publishing](PUBLISHING.md) and the
+`kingfisher-bin` CLI, currently **2.21.0**. See [publishing](PUBLISHING.md) and the
 [dependency modernization migration](#dependency-modernization-migration).
 
 ## Crate Overview
@@ -76,7 +76,7 @@ Add the scanner crate to your application's `Cargo.toml`:
 
 ```toml
 [dependencies]
-kingfisher-scanner = "4.1.0"
+kingfisher-scanner = "5.0.0"
 anyhow = "1"
 ```
 
@@ -133,12 +133,12 @@ additional validator features your project needs.
 To install the CLI from crates.io:
 
 ```sh
-cargo install --locked kingfisher-bin --version 2.20.0
+cargo install --locked kingfisher-bin --version 2.21.0
 kingfisher scan path/to/project --no-validate --format json --no-update-check
 ```
 
 For the `kingfisher-bin` library example in your own application, use
-`kingfisher = { package = "kingfisher-bin", version = "2.20.0" }` and `anyhow = "1"`.
+`kingfisher = { package = "kingfisher-bin", version = "2.21.0" }` and `anyhow = "1"`.
 The focused library examples use the crate versions listed above;
 `kingfisher-rules` and `kingfisher-scanner` examples also use `anyhow = "1"`.
 
@@ -147,17 +147,17 @@ The focused library examples use the crate versions listed above;
 Start with a complete example above and copy it into `src/main.rs` in a small Rust
 application. These are public-API consumers; no CLI process or private Kingfisher
 module is required. Choose dependencies from this table in addition to
-`kingfisher-scanner = "4.1.0"` and `anyhow = "1"`:
+`kingfisher-scanner = "5.0.0"` and `anyhow = "1"`:
 
 | Recipe | Additional dependencies / features |
 | ------ | ---------------------------------- |
 | `scan_content` | None |
 | `detection_policy` | Scanner feature `context` |
-| `inspect_rules` | `serde_json = "1"`; `kingfisher-rules = "3.3.0"` for loading custom YAML/TOML |
+| `inspect_rules` | `serde_json = "1"`; `kingfisher-rules = "4.0.0"` for loading custom YAML/TOML |
 | `scan_files` | `serde_json = "1"` |
-| `scan_custom_rules` | `kingfisher-rules = "3.3.0"` |
+| `scan_custom_rules` | `kingfisher-rules = "4.0.0"` |
 | `scan_async` | `tokio = { version = "1.53", features = ["macros", "rt", "sync"] }` |
-| `local_validation` | Scanner feature `validation`; `kingfisher-rules = "3.3.0"` |
+| `local_validation` | Scanner feature `validation`; `kingfisher-rules = "4.0.0"` |
 | `http_validation` | Complete manifest below; also copy `fixtures/acme-http.yml` and `support/mod.rs` into `src/fixtures/` and `src/support/` |
 | `validate_file` | Scanner feature `validation`; `serde_json = "1"`; `tokio = { version = "1.53", features = ["macros", "rt"] }` |
 | `git_inputs` | Scanner feature `git` |
@@ -174,10 +174,26 @@ for offline catalog discovery or an exact rule's complete loaded definition.
 It requires no `validation` feature:
 
 ```sh
-cargo run --locked -p kingfisher-scanner --example inspect_rules -- --with-validation --with-revocation
+cargo run --locked \
+  -p kingfisher-scanner \
+  --example inspect_rules \
+  -- \
+  --with-validation \
+  --with-revocation
 cargo run --locked -p kingfisher-scanner --example inspect_rules -- betterleaks.aws-access-token
-cargo run --locked -p kingfisher-scanner --example inspect_rules -- betterleaks.aws-access-token --field pattern --field validation --field revocation
-cargo run --locked -p kingfisher-scanner --example inspect_rules -- --rules-path company.yml --no-builtins
+cargo run --locked \
+  -p kingfisher-scanner \
+  --example inspect_rules \
+  -- betterleaks.aws-access-token \
+  --field pattern \
+  --field validation \
+  --field revocation
+cargo run --locked \
+  -p kingfisher-scanner \
+  --example inspect_rules \
+  -- \
+  --rules-path company.yml \
+  --no-builtins
 ```
 
 The example loads all confidence levels and lists ID, name, visibility and
@@ -333,8 +349,8 @@ rust-version = "1.99"
 
 [dependencies]
 anyhow = "1"
-kingfisher-scanner = { version = "4.1.0", features = ["validation"] }
-kingfisher-rules = "3.3.0"
+kingfisher-scanner = { version = "5.0.0", features = ["validation"] }
+kingfisher-rules = "4.0.0"
 serde_json = "1"
 tokio = { version = "1.53", features = ["macros", "rt", "net", "io-util", "time"] }
 ```
@@ -408,7 +424,11 @@ The [runnable example](../crates/kingfisher-scanner/examples/oauth2_validation.r
 loads your custom rule and scans a local file before validating its findings:
 
 ```bash
-cargo run -p kingfisher-scanner --features validation --example oauth2_validation -- company-rules.yml input.txt
+cargo run \
+  -p kingfisher-scanner \
+  --features validation \
+  --example oauth2_validation \
+  -- company-rules.yml input.txt
 ```
 
 For `ValidationEngine`, reuse the engine or pass a cloned
@@ -553,7 +573,7 @@ Compile once and share the database. Preserve catalog metadata with
 `RulesDatabase::from_rule_collection`; converting the loaded collection into a
 `Vec<Rule>` loses its database-level source prefilter.
 
-For custom files, add `kingfisher-rules = "3.3.0"` and use:
+For custom files, add `kingfisher-rules = "4.0.0"` and use:
 
 ```rust
 use kingfisher_rules::{Confidence, Rules, RulesDatabase};
@@ -614,7 +634,7 @@ services or when every file occurrence must be reported.
 
 ## Scanning Methods
 
-For reuse across processes, add `kingfisher-rules = "3.3.0"` to your dependencies and load the collection with
+For reuse across processes, add `kingfisher-rules = "4.0.0"` to your dependencies and load the collection with
 `kingfisher_rules::RulesDatabase::from_rule_collection_with_cache` and
 `kingfisher_rules::RuleCacheConfig::from_dir_or_env(None)` (or `RuleCacheConfig::new(path)`).
 This is the CLI/Python compiled content-database cache and honors `KF_RULE_CACHE_DIR`.
@@ -701,7 +721,7 @@ No validator features are enabled by default:
 
 ```toml
 [dependencies]
-kingfisher-scanner = { version = "4.1.0", features = ["validation"] }
+kingfisher-scanner = { version = "5.0.0", features = ["validation"] }
 ```
 
 `validation` enables all supported validators and revocation: HTTP, gRPC,
@@ -718,7 +738,7 @@ logging or serializing it:
 ```toml
 [dependencies]
 anyhow = "1"
-kingfisher-scanner = { version = "4.1.0", features = ["validation"] }
+kingfisher-scanner = { version = "5.0.0", features = ["validation"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -817,7 +837,7 @@ retained credential inputs. Validation never calls revocation automatically.
 ```toml
 [dependencies]
 anyhow = "1"
-kingfisher-scanner = { version = "4.1.0", features = ["validation"] }
+kingfisher-scanner = { version = "5.0.0", features = ["validation"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -915,7 +935,7 @@ input limits and bound worker counts for untrusted or large workloads.
 The full application's library is available separately:
 
 ```toml
-kingfisher = { package = "kingfisher-bin", version = "2.20.0" }
+kingfisher = { package = "kingfisher-bin", version = "2.21.0" }
 ```
 
 It carries CLI dependencies and all validator features. The stable embedding
@@ -946,8 +966,9 @@ runner.
 
 The first published `1.0.0` established the stable contract. Rules and scanner
 3.0.0 established the schema generation described below while core remained at
-1.0.6. The current dependency modernization moves core to 2.x and scanner to 4.x;
-rules remains on 3.x. Within each stable major:
+1.0.6; core 2.x / scanner 4.x modernized dependencies onto `gix` 0.90; and the
+current prepared releases move core to 3.x (`gix` 0.91), rules to 4.x
+(`BetterleaksValidation::expr_semantics`), and scanner to 5.x. Within each stable major:
 
 - Existing reachable public Rust items, signatures, fields, trait implementations,
   and feature names remain compatible. Hidden-but-public items are not exempt.
@@ -976,23 +997,27 @@ behavior; review and behavioral tests remain required.
 
 ### Dependency modernization migration
 
-Upgrade direct dependencies to core `2.0.0`, rules `3.3.0`, and scanner `4.1.0`.
-The full application package follows CLI version `kingfisher-bin` `2.20.0`.
-Focused-crate major bumps cover exposed Rust dependency types, not a rule-file migration:
-existing Kingfisher YAML, Betterleaks TOML, CLI flags, and Python/npm runtime
+Upgrade direct dependencies to core `3.0.0`, rules `4.0.0`, and scanner `5.0.0`.
+The full application package follows the CLI version (`kingfisher-bin`).
+Focused-crate major bumps cover exposed Rust dependency and schema types, not a rule-file
+migration: existing Kingfisher YAML, Betterleaks TOML, CLI flags, and Python/npm runtime
 APIs remain compatible. TOON report compatibility is described below.
 The focused crates still require Rust 1.99+.
 
-- **Git types:** core and scanner now use `gix` 0.90. Align any direct `gix`
+- **Git types (`gix` 0.91):** core `3.0.0` and scanner `5.0.0` now use `gix` 0.91
+  (upgraded from `gix` 0.90 in core 2.x / scanner 4.x). Align any direct `gix`
   dependency when constructing `CommitMetadata`, converting `BlobId` to/from Git
   object IDs, or using scanner `git::GitCommit`, `git::GitInput`, and `git::GitEvent`.
   Public `gix::ObjectId` and `gix::date::Time` come from new incompatible dependency
-  versions; old values cannot be passed directly. Core's error conversion is now
-  `From<gix::Error>`, replacing `From<gix::open::Error>`. The full application also
-  re-exports the new `gix`, `Repository`, and `ThreadSafeRepository` types.
-- **Scanner/core pairing:** scanner 4.x re-exports core 2.x types, including `Blob`
-  and `BlobId`. Update direct core dependencies rather than passing core 1.x values
-  into the new scanner. Rules stays on the compatible 3.x public schema.
+  versions; old values cannot be passed directly. Core's error conversion is
+  `From<gix::Error>` (replacing `From<gix::open::Error>` since core 2.0). The full
+  application also re-exports the new `gix`, `Repository`, and `ThreadSafeRepository` types.
+- **Rules/scanner/core pairing:** scanner 5.x re-exports core 3.x (`Blob`, `BlobId`)
+  and rules 4.x types. Rules `4.0.0` adds `expr_semantics: BetterleaksExprSemantics`
+  to `BetterleaksValidation`; Rust struct literals can use
+  `BetterleaksExprSemantics::Legacy` to preserve existing evaluator behavior, while
+  existing YAML/TOML rule files default to it automatically. Update direct core, rules,
+  and scanner dependencies together rather than mixing majors.
 - **JWT keys:** scanner validation now uses `jsonwebtoken` 12. Align direct
   dependencies when constructing `jwt::ValidateOptions::fallback_decoding_key`;
   its `DecodingKey` type comes from that major version. HMAC key constructors

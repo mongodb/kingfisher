@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Turso Platform API Token
+    id: kingfisher.turso-platform-api-token
+    pattern: |-
+      (?xi)
+      (?:
+        \b turso (?:.|[\n\r]){0,48}? (?:platform|api)[._-]?(?:token|key|secret)
+        | api\.turso\.tech (?:.|[\n\r]){0,48}? (?:authorization|bearer|token)
+      )
+      (?:.|[\n\r]){0,24}?
+      [^A-Za-z0-9_.-]
+      (?-i:(eyJ[A-Za-z0-9_-]{8,240}\.[A-Za-z0-9_-]{8,1200}\.[A-Za-z0-9_-]{20,600}))
+      (?:[^A-Za-z0-9_.-]|\z)
+    confidence: medium
+    min_entropy: 3.5
+    examples:
+      - 'TURSO_API_TOKEN="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'process.env["TURSO_API_TOKEN"] = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc`;'
+      - 'turso: { platformToken: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" }'
+      - 'curl https://api.turso.tech/v1/organizations -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+    negative_examples:
+      - 'OTHER_API_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'process.env["TURSO_AUTH_TOKEN"] = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc`;'
+      - 'TURSO_API_TOKEN="your_api_key_here"'
+    references:
+      - https://docs.turso.tech/api-reference/authentication
+      - https://docs.turso.tech/api-reference/organizations/list
+      - https://docs.turso.tech/api-reference/tokens/list
+      - https://docs.turso.tech/api-reference/tokens/revoke
+      - https://github.com/tursodatabase/turso-api-client-ts/blob/8059c68a0e7bce34b641b8d0ae44b2f741c03a51/src/client.ts#L37-L50
+      - https://github.com/tursodatabase/turso-api-client-ts/blob/8059c68a0e7bce34b641b8d0ae44b2f741c03a51/src/client.ts#L53-L71
+      - https://github.com/tursodatabase/turso-docs/blob/0b73cd161e0b8e554b898e7c8a47100922a11ea5/api-reference/organizations/list.mdx#L8-L21
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.get("https://api.turso.tech/v1/organizations", {"Authorization": "Bearer " + finding.secret});
+          r.status == 200 && type(r.json) == "array" && all(r.json, type(#?.slug) == "string")
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.error == "invalid api token"
+              ? {"result": "invalid"} : validate.unknown(r)
+    revocation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          let parts = split(key, ".");
+          len(parts) == 3 && parts[0] matches "^eyJ[A-Za-z0-9_-]{8,240}$" &&
+            parts[1] matches "^[A-Za-z0-9_-]{8,1200}$" && parts[2] matches "^[A-Za-z0-9_-]{20,600}$" ? (
+            let claims = fromJSON(string(base64url.decode(parts[1])));
+            let jti = claims?.jti;
+            type(jti) == "string" && jti != "" ? (
+              let list = http.get("https://api.turso.tech/v1/auth/api-tokens",
+                {"Authorization": "Bearer " + key, "Accept": "application/json"});
+              list.status != 200 || type(list.json?.tokens) != "array" ? revoke.unknown(list) : (
+                let entry = find(list.json.tokens, #?.id == jti);
+                let token_name = entry?.name;
+                type(token_name) == "string" && token_name matches "^[A-Za-z0-9._-]{1,128}$" ? (
+                  let del = http.delete("https://api.turso.tech/v1/auth/api-tokens/" + token_name,
+                    {"Authorization": "Bearer " + key, "Accept": "application/json"});
+                  del.status == 200 && del.json?.token == token_name
+                    ? {"result": "revoked"} : revoke.unknown(del)
+                ) : {"result": "unknown", "reason": "matching Turso API token name not found"}
+              )
+            ) : {"result": "unknown", "reason": "Turso API token JWT missing jti claim"}
+          ) : {"result": "unknown", "reason": "invalid Turso API token JWT format"}
+
+  - name: Turso Database Authorization Token
+    id: kingfisher.turso-database-token
+    pattern: |-
+      (?xi)
+      (?:
+        \b turso (?:.|[\n\r]){0,48}? (?:auth|db|database)[._-]?(?:token|key|secret)
+        | \.turso\.io (?:.|[\n\r]){0,48}? (?:auth(?:orization)?|bearer|token)
+      )
+      (?:.|[\n\r]){0,24}?
+      [^A-Za-z0-9_.-]
+      (?-i:(eyJ[A-Za-z0-9_-]{8,240}\.[A-Za-z0-9_-]{8,1200}\.[A-Za-z0-9_-]{20,600}))
+      (?:[^A-Za-z0-9_.-]|\z)
+    confidence: medium
+    min_entropy: 3.5
+    examples:
+      - 'TURSO_AUTH_TOKEN="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'process.env["TURSO_AUTH_TOKEN"] = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc`;'
+      - 'createClient({ url: "libsql://example-db-org.turso.io", authToken: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" })'
+    negative_examples:
+      - 'OTHER_API_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'process.env["TURSO_API_TOKEN"] = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc`;'
+      - 'TURSO_AUTH_TOKEN="your_api_key_here"'
+    references:
+      - https://docs.turso.tech/sdk/authentication
+      - https://docs.turso.tech/api-reference/databases/create-token
+      - https://docs.turso.tech/sdk/http/quickstart
+      - https://github.com/tursodatabase/turso/blob/3274d1e64e4a145f8b8d1badfdcbc946a6d365ec/serverless/PROTOCOL.md#L192-L229
+      - https://github.com/tursodatabase/turso/blob/3274d1e64e4a145f8b8d1badfdcbc946a6d365ec/bindings/dotnet/src/Turso.Data/TursoRemoteClient.cs#L133-L149
+      - https://github.com/tursodatabase/turso/blob/3274d1e64e4a145f8b8d1badfdcbc946a6d365ec/bindings/dotnet/src/Turso.Data/TursoRemoteClient.cs#L380-L395
+    depends_on_rule:
+      - rule_id: kingfisher.turso-database-token.url
+        variable: TURSO_DATABASE_URL
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          database_url: TURSO_DATABASE_URL
+        expression: >-
+          let assignment = trim(components["database_url"]?.secret ?? "");
+          let input = trim(trimPrefix(trim(trimPrefix(assignment, "TURSO_DATABASE_URL")), "="));
+          let value = lower(trimSuffix(
+            input startsWith "\"" && input endsWith "\"" ? trimPrefix(trimSuffix(input, "\""), "\"") :
+            input startsWith "'" && input endsWith "'" ? trimPrefix(trimSuffix(input, "'"), "'") : input, "/"));
+          let origin = value startsWith "libsql://" ? "https://" + trimPrefix(value, "libsql://") :
+            value startsWith "turso://" ? "https://" + trimPrefix(value, "turso://") : value;
+          !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.]turso[.]io$" && origin contains "-")
+            ? {"result": "skipped", "reason": "Turso Cloud database origin required"} : (
+              let url = origin + "/v2/pipeline";
+              let payload = toJSON({"baton": nil, "requests": [
+                {"type": "execute", "stmt": {"sql": "SELECT 1"}}, {"type": "close"}]});
+              let anon = http.post(url, {"Accept": "application/json", "Content-Type": "application/json"}, payload);
+              anon.status != 401 ? validate.unknown(anon) : (
+                let r = http.post(url, {"Authorization": "Bearer " + finding.secret,
+                  "Accept": "application/json", "Content-Type": "application/json"}, payload);
+                let results = r.json?.results;
+                r.status == 200 && "baton" in r.json && r.json.baton == nil &&
+                  type(results) == "array" && len(results) == 2 &&
+                  results[0]?.type == "ok" && results[0]?.response?.type == "execute" &&
+                  results[0]?.response?.result?.rows == [[{"type": "integer", "value": "1"}]] &&
+                  results[0]?.response?.result?.affected_row_count == 0 &&
+                  results[1]?.type == "ok" && results[1]?.response?.type == "close"
+                  ? {"result": "valid"}
+                  : r.status == 401 ? {"result": "invalid"} : validate.unknown(r)
+              )
+            )
+
+  - name: Turso Database URL
+    id: kingfisher.turso-database-token.url
+    visible: false
+    confidence: medium
+    min_entropy: 0
+    pattern: |
+      (?xm)
+      ^ [\t\x20]* (?:export[\t\x20]+)? (TURSO_DATABASE_URL [\t\x20]* = [^\r\n]*) \r? $
+    examples:
+      - 'TURSO_DATABASE_URL=libsql://example-db-org.turso.io'
+      - 'export TURSO_DATABASE_URL="turso://example-db-org.turso.io"'
+      - 'TURSO_DATABASE_URL=http://localhost:8080'
+      - 'TURSO_DATABASE_URL='
+    negative_examples:
+      - 'OTHER_URL=https://example-db-org.turso.io'
+    references:
+      - https://docs.turso.tech/sdk/ts/quickstart
+      - https://github.com/tursodatabase/turso/blob/3274d1e64e4a145f8b8d1badfdcbc946a6d365ec/serverless/javascript/examples/remote/index.mjs#L1-L6

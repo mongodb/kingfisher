@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Helicone API Key
+    id: kingfisher.helicone-api-key
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (sk-helicone-(?:proxy-|(?:eu-)?(?:rl-)?)(?:[a-z0-9]{7}-){3}[a-z0-9]{7})
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: high
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 1
+      ignore_if_contains: [example, placeholder]
+    examples:
+      - 'HELICONE_API_KEY="sk-helicone-w9de7cr-ad38qfy-hg7466j-2geb8yx"'
+      - 'Helicone-Auth: Bearer sk-helicone-eu-hqpwj3f-mj8exrf-ne5ut66-3r7cdg8'
+      - 'sk-helicone-rl-hqpwj3f-mj8exrf-ne5ut66-3r7cdg8'
+      - 'sk-helicone-eu-rl-w9de7cr-ad38qfy-hg7466j-2geb8yx'
+      - 'sk-helicone-proxy-7jd2hrp-5tmkgy4-bw39qc6-4yd6f7r'
+    negative_examples:
+      - 'HELICONE_API_KEY="sk-helicone-xxx"'
+      - 'sk-helicone-w9de7cr-ad38qfy-hg7466j-2geb8y'
+      - 'sk-helicone-eu-w9de7cr-ad38qfy-hg7466j-2geb8yx0'
+      - 'sk-helicone-rl-eu-w9de7cr-ad38qfy-hg7466j-2geb8yx'
+      - 'prefix-sk-helicone-w9de7cr-ad38qfy-hg7466j-2geb8yx'
+      - 'sk-helicone-abcdefg-hijklmn-opqrstu-vwxyzab'
+    references:
+      - https://github.com/Helicone/helicone/blob/9254d10e5f11af76912f050e6198f274abc2f005/worker/src/lib/util/apiKeyRegex.ts#L1-L16
+      - https://github.com/Helicone/helicone/blob/9254d10e5f11af76912f050e6198f274abc2f005/valhalla/jawn/src/managers/apiKeys/KeyManager.ts#L595-L606
+      - https://docs.helicone.ai/getting-started/quick-start
+      - https://docs.helicone.ai/getting-started/self-host/docker
+      - https://github.com/Helicone/helicone/blob/272c0c770f14957ed8c348f55d7d8c4604ec36db/valhalla/jawn/src/controllers/public/apiKeyController.ts#L168-L202
+      - https://github.com/Helicone/helicone/blob/272c0c770f14957ed8c348f55d7d8c4604ec36db/valhalla/jawn/src/controllers/public/apiKeyController.ts#L228-L247
+      - https://github.com/Helicone/helicone/blob/272c0c770f14957ed8c348f55d7d8c4604ec36db/LICENSE

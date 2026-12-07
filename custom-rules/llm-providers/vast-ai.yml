@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Vast.ai API Key
+    id: kingfisher.vast-ai-api-key
+    confidence: medium
+    pattern: |
+      (?xi)
+      \b
+      (?:
+        vast[._-]?ai
+        (?:.|[\n\r]){0,48}?
+        (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+        (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+        | vast[._-]?(?:api[._-]?key|auth[._-]?token|secret[._-]?key|access[._-]?token|token)
+      )
+      ["'\x60]? \]? [\t\x20]{0,16}
+      (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+      ["'\x60]?
+      (?-i:([A-Za-z0-9_-]{24,128}))
+      (?:[^A-Za-z0-9_-]|\z)
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [replace-with, replace_with, your-api-key, your_api_key, example, placeholder]
+    examples:
+      - 'VAST_API_KEY="L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"'
+      - 'vastai_token = "L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"'
+      - 'curl https://console.vast.ai/api/v0/users/current/ -H "Authorization: Bearer L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"'
+    negative_examples:
+      - 'API_KEY="L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"'
+      - 'VAST_API_KEY="replace-with-your-vast-ai-key"'
+      - 'VAST_API_KEY="${VAST_API_KEY}"'
+      - 'vast access key = "L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"'
+    references:
+      - https://docs.vast.ai/api-reference/authentication
+      - https://docs.vast.ai/api-reference/accounts/show-user
+      - https://github.com/vast-ai/vast-cli/blob/50c16ea5bdad0605baf57167f18b7b6a93ed661d/vast.py#L6129-L6145
+      - https://github.com/vast-ai/vast-cli/blob/50c16ea5bdad0605baf57167f18b7b6a93ed661d/vast.py#L9233-L9251
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^[A-Za-z0-9_-]{24,128}$" ? (
+            let r = http.get("https://console.vast.ai/api/v0/users/current/",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.id) == "int" && r.json.id > 0 ? {"result": "valid"} :
+              r.status in [401, 404] && r.json?.error == "auth_error" && r.json?.msg == "Invalid user key"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "invalid Vast.ai API key format"}
+
+  - name: Vast.ai CLI API Key Argument
+    id: kingfisher.vast-ai-api-key.cli-argument
+    confidence: medium
+    pattern: |
+      (?x)
+      (?: \A | [\s;|&] ) vastai [\t\x20]{1,16} set [\t\x20]{1,16}
+      api-key [\t\x20]{1,16} ["']?
+      ([A-Za-z0-9_-]{24,128}) (?: [\s"';|&] | \z )
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [replace-with, replace_with, your-api-key, your_api_key, example, placeholder]
+    examples:
+      - 'vastai set api-key "L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"'
+    negative_examples:
+      - 'other-cli set api-key "L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"'
+      - 'vastai set api-key "replace-with-your-vast-ai-key"'
+    references:
+      - https://github.com/vast-ai/vast-cli/blob/50c16ea5bdad0605baf57167f18b7b6a93ed661d/vast.py#L4441-L4451
+
+  - name: Vast.ai CLI Stored API Key
+    id: kingfisher.vast-ai-api-key.cli-config
+    confidence: medium
+    path: '(?:^|[/\\])(?:\.vast_api_key|vastai[/\\]vast_api_key)$'
+    pattern: '\A[\t\x20]*([A-Za-z0-9_-]{24,128})[\t\x20]*(?:\r?\n)?\z'
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [replace-with, replace_with, your-api-key, your_api_key, example, placeholder]
+    examples:
+      - 'L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu'
+    negative_examples:
+      - 'VAST_API_KEY=L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu'
+      - 'replace-with-your-vast-ai-key'
+    references:
+      - https://docs.vast.ai/api-reference/authentication
+      - https://github.com/vast-ai/vast-cli/blob/50c16ea5bdad0605baf57167f18b7b6a93ed661d/vast.py#L230-L243
+      - https://github.com/vast-ai/vast-cli/blob/50c16ea5bdad0605baf57167f18b7b6a93ed661d/vast.py#L4441-L4451

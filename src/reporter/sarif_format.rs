@@ -61,9 +61,14 @@ fn sarif_region(finding: &FindingRecordData, cache: &mut SourceFileCache) -> Sar
     };
     let start_byte = finding.column_start as usize;
     let end_byte_exclusive = finding.column_end as usize + 1;
-    let (start_column, end_column) =
-        utf16_columns(finding, cache, start_line, end_line, start_byte, end_byte_exclusive)
-            .unwrap_or((start_byte, end_byte_exclusive));
+    let (start_column, end_column) = finding
+        .source_region
+        .utf16_columns
+        .map(|(start, end)| (start as usize, end as usize))
+        .or_else(|| {
+            utf16_columns(finding, cache, start_line, end_line, start_byte, end_byte_exclusive)
+        })
+        .unwrap_or((start_byte, end_byte_exclusive));
     SarifRegion {
         start_line: i64::from(start_line),
         start_column: start_column as i64 + 1,
@@ -425,5 +430,30 @@ mod tests {
         assert_eq!(low["level"], "note");
         assert_eq!(medium["level"], "warning");
         assert_eq!(high["level"], "error");
+    }
+
+    #[test]
+    fn sarif_uses_precomputed_utf16_columns_without_local_file() {
+        let bytes = "first line\n秘密=🔑abc123\n".as_bytes();
+        let mapping = crate::location::LocationMapping::new(bytes);
+        let offset_span = crate::location::OffsetSpan { start: 22, end: 28 };
+        let source_span = mapping.get_source_span(&offset_span);
+        let precomputed = crate::matcher::compute_utf16_columns(bytes, offset_span, &source_span);
+        assert_eq!(precomputed, Some((5, 11)));
+
+        let reporter = test_reporter();
+        let mut record = sample_record("medium");
+        record.finding.line = source_span.start.line as u32;
+        record.finding.column_start = source_span.start.column as u32;
+        record.finding.column_end = source_span.end.column as u32;
+        record.finding.source_region.local_file = None;
+        record.finding.source_region.utf16_columns = precomputed;
+
+        let result = reporter.record_to_sarif_result(&record, &mut SourceFileCache::default());
+        let region = &result["locations"][0]["physicalLocation"]["region"];
+        assert_eq!(region["startLine"], 2);
+        assert_eq!(region["startColumn"], 6);
+        assert_eq!(region["endLine"], 2);
+        assert_eq!(region["endColumn"], 12);
     }
 }

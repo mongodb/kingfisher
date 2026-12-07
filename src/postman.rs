@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use kingfisher_scanner::validation::limits::{ResourceConnectTimeout, ResourceTimeout};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -69,6 +70,31 @@ impl RefItem {
 }
 
 const MAX_RETRIES: usize = 5;
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> u64 {
+    headers
+        .get("X-RateLimit-RetryAfter")
+        .or_else(|| headers.get("Retry-After"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1)
+        .min(MAX_RETRY_AFTER_SECS)
+}
+
+fn sanitize_filename_component(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|ch| match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+
+    let trimmed = sanitized.trim_matches([' ', '.']);
+    if trimmed.is_empty() { "item".to_string() } else { trimmed.to_string() }
+}
 
 fn token_from_env() -> Result<String> {
     if let Ok(t) = std::env::var("KF_POSTMAN_TOKEN")
@@ -159,13 +185,7 @@ async fn get_with_retries(
 
         let status = resp.status();
         if status == StatusCode::TOO_MANY_REQUESTS && attempt <= MAX_RETRIES {
-            let retry_after = resp
-                .headers()
-                .get("X-RateLimit-RetryAfter")
-                .or_else(|| resp.headers().get("Retry-After"))
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(1);
+            let retry_after = parse_retry_after_secs(resp.headers());
             warn!(
                 "Postman API rate-limited at {} (attempt {}). Sleeping {}s",
                 url, attempt, retry_after
@@ -258,15 +278,27 @@ pub async fn download_postman_to_dir(
     ignore_certs: bool,
     output_dir: &Path,
 ) -> Result<Vec<(PathBuf, String)>> {
+    if !kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results
+        && max_results == 0
+    {
+        return Ok(Vec::new());
+    }
+
     let token = token_from_env()?;
     let client = Client::builder()
         .danger_accept_invalid_certs(ignore_certs)
+        .resource_connect_timeout(Duration::from_secs(30))
+        .resource_timeout(Duration::from_secs(30))
         .build()
         .context("Failed to build HTTP client")?;
 
     tokio::fs::create_dir_all(output_dir).await?;
 
     let mut paths: Vec<(PathBuf, String)> = Vec::new();
+    let limit_hit = |paths: &Vec<(PathBuf, String)>| {
+        !kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results
+            && paths.len() >= max_results
+    };
 
     // Track UIDs we've already fetched to avoid duplicate API calls when
     // the same collection/environment is referenced from multiple workspaces.
@@ -297,6 +329,9 @@ pub async fn download_postman_to_dir(
     let mut monitor_uids: Vec<String> = Vec::new();
 
     for ws_id in workspace_ids {
+        if limit_hit(&paths) {
+            break;
+        }
         if !seen_workspaces.insert(ws_id.clone()) {
             continue;
         }
@@ -304,7 +339,12 @@ pub async fn download_postman_to_dir(
         else {
             continue;
         };
-        let path = write_json(output_dir, &format!("workspace_{}.json", detail.id), &raw).await?;
+        let path = write_json(
+            output_dir,
+            &format!("workspace_{}.json", sanitize_filename_component(&detail.id)),
+            &raw,
+        )
+        .await?;
         paths.push((path, web_url_for_workspace(&detail.id)));
 
         for c in detail.collections {
@@ -337,12 +377,6 @@ pub async fn download_postman_to_dir(
         }
     }
 
-    let limit_hit = |paths: &Vec<(PathBuf, String)>| {
-        max_results > 0
-            && (!kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results
-                && paths.len() >= max_results)
-    };
-
     for uid in collection_uids {
         if limit_hit(&paths) {
             break;
@@ -355,7 +389,12 @@ pub async fn download_postman_to_dir(
         else {
             continue;
         };
-        let path = write_json(output_dir, &format!("collection_{}.json", uid), &value).await?;
+        let path = write_json(
+            output_dir,
+            &format!("collection_{}.json", sanitize_filename_component(&uid)),
+            &value,
+        )
+        .await?;
         paths.push((path, web_url_for_collection(&uid)));
     }
 
@@ -371,7 +410,12 @@ pub async fn download_postman_to_dir(
         else {
             continue;
         };
-        let path = write_json(output_dir, &format!("environment_{}.json", uid), &value).await?;
+        let path = write_json(
+            output_dir,
+            &format!("environment_{}.json", sanitize_filename_component(&uid)),
+            &value,
+        )
+        .await?;
         paths.push((path, web_url_for_environment(&uid)));
     }
 
@@ -387,7 +431,12 @@ pub async fn download_postman_to_dir(
         else {
             continue;
         };
-        let path = write_json(output_dir, &format!("mock_{}.json", uid), &value).await?;
+        let path = write_json(
+            output_dir,
+            &format!("mock_{}.json", sanitize_filename_component(&uid)),
+            &value,
+        )
+        .await?;
         paths.push((path, web_url_for_mock(&uid)));
     }
 
@@ -403,7 +452,12 @@ pub async fn download_postman_to_dir(
         else {
             continue;
         };
-        let path = write_json(output_dir, &format!("monitor_{}.json", uid), &value).await?;
+        let path = write_json(
+            output_dir,
+            &format!("monitor_{}.json", sanitize_filename_component(&uid)),
+            &value,
+        )
+        .await?;
         paths.push((path, web_url_for_monitor(&uid)));
     }
 
@@ -413,6 +467,37 @@ pub async fn download_postman_to_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use tempfile::TempDir;
+    use tokio::sync::Mutex;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    static POSTMAN_TOKEN_ENV: Mutex<()> = Mutex::const_new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe { std::env::set_var(key, value) };
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => unsafe { std::env::set_var(self.key, value) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
 
     #[test]
     fn resolve_uid_passes_through_bare_ids() {
@@ -447,5 +532,56 @@ mod tests {
         assert!(PostmanSelectors::default().is_empty());
         let sel = PostmanSelectors { workspaces: vec!["a".into()], ..PostmanSelectors::default() };
         assert!(!sel.is_empty());
+    }
+
+    #[test]
+    fn retry_after_header_is_capped() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("Retry-After", "999999".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&headers), MAX_RETRY_AFTER_SECS);
+    }
+
+    #[tokio::test]
+    async fn download_postman_to_dir_enforces_max_results_across_workspaces_and_sanitizes_ids() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/workspaces"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workspaces": [{"id": "ws-1"}, {"id": "ws-2"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/workspaces/ws-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workspace": { "id": "../../ws-1", "collections": [], "environments": [] }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/workspaces/ws-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workspace": { "id": "ws-2", "collections": [], "environments": [] }
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let _lock = POSTMAN_TOKEN_ENV.lock().await;
+        let _token = EnvVarGuard::set("KF_POSTMAN_TOKEN", "test-token");
+        let dir = TempDir::new().unwrap();
+        let paths = download_postman_to_dir(
+            Url::parse(&format!("{}/", server.uri())).unwrap(),
+            PostmanSelectors { all: true, ..PostmanSelectors::default() },
+            1,
+            false,
+            dir.path(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].0.parent(), Some(dir.path()));
     }
 }

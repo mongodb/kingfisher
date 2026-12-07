@@ -164,7 +164,7 @@ impl<'a> ValidationEngine<'a> {
                     .iter()
                     .map(|(name, value)| (name.to_string(), value.to_kstr().to_string(), 0, 0))
                     .collect();
-                let result = super::betterleaks::validate(
+                let (result, evidence) = super::betterleaks::validate_with_evidence(
                     config,
                     &captures,
                     &globals,
@@ -177,6 +177,7 @@ impl<'a> ValidationEngine<'a> {
                     .body(result.body.clone());
                 check.reason = result.reason;
                 check.analysis_data = result.analysis_data;
+                check.betterleaks_evidence = evidence;
                 if result.reason == Some(ValidationReason::RequestFailed) {
                     check.response_body = "Betterleaks validation request failed".into();
                 }
@@ -748,6 +749,9 @@ fn has_evidence_matcher(matchers: &[ResponseMatcher]) -> bool {
 }
 
 fn request_failure(error: &reqwest::Error) -> ValidationResult {
+    if super::http_validation::error_contains_ssrf_block(error) {
+        return ValidationResult::skipped(ValidationReason::TargetBlocked);
+    }
     ValidationResult::unavailable(if error.is_timeout() {
         ValidationReason::DeadlineExceeded
     } else {
@@ -862,6 +866,23 @@ mod tests {
         assert_eq!(resolution_failure(&network).outcome, ValidationOutcome::Unavailable);
         let blocked = super::super::SsrfBlockedError("private address".into());
         assert_eq!(resolution_failure(&blocked).outcome, ValidationOutcome::Skipped);
+    }
+
+    #[tokio::test]
+    async fn connect_time_ssrf_resolver_block_maps_to_target_blocked() {
+        let client = Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(super::super::SsrfSafeResolver::new(false)))
+            .build()
+            .unwrap();
+        let err = client
+            .get("http://localhost:9/rebind")
+            .send()
+            .await
+            .expect_err("connect-time SSRF resolver must refuse localhost");
+        let result = request_failure(&err);
+        assert_eq!(result.outcome, ValidationOutcome::Skipped);
+        assert_eq!(result.reason, Some(ValidationReason::TargetBlocked));
     }
 }
 

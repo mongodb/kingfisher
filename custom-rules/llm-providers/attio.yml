@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Attio API Access Token
+    id: kingfisher.attio-api-token
+    pattern: |-
+      (?xi)
+      \b
+      attio
+      (?:.|[\n\r]){0,48}?
+      (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+      (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+      ["'\x60]? \]? [\t\x20]{0,16}
+      (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+      ["'\x60]?
+      (?-i:([A-Za-z0-9._~-]{24,256}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_api_key, your-api-key, replace_with, replace-with]
+    examples:
+      - 'ATTIO_API_TOKEN="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - '{"attio_api_key":"zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"}'
+      - 'attio: { accessToken: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" }'
+      - 'curl https://api.attio.com/v2/self -H "Authorization: Bearer zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+    negative_examples:
+      - 'OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - '{"api_key":"zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"}'
+      - 'ATTIO_API_TOKEN="your_api_key_here"'
+      - 'ATTIO_API_TOKEN_URL="https://api.attio.com/v2/self"'
+    references:
+      - https://docs.attio.com/rest-api/endpoint-reference/meta/identify
+      - https://api.attio.com/openapi/api
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.get("https://api.attio.com/v2/self", {"Authorization": "Bearer " + finding.secret});
+          r.status == 200 && r.json?.active == true ? {"result": "valid", "analysis": {
+            "workspace_id": r.json?.workspace_id ?? "", "scope": r.json?.scope ?? ""}}
+            : r.status == 200 && r.json?.active == false ? {"result": "invalid"} : validate.unknown(r)
+        analyze: >-
+          let a = validation.analysis;
+          let scopes = type(a.scope) == "string" ? split(a.scope, " ") : [];
+          {"identity": {"id": a.workspace_id}, "capabilities": analysis.capabilities({
+            "read": any(scopes, # endsWith ":read" || # endsWith ":read-write"),
+            "write": any(scopes, # endsWith ":read-write")})}

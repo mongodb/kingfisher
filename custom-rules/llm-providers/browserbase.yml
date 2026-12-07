@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Browserbase API Key
+    id: kingfisher.browserbase-api-key
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (bb_live_[A-Za-z0-9_-]{20,64})
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 1
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [xxxx, your_key, your-key, example, placeholder]
+    examples:
+      - 'BROWSERBASE_API_KEY="bb_live_C7x4n9BHkW2uL6tRYpM8ae5ScV3qDz0G"'
+      - 'X-BB-API-Key: bb_live_K5ZxM9bC71mSpd8uHv4T2kJW6RyL0XqQ'
+      - 'BROWSERBASE_API_KEY="bb_live_T7x4n9BHkW2u_L6tRYpM8ae5ScV"'
+      - 'X-BB-API-Key: bb_live_R_3s9YvH6uTG5n-qVwX8mKcZ4Dp'
+      - 'bb_live_n4Q9w7HgN8bU2TyX5mK3ZdSrV_c'
+      - 'bb_live__T7x4n9BHkW2uL6tRYpM8ae5ScV'
+    negative_examples:
+      - 'BROWSERBASE_API_KEY="bb_live_xxxxxxxxxxxx"'
+      - 'BROWSERBASE_API_KEY="bb_live_your_key_here_1234567890"'
+      - 'bb_test_C7x4n9BHkW2uL6tRYpM8ae5ScV3qDz0G'
+      - 'example_bb_live_C7x4n9BHkW2uL6tRYpM8ae5ScV3qDz0G'
+      - 'prefix-bb_live_C7x4n9BHkW2uL6tRYpM8ae5ScV3qDz0G'
+      - 'bb_live_lowercase_identifier_without_digits_or_caps'
+      - 'bb_live_short123AbC'
+    references:
+      - https://github.com/browserbase/desktop-browserbase/blob/dc4bc1f89871a9ebeb0df70c4431d9131a6f5d45/README.md#L63-L72
+      - https://docs.browserbase.com/reference/api/list-projects
+      - https://github.com/browserbase/sdk-node/blob/2598145f3f474f1a95feebde76b41a322942e6d4/src/resources/projects.ts#L14-L19
+      - https://github.com/browserbase/sdk-node/blob/2598145f3f474f1a95feebde76b41a322942e6d4/src/index.ts#L177-L195
+      - https://github.com/browserbase/sdk-node/blob/2598145f3f474f1a95feebde76b41a322942e6d4/src/index.ts#L253-L255
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.get("https://api.browserbase.com/v1/projects",
+            {"X-BB-API-Key": finding.secret});
+          r.status == 200 && type(r.json) == "array" &&
+            all(r.json, type(#) == "map" && type(#.id) == "string" && type(#.concurrency) == "int")
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.statusCode == 401 && r.json?.message == "Unauthorized"
+              ? {"result": "invalid"} : validate.unknown(r)

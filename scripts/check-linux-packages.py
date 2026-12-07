@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Check Linux package metadata and built DEB/RPM headers (Python 3.11+)."""
+"""Check Linux package metadata, built DEB/RPM headers, and packaged notices."""
 
 import argparse
+import hashlib
+import io
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tomllib
 
 
@@ -12,13 +15,15 @@ import tomllib
 # current release. Raising it later could incorrectly obsolete unrelated packages.
 LEGACY_RPM_VERSION = "2.11.0-1"
 ARCHITECTURES = {"x64": ("amd64", "x86_64"), "arm64": ("arm64", "aarch64")}
-REQUIRED_ASSETS = {
-    "target/release/kingfisher": "/usr/bin/kingfisher",
+ROOT = Path(__file__).resolve().parents[1]
+NOTICE_ASSETS = {
+    "LICENSE": "/usr/share/doc/kingfisher/LICENSE",
     "NOTICE": "/usr/share/doc/kingfisher/NOTICE",
-    "THIRD_PARTY_NOTICES": "/usr/share/doc/kingfisher/THIRD_PARTY_NOTICES",
+    "third-party/cli/THIRD_PARTY_NOTICES": "/usr/share/doc/kingfisher/THIRD_PARTY_NOTICES",
     "third-party/kingfisher-vectorscan/NOTICE":
         "/usr/share/doc/kingfisher/kingfisher-vectorscan-NOTICE",
 }
+REQUIRED_ASSETS = {"target/release/kingfisher": "/usr/bin/kingfisher", **NOTICE_ASSETS}
 
 
 def validate_manifest(manifest):
@@ -79,16 +84,20 @@ def validate_manifest(manifest):
     return version
 
 
-def query(command):
-    """Query headers without executing package scripts or installing anything."""
+def query(command, *, text=True):
+    """Read a package without executing scripts or installing anything."""
     try:
-        return subprocess.run(
-            command, check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        ).stdout.strip()
+        output = subprocess.run(
+            command, check=True, text=text, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ).stdout
+        return output.strip() if text else output
     except FileNotFoundError as error:
         raise ValueError(f"Required package query tool not found: {command[0]}") from error
     except subprocess.CalledProcessError as error:
-        detail = (error.stderr or "").strip()
+        detail = error.stderr or ""
+        if isinstance(detail, bytes):
+            detail = detail.decode(errors="replace")
+        detail = detail.strip()
         raise ValueError(f"{command[0]} package query failed: {detail or error}") from error
 
 
@@ -109,12 +118,52 @@ def require_legacy_dependency(label, output, operator):
         )
 
 
+def require_tar_notices(label, archive, expected):
+    seen = set()
+    for member in archive:
+        path = member.name.removeprefix("./")
+        if path not in expected:
+            continue
+        if path in seen or not member.isfile():
+            raise ValueError(f"{label} must contain exactly one regular file at {path}")
+        seen.add(path)
+        content = expected[path]
+        with archive.extractfile(member) as stream:
+            if member.size != len(content) or stream.read() != content:
+                raise ValueError(f"{label} notice does not match source: {path}")
+    if missing := expected.keys() - seen:
+        raise ValueError(f"{label} missing notices: {', '.join(sorted(missing))}")
+
+
+def require_rpm_notices(rpm, expected):
+    output = query([
+        "rpm", "-qp", "--queryformat", "%{FILEDIGESTALGO}\n[%{FILENAMES}\t%{FILEDIGESTS}\n]",
+        str(rpm),
+    ])
+    algorithm, _, files = output.partition("\n")
+    if algorithm != "8":  # OpenPGP algorithm ID for SHA-256.
+        raise ValueError(f"RPM must use SHA-256 file digests, got {algorithm!r}")
+    seen = set()
+    for line in files.splitlines():
+        path, _, digest = line.partition("\t")
+        if path not in expected:
+            continue
+        if path in seen:
+            raise ValueError(f"RPM contains repeated file: {path}")
+        seen.add(path)
+        if digest != hashlib.sha256(expected[path]).hexdigest():
+            raise ValueError(f"RPM notice digest does not match source: {path}")
+    if missing := expected.keys() - seen:
+        raise ValueError(f"RPM missing notices: {', '.join(sorted(missing))}")
+
+
 def check_packages(package_dir, arch, version):
     """Check named release artifacts for the requested architecture."""
     deb_arch, rpm_arch = ARCHITECTURES[arch]
     deb = Path(package_dir) / f"kingfisher-linux-{arch}.deb"
     rpm = Path(package_dir) / f"kingfisher-linux-{arch}.rpm"
-    for artifact in (deb, rpm):
+    tar = Path(package_dir) / f"kingfisher-linux-{arch}.tgz"
+    for artifact in (deb, rpm, tar):
         if not artifact.is_file():
             raise ValueError(f"Missing Linux package: {artifact}")
     deb_header = query([
@@ -128,6 +177,15 @@ def check_packages(package_dir, arch, version):
     require_legacy_dependency("Obsoletes", query(["rpm", "-qp", "--obsoletes", str(rpm)]), "<=")
     require_legacy_dependency("Provides", query(["rpm", "-qp", "--provides", str(rpm)]), "=")
 
+    expected = {dest: (ROOT / source).read_bytes() for source, dest in NOTICE_ASSETS.items()}
+    tar_notices = {f"notices/{Path(dest).name}": contents for dest, contents in expected.items()}
+    with tarfile.open(tar, "r:gz") as archive:
+        require_tar_notices("Linux archive", archive, tar_notices)
+    deb_payload = query(["dpkg-deb", "--fsys-tarfile", str(deb)], text=False)
+    with tarfile.open(fileobj=io.BytesIO(deb_payload), mode="r:") as archive:
+        require_tar_notices("DEB", archive, {path.lstrip("/"): data for path, data in expected.items()})
+    require_rpm_notices(rpm, expected)
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -137,16 +195,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.manifest_only and args.arch is None:
         parser.error("--arch is required unless --manifest-only is specified")
-    root = Path(__file__).resolve().parents[1]
     try:
-        with (root / "Cargo.toml").open("rb") as stream:
+        with (ROOT / "Cargo.toml").open("rb") as stream:
             version = validate_manifest(tomllib.load(stream))
         if not args.manifest_only:
-            check_packages(args.package_dir or root / "target/release", args.arch, version)
-    except (ValueError, OSError) as error:
+            check_packages(args.package_dir or ROOT / "target/release", args.arch, version)
+    except (ValueError, OSError, tarfile.TarError) as error:
         print(f"Linux package check failed: {error}", file=sys.stderr)
         return 1
-    scope = "manifest" if args.manifest_only else "manifest and DEB/RPM headers"
+    scope = "manifest" if args.manifest_only else "manifest, DEB/RPM headers, and notices"
     architecture = f", {args.arch}" if args.arch else ""
     print(f"Linux package {scope} OK: kingfisher {version}{architecture}")
     return 0

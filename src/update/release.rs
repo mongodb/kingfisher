@@ -627,7 +627,7 @@ mod tests {
             let mut updater = Updater::new(Some(&api_url)).unwrap();
             // Keep the production transport policy; trust only the ephemeral test CA.
             updater.client = Updater::client_builder()
-                .tls_certs_merge([trust])
+                .tls_certs_only([trust])
                 .no_proxy()
                 .timeout(Duration::from_secs(5))
                 .build()

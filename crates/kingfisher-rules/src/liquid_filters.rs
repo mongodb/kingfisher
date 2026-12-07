@@ -117,6 +117,8 @@ impl Filter for ReplaceFilter {
     }
 }
 
+mod microsoft_cask;
+
 #[derive(Debug, FilterParameters)]
 struct LstripCharsArgs {
     #[parameter(
@@ -1137,7 +1139,7 @@ impl Filter for RsaSha256Filter {
 }
 
 fn sign_rs256(message: &[u8], key_pem: &[u8], filter: &str) -> Result<String> {
-    use aws_lc_rs::{rand::SystemRandom, signature, signature::KeyPair};
+    use aws_lc_rs::{rand::SystemRandom, signature};
 
     // Never include parser errors or key material in template diagnostics.
     let pem = pem::parse(key_pem)
@@ -1158,7 +1160,7 @@ fn sign_rs256(message: &[u8], key_pem: &[u8], filter: &str) -> Result<String> {
         signature::RsaKeyPair::from_der(&der)
     }
     .map_err(|_| LiquidError::with_msg(format!("{filter}: invalid RSA private key")))?;
-    let mut signature = vec![0; key.public_key().modulus_len()];
+    let mut signature = vec![0; key.public_modulus_len()];
     key.sign(&signature::RSA_PKCS1_SHA256, &SystemRandom::new(), message, &mut signature)
         .map_err(|_| LiquidError::with_msg(format!("{filter}: signing failed")))?;
     Ok(general_purpose::URL_SAFE_NO_PAD.encode(signature))
@@ -1317,6 +1319,7 @@ pub(crate) fn register_checksum_filters(builder: liquid::ParserBuilder) -> liqui
         .filter(IsoTimestampNoFracFilter)
         .filter(Rfc1123DateFilter)
         .filter(UuidFilter)
+        .filter(microsoft_cask::MicrosoftCaskChecksumValidFilter)
         .filter(Bip39ValidFilter)
         .filter(LuhnValidFilter)
         .filter(IbanValidFilter)

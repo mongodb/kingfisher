@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Azure OpenAI Resource
+    id: kingfisher.azure-openai.resource
+    visible: false
+    confidence: medium
+    pattern: |
+      (?x)
+      (?: \A | [\s"'=:(,] )
+      (?i:https://) ([A-Za-z0-9][A-Za-z0-9-]{0,61}[A-Za-z0-9])
+      (?i:\.openai\.azure\.com) (?: \z | [/\s"',;)\]}] )
+    examples:
+      - AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+      - '"base_url": "https://example-resource.openai.azure.com/openai/v1/"'
+    negative_examples:
+      - https://example-resource.openai.azure.com.example.com
+      - https://example-resource.openai.azure.com@example.com
+      - https://example-resource.openai.azure.com:443
+      - https://bad.example-resource.openai.azure.com/
+      - https://example.com/https://example-resource.openai.azure.com/
+      - http://example-resource.openai.azure.com/
+    references:
+      - https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftcognitiveservices
+      - https://github.com/Azure/azure-sdk-for-net/blob/e9596a30f5c9c262db634085553c2426d25cce6d/LICENSE.txt
+      - https://github.com/Azure/azure-sdk-for-net/blob/e9596a30f5c9c262db634085553c2426d25cce6d/sdk/openai/Azure.AI.OpenAI/src/Custom/AzureOpenAIClient.cs#L74-L90
+
+  - name: Azure OpenAI API Key
+    id: kingfisher.azure-openai.api-key
+    confidence: medium
+    pattern: |
+      (?ix)
+      (?:
+        \b (?:
+          azure[._-]?openai
+          (?:
+            [._-]? (?: secret | private | access | api | auth )? [._-]? (?: key | token | secret )
+            | ["'\x60]? \]? [\t\x20]{0,12} [:=] [\t\x20]{0,12} \{? [\r\n\t\x20]{0,24}
+              ["'\x60]? (?: secret | private | access | api | auth )? [._-]? (?: key | token | secret )
+          )
+          | openai[._-]?(?:api[._-]?)?(?:key|token|secret)
+        )
+        ["'\x60]? \]? [\t\x20]{0,16} [:=]
+        | (?: \A | [\s"'] )
+          https://[a-z0-9][a-z0-9-]{0,61}[a-z0-9]\.openai\.azure\.com(?:/[a-z0-9._~/?&=:%+-]{0,128})? ["']?
+          [\t\x20]{1,16} (?: \\ \r?\n [\t\x20]{0,16} )?
+          (?: -H | --header ) [\t\x20]{1,16} ["'] api-key [\t\x20]{0,16} :
+      )
+      [\t\x20]{0,16} ["'\x60]?
+      (
+        [0-9a-f]{32}
+        | (?-i:[[:alnum:]]{52} JQQJ99 [[:alnum:]][A-L] [[:alnum:]]{12} AAAB ACOG [[:alnum:]]{4})
+      ) (?: \z | [\s"'\x60,;)\]}] )
+    min_entropy: 3.0
+    pattern_requirements:
+      min_digits: 2
+      checksum:
+        actual:
+          template: "true"
+        expected: >-
+          {% if MATCH.size == 32 %}true{% else %}{{ MATCH | microsoft_cask_checksum_valid }}{% endif %}
+    examples:
+      - |
+        AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+        AZURE_OPENAI_API_KEY=ed316b7a2e94c756a40f8d519fc80b62
+      - |
+        AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+        azure_openai:
+          api_key: "ed316b7a2e94c756a40f8d519fc80b62"
+      - '{"base_url": "https://example-resource.openai.azure.com/openai/v1/", "AZURE_OPENAI_KEY": "9E63F301DB78C156432DCFA4512EB087"}'
+      - |-
+        OPENAI_API_KEY=ed316b7a2e94c756a40f8d519fc80b62
+        AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+      - |-
+        process.env["AZURE_OPENAI_ENDPOINT"] = "https://example-resource.openai.azure.com";
+        process.env["AZURE_OPENAI_API_KEY"] = "ed316b7a2e94c756a40f8d519fc80b62";
+      - 'curl https://example-resource.openai.azure.com/openai/v1/models -H "api-key: ed316b7a2e94c756a40f8d519fc80b62"'
+      - |-
+        curl "https://example-resource.openai.azure.com/openai/v1/models" \
+          --header "api-key: ed316b7a2e94c756a40f8d519fc80b62"
+      - |-
+        AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+        AZURE_OPENAI_API_KEY=VKd29fPT2Xk2PgU0vN9qYJJ7eyul1nvf22YK0rie8PBu8r2wIIzlJQQJ99CLFSgzeR8dVDNqAAABACOG3gS2
+      - |-
+        AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+        AZURE_OPENAI_API_KEY=VKd29fPT2Xk2PgU0vN9qYJJ7eyul1nvf22YK0rie8PBu8r2wIIzlJQQJ99CLFSgzeR8dVDNqAAABACOGyTTq
+    negative_examples:
+      - API_KEY=ed316b7a2e94c756a40f8d519fc80b62
+      - api-key=ed316b7a2e94c756a40f8d519fc80b62
+      - 'curl https://example-resource.openai.azure.com/openai/v1/models -H "x-api-key: ed316b7a2e94c756a40f8d519fc80b62"'
+      - |-
+        AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+        curl https://other.example/api -H "api-key: ed316b7a2e94c756a40f8d519fc80b62"
+      - AZURE_OPENAI_API_KEY=ed316b7a2e94c756a40f8d519fc80b620
+      - AZURE_OPENAI_API_KEY=ed316b7a2e94c756a40f8d519fc80b6
+      - AZURE_OPENAI_API_KEY=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      - AZURE_OPENAI_API_KEY=ed316b7a2e94c756a40f8d519fc80b62_more
+      - AZURE_OPENAI_API_KEY=VKd29fPT2Xk2PgU0vN9qYJJ7eyul1nvf22YK0rie8PBu8r2wIIzlJQQJ99CLFSgzeR8dVDNqAAAAACOGL6Zm
+      - AZURE_OPENAI_API_KEY=VKd29fPT2Xk2PgU0vN9qYJJ7eyul1nvf22YK0rie8PBu8r2wIIzlJQQJ99CLFSgzeR8dVDNqAAABACOGL6Zm0A==
+      - AZURE_OPENAI_API_KEY=VKd29fPT2Xk2PgU0vN9qYJJ7eyul1nvf22YK0rie8PBu8r2wIIzlJQQJ9DCLFSgzeR8dVDNqAAABACOGL6Zm
+      - |-
+        AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+        AZURE_OPENAI_API_KEY=VKd29fPT2Xk2PgU0vN9qYJJ7eyul1nvf22YK0rie8PBu8r2wIIzlJQQJ99CLFSgzeR8dVDNqAAABACOG3gS3
+    references:
+      - https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/models#list-models
+      - https://learn.microsoft.com/en-us/azure/developer/ai/how-to/switching-endpoints#api-key-authentication
+      - https://learn.microsoft.com/en-us/azure/service-connector/how-to-integrate-openai
+      - https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftcognitiveservices
+      - https://github.com/microsoft/Spring-AI-for-Beginners/blob/9f593aca627790eb65415e2361bdd5e0c32a675a/LICENSE
+      - https://github.com/microsoft/Spring-AI-for-Beginners/blob/9f593aca627790eb65415e2361bdd5e0c32a675a/01-introduction/infra/README.md#L351-L356
+      - https://github.com/Azure/azure-sdk-for-net/blob/e9596a30f5c9c262db634085553c2426d25cce6d/LICENSE.txt
+      - https://github.com/Azure/azure-sdk-for-net/blob/e9596a30f5c9c262db634085553c2426d25cce6d/sdk/openai/Azure.AI.OpenAI/src/Custom/AzureOpenAIClient.cs#L340-L352
+      - https://github.com/Azure/azure-rest-api-specs/blob/7d33abc50a94311cacc57b41fed0ad73cbca51c2/LICENSE
+      - https://github.com/Azure/azure-rest-api-specs/blob/7d33abc50a94311cacc57b41fed0ad73cbca51c2/specification/ai-foundry/data-plane/Foundry/src/openai/models/routes.generated.tsp#L12-L25
+      - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/LICENSE
+      - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/PreciselyClassifiedSecurityKeys/SEC101_206_AzureOpenAILegacyCommonAnnotatedSecurityKey.cs#L8-L15
+      - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/PreciselyClassifiedSecurityKeys/CognitiveServiceLegacyCommonAnnotatedSecurityKey.cs#L10-L31
+      - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/PreciselyClassifiedSecurityKeys/LegacyCommonAnnotatedSecurityAccessKey.cs#L25-L46
+      - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/LegacyCommonAnnotatedSecurityKey.cs#L38-L68
+      - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/LegacyCommonAnnotatedSecurityKey.cs#L103-L160
+      - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/IdentifiableSecrets.cs#L483-L521
+      - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/LegacyCaskProviderSignatures.cs#L120
+    depends_on_rule:
+      - rule_id: kingfisher.azure-openai.resource
+        variable: RESOURCE
+        within: 5L
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          resource: RESOURCE
+        expression: >-
+          let resource = components["resource"]?.secret ?? "";
+          let token = finding.secret;
+          let safe_resource = resource matches "^[A-Za-z0-9][A-Za-z0-9-]{0,61}[A-Za-z0-9]$";
+          let safe_token = token matches "^[0-9A-Fa-f]{32}$" ||
+            token matches "^[A-Za-z0-9]{52}JQQJ99[A-Za-z0-9][A-L][A-Za-z0-9]{12}AAABACOG[A-Za-z0-9]{4}$";
+          safe_resource && safe_token ? (
+            let r = http.get("https://" + resource + ".openai.azure.com/openai/v1/models",
+              {"api-key": token, "Accept": "application/json"});
+            r.status == 200 && r.json.object == "list" && type(r.json.data) == "array" ?
+              {"result": "valid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "invalid Azure OpenAI resource label or key format"}

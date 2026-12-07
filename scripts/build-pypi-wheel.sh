@@ -8,7 +8,7 @@ Usage:
     --binary /path/to/kingfisher[.exe] \
     --version 1.2.3 \
     --plat-name manylinux_2_17_x86_64 \
-    [--out-dir dist-pypi]
+    [--out-dir dist-pypi] [--notices-dir /path/to/release/notices]
 
 Notes:
   - Build the Rust binary for your target platform before running this script.
@@ -20,6 +20,7 @@ binary_path=""
 version=""
 plat_name=""
 out_dir="dist-pypi"
+notices_dir=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -37,6 +38,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --out-dir)
       out_dir="$2"
+      shift 2
+      ;;
+    --notices-dir)
+      notices_dir="$2"
       shift 2
       ;;
     -h|--help)
@@ -106,12 +111,25 @@ fi
 
 
 root_dir="$(git rev-parse --show-toplevel)"
+if [[ -n "$notices_dir" ]]; then
+  notices_dir="$(cd "$notices_dir" && pwd)"
+fi
 cd "$root_dir"
+mkdir -p "$out_dir"
+out_dir="$(cd "$out_dir" && pwd)"
 
-pkg_dir="$root_dir/pypi"
+pkg_dir="$(mktemp -d)"
+trap 'rm -rf -- "$pkg_dir"' EXIT
+cp pypi/{pyproject.toml,hatch_build.py,README.md} "$pkg_dir/"
+mkdir -p "$pkg_dir/kingfisher/bin"
+cp pypi/kingfisher/{__init__.py,__main__.py} "$pkg_dir/kingfisher/"
 bin_dir="$pkg_dir/kingfisher/bin"
 
-mkdir -p "$bin_dir" "$out_dir"
+if [[ -n "$notices_dir" ]]; then
+  cp "$notices_dir"/{LICENSE,NOTICE,THIRD_PARTY_NOTICES} "$pkg_dir/"
+else
+  cp LICENSE NOTICE third-party/cli/THIRD_PARTY_NOTICES "$pkg_dir/"
+fi
 
 binary_name="kingfisher"
 if [[ "$binary_path" == *.exe ]]; then
@@ -145,4 +163,5 @@ if [[ ! -f "$expected_wheel" ]]; then
   exit 1
 fi
 
+"$PYTHON" "$root_dir/scripts/check-pypi-cli-wheel.py" "$expected_wheel" "$pkg_dir"
 echo "Built wheel(s) in $out_dir"

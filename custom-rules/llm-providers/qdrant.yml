@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Qdrant Cloud Management Key
+    id: kingfisher.qdrant-cloud-management-key
+    pattern: |-
+      (?xi)
+      (?:
+        \b qdrant (?:.|[\n\r]){0,48}? (?:cloud|management|account)
+        (?:.|[\n\r]){0,32}? (?:secret|private|access|api|key|token|auth(?:orization)?)
+        | api\.cloud\.qdrant\.io (?:.|[\n\r]){0,48}? (?:authorization|apikey|token)
+      )
+      (?:.|[\n\r]){0,24}?
+      [^[:xdigit:]-]
+      (
+        [0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}
+        \| [A-Za-z0-9_-]{54}
+      ) (?:[^A-Za-z0-9_-]|\z)
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+    examples:
+      - 'QDRANT_CLOUD_API_KEY="a8c51f93-4dc3-454f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"'
+      - 'qdrant.cloud_management_key = "a8c51f93-4dc3-454f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"'
+      - 'curl https://api.cloud.qdrant.io/api/account/v1/accounts -H "Authorization: apikey a8c51f93-4dc3-454f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"'
+    negative_examples:
+      - 'OTHER_API_KEY="a8c51f93-4dc3-454f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"'
+      - 'QDRANT_CLOUD_API_KEY="your_api_key_here"'
+      - 'qdrant.api_key = "a8c51f93-4dc3-454f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"'
+      - 'QDRANT_CLOUD_API_KEY="a8c51f93-4dc3-354f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"'
+      - 'QDRANT_CLOUD_API_KEY="a8c51f93-4dc3-454f-6680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"'
+      - 'QDRANT_CLOUD_API_KEY="a8c51f93-4dc3-454f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5AX"'
+      - 'QDRANT_CLOUD_API_KEY="a8c51f93-4dc3-454f-a680-e1df4011ac92.Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"'
+    references:
+      - https://qdrant.tech/documentation/cloud-automation/cloud-api/
+      - https://qdrant.tech/documentation/cloud-automation/
+      - https://qdrant.tech/documentation/cloud-rbac/permission-reference/
+      - https://github.com/qdrant/qdrant-cloud-public-api/blob/455c00289dddcee2ccc97c3f8f9397b080e1202b/proto/qdrant/cloud/account/v1/account.proto#L24-L42
+      - https://github.com/qdrant/qcloud-cli/blob/f48f3ab71d35b72f8f98301ed9d73454512a238b/internal/qcloudapi/client.go#L78-L89
+      - https://github.com/qdrant/qcloud-cli/blob/f48f3ab71d35b72f8f98301ed9d73454512a238b/README.md#L166-L173
+    depends_on_rule:
+      - rule_id: kingfisher.qdrant-cloud-management-key.endpoint
+        variable: QDRANT_CLOUD_ENDPOINT
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          endpoint: QDRANT_CLOUD_ENDPOINT
+        expression: >-
+          let assignment = trim(components["endpoint"]?.secret ?? "grpc.cloud.qdrant.io:443");
+          let input = trim(trimPrefix(trim(trimPrefix(assignment, "QDRANT_CLOUD_ENDPOINT")), "="));
+          let endpoint = lower(trimSuffix(
+            input startsWith "\"" && input endsWith "\"" ? trimPrefix(trimSuffix(input, "\""), "\"") :
+            input startsWith "'" && input endsWith "'" ? trimPrefix(trimSuffix(input, "'"), "'") : input, "/"));
+          !(endpoint in ["grpc.cloud.qdrant.io:443", "https://api.cloud.qdrant.io", "https://api.cloud.qdrant.io:443"])
+            ? {"result": "skipped", "reason": "Qdrant Cloud Management API origin required"} : (
+              let r = http.get("https://api.cloud.qdrant.io/api/account/v1/accounts",
+                {"Authorization": "apikey " + finding.secret, "Accept": "application/json"});
+              r.status == 200 && type(r.json?.items) == "array" && len(r.json.items) > 0 &&
+                all(r.json.items, type(#) == "map" && type(#?.id) == "string" && #.id != "")
+                ? {"result": "valid"}
+                : r.status == 401 && r.json?.code == 401 &&
+                    (r.json?.message == "PAK not found" || (r.json?.message ?? "") startsWith "invalid JWT format:")
+                  ? {"result": "invalid"} : validate.unknown(r)
+            )
+
+  - name: Qdrant Cloud Management API Endpoint
+    id: kingfisher.qdrant-cloud-management-key.endpoint
+    visible: false
+    confidence: medium
+    min_entropy: 0
+    pattern: |
+      (?xm)
+      ^ [\t\x20]* (?:export[\t\x20]+)? (QDRANT_CLOUD_ENDPOINT [\t\x20]* = [^\r\n]*) \r? $
+    examples:
+      - 'QDRANT_CLOUD_ENDPOINT=grpc.cloud.qdrant.io:443'
+      - 'QDRANT_CLOUD_ENDPOINT=https://control.internal.example'
+      - 'QDRANT_CLOUD_ENDPOINT='
+    negative_examples:
+      - 'QDRANT_URL=https://cluster-example.eu-central.aws.cloud.qdrant.io:6333'
+    references:
+      - https://github.com/qdrant/qcloud-cli/blob/f48f3ab71d35b72f8f98301ed9d73454512a238b/README.md#L166-L173
+
+  - name: Qdrant Database API Key
+    id: kingfisher.qdrant-database-api-key
+    pattern: |-
+      (?xi)
+      (?:
+        \b qdrant (?:[._-]?(?:client|db|database|cluster))?
+        (?:
+          [._-]?(?:api[._-]?key|apikey|token|secret)
+          | [\t\x20]{0,4} [({\[:,.] [^\r\n]{0,64}? \b (?:api[._-]?key|apikey|token|secret)
+        )
+        | \.cloud\.qdrant\.io (?::(?:443|6333))? (?:.|[\n\r]){0,48}? (?:api-key|authorization)
+      )
+      ["'\x60]? \]? [\t\x20]{0,16}
+      (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+      ["'\x60]?
+      (?-i:([A-Za-z0-9._~-]{24,1536}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_api_key, your-api-key, replace_with, replace-with]
+    examples:
+      - 'QDRANT_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'os.environ["QDRANT_API_KEY"] = "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'QdrantClient(url="https://cluster.cloud.qdrant.io:6333", api_key="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc")'
+      - 'curl https://cluster.cloud.qdrant.io:6333/collections -H "api-key: zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+    negative_examples:
+      - 'OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'QDRANT_API_KEY="your_api_key_here"'
+      - 'qdrant.cloud_api_key = "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+    references:
+      - https://qdrant.tech/documentation/cloud/authentication/
+      - https://qdrant.tech/documentation/cloud/cluster-access/
+      - https://api.qdrant.tech/api-reference/collections/get-collections
+      - https://github.com/qdrant/qdrant-client/blob/1b5bb8589e5a8c124bcf80164736c7c92370c871/qdrant_client/qdrant_remote.py#L157-L177
+      - https://github.com/qdrant/qdrant/blob/23065a0bf6857c3e5da45f6c8939cc746cc0580e/src/common/auth/mod.rs#L142-L149
+      - https://github.com/qdrant/qdrant/blob/23065a0bf6857c3e5da45f6c8939cc746cc0580e/src/actix/auth.rs#L160-L167
+    depends_on_rule:
+      - rule_id: kingfisher.qdrant-database-api-key.url
+        variable: QDRANT_URL
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          url: QDRANT_URL
+        expression: >-
+          let assignment = trim(components["url"]?.secret ?? "");
+          let input = trim(trimPrefix(trim(trimPrefix(assignment, "QDRANT_URL")), "="));
+          let origin = lower(trimSuffix(
+            input startsWith "\"" && input endsWith "\"" ? trimPrefix(trimSuffix(input, "\""), "\"") :
+            input startsWith "'" && input endsWith "'" ? trimPrefix(trimSuffix(input, "'"), "'") : input, "/"));
+          !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:[.][a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.](?:aws|azure|gcp))?[.]cloud[.]qdrant[.]io(?::(?:443|6333))?$")
+            ? {"result": "skipped", "reason": "Qdrant Managed Cloud HTTPS cluster origin required"} : (
+              let url = origin + "/collections";
+              let anon = http.get(url, {"Accept": "application/json"});
+              anon.status != 401 || trim(anon.body) != "Must provide an API key or an Authorization bearer token"
+                ? validate.unknown(anon) : (
+                  let r = http.get(url, {"api-key": finding.secret, "Accept": "application/json"});
+                  r.status == 200 && r.json?.status == "ok" && type(r.json?.result?.collections) == "array" &&
+                    all(r.json.result.collections, type(#) == "map" && type(#?.name) == "string")
+                    ? {"result": "valid"}
+                    : (r.status == 401 && trim(r.body) == "Invalid API key or JWT") ||
+                        (r.status == 403 && trim(r.body) in ["ExpiredSignature", "InvalidSignature"])
+                      ? {"result": "invalid"} : validate.unknown(r)
+                )
+            )
+
+  - name: Qdrant Database URL
+    id: kingfisher.qdrant-database-api-key.url
+    visible: false
+    confidence: medium
+    min_entropy: 0
+    pattern: |
+      (?xm)
+      ^ [\t\x20]* (?:export[\t\x20]+)? (QDRANT_URL [\t\x20]* = [^\r\n]*) \r? $
+    examples:
+      - 'QDRANT_URL=https://cluster-example.eu-central.aws.cloud.qdrant.io:6333'
+      - 'export QDRANT_URL="http://localhost:6333"'
+      - 'QDRANT_URL='
+    negative_examples:
+      - 'OTHER_URL=https://cluster-example.eu-central.aws.cloud.qdrant.io:6333'
+    references:
+      - https://qdrant.tech/course/essentials/day-0/qdrant-cloud/

@@ -28,6 +28,7 @@ fn finding(captures: Vec<SerializableCapture>) -> Match {
         dependent_captures: Default::default(),
         ambiguous_dependencies: Default::default(),
         dependency_candidates: Default::default(),
+        utf16_columns: None,
     }
 }
 

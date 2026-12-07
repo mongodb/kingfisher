@@ -627,16 +627,58 @@ pub fn is_ssrf_safe_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// Returns `true` if `error` or any error in its `.source()` chain is an
+/// [`SsrfBlockedError`].
+///
+/// This lets HTTP callers distinguish a connect-time SSRF refusal from
+/// [`SsrfSafeResolver`] (which `reqwest` wraps inside a connect `reqwest::Error`)
+/// from ordinary network or DNS failures.
+pub fn error_contains_ssrf_block(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err.is::<SsrfBlockedError>() {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+/// `reqwest::dns::Resolve` implementation that validates every resolved IP address against
+/// [`is_ssrf_safe_ip`] at connection time.
+///
+/// Attaching this resolver to a `reqwest::Client` eliminates the DNS-rebinding TOCTOU
+/// window between preflight [`check_url_resolvable`] and the actual socket dial.
+#[derive(Debug, Clone, Copy)]
+pub struct SsrfSafeResolver {
+    allow_internal_ips: bool,
+}
+
+impl SsrfSafeResolver {
+    pub const fn new(allow_internal_ips: bool) -> Self {
+        Self { allow_internal_ips }
+    }
+}
+
+impl reqwest::dns::Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let allow_internal_ips = self.allow_internal_ips;
+        Box::pin(async move {
+            let addrs = resolve_host_addresses(&host, 0, allow_internal_ips).await?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Check if a URL can be resolved via DNS, with SSRF protection against
 /// internal/private IP addresses.
 ///
-/// **Note:** This is a preflight check — the HTTP client will perform its own
-/// DNS resolution when connecting. A DNS-rebinding attack could theoretically
-/// return a public IP for this check and a private IP for the actual connection.
-/// Fully eliminating this TOCTOU gap would require a custom resolver/connector
-/// that pins resolved IPs. In practice, callers should also disable automatic
-/// redirects or use a redirect-blocking policy on the HTTP client to mitigate
-/// the most practical exploitation paths.
+/// Callers making HTTP requests with `reqwest` should also attach
+/// [`SsrfSafeResolver`] to their `reqwest::Client` so resolved IP addresses are
+/// validated again at connection time (closing the DNS-rebinding TOCTOU window)
+/// and disable automatic redirects.
 pub async fn check_url_resolvable(
     url: &Url,
     allow_internal_ips: bool,
@@ -654,14 +696,15 @@ pub async fn check_url_resolvable(
 /// comma-separated MongoDB seed lists or multi-host Postgres configs. Callers
 /// must invoke this for **every** host they are about to dial, because a single
 /// unchecked host is enough to turn the scanner into an SSRF primitive.
-///
-/// The TOCTOU caveat documented on [`check_url_resolvable`] applies here too.
 pub async fn check_host_resolvable(
     host: &str,
     port: u16,
     allow_internal_ips: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    resolve_host_addresses(host, port, allow_internal_ips).await.map(|_| ())
+    resolve_host_addresses(host, port, allow_internal_ips)
+        .await
+        .map(|_| ())
+        .map_err(|err| err as Box<dyn std::error::Error>)
 }
 
 /// Resolve once and retain the SSRF-approved addresses for callers that can pin connections.
@@ -669,7 +712,7 @@ pub(crate) async fn resolve_host_addresses(
     host: &str,
     port: u16,
     allow_internal_ips: bool,
-) -> Result<Vec<std::net::SocketAddr>, Box<dyn std::error::Error>> {
+) -> Result<Vec<std::net::SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
     // Tolerate bracketed IPv6 literals (`[::1]`) and a stray trailing dot on
     // fully-qualified names (`example.com.`).
     let host = host.trim();
@@ -1187,5 +1230,52 @@ mod tests {
     #[tokio::test]
     async fn check_host_resolvable_rejects_empty_host() {
         assert!(check_host_resolvable("   ", 3306, false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ssrf_safe_resolver_blocks_localhost_at_connect_time_and_preserves_error_type() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let app = axum::Router::new().fallback(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { "ok" }
+        });
+        let listener =
+            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let blocking_client = Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(SsrfSafeResolver::new(false)))
+            .build()
+            .unwrap();
+        let err = blocking_client
+            .get(format!("http://localhost:{port}/rebind"))
+            .send()
+            .await
+            .expect_err("connect-time SSRF resolver must refuse localhost");
+        assert!(
+            error_contains_ssrf_block(&err),
+            "reqwest connect error should preserve SsrfBlockedError in source chain: {err:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let allowing_client = Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(SsrfSafeResolver::new(true)))
+            .build()
+            .unwrap();
+        let resp =
+            allowing_client.get(format!("http://localhost:{port}/rebind")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

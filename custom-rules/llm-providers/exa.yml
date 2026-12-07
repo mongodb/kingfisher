@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Exa API Key
+    id: kingfisher.exa-api-key
+    pattern: |
+      (?xi)
+      (?:
+        (?:\A|[^A-Za-z0-9_./-]) exa (?: [._-] us )?
+        (?:
+          [._-]? (?: secret | private | access | api[._-]?key | apikey | key | token | auth(?:orization)? )
+          | (?: client | sdk )? [\t\x20]{0,4} [({\[:,.] (?:.|[\n\r]){0,40}?
+            \b (?: secret | private | access | api[._-]?key | apikey | key | token | auth(?:orization)? )
+        )
+        ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+        | (?: \A | [\s"'] ) https://api\.exa\.ai/[A-Za-z0-9._~/?&=:%+-]{1,128} ["']?
+          (?:.|[\n\r]){0,48}?
+          (?: x-api-key | authorization ) ["'\x60]? [\t\x20]{0,16} : [\t\x20]{0,16} (?: bearer [\t\x20]{1,8} )? ["'\x60]?
+      )
+      ([[:xdigit:]]{8}(?:-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12})
+      (?:[^[:xdigit:]-]|\z)
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+    examples:
+      - 'EXA_API_KEY="51e56a4c-f427-4a63-a6b3-f370ccb00d6c"'
+      - '"EXA_API_KEY": "1b9a0b4f-2a77-45be-a17c-1d04c36bbd05"'
+      - 'process.env["EXA_US_API_KEY"] = "1b9a0b4f-2a77-45be-a17c-1d04c36bbd05"'
+      - 'const exa = new Exa({ apiKey: "51e56a4c-f427-4a63-a6b3-f370ccb00d6c" });'
+      - 'exa_token = "1b9a0b4f-2a77-45be-a17c-1d04c36bbd05"'
+      - |-
+        curl -X GET 'https://api.exa.ai/monitors' \
+          -H "x-api-key: 51e56a4c-f427-4a63-a6b3-f370ccb00d6c"
+      - 'curl https://api.exa.ai/search --header "Authorization: Bearer 1b9a0b4f-2a77-45be-a17c-1d04c36bbd05"'
+    negative_examples:
+      - 'EXA_API_KEY="YOUR_API_KEY"'
+      - 'OTHER_API_KEY="51e56a4c-f427-4a63-a6b3-f370ccb00d6c"'
+      - 'EXA_EU_API_KEY="51e56a4c-f427-4a63-a6b3-f370ccb00d6c"'
+      - 'curl https://api.eu.exa.ai/search -H "x-api-key: 51e56a4c-f427-4a63-a6b3-f370ccb00d6c"'
+      - 'curl https://api.exa.ai.example.org/monitors -H "x-api-key: 51e56a4c-f427-4a63-a6b3-f370ccb00d6c"'
+      - 'curl https://example.org/https://api.exa.ai/monitors -H "x-api-key: 51e56a4c-f427-4a63-a6b3-f370ccb00d6c"'
+      - 'EXA_API_KEY="51e56a4c-f427-4a63-a6b3-f370ccb00d6c0"'
+      - 'EXA_API_KEY="00000000-0000-4000-8000-000000000000"'
+    references:
+      - https://exa.ai/docs/reference/team-management/rotate-api-key
+      - https://exa.ai/docs/reference/monitors/list-monitors
+      - https://github.com/exa-labs/exa-py/blob/cc3fbfd6cd5930b1270c91362ce136cae6ce3e61/README.md#L410-L425
+      - https://github.com/exa-labs/exa-py/blob/cc3fbfd6cd5930b1270c91362ce136cae6ce3e61/exa_py/api.py#L2561-L2581
+      - https://github.com/exa-labs/exa-py/blob/cc3fbfd6cd5930b1270c91362ce136cae6ce3e61/exa_py/monitors/base.py#L13-L33
+      - https://github.com/exa-labs/exa-py/blob/cc3fbfd6cd5930b1270c91362ce136cae6ce3e61/exa_py/monitors/client.py#L191-L224
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.get("https://api.exa.ai/monitors?limit=1",
+            {"x-api-key": finding.secret});
+          r.status == 200 && type(r.json?.data) == "array" && type(r.json?.hasMore) == "bool"
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.tag == "INVALID_API_KEY"
+              ? {"result": "invalid"} : validate.unknown(r)
+
+  - name: Exa EU API Key
+    id: kingfisher.exa-eu-api-key
+    pattern: |
+      (?xi)
+      (?:
+        (?:\A|[^A-Za-z0-9_./-]) exa [._-] eu
+        (?:
+          [._-]? (?: secret | private | access | api[._-]?key | apikey | key | token | auth(?:orization)? )
+          | (?: client | sdk )? [\t\x20]{0,4} [({\[:,.] (?:.|[\n\r]){0,40}?
+            \b (?: secret | private | access | api[._-]?key | apikey | key | token | auth(?:orization)? )
+        )
+        ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+        | (?: \A | [\s"'] ) https://api\.eu\.exa\.ai/[A-Za-z0-9._~/?&=:%+-]{1,128} ["']?
+          (?:.|[\n\r]){0,48}?
+          (?: x-api-key | authorization ) ["'\x60]? [\t\x20]{0,16} : [\t\x20]{0,16} (?: bearer [\t\x20]{1,8} )? ["'\x60]?
+      )
+      ([[:xdigit:]]{8}(?:-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12})
+      (?:[^[:xdigit:]-]|\z)
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+    examples:
+      - 'EXA_EU_API_KEY="542f0a99-a72c-4664-a543-0d9a3e71a2f8"'
+      - 'os.environ["EXA_EU_API_KEY"] = "24c2a3d8-d527-417f-b10a-5cf180e911d3"'
+      - 'exa_eu_token = "542f0a99-a72c-4664-a543-0d9a3e71a2f8"'
+      - 'curl https://api.eu.exa.ai/search -H "x-api-key: 542f0a99-a72c-4664-a543-0d9a3e71a2f8"'
+    negative_examples:
+      - 'EXA_API_KEY="542f0a99-a72c-4664-a543-0d9a3e71a2f8"'
+      - 'EXA_US_API_KEY="542f0a99-a72c-4664-a543-0d9a3e71a2f8"'
+      - 'curl https://api.exa.ai/search -H "x-api-key: 542f0a99-a72c-4664-a543-0d9a3e71a2f8"'
+      - 'curl https://api.eu.exa.ai.example.org/search -H "Authorization: Bearer 542f0a99-a72c-4664-a543-0d9a3e71a2f8"'
+      - 'EXA_EU_API_KEY="542f0a99-a72c-4664-a543-0d9a3e71a2f80"'
+      - 'EXA_EU_API_KEY="${EXA_EU_API_KEY}"'
+    references:
+      - https://github.com/exa-labs/exa-py/blob/cc3fbfd6cd5930b1270c91362ce136cae6ce3e61/README.md#L410-L425
+      - https://exa.ai/blog/eu-data-residency
+      - https://exa.ai/docs/reference/team-management/rotate-api-key
+      - https://exa.ai/docs/reference/monitors/list-monitors

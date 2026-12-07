@@ -220,6 +220,7 @@ mod tests {
                 no_extract_archives: false,
                 extraction_depth: 2,
                 exclude: Vec::new(), // Exclude patterns
+                modified_after: None,
                 no_binary: true,
             },
             confidence: ConfidenceLevel::Medium,
@@ -331,6 +332,7 @@ mod tests {
             dependent_captures: std::collections::BTreeMap::new(),
             ambiguous_dependencies: Default::default(),
             dependency_candidates: Default::default(),
+            utf16_columns: None,
         }
     }
 

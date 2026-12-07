@@ -14,24 +14,40 @@ and a retirement condition; it is not a shortcut around upstream contribution.
 When Betterleaks provides equivalent detection and live validation, its detector is preferred
 and the redundant Veles detector can be retired after compatibility review. Detection-only
 overlap does not replace Veles validation or operational capabilities.
+These retired Veles IDs still work in rule selectors and `rules.disabled`. Use the
+corresponding Betterleaks ID in new configurations:
 
-The current built-in catalog contains **503 rules**, including five first-party connection-string
-rules, selected Veles rules, and hidden component/helper rules. See the
-[built-in rules listing](builtin-rules.md) for the per-rule catalog and
+| Retired Veles ID | Replacement |
+| --- | --- |
+| `veles.secrets/grokxaiapikey` | `betterleaks.xai-api-key` |
+| `veles.secrets/openrouter` | `betterleaks.openrouter-api-key` |
+| `veles.secrets/postmanapikey` | `betterleaks.postman-api-token` |
+| `veles.secrets/sendgrid` | `betterleaks.sendgrid-api-token` |
+
+Kingfisher embeds **620 built-in rules** in the default binary (**551 visible detectors** and
+**69 hidden component/helper rules**; **352** with live validation and **47** with direct
+revocation) — combining 502 Betterleaks rules, 22 Veles rules, and 96 first-party `kingfisher.*`
+rules (including the 5 connection-string password rules and the 91 AI and developer-infrastructure
+provider rules maintained in [`custom-rules/llm-providers/`](https://github.com/mongodb/kingfisher/tree/main/custom-rules/llm-providers/),
+all bundled by default with no `--rules-path` needed). See the
+[Rules Catalog](builtin-rules.md) for the complete per-rule listing and
 capability counts.
 
 Filename-only detectors are not imported into the built-in catalog: a filename alone is not
 evidence of an exposed secret. Content detectors may still restrict matching by path. Custom
 Kingfisher YAML and Betterleaks TOML rules continue to support explicit filename-only/path-only rules.
 
-The Betterleaks source is pinned to [v2.0.0-rc.7](https://github.com/betterleaks/betterleaks/tree/8f376ff9c31ed5309ac448fe601c5dd21b376155).
-It adds `betterleaks.mapbox-secret-token` and updates `betterleaks.mapbox-api-token` to detect
-bare structured `sk.`/`pk.` tokens while preserving upstream payload-shape and entropy filters.
+The Betterleaks source is pinned to [v2.0.0-rc.17](https://github.com/betterleaks/betterleaks/tree/768c4b6a5c6fd9a85bff89435fa4750dd2d814fa).
+The refresh adds 18 detectors, including Composio, Discord webhooks, E2B, Firecrawl, GitHub App
+client credentials, Infura, Tuist, Tumblr, and Upstash, and updates validation and analysis.
+The bundle includes 18 selected Veles detectors.
+
+`betterleaks.mapbox-secret-token` and `betterleaks.mapbox-api-token` detect bare structured
+`sk.` and `pk.` tokens with upstream payload-shape and entropy filters.
 Mapbox validation requires `TokenValid`; revoked, expired, malformed, and invalid responses
 remain inactive even with HTTP 200. Explicit analysis may look up at most 100 secret tokens
 for scopes; missing `tokens:read` permission does not invalidate a token. Harness PAT analysis
 adds user/account identity and confirmed read capability; SATs do not gain PAT user identity.
-All 22 selected Veles rules remain bundled because rc.7 does not replace their complete coverage.
 
 Existing detectors include Labelbox and Recursion API keys, NuGet API keys,
 Tailscale enrollment, legacy, OAuth client, SCIM, and webhook keys,
@@ -147,7 +163,7 @@ passwords at medium confidence. They load by default in the CLI, Rust's
 The catalog also includes `betterleaks.generic-api-key` at static low confidence, without
 its upstream confidence-upgrade computation and with all rejection filters preserved.
 The CLI, Python, and Node default minimum of medium excludes it before native regex
-compilation, selecting 502 of the 503 built-ins. Opt in with `--confidence low`, Python's
+compilation, selecting 619 of the 620 built-ins. Opt in with `--confidence low`, Python's
 `Rules(confidence="low")`, or Node's `Rules.load({ confidence: "low" })`.
 `betterleaks.generic-credential-uri` stays medium; `generic-password` and `generic-username`
 remain excluded from the catalog. Custom YAML/TOML files remain loadable; the
@@ -226,14 +242,15 @@ id = "acme-token"
 description = "Acme token"
 regex = '''\b(acme_[A-Za-z0-9]{32})\b'''
 validate = '''
-let r = http.get("https://api.example.com/me", {"Authorization": "Bearer " + finding.secret});
-r.status == 200 ? {"result": "valid", "analysis": {"id": r.json.id}} : validate.unknown(r)
+let r = http.get("https://api.example.invalid/v1/me", {"Authorization": "Bearer " + finding.secret});
+r.status == 200 && type(r.json?.id) == "string" && r.json.id != ""
+  ? {"result": "valid", "analysis": {"id": r.json.id}} : validate.unknown(r)
 '''
 analyze = '''
 {"identity": {"id": string(validation.analysis.id)}, "capabilities": analysis.capabilities({"read": true})}
 '''
 revoke = '''
-let r = http.delete("https://api.example.com/tokens/self", {"Authorization": "Bearer " + finding.secret});
+let r = http.delete("https://api.example.invalid/v1/tokens/self", {"Authorization": "Bearer " + finding.secret});
 r.status == 204 ? {"result": "revoked"} : revoke.unknown(r)
 '''
 ```
@@ -244,28 +261,196 @@ retained internally and omitted from validation reports. Revocation runs fresh
 through the explicit revoke command/API, without automatically rerunning validation
 or analysis. A submitted request without confirmation has an unknown outcome.
 
-Kingfisher YAML can also contain Expr source directly; existing AST definitions
-remain supported:
-
-```yaml
-validation:
-  type: Betterleaks
-  content:
-    expression: >-
-      let r = http.get("https://api.example.com/me", {"Authorization": "Bearer " + finding.secret});
-      r.status == 200 ? {"result": "valid"} : validate.unknown(r)
-revocation:
-  type: Betterleaks
-  content:
-    expression: >-
-      let r = http.delete("https://api.example.com/tokens/self", {"Authorization": "Bearer " + finding.secret});
-      r.status == 204 ? {"result": "revoked"} : revoke.unknown(r)
-```
-
 YAML also accepts optional `specificity` (default `0`), `tags`, and `keywords`.
 Keywords select rules case-insensitively using the complete raw or decoded source
 fragment, before content filters run. A keyword outside a Base64 payload cannot
 authorize a match inside that decoded payload. Empty keyword lists impose no gate.
+
+### Betterleaks validation in Kingfisher YAML
+
+Set `validation.type: Betterleaks` and put the validation program in
+`validation.content.expression`. The optional `validation.content.analyze` program
+runs during explicit access mapping after the credential is verified active. Use
+`blast-radius` for a known credential, `scan --blast-radius` for scan findings, or
+an explicit SDK analysis call. These fields correspond to Betterleaks TOML's
+`validate` and `analyze`. Each Kingfisher YAML field accepts an Expr source string or
+a serialized AST.
+
+This complete example uses a fictional read-only identity API at a reserved
+`.invalid` address. The sample token is synthetic. The optional account hint
+selects an account at the same fixed endpoint. For this example's API, an empty
+hint selects the provider's default account.
+
+```yaml
+rules:
+  - name: Example account hint
+    id: custom.example.acme-account
+    visible: false
+    pattern: '(?m)^ACME_ACCOUNT[\t ]*=[\t ]*([a-z0-9-]{1,32})$'
+    examples:
+      - 'ACME_ACCOUNT=fixture-account'
+
+  - name: Example Acme token
+    id: custom.example.acme-token
+    pattern: '\b(acme_[A-Za-z0-9]{32})\b'
+    examples:
+      - 'ACME_TOKEN=acme_k2T3j4M5p6B7v8L9x0Q1n2W3c4R5s6D7'
+    negative_examples:
+      - 'ACME_TOKEN=acme_short'
+    depends_on_rule:
+      - rule_id: custom.example.acme-account
+        variable: ACCOUNT_HINT
+        within: "2L"
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          account_hint: ACCOUNT_HINT
+        expression: >-
+          let account = components["account_hint"]?.secret ?? "";
+          let r = http.get("https://api.example.invalid/v1/me", {
+            "Authorization": "Bearer " + finding.secret,
+            "Accept": "application/json",
+            "X-Acme-Account": account
+          });
+          r.status == 200 && type(r.json?.id) == "string" && r.json.id != "" &&
+            type(r.json?.scopes) == "array" && all(r.json.scopes, type(#) == "string")
+            ? {"result": "valid", "metadata": {"id": r.json.id},
+                "analysis": {"id": r.json.id, "scopes": r.json.scopes}}
+            : r.status == 401 && r.json?.code == "invalid_token"
+              ? {"result": "invalid", "reason": "Provider rejected the token"}
+              : validate.unknown(r)
+        analyze: >-
+          let evidence = validation.analysis;
+          let scopes = evidence.scopes ?? [];
+          {
+            "identity": {"id": evidence.id},
+            "capabilities": analysis.capabilities({
+              "read": "objects:read" in scopes,
+              "write": "objects:write" in scopes
+            }),
+            "metadata": {"scopes": scopes}
+          }
+```
+
+#### Expression inputs and results
+
+- Use `finding.secret` for the selected credential, `finding.rule_id` for its rule ID,
+  and `finding.captures["name"]` for a named capture when a scan supplies one.
+- `components` maps an expression alias to the `variable` on a
+  [dependency](#how-depends_on_rule-works). In the example, the alias
+  `account_hint` exposes `ACCOUNT_HINT` as `components["account_hint"].secret`.
+  Associated findings can also supply `components["account_hint"].captures`.
+  An absent optional component has no entry. Use `?.` and `??` to handle it.
+  Direct CLI checks receive explicitly supplied inputs such as
+  `--var ACCOUNT_HINT=fixture-account`.
+- Use `env.get("NAME")` for an explicit rule input and
+  `env.getOrDefault("NAME", "fallback")` when that input has a safe default.
+- Bind intermediate values with `let` and return the final expression. Use
+  `if condition { value } else { fallback }` for branches. A pipe such as
+  `" scope " | trim()` passes the left value as the first argument.
+  `::trim(" scope ")` calls the built-in explicitly. Bind HTTP responses with `let`
+  before using them in a comparison chain or an omitted-true-branch ternary
+  such as `condition ?: fallback`, which can evaluate an operand twice. The example
+  uses optional field access, type guards, and `all` with `#` as the current array element.
+  HTTP helpers expose `status`, `json`, `body`, and lowercase response `headers`.
+  Use `http.get(url, headers)` for read-only probes and `http.post(url, headers, body)`
+  when the provider uses a read-only POST. Keep the destination fixed or explicitly allowlisted.
+
+Validation and analysis programs can compute string map keys and use binary literals
+such as `b"\x00\xff"`. The `date`, `duration`, `now`, and `timezone` helpers support
+time arithmetic within a program. For example,
+`(date("2025-01-15T14:00:00Z") + duration("30m")).Unix()` returns `1736951400`.
+HTTP header lookups return the first value when a header is repeated. Parenthesize
+mixed comparisons, membership tests, and coalescing in shared programs.
+
+#### Betterleaks expression semantics
+
+Use Kingfisher's optional Betterleaks semantics when porting a program that depends
+on Go Expr's JSON and map behavior. Add `expr_semantics: betterleaks` inside the
+YAML `validation.content` block, or add `kingfisherExprSemantics = "betterleaks"`
+to a custom TOML `[[rules]]` entry. The TOML setting is a Kingfisher extension.
+Omit it from files loaded directly by Betterleaks.
+
+In this mode, numbers decoded by `fromJSON` or `response.json` are floats, and
+`toJSON` emits Go-style indented JSON with HTML escaping. For duplicate keys in a
+map literal, the first entry wins. Computed map keys must evaluate to strings.
+`len` counts Unicode code points in strings and bytes in binary values.
+Private evidence passed from validation to analysis retains its Expr types, so
+analysis can call methods on a `date` or index binary data. This setting enforces
+the upstream result fields. Use `metadata` for reportable JSON values.
+
+Existing rules keep their current semantics by default. Review any signed or
+byte-matched request bodies before enabling the setting because `toJSON` changes
+the serialized bytes. For default-mode rules, pass time evidence to analysis as a
+formatted string or numeric timestamp.
+
+Return a map with a string `result` and optional `reason`, `metadata`, and `analysis`.
+Use `metadata` for a small reportable summary and `analysis` for evidence passed privately
+to the analyzer. Keep raw provider responses and credentials out of both maps.
+Kingfisher shows these validation outcomes:
+
+| Expr result | Kingfisher outcome |
+| --- | --- |
+| `valid` | `verified_active`. Require provider-specific proof, such as the expected authenticated response shape. |
+| `invalid` or `revoked` | `verified_inactive`. Require a confirmed provider rejection. |
+| `skipped` | `skipped`. Use for missing inputs or an unsupported validation route under default Kingfisher semantics. |
+| `unknown` or `error` | `unavailable`. Use `validate.unknown(response)` for an unrecognized HTTP response. |
+| `needs_validation` | `unavailable` by default. Existing Kingfisher rules can signal verified activity with a top-level `active_*` boolean set to `true`. |
+
+#### Analysis inputs and results
+
+Analysis receives the same finding and components, plus `validation.status`,
+`validation.reason`, `validation.metadata`, and `validation.analysis`. Use
+`validation.reason ?? ""` if the program supplies no reason. Reuse the private
+handoff to avoid duplicate reads. A separate read-only request can retrieve
+permissions that validation did not return. The analysis program reports
+confirmed grants and leaves the validation outcome intact.
+
+| Analysis field | Shape |
+| --- | --- |
+| `identity` | Optional object with string fields `id`, `username`, `name`, or `email`. Optional `account` supports string `id` and `name` and a `domains` array of strings. |
+| `capabilities` | Optional array of confirmed grants. `analysis.capabilities({...})` selects the true predicates from `read`, `write`, `read_secrets`, `create_credentials`, `manage_users`, and `admin`. |
+| `metadata` | Optional public object. `notes` accepts an array of strings for specific caveats. Kingfisher trims notes, drops blank entries, and removes duplicates. It reserves `analysis_error` for runtime diagnostics. |
+| `reason` | Optional string under default Kingfisher semantics. For portable caveats, use `metadata.notes`. |
+
+Kingfisher derives access-map severity from confirmed grants. Severity is
+`unknown` with no grants, `medium` with `read` alone, and `high` with any other
+grant. CLI JSON access-map output includes the normalized fields at
+`provider_metadata.betterleaks_analysis`. [Upstream Expr reference](https://github.com/betterleaks/betterleaks/blob/768c4b6a5c6fd9a85bff89435fa4750dd2d814fa/docs/config.md#validation-and-credential-analysis).
+
+#### Test the rule
+
+Save the YAML as `acme.yml` and verify matching offline:
+
+```bash
+kingfisher rules check --rules-path ./acme.yml --load-builtins=false \
+  --warnings-as-errors --no-update-check
+```
+
+To exercise live behavior locally, save a copy as `acme-mock.yml` and point its
+request URL at a loopback stub. Put the synthetic token in `fixture-token.txt`
+and configure the stub to return
+`{"id":"fixture-user","scopes":["objects:read"]}` for that credential and verify the
+method and headers. The first command checks validation. The second runs validation
+and analysis and should report identity `fixture-user` and capability `read`.
+
+```bash
+kingfisher validate --rule custom.example.acme-token --rules-path ./acme-mock.yml \
+  --no-builtins --no-update-check --format toon \
+  --enable-internal-ips-for custom.example.acme-token \
+  --var ACCOUNT_HINT=fixture-account - < ./fixture-token.txt
+
+kingfisher blast-radius --rule custom.example.acme-token --rules-path ./acme-mock.yml \
+  --no-builtins --no-update-check --format toon \
+  --enable-internal-ips-for custom.example.acme-token \
+  --var ACCOUNT_HINT=fixture-account - < ./fixture-token.txt
+```
+
+Also replay a 401 with `{"code":"invalid_token"}`, a denied or throttled response,
+and HTTP 200 with missing identity fields. Expect inactivity only for the documented
+rejection. Check that analysis performs no extra request when it uses the handoff.
 
 ### Validation response identity metadata
 
@@ -521,7 +706,7 @@ revocation:
 | visible                 | false to hide non‑secret captures (e.g. IDs)                         |
 | depends_on_rule         | Chain rules: use captures from one rule in another's validation      |
 | pattern_requirements  | Require character types and/or exclude placeholder words from matches |
-| validation              | Configure `Assumed`, `Http`, `Grpc`, typed validators, or `Raw` exception-path checks |
+| validation              | Configure `Assumed`, `Http`, `Grpc`, `Betterleaks`, typed validators, or `Raw` exception-path checks |
 | allow_internal_ips      | Request permission to validate against internal IPs. Defaults to `false`. See [internal IP validation](#internal-ip-validation). |
 | fallbacks               | Up to two named HTTP alternatives, disabled unless explicitly enabled; see [fallbacks](#ordered-http-fallback-endpoints) |
 | revocation              | Configure HTTP, AWS, or multi-step revocation for a detected secret  |
@@ -532,8 +717,9 @@ Kingfisher supports these validation types:
 
 1. `Assumed`: a rule-level marker for secret material accepted with high confidence without live validation. It produces the `Assumed Valid (Not Live-Validated)` finding status and is included by the `actionable` filter, but not by the strict `active` filter. In colorized pretty output it uses the same bright color as an active credential but with a locked icon. It counts as skipped validation by default and as successful validation with the `actionable` filter.
 2. `Http` and `Grpc`: YAML-native validation flows. Prefer these first.
-3. Typed validators: schema-level validation families already modeled in the rule schema, such as `AWS`, `AzureStorage`, `Coinbase`, `CredentialUri`, `Ethereum`, `GCP`, `MongoDB`, `MySQL`, `Postgres`, `Jdbc`, and `JWT`. `CredentialUri` dispatches a named `URI` capture (falling back to `TOKEN`) to HTTPS Basic Auth, SMTP AUTH, or a supported database validator while leaving other unsupported schemes unvalidated. `Ethereum` is deterministic and network-free; it validates key material and derives an address without claiming the address is active.
-4. Raw validators: provider-specific or protocol-specific exception paths dispatched through `validation: type: Raw`.
+3. [`Betterleaks`](#betterleaks-validation-in-kingfisher-yaml): Expr programs for validation and optional credential analysis.
+4. Typed validators: schema-level validation families already modeled in the rule schema, such as `AWS`, `AzureStorage`, `Coinbase`, `CredentialUri`, `Ethereum`, `GCP`, `MongoDB`, `MySQL`, `Postgres`, `Jdbc`, and `JWT`. `CredentialUri` dispatches a named `URI` capture (falling back to `TOKEN`) to HTTPS Basic Auth, SMTP AUTH, or a supported database validator while leaving other unsupported schemes unvalidated. `Ethereum` is deterministic and network-free; it validates key material and derives an address without claiming the address is active.
+5. Raw validators: provider-specific or protocol-specific exception paths dispatched through `validation: type: Raw`.
 
 ### Internal IP validation
 
@@ -833,7 +1019,10 @@ The [complete example rule](https://github.com/mongodb/kingfisher/blob/main/crat
 contract. Set the named environment variables before running:
 
 ```bash
-kingfisher rules check --rules-path crates/kingfisher-scanner/examples/fixtures/acme-oauth2.yml --load-builtins=false --no-update-check
+kingfisher rules check \
+  --rules-path crates/kingfisher-scanner/examples/fixtures/acme-oauth2.yml \
+  --load-builtins=false \
+  --no-update-check
 kingfisher scan ./src --rules-path company-rules.yml --load-builtins=false --format json
 ```
 
@@ -858,8 +1047,10 @@ Both endpoints use HTTPS with strict certificate verification, even with
 `--ignore-certs` or Rust's `ValidationEngine::use_lax_tls` option. OAuth2 uses separate
 transports so those options and custom validator HTTP clients cannot weaken
 protection of the scanner's password-grant credentials or service access token.
-HTTPS requests retain environment proxy and `NO_PROXY` behavior; use a trusted
-certificate for internal services. The only plain-HTTP exception is loopback with an
+HTTPS requests honor environment proxy and `NO_PROXY` settings. The default DNS
+policy also checks proxy hostnames, so a proxy hostname that resolves to a private
+address can block requests to public endpoints. Use a trusted certificate for
+internal services. The only plain-HTTP exception is loopback with an
 [internal-IP validation opt-in](../usage/basic-scanning.md#allow-internal-ips-for-selected-rules) for local development.
 In Rust, use `allow_internal_ips(true)`.
 Those loopback HTTP token and verifier requests connect directly, bypassing all
@@ -1310,7 +1501,10 @@ response contract. Its published RFC test keys are **nonproduction**; even the
 illustrative peer pin has a publicly known private counterpart.
 
 ```bash
-kingfisher rules check --rules-path crates/kingfisher-scanner/examples/rules/cryptographic-auth.yml --load-builtins=false --no-update-check
+kingfisher rules check \
+  --rules-path crates/kingfisher-scanner/examples/rules/cryptographic-auth.yml \
+  --load-builtins=false \
+  --no-update-check
 ```
 
 This check is offline: it validates loading/detection examples, not a real
@@ -1406,6 +1600,7 @@ randomness/comparison filters are covered in the [cryptographic reference](#cryp
 | `crc32_dec`           | `digits` (integer, optional)                 | Computes the CRC32 checksum and returns the last `digits` decimal characters (zero-padded). Defaults to the full value when omitted. | `{{ TOKEN \| crc32_dec: 6 }}` |
 | `crc32_hex`           | `digits` (integer, optional)                 | Computes the CRC32 checksum and returns the last `digits` hexadecimal characters (zero-padded). Defaults to the full value when omitted. | `{{ TOKEN \| crc32_hex: 8 }}` |
 | `crc32_le_b64`        | `len` (integer, optional)                    | Computes the CRC32 checksum, encodes the little-endian bytes using Base64, and optionally truncates to the first `len` characters. | `{{ TOKEN \| crc32_le_b64: 6 }}` |
+| `microsoft_cask_checksum_valid` | – | Verifies the embedded checksum of an 84-character Microsoft legacy Common Annotated Security Key. Check the provider signature separately in the detector. | `{{ MATCH \| microsoft_cask_checksum_valid }}` |
 | `hmac_sha1`           | `key` (string)                               | Computes HMAC-SHA1 over the input, returns Base64-encoded result.                                              | `{{ TOKEN \| hmac_sha1: "secret-key" }}`                             |
 | `hmac_sha256`         | `key` (string)                               | Computes HMAC-SHA256 over the input, returns Base64-encoded result.                                            | `{{ TOKEN \| hmac_sha256: "secret-key" }}`                           |
 | `hmac_sha384`         | `key` (string)                               | Computes HMAC-SHA384 over the input, returns Base64-encoded result.                                            | `{{ TOKEN \| hmac_sha384: "secret-key" }}`                           |

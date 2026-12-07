@@ -18,10 +18,12 @@ publisher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(publisher)
 
 
-def crate(name="kingfisher-core", version="1.0.0", **changes):
+def crate(name="kingfisher-core", version="1.0.0", *, legal=False, **changes):
     files = {"Cargo.toml": f'[package]\nname = "{name}"\nversion = "{version}"\n'.encode(),
              "src/lib.rs": b"pub fn example() {}", "Cargo.lock": b"lockfile",
              ".cargo_vcs_info.json": b"old git commit", "Cargo.toml.orig": b"original"}
+    if legal:
+        files.update({path: source.read_bytes() for path, source in publisher.notice_sources(name).items()})
     files.update(changes)
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w:gz") as archive:
@@ -40,10 +42,14 @@ class PublishTests(unittest.TestCase):
         includes = manifest["package"]["include"]
         # Cargo treats an unanchored basename as a match at any depth, including
         # javascript/THIRD_PARTY_NOTICES as well as the canonical root copy.
-        for name in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES", "README.md", "Cargo.lock"):
+        for name in ("LICENSE", "NOTICE", "README.md", "Cargo.lock"):
             with self.subTest(name=name):
                 self.assertIn(f"/{name}", includes)
                 self.assertNotIn(name, includes)
+        self.assertNotIn("/THIRD_PARTY_NOTICES", includes)
+        self.assertNotIn("THIRD_PARTY_NOTICES", includes)
+        self.assertIn("third-party/**", includes)
+        self.assertTrue((publisher.ROOT / "third-party/cli/THIRD_PARTY_NOTICES").is_file())
 
     def test_release_preflight_uses_registry_aware_read_only_packaging(self):
         workflow = (publisher.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -322,12 +328,22 @@ class PublishTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "yanked"):
                 publisher.published_version("kingfisher-core", "1.0.0")
 
+    def test_archive_notice_checks_require_exact_text_and_exclude_the_workspace_inventory(self):
+        for name in publisher.PACKAGES:
+            with self.subTest(name=name):
+                files = publisher.archive_contents(crate(name, legal=True), name, "1.0.0")
+                publisher.verify_notices(name, files)
+                with self.assertRaisesRegex(ValueError, "missing or modified licensing text"):
+                    publisher.verify_notices(name, {**files, "LICENSE": b"wrong text"})
+                with self.assertRaisesRegex(ValueError, "workspace-wide inventory"):
+                    publisher.verify_notices(name, {**files, "THIRD_PARTY_NOTICES": b"redundant copy"})
+
     def test_plan_checks_all_packages_before_upload(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             packages = []
             for name in publisher.PACKAGES:
-                (root / f"{name}-1.0.0.crate").write_bytes(crate(name))
+                (root / f"{name}-1.0.0.crate").write_bytes(crate(name, legal=True))
                 packages.append({"name": name, "version": "1.0.0", "publish": ["crates-io"]})
             with patch.object(publisher, "published_version", side_effect=[None, None, None, ValueError("binary changed")]):
                 with self.assertRaisesRegex(ValueError, "binary changed"):
@@ -347,16 +363,24 @@ class PublishTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             packages = []
+            published_archives = {}
+
+            def archive_for_commit(name, commit):
+                vcs = {"git": {"sha1": commit}, "path_in_vcs": ""}
+                return crate(name, legal=True, **{".cargo_vcs_info.json": json.dumps(vcs).encode()})
+
             for name in publisher.PACKAGES:
-                (root / f"{name}-1.0.0.crate").write_bytes(crate(name))
+                (root / f"{name}-1.0.0.crate").write_bytes(archive_for_commit(name, "a" * 40))
+                published_archives[name] = archive_for_commit(name, "b" * 40)
                 packages.append({"name": name, "version": "1.0.0", "publish": ["crates-io"]})
 
             def published(name, version):
-                return {"checksum": hashlib.sha256(crate(name, version)).hexdigest()}
+                self.assertEqual(version, "1.0.0")
+                return {"checksum": hashlib.sha256(published_archives[name]).hexdigest()}
 
             def download(url):
                 name = url.split("/")[-2]
-                return crate(name)
+                return published_archives[name]
 
             with patch.object(publisher, "published_version", side_effect=published), \
                  patch.object(publisher, "fetch", side_effect=download):

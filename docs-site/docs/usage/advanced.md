@@ -539,7 +539,7 @@ kingfisher scan ./src --rule kingfisher.connection-string.password \
   --format toon --no-validate --no-update-check
 ```
 
-Kingfisher embeds 503 built-in rules from one prepared compressed bundle. Normal compilation
+Kingfisher embeds 620 built-in rules from one prepared compressed bundle. Normal compilation
 does not download rule sources. Exact upstream inputs, licenses, hashes, source revisions, and
 first-party rule provenance are recorded under `crates/kingfisher-rules/generated/`. Maintainers
 regenerate the bundle with `cargo run --locked -p kingfisher-rule-bundle`; `--refresh` fetches
@@ -557,11 +557,11 @@ candidate matching work. Production
 validation runs in Rust; Go and Betterleaks itself are not runtime dependencies. Provider endpoint
 overrides are exposed to Betterleaks validation environment variables.
 
-The pinned Betterleaks v2.0.0-rc.7 catalog uses both older namespaced helpers and newer
-expression helpers such as `type`, `string`, `int`, `toJSON`, `len`, `filter`, `all`, and
-`strings.splitTrim`. Kingfisher evaluates the imported validation expressions and preserves
-their provider-result checks. Upstream `analyze` expressions run only through explicit analysis,
-not ordinary validation; reviewed access-map handlers take precedence where configured.
+The pinned Betterleaks v2.0.0-rc.17 catalog uses namespaced and unqualified expression helpers
+including `strings.splitTrim`, `type`, `toJSON`, `filter`, `all`, `toPairs`, `fromPairs`, and `take`.
+Kingfisher evaluates the imported validation expressions and preserves their provider-result checks.
+Upstream `analyze` expressions run on explicit analysis requests. Reviewed access-map handlers take
+precedence where configured.
 Capture selection accepts both the v2 `valueGroup` field and the older `secretGroup` field
 in Betterleaks TOML.
 
@@ -1067,6 +1067,38 @@ By default, Kingfisher skips files and Git history blobs larger than **256 MB**.
 # Scan files up to 500 mb in size
 kingfisher scan /some/file --max-file-size 500
 ```
+
+### Scan only recently modified local files
+
+Use `--modified-after <TIMESTAMP>` together with `--git-history none` to scan only local files
+whose modification time (`mtime`) is strictly greater than `<TIMESTAMP>`:
+
+```bash
+# Scan local files modified after a given RFC 3339 timestamp
+kingfisher scan ./repo --git-history none --modified-after 2026-04-01T12:00:00Z
+
+# Scan with an ISO 8601 date (UTC midnight) or Unix epoch seconds
+kingfisher scan ./repo --git-history none --modified-after 2026-04-01
+kingfisher scan ./repo --git-history none --modified-after 1775044800
+```
+
+Semantics and guarantees:
+
+- **Metadata-only pre-filter:** Kingfisher reads each regular file's `mtime` from filesystem
+  metadata (`lstat`/directory find data) during traversal and skips files with `mtime <= cutoff`
+  *before* calling `open()` or reading file contents. Unmodified files and archives are never
+  opened, reducing I/O and endpoint-security (EDR) overhead on large repositories and agent
+  worktrees.
+- **Directories are always traversed:** Ancestor directory timestamps are never used to prune
+  subtrees, so newly modified files in deeply nested directories are still found.
+- **Accepted formats:** RFC 3339 / ISO 8601 timestamps with offsets (both `-04:00` and `-0400`),
+  ISO 8601 dates (`YYYY-MM-DD`, treated as `00:00:00Z` UTC), naive ISO 8601 datetimes (treated as
+  UTC), and non-negative Unix epoch seconds (with optional fractional seconds). Use `--preview`
+  to inspect the normalized UTC cutoff before running a scan.
+- **Local-only scope:** Requires `--git-history none` (or `--pre-commit-files`) and cannot be
+  combined with Git ref/diff options (`--staged`, `--since-commit`, `--since-hours`, `--branch`,
+  `--branch-root`, `--branch-root-commit`), stdin (`-`), or remote sources. Use `--since-hours`
+  or `--since-commit` instead when you want to filter committed Git history.
 
 ### Customize the HTTP User-Agent
 

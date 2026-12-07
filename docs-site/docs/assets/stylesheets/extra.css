@@ -1,5 +1,41 @@
 /* ===== Rules Table ===== */
 
+.rules-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 0.75rem;
+  margin: 1rem 0 1.25rem;
+}
+
+.rules-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.8rem 0.95rem;
+  background: var(--md-code-bg-color);
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0.5rem;
+}
+
+.rules-stat strong {
+  font-size: 1.45rem;
+  line-height: 1.2;
+  color: var(--md-typeset-a-color);
+  font-variant-numeric: tabular-nums;
+}
+
+.rules-stat span {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--md-default-fg-color);
+}
+
+.rules-stat small {
+  font-size: 0.66rem;
+  color: var(--md-default-fg-color--light);
+  font-variant-numeric: tabular-nums;
+}
+
 .rules-search {
   width: 100%;
   padding: 0.75rem 1rem;
@@ -149,21 +185,29 @@ table.rules-table tbody td:first-child {
   color: var(--md-primary-fg-color);
 }
 
-/* Confidence badges */
-.md-typeset table.rules-table td:nth-child(2),
-table.rules-table td:nth-child(2) {
+/* Confidence column (3rd from right) */
+.md-typeset table.rules-table td:nth-last-child(3),
+table.rules-table td:nth-last-child(3) {
   font-weight: 500;
+  white-space: nowrap;
 }
 
-/* Validation / Revocation columns — center */
-.md-typeset table.rules-table td:nth-child(3),
-.md-typeset table.rules-table td:nth-child(4),
-.md-typeset table.rules-table th:nth-child(3),
-.md-typeset table.rules-table th:nth-child(4),
-table.rules-table td:nth-child(3),
-table.rules-table td:nth-child(4),
-table.rules-table th:nth-child(3),
-table.rules-table th:nth-child(4) {
+/* Source column (when present as 2nd column in 5-column catalog table) */
+.md-typeset table.rules-table td:nth-child(2):not(:nth-last-child(3)),
+table.rules-table td:nth-child(2):not(:nth-last-child(3)) {
+  white-space: nowrap;
+  color: var(--md-default-fg-color--light);
+}
+
+/* Validation / Revocation columns (last two columns) — center */
+.md-typeset table.rules-table td:nth-last-child(2),
+.md-typeset table.rules-table td:nth-last-child(1),
+.md-typeset table.rules-table th:nth-last-child(2),
+.md-typeset table.rules-table th:nth-last-child(1),
+table.rules-table td:nth-last-child(2),
+table.rules-table td:nth-last-child(1),
+table.rules-table th:nth-last-child(2),
+table.rules-table th:nth-last-child(1) {
   text-align: center;
   white-space: nowrap;
 }
@@ -335,7 +379,8 @@ body:has(.kf-home) .md-main__inner { max-width: none; margin: 0; }
 .kf-rule-preview code { overflow-wrap: anywhere; }
 @media (min-width: 961px) {
   .md-typeset table.rules-table { table-layout: fixed; }
-  .md-typeset table.rules-table th:first-child { width: 46%; }
+  .md-typeset table.rules-table th:first-child { width: 40%; }
+  .md-typeset table.rules-table th:nth-child(2):not(:nth-last-child(3)) { width: 22%; }
   .md-typeset table.rules-table th { white-space: normal; }
   .md-typeset table.rules-table td code { white-space: normal; overflow-wrap: anywhere; }
 }

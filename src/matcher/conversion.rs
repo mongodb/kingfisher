@@ -51,6 +51,15 @@ fn origin_fingerprint(
     )
 }
 
+fn report_location(loc_mapping: Option<&LocationMapping<'_>>, offset_span: OffsetSpan) -> Location {
+    let source_span =
+        loc_mapping.map(|lm| lm.get_source_span(&offset_span)).unwrap_or(SourceSpan {
+            start: SourcePoint { line: 0, column: 0 },
+            end: SourcePoint { line: 0, column: 0 },
+        });
+    Location::with_source_span(offset_span, Some(source_span))
+}
+
 // -------------------------------------------------------------------------------------------------
 // OwnedBlobMatch
 // -------------------------------------------------------------------------------------------------
@@ -123,35 +132,30 @@ impl OwnedBlobMatch {
 
     pub fn from_blob_match(blob_match: BlobMatch) -> Self {
         let finding_value = external_fingerprint_value(&blob_match.rule, &blob_match.captures);
+        let offset_span = blob_match.matching_input_offset_span;
+        let finding_fingerprint = compute_finding_fingerprint(
+            finding_value,
+            &blob_match.blob_id.to_string(),
+            offset_span.start.try_into().unwrap(),
+            offset_span.end.try_into().unwrap(),
+        );
 
-        let mut owned_blob_match = OwnedBlobMatch {
+        OwnedBlobMatch {
             rule: blob_match.rule,
             blob_id: *blob_match.blob_id,
-            matching_input_offset_span: blob_match.matching_input_offset_span,
-            captures: blob_match.captures.clone(),
+            matching_input_offset_span: offset_span,
+            captures: blob_match.captures,
             validation_response_body: blob_match.validation_response_body,
             validation_response_status: blob_match.validation_response_status,
             validation_success: blob_match.validation_success,
             validation_outcome: blob_match.validation_outcome,
             calculated_entropy: blob_match.calculated_entropy,
-            finding_fingerprint: 0,
+            finding_fingerprint,
             is_base64: blob_match.is_base64,
             dependent_captures: blob_match.dependent_captures,
             ambiguous_dependencies: blob_match.ambiguous_dependencies,
             dependency_candidates: blob_match.dependency_candidates,
-        };
-
-        // Use blob_id as the file/commit identifier
-        let file_or_commit = &blob_match.blob_id.to_string();
-
-        let offset_start: u64 =
-            owned_blob_match.matching_input_offset_span.start.try_into().unwrap();
-        let offset_end: u64 = owned_blob_match.matching_input_offset_span.end.try_into().unwrap();
-
-        owned_blob_match.finding_fingerprint =
-            compute_finding_fingerprint(finding_value, file_or_commit, offset_start, offset_end);
-
-        owned_blob_match
+        }
     }
 }
 
@@ -213,6 +217,38 @@ pub struct Match {
     #[serde(skip)]
     #[schemars(skip)]
     pub dependency_candidates: std::collections::BTreeMap<String, Vec<String>>,
+    /// Precomputed 0-based UTF-16 code-unit `(start_column, end_column_exclusive)`
+    /// for SARIF reporting on non-rereadable sources (Git blobs, archives, stdin, modified files).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub utf16_columns: Option<(u32, u32)>,
+}
+
+pub(crate) fn compute_utf16_columns(
+    bytes: &[u8],
+    offset_span: OffsetSpan,
+    source_span: &SourceSpan,
+) -> Option<(u32, u32)> {
+    if source_span.start.line == 0
+        || offset_span.start > bytes.len()
+        || offset_span.end > bytes.len()
+    {
+        return None;
+    }
+    let start_line_start = offset_span.start.checked_sub(source_span.start.column)?;
+    let start_prefix = std::str::from_utf8(bytes.get(start_line_start..offset_span.start)?).ok()?;
+    let start_utf16 = u32::try_from(start_prefix.encode_utf16().count()).ok()?;
+
+    let end_utf16 = if offset_span.start == offset_span.end {
+        start_utf16
+    } else {
+        let last_byte = offset_span.end.checked_sub(1)?;
+        let end_line_start = last_byte.checked_sub(source_span.end.column)?;
+        let end_prefix = std::str::from_utf8(bytes.get(end_line_start..offset_span.end)?).ok()?;
+        u32::try_from(end_prefix.encode_utf16().count()).ok()?
+    };
+
+    Some((start_utf16, end_utf16))
 }
 
 impl Match {
@@ -247,12 +283,6 @@ impl Match {
         origin_type: &'a str,
     ) -> Self {
         let offset_span = owned_blob_match.matching_input_offset_span;
-
-        let source_span =
-            loc_mapping.map(|lm| lm.get_source_span(&offset_span)).unwrap_or(SourceSpan {
-                start: SourcePoint { line: 0, column: 0 },
-                end: SourcePoint { line: 0, column: 0 },
-            });
         let finding_fingerprint = origin_fingerprint(
             &owned_blob_match.rule,
             &owned_blob_match.captures,
@@ -262,8 +292,8 @@ impl Match {
 
         Match {
             rule: owned_blob_match.rule.clone(),
-            visible: owned_blob_match.rule.visible().to_owned(),
-            location: Location::with_source_span(offset_span, Some(source_span.clone())),
+            visible: owned_blob_match.rule.visible(),
+            location: report_location(loc_mapping, offset_span),
             groups: owned_blob_match.captures.clone(),
             blob_id: owned_blob_match.blob_id,
             finding_fingerprint,
@@ -276,6 +306,35 @@ impl Match {
             dependent_captures: owned_blob_match.dependent_captures.clone(),
             ambiguous_dependencies: owned_blob_match.ambiguous_dependencies.clone(),
             dependency_candidates: owned_blob_match.dependency_candidates.clone(),
+            utf16_columns: None,
+        }
+    }
+
+    pub(crate) fn from_blob_match(
+        loc_mapping: Option<&LocationMapping<'_>>,
+        blob_match: BlobMatch<'_>,
+        origin_type: &str,
+    ) -> Self {
+        let offset_span = blob_match.matching_input_offset_span;
+        let finding_fingerprint =
+            origin_fingerprint(&blob_match.rule, &blob_match.captures, offset_span, origin_type);
+        Self {
+            visible: blob_match.rule.visible(),
+            rule: blob_match.rule,
+            location: report_location(loc_mapping, offset_span),
+            groups: blob_match.captures,
+            blob_id: *blob_match.blob_id,
+            finding_fingerprint,
+            validation_response_body: blob_match.validation_response_body,
+            validation_response_status: blob_match.validation_response_status.as_u16(),
+            validation_success: blob_match.validation_success,
+            validation_outcome: blob_match.validation_outcome,
+            calculated_entropy: blob_match.calculated_entropy,
+            is_base64: blob_match.is_base64,
+            dependent_captures: blob_match.dependent_captures,
+            ambiguous_dependencies: blob_match.ambiguous_dependencies,
+            dependency_candidates: blob_match.dependency_candidates,
+            utf16_columns: None,
         }
     }
 
@@ -384,12 +443,12 @@ mod tests {
         )
     }
 
-    fn owned_from_captures(
+    fn blob_match_from_captures<'a>(
         rule: Arc<Rule>,
-        blob: &Blob,
+        blob: &'a Blob<'_>,
         captures: SerializableCaptures,
-    ) -> OwnedBlobMatch {
-        OwnedBlobMatch::from_blob_match(BlobMatch {
+    ) -> BlobMatch<'a> {
+        BlobMatch {
             rule,
             blob_id: blob.id_ref(),
             matching_input: b"",
@@ -405,7 +464,55 @@ mod tests {
             dependent_captures: std::collections::BTreeMap::new(),
             ambiguous_dependencies: Default::default(),
             dependency_candidates: Default::default(),
-        })
+        }
+    }
+
+    fn owned_from_captures(
+        rule: Arc<Rule>,
+        blob: &Blob,
+        captures: SerializableCaptures,
+    ) -> OwnedBlobMatch {
+        OwnedBlobMatch::from_blob_match(blob_match_from_captures(rule, blob, captures))
+    }
+
+    #[test]
+    fn direct_report_conversion_preserves_locations_fingerprints_and_context() {
+        let blob = Blob::from_bytes(b"prefix\n".repeat(16));
+        let location_mapping = LocationMapping::new(blob.bytes());
+        for secret_group in [None, Some(3)] {
+            let rule = app_config_rule(secret_group);
+            let make_match = || {
+                let mut found = blob_match_from_captures(
+                    Arc::clone(&rule),
+                    &blob,
+                    app_config_captures(&rule, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
+                );
+                found.validation_response_body = Some("fixture body".into());
+                found.validation_response_status = StatusCode::OK;
+                found.validation_success = true;
+                found.validation_outcome = ValidationOutcome::VerifiedActive;
+                found.calculated_entropy = 4.25;
+                found.is_base64 = true;
+                found.dependent_captures.insert("DEPENDENCY".into(), "value".into());
+                found.ambiguous_dependencies.insert("AMBIGUOUS".into(), 2);
+                found
+                    .dependency_candidates
+                    .insert("AMBIGUOUS".into(), vec!["a".into(), "b".into()]);
+                found
+            };
+            let owned = OwnedBlobMatch::from_blob_match(make_match());
+            for (loc_mapping, origin_type) in [(Some(&location_mapping), "file"), (None, "git")] {
+                let direct = Match::from_blob_match(loc_mapping, make_match(), origin_type);
+                let legacy =
+                    Match::convert_owned_blobmatch_to_match(loc_mapping, &owned, origin_type);
+                assert_eq!(
+                    serde_json::to_value(&direct).unwrap(),
+                    serde_json::to_value(&legacy).unwrap()
+                );
+                assert_eq!(direct.dependency_candidates, legacy.dependency_candidates);
+                assert!(Arc::ptr_eq(&direct.rule, &rule));
+            }
+        }
     }
 
     #[test]

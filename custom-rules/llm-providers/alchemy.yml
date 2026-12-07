@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Alchemy Application API Key
+    id: kingfisher.alchemy-api-key
+    pattern: |-
+      (?x)
+      (?: \A | [\s"'=(:,\[\{\x60] )
+      (?:
+        (?i:
+          \b alchemy
+          (?:
+            [._-]? (?: app | node | rpc | eth | mainnet | sepolia | polygon | arbitrum | base | optimism | sdk | client | web3 | v2 | api | auth | secret | access | private )
+          ){0,3}
+          (?:
+            [._-]? (?: key | token | secret )
+            | ["'\x60]? \]? [\t\x20]{0,12} [:=] [\t\x20]{0,12} \{? [\r\n\t\x20]{0,24}
+              ["'\x60]? (?: api[._-]?key | access[._-]?key | auth[._-]?token | key | token | secret )
+          )
+        )
+        ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+        | (?: https | wss ):// [a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])? \.g\.alchemy\.com/
+          (?: v2 | nft/v3 | trading/v1 )/
+      )
+      ([A-Za-z0-9_-]{20,64}) (?: [\s"'\x60,;)\]}?/] | \z )
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your-api-key, your_api_key, your-alchemy-api-key, your_alchemy_api_key, example, placeholder]
+    examples:
+      - 'ALCHEMY_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'ALCHEMY_SECRET_TOKEN="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - '{"alchemy_api_key":"zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"}'
+      - |-
+        alchemy:
+          api_key: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+      - 'RPC_URL="https://eth-mainnet.g.alchemy.com/v2/zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'https://eth-mainnet.g.alchemy.com/nft/v3/zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc/getNFTsForOwner'
+    negative_examples:
+      - 'OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'ALCHEMY_ADMIN_ACCESS_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'ALCHEMY_API_KEY="your_api_key_here"'
+      - 'ALCHEMY_API_KEY="your-alchemy-api-key"'
+      - 'https://eth-mainnet.g.alchemy.com.example.invalid/v2/zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+      - 'https://example.invalid/https://eth-mainnet.g.alchemy.com/v2/zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc'
+    references:
+      - https://www.alchemy.com/docs/how-to-use-api-keys-in-http-headers
+      - https://www.alchemy.com/docs/node/ethereum/ethereum-api-endpoints/eth-chain-id
+      - https://www.alchemy.com/docs/alchemy-request-logs
+      - https://www.alchemy.com/docs/reference/stellar-websocket-subscriptions
+      - https://www.alchemy.com/docs/data/trading-api/quickstart
+      - https://github.com/alchemyplatform/aa-sdk/blob/1d2ba455214076e94f283c3ab7bbb57d520f4e0d/LICENSE
+      - https://github.com/alchemyplatform/aa-sdk/blob/1d2ba455214076e94f283c3ab7bbb57d520f4e0d/packages/common/src/transport/chainRegistry.ts#L55-L60
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.post("https://eth-mainnet.g.alchemy.com/v2",
+            {"Authorization": "Bearer " + finding.secret, "Content-Type": "application/json"},
+            toJSON({"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}));
+          r.status == 200 && r.json?.jsonrpc == "2.0" && r.json?.id == 1 && r.json?.result == "0x1"
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.error?.message == "Must be authenticated!"
+              ? {"result": "invalid"} : validate.unknown(r)
+
+  - name: Alchemy Transport API Key
+    id: kingfisher.alchemy-api-key.sdk
+    pattern: |
+      (?x)
+      \b alchemyTransport \s{0,16} \( \s{0,16} \{ [^{}]{0,64}
+      ["']? apiKey ["']? \s{0,16} : \s{0,16} ["']
+      ([A-Za-z0-9_-]{20,64}) ["']
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your-api-key, your_api_key, your-alchemy-api-key, your_alchemy_api_key, example, placeholder]
+    examples:
+      - 'const transport = alchemyTransport({ apiKey: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" });'
+      - 'const transport = alchemyTransport({ chain: mainnet, apiKey: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" });'
+    negative_examples:
+      - 'const transport = otherTransport({ apiKey: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" });'
+      - 'const transport = alchemyTransport({ apiKey: "your-alchemy-api-key" });'
+    references:
+      - https://www.alchemy.com/docs/wallets/reference/common
+      - https://github.com/alchemyplatform/aa-sdk/blob/1d2ba455214076e94f283c3ab7bbb57d520f4e0d/LICENSE
+      - https://github.com/alchemyplatform/aa-sdk/blob/1d2ba455214076e94f283c3ab7bbb57d520f4e0d/packages/common/src/transport/alchemy.ts#L99-L106
+      - https://github.com/alchemyplatform/aa-sdk/blob/1d2ba455214076e94f283c3ab7bbb57d520f4e0d/packages/common/src/transport/connectionSchema.ts#L30-L56
+
+  - name: Alchemy Admin Access Key
+    id: kingfisher.alchemy-admin-access-key
+    pattern: |-
+      (?xi)
+      \b alchemy (?:.|[\n\r]){0,24}? admin (?:.|[\n\r]){0,24}?
+      (?: access | api | secret | private | auth )? [._\x20-]? (?: key | token | secret )
+      ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+      (?-i:([A-Za-z0-9._~-]{24,256}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_api_key, your-api-key, placeholder, example]
+    examples:
+      - 'ALCHEMY_ADMIN_ACCESS_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - '{"alchemy_admin_access_key":"zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"}'
+      - 'alchemy_admin_token = "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+    negative_examples:
+      - 'OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'ALCHEMY_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+      - 'ALCHEMY_ADMIN_ACCESS_KEY="your_api_key_here"'
+    references:
+      - https://www.alchemy.com/docs/reference/admin-api/quickstart
+      - https://www.alchemy.com/docs/admin-api/chains/list-chains
+      - https://github.com/alchemyplatform/alchemy-cli/blob/165dee6436ae0da37d5a41bd2e1e02d5793c1bce/package.json#L40
+      - https://github.com/alchemyplatform/alchemy-cli/blob/165dee6436ae0da37d5a41bd2e1e02d5793c1bce/src/lib/admin-client.ts#L65-L90
+      - https://github.com/alchemyplatform/alchemy-cli/blob/165dee6436ae0da37d5a41bd2e1e02d5793c1bce/src/lib/admin-client.ts#L129-L148
+      - https://github.com/alchemyplatform/alchemy-cli/blob/165dee6436ae0da37d5a41bd2e1e02d5793c1bce/src/lib/admin-client.ts#L179-L198
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.get("https://admin-api.alchemy.com/v1/chains", {"Authorization": "Bearer " + finding.secret});
+          r.status == 200 && type(r.json?.data) == "array" && all(r.json.data, type(#?.networkChainId) == "string")
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.error?.message == "Invalid API key"
+              ? {"result": "invalid"} : validate.unknown(r)

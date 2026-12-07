@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { checkRelease, notices } = require('./check-release.cjs');
+const { checkRelease, legalFiles } = require('./check-release.cjs');
 const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
 function integrity(bytes) { return `sha512-${crypto.createHash('sha512').update(bytes).digest('base64')}`; }
 function archiveIntegrity(file) {
@@ -26,8 +26,10 @@ function packPackage(item, directory) {
   assert.equal(packed.name, item.manifest.name);
   assert.equal(packed.version, item.manifest.version);
   assert.equal(packed.filename, `${item.manifest.name}-${item.manifest.version}.tgz`);
-  for (const file of ['README.md', ...notices]) assert.ok(packed.files.some(item => item.path === file), `Missing packed file: ${file}`);
-  assert.ok(!packed.files.some(item => item.path === 'PUBLISHING.md'), 'Do not publish the maintainer runbook');
+  const files = new Set(packed.files.map(file => file.path));
+  assert.ok(files.has('README.md'), 'Missing packed README.md');
+  assert.deepEqual(legalFiles([...files]), item.notices, `Unexpected packed legal files: ${item.manifest.name}`);
+  assert.ok(!files.has('PUBLISHING.md'), 'Do not publish the maintainer runbook');
   const archive = path.join(directory, packed.filename);
   assert.equal(archiveIntegrity(archive), packed.integrity, 'Local npm archive integrity mismatch');
   return archive;

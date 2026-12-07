@@ -32,14 +32,11 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install dependencies
-        run: uv pip install --system -r docs-site/requirements.txt
-
       - name: Prepare documentation
-        run: python3 docs-site/scripts/prepare-docs.py
+        run: uv run docs-site/scripts/prepare-docs.py
 
       - name: Build site
-        run: cd docs-site && mkdocs build --strict
+        run: uv run docs-site/scripts/mkdocs.py build --strict
         env:
           CI: true
 

@@ -1,10 +1,10 @@
 //! Rule collection and loading utilities.
 
 use anyhow::{Context, Result, bail, ensure};
-use ignore::{WalkBuilder, types::TypesBuilder};
 use serde::Deserialize;
 use thiserror::Error;
 use tracing::{debug, debug_span, error};
+use walkdir::WalkDir;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -328,39 +328,35 @@ impl Rules {
         mut opt_ins: Option<&mut BTreeSet<String>>,
     ) -> Result<Self> {
         let _span = debug_span!("Rules::from_directory", "{}", path.display()).entered();
-        let mut file_types = TypesBuilder::new();
-        file_types.add_defaults();
-        file_types.add("kingfishertoml", "*.toml").map_err(|e| {
-            error!("Failed to build rule file types: {}", e);
-            RulesError::YamlTypesBuildError(e.to_string())
-        })?;
-        file_types.select("yaml");
-        file_types.select("kingfishertoml");
-        let file_types = file_types.build().map_err(|e| {
-            error!("Failed to build rule file types: {}", e);
-            RulesError::YamlTypesBuildError(e.to_string())
-        })?;
-        let walker = WalkBuilder::new(path)
-            .types(file_types)
-            .follow_links(true)
-            .standard_filters(false)
-            .build();
+        // The previous walker treated this path as stdin and yielded no files.
+        if path == Path::new("-") {
+            return Ok(Self::new());
+        }
+
+        const RULE_SUFFIXES: [&[u8]; 3] = [b".yaml", b".yml", b".toml"];
         let mut rule_files = Vec::new();
-        for entry in walker {
-            match entry {
-                Ok(entry) => {
-                    if entry.file_type().is_some_and(|t| !t.is_dir()) {
-                        let path = entry.into_path();
-                        if path.extension().and_then(|extension| extension.to_str()) != Some("toml")
-                            || is_betterleaks_toml_document(&path)
-                        {
-                            rule_files.push(path);
-                        }
-                    }
-                }
+        for entry in WalkDir::new(path).follow_links(true) {
+            let entry = match entry {
+                Ok(entry) => entry,
                 Err(e) => {
                     debug!("Failed to read directory entry: {}", e);
+                    continue;
                 }
+            };
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            // An explicitly supplied file is loaded regardless of its suffix.
+            let filename = entry.file_name().as_encoded_bytes();
+            if entry.depth() != 0 && !RULE_SUFFIXES.iter().any(|suffix| filename.ends_with(suffix))
+            {
+                continue;
+            }
+            let path = entry.into_path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("toml")
+                || is_betterleaks_toml_document(&path)
+            {
+                rule_files.push(path);
             }
         }
         rule_files.sort();
@@ -607,5 +603,27 @@ regex = '''(toml_[A-Za-z0-9]+)'''
         assert_eq!(rules.rules.len(), 2);
         assert!(rules.rules.contains_key("private.directory-rule"));
         assert!(rules.rules.contains_key("custom.directory-toml"));
+    }
+
+    #[test]
+    fn directory_loading_filters_descendants_by_suffix_but_accepts_an_explicit_file() {
+        let directory =
+            std::env::temp_dir().join(format!("kingfisher-rules-dir-{}", uuid::Uuid::new_v4()));
+        let nested = directory.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(directory.join(".gitignore"), "*\n").unwrap();
+        std::fs::write(nested.join(".yaml"), include_bytes!("fixtures/kingfisher/algolia.yml"))
+            .unwrap();
+        let explicit_file = nested.join("rules.txt");
+        std::fs::write(&explicit_file, include_bytes!("fixtures/kingfisher/modal.yml")).unwrap();
+
+        let directory_rules = Rules::from_directory(&directory, Confidence::Low);
+        let explicit_rules = Rules::from_directory(&explicit_file, Confidence::Low);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let directory_rules = directory_rules.unwrap();
+        assert!(directory_rules.rules.contains_key("kingfisher.algolia.1"));
+        assert!(!directory_rules.rules.contains_key("kingfisher.modal.1"));
+        assert!(explicit_rules.unwrap().rules.contains_key("kingfisher.modal.1"));
     }
 }

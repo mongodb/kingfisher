@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Luma Agents API Key
+    id: kingfisher.luma-agents-api-key
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (luma-api-[A-Za-z0-9_-]{24,64})
+      (?:[^A-Za-z0-9_-]|\z)
+    min_entropy: 3.5
+    confidence: medium
+    pattern_requirements:
+      min_digits: 2
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [revoked_key, your_key, your-key, example, placeholder]
+    examples:
+      - 'LUMA_AGENTS_API_KEY="luma-api-Z3mBVWhCGr4TRD1Ef9dMPX4Tkv8sbM6FqM6fcdJbWrk"'
+      - 'Authorization: Bearer luma-api-T8_6caD08S6-7c3yqBmAJv2P7BWTnWw_gdZcKRZbV2I'
+    negative_examples:
+      - LUMA_AGENTS_API_KEY=luma-api-...
+      - luma-api-revoked_key_12345
+      - example_luma-api-Z3mBVWhCGr4TRD1Ef9dMPX4Tkv8sbM6FqM6fcdJbWrk
+      - prefix-luma-api-Z3mBVWhCGr4TRD1Ef9dMPX4Tkv8sbM6FqM6fcdJbWrk
+      - 'const name = "luma-api-client_retry_handler_v2_config";'
+    references:
+      - https://docs.agents.lumalabs.ai/guides/faq/#how-do-i-get-an-api-key
+      - https://docs.agents.lumalabs.ai/api/agents/operations/get-credit-balance/
+      - https://github.com/lumalabs/luma-agents-python/blob/92851b5c4aff5c9832d7bbb7a9d6ae40a45d2a2d/src/luma_agents/_client.py#L71-L87
+      - https://github.com/lumalabs/luma-agents-python/blob/92851b5c4aff5c9832d7bbb7a9d6ae40a45d2a2d/src/luma_agents/_client.py#L134-L138
+    validation:
+      type: Http
+      content:
+        request:
+          method: GET
+          url: https://agents.lumalabs.ai/v1/credits
+          headers:
+            Authorization: 'Bearer {{ TOKEN }}'
+          response_matcher:
+            - type: StatusMatch
+              status: [200]
+            - type: HeaderMatch
+              header: content-type
+              expected: [application/json]
+            - type: JsonValid
+            - type: WordMatch
+              words: ['"balance_credits"']

@@ -280,6 +280,7 @@ fn build_client() -> Result<Client> {
     Client::builder()
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("kingfisher/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .context("failed to build webhook reqwest::Client")
@@ -304,6 +305,10 @@ fn host_matches(host: &str, suffix: &str) -> bool {
 ///   on-host webhook receivers without exposing webhooks-in-the-clear on a
 ///   network.
 pub fn validate_webhook_url(url: &str) -> Result<()> {
+    parse_webhook_url(url).map(drop)
+}
+
+fn parse_webhook_url(url: &str) -> Result<url::Url> {
     let parsed = url::Url::parse(url)
         .with_context(|| format!("invalid webhook URL `{}`", redact_for_log(url)))?;
     let scheme = parsed.scheme();
@@ -330,7 +335,7 @@ pub fn validate_webhook_url(url: &str) -> Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(parsed)
 }
 
 /// True when `host` resolves unambiguously to the local machine — i.e. the
@@ -562,11 +567,13 @@ fn matches_finding_filter(
 }
 
 async fn post(client: &Client, url: &str, payload: &serde_json::Value) -> Result<()> {
+    let destination = parse_webhook_url(url)?;
     let resp = client
-        .post(url)
+        .post(destination)
         .json(payload)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .with_context(|| format!("POST to {} failed", redact_webhook(url)))?;
     let status = resp.status();
     if !status.is_success() {
@@ -1135,6 +1142,61 @@ mod tests {
             dispatch_with_context(&[sink], &[finding], &access_map, None, false).await;
 
             assert_eq!(server.received_requests().await.unwrap().len(), 0);
+        }
+
+        #[tokio::test]
+        async fn post_does_not_leak_webhook_secret_in_error_chain() {
+            // Bind and drop a local listener so the port refuses connections immediately.
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+
+            let secret = "SUPER_SECRET_WEBHOOK_TOKEN_998877";
+            let url = format!("https://127.0.0.1:{port}/services/T0/B0/{secret}?sig={secret}");
+            let client = build_client().unwrap();
+            let err = post(&client, &url, &serde_json::json!({"ok": true})).await.unwrap_err();
+            let full_chain = format!("{err:?}");
+            assert!(
+                !full_chain.contains(secret),
+                "webhook secret leaked in error chain: {full_chain}"
+            );
+            assert!(!err.to_string().contains(secret));
+        }
+
+        #[tokio::test]
+        async fn post_rejects_non_loopback_cleartext() {
+            let client = build_client().unwrap();
+            let err =
+                post(&client, "http://example.invalid/hook", &serde_json::json!({"ok": true}))
+                    .await
+                    .unwrap_err();
+            assert!(err.to_string().contains("uses cleartext"));
+        }
+
+        #[tokio::test]
+        async fn post_does_not_follow_redirects() {
+            let target = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&target)
+                .await;
+
+            let redirector = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(307).insert_header("location", target.uri().as_str()),
+                )
+                .expect(1)
+                .mount(&redirector)
+                .await;
+
+            let client = build_client().unwrap();
+            let err = post(&client, &redirector.uri(), &serde_json::json!({"ok": true}))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("307"));
+            assert_eq!(target.received_requests().await.unwrap().len(), 0);
         }
 
         #[tokio::test]

@@ -136,4 +136,4 @@ You can test the hosted page with a bundled sample report:
 - TruffleHog findings marked as verified are shown as active credentials; all other imported findings are treated as not attempted rather than inactive.
 - For full validation and blast-radius mapping, re-scan the source with Kingfisher and (when authorized) add `--blast-radius`.
 
-Gitleaks and TruffleHog are both widely used open-source secret scanners with their own strengths; Kingfisher's viewer reads their standard JSON output plus SARIF so teams that already run other tooling can pull those findings into the same triage workflow. Kingfisher is not affiliated with or endorsed by the Gitleaks project or Truffle Security Co.; TruffleHog and Gitleaks are trademarks of their respective owners.
+Gitleaks and TruffleHog are both widely used open-source secret scanners with their own strengths; Kingfisher's viewer reads their standard JSON output plus SARIF so teams that already run other tooling can pull those findings into the same triage workflow. Kingfisher is not affiliated with or endorsed by the Gitleaks or TruffleHog projects; TruffleHog and Gitleaks are trademarks of their respective owners.

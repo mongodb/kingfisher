@@ -80,7 +80,7 @@ Best when you want Kingfisher scanning inside a Rust, Python, or Node.js applica
 - Install `kingfisher-secret-scanner` and import `kingfisher_sdk` for Python.
 - For JavaScript/TypeScript, the `kingfisher-secret-scanner` npm SDK is versioned
   independently of the CLI, Python SDK, and Rust crates. The prepared stable
-  release is **1.1.0**. The SDK calls the same Rust crates in process through Node-API.
+  release is **1.1.1**. The SDK calls the same Rust crates in process through Node-API.
 - For Python services, prewarm the compiled rule cache during image construction
   with the same SDK wheel, rules and confidence used at startup. Give the runtime account ownership
   of both the directory and files; `COPY --chown` supports root builds with a

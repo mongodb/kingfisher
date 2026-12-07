@@ -7,6 +7,74 @@ description: "Kingfisher release history: new features, rules, bug fixes, and im
 
 All notable changes to this project will be documented in this file.
 
+## [v2.21.0]
+
+### Security
+
+- Enforce connect-time DNS-rebinding SSRF checks across HTTP/OAuth2/JWT validation
+  clients via a custom resolver, extending the same connect-time enforcement to direct
+  `validate`, `revoke --fallbacks`, and Betterleaks v2 access-map clients, and harden
+  JFrog Artifactory/Xray access-map clients with HTTPS/SSRF validation, disabled
+  redirects, bounded timeouts, and redacted URL errors.
+- Restrict HTML report links to `http:`/`https:` schemes to prevent `javascript:`/`data:` XSS.
+- Disable HTTP redirects and redact sensitive URLs in alert webhook delivery errors.
+- Sanitize connector-derived filenames across Slack, Teams, Confluence, and Postman exports;
+  restrict Slack file downloads to same-origin or trusted HTTPS Slack hosts with safe redirects.
+- Enforce the configured archive byte budget across ZIP extraction helpers.
+
+### Added
+
+- Add `--modified-after <TIMESTAMP>` (with `--git-history none`) to scan only local files
+  modified after a given RFC 3339/ISO 8601 timestamp or Unix epoch, checking filesystem
+  metadata before opening files ([#591](https://github.com/mongodb/kingfisher/issues/591)).
+- Add optional `max_input_bytes` per-input byte limits to Python `Scanner` and `DetectionScanner`
+  (preserving unlimited defaults) with bounded file reads before loading oversized files into memory.
+
+### Changed
+
+- Upgrade dependencies across Rust (`gix` 0.91, `jiff` 1.1, `bollard` 0.22, `aws-*`,
+  `mongodb` 3.10, `reqwest`/`hyper`/`rustls`, `pyo3` 0.28, `napi` 3.8), Python/uv, npm
+  (including TypeScript 6), and `docs-site`; bump `kingfisher-core` to `3.0.0` alongside
+  prepared `kingfisher-rules` `4.0.0` and `kingfisher-scanner` `5.0.0`, and refresh
+  third-party notices and bundle provenance.
+- Refresh bundled rules to Betterleaks v2.0.0-rc.17 with 18 additions, including Composio, E2B,
+  Firecrawl, GitHub App client credentials, and Upstash.
+- Replace 11 AWS inventory SDKs with shared Smithy requests that preserve pagination and partial results.
+- Serve the report viewer directly with Hyper and reduce build dependencies by embedding the
+  existing tokenizer vocabulary.
+- Use Reqwest for rule-bundle downloads and remove `ureq` from the workspace.
+- Reduce scan allocations in inline-ignore indexing, chunk scanning, and finding conversion.
+  Reuse language detection results across matching and reporting.
+- Buffer file-backed TAR scans and reduce allocations when generating finding reports.
+- Add an opt-in profile-guided macOS ARM64 release build with a 30 MB binary cap.
+- Size-optimize Liquid filters, JWT and RSA validation, Docker image enumeration, and custom
+  TOML rule parsing, and serve the report viewer over HTTP/1.1 only, as in 2.20.
+- Ship smaller, package-specific third-party notices with shared license text. Prepare Python SDK
+  1.7.1 and npm SDK 1.1.1.
+
+### Fixed
+
+- Preserve separate Confluence exports when page IDs sanitize to the same filename.
+- Keep retired Grok, OpenRouter, Postman, and SendGrid Veles IDs working as selectors and exclusions.
+- Honor `--allow-internal-ips`, `--enable-rule-internal-ips`, and `--enable-internal-ips-for`
+  for HTTPS `CredentialUri` hostnames during `kingfisher validate`.
+- Compute accurate 1-based UTF-16 start/end columns for SARIF findings when line-span
+  computation falls back to raw byte offsets.
+- Honor `--github-repo-type` filtering for `--github-user` repositories.
+- Expand `~` paths and bracket IPv6 hosts when launching `kingfisher view`.
+- Deduplicate `FindingsStore` origins by pool index and length-prefix BLAKE3 dedup keys.
+- Honor `max_results == 0` in Teams and Postman connectors, enforce workspace result limits
+  and cap `Retry-After` waits in Postman, apply network timeouts to Slack/Teams/Postman/GCS
+  clients, replace blocking filesystem writes in async Teams/Confluence downloads with
+  `tokio::fs`, and avoid leaking custom-endpoint S3 bucket names to public `s3.amazonaws.com`
+  on `PermanentRedirect`.
+- Include licenses and third-party attributions in PyPI CLI wheels and Docker images.
+- Keep valid Bedrock results when entries lack identifiers, report AWS response parse failures,
+  and classify SNS permission denials as restricted.
+- Report the Safari fallback error when `kingfisher view` fails to open a browser on macOS.
+- Restore PyPI wheel builds for older release tags and check notice changes in Node SDK CI.
+- Avoid unnecessary Homebrew upgrades during macOS builds.
+
 ## [v2.20.0]
 
 ### Added

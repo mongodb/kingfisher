@@ -26,9 +26,9 @@
 Git history with the same Rust engine and rule catalog used by Kingfisher's CLI
 and Python SDK—directly inside your Node.js process.
 
-The prepared **stable SDK release 1.1.0** adds cryptographic authentication
-helpers in Liquid and Betterleaks expressions. The SDK runs in process and
-includes ESM, CommonJS and TypeScript declarations.
+The prepared **stable SDK release 1.1.1** reduces duplicate license files in npm
+packages. SDK 1.1.0 introduced cryptographic authentication helpers in Liquid and
+Betterleaks expressions. The SDK includes ESM, CommonJS and TypeScript declarations.
 
 **No Git executable required.** The SDK reads local Git history and staged changes
 directly from the repository.
@@ -303,4 +303,4 @@ recipe explains its inputs, side effects and expected output.
 ## License
 
 **Apache 2.0.** See [LICENSE](https://github.com/mongodb/kingfisher/blob/main/LICENSE).
-Bundled dependencies and rule data retain their accompanying license and notice files.
+Each native platform package includes attribution for its Rust dependencies, Vectorscan, and bundled rule data in `THIRD_PARTY_NOTICES`.

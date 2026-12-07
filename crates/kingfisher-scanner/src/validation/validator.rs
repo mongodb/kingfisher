@@ -125,6 +125,7 @@ pub struct ValidatedFinding {
     pub input_diagnostics: Vec<CredentialInputDiagnostic>,
     // Private validation evidence is retained only for explicitly requested analysis.
     analysis_data: Option<serde_json::Value>,
+    betterleaks_evidence: Option<super::betterleaks::BetterleaksAnalysisEvidence>,
     selected_http_fallback: Option<String>,
 }
 
@@ -139,6 +140,7 @@ impl ValidatedFinding {
         // Drop retained inputs rather than leave a second copy of raw secrets.
         self.credential = None;
         self.analysis_data = None;
+        self.betterleaks_evidence = None;
         self
     }
 
@@ -257,6 +259,7 @@ impl ValidationResult {
         input_diagnostics.extend(self.input_diagnostics);
         ValidatedFinding {
             analysis_data: self.analysis_data,
+            betterleaks_evidence: self.betterleaks_evidence,
             selected_http_fallback: self.accepted_http_fallback,
             finding,
             outcome: self.outcome,
@@ -385,10 +388,15 @@ impl ValidatorBuilder {
         );
         let client = match self.client {
             Some(client) => client,
-            None => Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .resource_timeout(self.timeout)
-                .build()?,
+            None => {
+                let mut builder = Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resource_timeout(self.timeout);
+                if !self.allow_internal_ips {
+                    builder = builder.dns_resolver(Arc::new(super::SsrfSafeResolver::new(false)));
+                }
+                builder.build()?
+            }
         };
         let parser =
             kingfisher_rules::register_liquid_filters(liquid::ParserBuilder::with_stdlib())
@@ -615,13 +623,14 @@ impl Validator {
                     .acquire()
                     .await
                     .map_err(|_| anyhow::anyhow!("Credential analysis executor is closed"))?;
-                super::betterleaks::analyze(
+                super::betterleaks::analyze_with_evidence(
                     config,
                     &captures,
                     &globals,
                     &self.client,
                     self.allow_internal_ips,
                     analysis_data,
+                    validated.betterleaks_evidence.as_ref(),
                 )
                 .await
             })

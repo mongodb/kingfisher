@@ -275,6 +275,7 @@ pub fn enumerate_filesystem_inputs(
     }
 
     let max_blob_size = args.content_filtering_args.max_file_size_bytes();
+    let modified_after = args.content_filtering_args.modified_after_system_time();
     let extract_archives = !args.content_filtering_args.no_extract_archives;
     let extraction_depth = args.content_filtering_args.archive_depth();
     let resources = args.content_filtering_args.resource_limits();
@@ -282,6 +283,7 @@ pub fn enumerate_filesystem_inputs(
         let pre_commit_selection = pre_commit_files.map(|files| {
             let limits = SelectedFileLimits {
                 max_file_size: max_blob_size,
+                modified_after,
                 extract_archives,
                 extraction_depth,
                 resources,
@@ -662,6 +664,7 @@ pub fn enumerate_filesystem_inputs(
 #[derive(Clone, Copy)]
 struct SelectedFileLimits {
     max_file_size: Option<u64>,
+    modified_after: Option<std::time::SystemTime>,
     extract_archives: bool,
     extraction_depth: Option<usize>,
     resources: ResourceLimits,
@@ -674,9 +677,29 @@ fn enumerate_pre_commit_files(
     limits: SelectedFileLimits,
     output: &crate::input::Output,
 ) -> Result<()> {
-    let SelectedFileLimits { max_file_size, extract_archives, extraction_depth, resources } =
-        limits;
+    let SelectedFileLimits {
+        max_file_size,
+        modified_after,
+        extract_archives,
+        extraction_depth,
+        resources,
+    } = limits;
     inspect_pre_commit_files(root, files, excludes, |relative, metadata| {
+        if let Some(cutoff) = modified_after {
+            match metadata.modified() {
+                Ok(mtime) if mtime <= cutoff => {
+                    debug!("Skipping {} due to --modified-after", root.join(relative).display());
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    debug!(
+                        "Could not read modification time for {}: {e}",
+                        root.join(relative).display()
+                    );
+                }
+            }
+        }
         if max_file_size.is_some_and(|max| metadata.len() > max) {
             debug!("Skipping {} due to --max-file-size", root.join(relative).display());
             return Ok(());
@@ -749,6 +772,7 @@ fn make_fs_enumerator(
         let mut ie = FilesystemEnumerator::new(&input_roots, args)?;
         ie.threads(args.num_jobs);
         ie.max_filesize(args.content_filtering_args.max_file_size_bytes());
+        ie.modified_after(args.content_filtering_args.modified_after_system_time());
         if args.input_specifier_args.git_history == GitHistoryMode::None {
             ie.enumerate_git_history(false);
         }
@@ -3214,7 +3238,7 @@ mod tests {
             index.dangerously_push_entry(Default::default(), *id, *flags, *mode, path.as_bstr());
         }
         index.sort_entries();
-        index.write(Default::default())?;
+        index.write(Default::default(), Default::default())?;
         Ok(())
     }
 
@@ -3390,7 +3414,7 @@ mod tests {
         // Reopening recognizes the sparse mode; writing adds its required sdir extension.
         let mut sparse = repo.open_index()?;
         assert!(sparse.is_sparse());
-        sparse.write(Default::default())?;
+        sparse.write(Default::default(), Default::default())?;
         let before = fs::read(repo.index_path())?;
         let result = staged_diff(&repo, None, None)?;
         let GitBlobSource::Precomputed(blobs) = result.blobs else {

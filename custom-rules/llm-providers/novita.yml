@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Novita AI API Key
+    id: kingfisher.novita-ai-api-key
+    pattern: |
+      (?xi)
+      \b
+      novita
+      (?:.|[\n\r]){0,48}?
+      (?:secret|private|access|api|key|token|auth(?:orization)?|sdk)
+      (?:.|[\n\r]){0,24}?
+      [^A-Za-z0-9_-]
+      (?-i:(sk_[A-Za-z0-9_-]{20,80}))
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [your_key, your-key, your_api_key, your-api-key, example, placeholder]
+    examples:
+      - 'NOVITA_API_KEY="sk_dQ4rU9BxLyA51PcM43E7fHtnZSV2q6Nk"'
+      - '"NOVITA_API_KEY": "sk_Ck8bp6L_K9f12Uq3-FneHG5sA7ZmaQVx"'
+      - 'const client = new NovitaSDK("sk_Ck8bp6L_K9f12Uq3-FneHG5sA7ZmaQVx");'
+      - 'novita --api-key="sk_dQ4rU9BxLyA51PcM43E7fHtnZSV2q6Nk" account balance'
+      - 'curl https://api.novita.ai/openapi/v1/billing/balance/detail -H "Authorization: Bearer sk_dQ4rU9BxLyA51PcM43E7fHtnZSV2q6Nk"'
+    negative_examples:
+      - 'E2B_API_KEY="sk_dQ4rU9BxLyA51PcM43E7fHtnZSV2q6Nk"'
+      - 'other --api-key="sk_dQ4rU9BxLyA51PcM43E7fHtnZSV2q6Nk" account balance'
+      - 'const client = new OtherSDK("sk_Ck8bp6L_K9f12Uq3-FneHG5sA7ZmaQVx");'
+      - 'NOVITA_API_KEY="sk-dQ4rU9BxLyA51PcM43E7fHtnZSV2q6Nk"'
+      - 'NOVITA_API_KEY="sk_your_key_here"'
+      - 'NOVITA_API_KEY="sk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"'
+    references:
+      - https://novita.ai/novi
+      - https://docs.novita.ai/api-reference/basic-authentication
+      - https://docs.novita.ai/api-reference/basic-get-user-balance
+      - https://github.com/novitalabs/novita-cli/blob/cec096ca856147f49f3cc574a60b1270ebf17c60/novita_cli/core/client.py#L30-L45
+      - https://github.com/novitalabs/novita-cli/blob/cec096ca856147f49f3cc574a60b1270ebf17c60/novita_cli/novita_cli.py#L47-L56
+      - https://github.com/novitalabs/javascript-sdk/blob/58c99a25bf36fbd16d97fed59d82cc6ebbb6a51b/src/class.ts#L41-L48
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^sk_[A-Za-z0-9_-]{20,80}$" ? (
+            let r = http.get("https://api.novita.ai/openapi/v1/billing/balance/detail",
+              {"Authorization": "Bearer " + key, "Content-Type": "application/json"});
+            r.status == 200 && type(r.json?.availableBalance) == "string" &&
+              r.json.availableBalance matches "^-?[0-9]+$" && type(r.json?.cashBalance) == "string" &&
+              r.json.cashBalance matches "^-?[0-9]+$" ? {"result": "valid"} :
+              r.status == 401 && r.json?.reason == "UNAUTHORIZED" && r.json?.message == "key not found"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "invalid Novita API key format"}

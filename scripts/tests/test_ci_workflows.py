@@ -73,6 +73,9 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("workflow_call:", section(self.ci, "on"))
         self.assertIn("uses: ./.github/workflows/ci.yml", job(self.release, "tests"))
 
+    def test_release_uses_standard_linux_optimization(self):
+        self.assertNotIn("LINUX_RELEASE_OPT_LEVEL", self.release)
+
 
 if __name__ == "__main__":
     unittest.main()

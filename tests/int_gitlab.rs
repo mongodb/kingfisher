@@ -165,6 +165,7 @@ fn test_gitlab_remote_scan() -> Result<()> {
             extraction_depth: 2,
             no_binary: true,
             exclude: Vec::new(), // Exclude patterns
+            modified_after: None,
         },
         confidence: ConfidenceLevel::Medium,
         disk_offload: false,
@@ -384,6 +385,7 @@ fn test_gitlab_remote_scan_no_history() -> Result<()> {
             extraction_depth: 2,
             no_binary: true,
             exclude: Vec::new(),
+            modified_after: None,
         },
         confidence: ConfidenceLevel::Medium,
         disk_offload: false,

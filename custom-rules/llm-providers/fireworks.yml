@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Fireworks AI API Key
+    id: kingfisher.fireworks-ai-api-key
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (fw_(?:[A-Za-z0-9]{24}|[1-9A-HJ-NP-Za-km-z]{42,44}))
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 1
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [your_key, your-key, placeholder, example]
+    examples:
+      - 'FIREWORKS_API_KEY="fw_wY8KfX4eaP2R9Qs5vZn6DCb7"'
+      - 'Authorization: Bearer fw_3Zs8Q7vK4mN9pR2xT6wY8KfX4eaP2R9Qs5vZn6DCb7GJ'
+      - 'process.env["FIREWORKS_API_KEY"] = "fw_7Hc4nM9pQ2rS5tV8wX3yZ6aB9cD2eF4gH7jK8mN5pQr";'
+      - '{"Authorization": "Bearer fw_wY8KfX4eaP2R9Qs5vZn6DCb7"}'
+      - 'client = OpenAI(api_key="fw_3Zs8Q7vK4mN9pR2xT6wY8KfX4eaP2R9Qs5vZn6DCb7GJ", base_url="https://api.fireworks.ai/inference/v1")'
+      - |-
+        client = AsyncFireworks(
+            api_key="fw_7Hc4nM9pQ2rS5tV8wX3yZ6aB9cD2eF4gH7jK8mN5pQr",
+        )
+    negative_examples:
+      - 'FIREWORKS_API_KEY="fw_your_key_here"'
+      - 'FIREWORKS_API_KEY="fw_aaaaaaaaaaaaaaaaaaaaaaaa"'
+      - 'FIREWORKS_API_KEY="my_fw_wY8KfX4eaP2R9Qs5vZn6DCb7"'
+      - 'int fw_microcontroller_session_recovery(void);'
+      - 'const char *label = "fw_management_controller_ready";'
+      - 'const char *code = "fw_UPPERCASE_ONLY_1234567890_VALUE";'
+      - 'const char *ver = "fw_V2_Build1_ConfigCheck99";'
+      - 'FIREWORKS_API_KEY="fw_sU7tCaq3BhLm48Vn-f8dDpA6RF_2jkET"'
+      - 'FIREWORKS_API_KEY="fw_0OIl3Zs8Q7vK4mN9pR2xT6wY8KfX4eaP2R9Qs5vZn6DC"'
+      - 'sample.dist-info/METADATA,sha256=uE5-fw_wY8KfX4eaP2R9Qs5vZn6DCb7,1247'
+    references:
+      - https://docs.fireworks.ai/getting-started/quickstart
+      - https://dev.meta.ai/docs/muse-spark-open/deploy
+      - https://docs.fireworks.ai/api-reference/list-accounts
+      - https://github.com/fw-ai-external/python-sdk/blob/e09df11e25c2b0e1548c5d3e5e765111a6438986/LICENSE
+      - https://github.com/fw-ai-external/python-sdk/blob/e09df11e25c2b0e1548c5d3e5e765111a6438986/src/fireworks/training/sdk/client.py#L3923-L3927
+      - https://github.com/fw-ai-external/python-sdk/blob/e09df11e25c2b0e1548c5d3e5e765111a6438986/src/fireworks/_client.py#L137-L148
+      - https://github.com/fw-ai-external/python-sdk/blob/e09df11e25c2b0e1548c5d3e5e765111a6438986/src/fireworks/_client.py#L321-L325
+      - https://github.com/fw-ai-external/python-sdk/blob/e09df11e25c2b0e1548c5d3e5e765111a6438986/src/fireworks/resources/accounts.py#L85-L106
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^fw_(?:[A-Za-z0-9]{24}|[1-9A-HJ-NP-Za-km-z]{42,44})$" ? (
+            let r = http.get("https://api.fireworks.ai/v1/accounts?pageSize=1&readMask=name",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.accounts) == "array" ? {"result": "valid"} :
+              r.status == 401 && r.json?.error?.code == "UNAUTHORIZED" &&
+                r.json?.error?.message == "The API key you provided is invalid."
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "invalid Fireworks API key format"}

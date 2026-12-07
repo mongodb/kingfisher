@@ -3,7 +3,8 @@
 
 Run from any working directory with Python 3.9+. Full generation/verification needs
 the repository's Rust toolchain; --check-hashes is a Python-only integrity preflight.
-Only --refresh downloads rule sources; Cargo may still download dependencies.
+Only --refresh builds the download client and fetches rule sources.
+Cargo may still download dependencies for other commands.
 """
 
 import argparse
@@ -78,23 +79,23 @@ def main() -> int:
     # Formatting changes generator input hashes, so detect it before regeneration.
     run([cargo, "fmt", "--all", "--check"])
     generator = [cargo, "run", "--locked", "-p", "kingfisher-rule-bundle"]
+    offline_generator = generator + ["--no-default-features"]
     if not args.check:
-        run(generator + (["--", "--refresh"] if args.refresh else []))
-    run(generator + ["--", "--check"])
-    run([cargo, "test", "--locked", "-p", "kingfisher-rules", "-p", "kingfisher-rule-bundle"])
+        run(generator + ["--", "--refresh"] if args.refresh else offline_generator)
+    run(offline_generator + ["--", "--check"])
+    tests = [cargo, "test", "--locked", "-p", "kingfisher-rules", "-p", "kingfisher-rule-bundle"]
+    run(tests if args.refresh else tests + ["--no-default-features"])
 
     if not args.check:
-        venv = ROOT / "docs-site" / ".venv"
-        mkdocs = next(
-            (path for path in [venv / "bin" / "mkdocs", venv / "Scripts" / "mkdocs.exe"]
-             if path.is_file()),
-            None,
-        )
-        if mkdocs is None:
-            print("Skipped rendered docs: docs-site/.venv has no MkDocs executable.")
-            print("The generated Markdown is updated; rebuild the site when its environment is available.")
+        uv = shutil.which("uv")
+        if uv is None:
+            print("Skipped rendered docs: uv was not found on PATH.")
+            print(
+                "The generated Markdown is updated; rebuild the site with "
+                "`uv run docs-site/scripts/mkdocs.py build`."
+            )
         else:
-            run([str(mkdocs), "build", "-f", str(ROOT / "docs-site" / "mkdocs.yml")])
+            run([uv, "run", str(ROOT / "docs-site" / "scripts" / "mkdocs.py"), "build"])
 
     with MANIFEST.open(encoding="utf-8") as source:
         count = len(json.load(source)["rules"])

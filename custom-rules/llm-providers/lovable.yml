@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Lovable Workspace API Key
+    id: kingfisher.lovable-workspace-api-key
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (lov_[A-Za-z0-9_-]{20,64})
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [your_key, your-key, example, placeholder]
+    examples:
+      - 'Lovable-API-Key: lov_a9QkWit51F6jpRN_GB2zLc4Uh7sSx9AV'
+      - 'LOVABLE_API_KEY="lov_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53"'
+      - '{"Lovable-API-Key": "lov_a9QkWit51F6jpRN_GB2zLc4Uh7sSx9AV"}'
+      - 'process.env["LOVABLE_WORKSPACE_API_KEY"] = "lov_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53";'
+      - 'const apiKey = "lov_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53";'
+    negative_examples:
+      - 'Lovable-API-Key: lov_YOUR_KEY'
+      - 'Lovable-API-Key: lov_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+      - 'LOVABLE_API_KEY="example_lov_a9QkWit51F6jpRN_GB2zLc4Uh7sSx9AV"'
+      - 'uE5-lov_a9QkWit51F6jpRN_GB2zLc4Uh7sSx9AV'
+      - 'int lov_stripe_layout_metadata_cleanup(void);'
+      - 'const char *label = "lov_data_target_health_snapshot";'
+      - 'lov_stripe_v2_layout_metadata_cleanup'
+    references:
+      - https://docs.lovable.dev/api-reference/introduction
+      - https://docs.lovable.dev/api-reference/workspaces/list-workspaces
+      - https://docs.lovable.dev/features/api-keys
+      - https://api.lovable.dev/v1/openapi.yaml?view=rest
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^lov_[A-Za-z0-9_-]{20,64}$" ? (
+            let r = http.get("https://api.lovable.dev/v1/workspaces?limit=1",
+              {"Lovable-API-Key": key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.data) == "array" && type(r.json?.pagination) == "map"
+              ? {"result": "valid"}
+              : r.status == 401 && r.json?.type == "unauthorized"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "invalid Lovable workspace key format"}

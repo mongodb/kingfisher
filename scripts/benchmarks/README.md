@@ -1,4 +1,62 @@
-# Dense-finding benchmarks (#537)
+# Release binary comparison
+
+Compare release binaries on a native target machine using the same toolchain.
+Keep the source fixed when measuring compiler profile changes.
+
+```sh
+python3 scripts/benchmarks/release_binary.py /path/to/baseline /path/to/candidate \
+  --results target/release-benchmarks/comparison.json
+```
+
+The comparison alternates build order over nine pairs and checks finding fingerprints
+and scan coverage for offline synthetic inputs. It records wall and CPU time, peak RSS
+(peak working set on Windows), and macOS footprint when the OS reports it. It exercises
+cold built-in rule compilation, dense findings, files with custom and built-in rules, TAR,
+PDF text extraction, SQLite, and packed Git history.
+Linux benchmark hosts need GNU time in `PATH` for per-process peak RSS.
+Binaries must report the same version unless `--allow-version-mismatch` is passed to
+compare releases; findings and coverage must still match.
+Pass `--max-slowdown-percent 2` to reject a candidate whose paired median wall time
+increases by more than 2% in any workload. Use `--max-memory-increase-percent 5` to cap
+the paired median peak RSS increase and, on macOS, the peak footprint increase. The JSON
+report is saved before the check exits.
+
+`make darwin-arm64 DARWIN_RELEASE_PGO=1` runs local PGO training and enforces a limit of
+30,000,000 bytes. Use the standard `make darwin-arm64` for the speed baseline. To
+measure an Intel PGO candidate outside the release directory, use
+`python3 scripts/build-macos-release.py --target x86_64-apple-darwin --benchmark-output /path/to/candidate`.
+Linux and Windows linker-folding candidates use `RELEASE_LINKER_ICF=1`. To reproduce
+the broader Linux size experiment, run `make linux-x64 SKIP_TESTS=1 LINUX_RELEASE_OPT_LEVEL=s`.
+
+### Experimental Linux PGO
+
+Run in a Linux musl build environment with the release toolchain and Vectorscan inputs
+used for the standard build. Install `llvm-tools` in that Rust toolchain and make
+Python 3, Git, GNU time, and `readelf` available. Set `target` to
+`aarch64-unknown-linux-musl` or `x86_64-unknown-linux-musl`.
+
+```sh
+python3 scripts/build-linux-pgo.py --target "$target" \
+  --output-dir "target/size-experiments/pgo-$target"
+python3 scripts/benchmarks/release_binary.py /path/to/same-source-standard-release \
+  "target/size-experiments/pgo-$target/kingfisher-pgo" \
+  --max-slowdown-percent 2 --max-memory-increase-percent 5 \
+  --results "target/size-experiments/pgo-$target/benchmark.json"
+```
+
+Both stages use the same compiler settings and reject LLVM profile hash mismatches.
+The default experiment uses ThinLTO with two codegen units. `--cold-code` tests an
+alternative with fat LTO and size optimization for cold code in both stages.
+GNU time records the largest single-process peak RSS for each
+build stage. On a memory-limited host, `--jobs 1` reduces the number of parallel
+compiler processes. For aggregate memory, run the recipe in a fresh cgroup and record
+`memory.peak`. The script releases temporary Cargo artifacts and raw profiles and writes
+the candidate outside the release build.
+
+Qualify speed and peak RSS on native hardware. An x64 executable running in QEMU on
+ARM64 can check compatibility and findings parity. Its timing is an emulated result.
+
+## Dense-finding benchmarks (#537)
 
 The PlanetScale reproducer repeatedly rescanned regex confirmation windows, including
 rejected endpoints. The fix reuses safe match boundaries and caches shifted match
@@ -179,11 +237,15 @@ still require work proportional to the candidate relationships.
 `repository_scans.py` compares the installed binary found on `PATH` with the
 release build. Both versions use all default rules, medium confidence, normal
 report deduplication, Base64 decoding, archive extraction, inline ignores, and
-commit metadata. It fixes concurrency at 16 jobs, disables update checks and live
+commit metadata. It defaults to 16 jobs (`--jobs`), disables update checks and live
 validation, and removes the repository timeout for complete history scans.
-Runs execute sequentially with alternating version order. Reports are redacted
-and kept in a private temporary directory outside the input repositories.
-Results record counts, digests, coverage, timings, local paths and scan flags.
+One unrecorded warm-up scan per target (`--warmups`) fills the page cache, so the
+first measured run is not penalized. Runs execute sequentially with alternating
+version order. Reports are redacted and kept in a private temporary directory outside
+the input repositories. Results record counts, digests, coverage, wall and CPU time,
+peak memory, local paths and scan flags.
+Peak RSS for full-history scans includes memory-mapped pack files; on macOS, the peak
+footprint better reflects anonymous memory.
 
 ```sh
 python scripts/benchmarks/repository_scans.py \

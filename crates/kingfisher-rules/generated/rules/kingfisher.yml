@@ -1,8 +1,862 @@
 # SPDX-License-Identifier: Apache-2.0
-# Generated from reviewed Kingfisher first-party detector exceptions.
-# See ../provenance.json for source hashes, exception reasons, and upstream migration
-# conditions, and ../NOTICES.txt for attribution and license terms.
+# Generated from Kingfisher first-party provider rules and reviewed detector exceptions.
+# See ../provenance.json for source hashes, origins, exception reasons, and upstream
+# migration conditions, and ../NOTICES.txt for attribution and license terms.
 rules:
+- name: Alchemy Admin Access Key
+  id: kingfisher.alchemy-admin-access-key
+  pattern: |-
+    (?xi)
+    \b alchemy (?:.|[\n\r]){0,24}? admin (?:.|[\n\r]){0,24}?
+    (?: access | api | secret | private | auth )? [._\x20-]? (?: key | token | secret )
+    ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+    (?-i:([A-Za-z0-9._~-]{24,256}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_api_key
+    - your-api-key
+    - placeholder
+    - example
+  examples:
+  - ALCHEMY_ADMIN_ACCESS_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - '{"alchemy_admin_access_key":"zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"}'
+  - alchemy_admin_token = "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  negative_examples:
+  - OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - ALCHEMY_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - ALCHEMY_ADMIN_ACCESS_KEY="your_api_key_here"
+  references:
+  - https://www.alchemy.com/docs/reference/admin-api/quickstart
+  - https://www.alchemy.com/docs/admin-api/chains/list-chains
+  - https://github.com/alchemyplatform/alchemy-cli/blob/165dee6436ae0da37d5a41bd2e1e02d5793c1bce/package.json#L40
+  - https://github.com/alchemyplatform/alchemy-cli/blob/165dee6436ae0da37d5a41bd2e1e02d5793c1bce/src/lib/admin-client.ts#L65-L90
+  - https://github.com/alchemyplatform/alchemy-cli/blob/165dee6436ae0da37d5a41bd2e1e02d5793c1bce/src/lib/admin-client.ts#L129-L148
+  - https://github.com/alchemyplatform/alchemy-cli/blob/165dee6436ae0da37d5a41bd2e1e02d5793c1bce/src/lib/admin-client.ts#L179-L198
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://admin-api.alchemy.com/v1/chains", {"Authorization": "Bearer " + finding.secret}); r.status == 200 && type(r.json?.data) == "array" && all(r.json.data, type(#?.networkChainId) == "string")
+          ? {"result": "valid"}
+          : r.status == 401 && r.json?.error?.message == "Invalid API key"
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Alchemy Application API Key
+  id: kingfisher.alchemy-api-key
+  pattern: |-
+    (?x)
+    (?: \A | [\s"'=(:,\[\{\x60] )
+    (?:
+      (?i:
+        \b alchemy
+        (?:
+          [._-]? (?: app | node | rpc | eth | mainnet | sepolia | polygon | arbitrum | base | optimism | sdk | client | web3 | v2 | api | auth | secret | access | private )
+        ){0,3}
+        (?:
+          [._-]? (?: key | token | secret )
+          | ["'\x60]? \]? [\t\x20]{0,12} [:=] [\t\x20]{0,12} \{? [\r\n\t\x20]{0,24}
+            ["'\x60]? (?: api[._-]?key | access[._-]?key | auth[._-]?token | key | token | secret )
+        )
+      )
+      ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+      | (?: https | wss ):// [a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])? \.g\.alchemy\.com/
+        (?: v2 | nft/v3 | trading/v1 )/
+    )
+    ([A-Za-z0-9_-]{20,64}) (?: [\s"'\x60,;)\]}?/] | \z )
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your-api-key
+    - your_api_key
+    - your-alchemy-api-key
+    - your_alchemy_api_key
+    - example
+    - placeholder
+  examples:
+  - ALCHEMY_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - ALCHEMY_SECRET_TOKEN="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - '{"alchemy_api_key":"zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"}'
+  - |-
+    alchemy:
+      api_key: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - RPC_URL="https://eth-mainnet.g.alchemy.com/v2/zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - https://eth-mainnet.g.alchemy.com/nft/v3/zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc/getNFTsForOwner
+  negative_examples:
+  - OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - ALCHEMY_ADMIN_ACCESS_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - ALCHEMY_API_KEY="your_api_key_here"
+  - ALCHEMY_API_KEY="your-alchemy-api-key"
+  - https://eth-mainnet.g.alchemy.com.example.invalid/v2/zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  - https://example.invalid/https://eth-mainnet.g.alchemy.com/v2/zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  references:
+  - https://www.alchemy.com/docs/how-to-use-api-keys-in-http-headers
+  - https://www.alchemy.com/docs/node/ethereum/ethereum-api-endpoints/eth-chain-id
+  - https://www.alchemy.com/docs/alchemy-request-logs
+  - https://www.alchemy.com/docs/reference/stellar-websocket-subscriptions
+  - https://www.alchemy.com/docs/data/trading-api/quickstart
+  - https://github.com/alchemyplatform/aa-sdk/blob/1d2ba455214076e94f283c3ab7bbb57d520f4e0d/LICENSE
+  - https://github.com/alchemyplatform/aa-sdk/blob/1d2ba455214076e94f283c3ab7bbb57d520f4e0d/packages/common/src/transport/chainRegistry.ts#L55-L60
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.post("https://eth-mainnet.g.alchemy.com/v2",
+          {"Authorization": "Bearer " + finding.secret, "Content-Type": "application/json"},
+          toJSON({"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}));
+        r.status == 200 && r.json?.jsonrpc == "2.0" && r.json?.id == 1 && r.json?.result == "0x1"
+          ? {"result": "valid"}
+          : r.status == 401 && r.json?.error?.message == "Must be authenticated!"
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Alchemy Transport API Key
+  id: kingfisher.alchemy-api-key.sdk
+  pattern: |
+    (?x)
+    \b alchemyTransport \s{0,16} \( \s{0,16} \{ [^{}]{0,64}
+    ["']? apiKey ["']? \s{0,16} : \s{0,16} ["']
+    ([A-Za-z0-9_-]{20,64}) ["']
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your-api-key
+    - your_api_key
+    - your-alchemy-api-key
+    - your_alchemy_api_key
+    - example
+    - placeholder
+  examples:
+  - 'const transport = alchemyTransport({ apiKey: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" });'
+  - 'const transport = alchemyTransport({ chain: mainnet, apiKey: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" });'
+  negative_examples:
+  - 'const transport = otherTransport({ apiKey: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" });'
+  - 'const transport = alchemyTransport({ apiKey: "your-alchemy-api-key" });'
+  references:
+  - https://www.alchemy.com/docs/wallets/reference/common
+  - https://github.com/alchemyplatform/aa-sdk/blob/1d2ba455214076e94f283c3ab7bbb57d520f4e0d/LICENSE
+  - https://github.com/alchemyplatform/aa-sdk/blob/1d2ba455214076e94f283c3ab7bbb57d520f4e0d/packages/common/src/transport/alchemy.ts#L99-L106
+  - https://github.com/alchemyplatform/aa-sdk/blob/1d2ba455214076e94f283c3ab7bbb57d520f4e0d/packages/common/src/transport/connectionSchema.ts#L30-L56
+- name: Amp Access Token
+  id: kingfisher.amp-access-token
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (sgamp_[A-Za-z0-9_-]{20,128})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: high
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - leaked_token
+    - your_token
+    - your-token
+    - example
+    - placeholder
+  examples:
+  - AMP_API_KEY="sgamp_FUk9w2BvHJ6xYq4dG7Nmse5rzAC3LtnQ"
+  - 'Authorization: Bearer sgamp_vP4Vf3BJpC_7eY6XsQMW9gDK5-rHt8ZA'
+  negative_examples:
+  - AMP_API_KEY="sgamp_leaked_token_here"
+  - AMP_API_KEY="sgamp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  - example_sgamp_FUk9w2BvHJ6xYq4dG7Nmse5rzAC3LtnQ
+  - prefix-sgamp_FUk9w2BvHJ6xYq4dG7Nmse5rzAC3LtnQ
+  references:
+  - https://ampcode.com/docs/cli/execute-mode#non-interactive-environments
+  - https://ampcode.com/security#revoke-a-leaked-access-token
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^sgamp_[A-Za-z0-9_-]{20,128}$" ? (
+          let r = http.get("https://ampcode.com/api/user",
+            {"Authorization": "Bearer " + key, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.id) == "string" && r.json.id startsWith "user_"
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.status == 401 && r.json?.message == "unauthorized"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "invalid Amp token format"}
+  revocation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^sgamp_[A-Za-z0-9_-]{20,128}$" ? (
+          let r = http.post("https://ampcode.com/api/revoke",
+            {"Authorization": "Bearer " + key, "Content-Type": "application/json"});
+          let body = trim(r.body);
+          r.status == 204 || (r.status == 200 && (body == "" ||
+              (type(r.json) == "map" && (len(r.json) > 0 || body == "{}") &&
+                r.json?.error == nil && r.json?.success != false)))
+            ? {"result": "revoked"} : revoke.unknown(r)
+        ) : {"result": "unknown", "reason": "invalid Amp token format"}
+- name: Amp Personal Access Token
+  id: kingfisher.amp-personal-access-token
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (amp_pat_[0-9a-f]{64}_[0-9a-f]{8})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: high
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - example
+    - placeholder
+  examples:
+  - AMP_API_KEY="amp_pat_3a9f0c1d4b8e2765190a4c7e8f3b2d615c0e9a4f7b1d83264e9a0c5f2b7d1e84_9c4e1a7f"
+  - 'Authorization: Bearer amp_pat_7b2d9e4f1a8c36052e9b4d7a1c8f30564b2e9a7c1d8f03652a4c9e7b1d0f8326_4a8b2c6d'
+  negative_examples:
+  - AMP_API_KEY="amp_pat_short_12345678"
+  - AMP_API_KEY="amp_pat_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_aaaaaaaa"
+  - example_amp_pat_3a9f0c1d4b8e2765190a4c7e8f3b2d615c0e9a4f7b1d83264e9a0c5f2b7d1e84_9c4e1a7f
+  - prefix-amp_pat_3a9f0c1d4b8e2765190a4c7e8f3b2d615c0e9a4f7b1d83264e9a0c5f2b7d1e84_9c4e1a7f
+  - amp_pat_3a9f0c1d4b8e2765190a4c7e8f3b2d615c0e9a4f7b1d83264e9a0c5f2b7d1e84_9c4e1a7f0
+  references:
+  - https://ampcode.com/settings/tokens
+  - https://ampcode.com/docs/cli/execute-mode#non-interactive-environments
+- name: Attio API Access Token
+  id: kingfisher.attio-api-token
+  pattern: |-
+    (?xi)
+    \b
+    attio
+    (?:.|[\n\r]){0,48}?
+    (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+    (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+    ["'\x60]? \]? [\t\x20]{0,16}
+    (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+    ["'\x60]?
+    (?-i:([A-Za-z0-9._~-]{24,256}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_api_key
+    - your-api-key
+    - replace_with
+    - replace-with
+  examples:
+  - ATTIO_API_TOKEN="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - '{"attio_api_key":"zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"}'
+  - 'attio: { accessToken: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" }'
+  - 'curl https://api.attio.com/v2/self -H "Authorization: Bearer zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+  negative_examples:
+  - OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - '{"api_key":"zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"}'
+  - ATTIO_API_TOKEN="your_api_key_here"
+  - ATTIO_API_TOKEN_URL="https://api.attio.com/v2/self"
+  references:
+  - https://docs.attio.com/rest-api/endpoint-reference/meta/identify
+  - https://api.attio.com/openapi/api
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://api.attio.com/v2/self", {"Authorization": "Bearer " + finding.secret}); r.status == 200 && r.json?.active == true ? {"result": "valid", "analysis": {
+          "workspace_id": r.json?.workspace_id ?? "", "scope": r.json?.scope ?? ""}}
+          : r.status == 200 && r.json?.active == false ? {"result": "invalid"} : validate.unknown(r)
+      analyze: |-
+        let a = validation.analysis; let scopes = type(a.scope) == "string" ? split(a.scope, " ") : []; {"identity": {"id": a.workspace_id}, "capabilities": analysis.capabilities({
+          "read": any(scopes, # endsWith ":read" || # endsWith ":read-write"),
+          "write": any(scopes, # endsWith ":read-write")})}
+- name: Azure OpenAI API Key
+  id: kingfisher.azure-openai.api-key
+  confidence: medium
+  pattern: |
+    (?ix)
+    (?:
+      \b (?:
+        azure[._-]?openai
+        (?:
+          [._-]? (?: secret | private | access | api | auth )? [._-]? (?: key | token | secret )
+          | ["'\x60]? \]? [\t\x20]{0,12} [:=] [\t\x20]{0,12} \{? [\r\n\t\x20]{0,24}
+            ["'\x60]? (?: secret | private | access | api | auth )? [._-]? (?: key | token | secret )
+        )
+        | openai[._-]?(?:api[._-]?)?(?:key|token|secret)
+      )
+      ["'\x60]? \]? [\t\x20]{0,16} [:=]
+      | (?: \A | [\s"'] )
+        https://[a-z0-9][a-z0-9-]{0,61}[a-z0-9]\.openai\.azure\.com(?:/[a-z0-9._~/?&=:%+-]{0,128})? ["']?
+        [\t\x20]{1,16} (?: \\ \r?\n [\t\x20]{0,16} )?
+        (?: -H | --header ) [\t\x20]{1,16} ["'] api-key [\t\x20]{0,16} :
+    )
+    [\t\x20]{0,16} ["'\x60]?
+    (
+      [0-9a-f]{32}
+      | (?-i:[[:alnum:]]{52} JQQJ99 [[:alnum:]][A-L] [[:alnum:]]{12} AAAB ACOG [[:alnum:]]{4})
+    ) (?: \z | [\s"'\x60,;)\]}] )
+  min_entropy: 3.0
+  pattern_requirements:
+    min_digits: 2
+    checksum:
+      actual:
+        template: 'true'
+      expected: '{% if MATCH.size == 32 %}true{% else %}{{ MATCH | microsoft_cask_checksum_valid }}{% endif %}'
+  examples:
+  - |
+    AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+    AZURE_OPENAI_API_KEY=ed316b7a2e94c756a40f8d519fc80b62
+  - |
+    AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+    azure_openai:
+      api_key: "ed316b7a2e94c756a40f8d519fc80b62"
+  - '{"base_url": "https://example-resource.openai.azure.com/openai/v1/", "AZURE_OPENAI_KEY": "9E63F301DB78C156432DCFA4512EB087"}'
+  - |-
+    OPENAI_API_KEY=ed316b7a2e94c756a40f8d519fc80b62
+    AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+  - |-
+    process.env["AZURE_OPENAI_ENDPOINT"] = "https://example-resource.openai.azure.com";
+    process.env["AZURE_OPENAI_API_KEY"] = "ed316b7a2e94c756a40f8d519fc80b62";
+  - 'curl https://example-resource.openai.azure.com/openai/v1/models -H "api-key: ed316b7a2e94c756a40f8d519fc80b62"'
+  - |-
+    curl "https://example-resource.openai.azure.com/openai/v1/models" \
+      --header "api-key: ed316b7a2e94c756a40f8d519fc80b62"
+  - |-
+    AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+    AZURE_OPENAI_API_KEY=VKd29fPT2Xk2PgU0vN9qYJJ7eyul1nvf22YK0rie8PBu8r2wIIzlJQQJ99CLFSgzeR8dVDNqAAABACOG3gS2
+  - |-
+    AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+    AZURE_OPENAI_API_KEY=VKd29fPT2Xk2PgU0vN9qYJJ7eyul1nvf22YK0rie8PBu8r2wIIzlJQQJ99CLFSgzeR8dVDNqAAABACOGyTTq
+  negative_examples:
+  - API_KEY=ed316b7a2e94c756a40f8d519fc80b62
+  - api-key=ed316b7a2e94c756a40f8d519fc80b62
+  - 'curl https://example-resource.openai.azure.com/openai/v1/models -H "x-api-key: ed316b7a2e94c756a40f8d519fc80b62"'
+  - |-
+    AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+    curl https://other.example/api -H "api-key: ed316b7a2e94c756a40f8d519fc80b62"
+  - AZURE_OPENAI_API_KEY=ed316b7a2e94c756a40f8d519fc80b620
+  - AZURE_OPENAI_API_KEY=ed316b7a2e94c756a40f8d519fc80b6
+  - AZURE_OPENAI_API_KEY=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  - AZURE_OPENAI_API_KEY=ed316b7a2e94c756a40f8d519fc80b62_more
+  - AZURE_OPENAI_API_KEY=VKd29fPT2Xk2PgU0vN9qYJJ7eyul1nvf22YK0rie8PBu8r2wIIzlJQQJ99CLFSgzeR8dVDNqAAAAACOGL6Zm
+  - AZURE_OPENAI_API_KEY=VKd29fPT2Xk2PgU0vN9qYJJ7eyul1nvf22YK0rie8PBu8r2wIIzlJQQJ99CLFSgzeR8dVDNqAAABACOGL6Zm0A==
+  - AZURE_OPENAI_API_KEY=VKd29fPT2Xk2PgU0vN9qYJJ7eyul1nvf22YK0rie8PBu8r2wIIzlJQQJ9DCLFSgzeR8dVDNqAAABACOGL6Zm
+  - |-
+    AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+    AZURE_OPENAI_API_KEY=VKd29fPT2Xk2PgU0vN9qYJJ7eyul1nvf22YK0rie8PBu8r2wIIzlJQQJ99CLFSgzeR8dVDNqAAABACOG3gS3
+  references:
+  - https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/models#list-models
+  - https://learn.microsoft.com/en-us/azure/developer/ai/how-to/switching-endpoints#api-key-authentication
+  - https://learn.microsoft.com/en-us/azure/service-connector/how-to-integrate-openai
+  - https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftcognitiveservices
+  - https://github.com/microsoft/Spring-AI-for-Beginners/blob/9f593aca627790eb65415e2361bdd5e0c32a675a/LICENSE
+  - https://github.com/microsoft/Spring-AI-for-Beginners/blob/9f593aca627790eb65415e2361bdd5e0c32a675a/01-introduction/infra/README.md#L351-L356
+  - https://github.com/Azure/azure-sdk-for-net/blob/e9596a30f5c9c262db634085553c2426d25cce6d/LICENSE.txt
+  - https://github.com/Azure/azure-sdk-for-net/blob/e9596a30f5c9c262db634085553c2426d25cce6d/sdk/openai/Azure.AI.OpenAI/src/Custom/AzureOpenAIClient.cs#L340-L352
+  - https://github.com/Azure/azure-rest-api-specs/blob/7d33abc50a94311cacc57b41fed0ad73cbca51c2/LICENSE
+  - https://github.com/Azure/azure-rest-api-specs/blob/7d33abc50a94311cacc57b41fed0ad73cbca51c2/specification/ai-foundry/data-plane/Foundry/src/openai/models/routes.generated.tsp#L12-L25
+  - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/LICENSE
+  - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/PreciselyClassifiedSecurityKeys/SEC101_206_AzureOpenAILegacyCommonAnnotatedSecurityKey.cs#L8-L15
+  - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/PreciselyClassifiedSecurityKeys/CognitiveServiceLegacyCommonAnnotatedSecurityKey.cs#L10-L31
+  - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/PreciselyClassifiedSecurityKeys/LegacyCommonAnnotatedSecurityAccessKey.cs#L25-L46
+  - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/LegacyCommonAnnotatedSecurityKey.cs#L38-L68
+  - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/LegacyCommonAnnotatedSecurityKey.cs#L103-L160
+  - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/IdentifiableSecrets.cs#L483-L521
+  - https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/Microsoft.Security.Utilities.Core/LegacyCaskProviderSignatures.cs#L120
+  depends_on_rule:
+  - rule_id: kingfisher.azure-openai.resource
+    variable: RESOURCE
+    within: 5L
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        resource: RESOURCE
+      expression: |-
+        let resource = components["resource"]?.secret ?? ""; let token = finding.secret; let safe_resource = resource matches "^[A-Za-z0-9][A-Za-z0-9-]{0,61}[A-Za-z0-9]$"; let safe_token = token matches "^[0-9A-Fa-f]{32}$" ||
+          token matches "^[A-Za-z0-9]{52}JQQJ99[A-Za-z0-9][A-L][A-Za-z0-9]{12}AAABACOG[A-Za-z0-9]{4}$";
+        safe_resource && safe_token ? (
+          let r = http.get("https://" + resource + ".openai.azure.com/openai/v1/models",
+            {"api-key": token, "Accept": "application/json"});
+          r.status == 200 && r.json.object == "list" && type(r.json.data) == "array" ?
+            {"result": "valid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "invalid Azure OpenAI resource label or key format"}
+- name: Azure OpenAI Resource
+  id: kingfisher.azure-openai.resource
+  visible: false
+  confidence: medium
+  pattern: |
+    (?x)
+    (?: \A | [\s"'=:(,] )
+    (?i:https://) ([A-Za-z0-9][A-Za-z0-9-]{0,61}[A-Za-z0-9])
+    (?i:\.openai\.azure\.com) (?: \z | [/\s"',;)\]}] )
+  examples:
+  - AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com
+  - '"base_url": "https://example-resource.openai.azure.com/openai/v1/"'
+  negative_examples:
+  - https://example-resource.openai.azure.com.example.com
+  - https://example-resource.openai.azure.com@example.com
+  - https://example-resource.openai.azure.com:443
+  - https://bad.example-resource.openai.azure.com/
+  - https://example.com/https://example-resource.openai.azure.com/
+  - http://example-resource.openai.azure.com/
+  references:
+  - https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftcognitiveservices
+  - https://github.com/Azure/azure-sdk-for-net/blob/e9596a30f5c9c262db634085553c2426d25cce6d/LICENSE.txt
+  - https://github.com/Azure/azure-sdk-for-net/blob/e9596a30f5c9c262db634085553c2426d25cce6d/sdk/openai/Azure.AI.OpenAI/src/Custom/AzureOpenAIClient.cs#L74-L90
+- name: Baseten API Key
+  id: kingfisher.baseten-api-key
+  confidence: high
+  pattern: (?:\A|[^A-Za-z0-9_.-])(b10_[A-Za-z0-9]{8}\.[A-Za-z0-9]{32})(?:[^A-Za-z0-9_.-]|\z)
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+  examples:
+  - BASETEN_API_KEY="b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"
+  - 'Authorization: Bearer b10_rL68Jk5x.P4ZDdfv4BvNsQ9k8tW3wMc7e1UCgxTa6'
+  negative_examples:
+  - b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfF
+  - b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFqR
+  - b10_T9wp32Dc****
+  - b10_aaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa12
+  - other_b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq
+  references:
+  - https://docs.baseten.co/organization/api-keys#api-key-format
+  - https://www.baseten.co/resources/changelog/upcoming-change-to-baseten-api-key-format
+  - https://docs.baseten.co/reference/management-api/api-keys/lists-the-users-api-keys
+  - https://docs.baseten.co/organization/api-keys#revoke-a-key
+  - https://github.com/basetenlabs/baseten-cli/blob/7f5fa6c314dbfb438a47e233b32d37124f163da7/LICENSE
+  - https://github.com/basetenlabs/baseten-cli/blob/7f5fa6c314dbfb438a47e233b32d37124f163da7/internal/cmd/command.org_apikey_test.go#L8-L15
+  - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/LICENSE
+  - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/client/management.go#L58-L85
+  - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/client/managementapi/client.gen.go#L622-L631
+  - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/client/managementapi/client.gen.go#L157-L166
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^b10_[A-Za-z0-9]{8}[.][A-Za-z0-9]{32}$" ? (
+          let r = http.get("https://api.baseten.co/v1/api_keys?created_by_me=true",
+            {"Authorization": "Bearer " + key, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.keys) == "array" ? {"result": "valid"} :
+            r.status == 401 && r.json?.code == "UNAUTHENTICATED"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "invalid Baseten API key format"}
+- name: Baseten Legacy API Key Assignment
+  id: kingfisher.baseten-legacy-api-key
+  confidence: medium
+  pattern: |
+    (?xi)
+    \b baseten (?:.|[\n\r]){0,32}?
+    (?: secret | private | access | api | auth )? [._\x20-]? (?: key | token | secret )
+    ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+    (?-i:([A-Za-z0-9_-]{24,128})) (?: [\s"'\x60,;)\]}] | \z )
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - replace-with
+    - replace_with
+    - your-api-key
+    - your_api_key
+    - example
+    - placeholder
+  examples:
+  - BASETEN_API_KEY="Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"
+  - BASETEN_TRUSS_AUTH_API_KEY="Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"
+  - |-
+    baseten:
+      api_key: "Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"
+  - baseten_auth_token = "Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"
+  negative_examples:
+  - BASETEN_API_KEY="b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"
+  - BASETEN_TRUSS_AUTH_API_KEY="b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"
+  - BASETEN_API_KEY="replace-with-your-baseten-api-key"
+  - API_KEY="Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"
+  references:
+  - https://docs.baseten.co/organization/api-keys#api-key-format
+  - https://docs.baseten.co/reference/management-api/api-keys/lists-the-users-api-keys
+  - https://docs.baseten.co/organization/api-keys#revoke-a-key
+  - https://github.com/basetenlabs/truss/blob/61f35a46d2a434ad4ff824ae8263686c12de3513/LICENSE
+  - https://github.com/basetenlabs/truss/blob/61f35a46d2a434ad4ff824ae8263686c12de3513/truss/remote/baseten/auth.py#L46-L49
+  - https://github.com/basetenlabs/truss/blob/61f35a46d2a434ad4ff824ae8263686c12de3513/truss/remote/baseten/auth.py#L108-L119
+  - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/LICENSE
+  - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/client/management.go#L58-L85
+  - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/client/managementapi/client.gen.go#L622-L631
+  - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/client/managementapi/client.gen.go#L157-L166
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^[A-Za-z0-9_-]{24,128}$" ? (
+          let r = http.get("https://api.baseten.co/v1/api_keys?created_by_me=true",
+            {"Authorization": "Bearer " + key, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.keys) == "array" ? {"result": "valid"} :
+            r.status == 401 && r.json?.code == "UNAUTHENTICATED"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "invalid Baseten legacy API key format"}
+- name: Blacksmith Organization API Key
+  id: kingfisher.blacksmith-api-key
+  confidence: medium
+  pattern: |
+    (?xi)
+    \b
+    blacksmith
+    (?:.|[\n\r]){0,48}?
+    (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+    (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+    ["'\x60]? \]? [\t\x20]{0,16}
+    (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+    ["'\x60]?
+    (?-i:([A-Za-z0-9._~-]{24,512}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - replace-with
+    - replace_with
+    - your-api-key
+    - your_api_key
+    - example
+    - placeholder
+  examples:
+  - BLACKSMITH_API_KEY="rVNktwb_5z9BR8FycH26AQG6vp2DWej1"
+  - blacksmith_token = "rVNktwb_5z9BR8FycH26AQG6vp2DWej1"
+  - 'curl https://api.blacksmith.sh/api/v1/sandboxes -H "Authorization: Bearer rVNktwb_5z9BR8FycH26AQG6vp2DWej1"'
+  negative_examples:
+  - API_KEY="rVNktwb_5z9BR8FycH26AQG6vp2DWej1"
+  - BLACKSMITH_API_KEY="replace-with-your-blacksmith-key"
+  - BLACKSMITH_API_KEY="${BLACKSMITH_API_KEY}"
+  references:
+  - https://docs.blacksmith.sh/blacksmith-cli/overview#authentication
+  - https://github.com/useblacksmith/sandbox-sdk/blob/22c2483140a6739ba1ba206f70a667da966dd2e5/packages/typescript/src/blacksmith.ts#L61-L72
+  - https://github.com/useblacksmith/sandbox-sdk/blob/22c2483140a6739ba1ba206f70a667da966dd2e5/packages/typescript/src/internal/control-plane.ts#L148-L159
+  - https://github.com/useblacksmith/sandbox-sdk/blob/22c2483140a6739ba1ba206f70a667da966dd2e5/packages/typescript/src/internal/control-plane.ts#L191-L205
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^[A-Za-z0-9._~-]{24,512}={0,2}$" ? (
+          let r = http.get("https://api.blacksmith.sh/api/v1/sandboxes?limit=1",
+            {"Authorization": "Bearer " + key, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.sandboxes) == "array" ? {"result": "valid"} :
+            r.status == 401 && r.json?.message == "Unauthenticated."
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "invalid Blacksmith API key format"}
+- name: Blacksmith SDK Organization API Key
+  id: kingfisher.blacksmith-api-key.sdk
+  confidence: medium
+  pattern: |
+    (?x)
+    \b new [\t\x20]{1,16} Blacksmith \s{0,16} \( \s{0,16} \{ \s{0,16}
+    ["']? apiKey ["']? \s{0,16} : \s{0,16} ["']
+    ([A-Za-z0-9._~-]{24,512}={0,2}) ["']
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - replace-with
+    - replace_with
+    - your-api-key
+    - your_api_key
+    - example
+    - placeholder
+  examples:
+  - |
+    const sdk = new Blacksmith({
+      apiKey: "rVNktwb_5z9BR8FycH26AQG6vp2DWej1"
+    });
+  negative_examples:
+  - 'const sdk = new OtherService({ apiKey: "rVNktwb_5z9BR8FycH26AQG6vp2DWej1" });'
+  - 'const sdk = new Blacksmith({ apiKey: "replace-with-your-blacksmith-key" });'
+  - 'const sdk = new Blacksmith({ apiKey: process.env.BLACKSMITH_API_KEY });'
+  references:
+  - https://github.com/useblacksmith/sandbox-sdk/blob/22c2483140a6739ba1ba206f70a667da966dd2e5/packages/typescript/src/blacksmith.ts#L12-L22
+  - https://github.com/useblacksmith/sandbox-sdk/blob/22c2483140a6739ba1ba206f70a667da966dd2e5/packages/typescript/src/blacksmith.ts#L63-L70
+- name: Browser Use Cloud API Host
+  id: kingfisher.browser-use.api-host
+  visible: false
+  confidence: medium
+  pattern: |
+    (?x)
+    (?: \A | [\s"'=:(,] )
+    https://(api(?:\.eu)?\.browser-use\.com) (?: [/\s"',;)\]}] | \z )
+  examples:
+  - base_url="https://api.browser-use.com/api/v4"
+  - base_url="https://api.eu.browser-use.com/api/v4"
+  negative_examples:
+  - base_url="https://api.eu.browser-use.com.example.com/api/v4"
+  - base_url="https://api.browser-use.com@example.com/api/v4"
+  - base_url="https://example.com/https://api.browser-use.com/api/v4"
+  references:
+  - https://docs.browser-use.com/cloud/eu-deployment
+  - https://github.com/browser-use/sdk/blob/d3af71abbb4c8c858bbb964de63f3af50a80a205/browser-use-node/src/v4/client.ts#L11-L15
+- name: Browser Use Cloud API Key
+  id: kingfisher.browser-use.api-key
+  confidence: medium
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (bu_[A-Za-z0-9_-]{32,64})
+    (?:[^A-Za-z0-9_-]|\z)
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - your_key
+    - your-key
+    - example
+    - placeholder
+  examples:
+  - BROWSER_USE_API_KEY="bu_5yNH3oRt9vXw7CFDPzUwef61KJAVnqQ4"
+  - 'X-Browser-Use-API-Key: bu_s36tZAqcg0vxSn9K8-WhPG2f6MWBEruN'
+  negative_examples:
+  - BROWSER_USE_API_KEY="bu_your_key_here"
+  - BROWSER_USE_API_KEY="bu_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  - BROWSER_USE_API_KEY="other_bu_s36tZAqcg0vxSn9K8-WhPG2f6MWBEruN"
+  - BROWSER_USE_API_KEY="prefix-bu_s36tZAqcg0vxSn9K8-WhPG2f6MWBEruN"
+  - const char *name = "bu_backup_scheduler_config_v2_production";
+  - BROWSER_USE_API_KEY="bu_shortKey1234567890Ab"
+  references:
+  - https://github.com/browser-use/browser-use/blob/456ff150afb8fd09fc32db1a0d4d64bd85c505cd/README.md
+  - https://docs.browser-use.com/cloud/eu-deployment
+  - https://docs.browser-use.com/cloud/api-v4/sessions/list-sessions
+  - https://github.com/browser-use/sdk/blob/d3af71abbb4c8c858bbb964de63f3af50a80a205/browser-use-node/src/v4/client.ts#L11-L15
+  - https://github.com/browser-use/sdk/blob/d3af71abbb4c8c858bbb964de63f3af50a80a205/browser-use-node/src/v4/client.ts#L32-L44
+  - https://github.com/browser-use/sdk/blob/d3af71abbb4c8c858bbb964de63f3af50a80a205/browser-use-node/src/v4/resources/sessions.ts#L32-L38
+  - https://github.com/browser-use/sdk/blob/d3af71abbb4c8c858bbb964de63f3af50a80a205/browser-use-node/src/core/http.ts#L129-L132
+  depends_on_rule:
+  - rule_id: kingfisher.browser-use.api-host
+    variable: API_HOST
+    within: 5L
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        apiHost: API_HOST
+      expression: |-
+        let host = components["apiHost"]?.secret ?? ""; let key = finding.secret; let url = host == "api.eu.browser-use.com" ? "https://api.eu.browser-use.com/api/v4/sessions?limit=1" :
+          host == "api.browser-use.com" ? "https://api.browser-use.com/api/v4/sessions?limit=1" : "";
+        url != "" && key matches "^bu_[A-Za-z0-9_-]{32,64}$" ? (
+          let r = http.get(url, {"X-Browser-Use-API-Key": key, "Accept": "application/json"});
+          let detail = r.json?.detail ?? "";
+          r.status == 200 && type(r.json?.sessions) == "array" ? {"result": "valid"} :
+            r.status == 401 && (detail startsWith "Invalid API key." || detail startsWith "Deleted API key.")
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "Browser Use requires a supported API host and key format"}
+- name: Browserbase API Key
+  id: kingfisher.browserbase-api-key
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (bb_live_[A-Za-z0-9_-]{20,64})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 1
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - xxxx
+    - your_key
+    - your-key
+    - example
+    - placeholder
+  examples:
+  - BROWSERBASE_API_KEY="bb_live_C7x4n9BHkW2uL6tRYpM8ae5ScV3qDz0G"
+  - 'X-BB-API-Key: bb_live_K5ZxM9bC71mSpd8uHv4T2kJW6RyL0XqQ'
+  - BROWSERBASE_API_KEY="bb_live_T7x4n9BHkW2u_L6tRYpM8ae5ScV"
+  - 'X-BB-API-Key: bb_live_R_3s9YvH6uTG5n-qVwX8mKcZ4Dp'
+  - bb_live_n4Q9w7HgN8bU2TyX5mK3ZdSrV_c
+  - bb_live__T7x4n9BHkW2uL6tRYpM8ae5ScV
+  negative_examples:
+  - BROWSERBASE_API_KEY="bb_live_xxxxxxxxxxxx"
+  - BROWSERBASE_API_KEY="bb_live_your_key_here_1234567890"
+  - bb_test_C7x4n9BHkW2uL6tRYpM8ae5ScV3qDz0G
+  - example_bb_live_C7x4n9BHkW2uL6tRYpM8ae5ScV3qDz0G
+  - prefix-bb_live_C7x4n9BHkW2uL6tRYpM8ae5ScV3qDz0G
+  - bb_live_lowercase_identifier_without_digits_or_caps
+  - bb_live_short123AbC
+  references:
+  - https://github.com/browserbase/desktop-browserbase/blob/dc4bc1f89871a9ebeb0df70c4431d9131a6f5d45/README.md#L63-L72
+  - https://docs.browserbase.com/reference/api/list-projects
+  - https://github.com/browserbase/sdk-node/blob/2598145f3f474f1a95feebde76b41a322942e6d4/src/resources/projects.ts#L14-L19
+  - https://github.com/browserbase/sdk-node/blob/2598145f3f474f1a95feebde76b41a322942e6d4/src/index.ts#L177-L195
+  - https://github.com/browserbase/sdk-node/blob/2598145f3f474f1a95feebde76b41a322942e6d4/src/index.ts#L253-L255
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://api.browserbase.com/v1/projects",
+          {"X-BB-API-Key": finding.secret});
+        r.status == 200 && type(r.json) == "array" &&
+          all(r.json, type(#) == "map" && type(#.id) == "string" && type(#.concurrency) == "int")
+          ? {"result": "valid"}
+          : r.status == 401 && r.json?.statusCode == 401 && r.json?.message == "Unauthorized"
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Composio Consumer API Key
+  id: kingfisher.composio.consumer-api-key
+  pattern: |
+    (?xi)
+    (?:
+      \b composio (?:.|[\n\r]){0,48}? (?: consumer | secret | access | api | key | token ) (?:.|[\n\r]){0,24}? [^A-Za-z0-9_-]
+      | \b x-consumer-api-key ["'\x60]? [\t\x20]{0,12} [:=] [\t\x20]{0,12} ["'\x60]?
+    )
+    (?-i:(ck_[A-Za-z0-9_-]{20,64})) (?: [^A-Za-z0-9_-] | \z )
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_key
+    - your-key
+    - example
+    - placeholder
+  examples:
+  - 'x-consumer-api-key: ck_Q0eYzF2m_V54cdPyR3W6-kH8vNu9wD1G'
+  - composio.consumer_api_key = "ck_Q0eYzF2m_V54cdPyR3W6-kH8vNu9wD1G"
+  - 'composio = { consumerKey: "ck_Q0eYzF2m_V54cdPyR3W6-kH8vNu9wD1G" }'
+  negative_examples:
+  - 'x-consumer-api-key: ck_example'
+  - 'x-consumer-api-key: uak_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53'
+  - ck_Q0eYzF2m_V54cdPyR3W6-kH8vNu9wD1G
+  - consumer_api_key = "ck_Q0eYzF2m_V54cdPyR3W6-kH8vNu9wD1G"
+  references:
+  - https://docs.composio.dev/kb/guide/consumer-project-boundaries-and-auth-selection
+  - https://github.com/ComposioHQ/composio/blob/79d5d1bf7688f482b13ea68628bb5a170f723ad7/LICENSE
+  - https://github.com/ComposioHQ/composio/blob/79d5d1bf7688f482b13ea68628bb5a170f723ad7/skills/composio/references/for-you.md#L5-L12
+- name: Composio Organization API Key
+  id: kingfisher.composio.organization-api-key
+  pattern: |
+    (?xi)
+    \b composio (?:.|[\n\r]){0,24}? org(?:anization)? (?:.|[\n\r]){0,24}?
+    (?: secret | private | access | api | key | token | auth(?:orization)? )
+    ["'\x60]? \]? [\t\x20]{0,12} [:=] [\t\x20]{0,12} ["'\x60]?
+    (?-i:([A-Za-z0-9_-]{24,64})) (?: [^A-Za-z0-9_-] | \z )
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_organization_api_key
+    - your_composio_org_api_key
+    - example
+    - placeholder
+  examples:
+  - COMPOSIO_ORG_API_KEY="gGth4VnWUajhmRxk86YjU9qDLrEGxQdN"
+  - composio.org_api_key = "oak_gGth4VnWUajhmRxk86YjU9qDLrEGxQdN"
+  - |-
+    composio:
+      org_token: "gGth4VnWUajhmRxk86YjU9qDLrEGxQdN"
+  negative_examples:
+  - ORG_API_KEY="gGth4VnWUajhmRxk86YjU9qDLrEGxQdN"
+  - COMPOSIO_ORG_API_KEY="${COMPOSIO_ORG_API_KEY}"
+  - COMPOSIO_ORG_API_KEY="your_organization_api_key"
+  - COMPOSIO_ORG_API_KEY="a26t"
+  - notcomposio.org_api_key = "oak_gGth4VnWUajhmRxk86YjU9qDLrEGxQdN"
+  references:
+  - https://docs.composio.dev/reference/authenticating-to-composio#organization-api-key
+  - https://docs.composio.dev/reference/api-reference/projects/getOrgOwnerProjectList
+  - https://docs.composio.dev/reference/errors#http-status-codes
+  - https://github.com/ComposioHQ/composio/blob/79d5d1bf7688f482b13ea68628bb5a170f723ad7/LICENSE
+  - https://github.com/ComposioHQ/composio/blob/79d5d1bf7688f482b13ea68628bb5a170f723ad7/ts/packages/core/src/utils/sdk.ts#L32-L35
+  - https://github.com/ComposioHQ/composio/blob/79d5d1bf7688f482b13ea68628bb5a170f723ad7/ts/packages/core/src/utils/sdk.ts#L348-L354
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://backend.composio.dev/api/v3.1/org/owner/project/list?limit=1",
+          {"x-org-api-key": finding.secret});
+        r.status == 200 && type(r.json?.data) == "array" && type(r.json?.total_items) in ["int", "float"]
+          ? {"result": "valid"}
+          : r.status == 401 && r.json?.error?.status == 401
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Composio Project API Key
+  id: kingfisher.composio.project-api-key
+  pattern: |
+    (?xi)
+    \b composio (?:.|[\n\r]){0,48}?
+    (?: secret | private | access | api | key | token | auth(?:orization)? )
+    (?:.|[\n\r]){0,24}?
+    [^A-Za-z0-9_-]
+    (?-i:(ak_[A-Za-z0-9_-]{20,64})) (?: [^A-Za-z0-9_-] | \z )
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_key
+    - your-key
+    - your_api_key
+    - example
+    - placeholder
+  examples:
+  - COMPOSIO_API_KEY="ak_gGth4VnWUajhmRxk86YjU9qDLrEGxQdN"
+  - '{"composioScopedApiKey": "ak_V2aSdHm-gC09Qw73y6fUT_Jwz5hxn3N8"}'
+  - process.env["COMPOSIO_API_KEY"] = "ak_gGth4VnWUajhmRxk86YjU9qDLrEGxQdN"
+  - 'new Composio({ apiKey: "ak_gGth4VnWUajhmRxk86YjU9qDLrEGxQdN" })'
+  - |-
+    composio:
+      token: "ak_gGth4VnWUajhmRxk86YjU9qDLrEGxQdN"
+  negative_examples:
+  - ak_gGth4VnWUajhmRxk86YjU9qDLrEGxQdN
+  - COMPOSIO_API_KEY="uak_gGth4VnWUajhmRxk86YjU9qDLrEGxQdN"
+  - COMPOSIO_API_KEY="ak_your_key_here"
+  - process.env["API_KEY"] = "ak_gGth4VnWUajhmRxk86YjU9qDLrEGxQdN"
+  references:
+  - https://docs.composio.dev/reference/authenticating-to-composio#project-api-key
+  - https://docs.composio.dev/reference/authenticating-to-composio/project-api-key-permissions
+  - https://docs.composio.dev/reference/api-reference/tools/getTools
+  - https://docs.composio.dev/reference/errors#http-status-codes
+  - https://github.com/ComposioHQ/composio/blob/79d5d1bf7688f482b13ea68628bb5a170f723ad7/LICENSE
+  - https://github.com/ComposioHQ/composio/blob/79d5d1bf7688f482b13ea68628bb5a170f723ad7/python/composio/sdk.py#L163-L174
+  - https://github.com/ComposioHQ/composio/blob/79d5d1bf7688f482b13ea68628bb5a170f723ad7/python/composio/sdk.py#L251-L263
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://backend.composio.dev/api/v3.1/tools?limit=1",
+          {"x-api-key": finding.secret});
+        r.status == 200 && type(r.json?.items) == "array" && type(r.json?.total_items) in ["int", "float"]
+          ? {"result": "valid"}
+          : r.status == 401 && r.json?.error?.status == 401
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Composio User API Key
+  id: kingfisher.composio.user-api-key
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (uak_[A-Za-z0-9_-]{20,64})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - your_key
+    - your-key
+    - example
+    - placeholder
+  examples:
+  - COMPOSIO_USER_API_KEY="uak_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53"
+  - 'x-user-api-key: uak_V2aSdHm-gC09Qw73y6fUT_Jwz5hxn3N8'
+  - 'new Composio({ userApiKey: "uak_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53" })'
+  - Composio(disable_api_key=True, user_api_key="uak_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53")
+  - const userKey = "uak_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53";
+  negative_examples:
+  - COMPOSIO_USER_API_KEY="ak_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53"
+  - COMPOSIO_USER_API_KEY="uak_example"
+  - const char *sym = "uak_lowercase_identifier_without_digits";
+  - prefix_uak_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53
+  - prefix-uak_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53
+  references:
+  - https://docs.composio.dev/reference/authenticating-to-composio#user-api-key
+  - https://github.com/ComposioHQ/composio/blob/79d5d1bf7688f482b13ea68628bb5a170f723ad7/LICENSE
+  - https://github.com/ComposioHQ/composio/blob/79d5d1bf7688f482b13ea68628bb5a170f723ad7/python/composio/sdk.py#L169-L177
+  - https://github.com/ComposioHQ/composio/blob/79d5d1bf7688f482b13ea68628bb5a170f723ad7/ts/packages/core/src/utils/sdk.ts#L18-L25
+  - https://github.com/ComposioHQ/composio/blob/79d5d1bf7688f482b13ea68628bb5a170f723ad7/ts/packages/core/src/utils/sdk.ts#L340-L346
 - name: Database connection string password (double quoted)
   id: kingfisher.connection-string.password.double-quoted
   pattern: |
@@ -330,3 +1184,3056 @@ rules:
   - https://learn.microsoft.com/en-us/sql/connect/odbc/dsn-connection-string-attribute
   - https://www.npgsql.org/doc/connection-string-parameters.html
   - https://learn.microsoft.com/en-us/sql/connect/jdbc/building-the-connection-url
+- name: Convex CLI Access Token
+  id: kingfisher.convex-cli-access-token
+  confidence: medium
+  pattern: |
+    (?xi)
+    \b
+    convex
+    (?:.|[\n\r]){0,48}?
+    (?:access|personal|override|api|auth(?:orization)?|management)[._-]?
+    (?:token|key|secret)
+    (?:.|[\n\r]){0,24}?
+    [^A-Za-z0-9_/+|-]
+    (?-i:(eyJ[A-Za-z0-9_+/-]{24,1024}={0,2}))
+    (?:[^A-Za-z0-9_/+=-]|\z)
+  min_entropy: 3.5
+  examples:
+  - CONVEX_OVERRIDE_ACCESS_TOKEN="eyJ2IjoxLCJkIjoiTGJhNjdTQzZYN2hBbmlLcjZiIiwicyI6IlFRa0hLbUJac1UifQ=="
+  - 'convex: { accessToken: "eyJ2IjoxLCJkIjoiTGJhNjdTQzZYN2hBbmlLcjZiIiwicyI6IlFRa0hLbUJac1UifQ==" }'
+  negative_examples:
+  - ACCESS_TOKEN="eyJ2IjoxLCJkIjoiTGJhNjdTQzZYN2hBbmlLcjZiIiwicyI6IlFRa0hLbUJac1UifQ=="
+  - CONVEX_DEPLOY_KEY="prod:fictional-barn-493|eyJ2IjoxLCJkIjoiTGJhNjdTQzZYN2hBbmlLcjZiIiwicyI6IlFRa0hLbUJac1UifQ=="
+  - CONVEX_OVERRIDE_ACCESS_TOKEN="${CONVEX_OVERRIDE_ACCESS_TOKEN}"
+  - CONVEX_OVERRIDE_ACCESS_TOKEN="eyJ2xxxx"
+  references:
+  - https://github.com/get-convex/convex-js/blob/843e4f0fb57c4064392f3b7415c7b67100708b0c/src/cli/lib/deploymentSelection.ts#L194-L204
+  - https://docs.convex.dev/management-api/list-personal-access-tokens
+  - https://docs.convex.dev/management-api/delete-personal-access-token
+  - https://github.com/get-convex/convex-backend/blob/2a87e186a81cad875f078e518c8313cac31df8ee/npm-packages/@convex-dev/platform/src/generatedManagementApi.ts#L573-L606
+  - https://github.com/get-convex/convex-backend/blob/2a87e186a81cad875f078e518c8313cac31df8ee/npm-packages/@convex-dev/platform/src/generatedManagementApi.ts#L613-L632
+  - https://github.com/get-convex/convex-backend/blob/2a87e186a81cad875f078e518c8313cac31df8ee/npm-packages/@convex-dev/platform/package.json#L29
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^eyJ[A-Za-z0-9_+/-]{24,1024}={0,2}$" ? (
+          let r = http.get("https://api.convex.dev/v1/list_personal_access_tokens?limit=1",
+            {"Authorization": "Bearer " + key, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.items) == "array" && type(r.json?.pagination) == "map"
+            ? {"result": "valid"} : r.status == 401 && r.json?.code == "AccessTokenInvalid"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "invalid Convex access token format"}
+  revocation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^eyJ[A-Za-z0-9_+/-]{24,1024}={0,2}$" ? (
+          let r = http.post("https://api.convex.dev/v1/delete_personal_access_token",
+            {"Authorization": "Bearer " + key, "Content-Type": "application/json"}, toJSON({"id": key}));
+          r.status == 200 ? {"result": "revoked"} : revoke.unknown(r)
+        ) : {"result": "unknown", "reason": "invalid Convex access token format"}
+- name: Convex Cloud Deploy or Project Key
+  id: kingfisher.convex-deploy-key
+  confidence: high
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_.:-]) (
+      (?: (?:dev|prod):[a-z0-9][a-z0-9-]{1,62} | project:[a-z0-9][a-z0-9-]{0,62}:[a-z0-9][a-z0-9-]{0,62} )
+      \| eyJ[A-Za-z0-9_+/-]{24,1024}={0,2}
+    ) (?: [\s"',;)\]}] | \z )
+  min_entropy: 3.5
+  examples:
+  - CONVEX_DEPLOY_KEY="prod:fictional-barn-493|eyJ2IjoxLCJkIjoiTGJhNjdTQzZYN2hBbmlLcjZiIiwicyI6IlFRa0hLbUJac1UifQ=="
+  - CONVEX_DEPLOYMENT_TOKEN="dev:fictional-harbor-701|eyJ2IjoxLCJkIjoiVk1ad0xQOHNtdXVlSllWUnMiLCJzIjoibXE2aFY1R2xZMU5NVSJ9"
+  - project:fictional-team:fictional-project|eyJ2IjoxLCJkIjoiUVB1RUNLZnRJbXhyWE1ZN3giLCJzIjoiYzJ5TFJ0cEFaRWRuVjJ3In0=
+  negative_examples:
+  - CONVEX_DEPLOYMENT=prod:fictional-barn-493
+  - CONVEX_DEPLOY_KEY=prod:fictional-barn-493|eyJ2
+  - prefix-prod:fictional-barn-493|eyJ2IjoxLCJkIjoiTGJhNjdTQzZYN2hBbmlLcjZiIiwicyI6IlFRa0hLbUJac1UifQ==
+  - CONVEX_DEPLOY_KEY=proj:fictional-team:fictional-project|eyJ2IjoxLCJkIjoiUVB1RUNLZnRJbXhyWE1ZN3giLCJzIjoiYzJ5TFJ0cEFaRWRuVjJ3In0=
+  - CONVEX_DEPLOY_KEY=preview:fictional-team:fictional-project|eyJ2IjoxLCJkIjoiUVB1RUNLZnRJbXhyWE1ZN3giLCJzIjoiYzJ5TFJ0cEFaRWRuVjJ3In0=
+  references:
+  - https://docs.convex.dev/cli/deploy-key-types
+  - https://github.com/get-convex/convex-js/blob/843e4f0fb57c4064392f3b7415c7b67100708b0c/src/cli/lib/api.ts#L985-L1017
+  - https://github.com/get-convex/convex-js/blob/843e4f0fb57c4064392f3b7415c7b67100708b0c/src/cli/lib/deploymentSelection.ts#L205-L220
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^((dev|prod):[a-z0-9][a-z0-9-]{1,62}|project:[a-z0-9][a-z0-9-]{0,62}:[a-z0-9][a-z0-9-]{0,62})[|]eyJ[A-Za-z0-9_+/-]{24,1024}={0,2}$" ? (
+          let r = http.post("https://api.convex.dev/api/deployment/team_and_project_for_key",
+            {"Authorization": "Bearer " + key, "Content-Type": "application/json"}, toJSON({"deployKey": key}));
+          r.status == 200 && type(r.json?.team) == "string" && len(r.json.team) > 0 &&
+            type(r.json?.project) == "string" && len(r.json.project) > 0 ? {"result": "valid"} :
+            r.status == 401 && r.json?.code == "AuthenticationFailed" && r.json?.message == "Invalid Convex deploy key"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "invalid Convex cloud deploy key format"}
+- name: Convex Preview Deploy Key
+  id: kingfisher.convex-preview-deploy-key
+  confidence: high
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_.:-]) ( preview:[a-z0-9][a-z0-9-]{0,62}(?::[a-z0-9][a-z0-9-]{0,62})?
+      \| eyJ[A-Za-z0-9_+/-]{24,1024}={0,2}
+    ) (?: [\s"',;)\]}] | \z )
+  min_entropy: 3.5
+  examples:
+  - CONVEX_DEPLOY_KEY="preview:fictional-team:fictional-project|eyJ2IjoxLCJkIjoiUUh0OXYzNXhpdGJiYVpJcSIsInMiOiJqcW1vcVM4ZXR4In0="
+  - preview:fictional-otter-614|eyJ2IjoxLCJkIjoiUWZQYUxrdWlxS1JGQXd5cyIsInMiOiJWUHZQTnhNQkNBMkZPUTcifQ==
+  negative_examples:
+  - CONVEX_DEPLOYMENT=preview:fictional-otter-614
+  - CONVEX_DEPLOY_KEY=preview:fictional-team:fictional-project|<preview-key>
+  references:
+  - https://docs.convex.dev/cli/deploy-key-types
+  - https://github.com/get-convex/convex-js/blob/843e4f0fb57c4064392f3b7415c7b67100708b0c/src/cli/lib/deployment.ts#L202-L213
+- name: Dagger Cloud Token
+  id: kingfisher.dagger-cloud-token
+  pattern: |-
+    (?xi)
+    \b
+    dagger
+    (?:.|[\n\r]){0,48}?
+    (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+    (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+    ["'\x60]? \]? [\t\x20]{0,16}
+    (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+    ["'\x60]?
+    (?-i:([A-Za-z0-9._~-]{24,128}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - dag_
+    - your_api_key
+    - your-api-key
+    - replace_with
+    - replace-with
+    - example
+    - placeholder
+  examples:
+  - DAGGER_CLOUD_TOKEN="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - 'dagger: { cloudToken: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" }'
+  negative_examples:
+  - OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - DAGGER_CLOUD_TOKEN="your_api_key_here"
+  - DAGGER_CLOUD_TOKEN="dag_exampleorg_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - cloud_token = "dag_exampleorg_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  references:
+  - https://docs.dagger.io/next/adopting/triggers/tekton/
+  - https://github.com/dagger/dagger/blob/221d0a272f912a78bbc52d5b5aba130ae9facddb/internal/cloud/auth/auth.go#L356-L370
+  - https://github.com/dagger/dagger/blob/221d0a272f912a78bbc52d5b5aba130ae9facddb/internal/cloud/auth/auth.go#L531-L546
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^dag_[a-z0-9][a-z0-9-]{0,62}_[A-Za-z0-9_-]{32,64}$" ? (
+          let org = split(key, "_", 3)[1];
+          let r = http.post("https://api.dagger.cloud/query",
+            {"Authorization": "Basic " + base64.encode(bytes(key + ":")),
+             "Content-Type": "application/json", "Accept": "application/json"},
+            toJSON({"query": "query($name: String!) { org(name: $name) { id members { __typename } } }",
+                    "variables": {"name": org}}));
+          r.status == 200 && (type(r.json?.data?.org?.members) == "array" ||
+            (type(r.json?.errors) == "array" &&
+              any(r.json.errors, #?.message == "invalid API token type")))
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.message == "invalid API key"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "Dagger Cloud org-prefixed token required for validation"}
+- name: Dagger Cloud Prefixed Token
+  id: kingfisher.dagger-cloud-token.prefixed
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (dag_[a-z0-9][a-z0-9-]{0,62}_[A-Za-z0-9_-]{32,64})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: high
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 1
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - placeholder
+  examples:
+  - DAGGER_CLOUD_TOKEN="dag_exampleorg_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - dagger.cloud_token = "dag_example-org_uTY8PLVkQ3Mc2UR7qHsqeGJbYvFz1aN5k8mR4tW2xY0"
+  - dag_acme_uTY8PLVkQ3Mc2UR7qHsqeGJbYvFz1aN5k8mR4tW2xY0
+  negative_examples:
+  - dag_daily_etl_pipeline_for_analytics_warehouse_production
+  - dag_exampleorg_shorttoken123
+  - dag_exampleorg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  - example_dag_exampleorg_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  - prefix-dag_exampleorg_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  - dag_ExampleOrg_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  references:
+  - https://docs.dagger.io/next/adopting/triggers/tekton/
+  - https://github.com/dagger/dagger/blob/221d0a272f912a78bbc52d5b5aba130ae9facddb/internal/cloud/auth/auth.go#L356-L370
+  - https://github.com/dagger/dagger/blob/221d0a272f912a78bbc52d5b5aba130ae9facddb/internal/cloud/auth/auth.go#L531-L546
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^dag_[a-z0-9][a-z0-9-]{0,62}_[A-Za-z0-9_-]{32,64}$" ? (
+          let org = split(key, "_", 3)[1];
+          let r = http.post("https://api.dagger.cloud/query",
+            {"Authorization": "Basic " + base64.encode(bytes(key + ":")),
+             "Content-Type": "application/json", "Accept": "application/json"},
+            toJSON({"query": "query($name: String!) { org(name: $name) { id members { __typename } } }",
+                    "variables": {"name": org}}));
+          r.status == 200 && (type(r.json?.data?.org?.members) == "array" ||
+            (type(r.json?.errors) == "array" &&
+              any(r.json.errors, #?.message == "invalid API token type")))
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.message == "invalid API key"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "Dagger Cloud org-prefixed token required for validation"}
+- name: E2B Sandbox API Key
+  id: kingfisher.e2b-api-key
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (e2b_(?:[0-9a-f]{40}|[0-9a-f]{64}))
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.3
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - example
+    - placeholder
+  examples:
+  - E2B_API_KEY="e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5f9"
+  - 'X-API-Key: e2b_860f7bd1a9bbd86bd804c870671a2db1d1edefbdbfb24159a6e7bb19e70bdb3f'
+  - TEAM_API_KEY="e2b_53beadca04d9c76198f024aa5ce6b89fd212f4bc"
+  negative_examples:
+  - E2B_API_KEY=e2b_***
+  - E2B_API_KEY=e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5f
+  - e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5fg
+  - prefix_e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5f9
+  - prefix-e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5f9
+  - e2b_d59a44bd682cf0b73f48a6a7590d3eaf
+  references:
+  - https://github.com/e2b-dev/E2B/blob/4811446c551f7d6f860043a3a079d70adb5a0301/packages/js-sdk/src/api/index.ts#L109-L132
+  - https://github.com/e2b-dev/runtime/blob/75d4fae5065c4a0ebf3a2c4dfeb28f79d8fd9d99/embed/compose/README.md#L350-L362
+  - https://github.com/e2b-dev/runtime/blob/75d4fae5065c4a0ebf3a2c4dfeb28f79d8fd9d99/packages/api/internal/team/apikeys.go#L22-L28
+  - https://github.com/e2b-dev/runtime/blob/75d4fae5065c4a0ebf3a2c4dfeb28f79d8fd9d99/packages/shared/pkg/keys/constants.go#L3
+  - https://github.com/e2b-dev/runtime/blob/75d4fae5065c4a0ebf3a2c4dfeb28f79d8fd9d99/packages/shared/pkg/keys/key.go#L66-L85
+  - https://github.com/e2b-dev/E2B/blob/4811446c551f7d6f860043a3a079d70adb5a0301/packages/js-sdk/src/sandbox/sandboxApi.ts#L2405-L2422
+  - https://docs.e2b.dev/api-reference/sandboxes/list-sandboxes-v2
+  depends_on_rule:
+  - rule_id: kingfisher.e2b-api-key.api-url
+    variable: API_URL
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        api_url: API_URL
+      expression: |-
+        let origin = trim(components["api_url"]?.secret ?? ""); let cloud = "https://api.e2b.app"; origin in [cloud, cloud + "/", "\"" + cloud + "\"", "\"" + cloud + "/\"",
+          "'" + cloud + "'", "'" + cloud + "/'"] ? (
+          let r = http.get("https://api.e2b.app/v2/sandboxes?limit=1",
+            {"X-API-Key": finding.secret});
+          r.status == 200 && type(r.json) == "array" &&
+            all(r.json, type(#) == "map" && type(#.sandboxID) == "string" && type(#.state) == "string")
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.code == 401 && (r.json?.message ?? "") startsWith "Invalid API key,"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "E2B Cloud API URL required"}
+- name: E2B API URL
+  id: kingfisher.e2b-api-key.api-url
+  visible: false
+  confidence: medium
+  min_entropy: 0
+  pattern: |
+    (?xm)
+    ^ [\t\x20]{0,16} (?:export[\t\x20]{1,8})?
+    E2B_API_URL [\t\x20]{0,16} = [\t\x20]{0,16} ([^\r\n]{1,256}) \r? $
+  examples:
+  - E2B_API_URL=https://api.e2b.app
+  - export E2B_API_URL="https://e2b.internal.example"
+  negative_examples:
+  - OTHER_API_URL=https://api.e2b.app
+  - E2B_API_URL=
+  references:
+  - https://github.com/e2b-dev/E2B/blob/4811446c551f7d6f860043a3a079d70adb5a0301/packages/js-sdk/src/connectionConfig.ts#L538-L555
+- name: Exa API Key
+  id: kingfisher.exa-api-key
+  pattern: |
+    (?xi)
+    (?:
+      (?:\A|[^A-Za-z0-9_./-]) exa (?: [._-] us )?
+      (?:
+        [._-]? (?: secret | private | access | api[._-]?key | apikey | key | token | auth(?:orization)? )
+        | (?: client | sdk )? [\t\x20]{0,4} [({\[:,.] (?:.|[\n\r]){0,40}?
+          \b (?: secret | private | access | api[._-]?key | apikey | key | token | auth(?:orization)? )
+      )
+      ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+      | (?: \A | [\s"'] ) https://api\.exa\.ai/[A-Za-z0-9._~/?&=:%+-]{1,128} ["']?
+        (?:.|[\n\r]){0,48}?
+        (?: x-api-key | authorization ) ["'\x60]? [\t\x20]{0,16} : [\t\x20]{0,16} (?: bearer [\t\x20]{1,8} )? ["'\x60]?
+    )
+    ([[:xdigit:]]{8}(?:-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12})
+    (?:[^[:xdigit:]-]|\z)
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+  examples:
+  - EXA_API_KEY="51e56a4c-f427-4a63-a6b3-f370ccb00d6c"
+  - '"EXA_API_KEY": "1b9a0b4f-2a77-45be-a17c-1d04c36bbd05"'
+  - process.env["EXA_US_API_KEY"] = "1b9a0b4f-2a77-45be-a17c-1d04c36bbd05"
+  - 'const exa = new Exa({ apiKey: "51e56a4c-f427-4a63-a6b3-f370ccb00d6c" });'
+  - exa_token = "1b9a0b4f-2a77-45be-a17c-1d04c36bbd05"
+  - |-
+    curl -X GET 'https://api.exa.ai/monitors' \
+      -H "x-api-key: 51e56a4c-f427-4a63-a6b3-f370ccb00d6c"
+  - 'curl https://api.exa.ai/search --header "Authorization: Bearer 1b9a0b4f-2a77-45be-a17c-1d04c36bbd05"'
+  negative_examples:
+  - EXA_API_KEY="YOUR_API_KEY"
+  - OTHER_API_KEY="51e56a4c-f427-4a63-a6b3-f370ccb00d6c"
+  - EXA_EU_API_KEY="51e56a4c-f427-4a63-a6b3-f370ccb00d6c"
+  - 'curl https://api.eu.exa.ai/search -H "x-api-key: 51e56a4c-f427-4a63-a6b3-f370ccb00d6c"'
+  - 'curl https://api.exa.ai.example.org/monitors -H "x-api-key: 51e56a4c-f427-4a63-a6b3-f370ccb00d6c"'
+  - 'curl https://example.org/https://api.exa.ai/monitors -H "x-api-key: 51e56a4c-f427-4a63-a6b3-f370ccb00d6c"'
+  - EXA_API_KEY="51e56a4c-f427-4a63-a6b3-f370ccb00d6c0"
+  - EXA_API_KEY="00000000-0000-4000-8000-000000000000"
+  references:
+  - https://exa.ai/docs/reference/team-management/rotate-api-key
+  - https://exa.ai/docs/reference/monitors/list-monitors
+  - https://github.com/exa-labs/exa-py/blob/cc3fbfd6cd5930b1270c91362ce136cae6ce3e61/README.md#L410-L425
+  - https://github.com/exa-labs/exa-py/blob/cc3fbfd6cd5930b1270c91362ce136cae6ce3e61/exa_py/api.py#L2561-L2581
+  - https://github.com/exa-labs/exa-py/blob/cc3fbfd6cd5930b1270c91362ce136cae6ce3e61/exa_py/monitors/base.py#L13-L33
+  - https://github.com/exa-labs/exa-py/blob/cc3fbfd6cd5930b1270c91362ce136cae6ce3e61/exa_py/monitors/client.py#L191-L224
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://api.exa.ai/monitors?limit=1",
+          {"x-api-key": finding.secret});
+        r.status == 200 && type(r.json?.data) == "array" && type(r.json?.hasMore) == "bool"
+          ? {"result": "valid"}
+          : r.status == 401 && r.json?.tag == "INVALID_API_KEY"
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Exa EU API Key
+  id: kingfisher.exa-eu-api-key
+  pattern: |
+    (?xi)
+    (?:
+      (?:\A|[^A-Za-z0-9_./-]) exa [._-] eu
+      (?:
+        [._-]? (?: secret | private | access | api[._-]?key | apikey | key | token | auth(?:orization)? )
+        | (?: client | sdk )? [\t\x20]{0,4} [({\[:,.] (?:.|[\n\r]){0,40}?
+          \b (?: secret | private | access | api[._-]?key | apikey | key | token | auth(?:orization)? )
+      )
+      ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+      | (?: \A | [\s"'] ) https://api\.eu\.exa\.ai/[A-Za-z0-9._~/?&=:%+-]{1,128} ["']?
+        (?:.|[\n\r]){0,48}?
+        (?: x-api-key | authorization ) ["'\x60]? [\t\x20]{0,16} : [\t\x20]{0,16} (?: bearer [\t\x20]{1,8} )? ["'\x60]?
+    )
+    ([[:xdigit:]]{8}(?:-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12})
+    (?:[^[:xdigit:]-]|\z)
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+  examples:
+  - EXA_EU_API_KEY="542f0a99-a72c-4664-a543-0d9a3e71a2f8"
+  - os.environ["EXA_EU_API_KEY"] = "24c2a3d8-d527-417f-b10a-5cf180e911d3"
+  - exa_eu_token = "542f0a99-a72c-4664-a543-0d9a3e71a2f8"
+  - 'curl https://api.eu.exa.ai/search -H "x-api-key: 542f0a99-a72c-4664-a543-0d9a3e71a2f8"'
+  negative_examples:
+  - EXA_API_KEY="542f0a99-a72c-4664-a543-0d9a3e71a2f8"
+  - EXA_US_API_KEY="542f0a99-a72c-4664-a543-0d9a3e71a2f8"
+  - 'curl https://api.exa.ai/search -H "x-api-key: 542f0a99-a72c-4664-a543-0d9a3e71a2f8"'
+  - 'curl https://api.eu.exa.ai.example.org/search -H "Authorization: Bearer 542f0a99-a72c-4664-a543-0d9a3e71a2f8"'
+  - EXA_EU_API_KEY="542f0a99-a72c-4664-a543-0d9a3e71a2f80"
+  - EXA_EU_API_KEY="${EXA_EU_API_KEY}"
+  references:
+  - https://github.com/exa-labs/exa-py/blob/cc3fbfd6cd5930b1270c91362ce136cae6ce3e61/README.md#L410-L425
+  - https://exa.ai/blog/eu-data-residency
+  - https://exa.ai/docs/reference/team-management/rotate-api-key
+  - https://exa.ai/docs/reference/monitors/list-monitors
+- name: Firecrawl API Key
+  id: kingfisher.firecrawl-api-key
+  pattern: |
+    (?xi)
+    \b
+    firecrawl
+    (?:.|[\n\r]){0,48}?
+    (?:secret|private|access|api|key|token|auth(?:orization)?)
+    (?:.|[\n\r]){0,24}?
+    [^A-Za-z0-9_-]
+    (?-i:(fc-[A-Za-z0-9_-]{20,64}))
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_api_key
+    - your-api-key
+    - your_key
+    - your-key
+    - example
+    - placeholder
+  examples:
+  - FIRECRAWL_API_KEY="fc-741b6032-5443-47b9-a381-ae62579abd72"
+  - '"FIRECRAWL_API_KEY": "fc-8DF7dReQb2GqM8HkzA4w53pBTS1nvfLW"'
+  - process.env["FIRECRAWL_API_KEY"] = `fc-8DF7dReQb2GqM8HkzA4w53pBTS1nvfLW`;
+  - 'const client = new Firecrawl({ apiKey: "fc-8DF7dReQb2GqM8HkzA4w53pBTS1nvfLW" });'
+  - firecrawl_token = "fc-741b6032-5443-47b9-a381-ae62579abd72"
+  negative_examples:
+  - FIRECRAWL_API_KEY=fc-YOUR_API_KEY
+  - fco_A7rmF5UdX2ChqTzV9oP8Mp6bK4WG1sNj
+  - OTHER_API_KEY="fc-741b6032-5443-47b9-a381-ae62579abd72"
+  - 'const client = new OtherClient({ apiKey: "fc-8DF7dReQb2GqM8HkzA4w53pBTS1nvfLW" });'
+  - firecrawl api key css class fc-agent-first-footer-container
+  references:
+  - https://docs.firecrawl.dev/sdks/node#usage
+  - https://docs.firecrawl.dev/api-reference/endpoint/credit-usage
+  - https://github.com/firecrawl/firecrawl-mcp-server/blob/a2d9cef4e12f8192052405435e390ad1573851e1/src/service/auth.ts#L53-L60
+  - https://github.com/firecrawl/firecrawl-mcp-server/blob/a2d9cef4e12f8192052405435e390ad1573851e1/LICENSE
+  - https://github.com/firecrawl/firecrawl/blob/73aea360cd271c5b55a24634995c277a61e6a2b9/apps/js-sdk/firecrawl/src/v2/client.ts#L168-L181
+  - https://github.com/firecrawl/firecrawl/blob/73aea360cd271c5b55a24634995c277a61e6a2b9/apps/js-sdk/firecrawl/src/v2/utils/httpClient.ts#L47-L59
+  - https://github.com/firecrawl/firecrawl/blob/73aea360cd271c5b55a24634995c277a61e6a2b9/apps/js-sdk/firecrawl/src/v2/methods/usage.ts#L15-L34
+  - https://github.com/firecrawl/firecrawl/blob/73aea360cd271c5b55a24634995c277a61e6a2b9/apps/js-sdk/firecrawl/LICENSE
+  depends_on_rule:
+  - rule_id: kingfisher.firecrawl-api-key.api-url
+    variable: API_URL
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        api_url: API_URL
+      expression: |-
+        let origin = trim(components["api_url"]?.secret ?? ""); let cloud = "https://api.firecrawl.dev"; origin in [cloud, cloud + "/", "\"" + cloud + "\"", "\"" + cloud + "/\"",
+          "'" + cloud + "'", "'" + cloud + "/'"] ? (
+          let r = http.get("https://api.firecrawl.dev/v2/team/credit-usage",
+            {"Authorization": "Bearer " + finding.secret});
+          r.status == 200 && r.json?.success == true &&
+            type(r.json?.data?.remainingCredits) in ["int", "float"]
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.error == "Unauthorized: Invalid token"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "Firecrawl Cloud API URL required"}
+- name: Firecrawl API URL
+  id: kingfisher.firecrawl-api-key.api-url
+  visible: false
+  confidence: medium
+  min_entropy: 0
+  pattern: |
+    (?xm)
+    ^ [\t\x20]{0,16} (?:export[\t\x20]{1,8})?
+    FIRECRAWL_API_URL [\t\x20]{0,16} = [\t\x20]{0,16} ([^\r\n]{1,256}) \r? $
+  examples:
+  - FIRECRAWL_API_URL=https://api.firecrawl.dev
+  - export FIRECRAWL_API_URL="https://firecrawl.internal.example"
+  negative_examples:
+  - OTHER_API_URL=https://api.firecrawl.dev
+  - FIRECRAWL_API_URL=
+  references:
+  - https://github.com/firecrawl/firecrawl/blob/73aea360cd271c5b55a24634995c277a61e6a2b9/apps/js-sdk/firecrawl/src/v2/client.ts#L168-L181
+  - https://github.com/firecrawl/firecrawl/blob/73aea360cd271c5b55a24634995c277a61e6a2b9/apps/js-sdk/firecrawl/LICENSE
+- name: Fireworks AI API Key
+  id: kingfisher.fireworks-ai-api-key
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (fw_(?:[A-Za-z0-9]{24}|[1-9A-HJ-NP-Za-km-z]{42,44}))
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 1
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - your_key
+    - your-key
+    - placeholder
+    - example
+  examples:
+  - FIREWORKS_API_KEY="fw_wY8KfX4eaP2R9Qs5vZn6DCb7"
+  - 'Authorization: Bearer fw_3Zs8Q7vK4mN9pR2xT6wY8KfX4eaP2R9Qs5vZn6DCb7GJ'
+  - process.env["FIREWORKS_API_KEY"] = "fw_7Hc4nM9pQ2rS5tV8wX3yZ6aB9cD2eF4gH7jK8mN5pQr";
+  - '{"Authorization": "Bearer fw_wY8KfX4eaP2R9Qs5vZn6DCb7"}'
+  - client = OpenAI(api_key="fw_3Zs8Q7vK4mN9pR2xT6wY8KfX4eaP2R9Qs5vZn6DCb7GJ", base_url="https://api.fireworks.ai/inference/v1")
+  - |-
+    client = AsyncFireworks(
+        api_key="fw_7Hc4nM9pQ2rS5tV8wX3yZ6aB9cD2eF4gH7jK8mN5pQr",
+    )
+  negative_examples:
+  - FIREWORKS_API_KEY="fw_your_key_here"
+  - FIREWORKS_API_KEY="fw_aaaaaaaaaaaaaaaaaaaaaaaa"
+  - FIREWORKS_API_KEY="my_fw_wY8KfX4eaP2R9Qs5vZn6DCb7"
+  - int fw_microcontroller_session_recovery(void);
+  - const char *label = "fw_management_controller_ready";
+  - const char *code = "fw_UPPERCASE_ONLY_1234567890_VALUE";
+  - const char *ver = "fw_V2_Build1_ConfigCheck99";
+  - FIREWORKS_API_KEY="fw_sU7tCaq3BhLm48Vn-f8dDpA6RF_2jkET"
+  - FIREWORKS_API_KEY="fw_0OIl3Zs8Q7vK4mN9pR2xT6wY8KfX4eaP2R9Qs5vZn6DC"
+  - sample.dist-info/METADATA,sha256=uE5-fw_wY8KfX4eaP2R9Qs5vZn6DCb7,1247
+  references:
+  - https://docs.fireworks.ai/getting-started/quickstart
+  - https://dev.meta.ai/docs/muse-spark-open/deploy
+  - https://docs.fireworks.ai/api-reference/list-accounts
+  - https://github.com/fw-ai-external/python-sdk/blob/e09df11e25c2b0e1548c5d3e5e765111a6438986/LICENSE
+  - https://github.com/fw-ai-external/python-sdk/blob/e09df11e25c2b0e1548c5d3e5e765111a6438986/src/fireworks/training/sdk/client.py#L3923-L3927
+  - https://github.com/fw-ai-external/python-sdk/blob/e09df11e25c2b0e1548c5d3e5e765111a6438986/src/fireworks/_client.py#L137-L148
+  - https://github.com/fw-ai-external/python-sdk/blob/e09df11e25c2b0e1548c5d3e5e765111a6438986/src/fireworks/_client.py#L321-L325
+  - https://github.com/fw-ai-external/python-sdk/blob/e09df11e25c2b0e1548c5d3e5e765111a6438986/src/fireworks/resources/accounts.py#L85-L106
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^fw_(?:[A-Za-z0-9]{24}|[1-9A-HJ-NP-Za-km-z]{42,44})$" ? (
+          let r = http.get("https://api.fireworks.ai/v1/accounts?pageSize=1&readMask=name",
+            {"Authorization": "Bearer " + key, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.accounts) == "array" ? {"result": "valid"} :
+            r.status == 401 && r.json?.error?.code == "UNAUTHORIZED" &&
+              r.json?.error?.message == "The API key you provided is invalid."
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "invalid Fireworks API key format"}
+- name: Glean API Token
+  id: kingfisher.glean-api-token
+  pattern: |-
+    (?xi)
+    \b
+    (?:
+      glean
+      (?:.|[\n\r]){0,48}?
+      (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+      | [a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be\.glean\.com
+      (?:.|[\n\r]){0,96}?
+      (?:token|auth(?:orization)?|bearer)
+    )
+    (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+    ["'\x60]? \]? [\t\x20]{0,16}
+    (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+    ["'\x60]?
+    (?-i:(eyJ[A-Za-z0-9_-]{8,240}\.[A-Za-z0-9_-]{8,2400}\.[A-Za-z0-9_-]{20,800}|[A-Za-z0-9_-][A-Za-z0-9_+./-]{19,511}={0,2}))
+    (?: [\s"'\x60,;)\]}] | \z )
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your-api-token
+    - your_api_token
+    - your-indexing-api-token
+    - your_indexing_api_token
+    - replace-with
+    - replace_with
+  examples:
+  - GLEAN_API_TOKEN="V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS"
+  - GLEAN_INDEXING_API_TOKEN="j4N8papj6uytTU.7kMx8qr5x3pqBEX-U2bN9PYJ"
+  - '"GLEAN_API_TOKEN": "j4N8papj6uytTU.7kMx8qr5x3pqBEX-U2bN9PYJ"'
+  - Glean(api_token="V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS")
+  - Glean(server_url="https://acme-be.glean.com", api_token="V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS")
+  - 'new Glean({ serverURL: "https://acme-be.glean.com", apiToken: "j4N8papj6uytTU.7kMx8qr5x3pqBEX-U2bN9PYJ" })'
+  - 'curl -X POST https://acme-be.glean.com/rest/api/v1/checkdatasourceauth -H "Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2FjbWUtYmUuZ2xlYW4uY29tL29hdXRoIiwic3ViIjoic3ludGhldGljLXVzZXIiLCJzY29wZSI6Im9wZW5pZCBlbWFpbCJ9.k9Lm2Np4Qr6St8Uv0Wx2Yz4Ab6Cd8Ef0Gh2Ij4Kl6Mn8Op0Qr2St4Uv6Wx8Yz0Ab"'
+  - '{"server_url": "https://acme-be.glean.com", "token": "V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS"}'
+  negative_examples:
+  - GLEAN_API_TOKEN=your-api-token
+  - GLEAN_API_TOKEN=${GLEAN_API_TOKEN}
+  - GLEAN_SERVER_URL="https://acme-be.glean.com"
+  - GLEAN_TOKEN_URL="https://acme-be.glean.com/oauth/token"
+  - OTHER_API_TOKEN="V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS"
+  - OtherClient(api_token="V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS")
+  references:
+  - https://developers.glean.com/get-started/authentication
+  - https://developers.glean.com/api-info/client/authentication/overview
+  - https://developers.glean.com/api/client-api/authentication/checkdatasourceauth
+  - https://github.com/gleanwork/api-client-python/blob/1e8e1821d175f43b6529611595614c2af65facc3/LICENSE
+  - https://github.com/gleanwork/api-client-python/blob/1e8e1821d175f43b6529611595614c2af65facc3/src/glean/api_client/sdk.py#L138-L154
+  - https://github.com/gleanwork/api-client-python/blob/1e8e1821d175f43b6529611595614c2af65facc3/src/glean/api_client/sdkconfiguration.py#L19-L21
+  - https://github.com/gleanwork/api-client-python/blob/1e8e1821d175f43b6529611595614c2af65facc3/src/glean/api_client/client_authentication.py#L47-L84
+  - https://github.com/gleanwork/api-client-python/blob/1e8e1821d175f43b6529611595614c2af65facc3/src/glean/api_client/models/checkdatasourceauthresponse.py#L22-L29
+  - https://github.com/gleanwork/api-client-typescript/blob/ce64c8ed9bb419a1b1b2fd5e0c889e4a75864bff/LICENSE
+  - https://github.com/gleanwork/api-client-typescript/blob/ce64c8ed9bb419a1b1b2fd5e0c889e4a75864bff/src/lib/config.ts#L14-L34
+  - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/LICENSE
+  - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/config/config.go#L42-L83
+  - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/config/config.go#L151-L160
+  - https://github.com/gleanwork/glean-indexing-sdk/blob/ee846524264723549ef24dd32ef4324844268f9e/LICENSE
+  - https://github.com/gleanwork/glean-indexing-sdk/blob/ee846524264723549ef24dd32ef4324844268f9e/README.md#L58-L65
+  depends_on_rule:
+  - rule_id: kingfisher.glean-api-token.server-url
+    variable: GLEAN_SERVER_URL
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        server_url: GLEAN_SERVER_URL
+      expression: |-
+        let token = finding.secret; let parts = split(token, "."); let is_jwt = len(parts) == 3 &&
+          parts[0] matches "^eyJ[A-Za-z0-9_-]{8,240}$" &&
+          parts[1] matches "^eyJ[A-Za-z0-9_-]{8,2397}$" &&
+          len(parts[1]) % 4 != 1 &&
+          parts[2] matches "^[A-Za-z0-9_-]{20,800}$";
+        let raw = trim(components["server_url"]?.secret ?? ""); let raw_lower = lower(raw); let from_instance = raw_lower startsWith "glean_instance"; let stripped = raw_lower startsWith "glean_server_url"
+          ? trim(trimPrefix(trim(trimPrefix(raw_lower, "glean_server_url")), "="))
+          : from_instance
+            ? trim(trimPrefix(trim(trimPrefix(raw_lower, "glean_instance")), "="))
+            : raw_lower;
+        let unquoted = stripped startsWith "\"" && stripped endsWith "\""
+          ? trimPrefix(trimSuffix(stripped, "\""), "\"")
+          : stripped startsWith "'" && stripped endsWith "'"
+            ? trimPrefix(trimSuffix(stripped, "'"), "'")
+            : stripped;
+        let val = trimSuffix(trim(unquoted), "/"); let comp_origin = val == "" ? ""
+          : from_instance
+            ? (val matches "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$" ? "https://" + val + "-be.glean.com" : "")
+            : (val startsWith "https://" ? val : "https://" + val);
+        let payload_str = is_jwt ? string(base64url.decode(parts[1])) : ""; let jwt_claims = payload_str startsWith "{" && payload_str endsWith "}" &&
+          (lower(payload_str) contains "-be.glean.com/oauth")
+          ? fromJSON(payload_str) : nil;
+        let jwt_iss = type(jwt_claims?.iss) == "string" ? lower(trimSuffix(jwt_claims.iss, "/")) : ""; let is_glean_oauth_jwt = jwt_iss matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com/oauth$"; let jwt_origin = is_glean_oauth_jwt ? trimSuffix(jwt_iss, "/oauth") : ""; let origin = raw != "" ? comp_origin : jwt_origin; !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com$")
+          ? {"result": "skipped", "reason": "Glean backend server URL (https://<instance>-be.glean.com) required"} : (
+            let r = http.post(origin + "/rest/api/v1/checkdatasourceauth",
+              {"Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"},
+              "{}");
+            r.status == 200 && type(r.json) == "map" &&
+              "unauthorizedDatasourceInstances" in keys(r.json) &&
+              type(r.json.unauthorizedDatasourceInstances) == "array"
+              ? {"result": "valid"}
+              : r.status == 401 && is_glean_oauth_jwt &&
+                ((r.body contains "Not allowed") || (r.body contains "Invalid Secret"))
+                ? {"result": "invalid"}
+                : validate.unknown(r)
+          )
+- name: Glean CLI Config Token
+  id: kingfisher.glean-api-token.cli-config
+  confidence: medium
+  path: (?:^|[/\\])(?:\.glean[/\\]config\.json|glean-cli[/\\][0-9a-f]{16}[/\\]tokens\.json)$
+  pattern: |-
+    (?x)
+    "(?:access_)?token" [\t\x20]{0,16} : [\t\x20]{0,16}
+    "(eyJ[A-Za-z0-9_-]{8,240}\.[A-Za-z0-9_-]{8,2400}\.[A-Za-z0-9_-]{20,800}|[A-Za-z0-9_-][A-Za-z0-9_+./-]{19,511}={0,2})"
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your-api-token
+    - your_api_token
+    - replace-with
+    - replace_with
+  examples:
+  - '{"token":"V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS","server_url":"https://acme-be.glean.com"}'
+  - '{"access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2FjbWUtYmUuZ2xlYW4uY29tL29hdXRoIiwic3ViIjoic3ludGhldGljLXVzZXIifQ.k9Lm2Np4Qr6St8Uv0Wx2Yz4Ab6Cd8Ef0Gh2Ij4Kl6Mn8Op0Qr2St4Uv6Wx8Yz0Ab"}'
+  negative_examples:
+  - '{"other_token":"V7h33fAsX8y/Jn16EpsWq5wcQZ9rK4wHjQnA3nGS"}'
+  - '{"token":"your-api-token"}'
+  references:
+  - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/LICENSE
+  - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/config/config.go#L42-L47
+  - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/auth/storage.go#L15-L23
+  - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/auth/storage.go#L61-L67
+  depends_on_rule:
+  - rule_id: kingfisher.glean-api-token.server-url
+    variable: GLEAN_SERVER_URL
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        server_url: GLEAN_SERVER_URL
+      expression: |-
+        let token = finding.secret; let parts = split(token, "."); let is_jwt = len(parts) == 3 &&
+          parts[0] matches "^eyJ[A-Za-z0-9_-]{8,240}$" &&
+          parts[1] matches "^eyJ[A-Za-z0-9_-]{8,2397}$" &&
+          len(parts[1]) % 4 != 1 &&
+          parts[2] matches "^[A-Za-z0-9_-]{20,800}$";
+        let raw = trim(components["server_url"]?.secret ?? ""); let raw_lower = lower(raw); let from_instance = raw_lower startsWith "glean_instance"; let stripped = raw_lower startsWith "glean_server_url"
+          ? trim(trimPrefix(trim(trimPrefix(raw_lower, "glean_server_url")), "="))
+          : from_instance
+            ? trim(trimPrefix(trim(trimPrefix(raw_lower, "glean_instance")), "="))
+            : raw_lower;
+        let unquoted = stripped startsWith "\"" && stripped endsWith "\""
+          ? trimPrefix(trimSuffix(stripped, "\""), "\"")
+          : stripped startsWith "'" && stripped endsWith "'"
+            ? trimPrefix(trimSuffix(stripped, "'"), "'")
+            : stripped;
+        let val = trimSuffix(trim(unquoted), "/"); let comp_origin = val == "" ? ""
+          : from_instance
+            ? (val matches "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$" ? "https://" + val + "-be.glean.com" : "")
+            : (val startsWith "https://" ? val : "https://" + val);
+        let payload_str = is_jwt ? string(base64url.decode(parts[1])) : ""; let jwt_claims = payload_str startsWith "{" && payload_str endsWith "}" &&
+          (lower(payload_str) contains "-be.glean.com/oauth")
+          ? fromJSON(payload_str) : nil;
+        let jwt_iss = type(jwt_claims?.iss) == "string" ? lower(trimSuffix(jwt_claims.iss, "/")) : ""; let is_glean_oauth_jwt = jwt_iss matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com/oauth$"; let jwt_origin = is_glean_oauth_jwt ? trimSuffix(jwt_iss, "/oauth") : ""; let origin = raw != "" ? comp_origin : jwt_origin; !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com$")
+          ? {"result": "skipped", "reason": "Glean backend server URL (https://<instance>-be.glean.com) required"} : (
+            let r = http.post(origin + "/rest/api/v1/checkdatasourceauth",
+              {"Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"},
+              "{}");
+            r.status == 200 && type(r.json) == "map" &&
+              "unauthorizedDatasourceInstances" in keys(r.json) &&
+              type(r.json.unauthorizedDatasourceInstances) == "array"
+              ? {"result": "valid"}
+              : r.status == 401 && is_glean_oauth_jwt &&
+                ((r.body contains "Not allowed") || (r.body contains "Invalid Secret"))
+                ? {"result": "invalid"}
+                : validate.unknown(r)
+          )
+- name: Glean Server URL
+  id: kingfisher.glean-api-token.server-url
+  visible: false
+  confidence: medium
+  min_entropy: 0
+  pattern: |-
+    (?xi)
+    (?: \A | [\s"'\x60=:(,] )
+    (
+      https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be\.glean\.com
+      | \b glean_(?:server_url|instance) [\t\x20]* = [\t\x20]* [^\s,;)\]}]{1,160}
+    )
+    (?: \z | [/\s"'\x60,;)\]}] )
+  examples:
+  - GLEAN_SERVER_URL=https://acme-be.glean.com
+  - export GLEAN_SERVER_URL="acme-be.glean.com"
+  - GLEAN_INSTANCE=acme
+  - '"server_url": "https://acme-be.glean.com"'
+  - Glean(server_url="https://acme-be.glean.com", api_token="placeholder")
+  negative_examples:
+  - https://acme-be.glean.com.evil.example/
+  - https://acme-be.glean.com@evil.example/
+  - http://acme-be.glean.com/
+  - https://evil.example/https://acme-be.glean.com/
+  - OTHER_SERVER_URL=https://example.invalid
+  references:
+  - https://developers.glean.com/get-started/authentication
+  - https://github.com/gleanwork/api-client-python/blob/1e8e1821d175f43b6529611595614c2af65facc3/src/glean/api_client/sdkconfiguration.py#L19-L21
+  - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/config/config.go#L58-L83
+  - https://github.com/gleanwork/glean-cli/blob/756a69bef21e49d7037fc92ab5a27d965c0f4dc2/internal/config/config.go#L151-L160
+- name: Helicone API Key
+  id: kingfisher.helicone-api-key
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (sk-helicone-(?:proxy-|(?:eu-)?(?:rl-)?)(?:[a-z0-9]{7}-){3}[a-z0-9]{7})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: high
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 1
+    ignore_if_contains:
+    - example
+    - placeholder
+  examples:
+  - HELICONE_API_KEY="sk-helicone-w9de7cr-ad38qfy-hg7466j-2geb8yx"
+  - 'Helicone-Auth: Bearer sk-helicone-eu-hqpwj3f-mj8exrf-ne5ut66-3r7cdg8'
+  - sk-helicone-rl-hqpwj3f-mj8exrf-ne5ut66-3r7cdg8
+  - sk-helicone-eu-rl-w9de7cr-ad38qfy-hg7466j-2geb8yx
+  - sk-helicone-proxy-7jd2hrp-5tmkgy4-bw39qc6-4yd6f7r
+  negative_examples:
+  - HELICONE_API_KEY="sk-helicone-xxx"
+  - sk-helicone-w9de7cr-ad38qfy-hg7466j-2geb8y
+  - sk-helicone-eu-w9de7cr-ad38qfy-hg7466j-2geb8yx0
+  - sk-helicone-rl-eu-w9de7cr-ad38qfy-hg7466j-2geb8yx
+  - prefix-sk-helicone-w9de7cr-ad38qfy-hg7466j-2geb8yx
+  - sk-helicone-abcdefg-hijklmn-opqrstu-vwxyzab
+  references:
+  - https://github.com/Helicone/helicone/blob/9254d10e5f11af76912f050e6198f274abc2f005/worker/src/lib/util/apiKeyRegex.ts#L1-L16
+  - https://github.com/Helicone/helicone/blob/9254d10e5f11af76912f050e6198f274abc2f005/valhalla/jawn/src/managers/apiKeys/KeyManager.ts#L595-L606
+  - https://docs.helicone.ai/getting-started/quick-start
+  - https://docs.helicone.ai/getting-started/self-host/docker
+  - https://github.com/Helicone/helicone/blob/272c0c770f14957ed8c348f55d7d8c4604ec36db/valhalla/jawn/src/controllers/public/apiKeyController.ts#L168-L202
+  - https://github.com/Helicone/helicone/blob/272c0c770f14957ed8c348f55d7d8c4604ec36db/valhalla/jawn/src/controllers/public/apiKeyController.ts#L228-L247
+  - https://github.com/Helicone/helicone/blob/272c0c770f14957ed8c348f55d7d8c4604ec36db/LICENSE
+- name: Hex Personal or Workspace API Token
+  id: kingfisher.hex-api-token
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (hxt[pw]_[0-9a-f]{96})
+    (?:[^A-Za-z0-9_.-]|\z)
+  confidence: high
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+  examples:
+  - hxtp_e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057
+  - HEX_API_TOKEN=hxtw_cf3147ba658923d0cf3147ba658923d0cf3147ba658923d0cf3147ba658923d0cf3147ba658923d0cf3147ba658923d0
+  negative_examples:
+  - example_hxtp_e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057
+  - prefix-hxtp_e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057
+  - hxtp_e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057e123fa9c48d6b057_incorrect
+  references:
+  - https://learn.hex.tech/docs/api-integrations/api/overview
+  - https://learn.hex.tech/docs/api-integrations/api/reference
+  - https://github.com/hex-inc/airflow-provider-hex/blob/e2c48b1afd2cfd2c126abd978667763f47221669/airflow_provider_hex/hooks/hex.py#L42-L51
+  - https://github.com/hex-inc/airflow-provider-hex/blob/e2c48b1afd2cfd2c126abd978667763f47221669/airflow_provider_hex/hooks/hex.py#L73-L86
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://app.hex.tech/api/v1/projects?limit=1", {"Authorization": "Bearer " + finding.secret}); r.status == 200 && type(r.json?.values) == "array" && type(r.json?.pagination) == "map"
+          ? {"result": "valid"}
+          : r.status == 401 && trim(r.body) == "Unauthorized"
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Higgsfield API Secret in Combined Credentials
+  id: kingfisher.higgsfield.combined
+  pattern: |
+    (?xi)
+    (?:
+      \b authorization ["'\x60]? [\t\x20]{0,8} : [\t\x20]{0,8} ["'\x60]? key [\t\x20]{1,8}
+      | \b hf_(?:credentials|key|api_key) ["'\x60]? \]? [\t\x20]{0,8} [:=] [\t\x20]{0,8} ["'\x60]?
+      | higgsfield (?:.|[\n\r]){0,48}?
+        (?:secret|private|access|api|key|token|cred(?:ential)?s?|auth(?:orization)?)
+        (?:.|[\n\r]){0,24}? [^[:xdigit:]]
+    )
+    (?P<KEY_ID>[[:xdigit:]]{8}(?:-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}):
+    ([[:xdigit:]]{64})
+    (?:[^[:xdigit:]]|\z)
+  betterleaks_secret_group: 2
+  min_entropy: 3.2
+  confidence: medium
+  pattern_requirements:
+    min_digits: 2
+  examples:
+  - export HF_CREDENTIALS="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"
+  - HF_KEY="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:9f1B2A6b5c07053edc0f914a37e4d623fe0257a32b8d951c4dae16c982b7e243"
+  - '"Authorization": "Key b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"'
+  - HF_API_KEY=b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d
+  - HIGGSFIELD_API_KEY="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"
+  - |-
+    const client = createHiggsfieldClient({
+      credentials: 'b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d'
+    });
+  negative_examples:
+  - OTHER_KEY="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"
+  - 'createOtherClient({ credentials: "b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d" });'
+  - 'Authorization: Bearer b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d'
+  - HF_KEY="not-a-uuid:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"
+  - HF_KEY="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045"
+  - HF_KEY="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d9"
+  references:
+  - https://docs.higgsfield.ai/docs/authentication
+  - https://open.higgsfield.ai/quick-start
+  - https://open.higgsfield.ai/models/higgsfield-ai/soul/standard/api-reference
+  - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/client.ts#L190-L204
+  - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/auth.ts#L8-L29
+  - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/v2/client.ts#L117-L122
+  - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/types.ts#L71-L76
+  - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/README.md#L85-L93
+  validation:
+    type: Http
+    content:
+      request:
+        method: GET
+        url: https://api.higgsfield.ai/v1/text2image/soul-styles
+        headers:
+          Authorization: Key {{ KEY_ID }}:{{ TOKEN }}
+        response_matcher:
+        - type: StatusMatch
+          status:
+          - 200
+        - type: HeaderMatch
+          header: content-type
+          expected:
+          - application/json
+        - type: JsonValid
+        - type: WordMatch
+          match_all_words: true
+          words:
+          - '"id"'
+          - '"name"'
+          - '"preview_url"'
+- name: Higgsfield API Key ID
+  id: kingfisher.higgsfield.key-id
+  visible: false
+  pattern: |
+    (?xi)
+    (?:
+      \b hf_api_key(?:_id)? | \b hf-api-key
+      | \b higgsfield (?:.|[\n\r]){0,112}? (?:api[._-]?key(?:[._-]?id)?|key[._-]?id)
+    )
+    (?:.|[\n\r]){0,24}?
+    [^[:xdigit:]]
+    ([[:xdigit:]]{8}(?:-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12})
+    (?:[^[:xdigit:]:]|\z)
+  min_entropy: 0
+  confidence: medium
+  examples:
+  - HF_API_KEY=b60ff61c-afeb-43cc-ac3c-ee6bb4efd318
+  - '"hf-api-key": "b60ff61c-afeb-43cc-ac3c-ee6bb4efd318"'
+  - |-
+    const client = new HiggsfieldClient({
+      apiSecret: 'ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d',
+      apiKey: 'b60ff61c-afeb-43cc-ac3c-ee6bb4efd318'
+    });
+  negative_examples:
+  - HF_API_KEY="b60ff61c-afeb-43cc-ac3c-ee6bb4efd318:ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"
+  - HF_API_KEY_ID="b60ff61c-afeb-43cc-ac3c-ee6bb4efd3180"
+  references:
+  - https://docs.higgsfield.ai/docs/authentication
+  - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/auth.ts#L8-L29
+  - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/client.ts#L190-L204
+- name: Higgsfield API Secret in Split Credentials
+  id: kingfisher.higgsfield.split
+  pattern: |
+    (?xi)
+    (?:
+      \b hf_(?:api_)?secret | \b hf_api_key_secret | \b hf-secret
+      | \b higgsfield (?:.|[\n\r]){0,96}? (?:api[._-]?secret|secret|private[._-]?key)
+    )
+    (?:.|[\n\r]){0,24}?
+    [^[:xdigit:]:]
+    ([[:xdigit:]]{64})
+    (?:[^[:xdigit:]]|\z)
+  min_entropy: 3.2
+  confidence: medium
+  pattern_requirements:
+    min_digits: 2
+  examples:
+  - |-
+    HF_API_KEY=b60ff61c-afeb-43cc-ac3c-ee6bb4efd318
+    HF_API_SECRET=ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d
+  - |-
+    HF_API_KEY_SECRET=9f1B2A6b5c07053edc0f914a37e4d623fe0257a32b8d951c4dae16c982b7e243
+    HF_API_KEY_ID=b60ff61c-afeb-43cc-ac3c-ee6bb4efd318
+  - '{"hf-api-key": "b60ff61c-afeb-43cc-ac3c-ee6bb4efd318", "hf-secret": "ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d"}'
+  - |-
+    const client = new HiggsfieldClient({
+      apiKey: 'b60ff61c-afeb-43cc-ac3c-ee6bb4efd318',
+      apiSecret: 'ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d'
+    });
+  negative_examples:
+  - API_SECRET=ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d
+  - 'const client = new OtherClient({ apiKey: "b60ff61c-afeb-43cc-ac3c-ee6bb4efd318", apiSecret: "ae33d958b4c1f6d99ab81273de3b7f6251b0d4a78f92cd105fe6ab831c74045d" });'
+  - HF_API_SECRET=${HF_API_SECRET}
+  - HF_API_SECRET=0000000000000000000000000000000000000000000000000000000000000000
+  - HF_API_SECRET=9f1B2A6b5c07053edc0f914a37e4d623fe0257a32b8d951c4dae16c982b7e24g
+  references:
+  - https://docs.higgsfield.ai/docs/authentication
+  - https://open.higgsfield.ai/models/soul-id/api-reference
+  - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/auth.ts#L8-L29
+  - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/client.ts#L190-L204
+  - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/src/v2/client.ts#L117-L122
+  - https://github.com/higgsfield-ai/higgsfield-js/blob/d4d2d48094079ee2e17206e848151e27372bb3dd/README.md#L325-L345
+  depends_on_rule:
+  - rule_id: kingfisher.higgsfield.key-id
+    variable: KEY_ID
+    within: 2L
+  validation:
+    type: Http
+    content:
+      request:
+        method: GET
+        url: https://api.higgsfield.ai/v1/text2image/soul-styles
+        headers:
+          Authorization: Key {{ KEY_ID }}:{{ TOKEN }}
+        response_matcher:
+        - type: StatusMatch
+          status:
+          - 200
+        - type: HeaderMatch
+          header: content-type
+          expected:
+          - application/json
+        - type: JsonValid
+        - type: WordMatch
+          match_all_words: true
+          words:
+          - '"id"'
+          - '"name"'
+          - '"preview_url"'
+- name: Hightouch API Key
+  id: kingfisher.hightouch-api-key
+  pattern: |
+    (?xi)
+    \b
+    hightouch
+    (?:.|[\n\r]){0,48}?
+    (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+    (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+    ["'\x60]? \]? [\t\x20]{0,16}
+    (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+    ["'\x60]?
+    (?-i:([[:alnum:]_-][[:alnum:]_+./-]{19,255}={0,2}))
+    (?: [\s"'\x60,;)\]}] | \z )
+  confidence: medium
+  min_entropy: 3.5
+  examples:
+  - HIGHTOUCH_API_KEY="5HxCrrM7tPQF36KjwYZ9q4Gnp2LMs9U6zW5mRkXT"
+  - '"HIGHTOUCH_API_KEY": "H8by4LdUqN2mkE-gQ9jzaSC7Yt3v5P0nxWA84raKEj"'
+  - process.env["HIGHTOUCH_API_KEY"] = "H8by4LdUqN2mkE-gQ9jzaSC7Yt3v5P0nxWA84raKEj"
+  - 'hightouch: { apiToken: "5HxCrrM7tPQF36KjwYZ9q4Gnp2LMs9U6zW5mRkXT" }'
+  - 'curl https://api.hightouch.com/api/v1/sources -H "Authorization: Bearer 5HxCrrM7tPQF36KjwYZ9q4Gnp2LMs9U6zW5mRkXT"'
+  negative_examples:
+  - HIGHTOUCH_API_KEY=YOUR_API_KEY_HERE
+  - HIGHTOUCH_API_KEY=${HIGHTOUCH_API_KEY}
+  - OTHER_API_KEY="5HxCrrM7tPQF36KjwYZ9q4Gnp2LMs9U6zW5mRkXT"
+  - analytics.api_key = "H8by4LdUqN2mkE-gQ9jzaSC7Yt3v5P0nxWA84raKEj"
+  - HIGHTOUCH_API_KEY_URL="https://api.hightouch.com/api/v1/sources"
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_api_key
+    - your-api-key
+    - replace_with
+    - replace-with
+  references:
+  - https://hightouch.com/playbooks/automate-hightouch-syncs-with-github-actions
+  - https://docs.hightouch.com/api-reference/sources/list-sources
+  - https://docs.hightouch.com/developer-tools/api-guide
+  - https://github.com/hightouchio/cli/blob/df1d526cac2e8f3338a183f1afd6522074adfa1d/src/commands/sources.ts#L13-L22
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://api.hightouch.com/api/v1/sources?limit=1",
+          {"Authorization": "Bearer " + finding.secret, "Accept": "application/json"});
+        r.status == 200 && type(r.json?.data) == "array" &&
+          all(r.json.data, type(#) == "map" && type(#?.id) in ["int", "float"] && type(#?.type) == "string")
+          ? {"result": "valid"}
+          : r.status == 401 && r.json?.message == "Authentication error" && r.json?.details == "Token is invalid"
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Infisical Legacy Service Token
+  id: kingfisher.infisical-service-token
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_.-])
+    (st\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[0-9a-f]{32})
+    (?:[^A-Za-z0-9_.-]|\z)
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+  examples:
+  - st.86bf47e2-8a6c-4538-b50a-5839deeda727.5fe7239082bd46c17e4d8a95f21b3607
+  negative_examples:
+  - example_st.86bf47e2-8a6c-4538-b50a-5839deeda727.5fe7239082bd46c17e4d8a95f21b3607
+  - prefix-st.86bf47e2-8a6c-4538-b50a-5839deeda727.5fe7239082bd46c17e4d8a95f21b3607
+  - foo.st.86bf47e2-8a6c-4538-b50a-5839deeda727.5fe7239082bd46c17e4d8a95f21b3607
+  - st.86bf47e2-8a6c-4538-b50a-5839deeda727.5fe7239082bd46c17e4d8a95f21b3607_incorrect
+  references:
+  - https://infisical.com/docs/internals/service-tokens
+  - https://github.com/Infisical/infisical/blob/2c3e7d20726c6f16bb653b916ddb72b5ca5f05cf/LICENSE#L1-L6
+  - https://github.com/Infisical/infisical/blob/2c3e7d20726c6f16bb653b916ddb72b5ca5f05cf/docs/internals/service-tokens.mdx#L20-L25
+  - https://github.com/Infisical/infisical/blob/70fb951b66d4dbeb9bad860e22ca04106dc574d3/backend/src/services/service-token/service-token-service.ts#L150-L172
+  - https://github.com/Infisical/infisical/blob/70fb951b66d4dbeb9bad860e22ca04106dc574d3/LICENSE#L1-L6
+- name: Infisical Universal Auth Client Secret
+  id: kingfisher.infisical-universal-auth-client-secret
+  pattern: |-
+    (?xi)
+    \b infisical (?:.|[\n\r]){0,48}?
+    (?: secret | private | access | key | token | auth(?:orization)? )
+    (?:.|[\n\r]){0,24}?
+    [^0-9a-fA-F]
+    (?-i:([0-9a-f]{64})) (?: [^0-9a-fA-F] | \z )
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 8
+  examples:
+  - INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET="37892d83775ab4adfd498e9a0b6eaf5ac2877dd6c531a34ddce3565a4ae065be"
+  - INFISICAL_CLIENT_SECRET="6f486c35d2fafcf485279d3f1ef5e0ad0d671bf9952aa4f35295d2ba04e66f98"
+  - infisical.client_secret = "f3b72d01c86a59e4b0c1d82cb986f75ca247d0fa195e335b9741a6a8cbfe4d09"
+  - |-
+    infisical:
+      universalAuth:
+        clientSecret: "37892d83775ab4adfd498e9a0b6eaf5ac2877dd6c531a34ddce3565a4ae065be"
+  negative_examples:
+  - OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET="your_api_key_here"
+  - CLIENT_SECRET="6f486c35d2fafcf485279d3f1ef5e0ad0d671bf9952aa4f35295d2ba04e66f98"
+  - INFISICAL_CLIENT_SECRET="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  references:
+  - https://github.com/Infisical/infisical-ksp/blob/caf1f21f247aafc9204ef1e65b96443963ae398b/README.md#L129-L150
+  - https://github.com/Infisical/infisical-ksp/blob/caf1f21f247aafc9204ef1e65b96443963ae398b/LICENSE
+  - https://infisical.com/docs/documentation/platform/identities/universal-auth
+  - https://infisical.com/blog/secure-secrets-management-for-cursor-cloud-agents
+  - https://github.com/Infisical/infisical/blob/70fb951b66d4dbeb9bad860e22ca04106dc574d3/backend/src/services/identity-ua/identity-ua-service.ts#L829-L844
+  - https://github.com/Infisical/infisical/blob/70fb951b66d4dbeb9bad860e22ca04106dc574d3/LICENSE#L1-L6
+- name: Inngest Event Key
+  id: kingfisher.inngest-event-key
+  pattern: |-
+    (?xi)
+    \b
+    inngest
+    (?:.|[\n\r]){0,48}?
+    event[._-]?(?:key|token|secret)
+    ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+    (?-i:([A-Za-z0-9._~-]{24,128}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - signkey-
+    - your_api_key
+    - your-api-key
+    - replace_with
+    - replace-with
+    - example
+    - placeholder
+  examples:
+  - INNGEST_EVENT_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - 'new Inngest({ id: "example-app", eventKey: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" })'
+  - 'inngest: { event_key: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" }'
+  negative_examples:
+  - OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - INNGEST_EVENT_KEY="your_api_key_here"
+  - 'new EventClient({ eventKey: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" })'
+  references:
+  - https://www.inngest.com/docs/events/creating-an-event-key
+  - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/src/components/Inngest.ts#L335-L339
+  - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/src/components/Inngest.ts#L1192-L1205
+  - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/package.json#L300
+- name: Inngest Signing Key
+  id: kingfisher.inngest-signing-key
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (signkey-(?:prod|test|dev|branch)-[A-Za-z0-9]{24,80})
+    (?:[^A-Za-z0-9_.-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_key
+    - your-key
+    - example
+    - placeholder
+  examples:
+  - signkey-prod-zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  - INNGEST_SIGNING_KEY=signkey-test-zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  - INNGEST_SIGNING_KEY_FALLBACK="signkey-branch-37892d83775ab4adfd498e9a0b6eaf5ac2877dd6c531a34ddce3565a4ae065be"
+  negative_examples:
+  - example_signkey-prod-zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  - prefix-signkey-prod-zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  - signkey-prod-ProductionSigningKeyPlaceholder
+  - signkey-prod-zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc_incorrect
+  - signkey-branch-37892d83775ab4adfd498e9a0b6eaf5ac2877dd6c531a34ddce3565a4ae065be_more
+  references:
+  - https://www.inngest.com/docs/platform/signing-keys
+  - https://api-docs.inngest.com/authentication
+  - https://api-docs.inngest.com/v2/apps/GetApps
+  - https://www.inngest.com/docs/reference/go/dev-and-production#self-hosting
+  - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/src/helpers/consts.ts#L19-L24
+  - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/src/components/connect/config.ts#L40-L45
+  - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/package.json#L300
+  depends_on_rule:
+  - rule_id: kingfisher.inngest-signing-key.api-url
+    variable: API_URL
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        api_url: API_URL
+      expression: |-
+        let origin = trim(components["api_url"]?.secret ?? ""); let cloud = "https://api.inngest.com"; let key = finding.secret; origin in [cloud, cloud + "/", "\"" + cloud + "\"", "\"" + cloud + "/\"",
+          "'" + cloud + "'", "'" + cloud + "/'"] && key matches "^signkey-(prod|test|dev|branch)-[A-Za-z0-9]{24,80}$" ? (
+          let r = http.get("https://api.inngest.com/v2/apps?limit=1",
+            {"Authorization": "Bearer " + key, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.metadata?.fetchedAt) == "string" && r.json?.page?.limit == 1 &&
+            (r.json?.data == nil || type(r.json?.data) == "array") &&
+            (r.json?.page?.hasMore == nil || type(r.json?.page?.hasMore) == "bool")
+            ? {"result": "valid"}
+            : r.status == 401 && type(r.json?.errors) == "array" &&
+                any(r.json.errors, #?.code == "authorization_header_missing" &&
+                  #?.message == "authorization header missing or invalid")
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "Inngest Cloud API URL and signing key required"}
+- name: Inngest API URL
+  id: kingfisher.inngest-signing-key.api-url
+  visible: false
+  confidence: medium
+  min_entropy: 0
+  pattern: |
+    (?xm)
+    ^ [\t\x20]{0,16} (?:export[\t\x20]{1,8})?
+    INNGEST_(?:API_)?BASE_URL [\t\x20]{0,16} = [\t\x20]{0,16} ([^\r\n]{1,256}) \r? $
+  examples:
+  - INNGEST_API_BASE_URL=https://api.inngest.com
+  - export INNGEST_BASE_URL="https://inngest.internal.example"
+  negative_examples:
+  - INNGEST_EVENT_API_BASE_URL=https://inn.gs
+  - INNGEST_BASE_URL=
+  references:
+  - https://www.inngest.com/docs/reference/go/dev-and-production#self-hosting
+  - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/src/helpers/consts.ts#L29-L35
+  - https://github.com/inngest/inngest-js/blob/02af6bb72b5708faba1ba70b1923e80cfb8972f2/packages/inngest/package.json#L300
+- name: LiteLLM Proxy Master or Virtual Key
+  id: kingfisher.litellm-proxy-api-key
+  pattern: |
+    (?xi)
+    \b
+    litellm
+    (?:.|[\n\r]){0,48}?
+    (?:secret|private|access|master|virtual|api|key|token|auth(?:orization)?)
+    (?:.|[\n\r]){0,24}?
+    [^A-Za-z0-9_-]
+    (?-i:(sk-[A-Za-z0-9_-]{20,80}))
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your-key
+    - your_key
+    - your-api-key
+    - your_api_key
+    - example
+    - placeholder
+  examples:
+  - LITELLM_MASTER_KEY="sk-6f486c35d2fafcf485279d3f1ef5e0ad0d671bf9952aa4f35295d2ba04e66f98"
+  - LITELLM_API_KEY="sk-RwH9vVKb7Gqj1st_wE6fnNL8"
+  - '{"litellmProxyApiKey": "sk-9P2-xkMa7qeBYXg6_uE0tNG8"}'
+  - litellm.proxy.master_key = "sk-RwH9vVKb7Gqj1st_wE6fnNL8"
+  - 'litellm: { virtualKey: "sk-9P2-xkMa7qeBYXg6_uE0tNG8" }'
+  negative_examples:
+  - OPENAI_API_KEY="sk-RwH9vVKb7Gqj1st_wE6fnNL8"
+  - LITELLM_MASTER_KEY="sk-your-key"
+  - LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY}"
+  - master_key = "sk-RwH9vVKb7Gqj1st_wE6fnNL8"
+  references:
+  - https://docs.litellm.ai/docs/proxy/ui
+  - https://docs.litellm.ai/docs/proxy/api_key_auth
+  - https://docs.litellm.ai/docs/proxy/virtual_keys
+  - https://docs.litellm.ai/docs/proxy/configuration/api#6-revoke-the-key
+  - https://github.com/BerriAI/litellm/blob/f77bd937f7805486e0a6daa94e880e28de74a33e/litellm/proxy/management_endpoints/key_management_endpoints.py#L5789-L5797
+  - https://github.com/BerriAI/litellm/blob/f77bd937f7805486e0a6daa94e880e28de74a33e/LICENSE#L1-L8
+  - https://github.com/BerriAI/litellm/blob/5da7b2353e560e137bfff716fa7247692fed7883/litellm/proxy/management_endpoints/key_management_endpoints.py#L5228-L5252
+  - https://github.com/BerriAI/litellm/blob/5da7b2353e560e137bfff716fa7247692fed7883/litellm/proxy/management_endpoints/key_management_endpoints.py#L4893-L4918
+  - https://github.com/BerriAI/litellm/blob/5da7b2353e560e137bfff716fa7247692fed7883/LICENSE#L1-L8
+- name: LiveKit API Key ID
+  id: kingfisher.livekit-api-key-id
+  visible: false
+  confidence: medium
+  pattern: |
+    (?x)
+    \b LIVEKIT_API_KEY ["']? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["']?
+    ([A-Za-z0-9_-]{6,128}) (?: [\s"',;)\]}] | \z )
+  examples:
+  - LIVEKIT_API_KEY=API5JbkRr4zF92X
+  negative_examples:
+  - LIVEKIT_API_SECRET=API5JbkRr4zF92X
+  references:
+  - https://docs.livekit.io/deploy/agents/secrets/
+  - https://github.com/livekit/server-sdk-js/blob/e2a591213dd1223f6540e9ba3ade6182c8058388/packages/livekit-server-sdk/src/LiveKitAPI.ts#L77-L89
+- name: LiveKit API Secret
+  id: kingfisher.livekit-api-secret
+  pattern: |
+    (?xi)
+    \b
+    livekit
+    (?:.|[\n\r]){0,48}?
+    (?:api[._-]?)?secret
+    (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+    ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+    (?-i:([A-Za-z0-9_+/-]{24,128}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  min_entropy: 3.5
+  confidence: medium
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_api_secret
+    - your-api-secret
+    - replace_with
+    - replace-with
+  examples:
+  - LIVEKIT_API_SECRET="nVe6GfC9daH3MswW0kK8vjR4Lqt4PGbu"
+  - '{"LIVEKIT_API_SECRET":"S4tQ6cU_8iR7aWjNz5M2EVdkhg910FBq"}'
+  - 'livekit: { apiSecret: "nVe6GfC9daH3MswW0kK8vjR4Lqt4PGbu" }'
+  negative_examples:
+  - API_SECRET="nVe6GfC9daH3MswW0kK8vjR4Lqt4PGbu"
+  - LIVEKIT_API_SECRET="${LIVEKIT_API_SECRET}"
+  - LIVEKIT_API_SECRET="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  - LIVEKIT_API_KEY="nVe6GfC9daH3MswW0kK8vjR4Lqt4PGbu"
+  references:
+  - https://docs.livekit.io/frontends/reference/tokens-grants/
+  - https://docs.livekit.io/reference/other/roomservice-api/#listrooms
+  - https://github.com/livekit/livekit/blob/385aa40f9292fe1db8caad87301e4b285b7c198a/cmd/server/commands.go#L41-L47
+  - https://github.com/livekit/livekit/blob/385aa40f9292fe1db8caad87301e4b285b7c198a/pkg/service/roomservice.go#L112-L124
+  - https://github.com/livekit/livekit/blob/385aa40f9292fe1db8caad87301e4b285b7c198a/pkg/service/auth.go#L86-L102
+  - https://github.com/livekit/server-sdk-js/blob/e2a591213dd1223f6540e9ba3ade6182c8058388/packages/livekit-server-sdk/src/AccessToken.ts#L197-L215
+  - https://github.com/livekit/server-sdk-js/blob/e2a591213dd1223f6540e9ba3ade6182c8058388/packages/livekit-server-sdk/src/RoomServiceClient.ts#L159-L172
+  - https://github.com/livekit/server-sdk-js/blob/e2a591213dd1223f6540e9ba3ade6182c8058388/packages/livekit-server-sdk/src/ServiceBase.ts#L82-L91
+  - https://github.com/livekit/server-sdk-js/blob/e2a591213dd1223f6540e9ba3ade6182c8058388/packages/livekit-server-sdk/src/TwirpRPC.ts#L174-L205
+  depends_on_rule:
+  - rule_id: kingfisher.livekit-api-key-id
+    variable: KEY_ID
+    optional: true
+  - rule_id: kingfisher.livekit-api-url
+    variable: API_URL
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        key_id: KEY_ID
+        api_url: API_URL
+      expression: |-
+        let key = components["key_id"]?.secret ?? ""; let assignment = trim(components["api_url"]?.secret ?? ""); let url = assignment startsWith "\"" && assignment endsWith "\"" ?
+          trimSuffix(trimPrefix(assignment, "\""), "\"") :
+          assignment startsWith "'" && assignment endsWith "'" ?
+            trimSuffix(trimPrefix(assignment, "'"), "'") : assignment;
+        let secret = finding.secret; let safe_url = url matches "^(wss|https)://[a-zA-Z0-9][a-zA-Z0-9-]{0,61}[a-zA-Z0-9]\\.livekit\\.cloud/?$"; let safe_key = key matches "^[A-Za-z0-9_-]{6,128}$"; let safe_secret = secret matches "^[A-Za-z0-9_+/-]{24,128}={0,2}$"; safe_url && safe_key && safe_secret ? (
+          let origin = trimSuffix(replace(url, "wss://", "https://"), "/");
+          let now = int(time.nowUnix());
+          let jwt_header = base64url.encode(bytes(toJSON({"alg": "HS256", "typ": "JWT"})));
+          let payload = base64url.encode(bytes(toJSON({"iss": key, "nbf": now - 5,
+            "exp": now + 60, "video": {"roomList": true}})));
+          let input = jwt_header + "." + payload;
+          let signature = base64url.encode(crypto.hmacSha256(bytes(secret), bytes(input)));
+          let r = http.post(origin + "/twirp/livekit.RoomService/ListRooms",
+            {"Authorization": "Bearer " + input + "." + signature, "Content-Type": "application/json"},
+            toJSON({"names": ["kingfisher-validation-probe.invalid"]}));
+          r.status == 200 && type(r.json?.rooms) == "array" ? {"result": "valid"} :
+            r.status == 401 && r.json?.code == "unauthenticated" ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "LiveKit Cloud URL, API key ID, and secret required"}
+- name: LiveKit CLI Config API Secret
+  id: kingfisher.livekit-api-secret.cli-config
+  confidence: medium
+  path: (?:^|[/\\])\.livekit[/\\]cli-config\.yaml$
+  pattern: |
+    (?x)
+    \b api_secret ["']? [\t\x20]{0,16} : [\t\x20]{0,16} ["']?
+    ([A-Za-z0-9_+/-]{24,128}={0,2}) (?: [\s"',;\]}] | \z )
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_api_secret
+    - your-api-secret
+    - replace_with
+    - replace-with
+    - example
+    - placeholder
+  examples:
+  - '    api_secret: nVe6GfC9daH3MswW0kK8vjR4Lqt4PGbu'
+  - '    "api_secret": "S4tQ6cU_8iR7aWjNz5M2EVdkhg910FBq"'
+  negative_examples:
+  - '    api_key: API5JbkRr4zF92X'
+  - '    other_api_secret: nVe6GfC9daH3MswW0kK8vjR4Lqt4PGbu'
+  - '    api_secret: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  references:
+  - https://docs.livekit.io/reference/developer-tools/livekit-cli/auth/
+  - https://github.com/livekit/livekit-cli/blob/98ed33a518e41e5f853d213078641bf2b73a70a2/pkg/config/config.go#L32-L51
+- name: LiveKit API URL
+  id: kingfisher.livekit-api-url
+  visible: false
+  confidence: medium
+  pattern: |
+    (?xm)
+    ^ [\t\x20]{0,16} (?: export [\t\x20]{1,8} )? LIVEKIT_URL
+    [\t\x20]{0,16} = [\t\x20]{0,16} ([^\r\n]{1,256}) \r? $
+  examples:
+  - LIVEKIT_URL=wss://research-example.livekit.cloud
+  - LIVEKIT_URL=http://127.0.0.1:7880
+  negative_examples:
+  - OTHER_URL=wss://research-example.livekit.cloud
+  references:
+  - https://docs.livekit.io/deploy/agents/secrets/
+  - https://github.com/livekit/server-sdk-js/blob/e2a591213dd1223f6540e9ba3ade6182c8058388/packages/livekit-server-sdk/src/LiveKitAPI.ts#L77-L89
+- name: Lovable Workspace API Key
+  id: kingfisher.lovable-workspace-api-key
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (lov_[A-Za-z0-9_-]{20,64})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - your_key
+    - your-key
+    - example
+    - placeholder
+  examples:
+  - 'Lovable-API-Key: lov_a9QkWit51F6jpRN_GB2zLc4Uh7sSx9AV'
+  - LOVABLE_API_KEY="lov_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53"
+  - '{"Lovable-API-Key": "lov_a9QkWit51F6jpRN_GB2zLc4Uh7sSx9AV"}'
+  - process.env["LOVABLE_WORKSPACE_API_KEY"] = "lov_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53";
+  - const apiKey = "lov_x6LwRV1GB9gyN2eARF7Th-hf9_bMjQ53";
+  negative_examples:
+  - 'Lovable-API-Key: lov_YOUR_KEY'
+  - 'Lovable-API-Key: lov_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  - LOVABLE_API_KEY="example_lov_a9QkWit51F6jpRN_GB2zLc4Uh7sSx9AV"
+  - uE5-lov_a9QkWit51F6jpRN_GB2zLc4Uh7sSx9AV
+  - int lov_stripe_layout_metadata_cleanup(void);
+  - const char *label = "lov_data_target_health_snapshot";
+  - lov_stripe_v2_layout_metadata_cleanup
+  references:
+  - https://docs.lovable.dev/api-reference/introduction
+  - https://docs.lovable.dev/api-reference/workspaces/list-workspaces
+  - https://docs.lovable.dev/features/api-keys
+  - https://api.lovable.dev/v1/openapi.yaml?view=rest
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^lov_[A-Za-z0-9_-]{20,64}$" ? (
+          let r = http.get("https://api.lovable.dev/v1/workspaces?limit=1",
+            {"Lovable-API-Key": key, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.data) == "array" && type(r.json?.pagination) == "map"
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.type == "unauthorized"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "invalid Lovable workspace key format"}
+- name: Luma Agents API Key
+  id: kingfisher.luma-agents-api-key
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (luma-api-[A-Za-z0-9_-]{24,64})
+    (?:[^A-Za-z0-9_-]|\z)
+  min_entropy: 3.5
+  confidence: medium
+  pattern_requirements:
+    min_digits: 2
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - revoked_key
+    - your_key
+    - your-key
+    - example
+    - placeholder
+  examples:
+  - LUMA_AGENTS_API_KEY="luma-api-Z3mBVWhCGr4TRD1Ef9dMPX4Tkv8sbM6FqM6fcdJbWrk"
+  - 'Authorization: Bearer luma-api-T8_6caD08S6-7c3yqBmAJv2P7BWTnWw_gdZcKRZbV2I'
+  negative_examples:
+  - LUMA_AGENTS_API_KEY=luma-api-...
+  - luma-api-revoked_key_12345
+  - example_luma-api-Z3mBVWhCGr4TRD1Ef9dMPX4Tkv8sbM6FqM6fcdJbWrk
+  - prefix-luma-api-Z3mBVWhCGr4TRD1Ef9dMPX4Tkv8sbM6FqM6fcdJbWrk
+  - const name = "luma-api-client_retry_handler_v2_config";
+  references:
+  - https://docs.agents.lumalabs.ai/guides/faq/#how-do-i-get-an-api-key
+  - https://docs.agents.lumalabs.ai/api/agents/operations/get-credit-balance/
+  - https://github.com/lumalabs/luma-agents-python/blob/92851b5c4aff5c9832d7bbb7a9d6ae40a45d2a2d/src/luma_agents/_client.py#L71-L87
+  - https://github.com/lumalabs/luma-agents-python/blob/92851b5c4aff5c9832d7bbb7a9d6ae40a45d2a2d/src/luma_agents/_client.py#L134-L138
+  validation:
+    type: Http
+    content:
+      request:
+        method: GET
+        url: https://agents.lumalabs.ai/v1/credits
+        headers:
+          Authorization: Bearer {{ TOKEN }}
+        response_matcher:
+        - type: StatusMatch
+          status:
+          - 200
+        - type: HeaderMatch
+          header: content-type
+          expected:
+          - application/json
+        - type: JsonValid
+        - type: WordMatch
+          words:
+          - '"balance_credits"'
+- name: Meta Model API Key
+  id: kingfisher.meta-model-api-key
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (LLM_[0-9]{1,20}_[A-Za-z0-9_-]{20,64})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - your_key
+    - your-key
+    - example
+    - placeholder
+  examples:
+  - MODEL_API_KEY="LLM_0000000000000000_bF7pdN6xkV4rH9tqJ1mC3zAuX2eL5gRW"
+  - 'Authorization: Bearer LLM_0000000000000001_jN3Pc8a-rRW4X_AUsq5bp9D7wmzK2tHd'
+  negative_examples:
+  - LLM_0000000000000000_bF7.....gRW
+  - LLM_metadata_bF7pdN6xkV4rH9tqJ1mC3zAuX2eL5gRW
+  - LLM__bF7pdN6xkV4rH9tqJ1mC3zAuX2eL5gRW
+  - prefix_LLM_0000000000000000_bF7pdN6xkV4rH9tqJ1mC3zAuX2eL5gRW
+  - prefix-LLM_0000000000000000_bF7pdN6xkV4rH9tqJ1mC3zAuX2eL5gRW
+  references:
+  - https://dev.meta.ai/docs/authentication
+  - https://dev.meta.ai/docs/api-reference/models/list-models
+  - https://dev.meta.ai/docs/api-reference/models/schemas
+  - https://dev.meta.ai/docs/error-handling
+  - https://github.com/meta-llama/llama-stack/blob/812498eed65dd154204194c1cf39aa0c1ff231ad/src/ogx/providers/remote/inference/meta/config.py#L14-L39
+  - https://github.com/meta-llama/llama-stack/blob/812498eed65dd154204194c1cf39aa0c1ff231ad/src/ogx/providers/remote/inference/meta/meta.py#L7-L28
+  - https://github.com/meta-llama/llama-stack/blob/812498eed65dd154204194c1cf39aa0c1ff231ad/src/ogx/providers/utils/inference/openai_mixin.py#L211-L221
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://api.meta.ai/v1/models",
+          {"Authorization": "Bearer " + finding.secret});
+        r.status == 200 && r.json?.object == "list" && type(r.json?.data) == "array"
+          ? {"result": "valid"}
+          : r.status == 401 && r.json?.error?.code == "invalid_api_key"
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Modal OAuth Client Secret
+  id: kingfisher.modal-oauth-client-secret
+  pattern: |
+    (?xi)
+    \b
+    modal
+    (?:.|[\n\r]){0,48}?
+    (?:oauth[._-]?)?client[._-]?secret
+    (?:[._-](?:prod|dev|staging|stage|test|live))?
+    ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+    (?-i:([A-Za-z0-9._~-]{24,256}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  min_entropy: 3.5
+  confidence: medium
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_client_secret
+    - your-client-secret
+    - replace_with
+    - replace-with
+  examples:
+  - MODAL_OAUTH_CLIENT_SECRET="m0PVG4WvYx8F1q6srdQc2tkNMZ9fhYdK"
+  - 'modal: { oauthClientSecret: "m0PVG4WvYx8F1q6srdQc2tkNMZ9fhYdK" }'
+  negative_examples:
+  - MODAL_OAUTH_CLIENT_SECRET="${MODAL_OAUTH_CLIENT_SECRET}"
+  - OTHER_OAUTH_CLIENT_SECRET="m0PVG4WvYx8F1q6srdQc2tkNMZ9fhYdK"
+  - MODAL_OAUTH_REFRESH_TOKEN="m0PVG4WvYx8F1q6srdQc2tkNMZ9fhYdK"
+  references:
+  - https://modal.com/docs/sdk/py/latest/config
+  - https://github.com/modal-labs/modal-client/blob/0896b2959820424ec1b50c6d7e7db7e51bb06d5f/py/modal/client.py#L344-L362
+  - https://github.com/modal-labs/modal-client/blob/0896b2959820424ec1b50c6d7e7db7e51bb06d5f/py/modal/client.py#L458-L474
+- name: Modal Profile OAuth Client Secret
+  id: kingfisher.modal-oauth-client-secret.profile
+  path: (?:^|[/\\])\.modal\.toml$
+  pattern: |
+    (?x)
+    \b oauth_client_secret ["']? [\t\x20]{0,16} = [\t\x20]{0,16} ["']
+    ([A-Za-z0-9._~-]{24,256}={0,2}) ["']
+  min_entropy: 3.5
+  confidence: medium
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_client_secret
+    - your-client-secret
+    - replace_with
+    - replace-with
+  examples:
+  - oauth_client_secret = "m0PVG4WvYx8F1q6srdQc2tkNMZ9fhYdK"
+  negative_examples:
+  - oauth_client_id = "m0PVG4WvYx8F1q6srdQc2tkNMZ9fhYdK"
+  - oauth_client_secret = "your_client_secret_here"
+  references:
+  - https://modal.com/docs/sdk/py/latest/config
+  - https://github.com/modal-labs/modal-client/blob/0896b2959820424ec1b50c6d7e7db7e51bb06d5f/py/modal/config.py#L378-L385
+  - https://github.com/modal-labs/modal-client/blob/0896b2959820424ec1b50c6d7e7db7e51bb06d5f/py/modal/config.py#L440-L479
+- name: Modal OAuth Refresh Token
+  id: kingfisher.modal-oauth-refresh-token
+  pattern: |
+    (?xi)
+    \b
+    modal
+    (?:.|[\n\r]){0,48}?
+    (?:oauth[._-]?)?refresh[._-]?token
+    (?:[._-](?:prod|dev|staging|stage|test|live))?
+    ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+    (?-i:([A-Za-z0-9._~-]{24,1024}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  min_entropy: 3.5
+  confidence: medium
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_token
+    - your-token
+    - replace_with
+    - replace-with
+  examples:
+  - MODAL_OAUTH_REFRESH_TOKEN="T5vfBr8qL2wnrxN6zD3PS49fM7cGVejH"
+  - 'modal: { oauthRefreshToken: "T5vfBr8qL2wnrxN6zD3PS49fM7cGVejH" }'
+  negative_examples:
+  - MODAL_OAUTH_REFRESH_TOKEN=your_token_here
+  - OTHER_OAUTH_REFRESH_TOKEN="T5vfBr8qL2wnrxN6zD3PS49fM7cGVejH"
+  - MODAL_OAUTH_CLIENT_SECRET="T5vfBr8qL2wnrxN6zD3PS49fM7cGVejH"
+  references:
+  - https://modal.com/docs/sdk/py/latest/config
+  - https://github.com/modal-labs/modal-client/blob/8591af414cddf1eb0b85bcf4ed49016d1bd188f3/py/modal/client.py#L341-L363
+- name: Modal Profile OAuth Refresh Token
+  id: kingfisher.modal-oauth-refresh-token.profile
+  path: (?:^|[/\\])\.modal\.toml$
+  pattern: |
+    (?x)
+    \b oauth_refresh_token ["']? [\t\x20]{0,16} = [\t\x20]{0,16} ["']
+    ([A-Za-z0-9._~-]{24,1024}={0,2}) ["']
+  min_entropy: 3.5
+  confidence: medium
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_refresh_token
+    - your-refresh-token
+    - your_token
+    - your-token
+    - replace_with
+    - replace-with
+  examples:
+  - oauth_refresh_token = "T5vfBr8qL2wnrxN6zD3PS49fM7cGVejH"
+  negative_examples:
+  - oauth_client_id = "T5vfBr8qL2wnrxN6zD3PS49fM7cGVejH"
+  - oauth_refresh_token = "your_refresh_token_here"
+  references:
+  - https://modal.com/docs/sdk/py/latest/config
+  - https://github.com/modal-labs/modal-client/blob/0896b2959820424ec1b50c6d7e7db7e51bb06d5f/py/modal/config.py#L378-L385
+  - https://github.com/modal-labs/modal-client/blob/0896b2959820424ec1b50c6d7e7db7e51bb06d5f/py/modal/config.py#L440-L479
+- name: Modal Proxy Token Secret
+  id: kingfisher.modal-proxy-token-secret
+  pattern: |
+    (?xi)
+    (?:
+      \b modal (?:.|[\n\r]){0,48}? (?:proxy|webhook|secret|token|auth(?:orization)?) (?:.|[\n\r]){0,24}?
+      | (?:\A|[^A-Za-z0-9_-]) (?-i:wk-[A-Za-z0-9]{16,64}) \.
+    )
+    (?-i:(ws-[A-Za-z0-9]{20,64})) (?: [^A-Za-z0-9_-] | \z )
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - replace
+    - example
+    - placeholder
+  examples:
+  - 'Modal-Secret: ws-uh4nJTegM83a2Qk9YC7PdsXgV6zDwmR5'
+  - MODAL_PROXY_SECRET="ws-uh4nJTegM83a2Qk9YC7PdsXgV6zDwmR5"
+  - 'Authorization: Bearer wk-yP83dSq9GB4JrT67Va1xm2nFhN6WU0Cs.ws-qGsVmR8GPn64eW9Q2xYaTcB07dZjUw3K'
+  negative_examples:
+  - 'Something-Else: ws-uh4nJTegM83a2Qk9YC7PdsXgV6zDwmR5'
+  - 'Modal-Secret: ws-replace'
+  references:
+  - https://modal.com/docs/guide/webhook-proxy-auth
+  - https://modal.com/docs/cli/latest/workspace
+  - https://github.com/modal-labs/modal-client/blob/8591af414cddf1eb0b85bcf4ed49016d1bd188f3/py/modal/cli/workspace.py#L129-L149
+- name: Modal Token ID
+  id: kingfisher.modal-token-id
+  visible: false
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (ak-[A-Za-z0-9]{20,40})
+    (?:[^A-Za-z0-9_-]|\z)
+  min_entropy: 3.5
+  confidence: medium
+  pattern_requirements:
+    min_digits: 1
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - your_token
+    - your-token
+    - example
+    - placeholder
+  examples:
+  - MODAL_TOKEN_ID="ak-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A"
+  negative_examples:
+  - MODAL_TOKEN_ID=ak-your-token-id
+  - MODAL_TOKEN_SECRET=as-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A
+  - prefix-ak-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A
+  references:
+  - https://github.com/modal-labs/modal-client/blob/8591af414cddf1eb0b85bcf4ed49016d1bd188f3/py/modal/config.py#L21-L30
+- name: Modal Token Secret
+  id: kingfisher.modal-token-secret
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (as-[A-Za-z0-9]{20,40})
+    (?:[^A-Za-z0-9_-]|\z)
+  min_entropy: 3.5
+  confidence: medium
+  pattern_requirements:
+    min_digits: 1
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - your_secret
+    - your-secret
+    - your_token
+    - your-token
+    - example
+    - placeholder
+  examples:
+  - MODAL_TOKEN_SECRET="as-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A"
+  - token_secret = "as-F8kq5Xw9sU3A2L6c47nBCgmpdvV1zR0Q"
+  negative_examples:
+  - MODAL_TOKEN_SECRET=as-your-secret
+  - MODAL_TOKEN_ID=ak-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A
+  - AS-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A
+  - prefix-as-M1wYbEQ7rV62gPx9Kz0Tcv8Ds4nJHL5A
+  - const name = "as-AuthenticationServiceTokenName";
+  references:
+  - https://modal.com/docs/sdk/py/latest/config
+  - https://github.com/modal-labs/modal-client/blob/8591af414cddf1eb0b85bcf4ed49016d1bd188f3/py/modal/client.py#L58-L72
+  - https://github.com/modal-labs/modal-client/blob/8591af414cddf1eb0b85bcf4ed49016d1bd188f3/py/modal/client.py#L281-L292
+  depends_on_rule:
+  - rule_id: kingfisher.modal-token-id
+    variable: TOKEN_ID
+    within: 3L
+    optional: true
+  validation:
+    type: Grpc
+    content:
+      request:
+        url: https://api.modal.com/modal.client.ModalClient/ClientHello
+        headers:
+          content-type: application/grpc
+          te: trailers
+          x-modal-token-id: '{{ TOKEN_ID }}'
+          x-modal-token-secret: '{{ TOKEN }}'
+          x-modal-client-type: '1'
+          x-modal-client-version: 1.0.0
+        body: "\0\0\0\0\0"
+        response_matcher:
+        - type: HeaderMatch
+          header: grpc-status
+          expected:
+          - '0'
+- name: n8n Public API Key
+  id: kingfisher.n8n-api-key
+  pattern: |
+    (?xi)
+    \b
+    n8n
+    (?:.|[\n\r]){0,48}?
+    (?:api[._-]?(?:key|token)|apikey|secret|private|access|token|auth(?:orization)?)
+    (?:.|[\n\r]){0,24}?
+    [^A-Za-z0-9_.-]
+    (?-i:(eyJ[A-Za-z0-9_-]{16,128}\.eyJ[A-Za-z0-9_-]{16,1024}\.[A-Za-z0-9_-]{32,128}))
+    (?:[^A-Za-z0-9_.-]|\z)
+  confidence: high
+  min_entropy: 3.5
+  specificity: 10
+  examples:
+  - N8N_API_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhOWM0MDdkNi0xMmZlLTRhYmItOWMwZC1lODkxMzRiMmY2ZTciLCJpc3MiOiJuOG4iLCJqdGkiOiI1Zjk2ODlhYS00MDY5LTRmODEtYWRlZC00NWMzMGFmMDMyZDEiLCJpYXQiOjE3NjQ1MDkzMDMsImF1ZCI6InB1YmxpYy1hcGkifQ.Ro2mhT9nrsgdcpqfc2M96_JvOaxKf4b1XDd4C9zPXnI"
+  - os.environ["N8N_API_KEY"] = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhOWM0MDdkNi0xMmZlLTRhYmItOWMwZC1lODkxMzRiMmY2ZTciLCJpc3MiOiJuOG4iLCJqdGkiOiI1Zjk2ODlhYS00MDY5LTRmODEtYWRlZC00NWMzMGFmMDMyZDEiLCJpYXQiOjE3NjQ1MDkzMDMsImF1ZCI6InB1YmxpYy1hcGkifQ.Ro2mhT9nrsgdcpqfc2M96_JvOaxKf4b1XDd4C9zPXnI"
+  - 'n8n: { apiKey: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhOWM0MDdkNi0xMmZlLTRhYmItOWMwZC1lODkxMzRiMmY2ZTciLCJpc3MiOiJuOG4iLCJqdGkiOiI1Zjk2ODlhYS00MDY5LTRmODEtYWRlZC00NWMzMGFmMDMyZDEiLCJpYXQiOjE3NjQ1MDkzMDMsImF1ZCI6InB1YmxpYy1hcGkifQ.Ro2mhT9nrsgdcpqfc2M96_JvOaxKf4b1XDd4C9zPXnI" }'
+  - 'X-N8N-API-KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhOWM0MDdkNi0xMmZlLTRhYmItOWMwZC1lODkxMzRiMmY2ZTciLCJpc3MiOiJuOG4iLCJqdGkiOiI1Zjk2ODlhYS00MDY5LTRmODEtYWRlZC00NWMzMGFmMDMyZDEiLCJpYXQiOjE3NjQ1MDkzMDMsImF1ZCI6InB1YmxpYy1hcGkifQ.Ro2mhT9nrsgdcpqfc2M96_JvOaxKf4b1XDd4C9zPXnI'
+  negative_examples:
+  - N8N_API_KEY="${N8N_API_KEY}"
+  - n8n.webhook_key = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhOWM0MDdkNi0xMmZlLTRhYmItOWMwZC1lODkxMzRiMmY2ZTciLCJpc3MiOiJuOG4iLCJqdGkiOiI1Zjk2ODlhYS00MDY5LTRmODEtYWRlZC00NWMzMGFmMDMyZDEiLCJpYXQiOjE3NjQ1MDkzMDMsImF1ZCI6InB1YmxpYy1hcGkifQ.Ro2mhT9nrsgdcpqfc2M96_JvOaxKf4b1XDd4C9zPXnI"
+  - N8N_API_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjbGllbnRfaWQiOiJvdGhlcl9jbGllbnQifQ.truncated"
+  - API_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhOWM0MDdkNi0xMmZlLTRhYmItOWMwZC1lODkxMzRiMmY2ZTciLCJpc3MiOiJuOG4iLCJqdGkiOiI1Zjk2ODlhYS00MDY5LTRmODEtYWRlZC00NWMzMGFmMDMyZDEiLCJpYXQiOjE3NjQ1MDkzMDMsImF1ZCI6InB1YmxpYy1hcGkifQ.Ro2mhT9nrsgdcpqfc2M96_JvOaxKf4b1XDd4C9zPXnI"
+  references:
+  - https://docs.n8n.io/connect/n8n-api/authentication
+  - https://docs.n8n.io/connect/n8n-api/build-and-run/workflows#retrieve-all-workflows
+  - https://docs.n8n.io/connect/n8n-api/authentication#delete-an-api-key
+  - https://github.com/n8n-io/n8n/issues/21054
+  - https://github.com/n8n-io/n8n/issues/31011
+  depends_on_rule:
+  - rule_id: kingfisher.n8n-api-key.api-url
+    variable: API_URL
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        api_url: API_URL
+      expression: |-
+        let configured = trim(components["api_url"]?.secret ?? ""); let quoted = (configured startsWith "\"" && configured endsWith "\"") ||
+          (configured startsWith "'" && configured endsWith "'");
+        let url = quoted && len(configured) >= 2 ? configured[1:len(configured) - 1] : configured; let key = finding.secret; url matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.app\\.n8n\\.cloud(?:/api/v1)?/?$" &&
+          key matches "^eyJ[A-Za-z0-9_-]{16,128}\\.eyJ[A-Za-z0-9_-]{16,1024}\\.[A-Za-z0-9_-]{32,128}$" ? (
+          let claims = fromJSON(string(base64url.decode(split(key, ".")[1])));
+          claims?.iss == "n8n" && (claims?.aud == "public-api" || claims?.aud == ["public-api"]) ? (
+            let host = split(url, "/")[2];
+            let r = http.get("https://" + host +
+              "/api/v1/workflows?limit=1&excludePinnedData=true&name=__kingfisher_validation_probe_92e4c781__",
+              {"X-N8N-API-KEY": key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.data) == "array" && "nextCursor" in keys(r.json) &&
+              type(r.json?.nextCursor) in ["nil", "string"]
+              ? {"result": "valid"}
+              : r.status == 401 && (r.json?.message ?? "") == "Unauthorized"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "n8n Public API key claims required"}
+        ) : {"result": "skipped", "reason": "n8n Cloud URL and Public API key required"}
+- name: n8n API URL
+  id: kingfisher.n8n-api-key.api-url
+  visible: false
+  confidence: medium
+  min_entropy: 0
+  pattern: |
+    (?xm)
+    ^[\t\x20]{0,16}(?:export[\t\x20]{1,8})?
+    N8N_API_URL[\t\x20]{0,16}=[\t\x20]{0,16}([^\r\n]{1,256})\r?$
+  examples:
+  - N8N_API_URL="https://example-tenant.app.n8n.cloud/api/v1"
+  - export N8N_API_URL=http://localhost:5678/api/v1
+  negative_examples:
+  - OTHER_API_URL=https://example-tenant.app.n8n.cloud
+  - N8N_API_URL=
+  references:
+  - https://docs.n8n.io/connect/n8n-api/authentication/
+  - https://github.com/czlonkowski/n8n-mcp/blob/c8e7e467d48a7e98b967796d38ab9ae2a3542658/README.md#L417-L422
+  - https://github.com/czlonkowski/n8n-mcp/blob/c8e7e467d48a7e98b967796d38ab9ae2a3542658/LICENSE
+- name: Nango Environment API Key
+  id: kingfisher.nango-environment-api-key
+  pattern: |
+    (?xi)
+    \b
+    nango
+    (?:.|[\n\r]){0,48}?
+    (?:secret|private|access|api[._-]?key|apikey|token|auth(?:orization)?)
+    (?:.|[\n\r]){0,24}?
+    [^[:xdigit:]-]
+    ([[:xdigit:]]{8}-[[:xdigit:]]{4}-4[[:xdigit:]]{3}-[89abAB][[:xdigit:]]{3}-[[:xdigit:]]{12})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.3
+  pattern_requirements:
+    min_digits: 2
+  examples:
+  - NANGO_SECRET_KEY="a9c407d6-12fe-4abb-9c0d-e89134b2f6e7"
+  - '{"nangoApiKey": "47eeb18a-91b6-4b7c-ac5f-c08a3d1e009c"}'
+  - NANGO_SECRET_KEY_PROD=47eeb18a-91b6-4b7c-ac5f-c08a3d1e009c
+  - os.environ["NANGO_SECRET_KEY_DEV"] = "a9c407d6-12fe-4abb-9c0d-e89134b2f6e7"
+  - 'const nango = new Nango({ secretKey: "a9c407d6-12fe-4abb-9c0d-e89134b2f6e7" });'
+  - 'curl https://api.nango.dev/connections -H "Authorization: Bearer 47eeb18a-91b6-4b7c-ac5f-c08a3d1e009c"'
+  negative_examples:
+  - 47eeb18a-91b6-4b7c-ac5f-c08a3d1e009c
+  - NANGO_CONNECTION_ID="a9c407d6-12fe-4abb-9c0d-e89134b2f6e7"
+  - NANGO_PUBLIC_KEY="a9c407d6-12fe-4abb-9c0d-e89134b2f6e7"
+  - NANGO_SECRET_KEY="47eeb18a-91b6-5b7c-ac5f-c08a3d1e009c"
+  - NANGO_API_KEY="a9c407d6-12fe-4abb-7c0d-e89134b2f6e7"
+  - os.environ["SECRET_KEY"] = "a9c407d6-12fe-4abb-9c0d-e89134b2f6e7"
+  references:
+  - https://nango.dev/docs/reference/backend/http-api/api-keys
+  - https://nango.dev/docs/reference/backend/http-api/connections/list
+  - https://nango.dev/docs/reference/functions/functions-cli#cli-authentication
+  - https://nango.dev/blog/how-to-turn-any-api-into-an-mcp-server-for-agents/
+  depends_on_rule:
+  - rule_id: kingfisher.nango-environment-api-key.api-url
+    variable: NANGO_HOST
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        api_url: NANGO_HOST
+      expression: |-
+        let origin = trim(components["api_url"]?.secret ?? ""); let cloud = "https://api.nango.dev"; let key = finding.secret; origin in [cloud, cloud + "/", "\"" + cloud + "\"", "\"" + cloud + "/\"",
+          "'" + cloud + "'", "'" + cloud + "/'"] &&
+          key matches "(?i)^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$" ? (
+            let r = http.get("https://api.nango.dev/connections?limit=1&connectionId=__kingfisher_validation_probe_5b99a0ec__",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.connections) == "array" && len(r.json.connections) <= 1 &&
+              all(r.json.connections, type(#) == "map" && type(#.connection_id) == "string" &&
+                type(#.provider_config_key) == "string")
+              ? {"result": "valid"}
+              : r.status == 401 && r.json?.error?.code == "unknown_account"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "Nango Cloud API origin and environment key required"}
+- name: Nango API Origin
+  id: kingfisher.nango-environment-api-key.api-url
+  visible: false
+  min_entropy: 0
+  confidence: medium
+  pattern: |
+    (?xm)
+    ^[\t\x20]{0,16}(?:export[\t\x20]{1,8})?
+    NANGO_(?:HOST(?:PORT)?|API_URL)[\t\x20]{0,16}=[\t\x20]{0,16}([^\r\n]{1,256})\r?$
+  examples:
+  - NANGO_HOST=https://api.nango.dev
+  - export NANGO_HOSTPORT="http://localhost:3003"
+  - NANGO_API_URL=https://nango.internal.example
+  negative_examples:
+  - OTHER_API_URL=https://api.nango.dev
+  - NANGO_HOST=
+  references:
+  - https://nango.dev/docs/reference/backend/http-api/connections/list
+  - https://nango.dev/docs/reference/functions/functions-cli#cli-authentication
+- name: Novita AI API Key
+  id: kingfisher.novita-ai-api-key
+  pattern: |
+    (?xi)
+    \b
+    novita
+    (?:.|[\n\r]){0,48}?
+    (?:secret|private|access|api|key|token|auth(?:orization)?|sdk)
+    (?:.|[\n\r]){0,24}?
+    [^A-Za-z0-9_-]
+    (?-i:(sk_[A-Za-z0-9_-]{20,80}))
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_key
+    - your-key
+    - your_api_key
+    - your-api-key
+    - example
+    - placeholder
+  examples:
+  - NOVITA_API_KEY="sk_dQ4rU9BxLyA51PcM43E7fHtnZSV2q6Nk"
+  - '"NOVITA_API_KEY": "sk_Ck8bp6L_K9f12Uq3-FneHG5sA7ZmaQVx"'
+  - const client = new NovitaSDK("sk_Ck8bp6L_K9f12Uq3-FneHG5sA7ZmaQVx");
+  - novita --api-key="sk_dQ4rU9BxLyA51PcM43E7fHtnZSV2q6Nk" account balance
+  - 'curl https://api.novita.ai/openapi/v1/billing/balance/detail -H "Authorization: Bearer sk_dQ4rU9BxLyA51PcM43E7fHtnZSV2q6Nk"'
+  negative_examples:
+  - E2B_API_KEY="sk_dQ4rU9BxLyA51PcM43E7fHtnZSV2q6Nk"
+  - other --api-key="sk_dQ4rU9BxLyA51PcM43E7fHtnZSV2q6Nk" account balance
+  - const client = new OtherSDK("sk_Ck8bp6L_K9f12Uq3-FneHG5sA7ZmaQVx");
+  - NOVITA_API_KEY="sk-dQ4rU9BxLyA51PcM43E7fHtnZSV2q6Nk"
+  - NOVITA_API_KEY="sk_your_key_here"
+  - NOVITA_API_KEY="sk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  references:
+  - https://novita.ai/novi
+  - https://docs.novita.ai/api-reference/basic-authentication
+  - https://docs.novita.ai/api-reference/basic-get-user-balance
+  - https://github.com/novitalabs/novita-cli/blob/cec096ca856147f49f3cc574a60b1270ebf17c60/novita_cli/core/client.py#L30-L45
+  - https://github.com/novitalabs/novita-cli/blob/cec096ca856147f49f3cc574a60b1270ebf17c60/novita_cli/novita_cli.py#L47-L56
+  - https://github.com/novitalabs/javascript-sdk/blob/58c99a25bf36fbd16d97fed59d82cc6ebbb6a51b/src/class.ts#L41-L48
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^sk_[A-Za-z0-9_-]{20,80}$" ? (
+          let r = http.get("https://api.novita.ai/openapi/v1/billing/balance/detail",
+            {"Authorization": "Bearer " + key, "Content-Type": "application/json"});
+          r.status == 200 && type(r.json?.availableBalance) == "string" &&
+            r.json.availableBalance matches "^-?[0-9]+$" && type(r.json?.cashBalance) == "string" &&
+            r.json.cashBalance matches "^-?[0-9]+$" ? {"result": "valid"} :
+            r.status == 401 && r.json?.reason == "UNAUTHORIZED" && r.json?.message == "key not found"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "invalid Novita API key format"}
+- name: OpenCode Console / Go API Key
+  id: kingfisher.opencode-api-key
+  pattern: (?:\A|[^[:alnum:]_-])(oc_sk_[[:xdigit:]]{12}_[[:alnum:]-]{32})(?:\z|[^[:alnum:]_-])
+  confidence: high
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+  examples:
+  - OPENCODE_API_KEY="oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6XdZ9Ua5NeF2Bjq"
+  - 'Authorization: Bearer oc_sk_91bf0ed532dc_U2wj7a5JKcHfVD39ZvL6S4msbxNM8gPE'
+  - OPENCODE_API_KEY="oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6X-Z9Ua5NeF2Bjq"
+  - 'Authorization: Bearer oc_sk_91bf0ed532dc_U2wj7a5JKcHfVD39ZvL6S4msbxNM8gP-'
+  negative_examples:
+  - oc_sk_8fd27a91c43b_...
+  - oc_sk_8fd27a91c43g_k4mR7v1CpH3Qw8TyS6XdZ9Ua5NeF2Bjq
+  - oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6XdZ9Ua5NeF2Bj
+  - oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6XdZ9Ua5NeF2Bjq7
+  - oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6X/Z9Ua5NeF2Bjq
+  - oc_sk_91bf0ed532dc_U2wj7a5JKcHfVD39ZvL6S4msbxNM8gP-x
+  - oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6XdZ9Ua5NeF2Bjq_copy
+  - example-oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6X-Z9Ua5NeF2Bjq
+  references:
+  - https://opencode.ai/docs/console/api/#personal-api-keys
+  - https://opencode.ai/docs/console/api/models/#console-model-list
+  - https://github.com/anomalyco/opencode/blob/4679fea038c4cd972c27a8b50dc8dcdb5e274aa1/packages/core/src/console-access.ts#L5-L22
+  - https://github.com/anomalyco/opencode/blob/4679fea038c4cd972c27a8b50dc8dcdb5e274aa1/services/site/src/docs/content/console/api/index.mdx#L42-L54
+  - https://github.com/anomalyco/opencode/blob/4679fea038c4cd972c27a8b50dc8dcdb5e274aa1/services/site/src/docs/content/console/api/models.mdx#L19-L45
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://opencode.ai/console/api/v1/models",
+          {"Authorization": "Bearer " + finding.secret});
+        r.status == 200 && type(r.json) == "map" &&
+          all(values(r.json), type(#) == "map" && type(#.id) == "string" && type(#.models) == "map")
+          ? {"result": "valid"}
+          : r.status == 401 && r.json?._tag == "Unauthorized"
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Prime Intellect API Key
+  id: kingfisher.prime-intellect-api-key
+  confidence: medium
+  pattern: |
+    (?xi)
+    \b
+    (?:
+      prime[._-]?intellect (?:.|[\n\r]){0,48}?
+      (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+      | prime[._-]?(?:api[._-]?key|auth[._-]?token|secret[._-]?key|access[._-]?token)
+    )
+    (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+    ["'\x60]? \]? [\t\x20]{0,16}
+    (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+    ["'\x60]?
+    (?-i:([A-Za-z0-9._~-]{24,512}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - replace-with
+    - replace_with
+    - your-api-key
+    - your_api_key
+  examples:
+  - PRIME_API_KEY="X82Qe4M6TB3R1nbzeKC7Awv5PtFjcqHm"
+  - 'primeIntellect: { apiKey: "X82Qe4M6TB3R1nbzeKC7Awv5PtFjcqHm" }'
+  - 'curl https://api.primeintellect.ai/api/v1/user/whoami -H "Authorization: Bearer X82Qe4M6TB3R1nbzeKC7Awv5PtFjcqHm"'
+  negative_examples:
+  - API_KEY="X82Qe4M6TB3R1nbzeKC7Awv5PtFjcqHm"
+  - PRIME_API_KEY="replace-with-your-prime-key"
+  - PRIME_API_KEY="${PRIME_API_KEY}"
+  - prime_access_url = "https://api.primeintellect.ai/api/v1/user/whoami"
+  references:
+  - https://github.com/PrimeIntellect-ai/prime-cli/blob/53dbfbe4fb21b2c3f49a8d3d0be4025fe91220ee/README.md#L103-L111
+  - https://docs.primeintellect.ai/api-reference/api-keys
+  - https://docs.primeintellect.ai/api-reference/user/get-whoami
+  - https://github.com/PrimeIntellect-ai/prime-cli/blob/53dbfbe4fb21b2c3f49a8d3d0be4025fe91220ee/packages/prime/src/prime_cli/commands/whoami.py#L56-L73
+  - https://github.com/PrimeIntellect-ai/prime-cli/blob/53dbfbe4fb21b2c3f49a8d3d0be4025fe91220ee/packages/prime/src/prime_cli/core/client.py#L85-L110
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^[A-Za-z0-9._~-]{24,512}={0,2}$" ? (
+          let r = http.get("https://api.primeintellect.ai/api/v1/user/whoami",
+            {"Authorization": "Bearer " + key, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.data?.id) == "string" && len(r.json.data.id) > 0
+            ? {"result": "valid"} : r.status == 401 && r.json?.detail == "Invalid token"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "invalid Prime Intellect API key format"}
+- name: Prime Intellect CLI Config API Key
+  id: kingfisher.prime-intellect-api-key.cli-config
+  confidence: medium
+  path: (?:^|[/\\])\.prime[/\\]config\.json$
+  pattern: |
+    (?x)
+    "api_key" [\t\x20]{0,16} : [\t\x20]{0,16}
+    "([A-Za-z0-9._~-]{24,512}={0,2})"
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - replace-with
+    - replace_with
+    - your-api-key
+    - your_api_key
+    - example
+    - placeholder
+  examples:
+  - '{"api_key":"X82Qe4M6TB3R1nbzeKC7Awv5PtFjcqHm","team_id":"fictional"}'
+  negative_examples:
+  - '{"other_api_key":"X82Qe4M6TB3R1nbzeKC7Awv5PtFjcqHm"}'
+  - '{"api_key":"replace-with-your-prime-key"}'
+  references:
+  - https://github.com/PrimeIntellect-ai/prime-cli/blob/53dbfbe4fb21b2c3f49a8d3d0be4025fe91220ee/packages/prime/src/prime_cli/core/config.py#L45-L50
+  - https://github.com/PrimeIntellect-ai/prime-cli/blob/53dbfbe4fb21b2c3f49a8d3d0be4025fe91220ee/packages/prime/src/prime_cli/core/config.py#L101-L109
+- name: Qdrant Cloud Management Key
+  id: kingfisher.qdrant-cloud-management-key
+  pattern: |-
+    (?xi)
+    (?:
+      \b qdrant (?:.|[\n\r]){0,48}? (?:cloud|management|account)
+      (?:.|[\n\r]){0,32}? (?:secret|private|access|api|key|token|auth(?:orization)?)
+      | api\.cloud\.qdrant\.io (?:.|[\n\r]){0,48}? (?:authorization|apikey|token)
+    )
+    (?:.|[\n\r]){0,24}?
+    [^[:xdigit:]-]
+    (
+      [0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}
+      \| [A-Za-z0-9_-]{54}
+    ) (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+  examples:
+  - QDRANT_CLOUD_API_KEY="a8c51f93-4dc3-454f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"
+  - qdrant.cloud_management_key = "a8c51f93-4dc3-454f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"
+  - 'curl https://api.cloud.qdrant.io/api/account/v1/accounts -H "Authorization: apikey a8c51f93-4dc3-454f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"'
+  negative_examples:
+  - OTHER_API_KEY="a8c51f93-4dc3-454f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"
+  - QDRANT_CLOUD_API_KEY="your_api_key_here"
+  - qdrant.api_key = "a8c51f93-4dc3-454f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"
+  - QDRANT_CLOUD_API_KEY="a8c51f93-4dc3-354f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"
+  - QDRANT_CLOUD_API_KEY="a8c51f93-4dc3-454f-6680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"
+  - QDRANT_CLOUD_API_KEY="a8c51f93-4dc3-454f-a680-e1df4011ac92|Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5AX"
+  - QDRANT_CLOUD_API_KEY="a8c51f93-4dc3-454f-a680-e1df4011ac92.Q4fY8jcre2hVJX3K_-9Fp7zaWLuTq08DnEis1mbAvHSgZOyCKkIN5A"
+  references:
+  - https://qdrant.tech/documentation/cloud-automation/cloud-api/
+  - https://qdrant.tech/documentation/cloud-automation/
+  - https://qdrant.tech/documentation/cloud-rbac/permission-reference/
+  - https://github.com/qdrant/qdrant-cloud-public-api/blob/455c00289dddcee2ccc97c3f8f9397b080e1202b/proto/qdrant/cloud/account/v1/account.proto#L24-L42
+  - https://github.com/qdrant/qcloud-cli/blob/f48f3ab71d35b72f8f98301ed9d73454512a238b/internal/qcloudapi/client.go#L78-L89
+  - https://github.com/qdrant/qcloud-cli/blob/f48f3ab71d35b72f8f98301ed9d73454512a238b/README.md#L166-L173
+  depends_on_rule:
+  - rule_id: kingfisher.qdrant-cloud-management-key.endpoint
+    variable: QDRANT_CLOUD_ENDPOINT
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        endpoint: QDRANT_CLOUD_ENDPOINT
+      expression: |-
+        let assignment = trim(components["endpoint"]?.secret ?? "grpc.cloud.qdrant.io:443"); let input = trim(trimPrefix(trim(trimPrefix(assignment, "QDRANT_CLOUD_ENDPOINT")), "=")); let endpoint = lower(trimSuffix(
+          input startsWith "\"" && input endsWith "\"" ? trimPrefix(trimSuffix(input, "\""), "\"") :
+          input startsWith "'" && input endsWith "'" ? trimPrefix(trimSuffix(input, "'"), "'") : input, "/"));
+        !(endpoint in ["grpc.cloud.qdrant.io:443", "https://api.cloud.qdrant.io", "https://api.cloud.qdrant.io:443"])
+          ? {"result": "skipped", "reason": "Qdrant Cloud Management API origin required"} : (
+            let r = http.get("https://api.cloud.qdrant.io/api/account/v1/accounts",
+              {"Authorization": "apikey " + finding.secret, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.items) == "array" && len(r.json.items) > 0 &&
+              all(r.json.items, type(#) == "map" && type(#?.id) == "string" && #.id != "")
+              ? {"result": "valid"}
+              : r.status == 401 && r.json?.code == 401 &&
+                  (r.json?.message == "PAK not found" || (r.json?.message ?? "") startsWith "invalid JWT format:")
+                ? {"result": "invalid"} : validate.unknown(r)
+          )
+- name: Qdrant Cloud Management API Endpoint
+  id: kingfisher.qdrant-cloud-management-key.endpoint
+  visible: false
+  confidence: medium
+  min_entropy: 0
+  pattern: |
+    (?xm)
+    ^ [\t\x20]* (?:export[\t\x20]+)? (QDRANT_CLOUD_ENDPOINT [\t\x20]* = [^\r\n]*) \r? $
+  examples:
+  - QDRANT_CLOUD_ENDPOINT=grpc.cloud.qdrant.io:443
+  - QDRANT_CLOUD_ENDPOINT=https://control.internal.example
+  - QDRANT_CLOUD_ENDPOINT=
+  negative_examples:
+  - QDRANT_URL=https://cluster-example.eu-central.aws.cloud.qdrant.io:6333
+  references:
+  - https://github.com/qdrant/qcloud-cli/blob/f48f3ab71d35b72f8f98301ed9d73454512a238b/README.md#L166-L173
+- name: Qdrant Database API Key
+  id: kingfisher.qdrant-database-api-key
+  pattern: |-
+    (?xi)
+    (?:
+      \b qdrant (?:[._-]?(?:client|db|database|cluster))?
+      (?:
+        [._-]?(?:api[._-]?key|apikey|token|secret)
+        | [\t\x20]{0,4} [({\[:,.] [^\r\n]{0,64}? \b (?:api[._-]?key|apikey|token|secret)
+      )
+      | \.cloud\.qdrant\.io (?::(?:443|6333))? (?:.|[\n\r]){0,48}? (?:api-key|authorization)
+    )
+    ["'\x60]? \]? [\t\x20]{0,16}
+    (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+    ["'\x60]?
+    (?-i:([A-Za-z0-9._~-]{24,1536}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_api_key
+    - your-api-key
+    - replace_with
+    - replace-with
+  examples:
+  - QDRANT_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - os.environ["QDRANT_API_KEY"] = "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - QdrantClient(url="https://cluster.cloud.qdrant.io:6333", api_key="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc")
+  - 'curl https://cluster.cloud.qdrant.io:6333/collections -H "api-key: zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+  negative_examples:
+  - OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - QDRANT_API_KEY="your_api_key_here"
+  - qdrant.cloud_api_key = "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  references:
+  - https://qdrant.tech/documentation/cloud/authentication/
+  - https://qdrant.tech/documentation/cloud/cluster-access/
+  - https://api.qdrant.tech/api-reference/collections/get-collections
+  - https://github.com/qdrant/qdrant-client/blob/1b5bb8589e5a8c124bcf80164736c7c92370c871/qdrant_client/qdrant_remote.py#L157-L177
+  - https://github.com/qdrant/qdrant/blob/23065a0bf6857c3e5da45f6c8939cc746cc0580e/src/common/auth/mod.rs#L142-L149
+  - https://github.com/qdrant/qdrant/blob/23065a0bf6857c3e5da45f6c8939cc746cc0580e/src/actix/auth.rs#L160-L167
+  depends_on_rule:
+  - rule_id: kingfisher.qdrant-database-api-key.url
+    variable: QDRANT_URL
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        url: QDRANT_URL
+      expression: |-
+        let assignment = trim(components["url"]?.secret ?? ""); let input = trim(trimPrefix(trim(trimPrefix(assignment, "QDRANT_URL")), "=")); let origin = lower(trimSuffix(
+          input startsWith "\"" && input endsWith "\"" ? trimPrefix(trimSuffix(input, "\""), "\"") :
+          input startsWith "'" && input endsWith "'" ? trimPrefix(trimSuffix(input, "'"), "'") : input, "/"));
+        !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:[.][a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.](?:aws|azure|gcp))?[.]cloud[.]qdrant[.]io(?::(?:443|6333))?$")
+          ? {"result": "skipped", "reason": "Qdrant Managed Cloud HTTPS cluster origin required"} : (
+            let url = origin + "/collections";
+            let anon = http.get(url, {"Accept": "application/json"});
+            anon.status != 401 || trim(anon.body) != "Must provide an API key or an Authorization bearer token"
+              ? validate.unknown(anon) : (
+                let r = http.get(url, {"api-key": finding.secret, "Accept": "application/json"});
+                r.status == 200 && r.json?.status == "ok" && type(r.json?.result?.collections) == "array" &&
+                  all(r.json.result.collections, type(#) == "map" && type(#?.name) == "string")
+                  ? {"result": "valid"}
+                  : (r.status == 401 && trim(r.body) == "Invalid API key or JWT") ||
+                      (r.status == 403 && trim(r.body) in ["ExpiredSignature", "InvalidSignature"])
+                    ? {"result": "invalid"} : validate.unknown(r)
+              )
+          )
+- name: Qdrant Database URL
+  id: kingfisher.qdrant-database-api-key.url
+  visible: false
+  confidence: medium
+  min_entropy: 0
+  pattern: |
+    (?xm)
+    ^ [\t\x20]* (?:export[\t\x20]+)? (QDRANT_URL [\t\x20]* = [^\r\n]*) \r? $
+  examples:
+  - QDRANT_URL=https://cluster-example.eu-central.aws.cloud.qdrant.io:6333
+  - export QDRANT_URL="http://localhost:6333"
+  - QDRANT_URL=
+  negative_examples:
+  - OTHER_URL=https://cluster-example.eu-central.aws.cloud.qdrant.io:6333
+  references:
+  - https://qdrant.tech/course/essentials/day-0/qdrant-cloud/
+- name: Railway Legacy Account or Workspace API Token
+  id: kingfisher.railway-api-token
+  pattern: |-
+    (?xi)
+    \b railway (?:.|[\n\r]){0,24}? (?: api | account | workspace | personal | team )
+    [._\x20-]? (?: token | key | secret )
+    ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+    (?-i:([A-Za-z0-9._~-]{24,128}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - rlwy_acct_
+    - rlwy_wksp_
+    - your_api_key
+    - your-api-key
+    - your_token
+    - your-token
+    - example
+    - placeholder
+  examples:
+  - RAILWAY_API_TOKEN="86bf47e2-8a6c-4538-b50a-5839deeda727"
+  - railway.api_token = "86bf47e2-8a6c-4538-b50a-5839deeda727"
+  - |-
+    railway:
+      account_token: "86bf47e2-8a6c-4538-b50a-5839deeda727"
+  negative_examples:
+  - OTHER_API_KEY="86bf47e2-8a6c-4538-b50a-5839deeda727"
+  - RAILWAY_API_TOKEN="your_api_key_here"
+  - RAILWAY_API_TOKEN="rlwy_acct_K9mN2pQ7rS4tV8wX1yZ3aB6cD0eF5gH2jK8mN4pQ"
+  - railway.project_token = "86bf47e2-8a6c-4538-b50a-5839deeda727"
+  references:
+  - https://docs.railway.com/integrations/api
+  - https://docs.railway.com/integrations/api/api-cookbook
+  - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/LICENSE
+  - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/src/client.rs#L39-L46
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.post("https://backboard.railway.com/graphql/v2",
+          {"Authorization": "Bearer " + finding.secret, "Content-Type": "application/json"},
+          toJSON({"query": "query { apiToken { workspaces { id } } }"}));
+        r.status == 200 && type(r.json?.data?.apiToken?.workspaces) == "array"
+          ? {"result": "valid"}
+          : r.status == 200 && r.json?.data == nil && type(r.json?.errors) == "array" &&
+              any(r.json.errors, #?.message == "Not Authorized")
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Railway Account or Workspace API Token
+  id: kingfisher.railway-api-token.prefixed
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (rlwy_(?:acct|wksp)_[A-Za-z0-9]{32,64})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: high
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - example
+    - placeholder
+  examples:
+  - RAILWAY_API_TOKEN="rlwy_acct_K9mN2pQ7rS4tV8wX1yZ3aB6cD0eF5gH2jK8mN4pQ"
+  - 'Authorization: Bearer rlwy_wksp_P3qR6sT9uV2wX5yZ8aB1cD4eF7gH0jK3mN6pQ9rS'
+  negative_examples:
+  - RAILWAY_API_TOKEN="rlwy_acct_short"
+  - RAILWAY_API_TOKEN="rlwy_acct_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  - example_rlwy_acct_K9mN2pQ7rS4tV8wX1yZ3aB6cD0eF5gH2jK8mN4pQ
+  - prefix-rlwy_acct_K9mN2pQ7rS4tV8wX1yZ3aB6cD0eF5gH2jK8mN4pQ
+  - rlwy_wksp_P3qR6sT9uV2wX5yZ8aB1cD4eF7gH0jK3mN6pQ9rS_suffix
+  references:
+  - https://docs.railway.com/integrations/api
+  - https://docs.railway.com/integrations/api/api-cookbook
+  - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/LICENSE
+  - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/src/client.rs#L39-L46
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.post("https://backboard.railway.com/graphql/v2",
+          {"Authorization": "Bearer " + finding.secret, "Content-Type": "application/json"},
+          toJSON({"query": "query { apiToken { workspaces { id } } }"}));
+        r.status == 200 && type(r.json?.data?.apiToken?.workspaces) == "array"
+          ? {"result": "valid"}
+          : r.status == 200 && r.json?.data == nil && type(r.json?.errors) == "array" &&
+              any(r.json.errors, #?.message == "Not Authorized")
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Railway Project Token
+  id: kingfisher.railway-project-token
+  pattern: |-
+    (?xi)
+    \b railway
+    (?:
+      (?:.|[\n\r]){0,24}? project (?:.|[\n\r]){0,16}? (?: token | key | secret )
+      | [._-]? (?: access[._-]? )? (?: token | secret )
+    )
+    ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+    (?-i:([A-Za-z0-9._~-]{24,128}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - rlwy_acct_
+    - rlwy_wksp_
+    - your_api_key
+    - your-api-key
+    - your_token
+    - your-token
+    - example
+    - placeholder
+  examples:
+  - RAILWAY_TOKEN="86bf47e2-8a6c-4538-b50a-5839deeda727"
+  - os.environ["RAILWAY_PROJECT_TOKEN"] = "86bf47e2-8a6c-4538-b50a-5839deeda727"
+  - |-
+    railway:
+      project_token: "86bf47e2-8a6c-4538-b50a-5839deeda727"
+  negative_examples:
+  - OTHER_API_KEY="86bf47e2-8a6c-4538-b50a-5839deeda727"
+  - RAILWAY_TOKEN="your_api_key_here"
+  - RAILWAY_TOKEN="rlwy_wksp_P3qR6sT9uV2wX5yZ8aB1cD4eF7gH0jK3mN6pQ9rS"
+  - railway.api_token = "86bf47e2-8a6c-4538-b50a-5839deeda727"
+  references:
+  - https://docs.railway.com/integrations/api
+  - https://docs.railway.com/integrations/api/api-cookbook
+  - https://docs.railway.com/cli/login
+  - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/LICENSE
+  - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/src/client.rs#L35-L46
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.post("https://backboard.railway.com/graphql/v2",
+          {"Project-Access-Token": finding.secret, "Content-Type": "application/json"},
+          toJSON({"query": "query { projectToken { projectId environmentId } }"}));
+        r.status == 200 && type(r.json?.data?.projectToken?.projectId) == "string" && r.json.data.projectToken.projectId != ""
+          ? {"result": "valid", "analysis": {"project_id": r.json.data.projectToken.projectId,
+               "environment_id": r.json.data.projectToken.environmentId}}
+          : validate.unknown(r)
+      analyze: |-
+        {"identity": {"id": validation.analysis.project_id},
+          "metadata": {"environment_id": validation.analysis.environment_id},
+          "capabilities": analysis.capabilities({"read": true})}
+- name: Runway API Key
+  id: kingfisher.runway-api-key
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (key_[0-9a-f]{128})
+    (?:[^A-Za-z0-9_-]|\z)
+  min_entropy: 3.4
+  confidence: high
+  pattern_requirements:
+    min_digits: 2
+  examples:
+  - RUNWAYML_API_SECRET=key_f3e3893749f2da59142327b8f447bbd1be6173d230567d088a5887a69b8e85189af79b636941f9584681842386b4f2ab67c4d720a03a88c89dd9365bf1c2a990
+  negative_examples:
+  - RUNWAYML_API_SECRET=your_api_key_here
+  - key_f3e3893749f2da59142327b8f447bbd1be6173d230567d088a5887a69b8e85189af79b636941f9584681842386b4f2ab67c4d720a03a88c89dd9365bf1c2a99
+  - key_f3e3893749f2da59142327b8f447bbd1be6173d230567d088a5887a69b8e85189af79b636941f9584681842386b4f2ab67c4d720a03a88c89dd9365bf1c2a990a
+  - prefix-key_f3e3893749f2da59142327b8f447bbd1be6173d230567d088a5887a69b8e85189af79b636941f9584681842386b4f2ab67c4d720a03a88c89dd9365bf1c2a990
+  - key_f3e3893749f2da59142327b8f447bbd1be6173d230567d088a5887a69b8e85189af79b636941f9584681842386b4f2ab67c4d720a03a88c89dd9365bf1c2a990-suffix
+  references:
+  - https://docs.dev.runwayml.com/errors/troubleshooting/#youre-receiving-a-401-unauthorized-response
+  - https://docs.dev.runwayml.com/api/
+  - https://github.com/runwayml/sdk-python/blob/aa4befe9d2e0106719b0b0d9fd8f03152584d437/src/runwayml/resources/organization/organization.py#L60-L80
+  - https://github.com/runwayml/sdk-python/blob/aa4befe9d2e0106719b0b0d9fd8f03152584d437/src/runwayml/_client.py#L393-L406
+  validation:
+    type: Http
+    content:
+      request:
+        method: GET
+        url: https://api.dev.runwayml.com/v1/organization
+        headers:
+          Authorization: Bearer {{ TOKEN }}
+          X-Runway-Version: 2024-11-06
+        response_matcher:
+        - type: StatusMatch
+          status:
+          - 200
+        - type: HeaderMatch
+          header: content-type
+          expected:
+          - application/json
+        - type: JsonValid
+        - type: WordMatch
+          words:
+          - '"tier"'
+          - '"creditBalance"'
+          match_all_words: true
+- name: Tinybird API Token
+  id: kingfisher.tinybird-api-token
+  pattern: |-
+    (?xi)
+    \b
+    (?:
+      tinybird (?:.|[\n\r]){0,64}?
+      (?:branch[._-]?)?(?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+      | tb[._-]?(?:branch[._-]?|api[._-]?)?token
+    )
+    (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+    ["'\x60]? \]? [\t\x20]{0,16}
+    (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+    ["'\x60]?
+    (?-i:(
+      (?:e30|eyJ[A-Za-z0-9_-]{4,240})\.[A-Za-z0-9_-]{24,2048}\.[A-Za-z0-9_-]{43}
+      | [A-Za-z0-9._~-]{24,256}={0,2}
+    )) (?: [\s"'\x60,;)\]}] | \z )
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_api_key
+    - your-api-key
+    - your_token
+    - your-token
+    - replace_with
+    - replace-with
+  examples:
+  - TB_TOKEN="p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - process.env["TINYBIRD_BRANCH_TOKEN"] = "p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc";
+  - 'const client = new Tinybird({ token: "p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" });'
+  - |-
+    const client = new TinybirdClient({
+      baseUrl: "https://api.tinybird.co",
+      token: "p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc",
+    });
+  - 'curl https://api.tinybird.co/v0/tokens -H "Authorization: Bearer p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+  - TINYBIRD_TOKEN="e30.eyJ3b3Jrc3BhY2VfaWQiOiI2ZjNkYjcwZC05OTUxLTRhODAtOWFhYy1kZWFkYmVlZjAwMDAiLCJuYW1lIjoic3ludGhldGljLXRpbnliaXJkLWZpeHR1cmUiLCJleHAiOjE3MDAwMDAwMDAsInNjb3BlcyI6W3sidHlwZSI6IlBJUEVTOlJFQUQiLCJyZXNvdXJjZSI6ImRhaWx5X3JlcXVlc3RzIiwiZml4ZWRfcGFyYW1zIjp7Im9yZ19pZCI6InNhbXBsZSIsInJlZ2lvbiI6InRlc3QiLCJ3b3Jrc3BhY2UiOiJmaXh0dXJlIn19LHsidHlwZSI6IkRBVEFTT1VSQ0VTOlJFQUQiLCJyZXNvdXJjZSI6IndlZWtseV91c2FnZSIsImZpbHRlciI6Im9yZ2FuaXphdGlvbl9pZCA9IHNhbXBsZSJ9XX0.lu8Eg5kRHQzK9Ztc4Zj0o_og-YaOnr5j2EQuErtdRlc"
+  negative_examples:
+  - OTHER_API_KEY="p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - 'const client = new OtherClient({ token: "p.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" });'
+  - TB_TOKEN="your_api_key_here"
+  references:
+  - https://www.tinybird.co/docs/forward/core-concepts/tokens
+  - https://www.tinybird.co/docs/forward/core-concepts/jwt#jwt-algorithm
+  - https://www.tinybird.co/docs/api-reference/token-api
+  - https://www.tinybird.co/docs/forward/query-data/sql-api
+  - https://www.tinybird.co/docs/forward/quickstarts/typescript-sdk
+  - https://github.com/tinybirdco/tinybird-sdk-typescript/blob/b1a12c05a13ad9c9b00c8352ae8dfa8bce80aad6/src/client/base.ts#L40-L47
+  - https://github.com/tinybirdco/tinybird-sdk-typescript/blob/b1a12c05a13ad9c9b00c8352ae8dfa8bce80aad6/src/client/preview.ts#L147-L171
+  - https://github.com/tinybirdco/tinybird-sdk-typescript/blob/b1a12c05a13ad9c9b00c8352ae8dfa8bce80aad6/src/client/preview.ts#L179-L188
+- name: Trigger.dev API URL
+  id: kingfisher.triggerdev-api-url
+  visible: false
+  confidence: medium
+  min_entropy: 0
+  pattern: |
+    (?xm)
+    ^ [\t\x20]{0,16} (?:export[\t\x20]{1,8})?
+    TRIGGER_API_URL [\t\x20]{0,16} = [\t\x20]{0,16} ([^\r\n]{1,256}) \r? $
+  examples:
+  - TRIGGER_API_URL=https://api.trigger.dev
+  - export TRIGGER_API_URL="https://trigger.internal.example"
+  negative_examples:
+  - OTHER_API_URL=https://api.trigger.dev
+  - TRIGGER_API_URL=
+  references:
+  - https://trigger.dev/docs/manual-setup#self-hosted-instances
+  - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/docs/manual-setup.mdx#L68-L75
+- name: Trigger.dev Environment Secret Key
+  id: kingfisher.triggerdev-environment-secret
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (tr_(?:prod|dev|stg|prev(?:iew)?)_(?:sk_)?[A-Za-z0-9]{20,64})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 1
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - your_key
+    - your-key
+    - example
+    - placeholder
+  examples:
+  - tr_prod_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  - TRIGGER_SECRET_KEY="tr_preview_sk_qg8LuJB9fM2YCz76dESv3HwT5pKA"
+  negative_examples:
+  - example_tr_prod_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  - prefix-tr_prod_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  - tr_prod_short
+  - tr_prod_checkout_error_banner_v2_message
+  - tr_pub_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  - tr_pat_zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc
+  - tr_previewing_sk_qg8LuJB9fM2YCz76dESv3HwT5pKA
+  references:
+  - https://trigger.dev/docs/apikeys#preview-and-development-branches
+  - https://trigger.dev/docs/management/runs/list
+  - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/apps/webapp/app/routes/api.v1.runs.ts#L13-L50
+  - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/apps/webapp/app/services/apiAuth.server.ts#L588-L597
+  - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/LICENSE
+  depends_on_rule:
+  - rule_id: kingfisher.triggerdev-api-url
+    variable: API_URL
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        api_url: API_URL
+      expression: |-
+        let origin = trim(components["api_url"]?.secret ?? ""); let cloud = "https://api.trigger.dev"; let key = finding.secret; origin in [cloud, cloud + "/", "\"" + cloud + "\"", "\"" + cloud + "/\"",
+          "'" + cloud + "'", "'" + cloud + "/'"] && key matches "^tr_(prod|dev|stg|prev(iew)?)_(sk_)?[A-Za-z0-9]{20,64}$" ? (
+          let r = http.get("https://api.trigger.dev/api/v1/runs?page%5Bsize%5D=1",
+            {"Authorization": "Bearer " + key, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.data) == "array" && type(r.json?.pagination) == "map"
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.error == "Invalid API key" ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "Trigger.dev Cloud API URL and environment key required"}
+- name: Trigger.dev Personal Access Token
+  id: kingfisher.triggerdev-personal-access-token
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (tr_pat_[0-9a-z]{40})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: high
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - placeholder
+    - example
+  examples:
+  - TRIGGER_ACCESS_TOKEN=tr_pat_4k9m2p7r5t8w3x6y1z9a4b8c2d5e7f3g6h9j2k4m
+  negative_examples:
+  - TRIGGER_ACCESS_TOKEN=tr_pat_placeholder
+  - TRIGGER_ACCESS_TOKEN=tr_prod_fhZ85bX3a9QnHJmT3djG0WR5cDwU1vs2
+  - prefix-tr_pat_4k9m2p7r5t8w3x6y1z9a4b8c2d5e7f3g6h9j2k4m
+  - tr_pat_snake_case_identifier_with_underscores_12
+  references:
+  - https://trigger.dev/changelog/preview-branches
+  - https://trigger.dev/docs/apikeys
+  - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/packages/cli-v3/src/apiClient.ts#L246-L265
+  - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/apps/webapp/app/routes/api.v2.whoami.ts#L11-L70
+  - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/LICENSE
+  - https://github.com/triggerdotdev/trigger.dev/blob/5f330eee82239b9f7adc909abafd3280e0a25aec/packages/cli-v3/LICENSE
+  depends_on_rule:
+  - rule_id: kingfisher.triggerdev-api-url
+    variable: API_URL
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        api_url: API_URL
+      expression: |-
+        let origin = trim(components["api_url"]?.secret ?? ""); let cloud = "https://api.trigger.dev"; let key = finding.secret; origin in [cloud, cloud + "/", "\"" + cloud + "\"", "\"" + cloud + "/\"",
+          "'" + cloud + "'", "'" + cloud + "/'"] && key matches "^tr_pat_[0-9a-z]{40}$" ? (
+          let r = http.get("https://api.trigger.dev/api/v2/whoami",
+            {"Authorization": "Bearer " + key, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.userId) == "string" && r.json.userId != "" &&
+            type(r.json?.email) == "string" && r.json.email != "" &&
+            r.json?.dashboardUrl in ["https://cloud.trigger.dev", "https://cloud.trigger.dev/"]
+            ? {"result": "valid"} : r.status == 401 && r.json?.error == "Invalid or Missing Access Token"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "Trigger.dev Cloud API URL and personal access token required"}
+- name: Turso Database Authorization Token
+  id: kingfisher.turso-database-token
+  pattern: |-
+    (?xi)
+    (?:
+      \b turso (?:.|[\n\r]){0,48}? (?:auth|db|database)[._-]?(?:token|key|secret)
+      | \.turso\.io (?:.|[\n\r]){0,48}? (?:auth(?:orization)?|bearer|token)
+    )
+    (?:.|[\n\r]){0,24}?
+    [^A-Za-z0-9_.-]
+    (?-i:(eyJ[A-Za-z0-9_-]{8,240}\.[A-Za-z0-9_-]{8,1200}\.[A-Za-z0-9_-]{20,600}))
+    (?:[^A-Za-z0-9_.-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  examples:
+  - TURSO_AUTH_TOKEN="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - process.env["TURSO_AUTH_TOKEN"] = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc`;
+  - 'createClient({ url: "libsql://example-db-org.turso.io", authToken: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" })'
+  negative_examples:
+  - OTHER_API_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - process.env["TURSO_API_TOKEN"] = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc`;
+  - TURSO_AUTH_TOKEN="your_api_key_here"
+  references:
+  - https://docs.turso.tech/sdk/authentication
+  - https://docs.turso.tech/api-reference/databases/create-token
+  - https://docs.turso.tech/sdk/http/quickstart
+  - https://github.com/tursodatabase/turso/blob/3274d1e64e4a145f8b8d1badfdcbc946a6d365ec/serverless/PROTOCOL.md#L192-L229
+  - https://github.com/tursodatabase/turso/blob/3274d1e64e4a145f8b8d1badfdcbc946a6d365ec/bindings/dotnet/src/Turso.Data/TursoRemoteClient.cs#L133-L149
+  - https://github.com/tursodatabase/turso/blob/3274d1e64e4a145f8b8d1badfdcbc946a6d365ec/bindings/dotnet/src/Turso.Data/TursoRemoteClient.cs#L380-L395
+  depends_on_rule:
+  - rule_id: kingfisher.turso-database-token.url
+    variable: TURSO_DATABASE_URL
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        database_url: TURSO_DATABASE_URL
+      expression: |-
+        let assignment = trim(components["database_url"]?.secret ?? ""); let input = trim(trimPrefix(trim(trimPrefix(assignment, "TURSO_DATABASE_URL")), "=")); let value = lower(trimSuffix(
+          input startsWith "\"" && input endsWith "\"" ? trimPrefix(trimSuffix(input, "\""), "\"") :
+          input startsWith "'" && input endsWith "'" ? trimPrefix(trimSuffix(input, "'"), "'") : input, "/"));
+        let origin = value startsWith "libsql://" ? "https://" + trimPrefix(value, "libsql://") :
+          value startsWith "turso://" ? "https://" + trimPrefix(value, "turso://") : value;
+        !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.]turso[.]io$" && origin contains "-")
+          ? {"result": "skipped", "reason": "Turso Cloud database origin required"} : (
+            let url = origin + "/v2/pipeline";
+            let payload = toJSON({"baton": nil, "requests": [
+              {"type": "execute", "stmt": {"sql": "SELECT 1"}}, {"type": "close"}]});
+            let anon = http.post(url, {"Accept": "application/json", "Content-Type": "application/json"}, payload);
+            anon.status != 401 ? validate.unknown(anon) : (
+              let r = http.post(url, {"Authorization": "Bearer " + finding.secret,
+                "Accept": "application/json", "Content-Type": "application/json"}, payload);
+              let results = r.json?.results;
+              r.status == 200 && "baton" in r.json && r.json.baton == nil &&
+                type(results) == "array" && len(results) == 2 &&
+                results[0]?.type == "ok" && results[0]?.response?.type == "execute" &&
+                results[0]?.response?.result?.rows == [[{"type": "integer", "value": "1"}]] &&
+                results[0]?.response?.result?.affected_row_count == 0 &&
+                results[1]?.type == "ok" && results[1]?.response?.type == "close"
+                ? {"result": "valid"}
+                : r.status == 401 ? {"result": "invalid"} : validate.unknown(r)
+            )
+          )
+- name: Turso Database URL
+  id: kingfisher.turso-database-token.url
+  visible: false
+  confidence: medium
+  min_entropy: 0
+  pattern: |
+    (?xm)
+    ^ [\t\x20]* (?:export[\t\x20]+)? (TURSO_DATABASE_URL [\t\x20]* = [^\r\n]*) \r? $
+  examples:
+  - TURSO_DATABASE_URL=libsql://example-db-org.turso.io
+  - export TURSO_DATABASE_URL="turso://example-db-org.turso.io"
+  - TURSO_DATABASE_URL=http://localhost:8080
+  - TURSO_DATABASE_URL=
+  negative_examples:
+  - OTHER_URL=https://example-db-org.turso.io
+  references:
+  - https://docs.turso.tech/sdk/ts/quickstart
+  - https://github.com/tursodatabase/turso/blob/3274d1e64e4a145f8b8d1badfdcbc946a6d365ec/serverless/javascript/examples/remote/index.mjs#L1-L6
+- name: Turso Platform API Token
+  id: kingfisher.turso-platform-api-token
+  pattern: |-
+    (?xi)
+    (?:
+      \b turso (?:.|[\n\r]){0,48}? (?:platform|api)[._-]?(?:token|key|secret)
+      | api\.turso\.tech (?:.|[\n\r]){0,48}? (?:authorization|bearer|token)
+    )
+    (?:.|[\n\r]){0,24}?
+    [^A-Za-z0-9_.-]
+    (?-i:(eyJ[A-Za-z0-9_-]{8,240}\.[A-Za-z0-9_-]{8,1200}\.[A-Za-z0-9_-]{20,600}))
+    (?:[^A-Za-z0-9_.-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  examples:
+  - TURSO_API_TOKEN="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - process.env["TURSO_API_TOKEN"] = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc`;
+  - 'turso: { platformToken: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" }'
+  - 'curl https://api.turso.tech/v1/organizations -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+  negative_examples:
+  - OTHER_API_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - process.env["TURSO_AUTH_TOKEN"] = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMtZml4dHVyZSIsImV4cCI6MTcwMDAwMDAwMH0.zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc`;
+  - TURSO_API_TOKEN="your_api_key_here"
+  references:
+  - https://docs.turso.tech/api-reference/authentication
+  - https://docs.turso.tech/api-reference/organizations/list
+  - https://docs.turso.tech/api-reference/tokens/list
+  - https://docs.turso.tech/api-reference/tokens/revoke
+  - https://github.com/tursodatabase/turso-api-client-ts/blob/8059c68a0e7bce34b641b8d0ae44b2f741c03a51/src/client.ts#L37-L50
+  - https://github.com/tursodatabase/turso-api-client-ts/blob/8059c68a0e7bce34b641b8d0ae44b2f741c03a51/src/client.ts#L53-L71
+  - https://github.com/tursodatabase/turso-docs/blob/0b73cd161e0b8e554b898e7c8a47100922a11ea5/api-reference/organizations/list.mdx#L8-L21
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://api.turso.tech/v1/organizations", {"Authorization": "Bearer " + finding.secret}); r.status == 200 && type(r.json) == "array" && all(r.json, type(#?.slug) == "string")
+          ? {"result": "valid"}
+          : r.status == 401 && r.json?.error == "invalid api token"
+            ? {"result": "invalid"} : validate.unknown(r)
+  revocation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; let parts = split(key, "."); len(parts) == 3 && parts[0] matches "^eyJ[A-Za-z0-9_-]{8,240}$" &&
+          parts[1] matches "^[A-Za-z0-9_-]{8,1200}$" && parts[2] matches "^[A-Za-z0-9_-]{20,600}$" ? (
+          let claims = fromJSON(string(base64url.decode(parts[1])));
+          let jti = claims?.jti;
+          type(jti) == "string" && jti != "" ? (
+            let list = http.get("https://api.turso.tech/v1/auth/api-tokens",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            list.status != 200 || type(list.json?.tokens) != "array" ? revoke.unknown(list) : (
+              let entry = find(list.json.tokens, #?.id == jti);
+              let token_name = entry?.name;
+              type(token_name) == "string" && token_name matches "^[A-Za-z0-9._-]{1,128}$" ? (
+                let del = http.delete("https://api.turso.tech/v1/auth/api-tokens/" + token_name,
+                  {"Authorization": "Bearer " + key, "Accept": "application/json"});
+                del.status == 200 && del.json?.token == token_name
+                  ? {"result": "revoked"} : revoke.unknown(del)
+              ) : {"result": "unknown", "reason": "matching Turso API token name not found"}
+            )
+          ) : {"result": "unknown", "reason": "Turso API token JWT missing jti claim"}
+        ) : {"result": "unknown", "reason": "invalid Turso API token JWT format"}
+- name: TypeSafe Jev API Key
+  id: kingfisher.typesafe-jev-api-key
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    (ts_live_[A-Za-z0-9_-]{20,64})
+    (?:[^A-Za-z0-9_-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - your_key
+    - your-key
+    - example
+    - placeholder
+  examples:
+  - TYPESAFE_API_KEY="ts_live_p9YrS4qV7zmW5N2dAc6Eu1FhB8kC3gLX"
+  - 'Authorization: Bearer ts_live_U8V-_5Nc7M28dtAaP0Y-XR5qfCSwbG3b'
+  negative_examples:
+  - TYPESAFE_API_KEY="ts_live_your_key_here"
+  - TYPESAFE_API_KEY="ts_live_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  - ts_test_p9YrS4qV7zmW5N2dAc6Eu1FhB8kC3gLX
+  - prefix_ts_live_p9YrS4qV7zmW5N2dAc6Eu1FhB8kC3gLX
+  - prefix-ts_live_p9YrS4qV7zmW5N2dAc6Eu1FhB8kC3gLX
+  - const name = "ts_live_stream_playback_handler_v2";
+  references:
+  - https://docs.typesafe.ai/introduction/quickstart
+  - https://docs.typesafe.ai/models#listing-models
+  - https://github.com/guchengod/typesafe-sdk-go/blob/fd9eb3d115eb6300d0a32a84c8ab747c2d4160e1/README.md#L42-L46
+  - https://github.com/typesafe-ai/typesafe-sdk-python/blob/023fdc925d740a6ab4a7a31488b75c90e6bd289e/src/typesafe_sdk/_core/constants.py#L3-L12
+  - https://github.com/typesafe-ai/typesafe-sdk-python/blob/023fdc925d740a6ab4a7a31488b75c90e6bd289e/src/typesafe_sdk/_core/endpoints.py#L94-L95
+  - https://github.com/typesafe-ai/typesafe-sdk-python/blob/023fdc925d740a6ab4a7a31488b75c90e6bd289e/src/typesafe_sdk/_core/transport.py#L140-L147
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://api.typesafe.ai/v1/models",
+          {"Authorization": "Bearer " + finding.secret});
+        r.status == 200 && type(r.json?.models) == "array"
+          ? {"result": "valid"}
+          : r.status == 401 && r.json?.detail?.error_type == "authentication_error"
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Vast.ai API Key
+  id: kingfisher.vast-ai-api-key
+  confidence: medium
+  pattern: |
+    (?xi)
+    \b
+    (?:
+      vast[._-]?ai
+      (?:.|[\n\r]){0,48}?
+      (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+      (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+      | vast[._-]?(?:api[._-]?key|auth[._-]?token|secret[._-]?key|access[._-]?token|token)
+    )
+    ["'\x60]? \]? [\t\x20]{0,16}
+    (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+    ["'\x60]?
+    (?-i:([A-Za-z0-9_-]{24,128}))
+    (?:[^A-Za-z0-9_-]|\z)
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - replace-with
+    - replace_with
+    - your-api-key
+    - your_api_key
+    - example
+    - placeholder
+  examples:
+  - VAST_API_KEY="L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"
+  - vastai_token = "L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"
+  - 'curl https://console.vast.ai/api/v0/users/current/ -H "Authorization: Bearer L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"'
+  negative_examples:
+  - API_KEY="L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"
+  - VAST_API_KEY="replace-with-your-vast-ai-key"
+  - VAST_API_KEY="${VAST_API_KEY}"
+  - vast access key = "L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"
+  references:
+  - https://docs.vast.ai/api-reference/authentication
+  - https://docs.vast.ai/api-reference/accounts/show-user
+  - https://github.com/vast-ai/vast-cli/blob/50c16ea5bdad0605baf57167f18b7b6a93ed661d/vast.py#L6129-L6145
+  - https://github.com/vast-ai/vast-cli/blob/50c16ea5bdad0605baf57167f18b7b6a93ed661d/vast.py#L9233-L9251
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let key = finding.secret; key matches "^[A-Za-z0-9_-]{24,128}$" ? (
+          let r = http.get("https://console.vast.ai/api/v0/users/current/",
+            {"Authorization": "Bearer " + key, "Accept": "application/json"});
+          r.status == 200 && type(r.json?.id) == "int" && r.json.id > 0 ? {"result": "valid"} :
+            r.status in [401, 404] && r.json?.error == "auth_error" && r.json?.msg == "Invalid user key"
+              ? {"result": "invalid"} : validate.unknown(r)
+        ) : {"result": "skipped", "reason": "invalid Vast.ai API key format"}
+- name: Vast.ai CLI API Key Argument
+  id: kingfisher.vast-ai-api-key.cli-argument
+  confidence: medium
+  pattern: |
+    (?x)
+    (?: \A | [\s;|&] ) vastai [\t\x20]{1,16} set [\t\x20]{1,16}
+    api-key [\t\x20]{1,16} ["']?
+    ([A-Za-z0-9_-]{24,128}) (?: [\s"';|&] | \z )
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - replace-with
+    - replace_with
+    - your-api-key
+    - your_api_key
+    - example
+    - placeholder
+  examples:
+  - vastai set api-key "L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"
+  negative_examples:
+  - other-cli set api-key "L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu"
+  - vastai set api-key "replace-with-your-vast-ai-key"
+  references:
+  - https://github.com/vast-ai/vast-cli/blob/50c16ea5bdad0605baf57167f18b7b6a93ed661d/vast.py#L4441-L4451
+- name: Vast.ai CLI Stored API Key
+  id: kingfisher.vast-ai-api-key.cli-config
+  confidence: medium
+  path: (?:^|[/\\])(?:\.vast_api_key|vastai[/\\]vast_api_key)$
+  pattern: \A[\t\x20]*([A-Za-z0-9_-]{24,128})[\t\x20]*(?:\r?\n)?\z
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - replace-with
+    - replace_with
+    - your-api-key
+    - your_api_key
+    - example
+    - placeholder
+  examples:
+  - L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu
+  negative_examples:
+  - VAST_API_KEY=L8D3rHYcwv7AKha21wZXqJtEMp4sYdCu
+  - replace-with-your-vast-ai-key
+  references:
+  - https://docs.vast.ai/api-reference/authentication
+  - https://github.com/vast-ai/vast-cli/blob/50c16ea5bdad0605baf57167f18b7b6a93ed661d/vast.py#L230-L243
+  - https://github.com/vast-ai/vast-cli/blob/50c16ea5bdad0605baf57167f18b7b6a93ed661d/vast.py#L4441-L4451
+- name: Venice.ai Legacy API Key
+  id: kingfisher.venice-api-key.legacy
+  pattern: |
+    (?xi)
+    \b
+    venice
+    (?:.|[\n\r]){0,48}?
+    (?:secret|private|access|api|inference|admin|key|token|auth(?:orization)?)
+    (?:.|[\n\r]){0,24}?
+    [^A-Za-z0-9_/-]
+    (?-i:([A-Za-z0-9_-]{42}))
+    (?:[^A-Za-z0-9_/-]|\z)
+  confidence: medium
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 2
+    min_uppercase: 1
+    min_lowercase: 1
+  examples:
+  - export VENICE_API_KEY="6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg"
+  - '{"veniceApiKey": "rxmxDlUfVVGWBMWqwMYPKF4NqUOszdNTaNWdy-H2oA"}'
+  - VENICE_ADMIN_KEY=nu25V3wVT2Gl8-CG8KxMgjWbda9HNNgDzwIUXvVxFw
+  - 'curl https://api.venice.ai/api/v1/models -H "Authorization: Bearer 6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg"'
+  negative_examples:
+  - 6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg
+  - OTHER_API_KEY=6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg
+  - VENICE_API_KEY=6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avargX
+  - VENICE_API_KEY=6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ/Zw4avarg
+  - VENICE_API_KEY=VENICE_INFERENCE_KEY_RXzeC9a9AILLM9JjRtde7AhRkrJoXVazJ4fumsSgQQ
+  - VENICE_API_KEY=${VENICE_API_KEY}
+  references:
+  - https://docs.venice.ai/guides/getting-started/generating-api-key#key-format
+  - https://docs.venice.ai/guides/getting-started/managing-api-keys
+  - https://docs.venice.ai/api-reference/endpoint/api_keys/rate_limits
+  - https://github.com/veniceai/venice-cli/blob/d3ce90c5a3a727cd92c69dfffede6ad0d9e859a0/src/lib/account-api.ts#L305-L310
+  - https://github.com/veniceai/venice-cli/blob/d3ce90c5a3a727cd92c69dfffede6ad0d9e859a0/src/lib/api.ts#L278-L291
+  - https://github.com/veniceai/api-docs/blob/7e10c82563f7273ca31b3f1451d48a538846a2a8/swagger.yaml#L12288-L12401
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://api.venice.ai/api/v1/api_keys/rate_limits",
+          {"Authorization": "Bearer " + finding.secret});
+        r.status == 200 && type(r.json?.data?.accessPermitted) == "bool" &&
+          type(r.json?.data?.apiTier?.id) == "string" && type(r.json?.data?.rateLimits) == "array"
+          ? {"result": "valid"}
+          : r.status == 401 && (r.json?.error == "Authentication failed" ||
+              r.json?.code == "AUTHENTICATION_FAILED")
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Venice.ai Prefixed API Key
+  id: kingfisher.venice-api-key.prefixed
+  pattern: |
+    (?x)
+    (?:\A|[^A-Za-z0-9_-])
+    ((?:VENICE_(?:INFERENCE|ADMIN)_KEY_|VENICE-(?:INFERENCE|ADMIN)-KEY-)[A-Za-z0-9_-]{42})
+    (?:\z|[^A-Za-z0-9_+/=-])
+  confidence: high
+  min_entropy: 3.5
+  pattern_requirements:
+    min_digits: 1
+    min_uppercase: 1
+    min_lowercase: 1
+    ignore_if_contains:
+    - example
+    - placeholder
+  examples:
+  - VENICE_INFERENCE_KEY_RXzeC9a9AILLM9JjRtde7AhRkrJoXVazJ4fumsSgQQ
+  - 'Authorization: Bearer VENICE_ADMIN_KEY_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg'
+  - export VENICE_API_KEY="VENICE-INFERENCE-KEY-nu25V3wVT2Gl8-CG8KxMgjWbda9HNNgDzwIUXvVxFw"
+  - VENICE_ADMIN_KEY="VENICE-ADMIN-KEY-rxmxDlUfVVGWBMWqwMYPKF4NqUOszdNTaNWdy-H2oA"
+  negative_examples:
+  - VENICE_ADMIN_KEY_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avar
+  - VENICE_ADMIN_KEY_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avargx
+  - VENICE_ADMIN_KEY_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg=
+  - VENICE_ADMIN-KEY_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg
+  - venice-admin-key-6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg
+  - prefix-VENICE_ADMIN_KEY_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg
+  - vapi_6FapHnA2HbVM88NB9WbS6dF8Sq7mMtObJ_Zw4avarg
+  references:
+  - https://docs.venice.ai/guides/getting-started/generating-api-key#key-format
+  - https://docs.venice.ai/guides/getting-started/managing-api-keys
+  - https://docs.venice.ai/api-reference/endpoint/api_keys/rate_limits
+  - https://github.com/veniceai/venice-cli/blob/d3ce90c5a3a727cd92c69dfffede6ad0d9e859a0/src/lib/account-api.ts#L305-L310
+  - https://github.com/veniceai/venice-cli/blob/d3ce90c5a3a727cd92c69dfffede6ad0d9e859a0/src/lib/api.ts#L278-L291
+  - https://github.com/veniceai/api-docs/blob/7e10c82563f7273ca31b3f1451d48a538846a2a8/swagger.yaml#L12288-L12401
+  validation:
+    type: Betterleaks
+    content:
+      expression: |-
+        let r = http.get("https://api.venice.ai/api/v1/api_keys/rate_limits",
+          {"Authorization": "Bearer " + finding.secret});
+        r.status == 200 && type(r.json?.data?.accessPermitted) == "bool" &&
+          type(r.json?.data?.apiTier?.id) == "string" && type(r.json?.data?.rateLimits) == "array"
+          ? {"result": "valid"}
+          : r.status == 401 && (r.json?.error == "Authentication failed" ||
+              r.json?.code == "AUTHENTICATION_FAILED")
+            ? {"result": "invalid"} : validate.unknown(r)
+- name: Weaviate Database API Key
+  id: kingfisher.weaviate-api-key
+  pattern: |-
+    (?xi)
+    \b
+    weaviate
+    (?:.|[\n\r]){0,48}?
+    (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+    (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+    ["'\x60]? \]? [\t\x20]{0,16}
+    (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+    ["'\x60]?
+    (?-i:([A-Za-z0-9._~+/-]{24,256}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+  confidence: medium
+  min_entropy: 3.2
+  pattern_requirements:
+    min_digits: 2
+    ignore_if_contains:
+    - your_api_key
+    - your-api-key
+    - replace_with
+    - replace-with
+    - example
+    - placeholder
+  examples:
+  - WEAVIATE_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - weaviate.api_key = "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - 'weaviate: { apiKey: "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc" }'
+  - 'curl https://cluster.weaviate.network/v1/schema -H "Authorization: Bearer zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"'
+  negative_examples:
+  - OTHER_API_KEY="zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - WEAVIATE_API_KEY="your_api_key_here"
+  - settings.api_key = "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
+  - WEAVIATE_API_KEY_URL="https://cluster.weaviate.network/v1/schema"
+  references:
+  - https://docs.weaviate.io/cloud/manage-clusters/authentication
+  - https://docs.weaviate.io/weaviate/quickstart
+  - https://docs.weaviate.io/weaviate/config-refs/collections
+  - https://github.com/weaviate/weaviate-python-client/blob/21cc0f7167524300e0c5ce5be61a5556e10ec510/weaviate/connect/v4.py#L201-L209
+  depends_on_rule:
+  - rule_id: kingfisher.weaviate-api-key.url
+    variable: WEAVIATE_URL
+    optional: true
+  validation:
+    type: Betterleaks
+    content:
+      components:
+        url: WEAVIATE_URL
+      expression: |-
+        let assignment = trim(components["url"]?.secret ?? ""); let name = assignment startsWith "WEAVIATE_HOSTNAME" ? "WEAVIATE_HOSTNAME" : "WEAVIATE_URL"; let input = trim(trimPrefix(trim(trimPrefix(assignment, name)), "=")); let value = lower(trimSuffix(
+          input startsWith "\"" && input endsWith "\"" ? trimPrefix(trimSuffix(input, "\""), "\"") :
+          input startsWith "'" && input endsWith "'" ? trimPrefix(trimSuffix(input, "'"), "'") : input, "/"));
+        let origin = value startsWith "https://" ? value : "https://" + value; !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:[.][a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){0,4}[.]weaviate[.](?:cloud|network)(?::443)?$")
+          ? {"result": "skipped", "reason": "Weaviate Cloud HTTPS cluster origin required"} : (
+            let url = origin + "/v1/schema";
+            let anon = http.get(url, {"Accept": "application/json"});
+            anon.status != 401 || anon.json?.code != 401 || !(lower(anon.json?.message ?? "") startsWith "anonymous access not enabled")
+              ? validate.unknown(anon) : (
+                let r = http.get(url, {"Authorization": "Bearer " + finding.secret, "Accept": "application/json"});
+                let errors = type(r.json?.error) == "array" ? r.json.error : [];
+                r.status == 200 && type(r.json) == "map" && "classes" in keys(r.json) &&
+                  (r.json.classes == nil || (type(r.json.classes) == "array" &&
+                    all(r.json.classes, type(#) == "map" && type(#?.class) == "string")))
+                  ? {"result": "valid"}
+                  : r.status == 401 && ((lower(r.json?.message ?? "") startsWith "unauthorized: invalid api key") ||
+                    any(errors, type(#) == "map" && (lower(#?.message ?? "") startsWith "unauthorized: invalid api key")))
+                    ? {"result": "invalid"} : validate.unknown(r)
+              )
+          )
+- name: Weaviate Database URL
+  id: kingfisher.weaviate-api-key.url
+  visible: false
+  confidence: medium
+  min_entropy: 0
+  pattern: |
+    (?xm)
+    ^ [\t\x20]* (?:export[\t\x20]+)? ((?:WEAVIATE_URL|WEAVIATE_HOSTNAME) [\t\x20]* = [^\r\n]*) \r? $
+  examples:
+  - WEAVIATE_URL=https://cluster-example.c0.us-west3.gcp.weaviate.cloud
+  - WEAVIATE_HOSTNAME=cluster-example.weaviate.network
+  - export WEAVIATE_URL="http://localhost:8080"
+  - WEAVIATE_URL=
+  negative_examples:
+  - OTHER_URL=https://cluster-example.weaviate.network
+  references:
+  - https://docs.weaviate.io/weaviate/connections/connect-cloud
+  - https://github.com/weaviate/weaviate-python-client/blob/21cc0f7167524300e0c5ce5be61a5556e10ec510/weaviate/connect/helpers.py#L57-L67

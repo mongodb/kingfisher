@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Railway Account or Workspace API Token
+    id: kingfisher.railway-api-token.prefixed
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (rlwy_(?:acct|wksp)_[A-Za-z0-9]{32,64})
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: high
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [example, placeholder]
+    examples:
+      - 'RAILWAY_API_TOKEN="rlwy_acct_K9mN2pQ7rS4tV8wX1yZ3aB6cD0eF5gH2jK8mN4pQ"'
+      - 'Authorization: Bearer rlwy_wksp_P3qR6sT9uV2wX5yZ8aB1cD4eF7gH0jK3mN6pQ9rS'
+    negative_examples:
+      - 'RAILWAY_API_TOKEN="rlwy_acct_short"'
+      - 'RAILWAY_API_TOKEN="rlwy_acct_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"'
+      - 'example_rlwy_acct_K9mN2pQ7rS4tV8wX1yZ3aB6cD0eF5gH2jK8mN4pQ'
+      - 'prefix-rlwy_acct_K9mN2pQ7rS4tV8wX1yZ3aB6cD0eF5gH2jK8mN4pQ'
+      - 'rlwy_wksp_P3qR6sT9uV2wX5yZ8aB1cD4eF7gH0jK3mN6pQ9rS_suffix'
+    references: &railway_api_references
+      - https://docs.railway.com/integrations/api
+      - https://docs.railway.com/integrations/api/api-cookbook
+      - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/LICENSE
+      - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/src/client.rs#L39-L46
+    validation: &railway_api_validation
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.post("https://backboard.railway.com/graphql/v2",
+            {"Authorization": "Bearer " + finding.secret, "Content-Type": "application/json"},
+            toJSON({"query": "query { apiToken { workspaces { id } } }"}));
+          r.status == 200 && type(r.json?.data?.apiToken?.workspaces) == "array"
+            ? {"result": "valid"}
+            : r.status == 200 && r.json?.data == nil && type(r.json?.errors) == "array" &&
+                any(r.json.errors, #?.message == "Not Authorized")
+              ? {"result": "invalid"} : validate.unknown(r)
+
+  - name: Railway Legacy Account or Workspace API Token
+    id: kingfisher.railway-api-token
+    pattern: |-
+      (?xi)
+      \b railway (?:.|[\n\r]){0,24}? (?: api | account | workspace | personal | team )
+      [._\x20-]? (?: token | key | secret )
+      ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+      (?-i:([A-Za-z0-9._~-]{24,128}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [rlwy_acct_, rlwy_wksp_, your_api_key, your-api-key, your_token, your-token, example, placeholder]
+    examples:
+      - 'RAILWAY_API_TOKEN="86bf47e2-8a6c-4538-b50a-5839deeda727"'
+      - 'railway.api_token = "86bf47e2-8a6c-4538-b50a-5839deeda727"'
+      - |-
+        railway:
+          account_token: "86bf47e2-8a6c-4538-b50a-5839deeda727"
+    negative_examples:
+      - 'OTHER_API_KEY="86bf47e2-8a6c-4538-b50a-5839deeda727"'
+      - 'RAILWAY_API_TOKEN="your_api_key_here"'
+      - 'RAILWAY_API_TOKEN="rlwy_acct_K9mN2pQ7rS4tV8wX1yZ3aB6cD0eF5gH2jK8mN4pQ"'
+      - 'railway.project_token = "86bf47e2-8a6c-4538-b50a-5839deeda727"'
+    references: *railway_api_references
+    validation: *railway_api_validation
+
+  - name: Railway Project Token
+    id: kingfisher.railway-project-token
+    pattern: |-
+      (?xi)
+      \b railway
+      (?:
+        (?:.|[\n\r]){0,24}? project (?:.|[\n\r]){0,16}? (?: token | key | secret )
+        | [._-]? (?: access[._-]? )? (?: token | secret )
+      )
+      ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+      (?-i:([A-Za-z0-9._~-]{24,128}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    confidence: medium
+    min_entropy: 3.2
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [rlwy_acct_, rlwy_wksp_, your_api_key, your-api-key, your_token, your-token, example, placeholder]
+    examples:
+      - 'RAILWAY_TOKEN="86bf47e2-8a6c-4538-b50a-5839deeda727"'
+      - 'os.environ["RAILWAY_PROJECT_TOKEN"] = "86bf47e2-8a6c-4538-b50a-5839deeda727"'
+      - |-
+        railway:
+          project_token: "86bf47e2-8a6c-4538-b50a-5839deeda727"
+    negative_examples:
+      - 'OTHER_API_KEY="86bf47e2-8a6c-4538-b50a-5839deeda727"'
+      - 'RAILWAY_TOKEN="your_api_key_here"'
+      - 'RAILWAY_TOKEN="rlwy_wksp_P3qR6sT9uV2wX5yZ8aB1cD4eF7gH0jK3mN6pQ9rS"'
+      - 'railway.api_token = "86bf47e2-8a6c-4538-b50a-5839deeda727"'
+    references:
+      - https://docs.railway.com/integrations/api
+      - https://docs.railway.com/integrations/api/api-cookbook
+      - https://docs.railway.com/cli/login
+      - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/LICENSE
+      - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/src/client.rs#L35-L46
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.post("https://backboard.railway.com/graphql/v2",
+            {"Project-Access-Token": finding.secret, "Content-Type": "application/json"},
+            toJSON({"query": "query { projectToken { projectId environmentId } }"}));
+          r.status == 200 && type(r.json?.data?.projectToken?.projectId) == "string" && r.json.data.projectToken.projectId != ""
+            ? {"result": "valid", "analysis": {"project_id": r.json.data.projectToken.projectId,
+                 "environment_id": r.json.data.projectToken.environmentId}}
+            : validate.unknown(r)
+        analyze: >-
+          {"identity": {"id": validation.analysis.project_id},
+            "metadata": {"environment_id": validation.analysis.environment_id},
+            "capabilities": analysis.capabilities({"read": true})}

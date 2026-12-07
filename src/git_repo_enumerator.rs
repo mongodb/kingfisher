@@ -405,7 +405,7 @@ mod tests {
         let mut index = fixture::index(&repo)?;
         fixture::stage(&repo, &mut index, path)?;
         let first = fixture::write_tree(&repo, &index)?;
-        index.write(Default::default())?;
+        index.write(Default::default(), Default::default())?;
         assert!(repo.index_path().is_file());
         assert_eq!(fixture::write_tree(&repo, &*fixture::index(&repo)?)?, first);
         std::fs::write(temp.path().join(path), b"second contents")?;

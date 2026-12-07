@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: TypeSafe Jev API Key
+    id: kingfisher.typesafe-jev-api-key
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (ts_live_[A-Za-z0-9_-]{20,64})
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      min_uppercase: 1
+      min_lowercase: 1
+      ignore_if_contains: [your_key, your-key, example, placeholder]
+    examples:
+      - 'TYPESAFE_API_KEY="ts_live_p9YrS4qV7zmW5N2dAc6Eu1FhB8kC3gLX"'
+      - 'Authorization: Bearer ts_live_U8V-_5Nc7M28dtAaP0Y-XR5qfCSwbG3b'
+    negative_examples:
+      - 'TYPESAFE_API_KEY="ts_live_your_key_here"'
+      - 'TYPESAFE_API_KEY="ts_live_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"'
+      - 'ts_test_p9YrS4qV7zmW5N2dAc6Eu1FhB8kC3gLX'
+      - 'prefix_ts_live_p9YrS4qV7zmW5N2dAc6Eu1FhB8kC3gLX'
+      - 'prefix-ts_live_p9YrS4qV7zmW5N2dAc6Eu1FhB8kC3gLX'
+      - 'const name = "ts_live_stream_playback_handler_v2";'
+    references:
+      - https://docs.typesafe.ai/introduction/quickstart
+      - https://docs.typesafe.ai/models#listing-models
+      - https://github.com/guchengod/typesafe-sdk-go/blob/fd9eb3d115eb6300d0a32a84c8ab747c2d4160e1/README.md#L42-L46
+      - https://github.com/typesafe-ai/typesafe-sdk-python/blob/023fdc925d740a6ab4a7a31488b75c90e6bd289e/src/typesafe_sdk/_core/constants.py#L3-L12
+      - https://github.com/typesafe-ai/typesafe-sdk-python/blob/023fdc925d740a6ab4a7a31488b75c90e6bd289e/src/typesafe_sdk/_core/endpoints.py#L94-L95
+      - https://github.com/typesafe-ai/typesafe-sdk-python/blob/023fdc925d740a6ab4a7a31488b75c90e6bd289e/src/typesafe_sdk/_core/transport.py#L140-L147
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.get("https://api.typesafe.ai/v1/models",
+            {"Authorization": "Bearer " + finding.secret});
+          r.status == 200 && type(r.json?.models) == "array"
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?.detail?.error_type == "authentication_error"
+              ? {"result": "invalid"} : validate.unknown(r)

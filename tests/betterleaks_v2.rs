@@ -368,7 +368,171 @@ keywords = ["provider-context"]
 }
 
 #[tokio::test]
-async fn custom_v2_blast_radius_validates_once_and_reports_only_public_analysis() {
+async fn custom_betterleaks_rules_validate_and_analyze_in_toml_and_yaml() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    let server = MockServer::start().await;
+    let token = "svc_Q7m2V9r4xR4vN8kT";
+    let rejected_token = "svc_Z2m7P4r9xR6tN3kV";
+    Mock::given(method("GET"))
+        .and(path("/identity"))
+        .and(header("authorization", format!("Bearer {token}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .append_header("x-scope-mode", "verified")
+                .append_header("x-scope-mode", "ignored")
+                .set_body_json(serde_json::json!({
+                    "owner":"fixture-user", "private":"private-validation-evidence"
+                })),
+        )
+        .expect(4)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/identity"))
+        .and(header("authorization", format!("Bearer {rejected_token}")))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_json(serde_json::json!({"code":"invalid_token"})),
+        )
+        .expect(4)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/permissions"))
+        .and(header("authorization", format!("Bearer {token}")))
+        .respond_with(ResponseTemplate::new(200).set_body_string("private-analysis-evidence"))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let directory = tempfile::tempdir().unwrap();
+    let expression = r#"
+let response = http.get(env.get("SERVICE_URL") + "/identity", {"Authorization":"Bearer " + finding.secret});
+let observed = date(timezone("America/New_York"), "2025-01-15 07:00:00");
+let scopes = {("scope:" + "read"): b"\x00\xff"[1] == 255};
+if response.status == 200 && response.headers["x-scope-mode"] == "verified" && scopes["scope:read"] {
+  {"result":"valid", "analysis":{
+    "owner":response.json.owner,
+    "private":response.json.private,
+    "observed":observed.Format("2006-01-02T15:04:05Z07:00")
+  }}
+} else if response.status == 401 && response.json?.code == "invalid_token" {
+  {"result":"invalid", "reason":"fixture rejected the credential"}
+} else {
+  validate.unknown(response)
+}
+"#;
+    let analyze = r#"
+let response = http.get(env.get("SERVICE_URL") + "/permissions", {"Authorization":"Bearer " + finding.secret});
+let observed = date(validation.analysis.observed);
+let expires = date("2025-01-15T12:30:00Z");
+{
+  "identity":{"username":validation.analysis.owner},
+  "capabilities":analysis.capabilities({
+    ("re" + "ad"):response.status == 200 && observed + duration("30m") == expires &&
+      expires.Sub(observed).Minutes() == 30.0 && len(B"é") == 2
+  }),
+  "metadata":{
+    "environment":" production " | trim(),
+    "notes":[" scope listing ", "scope listing", ""],
+    "observed":validation.analysis.observed,
+    "expires_at":expires.Unix(),
+    "map_keys":{0x10:"hex", 1_000:"decimal", true:"bool"},
+    "credential_echo":finding.secret
+  }
+}
+"#;
+    let toml_path = directory.path().join("analysis.toml");
+    let yaml_path = directory.path().join("analysis.yml");
+    fs::write(
+        &toml_path,
+        format!(
+            r#"
+[[rules]]
+id = "analysis-token"
+description = "Service analysis token"
+regex = '(svc_[A-Za-z0-9]{{16}})'
+validate = '''{expression}'''
+analyze = '''{analyze}'''
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &yaml_path,
+        yaml_serde::to_string(&serde_json::json!({"rules":[{
+            "id":"private.analysis-token",
+            "name":"Service analysis token",
+            "pattern":"(svc_[A-Za-z0-9]{16})",
+            "validation":{"type":"Betterleaks", "content":{
+                "expression":expression, "analyze":analyze
+            }}
+        }]}))
+        .unwrap(),
+    )
+    .unwrap();
+    let origin = server.uri();
+    tokio::task::spawn_blocking(move || {
+        for (rule_path, rule) in
+            [(toml_path, "custom.analysis-token"), (yaml_path, "private.analysis-token")]
+        {
+            let command = |subcommand: &str, supplied_token: &str| {
+                let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"));
+                cmd.args([
+                    subcommand,
+                    "--rule",
+                    rule,
+                    supplied_token,
+                    "--no-builtins",
+                    "--no-update-check",
+                    "--allow-internal-ips",
+                    "--format",
+                    "json",
+                    "--rules-path",
+                ])
+                .arg(&rule_path)
+                .arg("--var")
+                .arg(format!("SERVICE_URL={origin}"));
+                cmd
+            };
+            let rejected = command("validate", rejected_token).assert().code(1);
+            assert!(
+                String::from_utf8_lossy(&rejected.get_output().stdout)
+                    .contains("verified_inactive")
+            );
+            command("blast-radius", rejected_token).assert().failure();
+
+            command("validate", token).assert().success();
+            let output = command("blast-radius", token).assert().success();
+            let output = String::from_utf8_lossy(&output.get_output().stdout);
+            let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+            let mapped = &report[0]["result"];
+            assert_eq!(mapped["identity"]["id"], "fixture-user");
+            let analysis = &mapped["provider_metadata"]["betterleaks_analysis"];
+            assert_eq!(analysis["capabilities"], serde_json::json!(["read"]));
+            assert_eq!(analysis["metadata"]["environment"], "production");
+            assert_eq!(analysis["metadata"]["notes"], serde_json::json!(["scope listing"]));
+            assert_eq!(analysis["metadata"]["observed"], "2025-01-15T07:00:00-05:00");
+            assert_eq!(analysis["metadata"]["expires_at"], 1736944200);
+            assert_eq!(
+                analysis["metadata"]["map_keys"],
+                serde_json::json!({"0x10":"hex", "1_000":"decimal", "true":"bool"})
+            );
+            assert_eq!(analysis["metadata"]["credential_echo"], "[REDACTED]");
+            assert!(!output.contains("private-validation-evidence"));
+            assert!(!output.contains("private-analysis-evidence"));
+            assert!(!output.contains(token));
+        }
+    })
+    .await
+    .unwrap();
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn custom_betterleaks_expr_semantics_matches_go_in_both_formats() {
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path},
@@ -379,77 +543,141 @@ async fn custom_v2_blast_radius_validates_once_and_reports_only_public_analysis(
     Mock::given(method("GET"))
         .and(path("/identity"))
         .and(header("authorization", format!("Bearer {token}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "owner":"fixture-user", "private":"private-validation-evidence"
-        })))
-        .expect(1)
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"count": 7})))
+        .expect(6)
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/permissions"))
-        .and(header("authorization", format!("Bearer {token}")))
-        .respond_with(ResponseTemplate::new(200).set_body_string("private-analysis-evidence"))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let directory = tempfile::tempdir().unwrap();
-    let rule_path = directory.path().join("analysis.toml");
-    let report_path = directory.path().join("analysis.json");
-    fs::write(&rule_path,r#"
-[[rules]]
-id = "analysis-token"
-description = "Service analysis token"
-regex = '(svc_[A-Za-z0-9]{16})'
-validate = '''
-let response = http.get(env.get("SERVICE_URL") + "/identity", {"Authorization":"Bearer " + finding.secret});
-response.status == 200 ? {"result":"valid", "analysis":response.json} : {"result":"invalid"}
-'''
-analyze = '''
-let response = http.get(env.get("SERVICE_URL") + "/permissions", {"Authorization":"Bearer " + finding.secret});
-{
-  "identity":{"username":validation.analysis.owner},
-  "capabilities":analysis.capabilities({"read":response.status == 200}),
-  "metadata":{"environment":env.get("ENVIRONMENT"), "credential_echo":finding.secret}
+
+    let expression = r#"
+let reply = http.get(env.get("SERVICE_URL") + "/identity", {"Authorization":"Bearer " + finding.secret});
+let first_key = env.getOrDefault("BAD_MAP_KEY", "") == "yes" ? reply.json.count : "key";
+let choices = {(first_key): "first", "key": "second"};
+let gap = date("2025-03-09 02:30:00", "2006-01-02 15:04:05", "America/New_York");
+if reply.status == 200 && type(reply.status) == "int" && type(reply.json.count) == "float" &&
+    type(fromJSON("7")) == "float" && choices.key == "first" && len("é") == 1 {
+  {"result":"valid", "analysis":{
+    "date":gap,
+    "interval":duration("-1m30s"),
+    "bytes":b"\x00\xff"
+  }}
+} else {
+  validate.unknown(reply)
 }
-'''
-"#).unwrap();
-    let origin = server.uri();
-    let output = tokio::task::spawn_blocking(move || {
-        Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
-            .args([
-                "blast-radius",
-                "--rule",
-                "custom.analysis-token",
-                token,
-                "--no-builtins",
-                "--no-update-check",
-                "--allow-internal-ips",
-                "--format",
-                "json",
-                "--rules-path",
-            ])
-            .arg(&rule_path)
-            .arg("--output")
-            .arg(&report_path)
-            .arg("--var")
-            .arg(format!("SERVICE_URL={origin}"))
-            .args(["--var", "ENVIRONMENT=production"])
-            .assert()
-            .success();
-        fs::read_to_string(report_path).unwrap()
+"#;
+    let analyze = r#"
+let evidence = validation.analysis;
+let zone = timezone("Europe/Berlin");
+let fold = date(zone, "2025-10-26 02:30:00");
+let month_end = date("2025-01-31").AddDate(0,1,0).Format("2006-01-02");
+{
+  "capabilities":analysis.capabilities({
+    "read":type(evidence.date) == "time.Time" && type(evidence.interval) == "time.Duration" &&
+      type(evidence.bytes[1]) == "uint" && evidence.bytes[1] == 255 &&
+      fold.Format("MST") == "CET" && month_end == "2025-03-03"
+  }),
+  "metadata":{
+    "gap":evidence.date.Format("2006-01-02 15:04:05 MST"),
+    "rounded":evidence.interval.Round(duration("1m")).String(),
+    "serialized":toJSON({"z":"<&>", "n":fromJSON("1e21")})
+  }
+}
+"#;
+
+    let directory = tempfile::tempdir().unwrap();
+    let expression =
+        expression.replace("env.get(\"SERVICE_URL\")", &format!("\"{}\"", server.uri()));
+    let input = directory.path().join("sample.env");
+    fs::write(&input, format!("SERVICE_API_TOKEN={token}\n")).unwrap();
+    let toml_path = directory.path().join("parity.toml");
+    let yaml_path = directory.path().join("parity.yml");
+    fs::write(
+        &toml_path,
+        format!(
+            r#"
+[[rules]]
+id = "parity-token"
+description = "Service parity token"
+regex = '(svc_[A-Za-z0-9]{{16}})'
+kingfisherExprSemantics = "betterleaks"
+validate = '''{expression}'''
+analyze = '''{analyze}'''
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &yaml_path,
+        yaml_serde::to_string(&serde_json::json!({"rules":[{
+            "id":"private.parity-token",
+            "name":"Service parity token",
+            "pattern":"(svc_[A-Za-z0-9]{16})",
+            "validation":{"type":"Betterleaks", "content":{
+                "expr_semantics":"betterleaks", "expression":expression, "analyze":analyze
+            }}
+        }]}))
+        .unwrap(),
+    )
+    .unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        for (rule_path, rule) in
+            [(toml_path, "custom.parity-token"), (yaml_path, "private.parity-token")]
+        {
+            let command = |subcommand: &str| {
+                let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"));
+                cmd.args([
+                    subcommand,
+                    "--rule",
+                    rule,
+                    token,
+                    "--no-builtins",
+                    "--no-update-check",
+                    "--allow-internal-ips",
+                    "--format=json",
+                    "--rules-path",
+                ])
+                .arg(&rule_path);
+                cmd
+            };
+            let bad_key = command("validate").args(["--var", "BAD_MAP_KEY=yes"]).assert().failure();
+            assert!(String::from_utf8_lossy(&bad_key.get_output().stdout).contains("unavailable"));
+            let output = command("blast-radius").assert().success();
+            let direct: serde_json::Value =
+                serde_json::from_slice(&output.get_output().stdout).unwrap();
+            let report_path = rule_path.with_extension("report.json");
+            Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
+                .arg("scan")
+                .arg(&input)
+                .args([
+                    "--blast-radius",
+                    "--load-builtins=false",
+                    "--no-update-check",
+                    "--allow-internal-ips",
+                    "--redact",
+                    "--format=json",
+                    "--rules-path",
+                ])
+                .arg(&rule_path)
+                .arg("--output")
+                .arg(&report_path)
+                .assert()
+                .code(205);
+            let scanned: serde_json::Value =
+                serde_json::from_slice(&fs::read(report_path).unwrap()).unwrap();
+            for result in [&direct[0]["result"], &scanned["access_map"][0]] {
+                let analysis = &result["provider_metadata"]["betterleaks_analysis"];
+                assert_eq!(analysis["capabilities"], serde_json::json!(["read"]));
+                assert_eq!(analysis["metadata"]["gap"], "2025-03-09 01:30:00 EST");
+                assert_eq!(analysis["metadata"]["rounded"], "-2m0s");
+                assert_eq!(
+                    analysis["metadata"]["serialized"],
+                    "{\n  \"n\": 1e+21,\n  \"z\": \"\\u003c\\u0026\\u003e\"\n}"
+                );
+            }
+        }
     })
     .await
     .unwrap();
-    let report: serde_json::Value = serde_json::from_str(&output).unwrap();
-    let mapped = &report[0]["result"];
-    assert_eq!(mapped["identity"]["id"], "fixture-user");
-    let analysis = &mapped["provider_metadata"]["betterleaks_analysis"];
-    assert_eq!(analysis["capabilities"], serde_json::json!(["read"]));
-    assert_eq!(analysis["metadata"]["environment"], "production");
-    assert_eq!(analysis["metadata"]["credential_echo"], "[REDACTED]");
-    assert!(!output.contains("private-validation-evidence"));
-    assert!(!output.contains("private-analysis-evidence"));
-    assert!(!output.contains(token));
     server.verify().await;
 }
 

@@ -63,17 +63,32 @@ class Scanner:
     def __init__(self, rules: Rules | None = None, *, base64: bool = True,
                  dedup: bool = False, redact: bool = False,
                  min_entropy: float | None = None,
-                 policy: DetectionPolicy | None = None) -> None:
+                 policy: DetectionPolicy | None = None,
+                 max_input_bytes: int | None = None) -> None:
         if policy is not None and not isinstance(policy, DetectionPolicy):
             raise TypeError("policy must be a DetectionPolicy or None")
+        if max_input_bytes is not None:
+            if isinstance(max_input_bytes, bool) or not isinstance(max_input_bytes, int):
+                raise TypeError("max_input_bytes must be a nonnegative integer or None")
+            if max_input_bytes < 0:
+                raise ValueError("max_input_bytes must be nonnegative")
         self._policy = policy
+        self._max_input_bytes = max_input_bytes
         self.rules = rules if rules is not None else Rules()
-        self._native = _native.Scanner(self.rules._native, base64, dedup, redact, min_entropy, policy=policy)
+        self._native = _native.Scanner(
+            self.rules._native, base64, dedup, redact, min_entropy,
+            policy=policy, max_input_bytes=max_input_bytes,
+        )
 
     @property
     def policy(self) -> DetectionPolicy | None:
         """The immutable policy selected at construction, or legacy defaults."""
         return self._policy
+
+    @property
+    def max_input_bytes(self) -> int | None:
+        """Optional per-input byte limit enforced across scan methods, or None."""
+        return self._max_input_bytes
 
     def scan(self, data: str | bytes, *, timeout: float | None = None,
              cancellation: CancellationToken | None = None) -> list[Finding]:
@@ -159,7 +174,8 @@ class DetectionScanner(Scanner):
                  language: str | None = None, cli_match_semantics: bool = True,
                  base64_max_depth: int = 2, base64_max_input_bytes: int | None = 64 * 1024 * 1024,
                  base64: bool = True, dedup: bool = False, redact: bool = False,
-                 min_entropy: float | None = None) -> None:
+                 min_entropy: float | None = None,
+                 max_input_bytes: int | None = None) -> None:
         policy = DetectionPolicy(
             inline_ignores=inline_ignores, ignore_comments=ignore_comments,
             markup_context=markup_context, language=language,
@@ -168,4 +184,5 @@ class DetectionScanner(Scanner):
             base64_max_input_bytes=base64_max_input_bytes,
         )
         super().__init__(rules, base64=base64, dedup=dedup, redact=redact,
-                         min_entropy=min_entropy, policy=policy)
+                         min_entropy=min_entropy, max_input_bytes=max_input_bytes,
+                         policy=policy)

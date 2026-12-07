@@ -171,7 +171,9 @@ Download and run the PowerShell installer to place the binary in
 ```powershell
 # Windows
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.ps1' -OutFile install-kingfisher.ps1
+Invoke-WebRequest `
+  -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.ps1' `
+  -OutFile install-kingfisher.ps1
 ./install-kingfisher.ps1
 ```
 
@@ -246,7 +248,9 @@ Install a **per-repository** hook from the root of the target repo:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher-pre-commit.ps1' -OutFile install-kingfisher-pre-commit.ps1
+Invoke-WebRequest `
+  -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher-pre-commit.ps1' `
+  -OutFile install-kingfisher-pre-commit.ps1
 ./install-kingfisher-pre-commit.ps1
 ```
 
@@ -365,13 +369,17 @@ For Node.js projects using [Husky](https://typicode.github.io/husky/), you can a
 npx husky init
 
 # Add Kingfisher to the pre-commit hook (auto-downloads binary)
-echo 'curl -fsSL https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/kingfisher-pre-commit-auto.sh | bash' >> .husky/pre-commit
+echo \
+  'curl -fsSL https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/kingfisher-pre-commit-auto.sh | bash' \
+  >> .husky/pre-commit
 ```
 
 **Or use the helper script:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-husky.sh | bash -s -- --auto-install
+curl -fsSL \
+  https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-husky.sh \
+  | bash -s -- --auto-install
 ```
 
 **Available options:**
@@ -396,10 +404,17 @@ If you prefer to configure Husky manually, add one of these to your `.husky/pre-
 
 ```bash
 # Option 1: Auto-download binary (recommended)
-curl -fsSL https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/kingfisher-pre-commit-auto.sh | bash
+curl -fsSL \
+  https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/kingfisher-pre-commit-auto.sh \
+  | bash
 
 # Option 2: Use Docker
-docker run --rm -v "$(pwd)":/src ghcr.io/mongodb/kingfisher:latest scan /src --staged --quiet --no-update-check
+docker run --rm \
+  -v "$(pwd)":/src \
+  ghcr.io/mongodb/kingfisher:latest scan /src \
+  --staged \
+  --quiet \
+  --no-update-check
 
 # Option 3: Use locally installed binary
 kingfisher scan . --staged --quiet --no-update-check
@@ -427,7 +442,9 @@ For Windows users preferring native PowerShell over Git Bash, create a `.husky/p
 
 ```powershell
 # Download and run the PowerShell auto-install script
-Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/kingfisher-pre-commit-auto.ps1' -OutFile "$env:TEMP\kf-scan.ps1"
+Invoke-WebRequest `
+  -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/kingfisher-pre-commit-auto.ps1' `
+  -OutFile "$env:TEMP\kf-scan.ps1"
 & "$env:TEMP\kf-scan.ps1"
 ```
 
@@ -459,8 +476,8 @@ Betterleaks or Veles sources.
 
 ## Compile from Source
 
-Source builds embed the prepared catalog of 503 rules; they do not download Betterleaks or
-Veles sources. Cargo dependencies and native build prerequisites must still be available.
+Source builds embed the prepared 620-rule catalog. Cargo dependencies and native build
+prerequisites must be available.
 The repository preserves license texts, source headers, and provenance under
 `crates/kingfisher-rules/generated/`; the source archive includes those files.
 

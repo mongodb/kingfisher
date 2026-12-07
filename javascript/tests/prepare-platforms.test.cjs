@@ -8,7 +8,7 @@ const { spawnSync } = require('node:child_process');
 const { test } = require('node:test');
 const targets = require('../scripts/targets.cjs');
 const pkg = require('../package.json');
-const { notices } = require('../scripts/check-release.cjs');
+const { nativeNotices } = require('../scripts/check-release.cjs');
 const source = path.resolve(__dirname, '..');
 
 function fixture(t) {
@@ -31,7 +31,7 @@ function fixture(t) {
     fs.copyFileSync(path.join(source, 'npm', target.suffix, 'README.md'), path.join(directory, 'README.md'));
     fs.writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ stale: target.suffix }));
     fs.writeFileSync(path.join(directory, `${pkg.napi.binaryName}.${target.suffix}.node`), `retained ${target.suffix}`);
-    for (const name of notices) fs.writeFileSync(path.join(directory, name), `retained ${target.suffix} ${name}`);
+    for (const name of nativeNotices) fs.writeFileSync(path.join(directory, name), `retained ${target.suffix} ${name}`);
   }
   return {
     root,
@@ -83,7 +83,7 @@ test('platform preparation preserves source guard, exact optional dependencies, 
   const value = fixture(t);
   const root = fs.readFileSync(path.join(value.root, 'package.json'));
   const originals = targets.flatMap(target => [
-    'README.md', `${pkg.napi.binaryName}.${target.suffix}.node`, ...notices,
+    'README.md', `${pkg.napi.binaryName}.${target.suffix}.node`, ...nativeNotices,
   ].map(name => {
     const file = path.join(value.root, 'npm', target.suffix, name);
     return { file, contents: fs.readFileSync(file) };

@@ -1,10 +1,10 @@
 use anyhow::{Context, Result, anyhow};
-use reqwest::{Client, header};
+use reqwest::{Client, Url, header};
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -51,13 +51,11 @@ pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
 
 /// Maps a JFrog Xray token without a known base URL.
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build JFrog Xray HTTP client")?;
+    let client = jfrog::build_client(false, false)?;
+    let cloud_url = Url::parse("https://access.jfrog.io").context("Invalid JFrog cloud URL")?;
 
     // Without a base URL, try the generic JFrog cloud endpoint
-    let ping_ok = ping_xray(&client, token, "https://access.jfrog.io").await;
+    let ping_ok = ping_xray(&client, token, &cloud_url).await;
 
     let mut risk_notes = Vec::new();
     let mut permissions = PermissionSummary::default();
@@ -99,34 +97,36 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
 
 /// Maps a JFrog Xray token with a known base URL to an access profile.
 pub async fn map_access_from_token_and_url(token: &str, base_url: &str) -> Result<AccessMapResult> {
-    let base_url = base_url.trim().trim_end_matches('/');
-    if base_url.is_empty() {
-        return Err(anyhow!("JFrog Xray access-map requires a non-empty base URL"));
-    }
+    map_access_from_token_and_url_with_policy(token, base_url, false).await
+}
 
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build JFrog Xray HTTP client")?;
+pub(super) async fn map_access_from_token_and_url_with_policy(
+    token: &str,
+    base_url: &str,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let base_url = jfrog::validate_instance_url(base_url, allow_internal_ips).await?;
+    let display_base_url = base_url.as_str().trim_end_matches('/').to_string();
+    let client = jfrog::build_client(allow_internal_ips, jfrog::is_loopback_http(&base_url))?;
 
     let mut risk_notes = Vec::new();
     let mut permissions = PermissionSummary::default();
 
-    let last_used_at = jfrog::fetch_token_last_used(token, base_url).await;
+    let last_used_at = jfrog::fetch_token_last_used(&client, token, &base_url).await;
     let provider_metadata = last_used_at.as_ref().map(|_| ProviderMetadata {
         credential_last_used_source: Some(jfrog::LAST_USED_SOURCE.into()),
         ..ProviderMetadata::default()
     });
 
     // Ping
-    let ping_ok = ping_xray(&client, token, base_url).await;
+    let ping_ok = ping_xray(&client, token, &base_url).await;
     if !ping_ok {
-        return Err(anyhow!("JFrog Xray access-map: ping failed for {base_url}"));
+        return Err(anyhow!("JFrog Xray access-map: ping failed"));
     }
     permissions.read_only.push("system:ping".to_string());
 
     // Fetch repos under binary manager
-    let repos = fetch_repos(&client, token, base_url).await.unwrap_or_else(|err| {
+    let repos = fetch_repos(&client, token, &base_url).await.unwrap_or_else(|err| {
         warn!("JFrog Xray access-map: repo listing failed: {err}");
         risk_notes.push(format!("Repository listing failed: {err}"));
         Vec::new()
@@ -137,7 +137,7 @@ pub async fn map_access_from_token_and_url(token: &str, base_url: &str) -> Resul
     }
 
     // Fetch policies
-    let policies = fetch_policies(&client, token, base_url).await.unwrap_or_else(|err| {
+    let policies = fetch_policies(&client, token, &base_url).await.unwrap_or_else(|err| {
         warn!("JFrog Xray access-map: policy listing failed: {err}");
         risk_notes.push(format!("Policy listing failed: {err}"));
         Vec::new()
@@ -200,7 +200,7 @@ pub async fn map_access_from_token_and_url(token: &str, base_url: &str) -> Resul
 
     let mut resources = vec![ResourceExposure {
         resource_type: "xray_instance".into(),
-        name: base_url.to_string(),
+        name: display_base_url.clone(),
         permissions: vec!["authenticated".into()],
         risk: severity_to_str(severity).to_string(),
         reason: "JFrog Xray instance accessible with this token".to_string(),
@@ -255,7 +255,7 @@ pub async fn map_access_from_token_and_url(token: &str, base_url: &str) -> Resul
         recommendations: build_recommendations(severity),
         risk_notes,
         token_details: Some(AccessTokenDetails {
-            url: Some(base_url.to_string()),
+            url: Some(display_base_url),
             token_type: Some("bearer_token".into()),
             last_used_at,
             ..Default::default()
@@ -299,23 +299,24 @@ fn parse_xray_credentials(raw: &str) -> Result<(String, Option<String>)> {
     }
 }
 
-async fn ping_xray(client: &Client, token: &str, base_url: &str) -> bool {
-    let resp = client
-        .get(format!("{base_url}/xray/api/v1/system/ping"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await;
+async fn ping_xray(client: &Client, token: &str, base_url: &Url) -> bool {
+    let Ok(url) = jfrog::endpoint_url(base_url, &["xray", "api", "v1", "system", "ping"]) else {
+        return false;
+    };
+    let resp = client.get(url).bearer_auth(token).send().await;
 
     matches!(resp, Ok(r) if r.status().is_success())
 }
 
-async fn fetch_repos(client: &Client, token: &str, base_url: &str) -> Result<Vec<XrayRepo>> {
+async fn fetch_repos(client: &Client, token: &str, base_url: &Url) -> Result<Vec<XrayRepo>> {
+    let url = jfrog::endpoint_url(base_url, &["xray", "api", "v1", "binMgr", "default", "repos"])?;
     let resp = client
-        .get(format!("{base_url}/xray/api/v1/binMgr/default/repos"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .get(url)
+        .bearer_auth(token)
         .header(header::ACCEPT, "application/json")
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("JFrog Xray access-map: failed to query binMgr repos endpoint")?;
 
     if !resp.status().is_success() {
@@ -345,13 +346,15 @@ async fn fetch_repos(client: &Client, token: &str, base_url: &str) -> Result<Vec
     Ok(Vec::new())
 }
 
-async fn fetch_policies(client: &Client, token: &str, base_url: &str) -> Result<Vec<XrayPolicy>> {
+async fn fetch_policies(client: &Client, token: &str, base_url: &Url) -> Result<Vec<XrayPolicy>> {
+    let url = jfrog::endpoint_url(base_url, &["xray", "api", "v1", "policies"])?;
     let resp = client
-        .get(format!("{base_url}/xray/api/v1/policies"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .get(url)
+        .bearer_auth(token)
         .header(header::ACCEPT, "application/json")
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("JFrog Xray access-map: failed to query policies endpoint")?;
 
     if !resp.status().is_success() {

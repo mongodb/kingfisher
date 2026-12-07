@@ -1,4 +1,4 @@
-// Client-side search/filter for the built-in rules table.
+// Client-side search/filter for the rules catalog table.
 // Material's `navigation.instant` feature swaps page bodies without firing
 // DOMContentLoaded, so we subscribe to the `document$` observable it exposes
 // and re-wire the handler every time a new page is rendered.
@@ -13,16 +13,100 @@ function initRulesFilter() {
   if (table.dataset.rulesFilterBound === "1") return;
   table.dataset.rulesFilterBound = "1";
 
+  const headers = Array.from(table.querySelectorAll("thead th"));
+  function columnIndex(name, fallback) {
+    const idx = headers.findIndex(function (th) {
+      return th.textContent.trim().toLowerCase() === name;
+    });
+    return idx >= 0 ? idx : fallback;
+  }
+  const sourceCol = columnIndex("source", -1);
+  const confidenceCol = columnIndex("confidence", sourceCol >= 0 ? 2 : 1);
+  const validationCol = columnIndex("validation", sourceCol >= 0 ? 3 : 2);
+  const revocationCol = columnIndex("revocation", sourceCol >= 0 ? 4 : 3);
+
   const rows = Array.from(tbody.querySelectorAll("tr"));
   const total = rows.length;
   const toolbar = document.createElement("div");
   toolbar.className = "rules-toolbar";
   toolbar.setAttribute("aria-label", "Filter detection rules");
-  const filters = [
-    { key: "confidence", name: "Confidence", index: 1, options: ["High", "Medium", "Low"] },
-    { key: "validation", name: "Live validation", index: 2, options: ["Yes", "None"] },
-    { key: "revocation", name: "Direct revocation", index: 3, options: ["Yes", "None"] },
-  ];
+
+  const hasVisibility = rows.some(function (row) { return Boolean(row.dataset.visibility); });
+  const sourceOptions = [];
+  const seenSources = new Set();
+  rows.forEach(function (row) {
+    const key = row.dataset.source;
+    if (!key || seenSources.has(key)) return;
+    seenSources.add(key);
+    const label = sourceCol >= 0 && row.children[sourceCol]
+      ? row.children[sourceCol].textContent.trim()
+      : key;
+    sourceOptions.push({ label: label, value: key });
+  });
+  sourceOptions.sort(function (a, b) {
+    if (a.value === "builtin") return -1;
+    if (b.value === "builtin") return 1;
+    return a.label.localeCompare(b.label);
+  });
+  const hasMultipleSources = sourceOptions.length > 1;
+
+  const filters = [];
+  if (hasMultipleSources) {
+    filters.push({
+      key: "source",
+      name: "Source",
+      options: sourceOptions,
+      matches: function (row, val) { return (row.dataset.source || "") === val; },
+    });
+  }
+  filters.push(
+    {
+      key: "confidence",
+      name: "Confidence",
+      options: [
+        { label: "High", value: "High" },
+        { label: "Medium", value: "Medium" },
+        { label: "Low", value: "Low" },
+      ],
+      matches: function (row, val) {
+        return row.children[confidenceCol] && row.children[confidenceCol].textContent.trim() === val;
+      },
+    },
+    {
+      key: "validation",
+      name: "Live validation",
+      options: [
+        { label: "Yes", value: "Yes" },
+        { label: "None", value: "None" },
+      ],
+      matches: function (row, val) {
+        return row.children[validationCol] && row.children[validationCol].textContent.trim() === val;
+      },
+    },
+    {
+      key: "revocation",
+      name: "Direct revocation",
+      options: [
+        { label: "Yes", value: "Yes" },
+        { label: "None", value: "None" },
+      ],
+      matches: function (row, val) {
+        return row.children[revocationCol] && row.children[revocationCol].textContent.trim() === val;
+      },
+    }
+  );
+  if (hasVisibility) {
+    filters.push({
+      key: "visibility",
+      name: "Visibility",
+      options: [
+        { label: "Visible detectors", value: "visible" },
+        { label: "Hidden helpers", value: "helper" },
+      ],
+      matches: function (row, val) { return (row.dataset.visibility || "") === val; },
+    });
+  }
+
   const params = new URLSearchParams(window.location.search);
   filters.forEach(function (filter) {
     const label = document.createElement("label");
@@ -30,7 +114,7 @@ function initRulesFilter() {
     const select = document.createElement("select");
     select.name = filter.key;
     select.add(new Option("All", ""));
-    filter.options.forEach(function (value) { select.add(new Option(value, value)); });
+    filter.options.forEach(function (opt) { select.add(new Option(opt.label, opt.value)); });
     select.value = params.get(filter.key) || "";
     if (select.selectedIndex < 0) select.value = "";
     filter.select = select;
@@ -49,7 +133,9 @@ function initRulesFilter() {
   toolbar.appendChild(reset);
   if (input) {
     input.setAttribute("aria-label", "Search detection rules");
-    input.placeholder = "Search by provider or rule ID…";
+    input.placeholder = hasMultipleSources
+      ? "Search by provider or rule ID (e.g. github, aws, stripe, fireworks)…"
+      : "Search by provider or rule ID (e.g. github, aws, stripe)…";
     input.value = params.get("rule-query") || "";
     input.insertAdjacentElement("afterend", toolbar);
   } else {
@@ -65,26 +151,42 @@ function initRulesFilter() {
   empty.hidden = true;
   table.after(empty);
 
-  function updateCount(visible) {
+  function updateCount(visible, builtinCount, customCount, validated, revocable) {
     if (countEl) {
-      countEl.textContent = "Showing " + visible + " of " + total + " rules";
+      const split = hasMultipleSources
+        ? " (" + builtinCount + " built-in · " + customCount + " custom)"
+        : "";
+      countEl.textContent =
+        "Showing " + visible + " of " + total + " rules" + split + " · " +
+        validated + " with live validation · " +
+        revocable + " with direct revocation";
     }
   }
 
   function applyFilter() {
     const query = input ? input.value.toLowerCase().trim() : "";
     let visible = 0;
+    let builtinCount = 0;
+    let customCount = 0;
+    let validated = 0;
+    let revocable = 0;
     rows.forEach(function (row) {
       const text = row.textContent.toLowerCase();
       const match = (!query || text.includes(query)) && filters.every(function (filter) {
-        return !filter.select.value || row.children[filter.index].textContent.trim() === filter.select.value;
+        return !filter.select.value || filter.matches(row, filter.select.value);
       });
       row.hidden = !match;
-      if (match) visible++;
+      if (match) {
+        visible++;
+        if (row.dataset.source === "builtin") builtinCount++;
+        else if (row.dataset.source) customCount++;
+        if (row.children[validationCol] && row.children[validationCol].textContent.trim() === "Yes") validated++;
+        if (row.children[revocationCol] && row.children[revocationCol].textContent.trim() === "Yes") revocable++;
+      }
     });
     empty.hidden = visible !== 0;
     table.hidden = visible === 0;
-    updateCount(visible);
+    updateCount(visible, builtinCount, customCount, validated, revocable);
     const url = new URL(window.location.href);
     if (query) url.searchParams.set("rule-query", query);
     else url.searchParams.delete("rule-query");
@@ -104,7 +206,6 @@ function initRulesFilter() {
   }
 
   // --- Sortable columns ---
-  const headers = Array.from(table.querySelectorAll("thead th"));
   const confidenceOrder = { "high": 3, "medium": 2, "low": 1 };
   let sortState = { index: -1, dir: 1 };
 
@@ -117,14 +218,17 @@ function initRulesFilter() {
   function compare(a, b, index) {
     const av = cellKey(a, index);
     const bv = cellKey(b, index);
+    const header = headers[index] ? headers[index].textContent.trim().toLowerCase() : "";
     // Confidence column — ordered by severity
-    if (headers[index] && headers[index].textContent.trim().toLowerCase() === "confidence") {
+    if (header === "confidence") {
       return (confidenceOrder[av] || 0) - (confidenceOrder[bv] || 0);
     }
     // Capability columns — supported rules first.
-    const aYes = av === "yes" ? 1 : 0;
-    const bYes = bv === "yes" ? 1 : 0;
-    if (aYes !== bYes) return bYes - aYes;
+    if (header === "validation" || header === "revocation") {
+      const aYes = av === "yes" ? 1 : 0;
+      const bYes = bv === "yes" ? 1 : 0;
+      if (aYes !== bYes) return bYes - aYes;
+    }
     return av.localeCompare(bv, undefined, { numeric: true, sensitivity: "base" });
   }
 

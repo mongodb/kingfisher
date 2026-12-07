@@ -36,10 +36,16 @@ use crate::{
     validation_body,
     validation_rate_limit::ValidationRateLimiter,
 };
+use kingfisher_scanner::validation::betterleaks::BetterleaksAnalysisEvidence;
+
+struct AccessMapCandidate {
+    request: AccessMapRequest,
+    betterleaks_evidence: Option<BetterleaksAnalysisEvidence>,
+}
 
 #[derive(Clone, Default)]
 pub struct AccessMapCollector {
-    inner: Arc<DashMap<u64, AccessMapRequest>>,
+    inner: Arc<DashMap<u64, AccessMapCandidate>>,
     finding_fingerprints: Arc<DashMap<u64, FxHashSet<String>>>,
     fastly_activity: Arc<DashMap<u64, FastlyValidationActivity>>,
     internal_ip_policy: RuleInternalIpPolicy,
@@ -121,11 +127,19 @@ impl AccessMapCollector {
         self
     }
     fn record_request(&self, key: u64, request: AccessMapRequest) {
+        self.record_request_with_evidence(key, request, None);
+    }
+    fn record_request_with_evidence(
+        &self,
+        key: u64,
+        request: AccessMapRequest,
+        betterleaks_evidence: Option<BetterleaksAnalysisEvidence>,
+    ) {
         self.finding_fingerprints
             .entry(key)
             .or_default()
             .insert(request.finding_fingerprint().to_string());
-        self.inner.entry(key).or_insert(request);
+        self.inner.entry(key).or_insert(AccessMapCandidate { request, betterleaks_evidence });
     }
 
     pub fn record_aws(
@@ -634,11 +648,12 @@ impl AccessMapCollector {
                     .finding_fingerprints
                     .get(&key)
                     .map(|fingerprints| fingerprints.iter().cloned().collect::<Vec<_>>())
-                    .unwrap_or_else(|| vec![entry.value().finding_fingerprint().to_string()]);
+                    .unwrap_or_else(|| vec![entry.request.finding_fingerprint().to_string()]);
                 finding_fingerprints.sort();
                 CollectedAccessMapRequest {
-                    request: entry.value().clone(),
+                    request: entry.request.clone(),
                     finding_fingerprints,
+                    betterleaks_evidence: entry.betterleaks_evidence.clone(),
                     fastly_activity: self
                         .fastly_activity
                         .get(&key)
@@ -1951,7 +1966,10 @@ fn record_betterleaks_access_map(
             format!("expr-analysis|{}|{:?}|{:?}", om.rule.id(), captures, om.dependent_captures)
                 .as_bytes(),
         );
-        collector.record_request(
+        let cached = crate::validation::cached_betterleaks_validation(om);
+        let (validation_result, evidence) =
+            cached.map_or((None, None), |cached| (Some(cached.result), cached.evidence));
+        collector.record_request_with_evidence(
             key,
             AccessMapRequest::Betterleaks(Box::new(
                 crate::access_map::betterleaks::AnalysisRequest {
@@ -1960,10 +1978,11 @@ fn record_betterleaks_access_map(
                     config: validation.clone(),
                     captures: captures.to_vec(),
                     globals,
-                    validation_result: crate::validation::cached_betterleaks_validation(om),
+                    validation_result,
                     fingerprint: fingerprint.to_owned(),
                 },
             )),
+            evidence,
         );
         return;
     }
@@ -2102,6 +2121,7 @@ fn record_betterleaks_access_map(
             }
         }
         BetterleaksAccessMapHandler::Pinecone => collector.record_pinecone(token, fp()),
+        BetterleaksAccessMapHandler::Sendgrid => collector.record_sendgrid(token, fp()),
         BetterleaksAccessMapHandler::Sendinblue => collector.record_sendinblue(token, fp()),
         BetterleaksAccessMapHandler::Stripe => collector.record_stripe(token, fp()),
         BetterleaksAccessMapHandler::WeightsAndBiases => {
@@ -2632,7 +2652,7 @@ mod tests {
         type AccessMapCase<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
 
         let mut rules = kingfisher_rules::get_betterleaks_rules(Some(Confidence::Low)).unwrap();
-        let cases: [AccessMapCase<'_>; 3] = [
+        let cases: [AccessMapCase<'_>; 4] = [
             (
                 "betterleaks.auth0-client-secret.1",
                 "auth0-client-secret",
@@ -2644,6 +2664,7 @@ mod tests {
                 "paypal-client-secret",
                 &[("PAYPAL_CLIENT_ID_1", "paypal-client-id")],
             ),
+            ("betterleaks.sendgrid-api-token", "SG.sendgrid-token", &[]),
         ];
         let collector = AccessMapCollector::default();
 
@@ -2673,6 +2694,10 @@ mod tests {
             request,
             AccessMapRequest::PayPal { client_id, client_secret, .. }
                 if client_id == "paypal-client-id" && client_secret == "paypal-client-secret"
+        )));
+        assert!(requests.iter().any(|request| matches!(
+            request,
+            AccessMapRequest::SendGrid { token, .. } if token == "SG.sendgrid-token"
         )));
     }
 

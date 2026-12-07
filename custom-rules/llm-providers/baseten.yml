@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Baseten API Key
+    id: kingfisher.baseten-api-key
+    confidence: high
+    pattern: '(?:\A|[^A-Za-z0-9_.-])(b10_[A-Za-z0-9]{8}\.[A-Za-z0-9]{32})(?:[^A-Za-z0-9_.-]|\z)'
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+    examples:
+      - 'BASETEN_API_KEY="b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"'
+      - 'Authorization: Bearer b10_rL68Jk5x.P4ZDdfv4BvNsQ9k8tW3wMc7e1UCgxTa6'
+    negative_examples:
+      - 'b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfF'
+      - 'b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFqR'
+      - 'b10_T9wp32Dc****'
+      - 'b10_aaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa12'
+      - 'other_b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq'
+    references:
+      - https://docs.baseten.co/organization/api-keys#api-key-format
+      - https://www.baseten.co/resources/changelog/upcoming-change-to-baseten-api-key-format
+      - https://docs.baseten.co/reference/management-api/api-keys/lists-the-users-api-keys
+      - https://docs.baseten.co/organization/api-keys#revoke-a-key
+      - https://github.com/basetenlabs/baseten-cli/blob/7f5fa6c314dbfb438a47e233b32d37124f163da7/LICENSE
+      - https://github.com/basetenlabs/baseten-cli/blob/7f5fa6c314dbfb438a47e233b32d37124f163da7/internal/cmd/command.org_apikey_test.go#L8-L15
+      - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/LICENSE
+      - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/client/management.go#L58-L85
+      - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/client/managementapi/client.gen.go#L622-L631
+      - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/client/managementapi/client.gen.go#L157-L166
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^b10_[A-Za-z0-9]{8}[.][A-Za-z0-9]{32}$" ? (
+            let r = http.get("https://api.baseten.co/v1/api_keys?created_by_me=true",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.keys) == "array" ? {"result": "valid"} :
+              r.status == 401 && r.json?.code == "UNAUTHENTICATED"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "invalid Baseten API key format"}
+
+  - name: Baseten Legacy API Key Assignment
+    id: kingfisher.baseten-legacy-api-key
+    confidence: medium
+    pattern: |
+      (?xi)
+      \b baseten (?:.|[\n\r]){0,32}?
+      (?: secret | private | access | api | auth )? [._\x20-]? (?: key | token | secret )
+      ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
+      (?-i:([A-Za-z0-9_-]{24,128})) (?: [\s"'\x60,;)\]}] | \z )
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [replace-with, replace_with, your-api-key, your_api_key, example, placeholder]
+    examples:
+      - 'BASETEN_API_KEY="Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"'
+      - 'BASETEN_TRUSS_AUTH_API_KEY="Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"'
+      - |-
+        baseten:
+          api_key: "Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"
+      - 'baseten_auth_token = "Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"'
+    negative_examples:
+      - 'BASETEN_API_KEY="b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"'
+      - 'BASETEN_TRUSS_AUTH_API_KEY="b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"'
+      - 'BASETEN_API_KEY="replace-with-your-baseten-api-key"'
+      - 'API_KEY="Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"'
+    references:
+      - https://docs.baseten.co/organization/api-keys#api-key-format
+      - https://docs.baseten.co/reference/management-api/api-keys/lists-the-users-api-keys
+      - https://docs.baseten.co/organization/api-keys#revoke-a-key
+      - https://github.com/basetenlabs/truss/blob/61f35a46d2a434ad4ff824ae8263686c12de3513/LICENSE
+      - https://github.com/basetenlabs/truss/blob/61f35a46d2a434ad4ff824ae8263686c12de3513/truss/remote/baseten/auth.py#L46-L49
+      - https://github.com/basetenlabs/truss/blob/61f35a46d2a434ad4ff824ae8263686c12de3513/truss/remote/baseten/auth.py#L108-L119
+      - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/LICENSE
+      - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/client/management.go#L58-L85
+      - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/client/managementapi/client.gen.go#L622-L631
+      - https://github.com/basetenlabs/baseten-go/blob/f232622ea9bb21b36145479e510c6e44939b2680/client/managementapi/client.gen.go#L157-L166
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^[A-Za-z0-9_-]{24,128}$" ? (
+            let r = http.get("https://api.baseten.co/v1/api_keys?created_by_me=true",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.keys) == "array" ? {"result": "valid"} :
+              r.status == 401 && r.json?.code == "UNAUTHENTICATED"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "invalid Baseten legacy API key format"}

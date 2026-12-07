@@ -27,10 +27,9 @@ pub fn is_binary_file(path: &Path) -> Result<bool> {
 
     let mut file = fs::File::open(path)?;
 
-    let mut buffer = vec![0; 8192];
+    let mut buffer = [0u8; MAX_PEEK_SIZE];
     let n = file.read(&mut buffer)?;
-    buffer.truncate(n);
-    Ok(is_binary(&buffer))
+    Ok(is_binary(&buffer[..n]))
 }
 
 #[cfg(test)]

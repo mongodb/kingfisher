@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,19 @@ fn bounded_private_key_pattern(pattern: &str) -> String {
     let (begin, _) = pattern.split_once(r"[\s\S-]{64,}?").expect("known source pattern");
     let end = begin.strip_prefix("(?i)").expect("known source flags").replace("BEGIN", "END");
     format!(r"{begin}[\s\S-]*?{end}")
+}
+
+// Betterleaks v2.0.0-rc.17's Upstash developer rule puts `$` inside two
+// alternation branches that are followed by `[\s\S]` scans. Rust regex matches
+// that branch only at end-of-text, so it can never contribute a match; Vectorscan
+// rejects the embedded end anchor. Removing those dead branches is
+// match-equivalent. Custom configs keep their source bytes.
+fn vectorscan_end_anchors(rule_id: &str, pattern: &str) -> String {
+    const SOURCE: &str = r#"(?i)(?:upstash[_. -](?:developer[_. -])?api[_. -](?:key|token))(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}((?:[a-z0-9_+%.-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?:[a-z0-9+/]{4}){14,100}(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?))(?:\\?['"\x60]|[\s;)]|\\[nr]|$)|(?i:\bhttps://api\.upstash\.com(?:[/\s'"\x60?#]|$)[\s\S]{0,300}?\b(?:([a-z0-9_+%.-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|basic[ \t]+((?:[a-z0-9+/]{4}){14,100}(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?))(?:[\s'"\x60,;)}\]]|$))|(?i:\b(?:([a-z0-9_+%.-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|basic[ \t]+((?:[a-z0-9+/]{4}){14,100}(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?))(?:[\s'"\x60,;)}\]]|$)[\s\S]{0,300}?\bhttps://api\.upstash\.com(?:[/\s'"\x60?#]|$))"#;
+    if rule_id != "upstash-developer-api-key.1" || pattern != SOURCE {
+        return pattern.to_string();
+    }
+    pattern.replace(r"|$)[\s\S]", r") [\s\S]").replace(r") [\s\S]", r")[\s\S]")
 }
 
 /// Relax assignment context without copying provider token formats into the overlay.
@@ -127,6 +141,8 @@ struct BetterleaksRule {
     keywords: Vec<String>,
     #[serde(default)]
     skip_report: bool,
+    #[serde(default)]
+    kingfisher_expr_semantics: BetterleaksExprSemantics,
     validate: Option<String>,
     analyze: Option<String>,
     revoke: Option<String>,
@@ -159,6 +175,8 @@ struct CapabilityOverlay {
 
 #[derive(Clone, Default, Deserialize)]
 struct RuleCapabilities {
+    #[serde(default)]
+    references: Vec<String>,
     #[serde(default)]
     verify_candidates: Vec<String>,
     access_map: Option<BetterleaksAccessMap>,
@@ -205,6 +223,8 @@ struct ImportedRule {
     name: String,
     id: String,
     pattern: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    references: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
     specificity: i64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -272,12 +292,31 @@ enum EthereumValidation {
 struct BetterleaksValidation {
     source: String,
     expression: BetterleaksExpr,
+    #[serde(skip_serializing_if = "BetterleaksExprSemantics::is_legacy")]
+    expr_semantics: BetterleaksExprSemantics,
     #[serde(skip_serializing_if = "Option::is_none")]
     analyze: Option<BetterleaksExpr>,
     #[serde(default)]
     components: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BetterleaksCapabilities::is_empty")]
     capabilities: BetterleaksCapabilities,
+}
+
+/// JSON and expression semantics used by a provider validation or analysis program.
+#[derive(
+    Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BetterleaksExprSemantics {
+    #[default]
+    Legacy,
+    Betterleaks,
+}
+
+impl BetterleaksExprSemantics {
+    pub(crate) fn is_legacy(&self) -> bool {
+        *self == Self::Legacy
+    }
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -330,6 +369,7 @@ enum BetterleaksAccessMapHandler {
     Openai,
     Paypal,
     Pinecone,
+    Sendgrid,
     Sendinblue,
     Stripe,
     WeightsAndBiases,
@@ -437,7 +477,17 @@ enum BetterleaksExpr {
 
 #[allow(dead_code)]
 pub fn import_config(contents: &str, source: &str, capabilities: &str) -> Result<String> {
-    import_config_with_namespace(contents, source, capabilities, "betterleaks.", true)
+    import_config_with_references(contents, source, capabilities, &BTreeMap::new())
+}
+
+#[allow(dead_code)]
+pub fn import_config_with_references(
+    contents: &str,
+    source: &str,
+    capabilities: &str,
+    references: &BTreeMap<String, String>,
+) -> Result<String> {
+    import_config_with_namespace(contents, source, capabilities, "betterleaks.", true, references)
 }
 
 /// Import a Betterleaks TOML config supplied as a Kingfisher custom rule file.
@@ -446,13 +496,32 @@ pub fn import_config(contents: &str, source: &str, capabilities: &str) -> Result
 /// Betterleaks detector with the same upstream ID.
 #[allow(dead_code)]
 pub(crate) fn import_custom_config(contents: &str, source: &str) -> Result<String> {
-    import_config_with_namespace(contents, source, "version: 1\nrules: {}\n", "custom.", false)
+    import_config_with_namespace(
+        contents,
+        source,
+        "version: 1\nrules: {}\n",
+        "custom.",
+        false,
+        &BTreeMap::new(),
+    )
 }
 
 /// Parse custom YAML Expr source into the same portable representation as imported TOML.
 #[allow(dead_code)]
 pub(crate) fn parse_custom_expression(source: &str) -> Result<serde_json::Value> {
     Ok(serde_json::to_value(parse_expression(source)?)?)
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_custom_provider_expression(
+    source: &str,
+    semantics: BetterleaksExprSemantics,
+) -> Result<serde_json::Value> {
+    if semantics.is_legacy() {
+        parse_custom_expression(source)
+    } else {
+        Ok(serde_json::to_value(parse_upstream_expression(source)?)?)
+    }
 }
 
 fn resolve_config(
@@ -579,6 +648,9 @@ fn validate_source_config(config: &BetterleaksConfig) -> Result<()> {
         if rule.analyze.is_some() && rule.validate.is_none() {
             bail!("analysis on {} requires a validation expression", rule.id);
         }
+        if !rule.kingfisher_expr_semantics.is_legacy() && rule.validate.is_none() {
+            bail!("kingfisherExprSemantics on {} requires a validation expression", rule.id);
+        }
         let mut components = BTreeSet::new();
         for component in rule.components.as_deref().unwrap_or_default() {
             if component.id == rule.id {
@@ -625,6 +697,7 @@ fn import_config_with_namespace(
     capabilities: &str,
     namespace: &str,
     filter_builtins: bool,
+    references: &BTreeMap<String, String>,
 ) -> Result<String> {
     let source_config = resolve_config(contents, &mut Vec::new(), 0)?;
     validate_source_config(&source_config)?;
@@ -634,10 +707,11 @@ fn import_config_with_namespace(
         bail!("unsupported Betterleaks capability overlay version {}", capability_overlay.version);
     }
     let source_count = source_config.rules.len();
+    let parse_source = if filter_builtins { parse_upstream_expression } else { parse_expression };
     let mut prefilter = source_config
         .prefilter
         .as_deref()
-        .map(parse_expression)
+        .map(parse_source)
         .transpose()
         .context("failed to parse the Betterleaks global prefilter")?;
     if let Some(expression) = prefilter.as_mut() {
@@ -650,7 +724,7 @@ fn import_config_with_namespace(
     let global_filter = source_config
         .filter
         .as_deref()
-        .map(parse_expression)
+        .map(parse_source)
         .transpose()
         .context("failed to parse the Betterleaks global filter")?;
     if let Some(expression) = global_filter.as_ref() {
@@ -696,6 +770,8 @@ fn import_config_with_namespace(
                 == Some("malformedPrivateKey(finding[\"secret\"])")
         {
             bounded_private_key_pattern(&source_pattern)
+        } else if filter_builtins {
+            vectorscan_end_anchors(&source_rule.id, &source_pattern)
         } else {
             source_pattern
         };
@@ -765,11 +841,21 @@ fn import_config_with_namespace(
         }
         let validation_source =
             rule_capabilities.validation_override.as_deref().or(source_rule.validate.as_deref());
+        let provider_parser = if source_rule.kingfisher_expr_semantics.is_legacy() {
+            parse_source
+        } else {
+            parse_upstream_expression
+        };
+        let parse_validation = if rule_capabilities.validation_override.is_some() {
+            parse_expression
+        } else {
+            provider_parser
+        };
         let validation_expression = if rule_capabilities.validation.is_some() {
             None
         } else {
             validation_source
-                .map(parse_expression)
+                .map(parse_validation)
                 .transpose()
                 .with_context(|| format!("failed to parse validation for {}", source_rule.id))?
         };
@@ -778,12 +864,13 @@ fn import_config_with_namespace(
                 format!("unsupported validation operation in {}", source_rule.id)
             })?;
         }
-        let analysis_expression = source_rule
-            .analyze
-            .as_deref()
-            .map(parse_expression)
-            .transpose()
-            .with_context(|| format!("failed to parse analysis for {}", source_rule.id))?;
+        let analysis_expression =
+            source_rule
+                .analyze
+                .as_deref()
+                .map(provider_parser)
+                .transpose()
+                .with_context(|| format!("failed to parse analysis for {}", source_rule.id))?;
         if let Some(expression) = analysis_expression.as_ref() {
             validate_analysis_expression(expression)
                 .with_context(|| format!("unsupported analysis operation in {}", source_rule.id))?;
@@ -818,6 +905,7 @@ fn import_config_with_namespace(
                 Validation::Betterleaks(Box::new(BetterleaksValidation {
                     source: validation_source.expect("parsed validation has source").to_string(),
                     expression,
+                    expr_semantics: source_rule.kingfisher_expr_semantics,
                     analyze: analysis_expression,
                     components: components.clone(),
                     capabilities: BetterleaksCapabilities {
@@ -861,7 +949,7 @@ fn import_config_with_namespace(
         let rule_filter = source_rule
             .filter
             .as_deref()
-            .map(parse_expression)
+            .map(parse_source)
             .transpose()
             .with_context(|| format!("failed to parse filter for {}", source_rule.id))?;
         if let Some(expression) = rule_filter.as_ref() {
@@ -896,6 +984,12 @@ fn import_config_with_namespace(
             },
             id: qualify_id(&source_rule.id, namespace),
             pattern: source_pattern,
+            references: references
+                .get(&source_rule.id)
+                .cloned()
+                .into_iter()
+                .chain(rule_capabilities.references)
+                .collect(),
             specificity: source_rule.specificity,
             tags: source_rule.tags,
             keywords: if rule_capabilities.bare { Vec::new() } else { source_rule.keywords },
@@ -907,7 +1001,7 @@ fn import_config_with_namespace(
             revocation: match (rule_capabilities.revocation, source_rule.revoke.as_deref()) {
                 (Some(revocation), _) => Some(revocation),
                 (None, Some(source)) => {
-                    let expression = parse_expression(source).with_context(|| {
+                    let expression = parse_source(source).with_context(|| {
                         format!("failed to parse revocation for {}", source_rule.id)
                     })?;
                     validate_revocation_expression(&expression).with_context(|| {
@@ -917,6 +1011,7 @@ fn import_config_with_namespace(
                         BetterleaksValidation {
                             source: source.to_string(),
                             expression,
+                            expr_semantics: BetterleaksExprSemantics::Legacy,
                             analyze: None,
                             components,
                             capabilities: BetterleaksCapabilities::default(),
@@ -967,6 +1062,10 @@ fn aws_session_token_rule(namespace: &str) -> ImportedRule {
         name: "AWS Session Token".to_string(),
         id: qualify_id("aws-session-token", namespace),
         pattern: r#"(?x)\b(?i:AWS[_-]?(?:SESSION|SECURITY)[_-]?TOKEN)\b["']?\s*(?:=|:)\s*["']?([A-Za-z0-9/+=._-]{16,2048})(?:["'\s,;}]|$)"#.to_string(),
+        references: [
+            "https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_temp_use-resources.html",
+            "https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html",
+        ].map(str::to_owned).into(),
         specificity: 0,
         tags: Vec::new(),
         keywords: Vec::new(),
@@ -1330,6 +1429,7 @@ fn validate_filter_expression(expression: &BetterleaksExpr) -> Result<()> {
                     | "count"
                     | "lastIndexOf"
                     | "replace"
+                    | "sum"
             ) {
                 bail!("unsupported Betterleaks filter builtin {name:?}");
             }
@@ -1437,9 +1537,34 @@ fn validate_provider_expression(
 ) -> Result<()> {
     match expression {
         BetterleaksExpr::Call { callee, arguments } => {
+            let time_method = !revoke
+                && matches!(
+                    callee.as_ref(),
+                    BetterleaksExpr::Member { property, method: true, .. }
+                        if matches!(
+                            property.as_ref(),
+                            BetterleaksExpr::String { value }
+                                if matches!(
+                                    value.as_str(),
+                                    "Unix" | "UnixMilli" | "UnixMicro" | "UnixNano" | "Format"
+                                    | "String" | "Add" | "Sub" | "Before" | "After" | "Equal"
+                                    | "UTC" | "In" | "Year" | "Month" | "Day" | "Hour" | "Minute"
+                                    | "Second" | "Nanosecond" | "Hours" | "Minutes" | "Seconds"
+                                    | "Milliseconds" | "Microseconds" | "Nanoseconds"
+                                    | "AddDate" | "Compare" | "GoString" | "ISOWeek" | "IsDST"
+                                    | "IsZero" | "Local" | "Location" | "Round" | "Truncate"
+                                    | "Weekday" | "YearDay" | "Zone" | "ZoneBounds" | "Abs"
+                                    | "AppendBinary" | "AppendFormat" | "AppendText" | "GobEncode"
+                                    | "MarshalBinary" | "MarshalJSON" | "MarshalText"
+                                )
+                        )
+                );
             let name = expression_name(callee)
+                .or_else(|| time_method.then(String::new))
                 .ok_or_else(|| anyhow!("dynamic function calls are not supported"))?;
-            let supported = (revoke && matches!(name.as_str(), "http.delete" | "revoke.unknown"))
+            let supported = time_method
+                || (!revoke && matches!(name.as_str(), "date" | "duration" | "now" | "timezone"))
+                || (revoke && matches!(name.as_str(), "http.delete" | "revoke.unknown"))
                 || (analyze && name == "analysis.capabilities")
                 || if let BetterleaksExpr::Member { method: true, .. } = callee.as_ref() {
                     matches!(name.rsplit('.').next(), Some("contains" | "split"))
@@ -1502,12 +1627,16 @@ fn validate_provider_expression(
                             | "size"
                             | "substring"
                             | "toJSON"
+                            | "toBase64"
+                            | "fromBase64"
                             | "type"
                             | "string"
                             | "int"
+                            | "float"
                             | "len"
                             | "trim"
                             | "split"
+                            | "splitAfter"
                             | "matchesAny"
                             | "containsAny"
                             | "startsWithAny"
@@ -1526,6 +1655,9 @@ fn validate_provider_expression(
                             | "join"
                             | "keys"
                             | "values"
+                            | "toPairs"
+                            | "fromPairs"
+                            | "take"
                             | "get"
                             | "fromJSON"
                             | "trimPrefix"
@@ -1540,10 +1672,19 @@ fn validate_provider_expression(
                             | "min"
                             | "max"
                             | "mean"
+                            | "median"
                             | "abs"
                             | "ceil"
                             | "floor"
                             | "round"
+                            | "bitand"
+                            | "bitor"
+                            | "bitxor"
+                            | "bitnand"
+                            | "bitshl"
+                            | "bitshr"
+                            | "bitushr"
+                            | "bitnot"
                     )
                 };
             if !supported {
@@ -1570,6 +1711,10 @@ fn validate_provider_expression(
                     | "count"
                     | "lastIndexOf"
                     | "replace"
+                    | "groupBy"
+                    | "sortBy"
+                    | "reduce"
+                    | "sum"
             ) {
                 bail!("unsupported Betterleaks validation builtin {name:?}");
             }
@@ -1578,7 +1723,7 @@ fn validate_provider_expression(
             }
         }
         BetterleaksExpr::Unary { operator, node } => {
-            if !matches!(operator.as_str(), "!" | "not" | "-") {
+            if !matches!(operator.as_str(), "!" | "not" | "-" | "+") {
                 bail!("unsupported Betterleaks validation unary operator {operator:?}");
             }
             validate_provider_expression(node, revoke, analyze)?;
@@ -1703,9 +1848,10 @@ fn is_zero(value: &i64) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
     Identifier(String),
-    Integer(i64),
-    Float(String),
+    Integer(i64, String),
+    Float(String, String),
     String(String),
+    Bytes(Vec<u8>),
     Bool(bool),
     Nil,
     Let,
@@ -1717,6 +1863,7 @@ enum Token {
     RBrace,
     Comma,
     Colon,
+    DoubleColon,
     Semicolon,
     Dot,
     OptionalDot,
@@ -1726,17 +1873,41 @@ enum Token {
 }
 
 fn parse_expression(source: &str) -> Result<BetterleaksExpr> {
-    Parser::new(source)?.parse_program(Token::Eof)
+    Parser::new(source, Precedence::Legacy)?.parse_program(Token::Eof)
+}
+
+fn parse_upstream_expression(source: &str) -> Result<BetterleaksExpr> {
+    Parser::new(source, Precedence::Upstream)?.parse_program(Token::Eof)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Precedence {
+    Legacy,
+    Upstream,
 }
 
 struct Parser {
     tokens: Vec<Token>,
     position: usize,
+    precedence: Precedence,
+    expanded_nodes: usize,
+    expanded_text_bytes: usize,
 }
 
+// Only syntax that evaluates the same source operand twice consumes this budget.
+// Nested omitted-branch ternaries would otherwise duplicate an AST exponentially.
+const MAX_EXPANDED_EXPR_NODES: usize = 512;
+const MAX_EXPANDED_EXPR_TEXT_BYTES: usize = 1024 * 1024;
+
 impl Parser {
-    fn new(source: &str) -> Result<Self> {
-        Ok(Self { tokens: lex(source)?, position: 0 })
+    fn new(source: &str, precedence: Precedence) -> Result<Self> {
+        Ok(Self {
+            tokens: lex(source)?,
+            position: 0,
+            precedence,
+            expanded_nodes: 0,
+            expanded_text_bytes: 0,
+        })
     }
 
     fn parse_program(&mut self, terminator: Token) -> Result<BetterleaksExpr> {
@@ -1749,18 +1920,8 @@ impl Parser {
             self.expect(Token::Semicolon)?;
             declarations.push((name, value));
         }
-        let mut expression = self.parse_expr(0)?;
-        if self.peek() == &Token::Semicolon {
-            self.advance();
-            let rest = self.parse_program(terminator)?;
-            expression = BetterleaksExpr::Sequence { nodes: vec![expression, rest] };
-        } else {
-            if terminator != Token::Eof {
-                self.expect(terminator)?;
-            } else {
-                self.expect(Token::Eof)?;
-            }
-        }
+        let expression = self.parse_expr(0)?;
+        let mut expression = self.finish_program(expression, terminator)?;
         for (name, value) in declarations.into_iter().rev() {
             expression = BetterleaksExpr::VariableDeclarator {
                 name,
@@ -1771,12 +1932,37 @@ impl Parser {
         Ok(expression)
     }
 
-    fn parse_expr(&mut self, min_precedence: u8) -> Result<BetterleaksExpr> {
+    fn finish_program(
+        &mut self,
+        expression: BetterleaksExpr,
+        terminator: Token,
+    ) -> Result<BetterleaksExpr> {
+        if self.peek() != &Token::Semicolon {
+            self.expect(terminator)?;
+        } else {
+            self.advance();
+            if self.peek() != &Token::Eof || terminator != Token::Eof {
+                let rest = self.parse_program(terminator)?;
+                return Ok(BetterleaksExpr::Sequence { nodes: vec![expression, rest] });
+            }
+        }
+        Ok(expression)
+    }
+
+    fn parse_expr(&mut self, min_precedence: u16) -> Result<BetterleaksExpr> {
+        if min_precedence == 0 && self.at_keyword("if") {
+            return self.parse_if();
+        }
         let mut left = self.parse_prefix()?;
+        let mut previous_coalescing = false;
         loop {
             if self.peek() == &Token::Question && min_precedence == 0 {
                 self.advance();
-                let exp1 = self.parse_expr(0)?;
+                let exp1 = if self.peek() == &Token::Colon {
+                    self.duplicate_operand(&left)?
+                } else {
+                    self.parse_expr(0)?
+                };
                 self.expect(Token::Colon)?;
                 let exp2 = self.parse_expr(0)?;
                 left = BetterleaksExpr::Conditional {
@@ -1784,46 +1970,194 @@ impl Parser {
                     exp1: Box::new(exp1),
                     exp2: Box::new(exp2),
                 };
+                previous_coalescing = false;
                 continue;
             }
 
             let Token::Operator(operator) = self.peek() else {
                 break;
             };
-            if operator == "=" {
-                break;
-            }
-            let Some((precedence, right_associative)) = binary_precedence(operator) else {
+            let negated = operator == "not";
+            let operator = if negated {
+                match self.tokens.get(self.position + 1) {
+                    Some(Token::Operator(op))
+                        if matches!(
+                            op.as_str(),
+                            "in" | "matches" | "contains" | "startsWith" | "endsWith"
+                        ) =>
+                    {
+                        op
+                    }
+                    _ => break,
+                }
+            } else {
+                operator
+            };
+            let Some((precedence, right_associative)) =
+                binary_precedence(operator, self.precedence)
+            else {
                 break;
             };
             if precedence < min_precedence {
                 break;
             }
+            if self.precedence == Precedence::Upstream
+                && previous_coalescing
+                && !matches!(operator.as_str(), "??" | "|")
+            {
+                bail!("coalescing and another binary operator require parentheses");
+            }
+            previous_coalescing = operator == "??";
             let operator = operator.clone();
             self.advance();
+            if negated {
+                self.advance();
+            }
+            if operator == "|" {
+                let value = self.take_identifier("function name after `|`")?;
+                let mut arguments = vec![left];
+                arguments.extend(self.parse_arguments()?);
+                left = Self::make_call(BetterleaksExpr::Identifier { value }, arguments);
+                continue;
+            }
             let right =
                 self.parse_expr(if right_associative { precedence } else { precedence + 1 })?;
-            let binary = BetterleaksExpr::Binary {
-                operator: if operator == "not in" { "in".to_string() } else { operator.clone() },
-                left: Box::new(left),
-                right: Box::new(right),
+            let mut middle = if is_ordered_comparison(&operator) && self.at_ordered_comparison() {
+                Some(self.duplicate_operand(&right)?)
+            } else {
+                None
             };
-            left = if operator == "not in" {
+            let binary =
+                BetterleaksExpr::Binary { operator, left: Box::new(left), right: Box::new(right) };
+            left = if negated {
                 BetterleaksExpr::Unary { operator: "not".to_string(), node: Box::new(binary) }
             } else {
                 binary
             };
+            // An ordered chain short-circuits and reevaluates each shared operand if it continues.
+            while let Some(previous) = middle {
+                let Token::Operator(operator) = self.advance().clone() else { unreachable!() };
+                let right = self.parse_expr(precedence + 1)?;
+                middle = if self.at_ordered_comparison() {
+                    Some(self.duplicate_operand(&right)?)
+                } else {
+                    None
+                };
+                let next = BetterleaksExpr::Binary {
+                    operator,
+                    left: Box::new(previous),
+                    right: Box::new(right),
+                };
+                left = BetterleaksExpr::Binary {
+                    operator: "&&".to_string(),
+                    left: Box::new(left),
+                    right: Box::new(next),
+                };
+            }
         }
         Ok(left)
     }
 
+    fn at_ordered_comparison(&self) -> bool {
+        matches!(self.peek(), Token::Operator(operator) if is_ordered_comparison(operator))
+    }
+
+    fn duplicate_operand(&mut self, operand: &BetterleaksExpr) -> Result<BetterleaksExpr> {
+        use BetterleaksExpr as Expr;
+
+        let mut pending = vec![operand];
+        while let Some(node) = pending.pop() {
+            self.expanded_nodes += 1;
+            let text = match node {
+                Expr::Identifier { value }
+                | Expr::Float { value }
+                | Expr::String { value }
+                | Expr::Pointer { name: value }
+                | Expr::VariableDeclarator { name: value, .. }
+                | Expr::Builtin { name: value, .. }
+                | Expr::Unary { operator: value, .. }
+                | Expr::Binary { operator: value, .. } => value.len(),
+                _ => 0,
+            };
+            self.expanded_text_bytes = self.expanded_text_bytes.saturating_add(text);
+            if self.expanded_nodes > MAX_EXPANDED_EXPR_NODES
+                || self.expanded_text_bytes > MAX_EXPANDED_EXPR_TEXT_BYTES
+            {
+                bail!("Betterleaks expression operand expansion exceeds its size limit");
+            }
+            match node {
+                Expr::Unary { node, .. } | Expr::Chain { node } | Expr::Predicate { node } => {
+                    pending.push(node);
+                }
+                Expr::Binary { left, right, .. }
+                | Expr::Member { node: left, property: right, .. }
+                | Expr::VariableDeclarator { value: left, expr: right, .. }
+                | Expr::Pair { key: left, value: right } => pending.extend([&**left, &**right]),
+                Expr::Slice { node, from, to }
+                | Expr::Conditional { cond: node, exp1: from, exp2: to } => {
+                    pending.extend([&**node, &**from, &**to]);
+                }
+                Expr::Call { callee, arguments } => {
+                    pending.push(callee);
+                    pending.extend(arguments);
+                }
+                Expr::Builtin { arguments: nodes, .. }
+                | Expr::Sequence { nodes }
+                | Expr::Array { nodes }
+                | Expr::Map { pairs: nodes } => pending.extend(nodes),
+                Expr::Nil
+                | Expr::Identifier { .. }
+                | Expr::Integer { .. }
+                | Expr::Float { .. }
+                | Expr::Bool { .. }
+                | Expr::String { .. }
+                | Expr::Pointer { .. } => {}
+            }
+        }
+        Ok(operand.clone())
+    }
+
+    fn parse_if(&mut self) -> Result<BetterleaksExpr> {
+        self.advance();
+        let cond = self.parse_expr(0)?;
+        self.expect(Token::LBrace)?;
+        let exp1 = self.parse_program(Token::RBrace)?;
+        if !self.at_keyword("else") {
+            bail!("expected `else` after `if` branch");
+        }
+        self.advance();
+        let exp2 = if self.at_keyword("if") {
+            self.parse_if()?
+        } else {
+            self.expect(Token::LBrace)?;
+            self.parse_program(Token::RBrace)?
+        };
+        Ok(BetterleaksExpr::Conditional {
+            cond: Box::new(cond),
+            exp1: Box::new(exp1),
+            exp2: Box::new(exp2),
+        })
+    }
+
+    fn at_keyword(&self, keyword: &str) -> bool {
+        matches!(self.peek(), Token::Identifier(value) if value == keyword)
+    }
+
     fn parse_prefix(&mut self) -> Result<BetterleaksExpr> {
         if let Token::Operator(operator) = self.peek()
-            && matches!(operator.as_str(), "!" | "not" | "-")
+            && matches!(operator.as_str(), "!" | "not" | "-" | "+")
         {
             let operator = operator.clone();
             self.advance();
-            return Ok(BetterleaksExpr::Unary { operator, node: Box::new(self.parse_prefix()?) });
+            if self.precedence == Precedence::Legacy {
+                return Ok(BetterleaksExpr::Unary {
+                    operator,
+                    node: Box::new(self.parse_prefix()?),
+                });
+            }
+            let precedence = if matches!(operator.as_str(), "!" | "not") { 50 } else { 90 };
+            let node = self.parse_expr(precedence)?;
+            return self.parse_postfix(BetterleaksExpr::Unary { operator, node: Box::new(node) });
         }
         let primary = self.parse_primary()?;
         self.parse_postfix(primary)
@@ -1831,13 +2165,37 @@ impl Parser {
 
     fn parse_primary(&mut self) -> Result<BetterleaksExpr> {
         match self.advance().clone() {
-            Token::Identifier(value) if value == "#" => {
+            Token::Identifier(value) if value.starts_with('#') => {
                 Ok(BetterleaksExpr::Pointer { name: value })
             }
+            Token::Dot => {
+                let value = self.take_member_name()?;
+                Ok(BetterleaksExpr::Member {
+                    node: Box::new(BetterleaksExpr::Pointer { name: "#".to_string() }),
+                    property: Box::new(BetterleaksExpr::String { value }),
+                    optional: false,
+                    method: false,
+                })
+            }
             Token::Identifier(value) => Ok(BetterleaksExpr::Identifier { value }),
-            Token::Integer(value) => Ok(BetterleaksExpr::Integer { value }),
-            Token::Float(value) => Ok(BetterleaksExpr::Float { value }),
+            Token::DoubleColon => {
+                // Named calls already bypass local variables in this evaluator.
+                let value = self.take_identifier("function name after `::`")?;
+                let arguments = self.parse_arguments()?;
+                Ok(Self::make_call(BetterleaksExpr::Identifier { value }, arguments))
+            }
+            Token::Integer(value, _) => Ok(BetterleaksExpr::Integer { value }),
+            Token::Float(value, _) => Ok(BetterleaksExpr::Float { value }),
             Token::String(value) => Ok(BetterleaksExpr::String { value }),
+            Token::Bytes(value) => Ok(Self::make_call(
+                BetterleaksExpr::Member {
+                    node: Box::new(BetterleaksExpr::Identifier { value: "base64".to_string() }),
+                    property: Box::new(BetterleaksExpr::String { value: "decode".to_string() }),
+                    optional: false,
+                    method: false,
+                },
+                vec![BetterleaksExpr::String { value: STANDARD.encode(value) }],
+            )),
             Token::Bool(value) => Ok(BetterleaksExpr::Bool { value }),
             Token::Nil => Ok(BetterleaksExpr::Nil),
             Token::LParen => self.parse_program(Token::RParen),
@@ -1917,42 +2275,42 @@ impl Parser {
                 }
                 Token::LParen => {
                     let arguments = self.parse_arguments()?;
-                    if let BetterleaksExpr::Member { method, .. } = &mut node {
-                        *method = true;
-                    }
-                    let builtin_name = match &node {
-                        BetterleaksExpr::Identifier { value }
-                            if matches!(
-                                value.as_str(),
-                                "any"
-                                    | "all"
-                                    | "none"
-                                    | "one"
-                                    | "filter"
-                                    | "map"
-                                    | "find"
-                                    | "findLast"
-                                    | "findIndex"
-                                    | "findLastIndex"
-                                    | "count"
-                                    | "lastIndexOf"
-                                    | "replace"
-                            ) =>
-                        {
-                            Some(value.clone())
-                        }
-                        _ => None,
-                    };
-                    node = if let Some(name) = builtin_name {
-                        BetterleaksExpr::Builtin { name, arguments }
-                    } else {
-                        BetterleaksExpr::Call { callee: Box::new(node), arguments }
-                    };
+                    node = Self::make_call(node, arguments);
                 }
                 _ => break,
             }
         }
         Ok(if optional_chain { BetterleaksExpr::Chain { node: Box::new(node) } } else { node })
+    }
+
+    fn make_call(mut callee: BetterleaksExpr, arguments: Vec<BetterleaksExpr>) -> BetterleaksExpr {
+        if let BetterleaksExpr::Member { method, .. } = &mut callee {
+            *method = true;
+        }
+        if let BetterleaksExpr::Identifier { value } = &callee
+            && (matches!(
+                value.as_str(),
+                "any"
+                    | "all"
+                    | "none"
+                    | "one"
+                    | "filter"
+                    | "map"
+                    | "find"
+                    | "findLast"
+                    | "findIndex"
+                    | "findLastIndex"
+                    | "count"
+                    | "lastIndexOf"
+                    | "replace"
+                    | "groupBy"
+                    | "sortBy"
+                    | "reduce"
+            ) || (value == "sum" && arguments.len() > 1))
+        {
+            return BetterleaksExpr::Builtin { name: value.clone(), arguments };
+        }
+        BetterleaksExpr::Call { callee: Box::new(callee), arguments }
     }
 
     fn parse_arguments(&mut self) -> Result<Vec<BetterleaksExpr>> {
@@ -1987,31 +2345,50 @@ impl Parser {
             self.advance();
             return Ok(BetterleaksExpr::Map { pairs: Vec::new() });
         }
-        let is_map = matches!(self.peek(), Token::String(_) | Token::Identifier(_))
-            && self.tokens.get(self.position + 1) == Some(&Token::Colon);
-        if !is_map {
+        let mut key = if self.peek() == &Token::LParen {
+            let expression = self.parse_expr(0)?;
+            if self.peek() != &Token::Colon {
+                let node = self.finish_program(expression, Token::RBrace)?;
+                return Ok(BetterleaksExpr::Predicate { node: Box::new(node) });
+            }
+            expression
+        } else if self.tokens.get(self.position + 1) == Some(&Token::Colon)
+            && literal_map_key(self.peek()).is_some()
+        {
+            self.parse_map_key()?
+        } else {
             let node = self.parse_program(Token::RBrace)?;
             return Ok(BetterleaksExpr::Predicate { node: Box::new(node) });
-        }
+        };
 
         let mut pairs = Vec::new();
-        while self.peek() != &Token::RBrace {
-            let key = match self.advance().clone() {
-                Token::String(value) | Token::Identifier(value) => value,
-                token => bail!("unexpected map key {token:?}"),
-            };
+        loop {
             self.expect(Token::Colon)?;
             pairs.push(BetterleaksExpr::Pair {
-                key: Box::new(BetterleaksExpr::String { value: key }),
+                key: Box::new(key),
                 value: Box::new(self.parse_expr(0)?),
             });
             if self.peek() != &Token::Comma {
                 break;
             }
             self.advance();
+            if self.peek() == &Token::RBrace {
+                break;
+            }
+            key = self.parse_map_key()?;
         }
         self.expect(Token::RBrace)?;
         Ok(BetterleaksExpr::Map { pairs })
+    }
+
+    fn parse_map_key(&mut self) -> Result<BetterleaksExpr> {
+        if self.peek() == &Token::LParen {
+            return self.parse_expr(0);
+        }
+        let token = self.advance();
+        let value =
+            literal_map_key(token).ok_or_else(|| anyhow!("unexpected map key {token:?}"))?;
+        Ok(BetterleaksExpr::String { value: value.to_string() })
     }
 
     fn take_identifier(&mut self, description: &str) -> Result<String> {
@@ -2023,11 +2400,12 @@ impl Parser {
 
     fn take_member_name(&mut self) -> Result<String> {
         match self.advance().clone() {
-            Token::Identifier(value) | Token::Operator(value)
-                if value.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') =>
-            {
-                Ok(value)
-            }
+            Token::Identifier(value) => Ok(value),
+            Token::Operator(value) if value.chars().all(is_identifier_character) => Ok(value),
+            Token::Bool(true) => Ok("true".to_string()),
+            Token::Bool(false) => Ok("false".to_string()),
+            Token::Nil => Ok("nil".to_string()),
+            Token::Let => Ok("let".to_string()),
             token => bail!("expected member name, found {token:?}"),
         }
     }
@@ -2055,18 +2433,56 @@ impl Parser {
     }
 }
 
-fn binary_precedence(operator: &str) -> Option<(u8, bool)> {
+fn literal_map_key(token: &Token) -> Option<&str> {
+    Some(match token {
+        Token::String(value) | Token::Identifier(value) => value,
+        Token::Integer(_, spelling) | Token::Float(_, spelling) => spelling,
+        Token::Bool(true) => "true",
+        Token::Bool(false) => "false",
+        Token::Nil => "nil",
+        _ => return None,
+    })
+}
+
+fn is_identifier_character(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '#' | '$')
+}
+
+fn is_ordered_comparison(operator: &str) -> bool {
+    matches!(operator, "<" | "<=" | ">" | ">=")
+}
+
+fn binary_precedence(operator: &str, precedence: Precedence) -> Option<(u16, bool)> {
+    // Preserve the grouping of existing custom YAML and TOML expressions.
+    if precedence == Precedence::Legacy {
+        return Some(match operator {
+            "|" => (0, false),
+            "||" | "or" => (1, false),
+            "??" => (2, true),
+            "&&" | "and" => (3, false),
+            "==" | "!=" => (4, false),
+            "in" | "contains" | "startsWith" | "endsWith" | "matches" | "<" | "<=" | ">" | ">=" => {
+                (5, false)
+            }
+            "+" | "-" => (6, false),
+            "*" | "/" | "%" => (7, false),
+            ".." => (8, false),
+            "**" | "^" => (9, true),
+            _ => return None,
+        });
+    }
+    // Match the precedence of Expr 1.17.8, which the pinned Betterleaks uses.
     Some(match operator {
-        "||" | "or" => (1, false),
-        "??" => (2, true),
-        "&&" | "and" => (3, false),
-        "==" | "!=" => (4, false),
-        "in" | "not in" | "contains" | "startsWith" | "endsWith" | "matches" | "<" | "<=" | ">"
-        | ">=" => (5, false),
-        "+" | "-" => (6, false),
-        "*" | "/" | "%" => (7, false),
-        ".." => (8, false),
-        "**" | "^" => (9, true),
+        "|" => (0, false),
+        "||" | "or" => (10, false),
+        "&&" | "and" => (15, false),
+        "==" | "!=" | "in" | "contains" | "startsWith" | "endsWith" | "matches" | "<" | "<="
+        | ">" | ">=" => (20, false),
+        ".." => (25, false),
+        "+" | "-" => (30, false),
+        "*" | "/" | "%" => (60, false),
+        "**" | "^" => (100, true),
+        "??" => (500, false),
         _ => return None,
     })
 }
@@ -2086,11 +2502,18 @@ fn lex(source: &str) -> Result<Vec<Token>> {
             '{' => Token::LBrace,
             '}' => Token::RBrace,
             ',' => Token::Comma,
+            ':' if chars.peek().is_some_and(|(_, next)| *next == ':') => {
+                chars.next();
+                Token::DoubleColon
+            }
             ':' => Token::Colon,
             ';' => Token::Semicolon,
             '.' if chars.peek().is_some_and(|(_, next)| *next == '.') => {
                 chars.next();
                 Token::Operator("..".to_string())
+            }
+            '.' if chars.peek().is_some_and(|(_, next)| next.is_ascii_digit()) => {
+                lex_number(source, offset, ch, &mut chars)?
             }
             '.' => Token::Dot,
             '?' if chars.peek().is_some_and(|(_, next)| *next == '.') => {
@@ -2102,40 +2525,29 @@ fn lex(source: &str) -> Result<Vec<Token>> {
                 Token::Operator("??".to_string())
             }
             '?' => Token::Question,
-            '"' | '\'' | '`' => Token::String(read_string(&mut chars, ch)?),
+            '"' | '\'' => Token::String(String::from_utf8(read_quoted(&mut chars, ch, false)?)?),
+            '`' => Token::String(read_raw_string(&mut chars)?),
+            'b' | 'B' if chars.peek().is_some_and(|(_, next)| matches!(next, '\'' | '"')) => {
+                let (_, delimiter) = chars.next().expect("peeked delimiter exists");
+                Token::Bytes(read_quoted(&mut chars, delimiter, true)?)
+            }
             '/' if chars.peek().is_some_and(|(_, next)| *next == '/') => {
                 chars.next();
                 while chars.next().is_some_and(|(_, value)| value != '\n') {}
                 continue;
             }
-            '0'..='9' => {
-                let mut end = offset + ch.len_utf8();
-                while let Some((position, value)) = chars.peek().copied() {
-                    if value.is_ascii_digit() {
-                        chars.next();
-                        end = position + value.len_utf8();
-                    } else if value == '.'
-                        && !source[position..].starts_with("..")
-                        && !source[offset..end].contains('.')
-                    {
-                        chars.next();
-                        end = position + 1;
-                    } else {
-                        break;
-                    }
-                }
-                let raw = &source[offset..end];
-                if raw.contains('.') {
-                    Token::Float(raw.to_string())
-                } else {
-                    Token::Integer(raw.parse().with_context(|| format!("invalid integer {raw}"))?)
-                }
+            '/' if chars.peek().is_some_and(|(_, next)| *next == '*') => {
+                let Some(end) = source[offset + 2..].find("*/") else {
+                    bail!("unterminated block comment at byte {offset}");
+                };
+                let end = offset + end + 4;
+                while chars.next_if(|(position, _)| *position < end).is_some() {}
+                continue;
             }
-            'A'..='Z' | 'a'..='z' | '_' | '#' | '$' => {
-                let end = take_while_end(&mut chars, |value| {
-                    value.is_ascii_alphanumeric() || matches!(value, '_' | '#' | '$')
-                })
-                .max(offset + ch.len_utf8());
+            '0'..='9' => lex_number(source, offset, ch, &mut chars)?,
+            _ if is_identifier_character(ch) => {
+                let end =
+                    take_while_end(&mut chars, is_identifier_character).max(offset + ch.len_utf8());
                 let word = &source[offset..end];
                 match word {
                     "let" => Token::Let,
@@ -2143,33 +2555,7 @@ fn lex(source: &str) -> Result<Vec<Token>> {
                     "false" => Token::Bool(false),
                     "nil" => Token::Nil,
                     "and" | "or" | "in" | "contains" | "startsWith" | "endsWith" | "matches"
-                    | "not" => {
-                        if word == "not" {
-                            let saved = chars.clone();
-                            while chars.peek().is_some_and(|(_, value)| value.is_whitespace()) {
-                                chars.next();
-                            }
-                            let in_start = chars.peek().map(|(position, _)| *position);
-                            if let Some(in_start) = in_start {
-                                let mut lookahead = chars.clone();
-                                let in_end = take_while_end(&mut lookahead, |value| {
-                                    value.is_ascii_alphanumeric() || value == '_'
-                                });
-                                if &source[in_start..in_end] == "in" {
-                                    chars = lookahead;
-                                    Token::Operator("not in".to_string())
-                                } else {
-                                    chars = saved;
-                                    Token::Operator(word.to_string())
-                                }
-                            } else {
-                                chars = saved;
-                                Token::Operator(word.to_string())
-                            }
-                        } else {
-                            Token::Operator(word.to_string())
-                        }
-                    }
+                    | "not" => Token::Operator(word.to_string()),
                     _ => Token::Identifier(word.to_string()),
                 }
             }
@@ -2199,6 +2585,69 @@ fn lex(source: &str) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
+fn lex_number(
+    source: &str,
+    offset: usize,
+    first: char,
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+) -> Result<Token> {
+    if first == '0' {
+        let radix = match chars.peek().map(|(_, ch)| *ch) {
+            Some('x' | 'X') => 16,
+            Some('o' | 'O') => 8,
+            Some('b' | 'B') => 2,
+            _ => 10,
+        };
+        if radix != 10 {
+            chars.next();
+            let start = offset + 2;
+            let end = take_while_end(chars, |ch| ch.is_digit(radix) || ch == '_').max(start);
+            let raw = source[start..end].replace('_', "");
+            return Ok(Token::Integer(
+                i64::from_str_radix(&raw, radix)
+                    .with_context(|| format!("invalid radix-{radix} integer at byte {offset}"))?,
+                source[offset..end].to_string(),
+            ));
+        }
+    }
+
+    let is_digit = |ch: char| ch.is_ascii_digit() || ch == '_';
+    let mut end = take_while_end(chars, is_digit).max(offset + 1);
+    let mut float = first == '.';
+    if !float
+        && chars
+            .peek()
+            .is_some_and(|(position, ch)| *ch == '.' && !source[*position..].starts_with(".."))
+    {
+        chars.next();
+        float = true;
+        end = take_while_end(chars, is_digit).max(end + 1);
+    }
+    if matches!(chars.peek(), Some((_, 'e' | 'E'))) {
+        float = true;
+        chars.next();
+        if matches!(chars.peek(), Some((_, '+' | '-'))) {
+            chars.next();
+            end += 1;
+        }
+        end = take_while_end(chars, is_digit).max(end + 1);
+    }
+    let spelling = source[offset..end].to_string();
+    let raw = spelling.replace('_', "");
+    if float {
+        let number: f64 = raw.parse().with_context(|| format!("invalid float at byte {offset}"))?;
+        if !number.is_finite() {
+            bail!("non-finite float at byte {offset}");
+        }
+        Ok(Token::Float(raw, spelling))
+    } else {
+        Ok(Token::Integer(
+            raw.parse().with_context(|| format!("invalid integer at byte {offset}"))?,
+            spelling,
+        ))
+    }
+}
+
 fn take_while_end<I, F>(chars: &mut std::iter::Peekable<I>, predicate: F) -> usize
 where
     I: Iterator<Item = (usize, char)> + Clone,
@@ -2215,48 +2664,109 @@ where
     end
 }
 
-fn read_string<I>(chars: &mut std::iter::Peekable<I>, delimiter: char) -> Result<String>
+fn read_raw_string<I>(chars: &mut std::iter::Peekable<I>) -> Result<String>
 where
-    I: Iterator<Item = (usize, char)> + Clone,
+    I: Iterator<Item = (usize, char)>,
 {
     let mut result = String::new();
+    while let Some((_, value)) = chars.next() {
+        if value == '`' && chars.next_if(|(_, next)| *next == '`').is_none() {
+            return Ok(result);
+        }
+        result.push(value);
+    }
+    bail!("unterminated raw string")
+}
+
+fn read_quoted<I>(
+    chars: &mut std::iter::Peekable<I>,
+    delimiter: char,
+    bytes_literal: bool,
+) -> Result<Vec<u8>>
+where
+    I: Iterator<Item = (usize, char)>,
+{
+    let mut result = Vec::new();
+    let mut encoded = [0; 4];
     while let Some((offset, value)) = chars.next() {
         if value == delimiter {
             return Ok(result);
         }
-        if value != '\\' || delimiter == '`' {
-            result.push(value);
+        if value != '\\' {
+            if bytes_literal && value == '\n' {
+                bail!("unterminated byte literal at byte {offset}");
+            }
+            let value = if bytes_literal && value == '\r' { '\n' } else { value };
+            result.extend_from_slice(value.encode_utf8(&mut encoded).as_bytes());
             continue;
         }
         let (_, escaped) = chars.next().ok_or_else(|| anyhow!("unterminated escape"))?;
-        result.push(match escaped {
+        let value = match escaped {
+            'a' => '\u{07}',
             'n' => '\n',
             'r' => '\r',
             't' => '\t',
-            'b' => '\u{0008}',
-            'f' => '\u{000c}',
+            'b' => '\u{08}',
+            'f' => '\u{0c}',
+            'v' => '\u{0b}',
             '\\' => '\\',
-            '/' => '/',
-            '\'' => '\'',
-            '"' => '"',
-            'u' => {
-                let mut codepoint = String::new();
-                for _ in 0..4 {
-                    let (_, digit) = chars
-                        .next()
-                        .ok_or_else(|| anyhow!("invalid unicode escape at byte {offset}"))?;
-                    if !digit.is_ascii_hexdigit() {
-                        bail!("invalid unicode escape at byte {offset}");
-                    }
-                    codepoint.push(digit);
+            '/' if !bytes_literal => '/',
+            '\'' | '"' if !bytes_literal || escaped == delimiter => escaped,
+            'x' | '0'..='3' => {
+                let code = if escaped == 'x' {
+                    read_escape_digits(chars, 16, 2, offset)?
+                } else {
+                    escaped.to_digit(8).expect("matched octal digit") * 64
+                        + read_escape_digits(chars, 8, 2, offset)?
+                };
+                if bytes_literal {
+                    result.push(code as u8);
+                    continue;
                 }
-                char::from_u32(u32::from_str_radix(&codepoint, 16)?)
-                    .ok_or_else(|| anyhow!("invalid unicode escape at byte {offset}"))?
+                char::from_u32(code).expect("byte is a valid Unicode code point")
+            }
+            'u' | 'U' if !bytes_literal => {
+                let code = if escaped == 'u' && chars.next_if(|(_, ch)| *ch == '{').is_some() {
+                    let mut code = 0;
+                    let mut count = 0;
+                    while let Some((_, ch)) = chars.next_if(|(_, ch)| *ch != '}') {
+                        count += 1;
+                        let digit = ch.to_digit(16).filter(|_| count <= 6);
+                        code = code * 16 + digit.context("invalid braced Unicode escape")?;
+                    }
+                    if count == 0 || chars.next().is_none() {
+                        bail!("invalid braced Unicode escape at byte {offset}");
+                    }
+                    code
+                } else {
+                    read_escape_digits(chars, 16, if escaped == 'u' { 4 } else { 8 }, offset)?
+                };
+                char::from_u32(code)
+                    .ok_or_else(|| anyhow!("invalid Unicode escape at byte {offset}"))?
             }
             other => bail!("unsupported escape \\{other} at byte {offset}"),
-        });
+        };
+        result.extend_from_slice(value.encode_utf8(&mut encoded).as_bytes());
     }
-    bail!("unterminated string")
+    bail!("unterminated quoted literal")
+}
+
+fn read_escape_digits<I>(
+    chars: &mut std::iter::Peekable<I>,
+    radix: u32,
+    count: usize,
+    offset: usize,
+) -> Result<u32>
+where
+    I: Iterator<Item = (usize, char)>,
+{
+    let mut code = 0;
+    for _ in 0..count {
+        let digit = chars.next().and_then(|(_, ch)| ch.to_digit(radix));
+        code = code * radix
+            + digit.ok_or_else(|| anyhow!("invalid numeric escape at byte {offset}"))?;
+    }
+    Ok(code)
 }
 
 #[cfg(test)]
@@ -2332,17 +2842,13 @@ filter = '''{filter}'''
     }
 
     #[test]
-    fn from_base64_is_not_accepted_by_unsupported_provider_runtimes() {
+    fn imports_base64_helpers_for_validation_analysis_and_revocation() {
         for field in ["validate", "analyze", "revoke"] {
             let validation = if field == "analyze" { "validate='true'\n" } else { "" };
             let source = format!(
-                "[[rules]]\nid='base64-scope'\nregex='token'\n{validation}{field}='fromBase64(\"dGVzdA==\")'"
+                "[[rules]]\nid='base64-scope'\nregex='token'\n{validation}{field}='fromBase64(toBase64(\"fixture\")) == \"fixture\"'"
             );
-            let error = format!("{:#}", import_custom_config(&source, "test").unwrap_err());
-            assert!(
-                error.contains("unsupported Betterleaks validation call \"fromBase64\""),
-                "{error}"
-            );
+            import_custom_config(&source, "test").unwrap();
         }
     }
 
@@ -2628,6 +3134,204 @@ regex = 'new-token'
             let ast = parse_expression(source).unwrap();
             validate_validation_expression(&ast).unwrap();
         }
+    }
+
+    #[test]
+    fn provider_parser_matches_expr_source_forms() {
+        let equivalent = [
+            (
+                "if true { let name = ' fixture '; name | trim() } else if false { 'x' } else { 'y' };",
+                "true ? (let name = ' fixture '; trim(name)) : false ? 'x' : 'y'",
+            ),
+            (
+                "[' A ', ' B '] | map(trim(#)) | join(',')",
+                "join(map([' A ', ' B '], trim(#)), ',')",
+            ),
+            ("'abc' not /* document the predicate */ contains 'z'", "not ('abc' contains 'z')"),
+            ("-2 ** +2", "-(2 ** +2)"),
+            ("1 + 2..4", "(1 + 2)..4"),
+            ("2 + nil ?? 1", "2 + (nil ?? 1)"),
+            ("0x10 + .5e1 + 1_000 + 0b11 + 0o11", "16 + .5e1 + 1000 + 3 + 9"),
+            ("map([{id: 'fixture'}], .id)", "map([{id: 'fixture'}], #.id)"),
+        ];
+        for (source, expanded) in equivalent {
+            let expression = parse_upstream_expression(source).unwrap();
+            assert_eq!(expression, parse_upstream_expression(expanded).unwrap(), "{source}");
+            validate_validation_expression(&expression).unwrap();
+        }
+        for invalid in ["'x' | trim", "if true { 'x' }", "1e-", "1 /* unfinished"] {
+            assert!(parse_expression(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn provider_literals_and_computed_keys_use_the_existing_ast() {
+        let examples = [
+            (
+                r#"let 日本 = "read"; {(日本): "\u{2705}\U0001F44D\xE9\123", 0x10: "a", 1_000: "b", true: 1}"#,
+                r#"let 日本 = "read"; {(日本): "✅👍éS", "0x10": "a", "1_000": "b", "true": 1}"#,
+            ),
+            (
+                r#"let permission = {("scope:" + "read"): true}; permission["scope:read"] && b"\x00\377"[1] == 255 && len(B"é") == 2"#,
+                r#"let permission = {("scope:" + "read"): true}; permission["scope:read"] && base64.decode("AP8=")[1] == 255 && len(base64.decode("w6k=")) == 2"#,
+            ),
+            (r#"`a``b`"#, r#""a`b""#),
+            (
+                r#"let result = map([true], {{("+"): #}})[0]; result["+"]"#,
+                r#"let result = map([true], {{"+": #}})[0]; result["+"]"#,
+            ),
+            (r#"map([true], { (#); # })"#, r#"map([true], { #; # })"#),
+            (r#"{true: 1, nil: 2}.true"#, r#"{"true": 1, "nil": 2}["true"]"#),
+        ];
+        for parser in [parse_expression, parse_upstream_expression] {
+            for (source, equivalent) in examples {
+                let actual = parser(source).unwrap();
+                assert_eq!(actual, parser(equivalent).unwrap(), "{source}");
+                validate_validation_expression(&actual).unwrap();
+                validate_analysis_expression(&actual).unwrap();
+            }
+        }
+
+        for invalid in [r#"b"\u00e9""#, r#"b"\x0""#, r#"b"\400""#, r#""\u{110000}""#] {
+            assert!(parse_expression(invalid).is_err(), "{invalid}");
+        }
+        let bytes = parse_expression(r#"b"fixture""#).unwrap();
+        assert!(validate_filter_expression(&bytes).is_err());
+    }
+
+    #[test]
+    fn provider_time_calls_allow_literal_methods_on_computed_receivers() {
+        for source in [
+            r#"date("2026-01-02").Unix()"#,
+            r#"date("2026-01-02").In(timezone("UTC")).Add(duration("1h")).Format("15:04")"#,
+            r#"let elapsed = now().Sub(date("2026-01-02")); elapsed.Hours()"#,
+        ] {
+            let ast = parse_expression(source).unwrap();
+            validate_validation_expression(&ast).unwrap();
+            validate_analysis_expression(&ast).unwrap();
+            assert!(validate_revocation_expression(&ast).is_err());
+            assert!(validate_filter_expression(&ast).is_err());
+        }
+        let unknown = parse_expression(r#"date("2026-01-02").UnexpectedMethod()"#).unwrap();
+        assert!(validate_validation_expression(&unknown).is_err());
+        let denied =
+            parse_expression(r#"http.delete("https://example.invalid").String()"#).unwrap();
+        assert!(validate_analysis_expression(&denied).is_err());
+    }
+
+    #[test]
+    fn custom_yaml_and_toml_keep_legacy_operator_grouping() {
+        for (source, grouped) in [
+            (
+                r#"{result: true ?? false && false ? "valid" : "invalid"}"#,
+                r#"{result: (true ?? (false && false)) ? "valid" : "invalid"}"#,
+            ),
+            (
+                r#"true == "objects:read" in ["objects:read"]"#,
+                r#"true == ("objects:read" in ["objects:read"])"#,
+            ),
+            (
+                r#"true == "read enabled" contains "read""#,
+                r#"true == ("read enabled" contains "read")"#,
+            ),
+            (
+                r#"true == "read enabled" matches "^read""#,
+                r#"true == ("read enabled" matches "^read")"#,
+            ),
+            ("-2^2 > 0", "((-2)^2) > 0"),
+        ] {
+            let grouped = parse_expression(grouped).unwrap();
+            assert_eq!(
+                parse_custom_expression(source).unwrap(),
+                serde_json::to_value(&grouped).unwrap()
+            );
+            let toml = format!("[[rules]]\nid='fixture'\nregex='token'\nvalidate='''{source}'''\n");
+            let yaml = import_custom_config(&toml, "custom.toml").unwrap();
+            let snapshot: yaml_serde::Value = yaml_serde::from_str(&yaml).unwrap();
+            assert_eq!(
+                snapshot["rules"][0]["validation"]["content"]["expression"],
+                yaml_serde::to_value(grouped).unwrap()
+            );
+        }
+        assert!(parse_upstream_expression("true ?? false && false").is_err());
+        assert_eq!(
+            parse_upstream_expression("-2^2 > 0").unwrap(),
+            parse_upstream_expression("(-(2^2)) > 0").unwrap(),
+        );
+    }
+
+    #[test]
+    fn explicit_builtins_and_repeated_operands_lower_without_new_ast_nodes() {
+        for (source, expanded) in [
+            ("::trim(' fixture ')", "trim(' fixture ')"),
+            ("::map([1, 2], # + 1)[0]", "map([1, 2], # + 1)[0]"),
+            (
+                "len(finding.secret) > 0 ?: false",
+                "len(finding.secret) > 0 ? len(finding.secret) > 0 : false",
+            ),
+            (
+                "0 < len(finding.secret) <= 64 < 100",
+                "(0 < len(finding.secret) && len(finding.secret) <= 64) && 64 < 100",
+            ),
+        ] {
+            let actual = parse_expression(source).unwrap();
+            assert_eq!(actual, parse_expression(expanded).unwrap(), "{source}");
+            validate_validation_expression(&actual).unwrap();
+            validate_analysis_expression(&actual).unwrap();
+        }
+        assert!(parse_expression("::trim").is_err());
+        assert!(parse_expression("::(trim)('fixture')").is_err());
+    }
+
+    #[test]
+    fn parser_bounds_repeated_operand_expansion() {
+        let mut nested = "true".to_string();
+        for _ in 0..16 {
+            nested = format!("({nested}) ?: false");
+        }
+        let long_chain = vec!["1"; MAX_EXPANDED_EXPR_NODES + 3].join(" < ");
+        let long_literal = format!("\"{}\" ?: false", "a".repeat(MAX_EXPANDED_EXPR_TEXT_BYTES + 1));
+        for source in [nested, long_chain, long_literal] {
+            let error = parse_expression(&source).expect_err("expansion should exceed its budget");
+            assert!(format!("{error:#}").contains("operand expansion exceeds its size limit"));
+        }
+    }
+
+    #[test]
+    fn imports_native_validation_and_analysis_source() {
+        let imported = import_custom_config(
+            r#"
+[[rules]]
+id = "fixture-token"
+regex = '(fixture_[0-9a-z]+)'
+validate = '''
+let value = finding.secret | toBase64() | fromBase64();
+if value startsWith "fixture_" {
+  {result: "valid", analysis: {scopes: ["read", "list"]}}
+} else {
+  {result: "unknown"}
+}
+'''
+analyze = '''
+let scores = validation.analysis.scopes | map({#index + 1});
+let total = scores | reduce(#acc + #, 0);
+let sorted = sortBy(scores, #, "desc");
+let grouped = groupBy(sorted, string(#));
+{capabilities: analysis.capabilities({read: total == 3 && len(grouped) == 2})}
+'''
+"#,
+            "fixture.toml",
+        )
+        .unwrap();
+        let snapshot: yaml_serde::Value = yaml_serde::from_str(&imported).unwrap();
+        let program = &snapshot["rules"][0]["validation"]["content"];
+        assert_eq!(program["expression"]["kind"].as_str(), Some("variable_declarator"));
+        assert_eq!(program["analyze"]["kind"].as_str(), Some("variable_declarator"));
+        let pointer = parse_expression("reduce([1], #acc, 0)").unwrap();
+        let BetterleaksExpr::Builtin { arguments, .. } = pointer else {
+            panic!("expected a lazy builtin");
+        };
+        assert_eq!(arguments[1], BetterleaksExpr::Pointer { name: "#acc".into() });
     }
 
     #[test]
@@ -3348,6 +4052,39 @@ rules:
         assert_eq!(unfiltered["rules"][0]["pattern"].as_str().unwrap(), pattern);
         let unknown = pattern.replace("{64,}", "{65,}");
         assert_eq!(bounded_private_key_pattern(&unknown), unknown);
+    }
+
+    #[test]
+    fn upstash_developer_end_anchors_compile_in_vectorscan_without_changing_matches() {
+        let pattern = r#"(?i)(?:upstash[_. -](?:developer[_. -])?api[_. -](?:key|token))(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}((?:[a-z0-9_+%.-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?:[a-z0-9+/]{4}){14,100}(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?))(?:\\?['"\x60]|[\s;)]|\\[nr]|$)|(?i:\bhttps://api\.upstash\.com(?:[/\s'"\x60?#]|$)[\s\S]{0,300}?\b(?:([a-z0-9_+%.-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|basic[ \t]+((?:[a-z0-9+/]{4}){14,100}(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?))(?:[\s'"\x60,;)}\]]|$))|(?i:\b(?:([a-z0-9_+%.-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|basic[ \t]+((?:[a-z0-9+/]{4}){14,100}(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?))(?:[\s'"\x60,;)}\]]|$)[\s\S]{0,300}?\bhttps://api\.upstash\.com(?:[/\s'"\x60?#]|$))"#;
+        let rewritten = vectorscan_end_anchors("upstash-developer-api-key.1", pattern);
+        assert_eq!(rewritten.matches("$)[\\s\\S]").count(), 0);
+        assert_eq!(rewritten.matches('$').count(), 3);
+        let original_re = regex::bytes::Regex::new(pattern).unwrap();
+        let rewritten_re = regex::bytes::Regex::new(&rewritten).unwrap();
+        for input in [
+            "upstash_developer_api_key=user@example.com:86bf47e2-8a6c-4538-b50a-5839deeda727",
+            "https://api.upstash.com user@example.com:86bf47e2-8a6c-4538-b50a-5839deeda727",
+            "user@example.com:86bf47e2-8a6c-4538-b50a-5839deeda727 https://api.upstash.com",
+            "https://api.upstash.com/v2/teams",
+            "upstash_api_key=unrelated",
+        ] {
+            let before: Vec<_> =
+                original_re.find_iter(input.as_bytes()).map(|m| (m.start(), m.end())).collect();
+            let after: Vec<_> =
+                rewritten_re.find_iter(input.as_bytes()).map(|m| (m.start(), m.end())).collect();
+            assert_eq!(before, after, "{input}");
+        }
+        let source = format!(
+            "[[rules]]\nid = 'upstash-developer-api-key.1'\ndescription = 'Upstash'\nregex = '''{pattern}'''\n"
+        );
+        let imported = import_config(&source, "test", "version: 1\nrules: {}\n").unwrap();
+        let imported: yaml_serde::Value = yaml_serde::from_str(&imported).unwrap();
+        assert_eq!(imported["rules"][0]["pattern"].as_str().unwrap(), rewritten);
+        let legacy = import_custom_config(&source, "legacy.toml").unwrap();
+        let legacy: yaml_serde::Value = yaml_serde::from_str(&legacy).unwrap();
+        assert_eq!(legacy["rules"][0]["pattern"].as_str().unwrap(), pattern);
+        assert_eq!(vectorscan_end_anchors("other", pattern), pattern);
     }
 
     #[test]

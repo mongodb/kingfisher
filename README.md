@@ -20,7 +20,7 @@
 
 **Find leaked secrets. Validate what’s live. Map the blast radius. Revoke fast.**
 
-Kingfisher is a fast, free, open-source secret scanner and credential response tool built in Rust. It detects leaked secrets with [hundreds of built-in rules](https://mongodb.github.io/kingfisher/rules/builtin-rules/), validates which credentials are active, maps access for supported credential types, and revokes supported secrets—all in one Apache-2.0-licensed release:
+Kingfisher is a fast, free, open-source secret scanner and credential response tool built in Rust. It bundles [hundreds of built in rules ](https://mongodb.github.io/kingfisher/rules/builtin-rules/) for secret detection, validates which credentials are active, maps access for supported credential types, and revokes supported secrets—all in one Apache-2.0-licensed release:
 
 **Detect → Validate → Map → Triage → Revoke**
 
@@ -183,6 +183,12 @@ kingfisher scan /path/to/code \
     --git-history none \
     --no-validate \
     --format json
+
+# Only local files modified after a timestamp (skips older files via metadata before opening)
+kingfisher scan /path/to/code \
+    --git-history none \
+    --modified-after 2026-04-01T12:00:00Z \
+    --format toon
 
 # Staged changes, archives, or office documents
 kingfisher scan . \
@@ -388,8 +394,11 @@ always confirm the target and operational impact before containment.
 - **Audit reporting**: Generate compliance-oriented HTML reports with scan metadata and validation ordering
 - **Embedding**: Scan in-process from [Rust](docs/LIBRARY.md), [Python](docs/PYPI.md), or the [Node SDK](docs/JAVASCRIPT.md), with explicit validation and revocation APIs
 
-The bundled catalog contains **503 rules**. The default medium-confidence CLI, Python, and Node
-loaders select **502** before native regex compilation: `betterleaks.generic-api-key` is bundled
+This repository ships **620 built-in rules** in the default bundled catalog, combining
+Betterleaks, selected Veles detectors, and first-party Kingfisher rules (including the 91 AI and
+developer-infrastructure provider rules sourced from [`custom-rules/llm-providers/`](custom-rules/llm-providers/),
+bundled automatically with no `--rules-path` required). The default medium-confidence CLI, Python, and
+Node loaders select **619** of the **620** built-ins before native regex compilation. `betterleaks.generic-api-key` is bundled
 at static **low** confidence and requires `--confidence low` (or the SDK equivalent).
 `betterleaks.generic-credential-uri` stays medium; generic password/username detectors are not
 bundled. Confidence is configured per rule, with no dynamic upgrades, demotions, or runtime

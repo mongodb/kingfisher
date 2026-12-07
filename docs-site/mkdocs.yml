@@ -91,13 +91,18 @@ nav:
   - Home: index.md
   - Report Viewer: viewer/index.html
   - Rules Browser:
-    - Built-in Rules: rules/builtin-rules.md
+    - Rules Catalog: rules/builtin-rules.md
     - Imported Rule Capabilities: rules/imported-capabilities.md
     - Custom Rules: rules/overview.md
   - Getting Started:
     - Installation: getting-started/installation.md
     - Quick Start: getting-started/quick-start.md
     - Moving to v2.0.x: getting-started/v2-migration.md
+  - Compare:
+    - Choose a Secret Scanner: comparisons/index.md
+    - Kingfisher vs Gitleaks: comparisons/kingfisher-vs-gitleaks.md
+    - Kingfisher vs TruffleHog: comparisons/kingfisher-vs-trufflehog.md
+    - Published Benchmarks: reference/comparison.md
   - Usage:
     - Basic Scanning: usage/basic-scanning.md
     - Platform Integrations: usage/integrations.md

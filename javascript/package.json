@@ -1,6 +1,6 @@
 {
   "name": "kingfisher-secret-scanner",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "description": "Native Kingfisher secret detection, credential validation and explicit revocation for Node.js",
   "license": "Apache-2.0",
@@ -30,7 +30,7 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "*.cjs", "*.mjs", "*.d.ts", "lib/", "examples/", "README.md", "LICENSE*", "NOTICE*", "THIRD_PARTY_NOTICES"
+    "*.cjs", "*.mjs", "*.d.ts", "lib/", "examples/", "README.md", "LICENSE", "NOTICE"
   ],
   "scripts": {
     "prebuild": "node scripts/prepare-package.cjs",

@@ -15,16 +15,25 @@
 /crates/kingfisher-rules/generated/*.txt text eol=lf
 /crates/kingfisher-rules/generated/rules/** text eol=lf
 /LICENSE text eol=lf
+/NOTICE text eol=lf
 /Cargo.toml text eol=lf
 /Cargo.lock text eol=lf
 /crates/kingfisher-*/Cargo.toml text eol=lf
 /crates/kingfisher-*/LICENSE text eol=lf
+/custom-rules/llm-providers/*.yml text eol=lf
+/custom-rules/llm-providers/PROVENANCE.md text eol=lf
 /docs-site/docs/rules/builtin-rules.md text eol=lf
 # Release legal files are byte-checked against the sealed cross-platform staging tree.
 /THIRD_PARTY_NOTICES text eol=lf
-/javascript/THIRD_PARTY_NOTICES text eol=lf
+/javascript/THIRD_PARTY_NOTICES -text whitespace=-blank-at-eol,-blank-at-eof,cr-at-eol
+/python/THIRD_PARTY_NOTICES -text whitespace=-blank-at-eol,-blank-at-eof,cr-at-eol
+/third-party/cli/THIRD_PARTY_NOTICES -text whitespace=-blank-at-eol,-blank-at-eof,cr-at-eol
 /javascript/LICENSE* text eol=lf
 /javascript/NOTICE* text eol=lf
 /javascript/npm/*/README.md text eol=lf
+/third-party/aws-inventory/NOTICE text eol=lf
 # Verbatim upstream archives may use CRLF; preserve their pinned SHA-256 bytes.
+/crates/kingfisher-core/data/tokei-LICENSE-MIT -text
+/third-party/kingfisher-vectorscan/* -text
+/third-party/aws-inventory/LICENSE -text
 /scripts/license-overrides/*.txt -text whitespace=cr-at-eol

@@ -138,7 +138,7 @@ def packaged_path(path):
         return relative.startswith(("lib/", "examples/", "npm/")) or relative in {
             "scripts/build.cjs", "scripts/prepare-package.cjs",
             "scripts/prepare-platforms.cjs", "scripts/collect-artifacts.cjs",
-            "scripts/targets.cjs", "scripts/pack-release.cjs",
+            "scripts/check-release.cjs", "scripts/targets.cjs", "scripts/pack-release.cjs",
         }
     if path.startswith("crates/kingfisher-node/"):
         relative = path.removeprefix("crates/kingfisher-node/")

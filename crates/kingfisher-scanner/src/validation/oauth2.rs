@@ -32,6 +32,7 @@ struct TokenEntry {
 pub struct OAuth2TokenCache {
     entries: Arc<Mutex<TokenEntries>>,
     client: Arc<OnceLock<Client>>,
+    internal_client: Arc<OnceLock<Client>>,
     loopback_http_client: Arc<OnceLock<Client>>,
 }
 
@@ -98,18 +99,30 @@ pub(crate) fn fixed_url(raw: &str, allow_internal_ips: bool) -> Result<Url, Vali
 fn transport_builder(
     builder: reqwest::ClientBuilder,
     loopback_http: bool,
+    allow_internal_ips: bool,
 ) -> reqwest::ClientBuilder {
-    let builder = builder.redirect(reqwest::redirect::Policy::none());
-    if loopback_http { builder.no_proxy() } else { builder }
+    let mut builder = builder.redirect(reqwest::redirect::Policy::none());
+    if loopback_http {
+        builder = builder.no_proxy();
+    } else if !allow_internal_ips {
+        builder = builder.dns_resolver(Arc::new(super::SsrfSafeResolver::new(false)));
+    }
+    builder
 }
 
 impl OAuth2TokenCache {
-    fn transport(&self, url: &Url) -> Result<Client, ValidationReason> {
+    fn transport(&self, url: &Url, allow_internal_ips: bool) -> Result<Client, ValidationReason> {
         // Callers have already checked fixed_url, so HTTP here is loopback-only.
         let loopback_http = url.scheme() == "http";
-        let slot = if loopback_http { &self.loopback_http_client } else { &self.client };
+        let slot = if loopback_http {
+            &self.loopback_http_client
+        } else if allow_internal_ips {
+            &self.internal_client
+        } else {
+            &self.client
+        };
         if slot.get().is_none() {
-            let client = transport_builder(Client::builder(), loopback_http)
+            let client = transport_builder(Client::builder(), loopback_http, allow_internal_ips)
                 .build()
                 .map_err(|_| ValidationReason::InvalidConfiguration)?;
             let _ = slot.set(client);
@@ -221,8 +234,8 @@ impl OAuth2TokenCache {
         let mut state = state.lock().await;
         // Select independently: a local token service may authenticate a remote
         // HTTPS verifier, or vice versa. Injected clients/use_lax_tls do not apply.
-        let client = self.transport(verifier)?;
-        let token_client = self.transport(&token_url)?;
+        let client = self.transport(verifier, allow_internal_ips)?;
+        let token_client = self.transport(&token_url, allow_internal_ips)?;
         let now = Instant::now();
         if state.expires_at.is_some_and(|until| now < until)
             && let Some(token) = &state.token
@@ -247,7 +260,13 @@ impl OAuth2TokenCache {
                 .resource_timeout(timeout)
                 .send()
                 .await
-                .map_err(|_| ValidationReason::RequestFailed)?;
+                .map_err(|err| {
+                    if super::error_contains_ssrf_block(&err) {
+                        ValidationReason::TargetBlocked
+                    } else {
+                        ValidationReason::RequestFailed
+                    }
+                })?;
             if !response.status().is_success() {
                 return Err(ValidationReason::RequestFailed);
             }
@@ -326,6 +345,7 @@ mod tests {
             let client = transport_builder(
                 Client::builder().proxy(reqwest::Proxy::all(&proxy).unwrap()),
                 loopback_http,
+                true,
             )
             .build()
             .unwrap();

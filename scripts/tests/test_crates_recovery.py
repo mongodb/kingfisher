@@ -425,7 +425,7 @@ class RecoveryWorkflowTests(unittest.TestCase):
         self.assertNotIn("environment:", prepare)
         self.assertIn("if: inputs.crates_only", prepare)
         self.assertIn("cargo test --locked -p kingfisher-core -p kingfisher-rules -p kingfisher-scanner", prepare)
-        for command in ("cargo run --locked -p kingfisher-rule-bundle -- --check",
+        for command in ("cargo run --locked -p kingfisher-rule-bundle --no-default-features -- --check",
                         'scripts/publish-crates.py --package --tag "$RELEASE_TAG"'):
             with self.subTest(command=command):
                 self.assertIn(command, prepare)

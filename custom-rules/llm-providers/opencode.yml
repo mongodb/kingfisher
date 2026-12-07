@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: OpenCode Console / Go API Key
+    id: kingfisher.opencode-api-key
+    pattern: '(?:\A|[^[:alnum:]_-])(oc_sk_[[:xdigit:]]{12}_[[:alnum:]-]{32})(?:\z|[^[:alnum:]_-])'
+    confidence: high
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+    examples:
+      - 'OPENCODE_API_KEY="oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6XdZ9Ua5NeF2Bjq"'
+      - 'Authorization: Bearer oc_sk_91bf0ed532dc_U2wj7a5JKcHfVD39ZvL6S4msbxNM8gPE'
+      - 'OPENCODE_API_KEY="oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6X-Z9Ua5NeF2Bjq"'
+      - 'Authorization: Bearer oc_sk_91bf0ed532dc_U2wj7a5JKcHfVD39ZvL6S4msbxNM8gP-'
+    negative_examples:
+      - 'oc_sk_8fd27a91c43b_...'
+      - 'oc_sk_8fd27a91c43g_k4mR7v1CpH3Qw8TyS6XdZ9Ua5NeF2Bjq'
+      - 'oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6XdZ9Ua5NeF2Bj'
+      - 'oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6XdZ9Ua5NeF2Bjq7'
+      - 'oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6X/Z9Ua5NeF2Bjq'
+      - 'oc_sk_91bf0ed532dc_U2wj7a5JKcHfVD39ZvL6S4msbxNM8gP-x'
+      - 'oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6XdZ9Ua5NeF2Bjq_copy'
+      - 'example-oc_sk_8fd27a91c43b_k4mR7v1CpH3Qw8TyS6X-Z9Ua5NeF2Bjq'
+    references:
+      - https://opencode.ai/docs/console/api/#personal-api-keys
+      - https://opencode.ai/docs/console/api/models/#console-model-list
+      - https://github.com/anomalyco/opencode/blob/4679fea038c4cd972c27a8b50dc8dcdb5e274aa1/packages/core/src/console-access.ts#L5-L22
+      - https://github.com/anomalyco/opencode/blob/4679fea038c4cd972c27a8b50dc8dcdb5e274aa1/services/site/src/docs/content/console/api/index.mdx#L42-L54
+      - https://github.com/anomalyco/opencode/blob/4679fea038c4cd972c27a8b50dc8dcdb5e274aa1/services/site/src/docs/content/console/api/models.mdx#L19-L45
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let r = http.get("https://opencode.ai/console/api/v1/models",
+            {"Authorization": "Bearer " + finding.secret});
+          r.status == 200 && type(r.json) == "map" &&
+            all(values(r.json), type(#) == "map" && type(#.id) == "string" && type(#.models) == "map")
+            ? {"result": "valid"}
+            : r.status == 401 && r.json?._tag == "Unauthorized"
+              ? {"result": "invalid"} : validate.unknown(r)

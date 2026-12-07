@@ -57,7 +57,7 @@ Kingfisher is a Rust secret scanner, live credential validator, revocation helpe
 - If a validation/build command cannot be run, state exactly what was skipped and why.
 - Prefer `kingfisher scan --format toon` for agent/LLM workflows; use `pretty` only when human-interactive output is explicitly desired.
 - After markdown/doc changes, verify local documentation links when practical.
-- After `docs-site/` source changes, rebuild with `docs-site/.venv/bin/mkdocs build -f docs-site/mkdocs.yml` when practical so generated output stays in sync.
+- After `docs-site/` source changes, rebuild with `uv run docs-site/scripts/mkdocs.py build` when practical so generated output stays in sync.
 
 ## Crate Versions And Publication
 
@@ -119,6 +119,9 @@ Kingfisher is a Rust secret scanner, live credential validator, revocation helpe
 
 ## Rule Authoring
 
+Follow the [rule authoring and source provenance guidance](crates/kingfisher-rules/AGENTS.md)
+for custom rules as well as bundled detector and capability changes.
+
 ### Backward compatibility
 
 - Existing Kingfisher YAML and Betterleaks TOML rules must continue to load and work without edits.
@@ -175,7 +178,7 @@ fully supported; choose the format that fits the required detection and validati
 ## Rule Verification
 
 - Repeatable update workflow: `python3 scripts/update-rule-bundle.py` regenerates from archived
-  sources, checks reproducibility, runs rule/importer tests, and rebuilds MkDocs when installed.
+  sources, checks reproducibility, runs rule/importer tests, and rebuilds MkDocs via `uv` when installed.
   It stops on the first failure. The Python wrapper delegates all importing to the Rust tool.
 - Use `--refresh` after changing an upstream pin or Veles selection: this downloads only the
   configured immutable sources, archives their licenses, and runs the same verification.
@@ -234,6 +237,6 @@ does not regenerate the catalog. See [publishing guidance](docs/PUBLISHING.md) f
 - Deployment/install: `docs/INSTALLATION.md`, `docs/DEPLOYMENT.md`, `docs/PYPI.md`, [Node SDK guide](docs/JAVASCRIPT.md)
 - Rust embedding: [library guide](docs/LIBRARY.md), [runnable examples](crates/kingfisher-scanner/examples) (`kingfisher-scanner`; validation and revocation via `validation`)
 - Python embedding: [SDK guide](docs/PYPI.md), [runnable examples](python/examples) (install `kingfisher-secret-scanner`, import `kingfisher_sdk`)
-- JavaScript/TypeScript embedding: [Node SDK guide](docs/JAVASCRIPT.md), [runnable examples](javascript/examples) (`kingfisher-secret-scanner` on npm, with the independent stable **1.1.0** release prepared in this checkout)
+- JavaScript/TypeScript embedding: [Node SDK guide](docs/JAVASCRIPT.md), [runnable examples](javascript/examples) (`kingfisher-secret-scanner` on npm, with the independent stable **1.1.1** release prepared in this checkout)
 - Python SDK development: read [SDK contributor guidance](python/AGENTS.md) when changing Python-facing behavior, including changes implemented in shared Rust crates; [native binding guidance](crates/kingfisher-python/AGENTS.md) applies to the PyO3 bridge.
 - Node SDK development: read [SDK contributor guidance](javascript/AGENTS.md) when changing Node-facing behavior, including changes implemented in shared Rust crates or the [Node-API bridge](crates/kingfisher-node).

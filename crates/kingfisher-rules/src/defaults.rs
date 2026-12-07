@@ -511,19 +511,18 @@ mod test {
     }
 
     #[test]
-    fn betterleaks_rc7_mapbox_tokens_detect_filter_and_compile() {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-
+    fn builtin_catalog_tracks_betterleaks_release() {
         let rules = get_builtin_rules(Some(Confidence::Low)).unwrap();
-        assert_eq!(rules.num_rules(), 503);
+        assert_eq!(rules.num_rules(), 620);
+        assert_eq!(get_builtin_rules(None).unwrap().num_rules(), 619);
         let provenance: serde_json::Value = serde_json::from_str(BUILTIN_RULE_PROVENANCE).unwrap();
         assert_eq!(
             provenance["betterleaks"]["revision"],
-            "8f376ff9c31ed5309ac448fe601c5dd21b376155"
+            "768c4b6a5c6fd9a85bff89435fa4750dd2d814fa"
         );
         assert_eq!(
             rules.rules.values().filter(|rule| rule.id.starts_with("veles.")).count(),
-            26,
+            22,
             "retain all selected Veles detectors and their four hidden component rules"
         );
         assert_eq!(
@@ -532,9 +531,51 @@ mod test {
                 .values()
                 .filter(|rule| rule.id.starts_with("veles.") && rule.visible)
                 .count(),
-            22,
-            "the rc.7 upgrade must retain all selected Veles detectors"
+            18,
+            "retain all selected Veles detectors"
         );
+        assert_eq!(
+            rules.rules.values().filter(|rule| rule.id.starts_with("kingfisher.")).count(),
+            96,
+            "retain all first-party connection-string and provider rules"
+        );
+        for id in [
+            "kingfisher.fireworks-ai-api-key",
+            "kingfisher.glean-api-token",
+            "kingfisher.convex-cli-access-token",
+            "kingfisher.azure-openai.api-key",
+            "kingfisher.browserbase-api-key",
+        ] {
+            assert!(rules.rules.contains_key(id), "missing bundled first-party rule {id}");
+        }
+    }
+
+    #[test]
+    fn betterleaks_maptiler_rules_capture_only_the_key() {
+        let rules = get_builtin_rules(None).unwrap();
+        let key = "X9qB2mK7pR4zT8Ab3DeF";
+        for (id, input) in [
+            ("maptiler-api-key", format!("maptiler_api_key={key}")),
+            (
+                "maptiler-api-key-url",
+                format!("https://api.maptiler.com/maps/streets/style.json?foo=1&key={key})"),
+            ),
+        ] {
+            let rule = &rules.rules[&format!("betterleaks.{id}")];
+            assert!(rule.visible);
+            assert!(matches!(rule.validation, Some(Validation::Betterleaks(_))));
+            let regex = rule.as_regex().unwrap();
+            let captures = regex.captures(input.as_bytes()).unwrap();
+            assert_eq!(captures.get(1).unwrap().as_bytes(), key.as_bytes());
+            assert!(!regex.is_match(input.replace(key, &format!("{key}x")).as_bytes()));
+        }
+    }
+
+    #[test]
+    fn betterleaks_mapbox_tokens_detect_filter_and_compile() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let rules = get_builtin_rules(Some(Confidence::Low)).unwrap();
 
         let signature = "Ab3DeF9gHk2mNp6Qr8St0A";
         let mut selected = Rules::new();
@@ -664,12 +705,6 @@ mod test {
             );
         }
 
-        let openrouter = &rules.rules["betterleaks.openrouter-api-key"];
-        for (prefix, discarded) in [("sk-or-v1-", true), ("SK-OR-V1-", false)] {
-            let token = format!("{prefix}{}", "a1b2c3d4e5f60789".repeat(4));
-            assert!(openrouter.as_regex().unwrap().is_match(token.as_bytes()));
-            assert_eq!(filter_discards(openrouter, "fixture.txt", &token, &token, &[]), discarded);
-        }
         let heroku = &rules.rules["betterleaks.heroku-api-key-v2"];
         let veles_heroku = &rules.rules["veles.secrets/herokuplatformkey"];
         let body: String = "Ab3DeF9gHk2mNp6Qr8St0Vw1".chars().cycle().take(57).collect();
@@ -1037,13 +1072,9 @@ mod test {
             "veles.secrets/codecatalystcredentials",
             "veles.secrets/codecommitcredentials",
             "veles.secrets/digitaloceanapikey",
-            "veles.secrets/grokxaiapikey",
             "veles.secrets/herokuplatformkey",
             "veles.secrets/npmjsaccesstoken",
-            "veles.secrets/openrouter",
-            "veles.secrets/postmanapikey",
             "veles.secrets/postmancollectiontoken",
-            "veles.secrets/sendgrid",
             "veles.secrets/slackappconfigaccesstoken",
             "veles.secrets/slackappconfigrefreshtoken",
             "veles.secrets/slackappleveltoken",
@@ -1052,6 +1083,66 @@ mod test {
             assert!(rule.visible, "{id} should be the visible detector for its format");
             assert!(matches!(rule.validation, Some(Validation::Http(_))));
         }
+
+        for (id, replacement) in [
+            ("veles.secrets/grokxaiapikey", "betterleaks.xai-api-key"),
+            ("veles.secrets/openrouter", "betterleaks.openrouter-api-key"),
+            ("veles.secrets/postmanapikey", "betterleaks.postman-api-token"),
+            ("veles.secrets/sendgrid", "betterleaks.sendgrid-api-token"),
+        ] {
+            assert!(
+                !rules.rules.contains_key(id),
+                "{id} was retired in favor of live-validated Betterleaks detection"
+            );
+            assert_eq!(
+                crate::legacy_aliases::replacements_for(id).unwrap(),
+                [replacement],
+                "{id} must still resolve to its replacement"
+            );
+        }
+
+        for (id, sample) in [
+            (
+                "betterleaks.openrouter-api-key",
+                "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",
+            ),
+            (
+                "betterleaks.postman-api-token",
+                "PMAK-67a9f3c7e1b5d28460f2a8c4-e6b1d93750a3e5c7b9d1f30527496b8d0f",
+            ),
+            (
+                "betterleaks.sendgrid-api-token",
+                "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",
+            ),
+            (
+                "betterleaks.xai-api-key",
+                "xai-Ab3DeF9gHk2mNp6Qr8St0Vw1XyZ4aB7cD0eF3gH6iJ9kL2mN5oP8qR1sT4uV7wX0yZ3aB6cD9eF2gH5i",
+            ),
+        ] {
+            let rule = &rules.rules[id];
+            assert!(rule.visible, "{id} should be visible");
+            assert!(
+                matches!(rule.validation, Some(Validation::Betterleaks(_))),
+                "{id} should use Betterleaks validation"
+            );
+            assert!(rule.as_regex().unwrap().is_match(sample.as_bytes()), "{id} should match");
+            if rule.betterleaks_filter.is_some() {
+                assert!(
+                    !filter_discards(rule, "fixture.txt", sample, sample, &[]),
+                    "{id} should not discard its own tokens after Veles retirement"
+                );
+            }
+        }
+
+        let Some(Validation::Betterleaks(sendgrid_validation)) =
+            &rules.rules["betterleaks.sendgrid-api-token"].validation
+        else {
+            panic!("betterleaks.sendgrid-api-token should use Betterleaks validation");
+        };
+        assert_eq!(
+            sendgrid_validation.capabilities.access_map.as_ref().map(|map| &map.handler),
+            Some(&BetterleaksAccessMapHandler::Sendgrid)
+        );
 
         for id in [
             "veles.secrets/cloudflareapitoken",
@@ -1069,13 +1160,9 @@ mod test {
             "betterleaks.generic-credential-uri",
             "betterleaks.heroku-api-key-v2",
             "betterleaks.npm-access-token",
-            "betterleaks.openrouter-api-key",
-            "betterleaks.postman-api-token",
-            "betterleaks.sendgrid-api-token",
             "betterleaks.slack-app-token",
             "betterleaks.slack-config-access-token",
             "betterleaks.slack-config-refresh-token",
-            "betterleaks.xai-api-key",
         ] {
             assert!(
                 rules.rules[id].betterleaks_filter.is_some(),
@@ -1139,15 +1226,24 @@ mod test {
         let ids: Vec<&str> = rules.rules.keys().map(String::as_str).collect();
 
         let mut unresolved = Vec::new();
-        for (family, selectors) in crate::legacy_aliases::legacy_aliases() {
+        for (alias, selectors) in crate::legacy_aliases::legacy_aliases() {
+            let exact = alias.starts_with("veles.");
+            if exact {
+                assert_eq!(
+                    selectors.len(),
+                    1,
+                    "retired ID {alias} must have one exact replacement"
+                );
+            }
             for selector in selectors {
                 let matched = ids.iter().any(|id| {
                     *id == selector
-                        || (id.starts_with(selector.as_str())
+                        || (!exact
+                            && id.starts_with(selector.as_str())
                             && matches!(id.as_bytes().get(selector.len()), Some(b'.' | b'-')))
                 });
                 if !matched {
-                    unresolved.push(format!("{family} -> {selector}"));
+                    unresolved.push(format!("{alias} -> {selector}"));
                 }
             }
         }

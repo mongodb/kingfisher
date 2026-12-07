@@ -2,7 +2,10 @@
 
 use anyhow::{Context, Result};
 use kingfisher_rules::BetterleaksValidation;
-use kingfisher_scanner::validation::limits::{ResourceTimeout, timeout};
+use kingfisher_scanner::validation::{
+    betterleaks::{BetterleaksAnalysisEvidence, analyze_with_evidence, validate_with_evidence},
+    limits::{ResourceTimeout, timeout},
+};
 use liquid_core::ValueView;
 use serde_json::Value;
 
@@ -26,12 +29,35 @@ impl std::fmt::Debug for AnalysisRequest {
 }
 
 pub async fn map_access(request: AnalysisRequest) -> Result<AccessMapResult> {
-    timeout(std::time::Duration::from_secs(30), map_access_inner(request))
+    map_access_with_evidence(request, None).await
+}
+
+pub(crate) async fn map_access_with_evidence(
+    request: AnalysisRequest,
+    evidence: Option<BetterleaksAnalysisEvidence>,
+) -> Result<AccessMapResult> {
+    timeout(std::time::Duration::from_secs(30), map_access_inner(request, evidence))
         .await
         .context("Betterleaks credential analysis timed out")?
 }
 
-async fn map_access_inner(request: AnalysisRequest) -> Result<AccessMapResult> {
+fn build_analysis_client(allow_internal_ips: bool) -> Result<reqwest::Client> {
+    let mut client_builder = reqwest::Client::builder()
+        .user_agent(crate::validation::GLOBAL_USER_AGENT.as_str())
+        .redirect(reqwest::redirect::Policy::none())
+        .resource_timeout(std::time::Duration::from_secs(30));
+    if !allow_internal_ips {
+        client_builder = client_builder.dns_resolver(std::sync::Arc::new(
+            kingfisher_scanner::validation::SsrfSafeResolver::new(false),
+        ));
+    }
+    Ok(client_builder.build()?)
+}
+
+async fn map_access_inner(
+    request: AnalysisRequest,
+    evidence: Option<BetterleaksAnalysisEvidence>,
+) -> Result<AccessMapResult> {
     let mut credentials: Vec<String> =
         request.captures.iter().map(|(_, value, ..)| value.clone()).collect();
     for variable in request.config.components.values() {
@@ -58,31 +84,29 @@ async fn map_access_inner(request: AnalysisRequest) -> Result<AccessMapResult> {
     credentials.retain(|value| !value.is_empty());
     credentials.sort_by_key(|value| std::cmp::Reverse(value.len()));
     credentials.dedup();
-    let client = reqwest::Client::builder()
-        .user_agent(crate::validation::GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
-        .resource_timeout(std::time::Duration::from_secs(30))
-        .build()?;
-    let validation = match request.validation_result {
-        Some(validation) => validation,
-        None => kingfisher_scanner::validation::betterleaks::validate(
-            &request.config,
-            &request.captures,
-            &request.globals,
-            &client,
-            request.allow_internal_ips,
-        )
-        .await
-        .analysis_data
-        .unwrap_or(Value::Null),
+    let client = build_analysis_client(request.allow_internal_ips)?;
+    let (validation, evidence) = match request.validation_result {
+        Some(validation) => (validation, evidence),
+        None => {
+            let (validation, evidence) = validate_with_evidence(
+                &request.config,
+                &request.captures,
+                &request.globals,
+                &client,
+                request.allow_internal_ips,
+            )
+            .await;
+            (validation.analysis_data.unwrap_or(Value::Null), evidence)
+        }
     };
-    let mut analysis = kingfisher_scanner::validation::betterleaks::analyze(
+    let mut analysis = analyze_with_evidence(
         &request.config,
         &request.captures,
         &request.globals,
         &client,
         request.allow_internal_ips,
         &validation,
+        evidence.as_ref(),
     )
     .await?;
     sanitize_analysis(&mut analysis, &credentials);
@@ -269,5 +293,23 @@ mod tests {
         assert!(!output.contains("secret-account"));
         assert_eq!(evidence["capabilities"], serde_json::json!(["read"]));
         assert_eq!(evidence["metadata"]["[REDACTED]"][0], "Bearer [REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn analysis_client_enforces_connect_time_ssrf_resolver_unless_allowed() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        let url = format!("http://localhost:{}/probe", server.address().port());
+
+        let blocked = build_analysis_client(false).unwrap();
+        assert!(blocked.get(&url).send().await.is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let allowed = build_analysis_client(true).unwrap();
+        let resp = allowed.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }

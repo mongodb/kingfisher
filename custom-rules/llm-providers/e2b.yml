@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: E2B Sandbox API Key
+    id: kingfisher.e2b-api-key
+    pattern: |
+      (?x)
+      (?:\A|[^A-Za-z0-9_-])
+      (e2b_(?:[0-9a-f]{40}|[0-9a-f]{64}))
+      (?:[^A-Za-z0-9_-]|\z)
+    confidence: medium
+    min_entropy: 3.3
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [example, placeholder]
+    examples:
+      - 'E2B_API_KEY="e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5f9"'
+      - 'X-API-Key: e2b_860f7bd1a9bbd86bd804c870671a2db1d1edefbdbfb24159a6e7bb19e70bdb3f'
+      - 'TEAM_API_KEY="e2b_53beadca04d9c76198f024aa5ce6b89fd212f4bc"'
+    negative_examples:
+      - 'E2B_API_KEY=e2b_***'
+      - 'E2B_API_KEY=e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5f'
+      - 'e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5fg'
+      - 'prefix_e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5f9'
+      - 'prefix-e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5f9'
+      - 'e2b_d59a44bd682cf0b73f48a6a7590d3eaf'
+    references:
+      - https://github.com/e2b-dev/E2B/blob/4811446c551f7d6f860043a3a079d70adb5a0301/packages/js-sdk/src/api/index.ts#L109-L132
+      - https://github.com/e2b-dev/runtime/blob/75d4fae5065c4a0ebf3a2c4dfeb28f79d8fd9d99/embed/compose/README.md#L350-L362
+      - https://github.com/e2b-dev/runtime/blob/75d4fae5065c4a0ebf3a2c4dfeb28f79d8fd9d99/packages/api/internal/team/apikeys.go#L22-L28
+      - https://github.com/e2b-dev/runtime/blob/75d4fae5065c4a0ebf3a2c4dfeb28f79d8fd9d99/packages/shared/pkg/keys/constants.go#L3
+      - https://github.com/e2b-dev/runtime/blob/75d4fae5065c4a0ebf3a2c4dfeb28f79d8fd9d99/packages/shared/pkg/keys/key.go#L66-L85
+      - https://github.com/e2b-dev/E2B/blob/4811446c551f7d6f860043a3a079d70adb5a0301/packages/js-sdk/src/sandbox/sandboxApi.ts#L2405-L2422
+      - https://docs.e2b.dev/api-reference/sandboxes/list-sandboxes-v2
+    depends_on_rule:
+      - rule_id: kingfisher.e2b-api-key.api-url
+        variable: API_URL
+        optional: true
+    validation:
+      type: Betterleaks
+      content:
+        components:
+          api_url: API_URL
+        expression: >-
+          let origin = trim(components["api_url"]?.secret ?? "");
+          let cloud = "https://api.e2b.app";
+          origin in [cloud, cloud + "/", "\"" + cloud + "\"", "\"" + cloud + "/\"",
+            "'" + cloud + "'", "'" + cloud + "/'"] ? (
+            let r = http.get("https://api.e2b.app/v2/sandboxes?limit=1",
+              {"X-API-Key": finding.secret});
+            r.status == 200 && type(r.json) == "array" &&
+              all(r.json, type(#) == "map" && type(#.sandboxID) == "string" && type(#.state) == "string")
+              ? {"result": "valid"}
+              : r.status == 401 && r.json?.code == 401 && (r.json?.message ?? "") startsWith "Invalid API key,"
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "E2B Cloud API URL required"}
+
+  - name: E2B API URL
+    id: kingfisher.e2b-api-key.api-url
+    visible: false
+    confidence: medium
+    min_entropy: 0
+    pattern: |
+      (?xm)
+      ^ [\t\x20]{0,16} (?:export[\t\x20]{1,8})?
+      E2B_API_URL [\t\x20]{0,16} = [\t\x20]{0,16} ([^\r\n]{1,256}) \r? $
+    examples:
+      - 'E2B_API_URL=https://api.e2b.app'
+      - 'export E2B_API_URL="https://e2b.internal.example"'
+    negative_examples:
+      - 'OTHER_API_URL=https://api.e2b.app'
+      - 'E2B_API_URL='
+    references:
+      - https://github.com/e2b-dev/E2B/blob/4811446c551f7d6f860043a3a079d70adb5a0301/packages/js-sdk/src/connectionConfig.ts#L538-L555

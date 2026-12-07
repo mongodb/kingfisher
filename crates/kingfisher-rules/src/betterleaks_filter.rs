@@ -445,10 +445,16 @@ fn secret_prefix_is_safe(expression: &BetterleaksExpr) -> bool {
             {
                 pending.extend([left.as_ref(), right.as_ref()]);
             }
-            BetterleaksExpr::Binary { operator, left, right } if operator == "<=" => {
-                let Some(("entropy", [input])) = secret_prefix_call(left) else {
+            BetterleaksExpr::Binary { operator, left, right }
+                if matches!(operator.as_str(), "<=" | ">=") =>
+            {
+                let Some((helper, [input])) = secret_prefix_call(left) else {
                     return false;
                 };
+                if !matches!((helper, operator.as_str()), ("entropy", "<=") | ("tokenRatio", ">="))
+                {
+                    return false;
+                }
                 let finite_number = match right.as_ref() {
                     BetterleaksExpr::Integer { .. } => true,
                     BetterleaksExpr::Float { value } => {
@@ -2541,6 +2547,8 @@ mod tests {
             r#"filter["filter.containsAny"](finding.secret, ["needle"]) || true"#,
             r#"entropy(finding.secret) < 3.5 || true"#,
             r#"entropy(finding.secret) || true"#,
+            r#"tokenRatio(finding.line) >= 2.5 || true"#,
+            r#"tokenRatio(finding.secret) >= 5.0 / 2 || true"#,
             r#"true && containsAny(finding.secret, ["needle"])"#,
         ] {
             let rule = rule_with_filter(source);
@@ -2581,6 +2589,7 @@ mod tests {
             r#"filter.containsAny(finding.secret, ["needle"]) || false"#,
             r#"filter.matchesAny(finding.secret, ["^needle$"]) || false"#,
             r#"filter.entropy(finding.secret) <= 3.5 || false"#,
+            r#"filter.tokenRatio(finding.secret) >= 2.5 || false"#,
             r#"filter.failsTokenEfficiency(finding.secret) || false"#,
             r#"not (false and matchesAny(finding.secret, [])) or finding.line == "allow""#,
         ] {
@@ -2610,9 +2619,9 @@ mod tests {
         );
         assert_eq!(rule.confidence(), Confidence::Low);
         let source_context: OnceLock<BetterleaksFilterFragment<'_>> = OnceLock::new();
-        let secret = "linkedinX9qB2mK7pR4zT8";
+        let secret = "SyntheticKey01v234g567q89";
         assert!(entropy(vec![Value::string(secret)]).unwrap().as_f64().unwrap() > 3.5);
-        assert!(fails_token_efficiency_value(secret));
+        assert_eq!(token_efficiency_ratio(secret), 2.5);
         assert!(matches!(
             engine.evaluate_prefix(expression, secret).unwrap(),
             Some(BetterleaksFilterPrefix::Complete(BetterleaksFilterOutcome {
@@ -2631,13 +2640,17 @@ mod tests {
         assert!(!first_step.eval(left).unwrap().truthy());
         let BetterleaksExpr::Binary { right, .. } = right.as_ref() else { unreachable!() };
         assert!(matches!(right.as_ref(), BetterleaksExpr::VariableDeclarator { .. }));
+        // The previous dictionary-based filter rejected this candidate below the ratio threshold.
+        let below_threshold = "linkedinX9qB2mK7pR4zT8";
+        assert!(fails_token_efficiency_value(below_threshold));
+        assert!(token_efficiency_ratio(below_threshold) < 2.5);
         let Some(BetterleaksFilterPrefix::Remainder(remainder)) =
-            engine.evaluate_prefix(expression, "X9qB2mK7pR4zT8").unwrap()
+            engine.evaluate_prefix(expression, below_threshold).unwrap()
         else {
-            panic!("random candidate must retain the entire context-dependent continuation");
+            panic!("candidate below the threshold must continue evaluating the source context");
         };
         assert!(std::ptr::eq(remainder, right.as_ref()));
-        let context = context("X9qB2mK7pR4zT8", "source.rs");
+        let context = context(below_threshold, "source.rs");
         assert_eq!(
             evaluate_filter_with_engine(expression, &context, &engine).unwrap(),
             evaluate_filter_with_engine(remainder, &context, &engine).unwrap()

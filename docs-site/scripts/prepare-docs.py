@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
 """
 Copies documentation from /docs/ into docs-site/docs/ with transformations:
 - Removes breadcrumb links ([<- Back to README](../README.md))
@@ -150,12 +154,12 @@ DOC_MAP = {
     "JAVASCRIPT.md": (
         "reference/javascript-bindings.md",
         "JavaScript and TypeScript SDK",
-        "Explore Kingfisher's upcoming stable Node SDK (1.1.0) with native Node-API detection, validation, revocation, and VS Code workspace extensions.",
+        "Explore Kingfisher's stable Node SDK (1.1.1) with native Node-API detection, validation, revocation, and VS Code workspace extensions.",
     ),
     "COMPARISON.md": (
         "reference/comparison.md",
         "Kingfisher Capabilities & Open-Source Benchmarks",
-        "Compare published benchmarks, live verification, revocation, and licenses across Kingfisher, Betterleaks, TruffleHog OSS, and Gitleaks.",
+        "Compare published benchmarks, live verification, revocation, and licenses across Kingfisher, TruffleHog OSS, and Gitleaks.",
     ),
     "PROJECT.md": (
         "reference/project.md",
@@ -167,6 +171,10 @@ DOC_MAP = {
 # Link rewriting rules: old link target -> new relative path
 # These are approximate; the script handles common patterns
 LINK_REWRITES = {
+    "../docs-site/docs/comparisons/index.md": "../comparisons/index.md",
+    "../docs-site/docs/comparisons/kingfisher-vs-gitleaks.md": "../comparisons/kingfisher-vs-gitleaks.md",
+    "../docs-site/docs/comparisons/kingfisher-vs-trufflehog.md": "../comparisons/kingfisher-vs-trufflehog.md",
+    "../docs-site/docs/blog/posts/2026-11-23-investigate-a-leaked-credential.md": "../blog/posts/2026-11-23-investigate-a-leaked-credential.md",
     "../crates/kingfisher-rules/data/imported-rules-capabilities.md": "../rules/imported-capabilities.md",
     "INDEX.md": "../reference/documentation-index.md",
     "INSTALLATION.md": "../getting-started/installation.md",
@@ -275,7 +283,7 @@ def rewrite_links(content: str, *, root_level: bool = False) -> str:
         return f"{label}({url}{suffix})"
 
     content = re.sub(
-        r"(!?\[[^\]\n]*\])\((?:\.\./)?((?:crates|examples|python|javascript|\.github)/[^)\s#?]*)([^)]*)\)",
+        r"(!?\[[^\]\n]*\])\((?:\.\./)?((?:crates|custom-rules|examples|python|javascript|\.github)/[^)\s#?]*)([^)]*)\)",
         source_link,
         content,
     )

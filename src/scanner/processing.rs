@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{cell::OnceCell, collections::BTreeMap};
 
 use anyhow::Result;
 use tokio::time::Instant;
@@ -8,7 +8,7 @@ use crate::{
     blob::{Blob, BlobMetadata},
     content_type::ContentInspector,
     location::LocationMapping,
-    matcher::{Match, Matcher, NativeScan, OwnedBlobMatch, ScanResult, SerializableCaptures},
+    matcher::{Match, Matcher, NativeScan, ScanResult, SerializableCaptures},
     origin::{Origin, OriginSet},
     scanner::repos::DatastoreMessage,
 };
@@ -84,8 +84,8 @@ impl<'a> BlobProcessor<'a> {
         native_scan: NativeScan,
     ) -> Result<Option<ProcessedBlob>> {
         let _span = debug_span!("matcher", temp_id = blob.temp_id()).entered();
-        let t1 = Instant::now();
-        let language_hint = || {
+        let t1 = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
+        let guess_language = || {
             if fast_mode {
                 return None;
             }
@@ -94,26 +94,30 @@ impl<'a> BlobProcessor<'a> {
                 .find_map(|p| p.blob_path())
                 .and_then(|path| ContentInspector::default().guess_language(path, blob.bytes()))
         };
+        let language = OnceCell::new();
         let res = self.matcher.scan_blob_with_language_hint(
             &blob,
             &origin,
-            language_hint,
+            || language.get_or_init(guess_language).as_deref(),
             redact,
             no_dedup,
             no_base64,
             native_scan,
         )?;
-        let scan_us = t1.elapsed().as_micros();
         let matches = match res {
             // blob already seen, but with no matches; nothing to do!
             ScanResult::SeenSansMatches => {
-                trace!("({scan_us}us) blob already scanned with no matches");
+                if let Some(t1) = t1 {
+                    trace!("({}us) blob already scanned with no matches", t1.elapsed().as_micros());
+                }
                 return Ok(None);
             }
 
             // Keep accepted observations for live counts without recording duplicates.
             ScanResult::SeenWithMatches(matches) => {
-                trace!("({scan_us}us) blob already scanned with matches");
+                if let Some(t1) = t1 {
+                    trace!("({}us) blob already scanned with matches", t1.elapsed().as_micros());
+                }
                 let duplicate_observations = if crate::scan_progress::enabled() {
                     matches
                         .iter()
@@ -148,7 +152,13 @@ impl<'a> BlobProcessor<'a> {
 
             // blob has not been seen; need to record blob metadata, origin, and matches
             ScanResult::New(matches) => {
-                trace!("({scan_us}us) blob newly scanned; {} matches", matches.len());
+                if let Some(t1) = t1 {
+                    trace!(
+                        "({}us) blob newly scanned; {} matches",
+                        t1.elapsed().as_micros(),
+                        matches.len()
+                    );
+                }
                 matches
             }
         };
@@ -158,12 +168,11 @@ impl<'a> BlobProcessor<'a> {
         if matches.is_empty() {
             return Ok(None);
         }
-        let md = MetadataResult::from_blob_and_origin(&blob, &origin, fast_mode);
         let metadata = BlobMetadata {
             id: blob.id(),
             num_bytes: blob.len(),
-            mime_essence: md.mime_essence,
-            language: md.language,
+            mime_essence: (!fast_mode).then(|| tree_magic_mini::from_u8(blob.bytes()).to_string()),
+            language: language.into_inner().unwrap_or_else(guess_language),
         };
 
         let mut origin_type = "unknown";
@@ -188,11 +197,17 @@ impl<'a> BlobProcessor<'a> {
         let converted_matches: Vec<(Option<f64>, Match)> = matches
             .into_iter()
             .map(|m| {
-                let converted_match = Match::convert_owned_blobmatch_to_match(
-                    loc_mapping.as_ref(),
-                    &OwnedBlobMatch::from_blob_match(m),
-                    origin_type,
-                );
+                let mut converted_match =
+                    Match::from_blob_match(loc_mapping.as_ref(), m, origin_type);
+                if loc_mapping.is_some()
+                    && let Some(source_span) = converted_match.location.source_span()
+                {
+                    converted_match.utf16_columns = crate::matcher::compute_utf16_columns(
+                        bytes,
+                        converted_match.location.offset_span,
+                        &source_span.to_source_span(),
+                    );
+                }
                 (None, converted_match)
             })
             .collect();
@@ -227,25 +242,4 @@ pub(super) fn pdf_match_key(
     ))
     .expect("PDF finding inputs serialize");
     *blake3::hash(&key).as_bytes()
-}
-
-#[derive(Default)]
-struct MetadataResult {
-    mime_essence: Option<String>,
-    language: Option<String>,
-}
-impl MetadataResult {
-    fn from_blob_and_origin(blob: &Blob, origin: &OriginSet, fast_mode: bool) -> MetadataResult {
-        let blob_path: Option<&'_ Path> = origin.iter().find_map(|p| p.blob_path());
-        let bytes = blob.bytes();
-        let mime_essence =
-            if fast_mode { None } else { Some(tree_magic_mini::from_u8(bytes).to_string()) };
-        let language = if fast_mode {
-            None
-        } else {
-            let inspector = ContentInspector::default();
-            blob_path.and_then(|p| inspector.guess_language(p, bytes))
-        };
-        MetadataResult { mime_essence, language }
-    }
 }

@@ -5,6 +5,11 @@ description: "Use Kingfisher with LLMs and AI agents. TOON output format for tok
 
 # LLM & Agent Integration
 
+For tool selection, start with the [scanner comparison guide](../comparisons/index.md).
+The [synthetic investigation tutorial](../blog/posts/2026-11-23-investigate-a-leaked-credential.md)
+demonstrates offline detection and separates it from live validation, access mapping,
+and explicit revocation.
+
 Kingfisher is designed to work seamlessly with LLMs and AI agent workflows. Whether you're building an automated security pipeline, using an AI coding assistant, or need to redact secrets from prompts before sending them to an LLM, Kingfisher has you covered.
 
 ## TOON Output Format
@@ -65,6 +70,9 @@ kingfisher scan . --staged --quiet --no-update-check
 
 # Scan changes since a branch point (CI)
 kingfisher scan . --since-commit origin/main --format json
+
+# Scan only files modified in an agent worktree since task start (metadata-only skip for older files)
+kingfisher scan ./worktree --git-history none --modified-after "$TASK_START" --format toon
 
 # Exit codes for automated decision-making:
 # 0   = no findings

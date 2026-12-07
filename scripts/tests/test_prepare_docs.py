@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,6 +15,12 @@ spec = importlib.util.spec_from_file_location(
 )
 prepare_docs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prepare_docs)
+
+mkdocs_spec = importlib.util.spec_from_file_location(
+    "docs_site_mkdocs", ROOT / "docs-site/scripts/mkdocs.py"
+)
+docs_site_mkdocs = importlib.util.module_from_spec(mkdocs_spec)
+mkdocs_spec.loader.exec_module(docs_site_mkdocs)
 
 
 class PrepareDocsTests(unittest.TestCase):
@@ -193,6 +200,78 @@ class PrepareDocsTests(unittest.TestCase):
             )
             self.assertNotIn("](docs/LIBRARY.md", generated)
             self.assertEqual(source.read_text(encoding="utf-8"), content)
+
+
+class DocsSiteUvScriptTests(unittest.TestCase):
+    def test_docs_scripts_declare_pep723_inline_metadata_and_no_requirements_file(self):
+        self.assertFalse((ROOT / "docs-site/requirements.txt").exists())
+        mkdocs_script = (ROOT / "docs-site/scripts/mkdocs.py").read_text(encoding="utf-8")
+        prepare_script = (ROOT / "docs-site/scripts/prepare-docs.py").read_text(encoding="utf-8")
+        for script in (mkdocs_script, prepare_script):
+            self.assertIn("# /// script", script)
+            self.assertIn("# ///", script)
+        for dependency in ("mkdocs-material", "mkdocs-minify-plugin", "mkdocs-rss-plugin", "pyyaml"):
+            self.assertIn(dependency, mkdocs_script)
+
+    def test_mkdocs_wrapper_injects_default_config_only_when_appropriate(self):
+        default_config = str(ROOT / "docs-site/mkdocs.yml")
+        self.assertEqual(
+            docs_site_mkdocs.build_command(["build", "--strict"])[4:],
+            ["build", "-f", default_config, "--strict"],
+        )
+        self.assertEqual(
+            docs_site_mkdocs.build_command(["serve"])[4:],
+            ["serve", "-f", default_config],
+        )
+        self.assertEqual(
+            docs_site_mkdocs.build_command(["--quiet", "build", "--strict"])[4:],
+            ["--quiet", "build", "-f", default_config, "--strict"],
+        )
+        self.assertEqual(
+            docs_site_mkdocs.build_command(["-qv", "--no-color", "serve"])[4:],
+            ["-qv", "--no-color", "serve", "-f", default_config],
+        )
+        for args in (
+            ["build", "-f", "custom.yml"],
+            ["build", "--config-file=custom.yml"],
+            ["build", "--help"],
+            ["--quiet", "build", "-f", "custom.yml"],
+            ["--quiet", "build", "--help"],
+            ["--quiet", "--help", "build"],
+            ["-V", "build"],
+            ["--help"],
+        ):
+            with self.subTest(args=args):
+                cmd = docs_site_mkdocs.build_command(args)
+                self.assertNotIn(default_config, cmd)
+
+    def test_mkdocs_wrapper_preserves_compact_configuration_flags(self):
+        for flag in ("-fcustom.yml", "-qfcustom.yml"):
+            with self.subTest(flag=flag):
+                cmd = docs_site_mkdocs.build_command(["build", flag])
+                self.assertEqual(cmd[-1], flag)
+
+    def test_mkdocs_wrapper_does_not_shadow_the_package(self):
+        command = docs_site_mkdocs.build_command(["--help"])
+        module_index = command.index("-m")
+        cwd = Path(docs_site_mkdocs.__file__).parent
+        # Check resolution without executing the module, which could recurse on regression.
+        result = subprocess.run(
+            [
+                *command[:module_index],
+                "-c",
+                "from importlib.util import find_spec; "
+                "from pathlib import Path; "
+                "spec = find_spec('mkdocs'); "
+                "print(bool(spec and spec.origin and Path(spec.origin).resolve() == Path('mkdocs.py').resolve()))",
+            ],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.stdout.strip(), "False")
 
 
 if __name__ == "__main__":

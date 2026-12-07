@@ -121,6 +121,7 @@ rules:
   references:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/cloudflareapitoken/detector.go
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/cloudflareapitoken/validator.go
+  - https://developers.cloudflare.com/api/resources/user/subresources/tokens/
 - name: AWS CodeCatalyst Git Credentials
   id: veles.secrets/codecatalystcredentials
   pattern: (?P<TOKEN>\bhttps://(?P<GIT_USERNAME>[^:\s]+):(?P<GIT_PASSWORD>[^\s@]+)@git\.[^/]*codecatalyst\.aws/[^\s]*)
@@ -216,31 +217,7 @@ rules:
   references:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/digitaloceanapikey/detector.go
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/digitaloceanapikey/validator.go
-- name: xAI API Key
-  id: veles.secrets/grokxaiapikey
-  pattern: (xai-[A-Za-z0-9]{80})
-  validation:
-    type: Http
-    content:
-      request:
-        method: GET
-        url: https://api.x.ai/v1/api-key
-        headers:
-          Authorization: Bearer {{ TOKEN }}
-        response_matcher:
-        - type: StatusMatch
-          status:
-          - 200
-        - type: WordMatch
-          words:
-          - '"api_key_blocked":true'
-          - '"api_key_disabled":true'
-          negative: true
-        - type: JsonValid
-  betterleaks_secret_group: 0
-  references:
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/grokxaiapikey/detector.go
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/grokxaiapikey/validator.go
+  - https://docs.digitalocean.com/reference/api/oauth/#post-revoke-revoke-token-flow
 - name: HashiCorp Cloud Platform Client Secret
   id: veles.secrets/hcpclientcredentials
   pattern: '["'']?\b(?:HCP_CLIENT_SECRET|hcp_client_secret)\b["'']?\s*[:=]\s*["'']?([A-Za-z0-9._~\-]{64})["'']?'
@@ -325,6 +302,8 @@ rules:
   references:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/herokuplatformkey/detector.go
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/herokuplatformkey/validator.go
+  - https://devcenter.heroku.com/articles/oauth#revoking-authorization
+  - https://devcenter.heroku.com/articles/platform-api-for-partners#revoking-tokens
 - name: npm Access Token
   id: veles.secrets/npmjsaccesstoken
   pattern: (npm_[a-zA-Z0-9]{36})
@@ -376,26 +355,8 @@ rules:
   references:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/npmjsaccesstoken/detector.go
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/npmjsaccesstoken/validator.go
-- name: OpenRouter API Key
-  id: veles.secrets/openrouter
-  pattern: (sk-or-v[0-9]+-[A-Za-z0-9_-]{20,})
-  validation:
-    type: Http
-    content:
-      request:
-        method: GET
-        url: https://openrouter.ai/api/v1/auth/key
-        headers:
-          Authorization: Bearer {{ TOKEN }}
-        response_matcher:
-        - type: StatusMatch
-          status:
-          - 200
-          - 429
-  betterleaks_secret_group: 0
-  references:
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/openrouter/detector.go
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/openrouter/validator.go
+  - https://github.com/npm/api-documentation/blob/4a2650c202c2feddd8eac537bdd5c031ee67b158/api/base.yaml
+  - https://docs.npmjs.com/cli/v11/commands/npm-token/
 - name: Packagist Organization Read Token
   id: veles.secrets/packagistorgreadtoken
   pattern: (packagist_ort_[0-9a-f]{68})
@@ -501,25 +462,6 @@ rules:
   betterleaks_secret_group: 0
   references:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/packagist/detector.go
-- name: Postman API Key
-  id: veles.secrets/postmanapikey
-  pattern: (PMAK-[A-Fa-f0-9]{24}-[A-Fa-f0-9]{34})
-  validation:
-    type: Http
-    content:
-      request:
-        method: GET
-        url: https://api.getpostman.com/me
-        headers:
-          X-Api-Key: '{{ TOKEN }}'
-        response_matcher:
-        - type: StatusMatch
-          status:
-          - 200
-  betterleaks_secret_group: 0
-  references:
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/postmanapikey/detector.go
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/postmanapikey/validator.go
 - name: Postman Collection Access Token
   id: veles.secrets/postmancollectiontoken
   pattern: (PMAT-[A-Za-z0-9]{26})
@@ -541,26 +483,6 @@ rules:
   references:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/postmanapikey/detector.go
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/postmanapikey/validator.go
-- name: SendGrid API Key
-  id: veles.secrets/sendgrid
-  pattern: (SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})
-  validation:
-    type: Http
-    content:
-      request:
-        method: GET
-        url: https://api.sendgrid.com/v3/user/account
-        headers:
-          Authorization: Bearer {{ TOKEN }}
-        response_matcher:
-        - type: StatusMatch
-          status:
-          - 200
-          - 403
-  betterleaks_secret_group: 0
-  references:
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/sendgrid/detector.go
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/sendgrid/validator.go
 - name: Slack App Configuration Access Token
   id: veles.secrets/slackappconfigaccesstoken
   pattern: (xoxe\.xoxp-\d{1,10}-[a-zA-Z0-9]{166})
@@ -641,3 +563,4 @@ rules:
   references:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/detector.go
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/validator.go
+  - https://docs.slack.dev/reference/methods/auth.revoke/

@@ -1,4 +1,7 @@
-use kingfisher_scanner::validation::limits::{NetworkLimits, ResourceTimeout};
+use kingfisher_scanner::validation::{
+    betterleaks::BetterleaksAnalysisEvidence,
+    limits::{NetworkLimits, ResourceTimeout},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::AssertUnwindSafe,
@@ -212,15 +215,22 @@ impl Drop for ValidationCheckTimer<'_> {
 #[derive(Clone)]
 pub struct ValidationClients {
     oauth2_tokens: kingfisher_scanner::validation::OAuth2TokenCache,
-    /// Client with full TLS certificate validation (WebPKI chain, hostname, expiry).
+    /// Client with full TLS certificate validation (WebPKI chain, hostname, expiry) and
+    /// connect-time SSRF DNS enforcement.
     strict: Client,
+    /// Strict-TLS client allowing internal IPs when explicitly opted in globally or per rule.
+    strict_internal: Client,
     /// Strict-TLS client that never follows redirects, used when sending URI credentials.
     credential_uri: Client,
+    credential_uri_internal: Client,
     credential_uri_lax: Client,
-    /// Client that accepts self-signed or invalid certificates.
-    /// Used when `--tls-mode=lax` AND the rule opts into lax validation,
+    credential_uri_lax_internal: Client,
+    /// Client that accepts self-signed or invalid certificates, with connect-time SSRF
+    /// DNS enforcement. Used when `--tls-mode=lax` AND the rule opts into lax validation,
     /// or when `--tls-mode=off`.
     lax: Client,
+    /// Lax-TLS client allowing internal IPs when explicitly opted in globally or per rule.
+    lax_internal: Client,
     /// The global TLS mode from CLI arguments.
     pub global_mode: TlsMode,
     /// When true, every validator may reach internal/private addresses (`--allow-internal-ips`).
@@ -253,29 +263,31 @@ impl ValidationClients {
         // deadline. Configure its clients under that policy as well.
         NetworkLimits { no_timeouts: timeout.is_zero(), ..NetworkLimits::current() }.sync_scope(
             || {
-                let strict = Client::builder()
-                    .user_agent(GLOBAL_USER_AGENT.as_str())
-                    .danger_accept_invalid_certs(false)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .resource_timeout(timeout)
-                    .build()?;
-
-                let lax = Client::builder()
-                    .user_agent(GLOBAL_USER_AGENT.as_str())
-                    .danger_accept_invalid_certs(true)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .resource_timeout(timeout)
-                    .build()?;
-
-                let credential_uri = build_credential_uri_client(timeout, false)?;
-
-                let credential_uri_lax = build_credential_uri_client(timeout, true)?;
+                let build_client = |tls_mode, allow_internal_ips| {
+                    build_validation_http_client(
+                        Client::builder().user_agent(GLOBAL_USER_AGENT.as_str()),
+                        timeout,
+                        tls_mode != TlsMode::Strict,
+                        allow_internal_ips,
+                    )
+                };
+                let build_uri_client = |tls_mode, allow_internal_ips| {
+                    build_credential_uri_client_with_ssrf(
+                        timeout,
+                        tls_mode != TlsMode::Strict,
+                        allow_internal_ips,
+                    )
+                };
                 Ok(Self {
                     oauth2_tokens: Default::default(),
-                    strict,
-                    credential_uri,
-                    credential_uri_lax,
-                    lax,
+                    strict: build_client(TlsMode::Strict, false)?,
+                    strict_internal: build_client(TlsMode::Strict, true)?,
+                    credential_uri: build_uri_client(TlsMode::Strict, false)?,
+                    credential_uri_internal: build_uri_client(TlsMode::Strict, true)?,
+                    credential_uri_lax: build_uri_client(TlsMode::Lax, false)?,
+                    credential_uri_lax_internal: build_uri_client(TlsMode::Lax, true)?,
+                    lax: build_client(TlsMode::Lax, false)?,
+                    lax_internal: build_client(TlsMode::Lax, true)?,
                     global_mode,
                     allow_internal_ips,
                     rule_internal_ip_policy: RuleInternalIpPolicy::default(),
@@ -337,14 +349,19 @@ impl ValidationClients {
     /// - If global mode is `Lax` and the rule declares `tls_mode: lax`, use lax client.
     /// - Otherwise, use the strict client.
     pub fn client_for_rule(&self, rule_tls_mode: Option<kingfisher_rules::TlsMode>) -> &Client {
-        match self.global_mode {
-            TlsMode::Off => &self.lax,
-            TlsMode::Lax => {
-                // Convert rule's TlsMode to CLI TlsMode for comparison
-                let rule_wants_lax = matches!(rule_tls_mode, Some(kingfisher_rules::TlsMode::Lax));
-                if rule_wants_lax { &self.lax } else { &self.strict }
-            }
-            TlsMode::Strict => &self.strict,
+        self.client_for_rule_policy(rule_tls_mode, self.allows_internal_ips_for_all_rules())
+    }
+
+    fn client_for_rule_policy(
+        &self,
+        rule_tls_mode: Option<kingfisher_rules::TlsMode>,
+        allow_internal_ips: bool,
+    ) -> &Client {
+        match (self.should_use_lax(rule_tls_mode), allow_internal_ips) {
+            (true, true) => &self.lax_internal,
+            (true, false) => &self.lax,
+            (false, true) => &self.strict_internal,
+            (false, false) => &self.strict,
         }
     }
 
@@ -353,10 +370,19 @@ impl ValidationClients {
         &self,
         rule_tls_mode: Option<kingfisher_rules::TlsMode>,
     ) -> &Client {
-        if self.should_use_lax(rule_tls_mode) {
-            &self.credential_uri_lax
-        } else {
-            &self.credential_uri
+        self.credential_uri_client_policy(rule_tls_mode, self.allows_internal_ips_for_all_rules())
+    }
+
+    fn credential_uri_client_policy(
+        &self,
+        rule_tls_mode: Option<kingfisher_rules::TlsMode>,
+        allow_internal_ips: bool,
+    ) -> &Client {
+        match (self.should_use_lax(rule_tls_mode), allow_internal_ips) {
+            (true, true) => &self.credential_uri_lax_internal,
+            (true, false) => &self.credential_uri_lax,
+            (false, true) => &self.credential_uri_internal,
+            (false, false) => &self.credential_uri,
         }
     }
 
@@ -365,21 +391,41 @@ impl ValidationClients {
     /// This is useful for non-HTTP validators (Postgres, MySQL, etc.) that need to
     /// configure their own TLS settings.
     pub fn should_use_lax(&self, rule_tls_mode: Option<kingfisher_rules::TlsMode>) -> bool {
-        match self.global_mode {
-            TlsMode::Off => true,
-            TlsMode::Lax => matches!(rule_tls_mode, Some(kingfisher_rules::TlsMode::Lax)),
-            TlsMode::Strict => false,
-        }
+        self.global_mode == TlsMode::Off
+            || (self.global_mode == TlsMode::Lax
+                && rule_tls_mode == Some(kingfisher_rules::TlsMode::Lax))
     }
 }
 
 /// Build a client that cannot forward URI credentials through an automatic redirect.
-pub(crate) fn build_credential_uri_client(timeout: Duration, use_lax_tls: bool) -> Result<Client> {
-    Ok(Client::builder()
+pub(crate) fn build_credential_uri_client_with_ssrf(
+    timeout: Duration,
+    use_lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<Client> {
+    build_validation_http_client(Client::builder(), timeout, use_lax_tls, allow_internal_ips)
+}
+
+fn build_validation_http_client(
+    builder: reqwest::ClientBuilder,
+    timeout: Duration,
+    use_lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<Client> {
+    let mut builder = builder
         .danger_accept_invalid_certs(use_lax_tls)
         .redirect(reqwest::redirect::Policy::none())
-        .resource_timeout(timeout)
-        .build()?)
+        .resource_timeout(timeout);
+    if !allow_internal_ips {
+        builder = builder
+            .dns_resolver(Arc::new(kingfisher_scanner::validation::SsrfSafeResolver::new(false)));
+    }
+    Ok(builder.build()?)
+}
+
+#[cfg(test)]
+pub(crate) fn build_credential_uri_client(timeout: Duration, use_lax_tls: bool) -> Result<Client> {
+    build_credential_uri_client_with_ssrf(timeout, use_lax_tls, false)
 }
 
 // Use SkipMap-based cache instead of a mutex-wrapped FxHashMap.
@@ -576,16 +622,24 @@ fn hash_key_part(hasher: &mut blake3::Hasher, part: &[u8]) {
 }
 
 static VALIDATION_CACHE: OnceLock<DashMap<[u8; 32], CachedResponse>> = OnceLock::new();
+#[derive(Clone)]
+pub(crate) struct CachedBetterleaksValidation {
+    pub result: serde_json::Value,
+    pub evidence: Option<BetterleaksAnalysisEvidence>,
+}
 // Private provider evidence for the opt-in Expr analysis stage. Never store it in a finding.
-static BETTERLEAKS_ANALYSIS_CACHE: OnceLock<DashMap<[u8; 32], serde_json::Value>> = OnceLock::new();
+static BETTERLEAKS_ANALYSIS_CACHE: OnceLock<DashMap<[u8; 32], CachedBetterleaksValidation>> =
+    OnceLock::new();
 
-pub(crate) fn cached_betterleaks_validation(m: &OwnedBlobMatch) -> Option<serde_json::Value> {
+pub(crate) fn cached_betterleaks_validation(
+    m: &OwnedBlobMatch,
+) -> Option<CachedBetterleaksValidation> {
     BETTERLEAKS_ANALYSIS_CACHE.get()?.get(&validation_dedup_key(m)).map(|value| value.clone())
 }
 
 pub(crate) fn cached_fastly_token_usage(m: &OwnedBlobMatch) -> Option<Option<String>> {
     let evidence = BETTERLEAKS_ANALYSIS_CACHE.get()?.get(&validation_dedup_key(m))?;
-    kingfisher_scanner::validation::betterleaks::fastly_token_usage(&evidence)
+    kingfisher_scanner::validation::betterleaks::fastly_token_usage(&evidence.result)
         .map(|timestamp| timestamp.map(str::to_owned))
 }
 
@@ -962,13 +1016,14 @@ async fn timed_validate_single_match(
     provider_endpoints: &ProviderEndpointOverrides,
     max_body_len: usize,
 ) {
-    // Select the appropriate HTTP client based on rule's TLS mode preference
+    // Select the appropriate HTTP client based on rule's TLS mode and internal-IP policy
     let rule_tls_mode = m.rule.tls_mode();
+    let allow_internal_ips = clients.allows_internal_ips_for_rule(&m.rule);
     let client =
         if m.rule.syntax().depends_on_rule.iter().flatten().any(|dep| dep.verify_candidates) {
-            clients.credential_uri_client(rule_tls_mode)
+            clients.credential_uri_client_policy(rule_tls_mode, allow_internal_ips)
         } else {
-            clients.client_for_rule(rule_tls_mode)
+            clients.client_for_rule_policy(rule_tls_mode, allow_internal_ips)
         };
     let use_lax_tls = clients.should_use_lax(rule_tls_mode);
     // ──────────────────────────────────────────────────────────
@@ -1131,9 +1186,11 @@ async fn timed_validate_single_match(
     }
 
     let http_gate = rate_limiter.map(|limiter| limiter.http_gate(m.rule.id()));
-    let result = kingfisher_scanner::validation::ValidationEngine::new(client, parser)
+    let mut result = kingfisher_scanner::validation::ValidationEngine::new(client, parser)
         .oauth2_token_cache(clients.oauth2_tokens.clone())
-        .credential_uri_client(clients.credential_uri_client(rule_tls_mode))
+        .credential_uri_client(
+            clients.credential_uri_client_policy(rule_tls_mode, allow_internal_ips),
+        )
         .timeout(validation_timeout)
         .retries(validation_retries)
         .http_fallbacks(clients.http_fallbacks)
@@ -1143,7 +1200,7 @@ async fn timed_validate_single_match(
                 .map(|gate| gate as &dyn kingfisher_scanner::validation::engine::HttpRequestGate),
         )
         .max_response_bytes(if clients.unlimited_response { 0 } else { 1 << 20 })
-        .allow_internal_ips(clients.allows_internal_ips_for_rule(&m.rule))
+        .allow_internal_ips(allow_internal_ips)
         .use_lax_tls(use_lax_tls)
         .validate(&m.rule, &globals)
         .await;
@@ -1152,8 +1209,14 @@ async fn timed_validate_single_match(
     }
     m.validation_outcome = result.outcome;
     apply_endpoint_variables(&m.rule, &mut m.dependent_captures, result.endpoint_variables());
-    if let Some(evidence) = result.analysis_data {
-        BETTERLEAKS_ANALYSIS_CACHE.get_or_init(DashMap::new).insert(fp, evidence);
+    if let Some(validation) = result.analysis_data.take() {
+        BETTERLEAKS_ANALYSIS_CACHE.get_or_init(DashMap::new).insert(
+            fp,
+            CachedBetterleaksValidation {
+                result: validation,
+                evidence: result.take_betterleaks_evidence(),
+            },
+        );
     }
     m.validation_success = result.outcome.is_verified_active();
     m.validation_response_status = result
@@ -1433,14 +1496,24 @@ mod tests {
 
     #[tokio::test]
     async fn credential_uri_client_does_not_follow_redirects() {
-        use axum::{Router, response::Redirect, routing::get};
+        use http::Response;
+        use http_body_util::Full;
 
-        let app = Router::new()
-            .route("/challenge", get(|| async { Redirect::temporary("/target") }))
-            .route("/target", get(|| async { "redirected" }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let server = crate::http_test_fixture::serve(listener, |request| async move {
+            match request.uri().path() {
+                "/challenge" => Response::builder()
+                    .status(StatusCode::TEMPORARY_REDIRECT)
+                    .header(header::LOCATION, "/target")
+                    .body(Full::default()),
+                "/target" => Response::builder()
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body(Full::new("redirected".into())),
+                _ => Response::builder().status(StatusCode::NOT_FOUND).body(Full::default()),
+            }
+            .unwrap()
+        });
 
         for use_lax_tls in [false, true] {
             let client = build_credential_uri_client(Duration::from_secs(5), use_lax_tls).unwrap();

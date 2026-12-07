@@ -23,8 +23,7 @@ requires CPython 3.10+ with the standard GIL build. Wheels target Linux x64/ARM6
 (glibc 2.28+), macOS x64/ARM64 (11+), and native Windows x64/ARM64. PyPy,
 free-threaded Python and musl wheels are not currently part of the release matrix.
 
-The prepared SDK release is **1.7.0**. It adds cryptographic helpers for custom
-rules and preserves existing Python APIs.
+The prepared SDK release is **1.7.1**, with third-party notices scoped to the Python SDK.
 
 CLI and low-level Rust validation responses can include
 [allowlisted identity metadata](../rules/overview.md#validation-response-identity-metadata)
@@ -66,7 +65,7 @@ cloud sources; supply their content from Python or use the CLI.
 | --- | --- |
 | `kingfisher_sdk.core` | `Finding`, `shannon_entropy(bytes)` |
 | `kingfisher_sdk.rules` | `Rules(paths=(), builtins=True, confidence="medium", cache=True, cache_dir=None)` |
-| `kingfisher_sdk.scanner` | `Scanner(rules=None, base64=True, dedup=False, redact=False, min_entropy=None, policy=None)`, `DetectionPolicy`, `DetectionScanner`, `CancellationToken`, `ScanResult` |
+| `kingfisher_sdk.scanner` | `Scanner(rules=None, base64=True, dedup=False, redact=False, min_entropy=None, policy=None, max_input_bytes=None)`, `DetectionPolicy`, `DetectionScanner`, `CancellationToken`, `ScanResult` |
 | `kingfisher_sdk.inputs` | `ScanInput`, `filesystem`, `git_history`, `expand_archives`, `expand_content` |
 | `kingfisher_sdk.git` | `GitScope`, `GitInput`, `GitCommit`, `GitSignature`, `GitInputWarning`, `git_inputs` |
 | `kingfisher_sdk.validation` | `Validator`, `ValidationResult`, `ResolvedCredential`, `RevocationInputs`, `InputDiagnostic` |
@@ -273,8 +272,14 @@ selected fields:
 ```bash
 uv run --no-sync python python/examples/rules.py --with-validation --with-revocation
 uv run --no-sync python python/examples/rules.py --id-glob 'betterleaks.aws*'
-uv run --no-sync python python/examples/rules.py betterleaks.aws-access-token --field pattern --field validation --field revocation
-uv run --no-sync python python/examples/rules.py acme.python-demo --rules-path python/examples/demo.yml --no-builtins
+uv run --no-sync python python/examples/rules.py \
+  betterleaks.aws-access-token \
+  --field pattern \
+  --field validation \
+  --field revocation
+uv run --no-sync python python/examples/rules.py acme.python-demo \
+  --rules-path python/examples/demo.yml \
+  --no-builtins
 ```
 
 ## Choose detection and reporting filters
@@ -291,6 +296,7 @@ predicates select from completed findings and do not save matching work.
 | `Scanner(base64=False)` | Skip decoding/scanning Base64 strings |
 | `Scanner(min_entropy=4.0)` | **Override every rule's entropy threshold**; a lower value can admit extra candidates, so normally retain rule defaults |
 | `Scanner(dedup=True)` | Suppress subsequent successful scans of the same content and source path until `reset_dedup()`; this is not secret-level deduplication across files |
+| `Scanner(max_input_bytes=16 * 1024 * 1024)` | Optional per-input byte cap enforced across `scan()`, `scan_with_attributes()`, `scan_file()`, `scan_input()`, and `scan_inputs()`, raising `RuntimeError` before reading oversized files into memory (`None` keeps existing unlimited behavior) |
 | Python path selection | Skip inputs before calling `scan_file`; use `Path.expanduser()` for `~` |
 
 For selective output, retain findings and apply Python predicates to their
@@ -403,7 +409,13 @@ are different. A recursive Python scan is not automatically equivalent to
 For a closer CLI comparison of working-tree detection, start with:
 
 ```bash
-kingfisher scan ~/example-repo --git-history none --no-extract-archives --no-validate --no-dedup --no-update-check --format json
+kingfisher scan ~/example-repo \
+  --git-history none \
+  --no-extract-archives \
+  --no-validate \
+  --no-dedup \
+  --no-update-check \
+  --format json
 ```
 
 Then align the exact file list, rules/catalog version, confidence and Base64
@@ -518,7 +530,9 @@ The commented example scripts demonstrate these choices separately:
 
 ```bash
 # Let Python select filesystem inputs, then use native archive expansion.
-uv run --no-sync python python/examples/inputs.py ./repo --filesystem-enumerator python --archive-depth 2
+uv run --no-sync python python/examples/inputs.py ./repo \
+  --filesystem-enumerator python \
+  --archive-depth 2
 
 # Native history needs no Git executable; --all-refs includes all refs plus HEAD.
 uv run --no-sync python python/examples/git_history.py ./repo --enumerator engine --all-refs
@@ -1129,8 +1143,14 @@ See [rule authoring](../rules/overview.md) and the [revocation schema guide](../
 Both preparation examples accept repeated `--rules-path` and optional `--no-builtins`:
 
 ```bash
-uv run --no-sync python python/examples/prepare_revocation.py acme.python-demo --file application.conf --rules-path python/examples/demo.yml --no-builtins
-uv run --no-sync python python/examples/batch_revoke.py application.conf --provider acme --rules-path python/examples/demo.yml --no-builtins
+uv run --no-sync python python/examples/prepare_revocation.py acme.python-demo \
+  --file application.conf \
+  --rules-path python/examples/demo.yml \
+  --no-builtins
+uv run --no-sync python python/examples/batch_revoke.py application.conf \
+  --provider acme \
+  --rules-path python/examples/demo.yml \
+  --no-builtins
 ```
 
 These commands remain offline unless `--validate` or `--confirm` is supplied.
@@ -1376,7 +1396,10 @@ rustup target add "$sdk_target"
 
 # Prefer native CPython's stable-ABI import library. MSYS2's libpython import
 # archives otherwise can shadow it and link the extension to MSYS2 Python.
-native_python_libs="$(uv run --no-sync python -c 'import sys; from pathlib import Path; print(Path(sys.base_prefix) / "libs")')"
+native_python_libs="$(
+  uv run --no-sync python \
+    -c 'import sys; from pathlib import Path; print(Path(sys.base_prefix) / "libs")'
+)"
 test -f "$(cygpath -u "$native_python_libs")/python3.lib" || {
   echo 'Native CPython stable-ABI python3.lib is missing' >&2
   exit 1
@@ -1540,7 +1563,7 @@ in sync. The read-only preflight runs **before** wheel/source jobs:
 For a read-only local/orchestrator check (Python 3.11+), run:
 
 ```bash
-python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.0
+python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.1
 ```
 
 Omit `--expected-version` to infer the prepared manifest version. The command
@@ -1555,7 +1578,7 @@ that `HEAD` is the current upstream `main` commit, and use the exact version/SHA
 gh workflow run release.yml --repo mongodb/kingfisher --ref main \
   -f publish=true \
   -f expected_sha="$(git rev-parse HEAD)" \
-  -f expected_version=1.7.0
+  -f expected_version=1.7.1
 ```
 
 `publish` defaults to `false`. Publication requires both safety inputs: the full

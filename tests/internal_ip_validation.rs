@@ -296,3 +296,130 @@ async fn revoke_fallbacks_checks_the_mutation_target_after_public_prevalidation(
     assert_eq!(requests[1].url.path(), "/revoke");
     Ok(())
 }
+
+#[tokio::test]
+async fn direct_validation_credential_uri_honors_internal_ip_policy_for_hostname() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use rcgen::{CertifiedKey, generate_simple_self_signed};
+    use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])?;
+    let tls_config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.der().clone()],
+        PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+    )?;
+    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = Arc::clone(&hits);
+
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let hits = Arc::clone(&server_hits);
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let Ok(n) = tls.read(&mut buf).await else {
+                    return;
+                };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let response = if req.contains("authorization: Basic ")
+                    || req.contains("Authorization: Basic ")
+                {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = tls.write_all(response.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    let directory = tempfile::tempdir()?;
+    let rules = directory.path().join("rules.yml");
+    fs::write(
+        &rules,
+        yaml_serde::to_string(&json!({"rules": [{
+            "id": "custom.uri-https",
+            "name": "Fixture HTTPS credential URI",
+            "pattern": "(https://[^\\s]+)",
+            "min_entropy": 0,
+            "validation": { "type": "CredentialUri" }
+        }]}))?,
+    )?;
+    let uri = format!("https://alice:hunter2@localhost:{port}/protected");
+
+    // Without internal-IP permission, localhost must be blocked with zero requests sent.
+    let mut blocked = command("validate", &rules);
+    blocked.args([
+        "--no-builtins",
+        "--tls-mode=off",
+        "--rule",
+        "custom.uri-https",
+        "--format=json",
+        &uri,
+    ]);
+    let output = run(blocked).await?;
+    assert!(!output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(result["validation_outcome"], "unavailable", "{result}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // With --allow-internal-ips, direct validation must allow localhost through credential_uri_client.
+    let mut allowed = command("validate", &rules);
+    allowed.args([
+        "--no-builtins",
+        "--tls-mode=off",
+        "--allow-internal-ips",
+        "--rule",
+        "custom.uri-https",
+        "--format=json",
+        &uri,
+    ]);
+    let output = run(allowed).await?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result["validation_outcome"], "verified_active", "{result}");
+    assert!(hits.load(Ordering::SeqCst) >= 2, "expected challenge + authenticated request");
+
+    // Per-rule --enable-internal-ips-for must also work for CredentialUri hostnames.
+    hits.store(0, Ordering::SeqCst);
+    let mut per_rule = command("validate", &rules);
+    per_rule.args([
+        "--no-builtins",
+        "--tls-mode=off",
+        "--enable-internal-ips-for",
+        "custom.uri-*",
+        "--rule",
+        "custom.uri-https",
+        "--format=json",
+        &uri,
+    ]);
+    let output = run(per_rule).await?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result["validation_outcome"], "verified_active", "{result}");
+    assert!(hits.load(Ordering::SeqCst) >= 2);
+
+    server.abort();
+    Ok(())
+}

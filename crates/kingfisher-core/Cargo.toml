@@ -1,6 +1,6 @@
 [package]
 name = "kingfisher-core"
-version = "2.1.0"
+version = "3.0.0"
 description = "Core types and traits for Kingfisher secret scanner"
 edition.workspace = true
 rust-version.workspace = true
@@ -39,7 +39,7 @@ bstr.workspace = true
 memchr = "2.8"
 
 # Git types (minimal, for ObjectId and Time)
-gix = { version = "0.90", default-features = false, features = ["serde", "sha1"] }
+gix = { version = "0.91", default-features = false, features = ["serde", "sha1"] }
 
 # ANSI stripping only; terminal I/O and Unicode display widths are unused.
 console = { version = "0.16", default-features = false, features = ["alloc", "ansi-parsing"] }

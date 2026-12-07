@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+rules:
+  - name: Blacksmith Organization API Key
+    id: kingfisher.blacksmith-api-key
+    confidence: medium
+    pattern: |
+      (?xi)
+      \b
+      blacksmith
+      (?:.|[\n\r]){0,48}?
+      (?:secret|private|access|api[._-]?key|apikey|key|token|auth(?:orization)?)
+      (?:[._-](?:prod|dev|staging|stage|test|live|primary|secondary|fallback))?
+      ["'\x60]? \]? [\t\x20]{0,16}
+      (?: [:=] [\t\x20]{0,16} ["'\x60]? (?:bearer[\t\x20]{1,8})? | bearer[\t\x20]{1,8} )
+      ["'\x60]?
+      (?-i:([A-Za-z0-9._~-]{24,512}={0,2})) (?: [\s"'\x60,;)\]}] | \z )
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [replace-with, replace_with, your-api-key, your_api_key, example, placeholder]
+    examples:
+      - 'BLACKSMITH_API_KEY="rVNktwb_5z9BR8FycH26AQG6vp2DWej1"'
+      - 'blacksmith_token = "rVNktwb_5z9BR8FycH26AQG6vp2DWej1"'
+      - 'curl https://api.blacksmith.sh/api/v1/sandboxes -H "Authorization: Bearer rVNktwb_5z9BR8FycH26AQG6vp2DWej1"'
+    negative_examples:
+      - 'API_KEY="rVNktwb_5z9BR8FycH26AQG6vp2DWej1"'
+      - 'BLACKSMITH_API_KEY="replace-with-your-blacksmith-key"'
+      - 'BLACKSMITH_API_KEY="${BLACKSMITH_API_KEY}"'
+    references:
+      - https://docs.blacksmith.sh/blacksmith-cli/overview#authentication
+      - https://github.com/useblacksmith/sandbox-sdk/blob/22c2483140a6739ba1ba206f70a667da966dd2e5/packages/typescript/src/blacksmith.ts#L61-L72
+      - https://github.com/useblacksmith/sandbox-sdk/blob/22c2483140a6739ba1ba206f70a667da966dd2e5/packages/typescript/src/internal/control-plane.ts#L148-L159
+      - https://github.com/useblacksmith/sandbox-sdk/blob/22c2483140a6739ba1ba206f70a667da966dd2e5/packages/typescript/src/internal/control-plane.ts#L191-L205
+    validation:
+      type: Betterleaks
+      content:
+        expression: >-
+          let key = finding.secret;
+          key matches "^[A-Za-z0-9._~-]{24,512}={0,2}$" ? (
+            let r = http.get("https://api.blacksmith.sh/api/v1/sandboxes?limit=1",
+              {"Authorization": "Bearer " + key, "Accept": "application/json"});
+            r.status == 200 && type(r.json?.sandboxes) == "array" ? {"result": "valid"} :
+              r.status == 401 && r.json?.message == "Unauthenticated."
+                ? {"result": "invalid"} : validate.unknown(r)
+          ) : {"result": "skipped", "reason": "invalid Blacksmith API key format"}
+
+  - name: Blacksmith SDK Organization API Key
+    id: kingfisher.blacksmith-api-key.sdk
+    confidence: medium
+    pattern: |
+      (?x)
+      \b new [\t\x20]{1,16} Blacksmith \s{0,16} \( \s{0,16} \{ \s{0,16}
+      ["']? apiKey ["']? \s{0,16} : \s{0,16} ["']
+      ([A-Za-z0-9._~-]{24,512}={0,2}) ["']
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 2
+      ignore_if_contains: [replace-with, replace_with, your-api-key, your_api_key, example, placeholder]
+    examples:
+      - |
+        const sdk = new Blacksmith({
+          apiKey: "rVNktwb_5z9BR8FycH26AQG6vp2DWej1"
+        });
+    negative_examples:
+      - 'const sdk = new OtherService({ apiKey: "rVNktwb_5z9BR8FycH26AQG6vp2DWej1" });'
+      - 'const sdk = new Blacksmith({ apiKey: "replace-with-your-blacksmith-key" });'
+      - 'const sdk = new Blacksmith({ apiKey: process.env.BLACKSMITH_API_KEY });'
+    references:
+      - https://github.com/useblacksmith/sandbox-sdk/blob/22c2483140a6739ba1ba206f70a667da966dd2e5/packages/typescript/src/blacksmith.ts#L12-L22
+      - https://github.com/useblacksmith/sandbox-sdk/blob/22c2483140a6739ba1ba206f70a667da966dd2e5/packages/typescript/src/blacksmith.ts#L63-L70
