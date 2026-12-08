@@ -1,11 +1,11 @@
 ---
 title: "JavaScript and TypeScript SDK"
-description: "Explore Kingfisher's stable Node SDK (1.1.1) with native Node-API detection, validation, revocation, and VS Code workspace extensions."
+description: "Explore Kingfisher's stable Node SDK (1.1.2) with native Node-API detection, validation, revocation, and VS Code workspace extensions."
 ---
 
 # Kingfisher for JavaScript and TypeScript
 
-This guide covers the prepared stable release **1.1.1** of the
+This guide covers the prepared stable release **1.1.2** of the
 `kingfisher-secret-scanner` npm SDK.
 It exposes Kingfisher's Rust components in-process through napi-rs and Node-API.
 Install with npm and import/require `kingfisher-secret-scanner` in JavaScript. No
@@ -86,7 +86,7 @@ After publication, create an application directory and run:
 
 ```sh
 npm init -y
-npm install kingfisher-secret-scanner@1.1.1 --ignore-scripts
+npm install kingfisher-secret-scanner@1.1.2 --ignore-scripts
 ```
 
 Use `import { Scanner } from 'kingfisher-secret-scanner'` in a `.mjs` file,

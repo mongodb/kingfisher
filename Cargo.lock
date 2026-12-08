@@ -4150,7 +4150,7 @@ dependencies = [
 
 [[package]]
 name = "kingfisher-bin"
-version = "2.21.0"
+version = "2.22.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -4174,6 +4174,7 @@ dependencies = [
  "bollard",
  "bstr",
  "bytes",
+ "cc",
  "chrono",
  "clap",
  "console",
@@ -4207,6 +4208,7 @@ dependencies = [
  "lzma-rs",
  "memchr",
  "mimalloc",
+ "mimalloc-rich-src-v3",
  "mongodb",
  "mysql_async",
  "oci-client",
@@ -4290,7 +4292,7 @@ dependencies = [
 
 [[package]]
 name = "kingfisher-node"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "anyhow",
  "ignore",
@@ -4309,7 +4311,7 @@ dependencies = [
 
 [[package]]
 name = "kingfisher-python"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "anyhow",
  "ignore",
@@ -4345,7 +4347,7 @@ dependencies = [
 
 [[package]]
 name = "kingfisher-rules"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4395,7 +4397,7 @@ dependencies = [
 
 [[package]]
 name = "kingfisher-scanner"
-version = "5.0.0"
+version = "5.0.1"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -4861,6 +4863,12 @@ checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
 dependencies = [
  "libmimalloc-sys",
 ]
+
+[[package]]
+name = "mimalloc-rich-src-v3"
+version = "1.7.200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32072fcb1d8aa598885c6d96bf12e3ccd759c982bc4f956c1e49c5c170b87d8f"
 
 [[package]]
 name = "mime"

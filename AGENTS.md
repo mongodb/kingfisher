@@ -140,9 +140,12 @@ Generally useful detectors and validation improvements must go upstream to Bette
 first-party inclusion must be rare and have a specific documented reason that requires shipping
 in Kingfisher itself; convenience or an unsubmitted upstream change is not sufficient. Record
 the exception, source/license provenance, tests, and retirement condition in
-`crates/kingfisher-rules/data/kingfisher-rules.md`. Temporary regression exceptions must be
-replaced when a compatible upstream detector is available. First-party rules use the same
-bundle generation, provenance, notices, and verification pipeline as imported rules.
+`crates/kingfisher-rules/data/kingfisher-rules.md`. When the pinned Betterleaks catalog adds a
+provider-specific detector for a first-party provider, ship only its Betterleaks rules even
+if they cover fewer formats or have less capable validation. Retire the first-party rules
+and their helpers, and document coverage and validation changes. Generic detectors do not
+replace focused first-party exceptions. First-party rules use the same bundle generation,
+provenance, notices, and verification pipeline as imported rules.
 
 Custom rules may use either the Kingfisher rule format (YAML) or Betterleaks TOML. Both are
 fully supported; choose the format that fits the required detection and validation capabilities.
@@ -237,6 +240,6 @@ does not regenerate the catalog. See [publishing guidance](docs/PUBLISHING.md) f
 - Deployment/install: `docs/INSTALLATION.md`, `docs/DEPLOYMENT.md`, `docs/PYPI.md`, [Node SDK guide](docs/JAVASCRIPT.md)
 - Rust embedding: [library guide](docs/LIBRARY.md), [runnable examples](crates/kingfisher-scanner/examples) (`kingfisher-scanner`; validation and revocation via `validation`)
 - Python embedding: [SDK guide](docs/PYPI.md), [runnable examples](python/examples) (install `kingfisher-secret-scanner`, import `kingfisher_sdk`)
-- JavaScript/TypeScript embedding: [Node SDK guide](docs/JAVASCRIPT.md), [runnable examples](javascript/examples) (`kingfisher-secret-scanner` on npm, with the independent stable **1.1.1** release prepared in this checkout)
+- JavaScript/TypeScript embedding: [Node SDK guide](docs/JAVASCRIPT.md), [runnable examples](javascript/examples) (`kingfisher-secret-scanner` on npm, with the independent stable **1.1.2** release prepared in this checkout)
 - Python SDK development: read [SDK contributor guidance](python/AGENTS.md) when changing Python-facing behavior, including changes implemented in shared Rust crates; [native binding guidance](crates/kingfisher-python/AGENTS.md) applies to the PyO3 bridge.
 - Node SDK development: read [SDK contributor guidance](javascript/AGENTS.md) when changing Node-facing behavior, including changes implemented in shared Rust crates or the [Node-API bridge](crates/kingfisher-node).

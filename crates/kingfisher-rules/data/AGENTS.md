@@ -52,8 +52,9 @@ same generated bundle and readable catalogs as imported rules, without another r
 - Generally useful detection regexes, components, descriptions, and validation improvements
   must go upstream to Betterleaks. Direct first-party inclusion must be rare and have a specific
   documented reason requiring shipping in Kingfisher itself; convenience or an unsubmitted
-  upstream change is not sufficient. Replace temporary exceptions when compatible upstream
-  coverage becomes available. Keep `generic-password` and `generic-username` excluded;
+  upstream change is not sufficient. When Betterleaks supplies a provider-specific detector
+  for a first-party provider, ship only the Betterleaks rules for that provider, even if
+  coverage or validation is narrower. Keep `generic-password` and `generic-username` excluded;
   import `generic-api-key` at static low confidence without its confidence-upgrade branch.
   Keep `generic-credential-uri` at medium; do not classify all generic rules as low. Default
   CLI/Python/Node medium selection excludes `generic-api-key` before native compilation;

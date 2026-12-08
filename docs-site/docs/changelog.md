@@ -7,6 +7,33 @@ description: "Kingfisher release history: new features, rules, bug fixes, and im
 
 All notable changes to this project will be documented in this file.
 
+## [v2.22.0]
+
+### Changed
+
+- Upgrade the Windows and Linux CLI allocator to mimalloc 3.7.2. macOS release builds
+  continue to use the system allocator.
+- Detect unprefixed dotted Baseten keys in Baseten assignments, while keeping distinct
+  offline format checks and the read-only key-list validator. See
+  [provider source notes](https://github.com/mongodb/kingfisher/blob/main/custom-rules/llm-providers/PROVENANCE.md#provider-sources).
+- Prepare Python SDK `1.7.2` and npm SDK `1.1.2` with the updated rule catalog.
+
+### Rule migrations
+
+- Composio, E2B, and Firecrawl now report as `betterleaks.composio-api-key`,
+  `betterleaks.e2b-api-key`, and `betterleaks.firecrawl-api-key`. Update saved selectors
+  to those IDs. Existing Composio project, E2B, and Firecrawl scan selectors still resolve
+  to their replacements, but the old E2B and Firecrawl IDs no longer work with direct
+  `validate --rule`. The replacement validators use fixed public cloud endpoints without
+  requiring explicit `API_URL` context. Use `--no-validate` when scanning self-hosted or
+  unknown deployments to avoid sending matching keys to those endpoints.
+- The replacements do not detect Composio organization, user, consumer, or longer
+  project keys, E2B 64-hex keys, or Firecrawl UUID-shaped keys. Composio project
+  validation now uses the Betterleaks categories endpoint and treats HTTP 403 as
+  valid. The first-party Alchemy and Infisical rules were also removed without
+  provider-specific replacements. Changed rule IDs can create new GitHub Code
+  Scanning alerts for findings already reported by SARIF.
+
 ## [v2.21.0]
 
 ### Security

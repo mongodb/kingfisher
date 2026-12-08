@@ -7,13 +7,13 @@
     "crates/kingfisher-rules/data/wordfreq-LICENSE.txt": "28a9529c7d0bb4dc51f4bf5c116a3d16ef247a052f7591466768ddf563fd1cf5",
     "crates/kingfisher-rules/data/wordfreq-NOTICE.md": "d9b104dafe63886af55e7cea7484824e32e12d4e1f57f319923dd643b36d6b15",
     "crates/kingfisher-rules/generated/NOTICES.txt": "a8cd83795672af591c1317c027872a4468a7c4fc87fb7fd6ce3f28ef21376de7",
-    "crates/kingfisher-rules/generated/builtin-rules.gz": "9751d392922fa04de9d69559589e0d2ca957b6e688a959870d99be1403b63aec",
+    "crates/kingfisher-rules/generated/builtin-rules.gz": "c82de1a4349ce5fcf6d1545e55d2c8036c92cafde4038a946bca0f657d841f59",
     "crates/kingfisher-rules/generated/rules/betterleaks.yml": "c8d5987c32300f1f04fa6365abad6370547d3ecb87bed3948bf1a196f7131885",
-    "crates/kingfisher-rules/generated/rules/kingfisher.yml": "62cc53beb1af941def3f449d0dfbab8ce6e02e15bdb983dbd0917635f2923cc0",
+    "crates/kingfisher-rules/generated/rules/kingfisher.yml": "3a2c68046495770d67f43b3a5bba64d4bf585026cd5498717ad835e62c0a5c04",
     "crates/kingfisher-rules/generated/rules/veles.yml": "60402de361c9512b392122e5cef9f2f7eba8eaa1fcf93e39369e33c361737ad2",
     "crates/kingfisher-rules/generated/upstream-sources.json.gz": "994ed9306783a5089abaee060bd25785c273dbc9b93031cf0907f93978a5c32f",
     "crates/kingfisher-scanner/LICENSE": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
-    "docs-site/docs/rules/builtin-rules.md": "2d70804d67ec4c9420470e49d6282256286f3c5843ff0c141f301b2c6fa546ab"
+    "docs-site/docs/rules/builtin-rules.md": "87a47fe73691c32d52bb65ff4d5925f8911ff4dd84a232a9a7c51095a018bd67"
   },
   "betterleaks": {
     "license": "MIT",
@@ -22,12 +22,12 @@
   },
   "bundle_format": "gzip / KFRULES v1 / generated YAML",
   "generator_input_sha256": {
-    "Cargo.lock": "aff5207a63cad46e8db2d0a01597bb27ba83aaa47bebf967ab66117c6613c4e8",
-    "Cargo.toml": "6e8779d76dbfed00a2d33e2b21d5062edf43208da161ad801af93d29bb7ba404",
+    "Cargo.lock": "107cfc8126348bf1d56f9202580ab407a8ec8238c6005a5ff40ebbd42e3e33e1",
+    "Cargo.toml": "40759ee1cafe33d02f30bc3548c76423e573b6669a02066cf01c86c2c51e9269",
     "LICENSE": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
-    "crates/kingfisher-rules/Cargo.toml": "be48913319f4bf02a324b42108ef71192ebb88684cfb2608911f42fdd2b5d31a",
+    "crates/kingfisher-rules/Cargo.toml": "859dd3f9b0203c9580d377c1ad1ab8543bb2df53921aa8de4df122f5f21716bd",
     "crates/kingfisher-rules/build_support/betterleaks.rs": "b65fbe0a9cb1f85c9688e584692fbc48d319a1a2bc2d9f9d70016e8a36d66c0b",
-    "crates/kingfisher-rules/build_support/builtin_docs.rs": "dfb870ebaec0a37dbde38efe0813aa835aad9c6dac5049e4d4424140a32d4924",
+    "crates/kingfisher-rules/build_support/builtin_docs.rs": "c4ba6dbd65f74c76857bedb8d1e320cd202dc6202207bb10bb779297dbaf6eda",
     "crates/kingfisher-rules/build_support/imported_capabilities.rs": "0517715c211437050087289f79e94881dd75d6552827354457a9a224d9d45317",
     "crates/kingfisher-rules/build_support/tokenizer_data.rs": "bf59883d98e15bbb7bd220c7c2397e00f110faa2467f22fcbb60571c6ac6745a",
     "crates/kingfisher-rules/build_support/veles.rs": "6fdcaa74970fedaaa5b5b0394289e8c451aef9ed72e86dfe4e2d1d2aa8db198b",
@@ -37,28 +37,23 @@
     "crates/kingfisher-rules/data/kingfisher-rules.md": "7ffd8806aeb174278fd14087898f09c09f0f86f789f6cf98b8623bf7f7174110",
     "crates/kingfisher-rules/data/kingfisher-rules.yml": "12a5b53962fdcb8572a22d9b320531d6b7cec604f9c54cdca5239edcd833d192",
     "crates/kingfisher-rules/data/veles-rules.yml": "7b25a370b7d84e4c9b875237e9cd9ca330bb7ffcd3d8bc430e7d52ebb4df6598",
-    "custom-rules/llm-providers/PROVENANCE.md": "042e4de87a72e9c1bdc4df987c3d65fc15bdefe96663116e6a232bd886df5a77",
-    "custom-rules/llm-providers/alchemy.yml": "6bcae10ff67e57aac6795c72500f6b78b4a55b852c77f669c3d8eecf672fe79d",
+    "custom-rules/llm-providers/PROVENANCE.md": "6feaf916f0b5dc8f98f2949826904850074d11e71db40c1c15a895d338fda5e5",
     "custom-rules/llm-providers/amp.yml": "40e17ad95f35857a841bcbf7e557ebd69796184bbf8487bc514b2449e06af5db",
     "custom-rules/llm-providers/attio.yml": "8da29bf072964e2dc00d5258f894cc296138ced4c832a30df5181eacdcc4fd72",
     "custom-rules/llm-providers/azure-openai.yml": "33da98f2bc2adc5904c9b47520191595e13a5182d3bdce5603f453f84ab73ca4",
-    "custom-rules/llm-providers/baseten.yml": "78636626667d8b035a1befaa0095e125900e0f39d338eb18c1f2ad74790ed53c",
+    "custom-rules/llm-providers/baseten.yml": "1b4dcc4e71e9a9ea6822bcf51e52ed15b4184f4f04b3b03737e15a2f93307fc1",
     "custom-rules/llm-providers/blacksmith.yml": "147d4f606bae554a8468627ebc8292a395a55cfcec0bd09cafa9e1707ca68340",
     "custom-rules/llm-providers/browser-use.yml": "8d3f9d40ded285aefc5e48ae97a920c181719d9a5d69e02383c40b0f3c5b5453",
     "custom-rules/llm-providers/browserbase.yml": "7b40cef2287eb9916cd3d5bcb0cf2fc13b2c30854fdcd7e34319fca8c9baa1a6",
-    "custom-rules/llm-providers/composio.yml": "af9f1698d4f906cabc9f63d238f602d64fd1f8e6fd09cb0866bdee7eddd8d928",
     "custom-rules/llm-providers/convex.yml": "4e09b1e93a1a5b886a73bda0d794fe737ecc70be9107dc4cc9b2c75ef62fc239",
     "custom-rules/llm-providers/dagger.yml": "8067e1dea50752818a7d162df26e23327404fe5f111ee7420993fa01c736662f",
-    "custom-rules/llm-providers/e2b.yml": "a729d4465b21508ac7aaa4bf62a6963019db258a95e0e37e3827024704464133",
     "custom-rules/llm-providers/exa.yml": "dfe401d23b65de9f83693c75e7f018eb6ff1ae481611b6f037c3a03a0fce669e",
-    "custom-rules/llm-providers/firecrawl.yml": "546dcc22e21ca94fc8fbf28f0202663e55036b3de082f810e8e55228a1d0efa8",
     "custom-rules/llm-providers/fireworks.yml": "d7729ad3571eda7ac5e8776488e180f1c2bd1b3c3f7378bdb49032a7936db0bd",
     "custom-rules/llm-providers/glean.yml": "e5ac338a13bcf86b29414a605f7ee19fe3f8f771d8a32954c98f69945259ba57",
     "custom-rules/llm-providers/helicone.yml": "58aaf92ec5d4f43355c58550a8dc15e4a38cfb6f45b4c8e3a0078114ceeb3ae7",
     "custom-rules/llm-providers/hex.yml": "438041bbb787ad2ad64d89d16ed0a150d4ffd5144eee14a97151e60c5c4eadaf",
     "custom-rules/llm-providers/higgsfield.yml": "7b5b5b0feb0c1bbc25d5bd3d83189a71accc5867c75ea8e684c3b4a0075846be",
     "custom-rules/llm-providers/hightouch.yml": "4347c6342ed3499b21f828e7cb4437b56f86d1dfcf891fcc1b2de76b6a311438",
-    "custom-rules/llm-providers/infisical.yml": "af69c5df819c88dd743cfbd91dd8e57e72cbda764db5b08cd1b55aa56baf8435",
     "custom-rules/llm-providers/inngest.yml": "b17dd3f1b075a569864061478617c5b1fbb8ea9cb83ac0040eb7ca83962f3e01",
     "custom-rules/llm-providers/litellm.yml": "462ff54068852302b1ab64f27c2b4182b463a555a46ca026d2e2866ec0758570",
     "custom-rules/llm-providers/livekit.yml": "ee78f686090b1e939b907d700f45b3fbf1f6af2b414d171190fa18d341db8da1",
@@ -72,7 +67,7 @@
     "custom-rules/llm-providers/opencode.yml": "132a00a80282e36121c6e7d68e0c78e7c8cb485b6f578da4523cf49bec21c61d",
     "custom-rules/llm-providers/prime-intellect.yml": "86fdc7f001345cc9fccfdb92a816e9f2b335762c479df9fe03b8ec644e97d4e3",
     "custom-rules/llm-providers/qdrant.yml": "9247d3196388cf9b7779b5e506df3f641424591b0cebf8c3abb8004ebe147070",
-    "custom-rules/llm-providers/railway.yml": "793cfb65c5a9d281bd1dcaaea4b627353e2cb3d733bb3da70b57f4aea2accdad",
+    "custom-rules/llm-providers/railway.yml": "dfd8cf1c210fcfbb5b294ee526ea09ef43830970b2048cc2c7866ec62bc584a6",
     "custom-rules/llm-providers/runway.yml": "de61002fbcdfa7e8b46387c1794cc35eca6a0ec87489c18e295e38aaf091a83c",
     "custom-rules/llm-providers/tinybird.yml": "6958f68309f4bf632f23819d585b2d252918daff6197bccf7019f8f801d3e660",
     "custom-rules/llm-providers/triggerdev.yml": "f6be74b69bd32cba4374a1173260f6175e3f1e4490929406023042d81d38dc21",
@@ -4610,33 +4605,6 @@
       ],
       "upstream_rule_id": "zuplo-consumer-api-key.1"
     },
-    "kingfisher.alchemy-admin-access-key": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/alchemy.yml"
-      ]
-    },
-    "kingfisher.alchemy-api-key": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/alchemy.yml"
-      ]
-    },
-    "kingfisher.alchemy-api-key.sdk": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/alchemy.yml"
-      ]
-    },
     "kingfisher.amp-access-token": {
       "generated_file": "rules/kingfisher.yml",
       "license": "Apache-2.0",
@@ -4743,42 +4711,6 @@
       "role": "first-party-provider-rule",
       "sources": [
         "custom-rules/llm-providers/browserbase.yml"
-      ]
-    },
-    "kingfisher.composio.consumer-api-key": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/composio.yml"
-      ]
-    },
-    "kingfisher.composio.organization-api-key": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/composio.yml"
-      ]
-    },
-    "kingfisher.composio.project-api-key": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/composio.yml"
-      ]
-    },
-    "kingfisher.composio.user-api-key": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/composio.yml"
       ]
     },
     "kingfisher.connection-string.password.double-quoted": {
@@ -4891,24 +4823,6 @@
         "custom-rules/llm-providers/dagger.yml"
       ]
     },
-    "kingfisher.e2b-api-key": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/e2b.yml"
-      ]
-    },
-    "kingfisher.e2b-api-key.api-url": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/e2b.yml"
-      ]
-    },
     "kingfisher.exa-api-key": {
       "generated_file": "rules/kingfisher.yml",
       "license": "Apache-2.0",
@@ -4925,24 +4839,6 @@
       "role": "first-party-provider-rule",
       "sources": [
         "custom-rules/llm-providers/exa.yml"
-      ]
-    },
-    "kingfisher.firecrawl-api-key": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/firecrawl.yml"
-      ]
-    },
-    "kingfisher.firecrawl-api-key.api-url": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/firecrawl.yml"
       ]
     },
     "kingfisher.fireworks-ai-api-key": {
@@ -5033,24 +4929,6 @@
       "role": "first-party-provider-rule",
       "sources": [
         "custom-rules/llm-providers/hightouch.yml"
-      ]
-    },
-    "kingfisher.infisical-service-token": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/infisical.yml"
-      ]
-    },
-    "kingfisher.infisical-universal-auth-client-secret": {
-      "generated_file": "rules/kingfisher.yml",
-      "license": "Apache-2.0",
-      "provider": "kingfisher",
-      "role": "first-party-provider-rule",
-      "sources": [
-        "custom-rules/llm-providers/infisical.yml"
       ]
     },
     "kingfisher.inngest-event-key": {

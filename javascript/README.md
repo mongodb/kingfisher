@@ -26,8 +26,8 @@
 Git history with the same Rust engine and rule catalog used by Kingfisher's CLI
 and Python SDK—directly inside your Node.js process.
 
-The prepared **stable SDK release 1.1.1** reduces duplicate license files in npm
-packages. SDK 1.1.0 introduced cryptographic authentication helpers in Liquid and
+The prepared **stable SDK release 1.1.2** updates the bundled rule catalog.
+SDK 1.1.0 introduced cryptographic authentication helpers in Liquid and
 Betterleaks expressions. The SDK includes ESM, CommonJS and TypeScript declarations.
 
 **No Git executable required.** The SDK reads local Git history and staged changes

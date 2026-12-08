@@ -64,8 +64,9 @@ An omitted entry means the snapshot supplied no explicit evidence within its sco
 
 Use the [dated comparison snapshot](coverage-comparison.json) to review exact credential
 families and [provider provenance](PROVENANCE.md) to review format and endpoint sources.
-The [priority inputs](coverage-priorities.tsv) hold the scoring inputs. The ratings
-are maintainer judgments on a 0–5 scale. Update the supporting evidence when changing a rating.
+The [priority inputs](coverage-priorities.tsv) include reviewed candidates, not just providers
+that ship today. The ratings are maintainer judgments on a 0–5 scale. Update the supporting
+evidence when changing a rating.
 
 | Criterion | Weight | How to rate it |
 | --- | ---: | --- |
@@ -102,18 +103,14 @@ python3 custom-rules/llm-providers/coverage_audit.py --catalog Comparator=public
 
 ## Implemented and remaining coverage
 
-- The bundled first-party provider rule set ships **91 built-in rules** across **43 provider files**
-  (**74 visible detectors**, **17 hidden components**, **52 live validators**, and **3 direct
+- The bundled first-party provider rule set ships **78 built-in rules** across **38 provider files**
+  (**63 visible detectors**, **15 hidden components**, **46 live validators**, and **3 direct
   revocations**). The prepared bundle also retains nine updated validator bindings on existing
   Betterleaks detector IDs.
 - The first-party provider pack adds focused detection for providers with corroborated first-party
   formats. Existing bundled Daytona, Cerebras, DeepSeek, MiniMax, Moonshot (Kimi), Mem0,
   Neon, and Temporal Cloud API keys stay on their source detector IDs. Existing Fireworks,
-  Browserbase, and Exa rules already cover the cited formats. Betterleaks v2.0.0-rc.17 adds
-  E2B, Firecrawl, and Composio detectors, but the reviewed formats are narrower than this
-  pack: E2B's 64-hex keys, Firecrawl's UUID-shaped keys, and Composio's longer project,
-  organization, user, and consumer forms still need the first-party rules. Retire each rule
-  only after the pinned catalog covers its examples and response checks.
+  Browserbase, and Exa rules already cover the cited formats.
 
   The rc.17 replacement review checked the 18 new upstream IDs and existing Betterleaks
   detectors with newly added or stronger live validation against the first-party
@@ -122,15 +119,9 @@ python3 custom-rules/llm-providers/coverage_audit.py --catalog Comparator=public
   `secrets/sendgrid`) were retired in favor of live-validated Betterleaks rules
   (`betterleaks.xai-api-key`, `betterleaks.openrouter-api-key`,
   `betterleaks.postman-api-token`, and `betterleaks.sendgrid-api-token`, preserving
-  SendGrid access-map dispatch on the Betterleaks rule), leaving 18 selected Veles
-  families. None of the first-party connection-string rules was replaced. Only Composio,
-  E2B, and Firecrawl overlap this provider pack, and scanning the positive examples with
-  upstream rules alone found no rule fully covered: the E2B built-in matches the two 40-hex
-  examples but misses the 64-hex key, and the Firecrawl and Composio built-ins match none of the
-  examples. The other 15 new IDs add previously unrepresented providers.
-  Retire a first-party rule only when the pinned built-in covers all its examples and its
-  validation contract. Temporal
-  mTLS private keys are covered by the generic private-key detector. The audit found no
+  SendGrid access-map dispatch on the Betterleaks rule), leaving 18 Veles plugins that produce
+  22 rules including helpers. None of the first-party connection-string rules was replaced.
+  Temporal mTLS private keys are covered by the generic private-key detector. The audit found no
   Temporal-specific certificate and key pairing path for live validation.
 - The prepared bundle now checks provider-specific authentication results for Daytona, the
   three Sentry families, ElevenLabs, Deepgram, AssemblyAI, Greptile, and PlanetScale OAuth.
@@ -138,14 +129,13 @@ python3 custom-rules/llm-providers/coverage_audit.py --catalog Comparator=public
   cloud from self-hosted credentials. Linear's bundled client-secret detector continues to
   report matching credentials. The vendor's documented exchange needs a client identity
   and creates or rotates tokens, so it supplies no read-only validation path for the secret.
-- E2B, Firecrawl, Glean, n8n, Browser Use, LiveKit, Nango, Inngest, Trigger.dev,
+- Glean, n8n, Browser Use, LiveKit, Nango, Inngest, Trigger.dev,
   Qdrant databases, Weaviate, and Turso databases use explicit cloud or region routing.
   Missing, ambiguous, private or malformed endpoint context skips cloud validation (for Glean,
   OAuth JWTs whose `iss` claim names `https://<instance>-be.glean.com/oauth` can also resolve
   the tenant backend automatically when no explicit `GLEAN_SERVER_URL` component is present).
 - Detection-only cases include Modal OAuth secrets, refresh and webhook proxy tokens,
-  Convex preview keys, Composio User and Consumer keys, Amp `amp_pat_` personal access tokens,
-  Dagger legacy unprefixed tokens, Infisical credentials,
+  Convex preview keys, Amp `amp_pat_` personal access tokens, Dagger legacy unprefixed tokens,
   Tinybird, Inngest event keys, and LiteLLM and Helicone gateway credentials.
   Their key-specific blockers and revocation surfaces are in the
   [provenance record](PROVENANCE.md).

@@ -143,8 +143,9 @@ kingfisher scan "$FIXTURE_PATH" --rules-path "$RULES_PATH" --load-builtins=false
   Direct first-party rules in `data/kingfisher-rules.yml` are rare exceptions requiring a
   specific reason that requires shipping in Kingfisher itself, source/license provenance,
   tests, and a retirement condition in `data/kingfisher-rules.md`. Convenience or an
-  unsubmitted upstream change is not sufficient. Replace temporary exceptions when a
-  compatible upstream detector becomes available.
+  unsubmitted upstream change is not sufficient. Prefer the pinned Betterleaks detectors for
+  a provider over its first-party rules, even when the Betterleaks coverage or validation
+  is narrower. Remove the first-party rules and their unused helpers.
 - First-party exceptions feed the same maintainer-generated bundle, readable catalogs,
   provenance, notices, and verification pipeline as imported detectors. Do not add another
   catalog or runtime loader. Keep `generic-password` and `generic-username` excluded;
@@ -174,36 +175,27 @@ renaming a rule from `kingfisher.*` to `betterleaks.*` preserves existing baseli
      baselines stop suppressing those findings.
    - Align `secretGroup` in the upstream Betterleaks PR so it captures the exact same secret
      substring as the retiring `kingfisher.*` rule.
-   - Before deleting a `kingfisher.*` rule, run a retirement equivalence test asserting that on
-     every positive example, the replacement `betterleaks.*` rule produces the exact same
-     `(secret_value, offset_start, offset_end, finding_fingerprint)` and meets the validation
-     contract.
+   - Before deleting a `kingfisher.*` rule, check its positive examples against the replacement.
+     Verify that shared matches preserve `(secret_value, offset_start, offset_end, finding_fingerprint)`.
+     Document formats the upstream rule misses and changes to its validation contract. These
+     differences do not justify keeping a parallel first-party provider rule.
    - If an upstream capture-span change is unavoidable, do not silently break baselines: explicitly
      flag the span-changing migration in the alias table so baseline loading and `--manage-baseline`
      can bridge/rewrite matching `(repository_id, path, line, old_rule_id)` entries safely without
      broadly suppressing unrelated secrets.
 2. **CLI and config rule selectors (`--rule`, `--exclude-rule`, `rules.disabled`)**:
-   - In the same change that retires a `kingfisher.*` rule, add its mapping (exact rule ID and, when
-     applicable, family prefix) to `data/legacy-rule-aliases.yml` pointing to the replacement
-     `betterleaks.*` selector(s). `src/rule_loader.rs` resolves these via
-     `kingfisher_rules::replacements_for()` with a deprecation warning, and
-     `legacy_aliases_all_resolve_against_the_builtin_catalog` guards against target drift.
-   - Note that `src/rule_loader.rs` currently consults `replacements_for(selector)` only on the raw
-     selector (requiring the `kingfisher.` prefix); if retired slugs differ from the new
-     `betterleaks.*` slugs, also check `kingfisher.{selector}` so unprefixed `--rule <old-slug>`
-     flags keep resolving.
+   - Map retired credential selectors with a replacement in `data/legacy-rule-aliases.yml`.
+     Unqualified entries map `kingfisher.<family>` (including a legacy ordinal suffix) for scans.
+     Use a fully qualified key for an exact alias that is also safe in direct commands.
+     The loader warns on alias use, and `legacy_aliases_all_resolve_against_the_builtin_catalog`
+     guards against target drift. Do not alias a helper or an unsupported credential to
+     a different credential type.
 3. **Direct `validate --rule` and `revoke --rule` selectors**:
-   - Unlike `src/rule_loader.rs`, `find_rules_by_selector` in `src/direct_validate.rs` and
-     `src/direct_revoke.rs` does not yet fall back to `kingfisher_rules::replacements_for()`.
-   - Wire `replacements_for()` into both direct-command selectors before retiring validated or
-     revocable `kingfisher.*` rules so scripted `kingfisher validate --rule kingfisher.<id>` and
-     `kingfisher revoke --rule kingfisher.<id>` invocations keep working.
-4. **SARIF / Code Scanning alert identity and transitional overlap**:
+   - Direct commands share the exact alias resolver in `src/rule_loader.rs`. Do not forward
+     direct commands when the replacement would bypass an input or target safety guard.
+     Document which new ID operators must select explicitly in that case.
+4. **SARIF / Code Scanning alert identity**:
    - Kingfisher SARIF emits the same rule-independent `partialFingerprints.fingerprint`
      (`src/reporter/sarif_format.rs`), but GitHub Code Scanning keys alert continuity on
      `(ruleId, partialFingerprints)`. Renaming `ruleId` can therefore open new Code Scanning alerts
      for existing findings; call out retired `kingfisher.*` → `betterleaks.*` IDs in release notes.
-   - While a `kingfisher.*` rule temporarily coexists with a narrower `betterleaks.*` rule (such as
-     E2B, Firecrawl, or Composio), verify overlapping examples against
-     `deduplicate_imported_catalog_matches` (`src/matcher/mod.rs`) so scans neither emit duplicate
-     findings nor drop live validation during the transition.

@@ -394,17 +394,19 @@ always confirm the target and operational impact before containment.
 - **Audit reporting**: Generate compliance-oriented HTML reports with scan metadata and validation ordering
 - **Embedding**: Scan in-process from [Rust](docs/LIBRARY.md), [Python](docs/PYPI.md), or the [Node SDK](docs/JAVASCRIPT.md), with explicit validation and revocation APIs
 
-This repository ships **620 built-in rules** in the default bundled catalog, combining
-Betterleaks, selected Veles detectors, and first-party Kingfisher rules (including the 91 AI and
+This repository ships **607 built-in rules** in the default bundled catalog, combining
+Betterleaks, selected Veles detectors, and first-party Kingfisher rules (including the 78 AI and
 developer-infrastructure provider rules sourced from [`custom-rules/llm-providers/`](custom-rules/llm-providers/),
 bundled automatically with no `--rules-path` required). The default medium-confidence CLI, Python, and
-Node loaders select **619** of the **620** built-ins before native regex compilation. `betterleaks.generic-api-key` is bundled
+Node loaders select **606** of the **607** built-ins before native regex compilation. `betterleaks.generic-api-key` is bundled
 at static **low** confidence and requires `--confidence low` (or the SDK equivalent).
 `betterleaks.generic-credential-uri` stays medium; generic password/username detectors are not
 bundled. Confidence is configured per rule, with no dynamic upgrades, demotions, or runtime
 confidence variants. Legacy YAML/TOML confidence helpers remain loadable as inert string
 passthroughs; rejection filters and association helpers stay active. See the
 [configured-confidence policy](docs/RULES.md#configured-confidence).
+
+Browse the [built-in rule list](docs-site/docs/rules/builtin-rules.md).
 
 ## Basic Usage Demo
 ```bash

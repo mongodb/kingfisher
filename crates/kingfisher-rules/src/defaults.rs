@@ -513,8 +513,8 @@ mod test {
     #[test]
     fn builtin_catalog_tracks_betterleaks_release() {
         let rules = get_builtin_rules(Some(Confidence::Low)).unwrap();
-        assert_eq!(rules.num_rules(), 620);
-        assert_eq!(get_builtin_rules(None).unwrap().num_rules(), 619);
+        assert_eq!(rules.num_rules(), 607);
+        assert_eq!(get_builtin_rules(None).unwrap().num_rules(), 606);
         let provenance: serde_json::Value = serde_json::from_str(BUILTIN_RULE_PROVENANCE).unwrap();
         assert_eq!(
             provenance["betterleaks"]["revision"],
@@ -536,7 +536,7 @@ mod test {
         );
         assert_eq!(
             rules.rules.values().filter(|rule| rule.id.starts_with("kingfisher.")).count(),
-            96,
+            83,
             "retain all first-party connection-string and provider rules"
         );
         for id in [
@@ -547,6 +547,27 @@ mod test {
             "kingfisher.browserbase-api-key",
         ] {
             assert!(rules.rules.contains_key(id), "missing bundled first-party rule {id}");
+        }
+    }
+
+    #[test]
+    fn retired_first_party_providers_do_not_ship_parallel_rules() {
+        let rules = get_builtin_rules(Some(Confidence::Low)).unwrap();
+        for provider in ["alchemy", "composio", "e2b", "firecrawl", "infisical"] {
+            let prefix = format!("kingfisher.{provider}");
+            assert!(
+                !rules.rules.keys().any(|id| id == &prefix
+                    || (id.starts_with(&prefix)
+                        && matches!(id.as_bytes().get(prefix.len()), Some(b'.' | b'-')))),
+                "{provider}: a retired first-party rule is still bundled"
+            );
+        }
+        for id in [
+            "betterleaks.composio-api-key",
+            "betterleaks.e2b-api-key",
+            "betterleaks.firecrawl-api-key",
+        ] {
+            assert!(matches!(rules.rules[id].validation, Some(Validation::Betterleaks(_))));
         }
     }
 
@@ -1227,7 +1248,7 @@ mod test {
 
         let mut unresolved = Vec::new();
         for (alias, selectors) in crate::legacy_aliases::legacy_aliases() {
-            let exact = alias.starts_with("veles.");
+            let exact = alias.starts_with("veles.") || alias.starts_with("kingfisher.");
             if exact {
                 assert_eq!(
                     selectors.len(),

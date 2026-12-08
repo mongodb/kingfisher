@@ -113,7 +113,7 @@ kingfisher scan /path/to/code --format json --output findings.json
 
 - [Basic Scanning](../usage/basic-scanning.md) — full scanning guide with all options
 - [Platform Integrations](../usage/integrations.md) — GitHub, GitLab, S3, Docker, Slack, and more
-- [Rules Catalog](../rules/builtin-rules.md) — browse all 620 built-in rules (551 visible detectors, 69 helpers) with confidence, live validation (352), and revocation (47) metadata
+- [Rules Catalog](../rules/builtin-rules.md) — browse all 607 built-in rules (540 visible detectors, 67 helpers), including 346 with validation and 47 with direct revocation
 - [Custom Rules](../rules/overview.md) — load Kingfisher YAML or Betterleaks TOML and create custom detections
 - [Blast Radius](../features/blast-radius.md) — blast radius mapping for 43 providers
 - [Report Viewer & Triager](../features/report-viewer.md) — local and hosted viewer for Kingfisher, Gitleaks, and TruffleHog JSON reports

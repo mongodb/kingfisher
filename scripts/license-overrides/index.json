@@ -242,6 +242,27 @@
       ],
       "reason": "Verbatim selected license from the exact cached crate, or its .cargo_vcs_info.json-pinned upstream revision. A complete permitted OR alternative is selected; all required AND components are retained."
     },
+    "mimalloc-rich-src-v3@1.7.200": {
+      "declaredLicense": "MIT OR Apache-2.0",
+      "crateChecksum": "32072fcb1d8aa598885c6d96bf12e3ccd759c982bc4f956c1e49c5c170b87d8f",
+      "vcsRevision": "47baa3b3ec37a14b8dd1ed1d9ef5b0abb90f2ebf",
+      "licenses": [
+        {
+          "license": "MIT",
+          "file": "license-684541f98a42e6d43ac5.txt",
+          "source": "https://raw.githubusercontent.com/Techcable/mimalloc-rich.rs/47baa3b3ec37a14b8dd1ed1d9ef5b0abb90f2ebf/LICENSE-MIT.txt",
+          "sha256": "684541f98a42e6d43ac5ec636d097b8e5456f01f24620c7a9171c3984cd5bdac"
+        },
+        {
+          "license": "MIT",
+          "file": "license-82ade5d7d9b029044b5f.txt",
+          "source": "https://raw.githubusercontent.com/microsoft/mimalloc/d152301e379fd5040408a9a1f60b4b0db9811ab4/LICENSE",
+          "sha256": "82ade5d7d9b029044b5fbbc326207fc47c2d44ee4dd71e8a559c36d728217de9",
+          "pathInCrate": "mimalloc-v3/LICENSE"
+        }
+      ],
+      "reason": "Select MIT for the Rust source-only helper at the crate's pinned revision and include the separate MIT license for its exact bundled mimalloc 3.7.2 sources."
+    },
     "mongodb-internal-macros@3.10.2": {
       "declaredLicense": "Apache-2.0",
       "crateChecksum": "3c017252390a069993944881e7c411c2cc68a614cadb12a92a3da6f56b2f8da8",

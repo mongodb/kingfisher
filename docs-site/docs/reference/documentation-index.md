@@ -30,6 +30,7 @@ authoritative Kingfisher documentation for each task.
 | Tune performance, validation, filtering, or CI behavior | [Advanced configuration](../usage/advanced.md) |
 | Track accepted findings without hiding new ones | [Baseline management](../usage/baseline.md) |
 | Preserve repository coverage evidence | [Repository audit log](../features/repository-audit.md) |
+| Check built-in rule coverage | [Built-in rules](../rules/builtin-rules.md) |
 | Write, import, or verify detection rules | [Rule authoring](../rules/overview.md) |
 | Embed scanning and validation in Rust | [Library API and integration recipes](../reference/library.md#integration-recipes-for-rust-projects-and-llm-agents) |
 | Embed the Python SDK or maintain PyPI distributions | [Python/PyPI](../reference/python-bindings.md) |

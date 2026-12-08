@@ -2,134 +2,65 @@
 
 [← Back to README](../README.md)
 
-Kingfisher's candidate detector catalog is sourced from the [Betterleaks catalog](https://github.com/betterleaks/betterleaks)
-and selected [Veles](https://github.com/google/osv-scalibr/tree/main/veles) detectors, with rare
-[first-party exceptions](../crates/kingfisher-rules/data/kingfisher-rules.md). Generally useful
-detectors and validation improvements must go upstream to Betterleaks. Direct inclusion requires
-a specific documented reason to ship in Kingfisher itself, source/license provenance, tests,
-and a retirement condition; it is not a shortcut around upstream contribution.
-When Betterleaks provides equivalent detection and live validation, its detector is preferred
-and the redundant Veles detector can be retired after compatibility review. Detection-only
-overlap does not replace Veles validation or operational capabilities.
-These retired Veles IDs still work in rule selectors and `rules.disabled`. Use the
-corresponding Betterleaks ID in new configurations:
+Use the **Kingfisher rule format** (`.yml` or `.yaml`) or **Betterleaks TOML** (`.toml`)
+to add custom detectors. Both formats work with `--rules-path`, including directories
+containing both formats. Give YAML rules a unique, organization-specific ID; Kingfisher
+uses it as written. Custom TOML IDs automatically get the `custom.` prefix.
 
-| Retired Veles ID | Replacement |
-| --- | --- |
-| `veles.secrets/grokxaiapikey` | `betterleaks.xai-api-key` |
-| `veles.secrets/openrouter` | `betterleaks.openrouter-api-key` |
-| `veles.secrets/postmanapikey` | `betterleaks.postman-api-token` |
-| `veles.secrets/sendgrid` | `betterleaks.sendgrid-api-token` |
+This guide covers authoring. See the [built-in rules catalog](../docs-site/docs/rules/builtin-rules.md)
+for specific detectors and their capabilities, or run `kingfisher rules list --no-update-check`
+to inspect the rules in your installed binary. `rules list` supports `pretty` and `json`.
 
-Kingfisher embeds **620 built-in rules** in the default binary (**551 visible detectors** and
-**69 hidden component/helper rules**; **352** with live validation and **47** with direct
-revocation) — combining 502 Betterleaks rules, 22 Veles rules, and 96 first-party `kingfisher.*`
-rules (including the 5 connection-string password rules and the 91 AI and developer-infrastructure
-provider rules maintained in [`custom-rules/llm-providers/`](../custom-rules/llm-providers/),
-all bundled by default with no `--rules-path` needed). See the
-[Rules Catalog](../docs-site/docs/rules/builtin-rules.md) for the complete per-rule listing and
-capability counts.
+Contribute generally useful detectors and validation improvements to
+[Betterleaks](https://github.com/betterleaks/betterleaks). If the pinned Betterleaks catalog
+covers a provider, do not ship a competing first-party detector, even if it has broader
+coverage or different validation. See the [first-party exception policy](../crates/kingfisher-rules/data/kingfisher-rules.md)
+and the [bundle and provenance reference](../crates/kingfisher-rules/README.md#readable-rule-catalogs).
+Veles inputs and the capability overlay are part of bundle maintenance, not custom rule formats.
 
-Filename-only detectors are not imported into the built-in catalog: a filename alone is not
-evidence of an exposed secret. Content detectors may still restrict matching by path. Custom
-Kingfisher YAML and Betterleaks TOML rules continue to support explicit filename-only/path-only rules.
+## Write and test a detection rule
 
-The Betterleaks source is pinned to [v2.0.0-rc.17](https://github.com/betterleaks/betterleaks/tree/768c4b6a5c6fd9a85bff89435fa4750dd2d814fa).
-The refresh adds 18 detectors, including Composio, Discord webhooks, E2B, Firecrawl, GitHub App
-client credentials, Infura, Tuist, Tumblr, and Upstash, and updates validation and analysis.
-The bundle includes 18 selected Veles detectors.
+Save this complete example as `company.yml`. It reports the token, not the assignment.
+The positive example is synthetic; the negative example that lacks digits tests a filter,
+not just a regex mismatch.
 
-`betterleaks.mapbox-secret-token` and `betterleaks.mapbox-api-token` detect bare structured
-`sk.` and `pk.` tokens with upstream payload-shape and entropy filters.
-Mapbox validation requires `TokenValid`; revoked, expired, malformed, and invalid responses
-remain inactive even with HTTP 200. Explicit analysis may look up at most 100 secret tokens
-for scopes; missing `tokens:read` permission does not invalidate a token. Harness PAT analysis
-adds user/account identity and confirmed read capability; SATs do not gain PAT user identity.
-
-Existing detectors include Labelbox and Recursion API keys, NuGet API keys,
-Tailscale enrollment, legacy, OAuth client, SCIM, and webhook keys,
-Bitbucket Data Center HTTP access tokens (`betterleaks.bitbucket-data-center-token`),
-Cloudflare `cfut_` user tokens and `cfat_` account tokens (`betterleaks.cloudflare-api-key.2`),
-and Tableau personal access tokens beginning with `+` or `/`. Cloudflare account-token
-validation requires a nearby account ID; the hidden `betterleaks.cloudflare-account-id.1`
-component is optional for detection and searched within `5L` (the match line and up to four
-lines before or after). Without it, a `cfat_` token remains unvalidated.
-The former `betterleaks.cloudflare-api-key` rule is now `betterleaks.cloudflare-api-key.1`;
-`scan --rule cloudflare-api-key` continues to select both formats. Direct validation requires
-an unambiguous selector: use `validate --rule cloudflare-api-key.2` for the new token formats.
-
-AWS access IDs remain findings when no secret key falls within the component window.
-Validation and revocation still require a matching secret key.
-
-Kingfisher fully supports loading both the **Kingfisher rule format** (`.yml`/`.yaml`)
-and **Betterleaks TOML** (`.toml`) for custom rules. Either format can be used for
-shared or private detections.
-
-Existing rule files require no changes for the rules/scanner 2.0 Rust library
-release. HTTP service authentication (`validation.content.auth`) is optional:
-omitting it preserves the existing request, candidate-token headers, body and
-response matchers, without requiring OAuth2 credentials or a token exchange.
-The `auth: None` migration applies only to Rust struct literals, not YAML or TOML.
-
-The Betterleaks TOML format is supported for custom rules as well as for Kingfisher's built-in
-catalog. Use it for generally useful detectors that should be developed and shared through
-Betterleaks. Custom Betterleaks TOML rules are automatically placed in the `custom.` namespace.
-
-The YAML schema documented below is the **Kingfisher rule format**. It supports detection,
-validation, revocation, components, and checksum requirements for custom rules. The built-in
-catalog is maintained separately: the maintainer tool combines imported detectors and the
-small [first-party exception source](../crates/kingfisher-rules/data/kingfisher-rules.yml) in the
-same compressed bundle and readable
-[betterleaks.yml](../crates/kingfisher-rules/generated/rules/betterleaks.yml),
-[veles.yml](../crates/kingfisher-rules/generated/rules/veles.yml), and
-[kingfisher.yml](../crates/kingfisher-rules/generated/rules/kingfisher.yml) files.
-These generated files preserve the same rules and collection metadata; they are not maintained
-separately. Each file cites its sources, and the [provenance manifest](../crates/kingfisher-rules/generated/provenance.json)
-records its hash and per-rule origins, including Kingfisher-authored helpers. See the
-[crate documentation](../crates/kingfisher-rules/README.md#readable-rule-catalogs) for loading,
-licensing, and regeneration details.
-
-A rule in the Kingfisher rule format is a YAML document that describes how to detect and optionally validate
-or revoke secrets. With custom rules you can:
-
-- **Extend** Kingfisher without touching Rust code  
-- **Tune** sensitivity via entropy and confidence  
-- **Plug in** live checks against external services  
-
-Load `.toml`, `.yml`, or `.yaml` custom rules with `--rules-path`. They are additive to built-ins;
-pass `--load-builtins=false` for a custom-only scan. A rules directory can contain both formats,
-or you can repeat `--rules-path` to load separate files:
-
-```bash
-kingfisher scan --rules-path ./company.yml --rules-path ./team.toml ./src/
-kingfisher rules check --rules-path ./custom-rules/ --load-builtins=false --no-update-check
+```yaml
+rules:
+  - id: acme.build-token
+    name: Acme build token
+    pattern: '(?m)^[ \t]*ACME_BUILD_TOKEN[ \t]*=[ \t]*(acme_bt_[A-Za-z0-9]{24})[ \t]*\r?$'
+    confidence: medium
+    min_entropy: 3.5
+    pattern_requirements:
+      min_digits: 1
+    examples:
+      - 'ACME_BUILD_TOKEN=acme_bt_K2j9Wp4vNx7sLd5cRt8mQe3Y'
+    negative_examples:
+      - 'ACME_BUILD_TOKEN=acme_bt_KXjYWpvNNxSsLdFcRtdmQeAY'
+      - 'OTHER_TOKEN=acme_bt_K2j9Wp4vNx7sLd5cRt8mQe3Y'
 ```
 
-`rules check` verifies that each `examples` entry has at least one match that survives
-the scan-time content filters, and that each `negative_examples` entry has none.
-Both checks use the scanner's secret capture selection, entropy threshold, built-in
-safe-list, pattern requirements (including checksums), and rule filters. A filtered
-positive example or a surviving negative example is an error, even without
-`--warnings-as-errors`, with one compatibility exception: a positive example rejected
-only by `ignore_if_contains` produces a warning because that option is intended for
-runtime filtering. The example is rechecked with only substring filtering disabled;
-entropy, safe-list, checksum, and rule-filter failures still produce errors. Use
-`--warnings-as-errors` to make the substring warnings fail the check. Negative
-examples still apply `ignore_if_contains`.
+Put the example assignment in `fixture.env`, then check the rule and scan the fixture:
 
-Examples contain only content, so these checks do not apply source-path restrictions,
-source prefilters, inline ignore comments, or dependency resolution. They do not make
-live validation requests. Include realistic, non-placeholder positive examples and
-negative examples for inputs that the pattern or content filters should reject.
+```bash
+kingfisher rules check --rules-path ./company.yml --load-builtins=false \
+  --warnings-as-errors --no-update-check
+kingfisher scan ./fixture.env --rules-path ./company.yml --load-builtins=false \
+  --no-validate --format toon --no-update-check
+```
 
-Kingfisher's `imported-rules-capabilities.yml` is not another rule format. Its source-specific
-sections may bind existing imported detectors to operational validation, access-map, revocation,
-confidence, authority, narrow filter behavior, or derive bare token patterns with `bare: true`,
-but must not contain detector regexes. See the [overlay reference](../crates/kingfisher-rules/data/imported-rules-capabilities.md#bare-token-detection-betterleaks-only).
+Custom rules load alongside built-ins by default. Use `--load-builtins=false` for
+`scan`, `rules list`, and `rules check`, and `--no-builtins` for direct `validate`,
+`revoke`, and `blast-radius`. Repeat `--rules-path` to load multiple files or directories.
 
-Veles support is built-in-only. `crates/kingfisher-rules/data/veles-rules.yml` pins an
-OSV-SCALIBR commit and selects upstream Veles plugin IDs that have explicit import adapters;
-`--rules-path` does not accept Veles source or configuration.
+`rules check` is offline: each `examples` entry must produce at least one candidate that
+survives content filters, and each `negative_examples` entry must produce none. The check
+includes capture selection, entropy, the safe-list, rule filters, and pattern requirements.
+A positive rejected only by `ignore_if_contains` produces a warning for compatibility;
+`--warnings-as-errors` makes that warning fail the check. Negative examples always apply
+the substring filter. Use a fixture scan with `--no-validate` to test file paths, source
+prefilters, inline ignores, or component association. Test request and response behavior
+separately against a controlled mock; a passing rule check does not verify it.
 
 ## Configured confidence
 
@@ -144,59 +75,10 @@ via `rules list` and `rules check` defaults to low confidence (all levels) and a
 `--confidence` to narrow inspection.
 Selectors whose matches are all explicitly excluded are ignored.
 
-Existing custom Kingfisher YAML and Betterleaks TOML files still load without edits. Legacy
-one-string-argument `setConfidence(...)` and `filter.setConfidence(...)` calls return that string
-for expression compatibility but do not change confidence. The argument is not interpreted or
-validated as a confidence level, so calls such as `setConfidence("bogus")` remain loadable.
-Rejection filters and association helpers remain active. Built-in imports omit the unused
-confidence-only computations.
-
-## Connection-string password rules
-
-Five [embedded rules](../crates/kingfisher-rules/data/kingfisher-rules.yml) detect database
-passwords at medium confidence. They load by default in the CLI, Rust's
-`get_builtin_rules(None)`, and Python's `Rules()`.
-
-The catalog also includes `betterleaks.generic-api-key` at static low confidence, without
-its upstream confidence-upgrade computation and with all rejection filters preserved.
-The CLI, Python, and Node default minimum of medium excludes it before native regex
-compilation, selecting 619 of the 620 built-ins. Opt in with `--confidence low`, Python's
-`Rules(confidence="low")`, or Node's `Rules.load({ confidence: "low" })`.
-`betterleaks.generic-credential-uri` stays medium; `generic-password` and `generic-username`
-remain excluded from the catalog. Custom YAML/TOML files remain loadable; the
-[configured-confidence policy](#configured-confidence) applies to them too.
-
-Their IDs use the `kingfisher.connection-string.password.` prefix with suffixes
-`unquoted`, `double-quoted`, `single-quoted`, `odbc-braced`, and `jdbc-query`:
-
-- Semicolon-delimited strings require same-line `Server`, `Host`, `Data Source`, or `DSN`
-  before `Password` or `Pwd`. SQL Server JDBC URLs support unquoted and braced passwords.
-- PostgreSQL, MySQL, and MariaDB JDBC URLs support the case-sensitive `password=` query
-  property, including MySQL `loadbalance`/`replication`, bare preceding flags, and `&amp;`
-  separators. Findings retain source percent encoding. JDBC userinfo URLs remain covered
-  by `betterleaks.generic-credential-uri`.
-
-Passwords contain 4–128 bytes; doubled ODBC closing braces count as one unit. Weak literals
-remain eligible (`min_entropy: 0`). Placeholder exclusions use documented
-[`pattern_requirements.ignore_if_contains`](#character-requirements): case-insensitive
-substrings can suppress real passwords containing a marker. Disable these exclusions with
-`--no-ignore-if-contains`.
-
-These rules report only passwords and perform no validation or revocation. The existing
-`Jdbc` validator supports PostgreSQL but needs the full connection URI. ODBC validation
-requires backend-specific parsing and clients; DSN-only strings also need local driver
-configuration. SQL Server validation would require TDS support.
-
-This is a temporary exception restoring coverage lost in the 2.x catalog migration
-([#558](https://github.com/mongodb/kingfisher/issues/558)); replace it when focused Betterleaks
-coverage becomes available. See [coverage limits, provenance, and the upstream exception](../crates/kingfisher-rules/data/kingfisher-rules.md).
-
-Select this family with:
-
-```bash
-kingfisher scan ./src --rule kingfisher.connection-string.password \
-  --format toon --no-validate --no-update-check
-```
+The scan default is `medium`. Use `--confidence low` to include low-confidence rules.
+Legacy one-string-argument `setConfidence(...)` and `filter.setConfidence(...)` calls return
+that string for expression compatibility without changing confidence. Rejection filters
+and association helpers still run.
 
 ## Betterleaks v2 programs
 
@@ -205,33 +87,24 @@ expression supplies the result. Existing YAML/TOML rules need no edits. See the
 [cryptographic reference](#cryptographic-authentication) for Kingfisher's extended
 `crypto.*` functions, byte encodings and complete authentication examples.
 
-Custom TOML supports `validate`, `analyze`, and `revoke` Expr programs, named
-`finding.captures` and `components[id].captures`, optional components, `valueGroup`,
-`specificity`, `tags`, `keywords`, and path-only rules. A higher specificity suppresses a
-contained value from another rule on the same line; equal specificity preserves ties.
+Custom TOML supports `validate`, `analyze`, and `revoke` Expr programs, optional
+`components`, `specificity`, `tags`, and `keywords`. `secretGroup` (also `valueGroup`)
+selects a capture by index; omitting it or setting it to `0` uses the first non-empty
+capture, or the whole match if none is available. A custom rule can use `path` alongside
+`regex` to gate detection by source path, or `path` alone to report the path. Built-ins
+exclude path-only detectors.
 Unknown TOML keys, invalid component references, and malformed programs fail loading.
-The optional `malformedPrivateKey` filter helper is a Kingfisher-only extension;
-custom TOML that uses it is not portable to upstream Betterleaks. Do not use it
-in upstream detector contributions.
-It decodes Base64 armor and checks supported private-key container structure offline.
-For known ASN.1 labels (PKCS#8, RSA, EC and DSA), source wrappers must contain
-Base64 bytes that can start an ASN.1 SEQUENCE. Placeholder text, runtime references,
-and marker-manipulation code without that payload are rejected regardless of their names.
-This check uses no minimum key-size cutoff and does not evaluate source code.
-Plausible partial payloads, unfamiliar encodings, encrypted material and recognized
-BER container/octet-string forms are retained conservatively. These bounded checks
-do not establish cryptographic or live validity; unrecognized OpenSSH, OpenPGP and
-future-format source wrappers remain conservative.
-Built-in private-key candidates stop at an explicit END marker, including short
-placeholder envelopes, so a malformed fixture cannot consume a following key.
-For supported unencrypted containers, an impossible decoded header is rejected
-even when the remaining Base64 has invalid length or padding.
+Kingfisher-specific extensions, such as the offline `malformedPrivateKey` filter,
+should not be used in upstream contributions.
 
 `[extend]` supports `path`, `useDefault`, and `disabledRules`, with at most two
-inheritance steps. As in Betterleaks, paths resolve from the working directory.
-Child rules replace inherited rules with the same ID; global filters and
-prefilters compose in order. `useDefault` reads the archived Betterleaks source
-offline and imports its rules into the custom namespace.
+inheritance steps. `path` resolves from the working directory and is mutually exclusive
+with `useDefault = true`. Child rules replace inherited rules with the same ID;
+base and child global filters and prefilters combine with logical OR. `useDefault`
+reads archived Betterleaks source offline and imports it into the custom namespace.
+
+Save this complete example as `team.toml`. Betterleaks TOML does not take YAML-style
+`examples` fields; use `rules check` to check loading and a fixture scan to test detection.
 
 ```toml
 [[rules]]
@@ -252,16 +125,15 @@ r.status == 204 ? {"result": "revoked"} : revoke.unknown(r)
 '''
 ```
 
-Scanning never executes revocation. Analysis is an explicit access-map operation
-or SDK call after confirmed validation; private `validation.analysis` evidence is
-retained internally and omitted from validation reports. Revocation runs fresh
-through the explicit revoke command/API, without automatically rerunning validation
-or analysis. A submitted request without confirmation has an unknown outcome.
+This rule loads as `custom.acme-token`. For an offline test, put
+`acme_k2T3j4M5p6B7v8L9x0Q1n2W3c4R5s6D7` in a fixture, then replace `company.yml`
+with `team.toml` in the [check and scan commands](#write-and-test-a-detection-rule).
+Omit `--warnings-as-errors` for the check: TOML content rules have no `examples` field.
+The `.invalid` origin is deliberate: the example describes a fictional API contract.
 
-YAML also accepts optional `specificity` (default `0`), `tags`, and `keywords`.
-Keywords select rules case-insensitively using the complete raw or decoded source
-fragment, before content filters run. A keyword outside a Base64 payload cannot
-authorize a match inside that decoded payload. Empty keyword lists impose no gate.
+Analysis is an explicit access-map operation or SDK call after verified activity.
+Private `validation.analysis` evidence is omitted from validation reports.
+The `revoke` program runs only through explicit revocation; scanning never executes it.
 
 ### Betterleaks validation in Kingfisher YAML
 
@@ -283,7 +155,7 @@ rules:
   - name: Example account hint
     id: custom.example.acme-account
     visible: false
-    pattern: '(?m)^ACME_ACCOUNT[\t ]*=[\t ]*([a-z0-9-]{1,32})$'
+    pattern: '(?m)^ACME_ACCOUNT[\t ]*=[\t ]*([a-z0-9-]{1,32})[\t ]*\r?$'
     examples:
       - 'ACME_ACCOUNT=fixture-account'
 
@@ -336,7 +208,7 @@ rules:
 - Use `finding.secret` for the selected credential, `finding.rule_id` for its rule ID,
   and `finding.captures["name"]` for a named capture when a scan supplies one.
 - `components` maps an expression alias to the `variable` on a
-  [dependency](#how-depends_on_rule-works). In the example, the alias
+  [dependency](#components-and-dependencies). In the example, the alias
   `account_hint` exposes `ACCOUNT_HINT` as `components["account_hint"].secret`.
   Associated findings can also supply `components["account_hint"].captures`.
   An absent optional component has no entry. Use `?.` and `??` to handle it.
@@ -357,8 +229,7 @@ rules:
 
 Validation and analysis programs can compute string map keys and use binary literals
 such as `b"\x00\xff"`. The `date`, `duration`, `now`, and `timezone` helpers support
-time arithmetic within a program. For example,
-`(date("2025-01-15T14:00:00Z") + duration("30m")).Unix()` returns `1736951400`.
+time arithmetic within a program.
 HTTP header lookups return the first value when a header is repeated. Parenthesize
 mixed comparisons, membership tests, and coalescing in shared programs.
 
@@ -455,58 +326,23 @@ Successful validation can include a small identity summary in the response's
 `metadata` object, shown as `__Response` in pretty output and retained in structured
 reports. Kingfisher reuses evidence from the existing validation operation; it does
 not execute `analyze`, perform additional identity lookups, or infer permissions.
-The existing `--redact` behavior still hides validation responses, including these
-identity summaries.
-For example, AWS STS `GetCallerIdentity` produces:
+Use `--redact` to hide validation responses, including these identity summaries.
+An example of a small rule-authored response:
 
 ```json
-{"result":"valid","metadata":{"arn":"arn:aws:iam::123456789012:user/example","account":"123456789012","userid":"example-user-id"}}
+{"result":"valid","metadata":{"id":"fixture-user"}}
 ```
 
-The ARN identifies the caller principal, which may be an IAM user, root, or an
-assumed-role session rather than a user.
+Some built-in validators add allowlisted identity fields after successful validation.
+Explicit rule-authored metadata takes precedence. Custom rules do not gain a provider
+identity mapping from the rule ID: select the fields to report in `metadata` yourself.
+Do not copy whole provider responses or include tokens, authentication objects, or
+private `analysis` data in that map. Treat identity-bearing reports as sensitive.
 
-| Provider | Identity metadata |
-| --- | --- |
-| AWS | `arn`, `account`, `userid` |
-| Hugging Face | `id`, `username`, and the reported token `role` when recognized |
-| GitHub | `id`, `username` |
-| GitLab, Fastly | `user_id`, `token_id` |
-| CircleCI personal tokens | `id`, `username` |
-| GCP service accounts (existing) | `credential_type`, `project_id`, `client_email` |
-| GCP application-default credentials (existing) | `credential_type`, `client_id` |
-| Azure service principals (existing) | `tenant_id`, `client_id` |
-| Azure Storage, App Configuration, Service Bus (existing) | Storage account, endpoint/key ID, or host/entity path, as applicable |
+## Using rules from the SDKs
 
-GCP's authorized-user `client_id` identifies the OAuth client, not the end user.
-Google API-key validation does not identify an owner; it retains its existing
-activity/restriction metadata without adding owner lookups.
-
-The new summaries use explicit scalar-field allowlists for the corresponding
-Kingfisher provider capability (`validation.content.capabilities.access_map`).
-Private `analysis` maps, authentication objects, organization memberships, and
-profile details are not copied wholesale. Values must be nonblank strings of at
-most **2,048 UTF-8 bytes**, without Unicode control (`Cc`) or format (`Cf`)
-characters. Credential-bearing values are omitted, including substring echoes of
-primary and component secrets of any nonzero length. Other strings within the
-actual `finding` and `components` inputs, including captures, become substring
-filters only at **eight UTF-8 bytes**: a short region or numeric capture must not
-suppress an unrelated identity. Unrelated globals are not inspected. GitLab's `"0"`
-token-ID sentinel is omitted.
-
-Explicit public metadata from a rule takes precedence. Failed or inconclusive
-validation never receives these summaries, and the original private handoff
-remains available to explicit analysis. Auto-inclusion requires an explicit
-built-in provider capability; custom TOML imports do not infer one from a rule ID.
-Existing custom YAML/TOML rules retain their previous output without edits or new
-schema fields, including any explicit rule-authored public metadata.
-Treat identity-bearing reports as sensitive even though these fields are not
-credentials.
-
-## Using rules from Rust and Python
-
-The CLI, `kingfisher-scanner`, and `kingfisher_sdk` share rule loading, capture
-selection, entropy checks, `pattern_requirements`, and Liquid filters. Requirements
+The CLI and Rust, Python, and Node SDKs share rule loading, capture selection,
+entropy checks, `pattern_requirements`, and Liquid filters. Requirements
 run during detection for raw and decoded Base64 matches, before component resolution,
 redaction, or live validation. A parsed requirement is enforced, not just inspection metadata.
 
@@ -527,196 +363,50 @@ and cancellations are not memoized, so a later occurrence can retry. Different
 rules and component values remain independent; separate batches recheck.
 Scanning stays offline. CLI report switches, configuration files,
 source enumeration, endpoint/TLS overrides and rate limits are application policy;
-configure embedding APIs explicitly as described in the [Rust guide](LIBRARY.md)
-and [Python guide](PYPI.md).
+configure embedding APIs explicitly as described in the [Rust guide](LIBRARY.md),
+[Python guide](PYPI.md), and [Node SDK guide](JAVASCRIPT.md).
 
-## 1. Rule Schema
+## Rule schema
 
-Each Kingfisher YAML rule file defines one or more entries under a top‑level `rules:` list. Every entry supports the following fields:
+A Kingfisher YAML file contains a top-level `rules:` list. Each rule requires
+`id`, `name`, and `pattern`. See the [complete detection example](#write-and-test-a-detection-rule).
 
-```yaml
-rules:
-  - name:           # (string) Human-friendly rule name
-    id:             # (string) Unique identifier (e.g. custom.aws.secret-key)
+| Field | Purpose and default |
+| --- | --- |
+| `id`, `name` | Stable unique ID for selectors and reports; human-readable name. |
+| `pattern`, `path` | Content regex; optional source-path regex. An explicit path-only YAML rule uses `betterleaks_path_only: true` and still requires a `pattern` field. |
+| `confidence`, `min_entropy` | Configured confidence (`medium` by default); minimum Shannon entropy of the selected secret (`0` by default). |
+| `specificity`, `keywords` | Overlap priority (`0` by default); optional case-insensitive keyword prefilter. |
+| `examples`, `negative_examples` | Synthetic strings that must match or be rejected after content filtering. |
+| `tags`, `references` | Metadata labels and links to the credential format or provider contract. |
+| `visible`, `depends_on_rule` | Findings are visible by default. Set `visible: false` on helper rules and associate them via [dependencies](#components-and-dependencies). |
+| `pattern_requirements` | [Character and substring filters](#character-requirements) and [offline checksums](#checksum-intelligence). |
+| `validation`, `authoritative` | Optional validator. `authoritative: false` keeps detection but skips its live check. |
+| `allow_internal_ips`, `fallbacks`, `tls_mode` | [Internal-IP request](#internal-ip-validation), [HTTP alternatives](#ordered-http-fallback-endpoints), or per-rule [TLS policy](USAGE.md#tls-certificate-validation). |
+| `revocation` | Optional, explicit action: `Http`, `HttpMultiStep`, `Betterleaks`, `AWS`, or `GCP`. |
 
-    pattern: |      # (multi-line regex) Detection pattern
-      (?xi)
-      aws
-      (?:.|[\n\r]){0,32}?
-      \b([[:alnum:]/+=]{40})\b
-
-    min_entropy: 3.5                # (float) Minimum Shannon entropy
-    confidence:  medium             # (enum: low | medium | high)
-
-    examples:                       # (list) strings that must match
-      - AWS_SECRET="AKIA…"
-
-    negative_examples:              # (optional list) strings that must not survive detection
-      - AWS_SECRET="not-a-secret"
-
-    references:                     # (optional list) context URLs
-      - https://docs.aws.amazon.com/general/latest/gr/aws-sec-cred-types.html
-
-    visible: true                   # (bool) hide helper matches when false
-
-    depends_on_rule:                # (optional) capture chaining
-      - rule_id: custom.aws.access-key-id
-        variable: AKID              # referenced as {{ AKID }}
-
-    pattern_requirements:         # (optional) character/word requirements
-      min_digits: 1                 # require at least 1 digit
-      min_uppercase: 1              # require at least 1 uppercase letter
-      min_lowercase: 1              # require at least 1 lowercase letter
-      min_special_chars: 1          # require at least 1 special character
-      special_chars: "!@#$%^&*()"   # optional: custom special character set
-      ignore_if_contains:                # optional: drop matches containing these words
-        - test
-
-    validation:                     # (optional) live validation
-      type: Http
-      content:
-        request:
-          method: GET
-          url: https://api.example.com/v1/check
-          headers:
-            X-Secret: "{{ TOKEN }}"
-            X-Id:     "{{ AKID }}"
-          response_is_html: true # by default, validation responses containing HTML or considered invalid. Set to `true` if you expect HTML returned from a validation response
-          response_matcher:
-            - report_response: true   # always include raw payload
-            - type: StatusMatch
-              status: [200]           # positive check
-            - type: StatusMatch
-              status: [401,403]
-              negative: true          # negative check → must NOT match
-            - type: HeaderMatch
-              header: content-type
-              expected: ["application/json"]
-            - type: JsonValid
-
-    # NOTE: Some providers are gRPC-only (no REST endpoint). For those, use Grpc validation.
-    validation:
-      type: Grpc
-      content:
-        request:
-          url: https://api.example.com/<package>.<Service>/<Method>
-          headers:
-            content-type: application/grpc
-            te: trailers
-            Authorization: "Bearer {{ TOKEN }}"
-          # Raw bytes are allowed (YAML \u0000 escapes become NUL bytes).
-          body: "\u0000\u0000\u0000\u0000\u0000"
-          response_matcher:
-            - report_response: true
-            - type: HeaderMatch
-              header: grpc-status
-              expected: ["0"]
-
-    revocation:                     # (optional) revoke a secret
-      type: Http
-      content:
-        request:
-          method: POST
-          url: https://api.example.com/v1/revoke
-          headers:
-            Authorization: "Bearer {{ TOKEN }}"
-          response_matcher:
-            - report_response: true
-            - type: StatusMatch
-              status: [200, 202]
-
-```
-
-AWS access key revocation can use:
-
-```yaml
-revocation:
-  type: AWS
-```
-
-GCP service account key revocation can use:
-
-```yaml
-revocation:
-  type: GCP
-```
-
-Built-in revocation is credential-family-specific, not provider-wide. See the
-[provider contracts and required inputs](../crates/kingfisher-rules/data/revocation-sources.md)
-for Notion OAuth, Resend, Twilio key SIDs, Vercel AI Gateway, GCP API keys, Anthropic ordinary
-keys, OpenAI project/admin keys, and existing GitHub, Slack, and Hugging Face bindings.
-RubyGems requires an owner/manual or authorized-partner flow; no account-wide reset is used.
-Owner-ID flows require an explicit full-token-to-ID mapping and separate management credentials,
-not masked prefix/name matching. Missing inputs fail before mutation. GCP pending operations and
-new GitHub App 202 submissions remain unknown rather than confirmed revoked. Existing primary
-actions and custom YAML/TOML behavior are unchanged; existing 202-only GitHub/Hugging Face
-success flags still mean report acceptance, not verified completion.
-
-### Multi-Step Revocation
-
-Some services require a 2-step revocation process:
-1. **Lookup Step**: Make a request to retrieve an ID or token
-2. **Delete Step**: Use that ID to perform the actual revocation
-
-For these cases, use `HttpMultiStep`:
-
-```yaml
-revocation:
-  type: HttpMultiStep
-  content:
-    steps:
-      - name: lookup_token_id                    # Step 1: Get the token ID
-        request:
-          method: GET
-          url: https://api.example.com/v1/tokens/current
-          headers:
-            Authorization: "Bearer {{ TOKEN }}"
-          response_matcher:
-            - type: StatusMatch
-              status: [200]
-        extract:                                  # Extract values from response
-          TOKEN_ID:                               # Variable name (uppercase)
-            type: JsonPath                        # Extraction method
-            path: "$.data.id"                     # JSONPath to the value
-      
-      - name: revoke_token                        # Step 2: Delete using the ID
-        request:
-          method: DELETE
-          url: https://api.example.com/v1/tokens/{{ TOKEN_ID }}
-          headers:
-            Authorization: "Bearer {{ TOKEN }}"
-          response_matcher:
-            - report_response: true
-            - type: StatusMatch
-              status: [204]
-```
-
-| Field                   | What it does                                                         |
-| ----------------------- | -------------------------------------------------------------------- |
-| name                    | Friendly name shown in reports                                       |
-| id                      | Unique text ID (namespace.v#) used internally                        |
-| pattern                 | Regex used to spot secrets (free‑spacing & flags allowed)            |
-| min_entropy             | Threshold to guard against low‑complexity false positives            |
-| confidence              | Suggests severity: low → high                                        |
-| examples                | Good matches; used for testing                                       |
-| negative_examples       | Inputs that must not match after content filtering; used for testing |
-| visible                 | false to hide non‑secret captures (e.g. IDs)                         |
-| depends_on_rule         | Chain rules: use captures from one rule in another's validation      |
-| pattern_requirements  | Require character types and/or exclude placeholder words from matches |
-| validation              | Configure `Assumed`, `Http`, `Grpc`, `Betterleaks`, typed validators, or `Raw` exception-path checks |
-| allow_internal_ips      | Request permission to validate against internal IPs. Defaults to `false`. See [internal IP validation](#internal-ip-validation). |
-| fallbacks               | Up to two named HTTP alternatives, disabled unless explicitly enabled; see [fallbacks](#ordered-http-fallback-endpoints) |
-| revocation              | Configure HTTP, AWS, or multi-step revocation for a detected secret  |
+`keywords` gate candidates on the raw or decoded source fragment before content filtering.
+For a Base64-decoded match, keywords must occur in that decoded fragment; an empty keyword
+list imposes no gate. Tags and references do not affect matching.
 
 ## Validation Types
 
 Kingfisher supports these validation types:
 
-1. `Assumed`: a rule-level marker for secret material accepted with high confidence without live validation. It produces the `Assumed Valid (Not Live-Validated)` finding status and is included by the `actionable` filter, but not by the strict `active` filter. In colorized pretty output it uses the same bright color as an active credential but with a locked icon. It counts as skipped validation by default and as successful validation with the `actionable` filter.
+1. `Assumed`: marks a high-signal match as `Assumed Valid (Not Live-Validated)` without a request. It is included by the `actionable` filter, not by the strict `active` filter.
 2. `Http` and `Grpc`: YAML-native validation flows. Prefer these first.
 3. [`Betterleaks`](#betterleaks-validation-in-kingfisher-yaml): Expr programs for validation and optional credential analysis.
-4. Typed validators: schema-level validation families already modeled in the rule schema, such as `AWS`, `AzureStorage`, `Coinbase`, `CredentialUri`, `Ethereum`, `GCP`, `MongoDB`, `MySQL`, `Postgres`, `Jdbc`, and `JWT`. `CredentialUri` dispatches a named `URI` capture (falling back to `TOKEN`) to HTTPS Basic Auth, SMTP AUTH, or a supported database validator while leaving other unsupported schemes unvalidated. `Ethereum` is deterministic and network-free; it validates key material and derives an address without claiming the address is active.
-5. Raw validators: provider-specific or protocol-specific exception paths dispatched through `validation: type: Raw`.
+4. Typed validators: `AWS`, `AzureStorage`, `Coinbase`, `CredentialUri`, `Ethereum`, `GCP`, `MongoDB`, `MySQL`, `Postgres`, `Jdbc`, and `JWT`. `CredentialUri` dispatches a named `URI` capture (falling back to `TOKEN`) to HTTPS Basic Auth, SMTP AUTH, or a supported database validator. Unsupported schemes are not verified. `Ethereum` checks key material offline and does not establish live activity.
+5. `Raw`: an existing Rust-backed validator selected by its `content` name, such as `validation: { type: Raw, content: smtp }`. An unknown name is unverified.
+
+Prefer YAML `Http` or `Grpc` for new requests. Use an existing typed family when it fits.
+Reserve new Rust validators for checks the rule format cannot express reliably.
+
+Before enabling live validation, review where each rule sends candidates. Some built-in
+validators use fixed vendor-hosted endpoints, even when you scan self-hosted configurations.
+For custom rules, use a read-only endpoint and a fixed HTTPS origin from trusted configuration,
+not one chosen by a finding. Use `--no-validate` for detection-only scans or `--exclude-rule`
+to omit a particular rule.
 
 ### Internal IP validation
 
@@ -730,44 +420,43 @@ allow a rule from either format by ID, including a YAML rule that omits the fiel
 
 ### Overlapping rules and validation deduplication
 
-A token can match multiple rules. Kingfisher keeps those findings separate and does not choose a
-winning provider. Each matching rule with a validator is validated independently; for example, a
-token matching both OpenAI and DeepSeek rules can produce one request and result for each provider.
-Repeated occurrences of the same rule and validation input are grouped into one request, while
-dependency values are included when relevant. Rules without validation, `Assumed` rules, and
-non-authoritative rules make no live validation request. Report deduplication also includes the
-rule ID, so different rules remain separate. `--no-dedup` controls reported occurrences and does
-not disable this internal validation grouping.
+When matches from different rules occur on the same line, a higher `specificity` can
+suppress a lower-priority finding whose selected value is a substring of its value.
+Equal specificity preserves both. Surviving rules validate independently; Kingfisher
+does not select a provider based on the token alone.
+
+Repeated occurrences with the same rule and resolved validation inputs are grouped for
+validation. Different component values can require separate checks. `--no-dedup` controls
+reported occurrences, not validation grouping.
 
 Rules without a `validation` block produce `Not Attempted` findings. They are not treated as
 active, inactive, or skipped because no validation result was produced.
 
-An assumed validation is configured as:
+### HTTP requests and response matchers
 
-```yaml
-validation:
-  type: Assumed
-```
+An `Http` validator has one `validation.content.request` with `method` and `url`.
+Use Liquid in the URL, header values, and optional `body` or `multipart` parts. A
+multipart part has `name`, `type` (`text` or `file`), `content`, and optional
+`content_type`. `file` uses rendered inline bytes, not a path on the scanner host.
 
-A Kingfisher custom private-key rule can use this marker when its high-signal format can be accepted
-without a provider request; its findings are reported as `Assumed Valid (Not Live-Validated)`.
+Set `response_matcher` on the request. All configured checks must pass. HTTP and
+gRPC validation require a non-empty `StatusMatch`, `WordMatch`, or `HeaderMatch`;
+`JsonValid` or `XmlValid` alone is not evidence of authentication.
 
-Raw validation looks like this:
+| Matcher | Fields and behavior |
+| --- | --- |
+| `StatusMatch` | `status`: list of HTTP status codes. Any may match; leave `match_all_status` off for alternatives. `negative: true` inverts the check. |
+| `WordMatch` | `words`: case-sensitive substrings. Match any by default, or all with `match_all_words: true`. `negative: true` inverts the check. It does not parse JSON fields. |
+| `HeaderMatch` | `header` and `expected`: case-insensitive substrings of the first header value. Match any by default, or all with `match_all_values: true`. |
+| `JsonValid`, `XmlValid` | Check parseability, not the meaning of the response. |
 
-```yaml
-validation:
-  type: Raw
-  content: kraken
-```
-
-Use `Raw` only when the provider check cannot be expressed reliably with `Http` or `Grpc` and does not justify a new reusable validator family. Raw validator implementations live in `crates/kingfisher-scanner/src/validation/raw.rs`.
-
-Typed validators are safer and more reusable because the validator kind is part of the schema. `Raw` validators are string-dispatched; an unknown `content` name is reported as an unimplemented, unverified validation result. If you need a Rust-backed exception path for one provider, prefer `Raw`; reserve new typed validators for stable validation families that can be reused across rules.
-
-The Ethereum family uses `content: private_key`, `public_key`, or `mnemonic`. Mnemonics use the
-standard `m/44'/60'/0'/0/0` path and explicitly assume an empty BIP-39 passphrase, so the reported
-address is a candidate. Validation responses contain only allowlisted derivation metadata and never
-the private key or seed phrase.
+Require a provider-specific success signal. An HTTP `200` or a parseable body alone
+can be an unauthenticated response. For structural JSON checks and provider-specific
+rejection codes, use a [Betterleaks expression](#betterleaks-validation-in-kingfisher-yaml).
+With `Http`, an unmatched `401` is treated as inactive; other mismatches are not proof
+of inactivity. Leave `response_is_html` off unless the verifier intentionally returns HTML.
+The legacy `report_response` entry is not a matcher or a redaction control; use `--redact`
+on scans when sharing output. Assume response bodies can contain sensitive data.
 
 ### Ordered HTTP fallback endpoints
 
@@ -777,8 +466,9 @@ the primary configuration. Add an optional rule-level `fallbacks:` list only whe
 you want additional HTTP environments.
 
 Fallback environments require `--fallbacks` on the CLI, `.http_fallbacks(true)`
-on Rust's `ValidatorBuilder`/`ValidationEngine`, or `Validator(http_fallbacks=True)`
-in Python. Without opt-in, fallback templates are not rendered, their hosts are
+on Rust's `ValidatorBuilder`/`ValidationEngine`, `Validator(http_fallbacks=True)`
+in Python, or `new Validator({ httpFallbacks: true })` in Node. Without opt-in,
+fallback templates are not rendered, their hosts are
 not resolved or contacted, and fallback-only variables are not required. Existing
 explicit `--endpoint` and template-variable overrides still determine the primary.
 The flag does **not** enable automatic revocation: `scan` and `validate` never
@@ -814,52 +504,46 @@ forbidden when reuse is false. `revocation_url` is for a single request only;
 matchers and extractors are preserved without merging or other overrides.
 Both switches default to false.
 
-For an existing two-step primary program, the reuse form looks like this:
-
-```yaml
-fallbacks:
-  - id: secondary
-    reuse_primary_validation_logic: true
-    url: https://secondary.example.com/v1/me
-    reuse_primary_revocation_logic: true
-    revocation_urls:
-      - "{{ VALIDATION_ORIGIN }}/v1/tokens"
-      - "{{ VALIDATION_ORIGIN }}/v1/tokens/{{ TOKEN_ID }}"
-```
-
-The primary program's first-step extractor must provide `TOKEN_ID`; its extractor
-and final-step response matchers are copied unchanged. No primary URLs are reused
-as mutation destinations.
-
 There may be **at most two fallbacks** (three environments including primary).
 This safety cap is not relaxed by `--no-limits`.
 IDs use ASCII letters, digits, `_`, `-`, or `.`; `primary` is reserved. Nested
 fallbacks, references to other fallbacks, and non-HTTP fallback validators are not
-supported. Repeated YAML is preferable to ambiguous header or matcher merging.
+supported.
+
+Save this complete example as `service.yml`. The fictional API returns the literal
+marker `"authenticated":true` only for an authenticated request, and `204` only
+after successful deletion. The second fallback uses independent validation and
+does not support revocation.
 
 ```yaml
 rules:
   - id: custom.example.token
     name: Example service token
     pattern: '\b(svc_[A-Za-z0-9]{32})\b'
+    examples:
+      - 'svc_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6'
+    negative_examples:
+      - 'svc_short'
     validation:
       type: Http
       content:
         request:
           method: GET
-          url: https://primary.example.com/v1/me
+          url: https://primary.example.invalid/v1/me
           headers:
             Authorization: "Bearer {{ TOKEN }}"
           response_matcher:
             - type: StatusMatch
               status: [200]
             - type: JsonValid
+            - type: WordMatch
+              words: ['"authenticated":true']
     revocation:
       type: Http
       content:
         request:
           method: DELETE
-          url: https://primary.example.com/v1/tokens/self
+          url: https://primary.example.invalid/v1/tokens/self
           headers:
             Authorization: "Bearer {{ TOKEN }}"
           response_matcher:
@@ -868,9 +552,9 @@ rules:
     fallbacks:
       - id: secondary
         reuse_primary_validation_logic: true  # Reuse GET, headers and response matchers.
-        url: https://secondary.example.com/v1/me
+        url: https://secondary.example.invalid/v1/me
         reuse_primary_revocation_logic: true  # Reuse DELETE, headers and response matchers.
-        revocation_url: https://secondary.example.com/v1/tokens/self
+        revocation_url: https://secondary.example.invalid/v1/tokens/self
       - id: legacy-service
         # reuse_primary_validation_logic defaults to false.
         validation:
@@ -878,7 +562,7 @@ rules:
           content:
             request:
               method: POST
-              url: https://legacy.example.com/check
+              url: https://legacy.example.invalid/check
               headers:
                 X-API-Key: "{{ TOKEN }}"
               response_matcher:
@@ -888,15 +572,19 @@ rules:
                   words: ['"authenticated":true']
 ```
 
-```bash
-# Primary only, even if the rule declares fallbacks:
-kingfisher scan ./repo --rules-path ./custom-rules.yml --format toon
+Check loading and detection with `rules check`, as in the
+[detection example](#write-and-test-a-detection-rule). The `.invalid` endpoints
+do not exist. To exercise selection, point a copy of the rule at trusted mock
+endpoints you control and put the synthetic token in `fixture-token.txt`:
 
-# Explicit permission to send candidates to configured fallback environments:
-kingfisher scan ./repo --rules-path ./custom-rules.yml --fallbacks --format toon
-kingfisher validate --rules-path ./custom-rules.yml --rule custom.example.token \
-  --fallbacks --format toon 'svc_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6'
+```bash
+kingfisher validate --rules-path ./service-mock.yml --no-builtins \
+  --rule custom.example.token --fallbacks --format toon --no-update-check \
+  - < ./fixture-token.txt
 ```
+
+For a loopback mock, grant access with `--enable-internal-ips-for custom.example.token`.
+Omit `--fallbacks` to verify primary-only behavior.
 
 Validation always starts at primary, then tries enabled fallbacks in declaration
 order and stops at the first matcher-confirmed success. Alternatives do not add
@@ -935,8 +623,9 @@ internally, and executes only that environment's resolved action. No preceding
 `validate` command or manual endpoint variables are needed:
 
 ```bash
-kingfisher revoke --rules-path ./custom-rules.yml --rule custom.example.token \
-  --fallbacks --format toon 'svc_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6'
+kingfisher revoke --rules-path ./service-mock.yml --no-builtins \
+  --rule custom.example.token --fallbacks --format toon --no-update-check \
+  - < ./fixture-token.txt
 ```
 
 The command requires one unambiguous rule with HTTP validation. It checks primary
@@ -983,7 +672,11 @@ or mismatched selections fail before mutation. Use named profiles for new rules.
 
 Use `validation.content.auth.oauth2` when an internal verifier requires its own
 access token. The resource-owner password grant authenticates the scanner to
-that service; `{{ TOKEN }}` remains the candidate secret being checked.
+that service; `{{ TOKEN }}` remains the candidate secret being checked. Use
+this block only for a trusted verifier that requires the password grant.
+Omitting it preserves the rule's existing request without a token exchange.
+
+Add this `validation` block to a rule:
 
 ```yaml
 validation:
@@ -991,7 +684,7 @@ validation:
   content:
     auth:
       oauth2:
-        token_endpoint: https://idp.example.com/oauth2/token
+        token_endpoint: https://idp.example.invalid/oauth2/token
         token_header: X-Proxy-Authorization # Optional; defaults to Authorization
         ropc:
           username_env: KF_VERIFIER_USERNAME
@@ -1001,7 +694,7 @@ validation:
           scope: verify                              # Optional
     request:
       method: GET
-      url: https://verifier.example.com/verify
+      url: https://verifier.example.invalid/verify
       headers:
         Authorization: "Bearer {{ TOKEN }}"
       response_matcher:
@@ -1011,16 +704,14 @@ validation:
           words: ['"valid":true']
 ```
 
-The [complete example rule](../crates/kingfisher-scanner/examples/fixtures/acme-oauth2.yml) can be loaded with
-`--rules-path`. Replace the endpoints and response matchers with your service's
-contract. Set the named environment variables before running:
+The [complete example rule](../crates/kingfisher-scanner/examples/fixtures/acme-oauth2.yml)
+can be checked offline. For live use, replace the reserved endpoints and response
+matchers with your service's contract, then set the named environment variables.
 
 ```bash
 kingfisher rules check \
   --rules-path crates/kingfisher-scanner/examples/fixtures/acme-oauth2.yml \
-  --load-builtins=false \
-  --no-update-check
-kingfisher scan ./src --rules-path company-rules.yml --load-builtins=false --format json
+  --load-builtins=false --warnings-as-errors --no-update-check
 ```
 
 `username` and `password` may be configured directly instead of `username_env`
@@ -1064,25 +755,18 @@ The token header must not collide with a configured request header, standard
 `X-Proxy-Authorization` when the candidate already occupies `Authorization`.
 This auth block is supported for HTTP validation, not revocation.
 
-For Rust struct literals, rules 2.0.0 adds
-`HttpValidation.auth: Option<Box<HttpValidationAuth>>`: specify `auth: None` when
-unused, or `auth: Some(Box::new(HttpValidationAuth { oauth2: config }))` with
-`OAuth2Config` and its `ropc: OAuth2PasswordCredentials`. YAML without `auth` remains
-valid. Scanner 2.0.0 consumers must also use rules 2.x types; see the
-[Rust migration guide](LIBRARY.md#migrating-to-rules-and-scanner-20).
-
 ### SMTP authentication
 
-SMTP checks authenticate without sending a message. The built-in
-`betterleaks.generic-credential-uri` rule validates `smtp://user:password@host:587`
-and `smtps://user:password@host:465` through `CredentialUri`. Percent-encode reserved
-characters in URI usernames and passwords.
+SMTP checks authenticate without sending a message. `CredentialUri` supports
+`smtp://user:password@host:587` and `smtps://user:password@host:465`. Percent-encode
+reserved characters in URI usernames and passwords.
 
 For separate environment variables or configuration fields, load the
 [custom SMTP rule example](../examples/rules/smtp.yml):
 
 ```sh
-kingfisher scan config.env --rules-path examples/rules/smtp.yml --format json --no-update-check
+kingfisher scan ./fixture.env --rules-path examples/rules/smtp.yml \
+  --load-builtins=false --no-validate --format toon --no-update-check
 ```
 
 The example associates `SMTP_PASSWORD` with nearby `SMTP_HOST`, `SMTP_USERNAME`, and
@@ -1111,270 +795,110 @@ Server reply text is omitted from reports. Internal targets require an
 existing validation TLS policy.
 SMTP provides no portable credential-revocation operation.
 
-## gRPC Validation (Grpc)
+### gRPC validation
 
-Some services (notably CLI/SDK control planes) are **gRPC-only**. For these, `validation: type: Http`
-is not sufficient because gRPC status is typically returned via HTTP/2 trailers (`grpc-status`,
-`grpc-message`). Kingfisher’s `Grpc` validator performs an HTTP/2 request and evaluates matchers
-against the merged headers+trailers.
-
-`Grpc` is currently intended for unary requests and expects you to provide a fully-qualified method URL:
+`Grpc` performs a unary request over HTTP/2. Supply an HTTPS URL with the full
+`/package.Service/Method` path. The body is the framed request, not JSON or an
+unframed protobuf message. This `validation` block sends an empty protobuf message
+to a fictional identity service:
 
 ```yaml
 validation:
   type: Grpc
   content:
     request:
-      url: https://api.modal.com/modal.client.ModalClient/ClientHello
+      url: https://grpc.example.invalid/acme.identity.v1.Identity/GetCaller
       headers:
         content-type: application/grpc
         te: trailers
-        x-modal-token-id: "{{ TOKEN_ID }}"
-        x-modal-token-secret: "{{ TOKEN }}"
-        x-modal-client-type: "1"
-        x-modal-client-version: "1.0.0"
-      body: "\u0000\u0000\u0000\u0000\u0000"  # Empty protobuf frame
+        authorization: 'Bearer {{ TOKEN }}'
+      body: "\u0000\u0000\u0000\u0000\u0000"
       response_matcher:
-        - report_response: true
-        - type: HeaderMatch
-          header: grpc-status
-          expected: ["0"]
+        - type: StatusMatch
+          status: [200]
 ```
 
+Kingfisher requires exact `grpc-status: 0` as well as passing matchers. Status
+matchers see the HTTP status, header matchers see merged headers and trailers,
+and body matchers see the `grpc-status=...` summary rather than decoded protobuf.
+`grpc-status: 16` is treated as inactive; other nonzero or missing gRPC statuses
+are inconclusive. Choose a method that requires authentication and has no side effects.
 
-*responser_matcher* variants. Multiple can be used
-| Variant         | Required keys                                                                                              | Behavior                                                                |
-|-----------------|-------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------|
-| **StatusMatch** | `status` (list\<int>)<br>`negative` (bool, default `false`)                                                 | Pass when codes match (or don’t match if `negative`).                     |
-| **WordMatch**   | `words` (list\<string>)<br>`match_all_words` (bool)<br>`negative` (bool)                                    | Word/substring checks in body.                                            |
-| **HeaderMatch** | `header` (string)<br>`expected` (list\<string>)<br>`match_all_values` (bool)                                | Header value assertions.                                                  |
-| **JsonValid**   | –                                                                                                           | Pass only if body parses as JSON. Use when response is expected as JSON data                                       |
-| **XmlValid**    | –                                                                                                           | Pass only if body parses as well-formed XML. Use when response is expected as XML data                             |
-| **ReportResponse** | `report_response` (bool)                                                                                | Include raw payload in finding for debugging.                             |
+## Revocation
 
-## 2. Multi-Step Revocation
+Add `revocation` only when the service supports a narrowly scoped action for
+the specific credential. Use `Http` for a single request, `HttpMultiStep`
+for a lookup followed by a mutation, or an existing `AWS`, `GCP`, or
+`Betterleaks` action where applicable. Scanning and validation do not revoke
+secrets. See the [provider contracts and required inputs](../crates/kingfisher-rules/data/revocation-sources.md)
+for the built-in bindings.
 
-Some APIs require a two-step revocation process:
+The success matcher should confirm completion. A response that merely accepts
+an asynchronous operation is not proof that the key is revoked. For a lookup,
+require an exact mapping from the full credential to its ID; do not select a
+mutation target by a masked prefix or a display name.
 
-1. **Step 1 (Lookup)**: Query the API to retrieve an internal ID, token identifier, or other metadata
-2. **Step 2 (Delete)**: Use the extracted value(s) to perform the actual revocation/deletion
+### Multi-step revocation
 
-Kingfisher supports up to 2 sequential steps in a revocation workflow. Each step can extract values from its response, making them available as variables in subsequent steps.
+`HttpMultiStep` accepts one or two requests. The final step requires a non-empty
+`response_matcher` and is never retried automatically. An earlier lookup passes
+extracted values to later Liquid templates under uppercase variable names.
+Missing or failed extraction stops the action. Matchers only determine success
+for the final step; do not rely on an intermediate `response_matcher` to guard
+the mutation. Use a lookup contract whose success-only field identifies the
+authenticated credential, or a `Betterleaks` revocation expression if you need
+to branch explicitly on the lookup status.
 
-### Response Extractors
+| Extractor `type` | Fields and result |
+| --- | --- |
+| `JsonPath` | `path`: simple object fields and array indexes, e.g. `$.data.id` or `$.items[0].id`. |
+| `Regex` | `pattern`: first capture group of a response-body match. |
+| `Header` | `name`: response header value. |
+| `Body` | Entire response body. |
+| `StatusCode` | HTTP status code as a string. |
 
-Values can be extracted from HTTP responses using the following methods:
-
-| Extractor Type | Description | Example |
-|----------------|-------------|---------|
-| **JsonPath** | Extract from JSON response using JSONPath syntax | `$.data.id`, `$.items[0].token_id` |
-| **Regex** | Extract using regex with a capture group | `"token_id":\s*"([^"]+)"` |
-| **Header** | Extract an HTTP response header value | `X-Token-ID` |
-| **Body** | Use the entire response body as-is | - |
-| **StatusCode** | Extract the HTTP status code as a string | - |
-
-### Multi-Step Revocation Schema
-
-```yaml
-revocation:
-  type: HttpMultiStep
-  content:
-    steps:
-      - name: <step_name>              # Optional: human-readable step name
-        request:                       # Standard HTTP request configuration
-          method: GET|POST|DELETE|...
-          url: https://api.example.com/...
-          headers:
-            Header-Name: "value"
-          body: "optional request body"
-          response_matcher:            # Required for final step only
-            - type: StatusMatch
-              status: [200]
-        extract:                       # Optional: extract variables from response
-          VARIABLE_NAME:               # Variable name (uppercase recommended)
-            type: JsonPath|Regex|Header|Body|StatusCode
-            path: "$.path.to.value"    # For JsonPath
-            pattern: "regex pattern"   # For Regex (use first capture group)
-            name: "header-name"        # For Header
-      
-      - name: <next_step>              # Subsequent steps can use extracted variables
-        request:
-          method: DELETE
-          url: https://api.example.com/tokens/{{ VARIABLE_NAME }}
-          response_matcher:
-            - type: StatusMatch
-              status: [204]
-```
-
-### Multi-Step Revocation Requirements
-
-- **Minimum 1, Maximum 2 steps**: You must define at least 1 step and no more than 2 steps
-- **Final step requires response_matcher**: The last step must include a `response_matcher` to determine success/failure
-- **Intermediate steps are optional**: Earlier steps don't require response matchers but can have them for validation
-- **Variables flow forward**: Variables extracted in step 1 are available in step 2 via Liquid templates (e.g., `{{ TOKEN_ID }}`)
-- **All standard Liquid filters apply**: You can use filters on extracted variables just like with `{{ TOKEN }}`
-
-### Example 1: Basic Two-Step Revocation
-
-This example shows a service that requires looking up a token's ID before deletion:
+This complete example assumes a fictional lookup that returns
+`{"current":{"id":"fixture-key"}}` only for the authenticated credential. The
+deletion uses the extracted ID as a path segment at the same fixed origin.
 
 ```yaml
 rules:
-  - name: Example Service Token
-    id: custom.example.token
-    pattern: |
-      (?xi)
-      example_token_
-      [A-Za-z0-9]{32}
-    min_entropy: 3.5
+  - name: Example deployment token
+    id: acme.deployment-token
+    pattern: '\b(acme_dep_[A-Za-z0-9]{24})\b'
     examples:
-      - example_token_abc123def456ghi789jkl012mno345
-    validation:
-      type: Http
-      content:
-        request:
-          method: GET
-          url: https://api.example.com/v1/auth/verify
-          headers:
-            Authorization: "Bearer {{ TOKEN }}"
-          response_matcher:
-            - type: StatusMatch
-              status: [200]
+      - 'acme_dep_Q7j3Wp9vNx2sLd5cRt8mKe4Y'
+    negative_examples:
+      - 'acme_dep_short'
     revocation:
       type: HttpMultiStep
       content:
         steps:
-          # Step 1: Look up the token ID
           - name: lookup_token_id
             request:
               method: GET
-              url: https://api.example.com/v1/tokens/current
+              url: https://deploy.example.invalid/v1/tokens/current
               headers:
-                Authorization: "Bearer {{ TOKEN }}"
-              response_matcher:
-                - type: StatusMatch
-                  status: [200]
+                Authorization: 'Bearer {{ TOKEN }}'
             extract:
               TOKEN_ID:
                 type: JsonPath
-                path: "$.data.token_id"
-          
-          # Step 2: Delete the token using the ID
+                path: '$.current.id'
           - name: delete_token
             request:
               method: DELETE
-              url: https://api.example.com/v1/tokens/{{ TOKEN_ID }}
+              url: 'https://deploy.example.invalid/v1/tokens/{{ TOKEN_ID | url_encode }}'
               headers:
-                Authorization: "Bearer {{ TOKEN }}"
+                Authorization: 'Bearer {{ TOKEN }}'
               response_matcher:
-                - report_response: true
                 - type: StatusMatch
                   status: [204]
 ```
 
-### Example 2: Using Multiple Extraction Methods
-
-This example demonstrates extracting values using different methods:
-
-```yaml
-revocation:
-  type: HttpMultiStep
-  content:
-    steps:
-      # Step 1: Get metadata from multiple sources
-      - name: get_token_metadata
-        request:
-          method: GET
-          url: https://api.service.com/tokens/info
-          headers:
-            Authorization: "Bearer {{ TOKEN }}"
-          response_matcher:
-            - type: StatusMatch
-              status: [200]
-        extract:
-          # Extract from JSON body
-          TOKEN_ID:
-            type: JsonPath
-            path: "$.id"
-          
-          # Extract from response header
-          ACCOUNT_ID:
-            type: Header
-            name: X-Account-ID
-          
-          # Extract using regex
-          TOKEN_TYPE:
-            type: Regex
-            pattern: '"type":\s*"([^"]+)"'
-      
-      # Step 2: Use all extracted values
-      - name: revoke_token
-        request:
-          method: POST
-          url: https://api.service.com/accounts/{{ ACCOUNT_ID }}/tokens/{{ TOKEN_ID }}/revoke
-          headers:
-            Authorization: "Bearer {{ TOKEN }}"
-            Content-Type: application/json
-          body: '{"token_type":"{{ TOKEN_TYPE }}"}'
-          response_matcher:
-            - type: StatusMatch
-              status: [200, 204]
-```
-
-### Example 3: Complex JSONPath Extraction
-
-JSONPath supports nested objects and array indexing:
-
-```yaml
-extract:
-  # Extract from nested object
-  USER_ID:
-    type: JsonPath
-    path: "$.data.user.id"
-  
-  # Extract from array (first element)
-  FIRST_TOKEN_ID:
-    type: JsonPath
-    path: "$.tokens[0].id"
-  
-  # Extract from nested array
-  SESSION_ID:
-    type: JsonPath
-    path: "$.data.sessions[0].session_id"
-```
-
-### Example 4: Single-Step Migration Path
-
-Existing single-step revocations remain unchanged and continue to work:
-
-```yaml
-# This continues to work as before
-revocation:
-  type: Http
-  content:
-    request:
-      method: DELETE
-      url: https://api.service.com/tokens/revoke
-      headers:
-        Authorization: "Bearer {{ TOKEN }}"
-      response_matcher:
-        - type: StatusMatch
-          status: [204]
-```
-
-### When to Use Multi-Step Revocation
-
-Use multi-step revocation when:
-
-- **The API requires looking up an ID first**: Some services don't accept the token directly for revocation
-- **You need metadata from the token**: The revocation endpoint requires additional information only available via a separate API call
-- **The service uses indirect revocation**: The token must be associated with another resource (session, key, credential) that needs to be identified first
-
-Do NOT use multi-step revocation when:
-
-- **The API accepts the token directly**: Use the simpler single-step `Http` revocation
-- **You need more than 2 steps**: Kingfisher supports a maximum of 2 steps
-- **The service provides a native revocation method**: Use `AWS` or `GCP` types when applicable
+This example has no validator, so use direct revocation against a controlled mock
+to test it. To use this action with [named fallbacks](#ordered-http-fallback-endpoints),
+define primary HTTP validation and provide one `revocation_urls` replacement per
+step when reusing the action. Never let a response select the destination origin.
 
 ## Cryptographic authentication
 
@@ -1554,26 +1078,24 @@ missing authentication, and never accept an unauthenticated landing page as proo
   engine errors**: Liquid may attach runtime inputs or source expressions outside
   the filter itself. Map parser/render failures to a static, safe error instead.
   Avoid logging keys, shared secrets, plaintext, raw provider bodies or detailed
-  failure causes; do not expose a decryption/signature oracle. Leave
-  `report_response` off.
+  failure causes; do not expose a decryption/signature oracle.
 - Keep validation read-only. Add revocation only for an explicitly supported,
   narrowly scoped provider action with reliable success semantics and separate
   operator authorization; these helpers do not enable revocation automatically.
 
-## 3. Templating with Liquid
-Kingfisher leverages the Liquid template engine for dynamic parts of HTTP request bodies, headers, query parameters, and multipart payloads. The engine supports both built-in and custom filters to manipulate the captured secret (TOKEN) or other named captures ({{ NAME }}).
+## Templating with Liquid
 
-### Using Liquid Filters in Validation and Revocation
-- **Capture Injection**: The unnamed capture from your regex becomes {{ TOKEN }}. Named captures are made available as uppercase variables (e.g. {{ RDMVAL }}).
-- **Filter Pipeline**: You can chain filters using the pipe (|) syntax:
+`{{ TOKEN }}` is the selected secret. Scan-time named captures are available as
+uppercase variables, and associated components use the names in `depends_on_rule`.
+In direct commands, supply supporting inputs explicitly with `--var NAME=VALUE`.
+Use `-` to read the main secret from standard input instead of a command-line argument.
+Do not put live credentials in rule files or example commands.
+
+Use `|` to chain filters and `:` to pass arguments. Keep secret templates out of a
+request URL when the service accepts authentication in a header.
 
 ```liquid
-{{ TOKEN | b64enc | url_encode }}
-```
-Arguments: Some filters accept parameters, provided after a colon:
-
-```liquid
-{{ TOKEN | hmac_sha256: "my-secret-key" }}
+Authorization: Basic {{ "fixture-user:" | append: TOKEN | b64enc }}
 ```
 
 ### Built-in & Custom Liquid Filters
@@ -1608,7 +1130,7 @@ randomness/comparison filters are covered in the [cryptographic reference](#cryp
 | `suffix`              | `len` (integer, optional)                    | Returns the last `len` characters from the string (default: full).                                             | `{{ TOKEN \| suffix: 6 }}`                                           |
 | `base62`              | `width` (integer, optional)                  | Encodes the input number as Base62, left-padding with zeros as needed.                                         | `{{ TOKEN \| crc32 \| base62: 6 }}`                                  |
 | `url_encode`          | –                                            | Percent-encodes the input according to RFC 3986.                                                                | `{{ TOKEN \| url_encode }}`                                          |
-| `json_escape`         | –                                            | Escapes special characters so a string can be safely injected into JSON contexts.                              | `{{ TOKEN \| json_escape }}`                                         |
+| `json_escape`         | –                                            | Serializes the value as a quoted JSON string. Do not add surrounding quotes.                                 | `{{ CLIENT_ID \| json_escape }}`                                     |
 | `unix_timestamp`      | –                                            | Returns the current Unix epoch time in seconds (UTC).                                                          | `{{ "" \| unix_timestamp }}`                                         |
 | `unix_timestamp_ms`   | –                                            | Returns the current Unix epoch time in milliseconds (UTC).                                                     | `{{ "" \| unix_timestamp_ms }}`                                      |
 | `iso_timestamp`       | –                                            | Returns the current UTC timestamp in full ISO-8601 format (may include fractional seconds).                    | `{{ "" \| iso_timestamp }}`                                          |
@@ -1623,17 +1145,9 @@ randomness/comparison filters are covered in the [cryptographic reference](#cryp
 | `base36`              | `width` (integer, optional)                  | Encodes the input number as Base36, left-padding with zeros as needed.                                         | `{{ TOKEN \| crc32 \| base36: 6 }}`                                  |
 
 
-**Chaining & Composition:** Filters can be stacked; e.g.:
-
-```liquid
-Authorization: Basic {{ "api:" | append: TOKEN | b64enc }}
-```
-
-**Runtime Values:** Filters like unix_timestamp and uuid are evaluated at runtime, enabling nonces, timestamps, and unique IDs in your requests.
-
-**Stable Request Values:** HTTP and gRPC validation requests also expose stable per-request template variables. Use these when the same generated value must appear in multiple places within one request. Currently:
-- `REQUEST_RFC1123_DATE`
-- `REQUEST_UNIX_MILLIS`
+Filters such as `unix_timestamp` and `uuid` are evaluated when the template renders.
+When HTTP or gRPC validation needs the same timestamp across request fields, use
+`REQUEST_RFC1123_DATE` or `REQUEST_UNIX_MILLIS`.
 
 ### Signing RS256 JWTs
 
@@ -1642,47 +1156,39 @@ filter. Pass the complete PEM text as the signing key; invalid, encrypted, and
 non-RSA keys produce a template error. The existing `jwt_header`, `b64url_enc`,
 and `rsa_sha256` filters remain available for custom headers and signing inputs.
 
-For a GitHub App custom rule, capture the PEM as `TOKEN` and associate a nearby
-numeric `APP_ID` using `depends_on_rule`. This header creates a short-lived JWT:
+This header fragment uses a PEM `TOKEN` and an associated client ID as the
+issuer. Match the claims, lifetime, and success response to the verifier's
+documented contract:
 
 ```yaml
 Authorization: >-
   {%- assign now = "" | unix_timestamp -%}
-  {%- assign iat = now | minus: 60 -%}
-  {%- assign exp = now | plus: 540 -%}
-  {%- capture payload -%}{"iss":{{ APP_ID | json_escape }},"iat":{{ iat }},"exp":{{ exp }}}{%- endcapture -%}
+  {%- assign exp = now | plus: 300 -%}
+  {%- capture payload -%}{"iss":{{ CLIENT_ID | json_escape }},"iat":{{ now }},"exp":{{ exp }}}{%- endcapture -%}
   Bearer {{ payload | jwt_sign: TOKEN }}
 ```
 
-Use it with HTTP `GET https://api.github.com/app`, `Accept: application/vnd.github+json`,
-and response matchers `StatusMatch` (`status: [200]`) and `JsonValid`. GitHub uses `iss` to select
-the App's public key when verifying the signature; see its [JWT authentication guide](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app).
-This is a custom-rule pattern; built-in private-key detection does not perform this check.
+## Components and dependencies
 
-### How depends_on_rule Works
+Use `depends_on_rule` to associate supporting values from the same blob. Each
+entry names a helper `rule_id` and the `variable` that receives its selected
+value. Repeated occurrences of the same value count as one candidate. Use the
+variable in Liquid or map it to an expression component, as in the
+[complete Acme example](#betterleaks-validation-in-kingfisher-yaml).
 
-- **Dependency Declaration:**  
-  In your YAML rule definition, you add a `depends_on_rule` section. Here you specify:
-  - **rule_id:** The identifier of the rule whose output is required.
-  - **variable:** The name (typically in uppercase) that will be used to reference the captured value from the dependency rule.
-
-- **Chaining Captures:**  
-  After matching a blob, Kingfisher resolves each dependency against matches in that same blob. One distinct captured value (for example, an access key ID) is made available to the dependent rule. Repeated occurrences of the same value count as one candidate.
-
-- **Using the Captured Value:**  
-  This captured value can then be used during the validation phase. For instance, if you have a rule for an Algolia Admin API Key that depends on an Algolia Application ID (captured as `APPID`), the validation logic can incorporate the `APPID` value to confirm that the secret matches the expected pattern or format for that specific account.
-
-- **Detection vs validation:**  
-  `depends_on_rule` supplies capture chaining and validation context. A required dependency with `within` also gates detection, as described below. Dependencies do not require parser verification.
+Set `visible: false` on helpers that are not standalone findings. The CLI does
+not report them as separate secrets, but the scanner still uses them for
+association. Keep hidden helpers in SDK results until validation is complete.
 
 ### Dependency windows and ambiguous pairs
 
+This fragment belongs on the primary rule:
+
 ```yaml
 depends_on_rule:
-  - rule_id: custom.service.url
-    variable: BASEURL
+  - rule_id: acme.service-client-id
+    variable: CLIENT_ID
     within: "2L"
-    optional: false
 ```
 
 `within` limits candidates using full regex-match spans in the same blob. Line
@@ -1702,7 +1208,8 @@ single-line primary match; it is not a radius of two lines.
 Comma-separated limits such as `2L,20C` combine line and column constraints.
 `0` or an empty window allows the whole blob.
 
-A required dependency with `within` and no candidate removes the primary finding.
+A dependency is required unless `optional: true`. A required dependency with
+`within` and no candidate removes the primary finding.
 Without `within`, a missing required dependency retains the finding and skips
 validation with status 428. `optional: true` permits an absent dependency.
 
@@ -1716,20 +1223,15 @@ comments. A lone comment candidate is therefore still eligible.
 ### Opt-in candidate verification
 
 A dependency that supplies a **credential component** can opt into bounded
-try-and-verify pairing:
+try-and-verify pairing. On the primary rule:
 
 ```yaml
 depends_on_rule:
-  - rule_id: custom.service.secret
+  - rule_id: acme.service-client-secret
     variable: CLIENT_SECRET
     within: "5L"
     verify_candidates: true
 ```
-
-Built-in opt-ins cover AWS access keys and session tokens, BrowserStack,
-ClickHouse Cloud, MongoDB Atlas service accounts, PlanetScale, Razorpay, and Wiz.
-AWS session tokens may try both access-key IDs and secrets within the same total
-combination budget.
 
 Private YAML rules can enable it for typed `AWS` validation or `Http` validation
 with a literal, fixed HTTP(S) URL, no Host header override, and no multipart
@@ -1764,8 +1266,8 @@ default). At most four searches run concurrently across repositories, one
 combination at a time per search. Existing request retries and provider rate
 limits still apply; retries can make more than one request per combination.
 The time budget includes waiting for a search slot. Each complete credential
-combination uses the normal validation cache. A successful secret remains
-available for other access-key IDs.
+combination uses the normal validation cache. A successful component remains
+available to other findings.
 
 Only authoritative successful validation selects a pair and clears its ambiguity.
 Exhausted budgets and searches with no successful combination remain unresolved
@@ -1787,106 +1289,12 @@ These global overrides apply to scanning as well as direct validation. Credentia
 HTTP validation honors `--tls-mode off`; scan-time `lax` requires the rule's
 `tls_mode: lax` opt-in, just like HTTP rules. Direct `validate` applies `lax` globally.
 
-### Use depends_on_rule to require one rule before another runs:
-
-```yaml
-depends_on_rule:
-  - rule_id: custom.algolia.app-id   # helper rule ID
-    variable: APPID                     # captured as {{ APPID }}
-```
-
-- **Capture flow**: First rule captures `APPID` → second rule injects `{{ APPID }}` into the validation HTTP request
-- **Visible control:** set `visible: false` on the supporting rule so it doesn’t clutter your report for non-secret matches
-- **Primary secret rule:** leave the secret rule visible unless it is also only a helper; helper rules should usually be the ones marked `visible: false`
-## Algolia Example
-
-Consider this example rule for an Algolia Application ID and Admin Key combination. To validate that this is an active credential, both must be matched:
-
-```yaml
-rules:
-  - name: Algolia Admin API Key
-    id: custom.algolia.admin-key
-    pattern: |
-      (?xi)
-      algolia
-      (?:.|[\n\r]){0,32}?
-      \b
-      (
-        [a-z0-9]{32}
-      )
-      \b
-    min_entropy: 3.5
-    confidence: medium
-    examples:
-      - algolia_api_key = "ij1mut5oe606wlrf5z4u8u31264z3gag"
-    validation:
-      type: Http
-      content:
-        request:
-          headers:
-            X-Algolia-API-Key: '{{ TOKEN }}'
-            X-Algolia-Application-Id: '{{ APPID }}'
-          method: GET
-          response_matcher:
-            - report_response: true
-            - status:
-                - 200
-              type: StatusMatch
-          url: https://{{ APPID }}-dsn.algolia.net/1/keys
-    depends_on_rule:
-      - rule_id: "custom.algolia.app-id"
-        variable: APPID
-  
-  - name: Algolia Application ID
-    id: custom.algolia.app-id
-    pattern: |
-      (?xi)
-      algolia
-      (?:.|[\n\r]){0,16}?
-      \b
-      (
-        [A-Z0-9]{10}
-      )
-      \b               
-    min_entropy: 3.5
-    visible: false
-    confidence: medium
-    examples:
-      - algolia_app_id = "WRB8YLFW7Y"
-
-```
-
-### How It Works:
-
-* Algolia Application ID Rule (`custom.algolia.app-id`):
-
-  This rule scans for an Algolia Application ID—a 10-character alphanumeric string. It is marked with visible: false so that even if it matches, the finding is not directly reported. Its primary role is to provide a supporting value for other rules rather than to be flagged as a secret by itself.
-
-* Algolia Admin API Key Rule (`custom.algolia.admin-key`):
-  This rule detects the Algolia Admin API Key using a regex pattern. It includes a depends_on_rule property that specifies a dependency on the Algolia Application ID rule.
-
-  * The dependency declares that the rule requires the output of the Algolia Application ID rule, and the captured value is assigned to the variable APPID.
-  * In the validation section, this captured `APPID` is used dynamically in the HTTP request (for example, in the header `X-Algolia-Application-Id` and in the URL).
-
-The dependency mechanism (depends_on_rule) ensures that:
-
-* Non-secret data (like an application ID) is captured without cluttering the scan report (thanks to visible: false).
-* The secret (the API key) is validated in context, with the necessary supporting information automatically injected.
-* Rules remain modular and extensible; you can update the dependent rule or its pattern independently, and the change will automatically be reflected where the value is used.
-
-## The `visible: false` Property
-
-The `visible: false` property tells Kingfisher to hide the finding from the final scan report. This is particularly useful for rules that capture data not meant to be reported as a secret, but rather to serve as supporting context for another rule.
-
-For example, a rule might match a username, an email address, an AWS Access Key ID, or an Application ID. While these pieces of information are captured during scanning, they are not secrets on their own. Instead, they are used by other rules—via the `depends_on_rule` mechanism—to validate an associated secret. By marking such rules as `visible: false`, you prevent these non-secret findings from cluttering your report, yet their values remain available for dependent rules.
-
-`visible: false` helps keep the scan output focused on actual secrets while still capturing important contextual data needed for comprehensive validation.
-
 ## Regex Authoring
 
-Kingfisher uses Hyperscan/Vectorscan-compatible regular expressions. Write patterns for the
-credential format documented by the provider, then add only enough surrounding context to avoid
-generic matches.
+Vectorscan finds candidates; Rust's byte regex confirms them and extracts
+captures. Patterns must work in both engines. Start with the documented token
+alphabet, prefix, and length. If a format is shared or generic, require enough
+context to identify the credential before sending it to a verifier.
 
 - Start multi-line patterns with `(?x)` for free-spacing mode. Use `(?xi)` only when the entire
   expression is intentionally case-insensitive; otherwise scope it to contextual text, for example
@@ -1897,16 +1305,17 @@ generic matches.
 - With `(?i)` or `(?xi)`, character ranges are already case-insensitive. Do not write redundant
   ranges such as `[a-zA-Z]` or `[a-fA-F]`; use a semantic POSIX class where applicable, or a single
   range such as `[A-Z]` when the token format genuinely requires letters only.
-- Put the secret in one unnamed capture, which becomes `{{ TOKEN }}`. Use `(?:...)` for structural
-  groups, and add named captures only when validation or a checksum needs their values.
-- Hyperscan/Vectorscan does not support lookaround. Use bounded context, `min_entropy`, and
+- Put the secret in one unnamed capture and use `(?:...)` for structural groups.
+  If using named captures in YAML, name the secret `TOKEN` explicitly: selection
+  prefers a matched `TOKEN` (case-insensitive), then the first matched named
+  group, then group 1, then the entire match. Imported TOML uses `secretGroup`.
+- Lookaround and backreferences are not supported. Use bounded context, `min_entropy`, and
   `pattern_requirements` to reduce false positives instead of lookahead or lookbehind.
 - Bound flexible separators and cross-line context (for example, `(?:.|[\n\r]){0,32}?`) so a rule
   cannot consume an unbounded region of a file. Prefer a provider prefix, field name, or assignment
   delimiter over a broad keyword alone.
-- Include positive examples for every rule. When a nearby format is easy to confuse with a real
-  credential, test it against a fixture or a targeted scan. Check an individual file with
-  `kingfisher rules check` before running the rule-crate tests.
+- Include synthetic positive and negative fixtures for near misses, not just
+  unrelated text. Do not infer a new token format from a redacted mask alone.
 
 ### POSIX Character Classes
 
@@ -1939,509 +1348,70 @@ Notes:
 - Classes can be combined inside one bracket expression, for example `[[:alnum:]_=-]` adds
   underscore, equals, and hyphen to the alphanumeric set.
 
-## Checksum Intelligence
-
-Modern API tokens increasingly include **built-in checksums**, short internal digests that make each credential self-verifiable. For background, see [GitHub's write-up on newer token formats](https://github.blog/engineering/platform-security/behind-githubs-new-authentication-token-formats/) and why checksums reduce false positives.
-
-The Kingfisher rule format supports **checksum-aware matching**, enabling **offline structural verification** of credentials without calling third-party APIs.
-
-By validating each token's internal checksum, when supported by the token format, Kingfisher filters structurally invalid or fake tokens before validation runs.
-
-**Why this matters**
-
-- **Offline verification**: no API call is required.
-- **Industry-aligned**: compatible with prefix and checksum token designs such as modern PATs.
-- **Lower false positives**: invalid tokens are filtered out by structure alone.
-
-The checksum block below documents the Liquid templating and capture requirements for implementing this behavior in a custom rule.
-
 ## Character Requirements
 
-The `pattern_requirements` field allows you to specify data type requirements for matched secrets. This is particularly useful when:
-
-- Your regex pattern must be permissive (due to Vectorscan limitations)
-- You want to enforce password complexity requirements
-- You need to filter out low-quality matches that lack certain character types
-
-Kingfisher's regex engine (Hyperscan) does not support lookahead assertions like `(?=.*\d)` to require specific character types. Instead, use the `pattern_requirements` field to filter matches post-detection.
-
-Requirements validate the selected secret when there is one unnamed capture (or
-no captures). Named captures or multiple capture groups select the full regex match
-instead. `MATCH` is this selected requirement input; `FULL_MATCH` is always capture
-zero. Named checksum captures are available under their original names and uppercase
-aliases. Failed or unrenderable checksums discard the candidate; `skip_if_missing`
-only allows missing context/captures, not template errors or mismatches.
-
-### Available Requirements
+Use `pattern_requirements` to impose character counts and reject known placeholders
+after regex matching. All fields are optional. For example, this block counts ASCII
+digits and letters, and treats only `$`, `%`, and `^` as special characters:
 
 ```yaml
 pattern_requirements:
-  min_digits: 1              # Require at least 1 digit (0-9)
-  min_uppercase: 1           # Require at least 1 uppercase letter (A-Z)
-  min_lowercase: 1           # Require at least 1 lowercase letter (a-z)
-  min_special_chars: 1       # Require at least 1 special character
-  special_chars: "!@#$%^&*"  # Optional: define which characters are "special"
-  ignore_if_contains:             # Optional: reject matches containing any of these (case-insensitive)
-    - test
-    - demo
-  checksum:                      # Optional: compare rendered values to drop mismatched formats
-    actual:
-      template: "{{ MATCH | suffix: 6 }}"   # Liquid template for the observed checksum
-      requires_capture: checksum            # (optional) skip unless this capture is present
-    expected: "{{ BODY | crc32 | base62: 6 }}"  # Liquid template to render the expected checksum
-    skip_if_missing: true                   # (optional) treat missing captures as legacy tokens
+  min_digits: 1
+  min_uppercase: 1
+  min_lowercase: 1
+  min_special_chars: 2
+  special_chars: '$%^'
+  ignore_if_contains: ['placeholder']
 ```
 
-All fields are optional. If `special_chars` is not specified, the default set includes: `!@#$%^&*()_+-=[]{}|;:'",.<>?/\`~`
+Without `special_chars`, Kingfisher counts common ASCII punctuation, not spaces.
+`ignore_if_contains` checks trimmed, non-empty terms as case-insensitive substrings,
+not whole tokens. Pick narrow placeholder markers: a real secret containing one
+is also filtered. `scan --no-ignore-if-contains` disables only that exclusion;
+character counts, entropy and checksums still apply.
 
-`ignore_if_contains` performs a case-insensitive substring check. If any entry (after trimming whitespace) appears within the match, the match is discarded. This is helpful for dropping known dummy tokens such as "test" or "demo" that otherwise satisfy the regex.
+Requirements run on the selected secret when the pattern has one unnamed
+capture or no captures. If the pattern has a named capture or multiple capture
+groups, they apply to the full regex match, including any matched context.
 
-The optional `checksum` block renders Liquid templates against the match to determine whether the captured checksum matches your expectation. Both templates gain access to `{{ MATCH }}`, `{{ FULL_MATCH }}`, and every named capture in two forms: the original capture name and its uppercase alias (e.g. `{{ body }}` and `{{ BODY }}`). Use helper filters like `suffix`, `crc32`, and `base62` to mirror provider-specific checksum pipelines. If a required capture is missing or the rendered values differ, Kingfisher skips the finding—logging the reason, including checksum lengths, at the `DEBUG` level. Set `skip_if_missing` to `true` to treat absent captures as legacy matches.
+## Checksum Intelligence
 
-When any of these filters remove a match it is logged at the `DEBUG` level so you can see exactly why the skip occurred. If you need to keep every match even when one of these substrings appears, pass `--no-ignore-if-contains` to `kingfisher scan`. The flag disables only substring exclusions; character minimums and checksums still run.
+`pattern_requirements.checksum` renders `actual.template` and `expected` with
+Liquid and compares the resulting strings. Both templates receive `MATCH` (the
+[requirement input](#character-requirements)), `FULL_MATCH` (capture zero), and
+named captures under their original names and uppercase aliases. For a format
+with an embedded digest, render the captured digest as `actual.template` and
+compute `expected` from the captured payload using the documented algorithm.
+
+`actual.requires_capture` names a capture that must have matched, using its
+original regex name. `skip_if_missing` defaults to `false`; set it to `true`
+only if a missing required capture or missing match context is an acceptable
+legacy case. It does not waive a template error or a checksum mismatch.
 
 ### Example: Luhn and IBAN checksums
 
-Use a boolean filter result as the observed checksum and compare it with the
-quoted string `'true'`. These are offline format checks. Add organization-specific
-context and length constraints to the regex.
+To use a boolean checksum filter, compare the rendered result with the quoted
+string `'true'`. This complete example uses a public test number and a one-digit
+checksum failure:
 
 ```yaml
 rules:
   - name: Example payment card
     id: acme.structured.card
     pattern: '\bcard[=: ]+([0-9](?:[ -]?[0-9]){12,18})\b'
-    confidence: medium
     pattern_requirements:
       checksum:
         actual:
           template: '{{ MATCH | luhn_valid }}'
         expected: 'true'
+    examples:
+      - 'card=4111 1111 1111 1111'
+    negative_examples:
+      - 'card=4111 1111 1111 1112'
 ```
 
-For IBANs, use `iban_valid` in the same block. It performs the MOD-97 check described
-by [Swift](https://www.swift.com/sites/default/files/documents/swift_solutions_faq_ibanplus.pdf)
-with [generic IBAN structure](https://docs.developer.swift.com/docs/api-guides/swiftref-api/swiftref-api-reference),
-not country-specific account validation. Both filters reject other punctuation and
-non-ASCII digits; IBAN also rejects hyphens. See the complete
-[custom rule fixture](../python/examples/structured-data.yml) and
-[runnable Python example](../python/examples/pattern_requirements.py).
-
-### Are `requires_capture` and `skip_if_missing` equivalent?
-
-`requires_capture`
- - Optional field that names a specific regex capture that must be present before the checksum templates are evaluated.
- - In the engine, Kingfisher checks whether that capture exists in the match context. If it’s missing, the behavior falls back to whatever `skip_if_missing` dictates (fail or treat as a legacy match).
-
-`skip_if_missing`
- - Boolean switch that controls what happens when Kingfisher can’t render the checksum—because there’s no match context or a required capture is absent.
-  - `true`: silently skip (pass) the match so legacy, non-checksum tokens are still accepted.
-  -  `false`: treat the situation as a validation failure.
-
-In short, `requires_capture` identifies which capture must exist, while `skip_if_missing` determines whether missing data is a hard failure or an allowed legacy case.
-
-### Example: Secure API Key
-
-```yaml
-rules:
-  - name: Secure API Key
-    id: custom.secure_api.1
-    pattern: |
-      (?xi)
-      api[_-]?key
-      (?:.|[\n\r]){0,32}?
-      \b
-      ([[:alnum:]!@#$%^&*]{20,})
-      \b
-    min_entropy: 4.0
-    confidence: high
-    pattern_requirements:
-      min_digits: 1           # Must contain at least 1 digit
-      min_uppercase: 1        # Must contain at least 1 uppercase letter
-      min_lowercase: 1        # Must contain at least 1 lowercase letter
-      min_special_chars: 1    # Must contain at least 1 special character
-      ignore_if_contains:
-        - test
-    examples:
-      - api_key = "MyS3cur3K3y!2024"
-      - 'api-key: "Abc123!@#Token"'
-```
-
-In this example:
-- The regex pattern is permissive: `[[:alnum:]!@#$%^&*]{20,}` matches any combination of those characters
-- The `pattern_requirements` filters out matches that don't have at least one of each required type
-- A match like `"abcdefghijklmnopqrst"` would be rejected (no uppercase, no digit, no special)
-- A match like `"Abc123!SecureToken"` would be accepted (has all required types)
-- A match like `"Test123!SecureToken"` would be rejected because it contains the `ignore_if_contains` term `test`
-
-### Example: Excluding Dummy Values
-
-```yaml
-rules:
-  - name: Token without placeholders
-    id: custom.token.2
-    pattern: |-
-      (?i)token[:=]\s*([[:alnum:]]{12,})
-    pattern_requirements:
-      ignore_if_contains:
-        - placeholder
-        - sample
-    examples:
-      - token: "REALVALUE1234"
-```
-
-### Example: Custom Special Characters
-
-```yaml
-rules:
-  - name: Token with Custom Special Chars
-    id: custom.token.1
-    pattern: |
-      (?xi)
-      token
-      (?:.|[\n\r]){0,16}?
-      \b([[:alnum:]$%^]{16,})\b
-    min_entropy: 3.5
-    confidence: medium
-    pattern_requirements:
-      min_special_chars: 2
-      special_chars: "$%^"    # Only these characters count as "special"
-    examples:
-      - token = "abc$%defgh123456"
-```
-
-### How It Works
-
-1. Vectorscan regex matches a pattern in the input
-2. Entropy check filters low-complexity matches (if `min_entropy` is set)
-3. **Character requirements check filters matches that don't meet the criteria**
-4. Validation checks verify the secret is live (if `validation` is configured)
-
-Matches that fail the character requirements check are silently dropped with a debug log message.
-
-
-## Writing Custom Rules
-
-When writing custom rules, consider the following best practices:
-
-1. **Multi-line Regex:** Write your regex patterns over multiple lines for clarity. Use the `(?x)` flag to enable free-spacing mode.
-2. **Optimize for Performance:** Structure your regex to minimize backtracking. Use non-capturing groups where possible and keep the pattern as concise as possible.
-3. **Validation Integration:** Define a `validation` section if you want to verify the detected secret. Prefer `Http` or `Grpc`; use an existing typed validator when the rule matches a supported validator family; use `Raw` only for rare provider-specific exception paths. You can use Liquid templating to insert dynamic values where supported. Use the unnamed capture as `TOKEN` and any named captures in uppercase.
-4. **Revocation Integration:** Define a `revocation` section if you want to revoke a detected secret. It uses the same HTTP request format and template variables as `validation`.
-5. **Test with Examples:** Always include examples that should match, and run `kingfisher rules check` for the changed rule file.
-
-## Examples
-
-Below are some examples to guide you in writing custom rules
-
-### Anthropic API Key
-
-```yaml
-rules:
-  - name: Anthropic API Key
-    id: custom.anthropic.api-key
-    pattern: |
-      (?xi)                    
-      \b                       
-      (                        
-        sk-ant-api
-        \d{2,4}
-        -
-        [\w\-]{93}
-        AA
-      )                        
-      \b                       
-    min_entropy: 3.3
-    confidence: medium
-    examples:
-      - sk-ant-api668-Clm512odot9WDD7itfUU9R880nefA1EtYZDbpE-C9b0XQEWpqFKf9DQUo03vOfXl16oSmyar1CLF1SzV3YzpZJ6bahcpLAA
-    references:
-      - https://docs.anthropic.com/claude/reference/authentication
-    validation:
-      type: Http
-      content:
-        request:
-          body: |
-            {
-              "model": "claude-3-haiku-20240307",
-              "max_tokens": 1024,
-              "messages": [
-                {"role": "user", "content": "respond only with 'success'"}
-              ]
-            }
-          headers:
-            Content-Type: application/json
-            anthropic-version: "2023-06-01"
-            x-api-key: '{{ TOKEN }}'
-          method: POST
-          response_matcher:
-            - report_response: true
-            - status:
-                - 200
-              type: StatusMatch
-            - type: WordMatch
-              words:
-                - '"type":"message"'
-                - "credit balance is too low"
-          url: https://api.anthropic.com/v1/messages
-```
-
-### FileIO Secret Key
-```yaml
-rules:
-  - name: FileIO Secret Key
-    id: custom.fileio.api-key
-    pattern: |
-      (?xi)
-      \b
-      fileio
-      (?:.|[\n\r]){0,32}?
-      (?:SECRET|PRIVATE|ACCESS|KEY|TOKEN)
-      (?:.|[\n\r]){0,16}?
-      \b
-      (
-        [A-Z0-9]{16}
-        (?:\.[A-Z0-9]{7}){2}
-        \.[A-Z0-9]{8}
-      )
-      \b
-    min_entropy: 3.3
-    confidence: medium
-    examples:
-      - fileio SECRETKEY = Z9Y8X7W6V5U4T3S2R1Q0.P9O8N7M6L5K4J3H2G1F
-      - fileio.PRIVATE.TOKEN = F0E1D2C3B4A596877869.5E4D3C2B1A0Z9Y8X7W6V
-      - fileio_key = M8N6B4V2C0X9Z7L5K3J1.H2G4F6D8S0A9P7O5I3U1
-    validation:
-      type: Http
-      content:
-        request:
-          method: GET
-          url: https://file.io/api/v2/account
-          headers:
-            Authorization: "Bearer {{ TOKEN }}"
-          response_matcher:
-            - report_response: true
-            - type: StatusMatch
-              status: [200]
-            - type: HeaderMatch
-              header: content-type
-              expected: ["application/json"]
-            - type: JsonValid
-
-```
-
-## Advanced Example
-
-This advanced example uses the liquid-rs filters included with Kingfisher to sign requests that validate Alibaba Cloud long-lived and STS temporary credential pairs:
-
-```yaml
-rules:
-  - name: Alibaba Access Key ID
-    id: custom.alibabacloud.access-key-id
-    pattern: |
-      (?x)
-      \b
-      (
-        LTAI[A-Za-z0-9]{17,21}
-      )
-      \b
-    pattern_requirements:
-      min_digits: 2
-      min_uppercase: 1
-      min_lowercase: 1
-    min_entropy: 4.0
-    confidence: medium
-    visible: false
-    examples:
-      - LTAI8x2NiGqfyJGx7eLDhp12
-      - LTAI5GqyJGhp12ad31L5hpix
-  - name: Alibaba Access Key Secret
-    id: custom.alibabacloud.secret-key
-    pattern: |
-      (?x)
-      \b
-      (?:
-        (?i:alibaba|alibaba[\s_-]*cloud|aliyun)
-        |
-        LTAI[A-Za-z0-9]{17,21}
-      )
-      (?:.|[\n\r]){0,80}?
-      (?i:access[\s_-]*key[\s_-]*secret|access[\s_-]*secret|secret|token|key)
-      (?:.|[\n\r]){0,16}?
-      (?:
-        [=:]
-        |
-        ["']\s*:\s*["']
-      )
-      \s*
-      ["']?
-      (
-        [A-Za-z0-9]{30}
-      )
-      \b
-      ["']?
-    min_entropy: 4.2
-    confidence: medium
-    examples:
-      - alibaba_secret = 7jkWdTjKLnSlGddwPR5gBn65PHcZG6
-      - alibaba-token = aJHKLnSlGddwPR5g7jkWdTBn65PHc5
-      - AccessKeyId=LTAI8x2NiGqfyJGx7eLDhp12 AccessKeySecret=7jkWdTjKLnSlGddwPR5gBn65PHcZG6
-    validation:
-      type: Http
-      content:
-        request:
-          method: GET
-          url: >
-            {%- assign nonce = "" | uuid | upcase -%}
-            {%- assign raw_timestamp = "" | iso_timestamp_no_frac -%}
-            {%- assign timestamp = raw_timestamp | replace: ":", "%3A" -%}
-
-            {%- capture params -%}
-            AccessKeyId={{ AKID | url_encode }}&Action=GetCallerIdentity&Format=JSON&SignatureMethod=HMAC-SHA1&SignatureNonce={{ nonce }}&SignatureVersion=1.0&Timestamp={{ timestamp }}&Version=2015-04-01
-            {%- endcapture -%}
-            {%- assign encoded_params = params | replace: "+", "%20" | replace: "*", "%2A" | replace: "%7E", "~" -%}
-            {%- assign query_string = encoded_params | url_encode | replace: "%2D", "-" | replace: "%2E", "." -%}
-            
-            {%- assign signature_base_string = "GET&%2F&" | append: query_string -%}
-            {%- assign token_amp = TOKEN | append: "&" -%}
-
-            {%- assign hmacsignature = signature_base_string | hmac_sha1: token_amp | url_encode -%}
-
-            https://sts.aliyuncs.com/?{{ params }}&Signature={{ hmacsignature }}
-          headers:
-            Accept: application/json
-          response_matcher:
-            - report_response: true
-            - type: StatusMatch
-              status: [200]
-            - type: WordMatch
-              words: ['"Arn"']
-    depends_on_rule:
-      - rule_id: custom.alibabacloud.access-key-id
-        variable: AKID
-  - name: Alibaba STS Access Key ID
-    id: custom.alibabacloud.session-access-key-id
-    pattern: |
-      (?x)
-      \b
-      (
-        STS\.[A-Za-z0-9]{16,64}
-      )
-      \b
-    min_entropy: 3.0
-    confidence: medium
-    visible: false
-    examples:
-      - STS.NTKaenSkmLhG4HpM576UV
-      - STS.FJ6EMcS1JLZgAcBJSTDG1Z4CE
-  - name: Alibaba STS Security Token
-    id: custom.alibabacloud.session-secret-key
-    pattern: |
-      (?xi)
-      \b
-      (?:security[\s_-]*token|sts[\s_-]*token|x[\s_-]*oss[\s_-]*security[\s_-]*token|alibaba[\s_-]*cloud[\s_-]*security[\s_-]*token|aliyun[\s_-]*security[\s_-]*token)
-      (?:.|[\n\r]){0,16}?
-      (?:
-        [=:]
-        |
-        ["']\s*:\s*["']
-      )
-      \s*
-      ["']?
-      (
-        CAIS[A-Za-z0-9+/_=-]{20,1024}
-      )
-      (?:["'\s,;}&\]]|$)
-    min_entropy: 4.0
-    confidence: medium
-    visible: false
-    examples:
-      - securityToken = "CAISuwJ1q6Ft5B2yu9Kiaa5E0VnVJ8q2o3P4r5S6t7U8v9W0xYz"
-      - ALIBABA_CLOUD_SECURITY_TOKEN=CAIS/gF1q6Ft5B2yfSjIr5eDA9xjJCcl57eKC7A3ThnJA
-  - name: Alibaba STS Access Key Secret
-    id: custom.alibabacloud.session-token
-    pattern: |
-      (?x)
-      \b
-      (?:
-        (?i:alibaba|alibaba[\s_-]*cloud|aliyun|sts)
-        |
-        STS\.[A-Za-z0-9]{16,64}
-      )
-      (?:.|[\n\r]){0,120}?
-      (?i:access[\s_-]*key[\s_-]*secret|access[\s_-]*secret)
-      (?:.|[\n\r]){0,16}?
-      (?:
-        [=:]
-        |
-        ["']\s*:\s*["']
-      )
-      \s*
-      ["']?
-      (
-        [A-Za-z0-9]{30,64}
-      )
-      \b
-      ["']?
-    min_entropy: 4.2
-    confidence: medium
-    examples:
-      - STS.NTKaenSkmLhG4HpM576UV AccessKeySecret=wyLTSmsyPGP1ohvvw8xYgB29dlGI8KMiH2pK
-      - "aliyun sts access_key_secret: 6itECZnhbG2RU6ktTSBSd6JxeLHKPWyBtSS62"
-    validation:
-      type: Http
-      content:
-        request:
-          method: GET
-          url: >
-            {%- assign nonce = "" | uuid | upcase -%}
-            {%- assign raw_timestamp = "" | iso_timestamp_no_frac -%}
-            {%- assign timestamp = raw_timestamp | replace: ":", "%3A" -%}
-
-            {%- capture params -%}
-            AccessKeyId={{ STS_AKID | url_encode }}&Action=GetCallerIdentity&Format=JSON&SecurityToken={{ SECURITY_TOKEN | url_encode }}&SignatureMethod=HMAC-SHA1&SignatureNonce={{ nonce }}&SignatureVersion=1.0&Timestamp={{ timestamp }}&Version=2015-04-01
-            {%- endcapture -%}
-            {%- assign encoded_params = params | replace: "+", "%20" | replace: "*", "%2A" | replace: "%7E", "~" -%}
-            {%- assign query_string = encoded_params | url_encode | replace: "%2D", "-" | replace: "%2E", "." -%}
-
-            {%- assign signature_base_string = "GET&%2F&" | append: query_string -%}
-            {%- assign token_amp = TOKEN | append: "&" -%}
-
-            {%- assign hmacsignature = signature_base_string | hmac_sha1: token_amp | url_encode -%}
-
-            https://sts.aliyuncs.com/?{{ params }}&Signature={{ hmacsignature }}
-          headers:
-            Accept: application/json
-          response_matcher:
-            - report_response: true
-            - type: StatusMatch
-              status: [200]
-            - type: WordMatch
-              words: ['"Arn"']
-    depends_on_rule:
-      - rule_id: custom.alibabacloud.session-access-key-id
-        variable: STS_AKID
-      - rule_id: custom.alibabacloud.session-secret-key
-        variable: SECURITY_TOKEN
-```
-
-## Provider formats and context requirements
-
-Built-in DeepSeek, Kimi/Moonshot, ZAI, and Voyage AI rules use `bare: true` in the
-Betterleaks capability overlay to derive medium-confidence patterns without provider
-assignments. MiniMax already matches bare tokens upstream. Token formats, entropy filters,
-and validation remain sourced from upstream. Both detection-only and validating scans use
-these patterns; live validation runs only after detection. Other contextual rules may still
-require a provider assignment before the token; a trailing comment does not satisfy it.
-
-For extracted credential corpora, preserve provider assignments and required
-components or use `validate` with an explicit rule and endpoint. The pinned AWS access-token rule already recognizes `ASIA` IDs. AWS temporary
-credentials may require an access key ID, secret access key, and session token;
-a lone `ASIA` fragment does not establish a complete validatable credential.
-
-New provider formats and length variants belong in the upstream Betterleaks
-catalog. Redacted shape masks alone do not establish reliable token boundaries,
-length ranges, or provider-specific validation behavior. Do not widen shared
-`sk-` patterns across providers solely to increase recall: that can send a token
-to the wrong provider. Use documented formats and synthetic positive/negative
-fixtures when proposing upstream variants.
+For IBANs, use `iban_valid` with a suitable regex. It checks generic IBAN
+structure and MOD-97, not country-specific lengths or account existence.
+Checksums reject malformed values offline; they never establish that a
+credential or account is active. See the [complete Luhn and IBAN fixture](../python/examples/structured-data.yml)
+and the [Python example](../python/examples/pattern_requirements.py).

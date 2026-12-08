@@ -26,8 +26,14 @@ rules:
     references: &railway_api_references
       - https://docs.railway.com/integrations/api
       - https://docs.railway.com/integrations/api/api-cookbook
+      - https://docs.railway.com/cli/login
+      - https://railway.com/changelog/2026-11-06-workspace-token-management
       - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/LICENSE
+      - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/src/consts.rs#L5-L6
       - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/src/client.rs#L39-L46
+      - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/src/gql/schema.json
+      - https://github.com/railwayapp/railway-ts-sdk/blob/179df30d877e9b922ca466bb2526675a53645b9e/LICENSE
+      - https://github.com/railwayapp/railway-ts-sdk/blob/179df30d877e9b922ca466bb2526675a53645b9e/src/core/config.ts#L10-L24
     validation: &railway_api_validation
       type: Betterleaks
       content:
@@ -100,7 +106,12 @@ rules:
       - https://docs.railway.com/integrations/api/api-cookbook
       - https://docs.railway.com/cli/login
       - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/LICENSE
+      - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/src/consts.rs#L5-L6
       - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/src/client.rs#L35-L46
+      - https://github.com/railwayapp/cli/blob/8e55c20e49cfa1812ef9d11448f360be7f6eb96d/src/gql/queries/strings/ProjectToken.graphql#L1-L13
+      - https://github.com/railwayapp/railway-ts-sdk/blob/179df30d877e9b922ca466bb2526675a53645b9e/LICENSE
+      - https://github.com/railwayapp/railway-ts-sdk/blob/179df30d877e9b922ca466bb2526675a53645b9e/src/core/config.ts#L10-L24
+      - https://github.com/railwayapp/railway-ts-sdk/blob/179df30d877e9b922ca466bb2526675a53645b9e/src/core/project-token.ts#L20-L56
     validation:
       type: Betterleaks
       content:
