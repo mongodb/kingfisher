@@ -15,7 +15,15 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[cfg(all(
     not(feature = "use-jemalloc"),
     not(feature = "system-alloc"),
-    any(feature = "use-mimalloc", target_os = "linux", target_os = "windows")
+    any(target_os = "linux", target_os = "windows")
+))]
+#[path = "../src/mimalloc_v3.rs"]
+mod mimalloc_v3;
+#[cfg(all(
+    feature = "use-mimalloc",
+    not(feature = "use-jemalloc"),
+    not(feature = "system-alloc"),
+    not(any(target_os = "linux", target_os = "windows"))
 ))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

@@ -358,6 +358,8 @@ rules:
     (?xi)
     \b (?:
       baseten_(?:api_key|truss_auth_api_key|auth_token)
+      | baseten \. api_key
+      | baseten ["']? [\t\x20]{0,16} : [\t\x20]{0,16} \{ [\t\x20]{0,16} ["']? api_key
       | baseten [\t\x20]{0,16} : [\t\x20]{0,16} \r?\n [\t\x20]{1,16} api_key
     )
     ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
@@ -463,6 +465,8 @@ rules:
     baseten:
       api_key: "Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"
   - baseten_auth_token = "Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"
+  - baseten.api_key = "Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"
+  - '{"baseten": {"api_key": "Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"}}'
   - BASETEN_API_KEY="T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"
   - os.environ["BASETEN_TRUSS_AUTH_API_KEY"] = "T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"
   negative_examples:
@@ -470,6 +474,7 @@ rules:
   - BASETEN_TRUSS_AUTH_API_KEY="b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"
   - BASETEN_API_KEY="replace-with-your-baseten-api-key"
   - API_KEY="Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"
+  - '{"other": {"api_key": "Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"}}'
   - BASETEN_API_KEY="T9wp32D.cK8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"
   - 'baseten deploy output: T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq'
   references:

@@ -78,7 +78,7 @@ For repository layout and project-specific guidance, see:
 
 ### JavaScript/TypeScript SDK Development
 
-This checkout prepares the stable **1.1.1** release of the
+This checkout prepares the stable **1.1.2** release of the
 `kingfisher-secret-scanner` npm SDK.
 Its version is independent of the CLI, Python SDK, and Rust crates. Use the
 checkout instructions below for SDK development.

@@ -214,6 +214,21 @@ class RuleDetectionTests(unittest.TestCase):
                 ],
             )
 
+    def test_baseten_preserves_qualified_and_nested_legacy_assignments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sample = Path(directory) / "baseten.txt"
+            sample.write_text(
+                f'baseten.api_key = "{OPAQUE_KEY}"\n'
+                + json.dumps({"baseten": {"api_key": BASETEN_DOTTED_KEY}}) + "\n"
+                + json.dumps({"other": {"api_key": OPAQUE_KEY}}) + "\n",
+                encoding="utf-8",
+            )
+            rows = self.scan_findings(sample, "--rule", "kingfisher.baseten-legacy-api-key")
+            self.assertCountEqual(
+                [(row["finding"]["snippet"], row["finding"]["line"]) for row in rows],
+                [(OPAQUE_KEY, 1), (BASETEN_DOTTED_KEY, 2)],
+            )
+
     def test_generic_cli_fields_require_provider_config_paths(self):
         prime_config = json.dumps({"api_key": OPAQUE_KEY})
         modal_profile = f'oauth_client_secret = "{OPAQUE_KEY}"\noauth_refresh_token = "{OPAQUE_KEY}"'
