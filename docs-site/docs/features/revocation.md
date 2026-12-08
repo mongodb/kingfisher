@@ -22,7 +22,7 @@ still depend on the credential.
 
 Kingfisher supports direct revocation for selected built-in detectors and custom rules in
 the Kingfisher YAML or Betterleaks TOML formats. The built-in catalog ships **47 direct revocation
-bindings** across **620 built-in rules** (44 on imported rules plus 3 on bundled first-party
+bindings** across **607 built-in rules** (44 on imported rules plus 3 on bundled first-party
 provider rules). A binding does not imply support for every credential format matched by that detector.
 
 Reviewed operational actions live in the

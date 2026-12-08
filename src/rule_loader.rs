@@ -397,16 +397,20 @@ impl LoadedRules {
     }
 }
 
-/// Resolve an exact retired Veles ID when the original rule was not loaded.
+/// Resolve an exact retired rule ID when the original rule was not loaded.
+/// Family-level aliases are scan-only and may change the validation contract.
 pub(crate) fn resolve_retired_rule_id<'a>(
     selector: &str,
     rules: &'a BTreeMap<String, Rule>,
 ) -> Option<&'a Rule> {
-    if !selector.starts_with("veles.") {
-        return None;
-    }
-    let replacements = kingfisher_rules::replacements_for(selector)?;
-    let [id] = replacements else { return None };
+    let prefix = kingfisher_rules::LEGACY_RULE_PREFIX;
+    let aliases = kingfisher_rules::legacy_aliases();
+    let replacements = if selector.starts_with(prefix) || selector.starts_with("veles.") {
+        aliases.get(selector)
+    } else {
+        aliases.get(&format!("{prefix}{selector}"))
+    }?;
+    let [id] = replacements.as_slice() else { return None };
     let rule = rules.get(id)?;
     warn_legacy_selector_once(selector, replacements);
     Some(rule)
@@ -510,6 +514,9 @@ mod tests {
             "betterleaks.aws-access-token",
             "betterleaks.aws-secret-access-key",
             "betterleaks.microsoft-teams-webhook",
+            "betterleaks.composio-api-key",
+            "betterleaks.e2b-api-key",
+            "betterleaks.firecrawl-api-key",
             "betterleaks.postman-api-token",
             "betterleaks.sendgrid-api-token",
             "veles.secrets/slackappleveltoken",
@@ -577,6 +584,25 @@ mod tests {
         );
         loaded.excluded_rule_ids = vec!["veles.secrets/sendgrid".into()];
         assert_eq!(enabled(&loaded), ["betterleaks.postman-api-token"]);
+    }
+
+    #[test]
+    fn retired_provider_selectors_respect_direct_validation_contracts() {
+        let loaded = catalog_shaped_rules(None);
+        for selector in ["kingfisher.composio.project-api-key", "composio.project-api-key"] {
+            let rule = resolve_retired_rule_id(selector, loaded.id_to_rule()).unwrap();
+            assert_eq!(rule.id(), "betterleaks.composio-api-key");
+        }
+        for (selector, replacement) in [
+            ("kingfisher.e2b-api-key", "betterleaks.e2b-api-key"),
+            ("kingfisher.firecrawl-api-key", "betterleaks.firecrawl-api-key"),
+        ] {
+            let [rule] = loaded.resolve_rule_selectors(&[selector.into()]).unwrap()[..] else {
+                panic!("expected one replacement for {selector}");
+            };
+            assert_eq!(rule.id(), replacement);
+            assert!(resolve_retired_rule_id(selector, loaded.id_to_rule()).is_none());
+        }
     }
 
     #[test]

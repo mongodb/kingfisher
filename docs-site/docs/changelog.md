@@ -7,6 +7,16 @@ description: "Kingfisher release history: new features, rules, bug fixes, and im
 
 All notable changes to this project will be documented in this file.
 
+## [v2.22.0]
+
+### Changed
+
+- Upgrade the Windows and Linux CLI allocator to mimalloc 3.7.2. macOS release builds
+  continue to use the system allocator.
+- Detect unprefixed dotted Baseten keys in Baseten assignments, while keeping distinct
+  offline format checks and the read-only key-list validator. See
+  [provider source notes](https://github.com/mongodb/kingfisher/blob/main/custom-rules/llm-providers/PROVENANCE.md#provider-sources).
+
 ## [v2.21.0]
 
 ### Security

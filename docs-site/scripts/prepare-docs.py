@@ -175,6 +175,7 @@ LINK_REWRITES = {
     "../docs-site/docs/comparisons/kingfisher-vs-gitleaks.md": "../comparisons/kingfisher-vs-gitleaks.md",
     "../docs-site/docs/comparisons/kingfisher-vs-trufflehog.md": "../comparisons/kingfisher-vs-trufflehog.md",
     "../docs-site/docs/blog/posts/2026-11-23-investigate-a-leaked-credential.md": "../blog/posts/2026-11-23-investigate-a-leaked-credential.md",
+    "../docs-site/docs/rules/builtin-rules.md": "../rules/builtin-rules.md",
     "../crates/kingfisher-rules/data/imported-rules-capabilities.md": "../rules/imported-capabilities.md",
     "INDEX.md": "../reference/documentation-index.md",
     "INSTALLATION.md": "../getting-started/installation.md",
@@ -248,11 +249,6 @@ def rewrite_links(content: str, *, root_level: bool = False) -> str:
     content = content.replace("](./assets/icons/", f"]({site_prefix}assets/icons/")
     content = content.replace("](assets/screenshots/", f"]({site_prefix}assets/screenshots/")
     content = content.replace("](viewer/investigation-demo.json)", f"]({site_prefix}viewer/investigation-demo.json)")
-    content = content.replace(
-        "](../docs-site/docs/rules/builtin-rules.md)",
-        "](rules/builtin-rules.md)" if root_level else "](builtin-rules.md)",
-    )
-
     # Rewrite links to files that live at non-standard site locations
     content = content.replace("](../README.md)", f"]({site_prefix}getting-started/quick-start.md)")
     content = content.replace("](../CHANGELOG.md)", f"]({site_prefix}changelog.md)")

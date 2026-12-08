@@ -147,7 +147,7 @@ pub fn generate_rules_page(
         format!(
             r#"---
 title: "Rules Catalog"
-description: "Generated catalog of Kingfisher's {total_rules} rules ({builtin_rules} built-in + {custom_rules} opt-in custom in {pack_desc_paths}; {visible_rules} visible, {helper_rules} helpers) with {validation_rules} live validators and {revocation_rules} direct revocations."
+description: "Generated catalog of Kingfisher's {total_rules} rules ({builtin_rules} built-in + {custom_rules} opt-in custom in {pack_desc_paths}; {visible_rules} visible, {helper_rules} helpers) with {validation_rules} validators and {revocation_rules} direct revocations."
 ---
 
 # Rules Catalog
@@ -158,7 +158,7 @@ Kingfisher ships **{total_rules} rules** in this repository: **{builtin_rules} b
 embedded in the binary (from Betterleaks, Veles, and rare first-party exceptions) plus
 **{custom_rules} opt-in custom rules** in {pack_list}.
 
-Across all **{total_rules} rules**, **{validation_rules}** include live validation
+Across all **{total_rules} rules**, **{validation_rules}** include validation
 ({builtin_validation} built-in, {custom_validation} custom) and **{revocation_rules}** support
 direct revocation ({builtin_revocation} built-in, {custom_revocation} custom). The catalog contains
 **{visible_rules} visible detectors** ({builtin_visible} built-in, {custom_visible} custom) and
@@ -183,12 +183,12 @@ does not provide that operation.
 <div class="rules-summary" aria-label="Rule catalog summary">
 <div class="rules-stat"><strong>{total_rules}</strong><span>Total rules</span><small>{builtin_rules} built-in · {custom_rules} custom</small></div>
 <div class="rules-stat"><strong>{visible_rules}</strong><span>Visible detectors</span><small>{helper_rules} helpers · {default_rules} medium+ · {low_rules} low</small></div>
-<div class="rules-stat"><strong>{validation_rules}</strong><span>Live validation</span><small>{builtin_validation} built-in · {custom_validation} custom</small></div>
+<div class="rules-stat"><strong>{validation_rules}</strong><span>Validation</span><small>{builtin_validation} built-in · {custom_validation} custom</small></div>
 <div class="rules-stat"><strong>{revocation_rules}</strong><span>Direct revocation</span><small>{builtin_revocation} built-in · {custom_revocation} custom</small></div>
 </div>
 
 !!! tip "Search"
-    Filter by rule ID, source (built-in vs. opt-in custom pack), confidence, visibility (visible detectors vs. hidden helpers), live validation, or direct revocation support. Click any column header to sort.
+    Filter by rule ID, source (built-in vs. opt-in custom pack), confidence, visibility (visible detectors vs. hidden helpers), validation, or direct revocation support. Click any column header to sort.
 
 <input type="text" class="rules-search" aria-label="Search detection rules" placeholder="Search by provider or rule ID (e.g. github, aws, stripe, fireworks)…" />
 <div class="rules-count"></div>
@@ -231,7 +231,7 @@ does not provide that operation.
         format!(
             r#"---
 title: "Built-in Rules"
-description: "Generated list of Kingfisher's {rule_count} built-in rules ({visible_count} visible, {helper_count} helpers) from Betterleaks, Veles, and first-party Kingfisher rules, with {validation_count} live validators and {revocation_count} direct revocations."
+description: "Generated list of Kingfisher's {rule_count} built-in rules ({visible_count} visible, {helper_count} helpers) from Betterleaks, Veles, and first-party Kingfisher rules, with {validation_count} validators and {revocation_count} direct revocations."
 ---
 
 # Built-in Rules
@@ -253,12 +253,12 @@ but does not provide that operation.
 <div class="rules-summary" aria-label="Built-in catalog summary">
 <div class="rules-stat"><strong>{rule_count}</strong><span>Bundled rules</span><small>{visible_count} visible · {helper_count} helpers</small></div>
 <div class="rules-stat"><strong>{default_confidence_count}</strong><span>Default (medium+)</span><small>{high_count} high · {medium_count} medium · {low_count} low</small></div>
-<div class="rules-stat"><strong>{validation_count}</strong><span>Live validation</span><small>Provider API or local checks</small></div>
+<div class="rules-stat"><strong>{validation_count}</strong><span>Validation</span><small>Provider API or local checks</small></div>
 <div class="rules-stat"><strong>{revocation_count}</strong><span>Direct revocation</span><small>Explicit CLI or SDK action</small></div>
 </div>
 
 !!! tip "Search"
-    Filter by rule ID, confidence, visibility (visible detectors vs. hidden helpers), live validation, or direct revocation support. Click any column header to sort.
+    Filter by rule ID, confidence, visibility (visible detectors vs. hidden helpers), validation, or direct revocation support. Click any column header to sort.
 
 <input type="text" class="rules-search" aria-label="Search detection rules" placeholder="Search by provider or rule ID (e.g. github, aws, stripe, fireworks)…" />
 <div class="rules-count"></div>
@@ -449,7 +449,7 @@ rules:
         assert!(page.contains("**4 rules**"));
         assert!(page.contains("**2 built-in rules**"));
         assert!(page.contains("**2 opt-in custom rules** in `./custom-rules/llm-providers`"));
-        assert!(page.contains("**2** include live validation\n(1 built-in, 1 custom)"));
+        assert!(page.contains("**2** include validation\n(1 built-in, 1 custom)"));
         assert!(page.contains("**1** support\ndirect revocation (0 built-in, 1 custom)"));
         assert!(page.contains("**3 visible detectors** (2 built-in, 1 custom)"));
         assert!(page.contains("**1 hidden component/helper rules** (0 built-in, 1\ncustom)"));

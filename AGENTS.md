@@ -140,9 +140,12 @@ Generally useful detectors and validation improvements must go upstream to Bette
 first-party inclusion must be rare and have a specific documented reason that requires shipping
 in Kingfisher itself; convenience or an unsubmitted upstream change is not sufficient. Record
 the exception, source/license provenance, tests, and retirement condition in
-`crates/kingfisher-rules/data/kingfisher-rules.md`. Temporary regression exceptions must be
-replaced when a compatible upstream detector is available. First-party rules use the same
-bundle generation, provenance, notices, and verification pipeline as imported rules.
+`crates/kingfisher-rules/data/kingfisher-rules.md`. When the pinned Betterleaks catalog adds a
+provider-specific detector for a first-party provider, ship only its Betterleaks rules even
+if they cover fewer formats or have less capable validation. Retire the first-party rules
+and their helpers, and document coverage and validation changes. Generic detectors do not
+replace focused first-party exceptions. First-party rules use the same bundle generation,
+provenance, notices, and verification pipeline as imported rules.
 
 Custom rules may use either the Kingfisher rule format (YAML) or Betterleaks TOML. Both are
 fully supported; choose the format that fits the required detection and validation capabilities.

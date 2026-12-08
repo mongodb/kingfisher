@@ -9,9 +9,9 @@ For in-process Python detection, validation and revocation, see the [Python SDK]
 For native JavaScript/TypeScript and VS Code embedding, see the [Node SDK](../reference/javascript-bindings.md).
 
 The prepared library releases are **kingfisher-core 3.0.0**,
-**kingfisher-rules 4.0.0**, and **kingfisher-scanner 5.0.0**.
+**kingfisher-rules 4.0.1**, and **kingfisher-scanner 5.0.1**.
 They require Rust **1.99** or newer and are versioned independently of the
-`kingfisher-bin` CLI, currently **2.21.0**. See [publishing](https://github.com/mongodb/kingfisher/blob/main/docs/PUBLISHING.md) and the
+`kingfisher-bin` CLI, currently **2.22.0**. See [publishing](https://github.com/mongodb/kingfisher/blob/main/docs/PUBLISHING.md) and the
 [dependency modernization migration](#dependency-modernization-migration).
 
 ## Crate Overview

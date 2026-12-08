@@ -3,10 +3,35 @@ rules:
   - name: Baseten API Key
     id: kingfisher.baseten-api-key
     confidence: high
-    pattern: '(?:\A|[^A-Za-z0-9_.-])(b10_[A-Za-z0-9]{8}\.[A-Za-z0-9]{32})(?:[^A-Za-z0-9_.-]|\z)'
+    pattern: '(?:\A|[^[:alnum:]_.-])(b10_[[:alnum:].]{41})(?:[^[:alnum:]_.-]|\z)'
+    # The candidate length is fixed; the split checks that the separator is unique and in place.
+    betterleaks_filter:
+      kind: variable_declarator
+      name: parts
+      value:
+        kind: call
+        callee: {kind: identifier, value: split}
+        arguments:
+          - {kind: member, node: {kind: identifier, value: finding}, property: {kind: string, value: secret}}
+          - {kind: string, value: '.'}
+      expr:
+        kind: binary
+        operator: '||'
+        left:
+          kind: binary
+          operator: '!='
+          left: {kind: builtin, name: len, arguments: [{kind: identifier, value: parts}]}
+          right: {kind: integer, value: 2}
+        right:
+          kind: binary
+          operator: '!='
+          left:
+            kind: builtin
+            name: len
+            arguments:
+              - {kind: member, node: {kind: identifier, value: parts}, property: {kind: integer, value: 0}}
+          right: {kind: integer, value: 12}
     min_entropy: 3.5
-    pattern_requirements:
-      min_digits: 2
     examples:
       - 'BASETEN_API_KEY="b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"'
       - 'Authorization: Bearer b10_rL68Jk5x.P4ZDdfv4BvNsQ9k8tW3wMc7e1UCgxTa6'
@@ -14,6 +39,8 @@ rules:
       - 'b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfF'
       - 'b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFqR'
       - 'b10_T9wp32Dc****'
+      - 'b10_T9wp32D.cK8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq'
+      - 'b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNf.q'
       - 'b10_aaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa12'
       - 'other_b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq'
     references:
@@ -32,7 +59,8 @@ rules:
       content:
         expression: >-
           let key = finding.secret;
-          key matches "^b10_[A-Za-z0-9]{8}[.][A-Za-z0-9]{32}$" ? (
+          let parts = split(key, ".", 3);
+          key matches "^b10_[[:alnum:].]{41}$" && len(parts) == 2 && len(parts[0]) == 12 ? (
             let r = http.get("https://api.baseten.co/v1/api_keys?created_by_me=true",
               {"Authorization": "Bearer " + key, "Accept": "application/json"});
             r.status == 200 && type(r.json?.keys) == "array" ? {"result": "valid"} :
@@ -45,10 +73,57 @@ rules:
     confidence: medium
     pattern: |
       (?xi)
-      \b baseten (?:.|[\n\r]){0,32}?
-      (?: secret | private | access | api | auth )? [._\x20-]? (?: key | token | secret )
+      \b (?:
+        baseten_(?:api_key|truss_auth_api_key|auth_token)
+        | baseten [\t\x20]{0,16} : [\t\x20]{0,16} \r?\n [\t\x20]{1,16} api_key
+      )
       ["'\x60]? \]? [\t\x20]{0,16} [:=] [\t\x20]{0,16} ["'\x60]?
-      (?-i:([A-Za-z0-9_-]{24,128})) (?: [\s"'\x60,;)\]}] | \z )
+      (?-i:([[:alnum:]_-]{24,128}|[[:alnum:]]{1,39}[.][[:alnum:]]{1,39}))
+      (?: [\s"'\x60,;)\]}] | \z )
+    betterleaks_filter:
+      kind: variable_declarator
+      name: key
+      value: {kind: member, node: {kind: identifier, value: finding}, property: {kind: string, value: secret}}
+      expr:
+        kind: binary
+        operator: '||'
+        left:
+          kind: binary
+          operator: startsWith
+          left: {kind: identifier, value: key}
+          right: {kind: string, value: b10_}
+        right:
+          kind: variable_declarator
+          name: parts
+          value:
+            kind: call
+            callee: {kind: identifier, value: split}
+            arguments: [{kind: identifier, value: key}, {kind: string, value: '.'}]
+          expr:
+            kind: binary
+            operator: '&&'
+            left:
+              kind: binary
+              operator: '=='
+              left: {kind: builtin, name: len, arguments: [{kind: identifier, value: parts}]}
+              right: {kind: integer, value: 2}
+            right:
+              kind: binary
+              operator: '||'
+              left:
+                kind: binary
+                operator: '!='
+                left: {kind: builtin, name: len, arguments: [{kind: identifier, value: key}]}
+                right: {kind: integer, value: 41}
+              right:
+                kind: binary
+                operator: '!='
+                left:
+                  kind: builtin
+                  name: len
+                  arguments:
+                    - {kind: member, node: {kind: identifier, value: parts}, property: {kind: integer, value: 0}}
+                right: {kind: integer, value: 8}
     min_entropy: 3.5
     pattern_requirements:
       min_digits: 2
@@ -60,14 +135,19 @@ rules:
         baseten:
           api_key: "Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"
       - 'baseten_auth_token = "Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"'
+      - 'BASETEN_API_KEY="T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"'
+      - 'os.environ["BASETEN_TRUSS_AUTH_API_KEY"] = "T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"'
     negative_examples:
       - 'BASETEN_API_KEY="b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"'
       - 'BASETEN_TRUSS_AUTH_API_KEY="b10_T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"'
       - 'BASETEN_API_KEY="replace-with-your-baseten-api-key"'
       - 'API_KEY="Ud0Rx22WbMQ9CKaVdxfYN8dH1mJ5k6cg"'
+      - 'BASETEN_API_KEY="T9wp32D.cK8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq"'
+      - 'baseten deploy output: T9wp32Dc.K8pV3maC2xWbgLXd1E6vG8Tkh4zQNfFq'
     references:
       - https://docs.baseten.co/organization/api-keys#api-key-format
       - https://docs.baseten.co/reference/management-api/api-keys/lists-the-users-api-keys
+      - https://www.baseten.co/resources/changelog/upcoming-change-to-baseten-api-key-format
       - https://docs.baseten.co/organization/api-keys#revoke-a-key
       - https://github.com/basetenlabs/truss/blob/61f35a46d2a434ad4ff824ae8263686c12de3513/LICENSE
       - https://github.com/basetenlabs/truss/blob/61f35a46d2a434ad4ff824ae8263686c12de3513/truss/remote/baseten/auth.py#L46-L49
@@ -81,7 +161,12 @@ rules:
       content:
         expression: >-
           let key = finding.secret;
-          key matches "^[A-Za-z0-9_-]{24,128}$" ? (
+          let parts = split(key, ".", 3);
+          let opaque = len(parts) == 1 && !(key startsWith "b10_") &&
+            key matches "^[[:alnum:]_-]{24,128}$";
+          let dotted = len(parts) == 2 && len(key) == 41 && len(parts[0]) == 8 &&
+            key matches "^[[:alnum:].]+$";
+          opaque || dotted ? (
             let r = http.get("https://api.baseten.co/v1/api_keys?created_by_me=true",
               {"Authorization": "Bearer " + key, "Accept": "application/json"});
             r.status == 200 && type(r.json?.keys) == "array" ? {"result": "valid"} :

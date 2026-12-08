@@ -1,8 +1,10 @@
-# Rule-selector aliases for the retired Kingfisher 1.x catalog and Veles IDs.
+# Rule-selector aliases for retired Kingfisher and Veles rules.
 #
-# Hand-curated. Keys are Kingfisher 1.x rule-ID families (the `<family>` in
-# `kingfisher.<family>.<n>`) or full retired Veles IDs. Each value lists the
-# current selectors that cover the same provider; Veles entries name one exact ID.
+# Unqualified keys are Kingfisher scan selector families (`kingfisher.<family>`
+# and `kingfisher.<family>.<n>`). Full IDs name one exact replacement that can
+# also be selected by direct commands.
+# E2B and Firecrawl stay scan-only: their replacements no longer require a
+# Cloud API URL input, so direct commands must explicitly select the replacement.
 #
 # Two jobs:
 #  1. `--rule kingfisher.<family>.<n>` and `rules.disabled` entries from 1.x configs
@@ -64,6 +66,7 @@ aliases:
   codecov: [betterleaks.codecov]
   cohere: [betterleaks.cohere]
   coinbase: [betterleaks.coinbase]
+  composio: [betterleaks.composio-api-key]
   configcat: [betterleaks.configcat]
   confluence: [betterleaks.atlassian-api-token]
   confluent: [betterleaks.confluent]
@@ -94,6 +97,8 @@ aliases:
   dropbox: [betterleaks.dropbox]
   duffel: [betterleaks.duffel]
   dynatrace: [betterleaks.dynatrace]
+  e2b: [betterleaks.e2b-api-key]
+  e2b-api-key: [betterleaks.e2b-api-key]
   easypost: [betterleaks.easypost]
   ebay: [betterleaks.ebay]
   elastic: [betterleaks.elastic]
@@ -106,6 +111,8 @@ aliases:
   figma: [betterleaks.figma]
   finicity: [betterleaks.finicity]
   finnhub: [betterleaks.finnhub]
+  firecrawl: [betterleaks.firecrawl-api-key]
+  firecrawl-api-key: [betterleaks.firecrawl-api-key]
   firebase: [betterleaks.gcp-api-key]
   flickr: [betterleaks.flickr]
   flutterwave: [betterleaks.flutterwave]
@@ -271,6 +278,7 @@ aliases:
   upcloud: [betterleaks.upcloud]
   upstage: [betterleaks.upstage]
   valtown: [betterleaks.val-town-api-token.1]
+  kingfisher.composio.project-api-key: [betterleaks.composio-api-key]
   veles.secrets/grokxaiapikey: [betterleaks.xai-api-key]
   veles.secrets/openrouter: [betterleaks.openrouter-api-key]
   veles.secrets/postmanapikey: [betterleaks.postman-api-token]

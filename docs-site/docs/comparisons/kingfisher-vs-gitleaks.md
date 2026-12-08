@@ -1,6 +1,6 @@
 ---
 title: "Kingfisher vs Gitleaks"
-description: "Explore Kingfisher's 620 built-in rules and compare published scan runtimes, live validation, access mapping, revocation, visual triage, and native SDKs with Gitleaks."
+description: "Explore Kingfisher's 607 built-in rules and compare published scan runtimes, credential validation, access mapping, revocation, visual triage, and native SDKs with Gitleaks."
 ---
 
 # Kingfisher vs Gitleaks
@@ -9,8 +9,8 @@ description: "Explore Kingfisher's 620 built-in rules and compare published scan
 
 **Choose Kingfisher for faster scans, more rules, and built-in credential response.**
 
-Kingfisher's [current catalog](../rules/builtin-rules.md) contains **620 built-in rules**
-(551 visible detectors and 69 hidden helpers), compared with **222 rules in Gitleaks v8.30.1**.
+Kingfisher's [current catalog](../rules/builtin-rules.md) contains **607 built-in rules**
+(540 visible detectors and 67 hidden helpers), compared with **222 rules in Gitleaks v8.30.1**.
 In the [nine-repository detection benchmark](../reference/comparison.md#runtime-comparison-seconds),
 Kingfisher v2.20.0 used **86% less scan time** than Gitleaks v8.30.1.
 
@@ -33,9 +33,9 @@ archives, and exclusions affect the work performed.
 
 ## Rule coverage
 
-The [current Kingfisher catalog](../rules/builtin-rules.md) includes **91 bundled first-party
+The [current Kingfisher catalog](../rules/builtin-rules.md) includes **78 bundled first-party
 AI and developer-infrastructure provider rules**. The default confidence threshold selects
-619 of the 620 built-ins. Across the full catalog, 352 rules support live validation and
+606 of the 607 built-ins. Across the full catalog, 346 rules include validation and
 47 support direct revocation.
 
 For the versions benchmarked, the [Kingfisher v2.20.0 catalog](https://github.com/mongodb/kingfisher/tree/v2.20.0/crates/kingfisher-rules/generated/rules)

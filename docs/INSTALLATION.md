@@ -473,7 +473,7 @@ Betterleaks or Veles sources.
 
 ## Compile from Source
 
-Source builds embed the prepared 620-rule catalog. Cargo dependencies and native build
+Source builds embed the prepared 607-rule catalog. Cargo dependencies and native build
 prerequisites must be available.
 The repository preserves license texts, source headers, and provenance under
 `crates/kingfisher-rules/generated/`; the source archive includes those files.

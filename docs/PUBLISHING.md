@@ -23,9 +23,9 @@ The manifests currently prepare these releases; a Git tag does not override Carg
 | Package | Version | Published targets |
 | ------- | ------- | ----------------- |
 | `kingfisher-core` | `3.0.0` | `kingfisher_core` library |
-| `kingfisher-rules` | `4.0.0` | `kingfisher_rules` library |
-| `kingfisher-scanner` | `5.0.0` | `kingfisher_scanner` library |
-| `kingfisher-bin` | `2.21.0` | `kingfisher` executable and library |
+| `kingfisher-rules` | `4.0.1` | `kingfisher_rules` library |
+| `kingfisher-scanner` | `5.0.1` | `kingfisher_scanner` library |
+| `kingfisher-bin` | `2.22.0` | `kingfisher` executable and library |
 
 The Python SDK (`kingfisher-secret-scanner`) is independently versioned at
 `1.7.1` in `crates/kingfisher-python/Cargo.toml`. Python modules share that version.

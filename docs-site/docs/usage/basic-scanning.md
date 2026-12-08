@@ -694,7 +694,7 @@ kingfisher scan ./repo --git-history none --modified-after 1775044800 --preview
 `--modified-after` applies only to local filesystem scans (and `--pre-commit-files`). It cannot
 be combined with Git history scanning (`--git-history full`), Git ref/diff options (`--staged`,
 `--since-commit`, `--since-hours`, `--branch`, `--branch-root`, `--branch-root-commit`), stdin
-(`-`), or remote sources. See [Scan only recently modified local files](advanced.md#scan-only-recently-modified-local-files)
+(`-`), or remote sources. See [Scan only recently modified local files](../usage/advanced.md#scan-only-recently-modified-local-files)
 for semantics and comparisons with `--since-hours`.
 
 ### Scan using a rule _family_ with one flag

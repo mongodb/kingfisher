@@ -528,8 +528,8 @@ calls are inert string passthroughs; rejection filters and association helpers r
 Five medium-confidence connection-string rules cover semicolon-delimited passwords and
 PostgreSQL, MySQL, MariaDB, and SQL Server JDBC formats. They load by default in the CLI,
 Rust's `get_builtin_rules(None)`, and Python's `Rules()`; validation and revocation are not
-attached. See [coverage and validation limits](RULES.md#connection-string-password-rules)
-and the [temporary upstream exception](../crates/kingfisher-rules/data/kingfisher-rules.md).
+attached. See the [first-party exception notes](../crates/kingfisher-rules/data/kingfisher-rules.md)
+for coverage and limitations.
 Select this family with:
 
 ```bash
@@ -537,7 +537,7 @@ kingfisher scan ./src --rule kingfisher.connection-string.password \
   --format toon --no-validate --no-update-check
 ```
 
-Kingfisher embeds 620 built-in rules from one prepared compressed bundle. Normal compilation
+Kingfisher embeds 607 built-in rules from one prepared compressed bundle. Normal compilation
 does not download rule sources. Exact upstream inputs, licenses, hashes, source revisions, and
 first-party rule provenance are recorded under `crates/kingfisher-rules/generated/`. Maintainers
 regenerate the bundle with `cargo run --locked -p kingfisher-rule-bundle`; `--refresh` fetches

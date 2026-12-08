@@ -95,7 +95,8 @@ This crate provides:
 - `RulesDatabase` compilation for scanning engines
 
 Normal builds embed `generated/builtin-rules.gz` without fetching rule sources or
-writing documentation. Betterleaks takes precedence when its catalog covers a Veles detector.
+writing documentation. Pinned Betterleaks detectors replace first-party rules for a provider
+even if the upstream coverage is narrower.
 The existing importers apply Kingfisher matching, filtering, validation, access-map, and
 revocation behavior to the upstream candidates.
 
@@ -104,12 +105,12 @@ load five medium-confidence, detection-only `kingfisher.connection-string.passwo
 by default. They restore connection-string and JDBC password coverage lost in 2.x. See the
 [exception rationale and coverage](data/kingfisher-rules.md).
 
-The complete bundled catalog contains 620 built-in rules (502 Betterleaks, 22 Veles, and 96
-first-party `kingfisher.*` rules — including the 5 connection-string password rules and 91 AI and
+The complete bundled catalog contains 607 built-in rules (502 Betterleaks, 22 Veles, and 83
+first-party `kingfisher.*` rules — including the 5 connection-string password rules and 78 AI and
 developer-infrastructure provider rules bundled by default). Betterleaks `generic-api-key` is bundled at
 static low confidence, with its rejection filters retained and confidence-only branch removed
 during import. Default minimum medium confidence excludes it before native compilation,
-selecting 619 built-ins. Opt in with `get_builtin_rules(Some(Confidence::Low))`, CLI
+selecting 606 built-ins. Opt in with `get_builtin_rules(Some(Confidence::Low))`, CLI
 `--confidence low`, Python `Rules(confidence="low")`, or Node
 `Rules.load({ confidence: 'low' })`. `generic-credential-uri` stays medium; `generic-password`
 and `generic-username` remain excluded from the catalog. Generic rules are not all low confidence.
@@ -230,7 +231,8 @@ cargo run --locked -p kingfisher-rule-bundle -- --check
 ```
 
 A Betterleaks release is preferred. The current bundle pins v2.0.0-rc.17 at
-`768c4b6a5c6fd9a85bff89435fa4750dd2d814fa`. 18 selected Veles rules are retained (four earlier Veles rules superseded by Betterleaks live validation were retired).
+`768c4b6a5c6fd9a85bff89435fa4750dd2d814fa`. The 18 selected Veles plugins yield 22 bundled rules,
+including four helpers. Four other Veles plugins were retired in favor of Betterleaks live validation.
 The exact `config/betterleaks.toml` SHA-256 is
 `abde07fa130370a889e5425aadaa986f08e4df26c51d096c8113a0016d648d77`.
 Its revision and expected digest live in `tools/rule-bundle/src/main.rs`;

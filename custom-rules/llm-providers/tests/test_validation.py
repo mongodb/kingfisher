@@ -22,6 +22,8 @@ KINGFISHER = os.environ.get(
 )
 OPAQUE_KEY = "zP9f7ChH2Aw3Q8Kx1vWk64StMdEu5BRc"
 UUID = "86bf47e2-8a6c-4538-b50a-5839deeda727"
+BASETEN_DOTTED_KEY = "AbcDef12." + OPAQUE_KEY
+COMPOSIO_KEY = "ak_Z0e9Wf7RqKsTj6UaMX2p"
 
 
 class ProbeHandler(BaseHTTPRequestHandler):
@@ -102,17 +104,22 @@ def built_in_rule(rule):
 
 
 class RuleDetectionTests(unittest.TestCase):
-    def assert_scan_findings(self, root, expected):
+    def scan_findings(self, root, *args):
         scan = subprocess.run(
-            [KINGFISHER, "scan", str(root), "--rules-path", str(PACK), "--load-builtins=false",
-             "--no-validate", "--no-dedup", "--redact", "--format", "jsonl", "--no-update-check"],
+            [KINGFISHER, "scan", str(root), *args, "--no-validate", "--no-dedup",
+             "--format", "jsonl", "--no-update-check"],
             capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(scan.returncode, 200, scan.stderr)
         rows = [json.loads(line) for line in scan.stdout.splitlines() if line.startswith("{")]
+        return [entry for entry in rows if "rule" in entry and "finding" in entry]
+
+    def assert_scan_findings(self, root, expected):
         findings = {
             (entry["rule"]["id"], Path(entry["finding"]["path"]).resolve())
-            for entry in rows if "rule" in entry and "finding" in entry
+            for entry in self.scan_findings(
+                root, "--rules-path", str(PACK), "--load-builtins=false", "--redact"
+            )
         }
         self.assertEqual(findings, expected)
 
@@ -127,9 +134,9 @@ class RuleDetectionTests(unittest.TestCase):
                 "rules", "list", "--rules-path", str(PACK), "--load-builtins=false",
             ])
         }
-        self.assertEqual(len(pack_ids), 91)
+        self.assertEqual(len(pack_ids), 78)
         self.assertEqual(pack_ids - builtin_ids, set())
-        self.assertEqual(len(builtin_ids), 620)
+        self.assertEqual(len(builtin_ids), 607)
         with tempfile.TemporaryDirectory() as directory:
             sample = Path(directory) / "sample.env"
             sample.write_text(
@@ -151,6 +158,60 @@ class RuleDetectionTests(unittest.TestCase):
             self.assertEqual(
                 found,
                 {"kingfisher.fireworks-ai-api-key", "kingfisher.browserbase-api-key"},
+            )
+
+    def test_retired_provider_selectors_report_only_betterleaks_findings(self):
+        samples = (
+            ("COMPOSIO_API_KEY", COMPOSIO_KEY, "composio-api-key"),
+            ("E2B_API_KEY", "e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5f9", "e2b-api-key"),
+            ("FIRECRAWL_API_KEY", "fc-" + UUID.replace("-", ""), "firecrawl-api-key"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            sample = Path(directory) / "providers.env"
+            sample.write_text(
+                "".join(f'{name}="{value}"\n' for name, value, _ in samples)
+                + f'COMPOSIO_USER_API_KEY="uak_{OPAQUE_KEY}"\n'
+                  'E2B_API_KEY="e2b_860f7bd1a9bbd86bd804c870671a2db1d1edefbdbfb24159a6e7bb19e70bdb3f"\n'
+                + f'FIRECRAWL_API_KEY="fc-{UUID}"\n',
+                encoding="utf-8",
+            )
+            rows = self.scan_findings(
+                sample, "--rule", "kingfisher.composio.project-api-key",
+                "--rule", "kingfisher.e2b-api-key", "--rule", "kingfisher.firecrawl-api-key",
+            )
+            self.assertCountEqual(
+                [(row["rule"]["id"], row["finding"]["snippet"], row["finding"]["column_start"])
+                 for row in rows],
+                [(f"betterleaks.{rule}", value, len(name) + 2) for name, value, rule in samples],
+            )
+
+    def test_baseten_reports_full_prefixed_and_contextual_legacy_keys(self):
+        dotted = BASETEN_DOTTED_KEY
+        prefixed = "b10_" + dotted
+        with tempfile.TemporaryDirectory() as directory:
+            sample = Path(directory) / "baseten.env"
+            sample.write_text(
+                f"Authorization: Bearer {prefixed}\n"
+                f'BASETEN_API_KEY="{prefixed}"\n'
+                f'os.environ["BASETEN_TRUSS_AUTH_API_KEY"] = "{dotted}"\n'
+                f'BASETEN_API_KEY="{OPAQUE_KEY}"\n'
+                f'AUTH_TOKEN="{dotted}"\n'
+                f'BASETEN_API_KEY="AbcDef1.2{OPAQUE_KEY}"\n'
+                f'BASETEN_API_KEY="b10_AbcDef12.{OPAQUE_KEY[:-1]}."\n',
+                encoding="utf-8",
+            )
+            rows = self.scan_findings(
+                sample, "--rules-path", str(PACK / "baseten.yml"), "--load-builtins=false",
+            )
+            self.assertCountEqual(
+                [(row["rule"]["id"], row["finding"]["snippet"], row["finding"]["line"])
+                 for row in rows],
+                [
+                    ("kingfisher.baseten-api-key", prefixed, 1),
+                    ("kingfisher.baseten-api-key", prefixed, 2),
+                    ("kingfisher.baseten-legacy-api-key", dotted, 3),
+                    ("kingfisher.baseten-legacy-api-key", OPAQUE_KEY, 4),
+                ],
             )
 
     def test_generic_cli_fields_require_provider_config_paths(self):
@@ -263,19 +324,6 @@ class RuleDetectionTests(unittest.TestCase):
                 ),
             ),
             (
-                "e2b.yml",
-                "kingfisher.e2b-api-key",
-                (
-                    'E2B_API_KEY="e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5f9"',
-                    'E2B_API_KEY="e2b_860f7bd1a9bbd86bd804c870671a2db1d1edefbdbfb24159a6e7bb19e70bdb3f"',
-                ),
-                (
-                    'E2B_API_KEY="e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5f9860f7bd1"',
-                    'E2B_API_KEY="e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5fz"',
-                    'prefix-e2b_d59a44bd682cf0b73f48a6a7590d3eaf81cbd5f9',
-                ),
-            ),
-            (
                 "browser-use.yml",
                 "kingfisher.browser-use.api-key",
                 (
@@ -306,17 +354,6 @@ class RuleDetectionTests(unittest.TestCase):
                 ),
                 (
                     'BASETEN_API_KEY="b10_aaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa12"',
-                ),
-            ),
-            (
-                "infisical.yml",
-                "kingfisher.infisical-service-token",
-                (
-                    f'INFISICAL_TOKEN="st.{UUID}.5fe7239082bd46c17e4d8a95f21b3607"',
-                ),
-                (
-                    f'prefix-st.{UUID}.5fe7239082bd46c17e4d8a95f21b3607',
-                    f'foo.st.{UUID}.5fe7239082bd46c17e4d8a95f21b3607',
                 ),
             ),
             (
@@ -639,28 +676,44 @@ class RuleValidationTests(unittest.TestCase):
         )
 
     def test_baseten_read_check(self):
-        baseten = "b10_AbcDef12." + OPAQUE_KEY
-        self.assert_probe(
-            "kingfisher.baseten-api-key", (PACK / "baseten.yml").read_text(),
-            "https://api.baseten.co", "GET", "/v1/api_keys?created_by_me=true",
-            "Authorization", "Bearer " + baseten, baseten, {"keys": []},
-        )
-
-    def test_composio_uses_documented_http_status_and_response_shape(self):
-        source = (PACK / "composio.yml").read_text(encoding="utf-8")
-        cases = (
-            ("project", "/api/v3.1/tools?limit=1", "x-api-key", "ak_" + OPAQUE_KEY, "items"),
-            ("organization", "/api/v3.1/org/owner/project/list?limit=1", "x-org-api-key",
-             OPAQUE_KEY, "data"),
-        )
-        for family, path, header, key, field in cases:
+        source = (PACK / "baseten.yml").read_text(encoding="utf-8")
+        origin = "https://api.baseten.co"
+        modern, legacy = "kingfisher.baseten-api-key", "kingfisher.baseten-legacy-api-key"
+        prefixed = "b10_" + BASETEN_DOTTED_KEY
+        for rule, key in ((modern, prefixed), (legacy, BASETEN_DOTTED_KEY), (legacy, OPAQUE_KEY)):
             self.assert_probe(
-                f"kingfisher.composio.{family}-api-key", source,
-                "https://backend.composio.dev", "GET", path, header, key, key,
-                {field: [], "total_items": 0},
-                (401, {"error": {"status": 401, "message": "Unauthorized"}}),
-                inconclusive=(401, {"message": "Authentication gateway returned 401"}),
+                rule, source, origin, "GET", "/v1/api_keys?created_by_me=true",
+                "Authorization", "Bearer " + key, key, {"keys": []},
+                (401, {"code": "UNAUTHENTICATED"}), inconclusive=(401, {"message": "Gateway error"}),
             )
+        with tempfile.TemporaryDirectory() as directory, loopback() as (server, local):
+            fixture = Path(directory) / "baseten.yml"
+            fixture.write_text(user_rule(source, origin, local), encoding="utf-8")
+            server.response_status, server.response_body = 200, {"keys": []}
+            for rule, key in (
+                (modern, BASETEN_DOTTED_KEY),
+                (modern, f"b10_AbcDef12.{OPAQUE_KEY[:-1]}."),
+                (legacy, prefixed),
+                (legacy, f"AbcDef1.2{OPAQUE_KEY}"),
+            ):
+                result = validate_file(fixture, rule, key)
+                self.assertEqual(result["validation_outcome"], "skipped")
+            self.assertEqual(server.requests, [])
+
+    def test_composio_project_alias_selects_imported_validator(self):
+        rule = built_in_rule("betterleaks.composio-api-key")
+        with tempfile.TemporaryDirectory() as directory, loopback() as (server, local):
+            fixture = Path(directory) / "composio.yml"
+            source = json.dumps({"rules": [rule]})
+            fixture.write_text(user_rule(source, "https://backend.composio.dev", local), encoding="utf-8")
+            server.response_status, server.response_body = 200, {"items": []}
+            result = validate_file(fixture, "kingfisher.composio.project-api-key", COMPOSIO_KEY)
+            self.assertEqual(result["rule_id"], rule["id"])
+            self.assertEqual(result["validation_outcome"], "verified_active")
+            [(method, path, headers, _)] = server.requests
+            self.assertEqual((method, path), ("GET", "/api/v3.1/toolkits/categories"))
+            self.assertEqual({name.lower(): value for name, value in headers.items()}["x-api-key"],
+                             COMPOSIO_KEY)
 
     def test_nango_cloud_opt_in(self):
         rule = "kingfisher.nango-environment-api-key"

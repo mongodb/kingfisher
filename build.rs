@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    env, fs,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -11,6 +11,7 @@ mod build_support;
 const BUNDLE_MAGIC: &[u8] = b"KFVIEW\x01";
 
 fn main() {
+    build_mimalloc();
     println!("cargo:rustc-env=KINGFISHER_BUILD_TARGET={}", std::env::var("TARGET").unwrap());
     if build_support::pack_relative_relocations(
         &std::env::var("TARGET").unwrap(),
@@ -32,6 +33,65 @@ fn main() {
         .join("viewer-assets.gz");
     write_viewer_bundle(viewer_dir, &output)
         .expect("failed to create embedded viewer asset bundle");
+}
+
+fn build_mimalloc() {
+    let os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo must set the target OS");
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let profile = env::var("PROFILE").expect("Cargo must set the build profile");
+    let debug_info = env::var("DEBUG").ok();
+    let Some(config) = build_support::mimalloc_build_config(
+        &os,
+        &target_env,
+        &profile,
+        debug_info.as_deref(),
+        env::var_os("CARGO_FEATURE_USE_JEMALLOC").is_some(),
+        env::var_os("CARGO_FEATURE_SYSTEM_ALLOC").is_some(),
+    ) else {
+        return;
+    };
+
+    let source = mimalloc_rich_src_v3::vendored_source_root();
+    println!("cargo:rerun-if-changed={}", source.display());
+    let mut build = cc::Build::new();
+    build
+        .include(source.join("include"))
+        .file(source.join("src/static.c"))
+        .define("MI_DEBUG", "0")
+        .define("MI_NO_CXX_NEW_HANDLER", "1");
+    if config.release_defines {
+        build.define("MI_BUILD_RELEASE", None).define("NDEBUG", None);
+    }
+
+    match config.mode {
+        build_support::MimallocTargetMode::MsvcCpp => {
+            // MSVC and clang-cl need the C++ atomics path even for static.c.
+            build.cpp(true).std("c++17").flag("/TP").flag("/Zc:__cplusplus");
+        }
+        build_support::MimallocTargetMode::LinuxMusl => {
+            build.define("MI_LIBC_MUSL", "1").flag("-ftls-model=local-dynamic");
+        }
+        build_support::MimallocTargetMode::LinuxOther => {
+            build.flag("-ftls-model=initial-exec");
+        }
+        build_support::MimallocTargetMode::WindowsMinGw => {
+            // Match upstream mimalloc CMakeLists.txt (issue #976): Vista+ SRWLOCK/FLS headers.
+            build.define("_WIN32_WINNT", "0x0600");
+        }
+        build_support::MimallocTargetMode::WindowsOther => {}
+    }
+    // Only Rust allocations use mimalloc. Do not enable MI_MALLOC_OVERRIDE.
+    build.compile("kingfisher_mimalloc");
+
+    if os == "windows" {
+        for lib in ["psapi", "shell32", "user32", "advapi32", "bcrypt"] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    } else if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm") {
+        println!("cargo:rerun-if-env-changed=DEP_ATOMIC");
+        let atomic = env::var("DEP_ATOMIC").unwrap_or_else(|_| "atomic".into());
+        println!("cargo:rustc-link-lib={atomic}");
+    }
 }
 
 fn emit_rerun_for_tree(path: &Path) {
