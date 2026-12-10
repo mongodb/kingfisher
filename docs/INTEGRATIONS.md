@@ -1205,6 +1205,8 @@ Add `--include-versions` to also scan the earlier versions of each matching page
 
 A CQL query only returns current pages. Add `--status archived`, `--status trashed` and/or `--status draft` (repeatable) to also scan pages and blog posts in those states; drafts are unpublished content. They are listed through the content listing API (`/rest/api/content`) instead of searched, so `--cql` becomes optional, and `--space KEY` (repeatable) limits the listing to the chosen spaces; without it every space on the site is listed. `--max-results` applies to the CQL results and to the status listing separately. Reading archived or trashed pages requires the matching permission on the space.
 
+A search that returns attachments (`--cql "type = attachment and space = DOCS"`) normally scans only their metadata. Add `--include-attachments` to also download each attachment and scan its content, including archives, Office documents and PDFs that Kingfisher unpacks. Files larger than `--max-file-size` are skipped. On Confluence Cloud the download is redirected to Atlassian's media service; the redirect is followed without sending your credentials to it. To scan the comments of a space, search for them with `type = comment`; no extra option is needed.
+
 ```bash
 KF_CONFLUENCE_USER="user@example.com" KF_CONFLUENCE_TOKEN="token" \
   kingfisher scan confluence --url https://example.atlassian.net \

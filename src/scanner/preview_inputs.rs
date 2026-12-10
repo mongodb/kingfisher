@@ -156,6 +156,7 @@ fn write_artifact_sources(out: &mut impl Write, args: &ScanArgs) -> io::Result<(
         write_search(out, "Confluence", url, "CQL", max_results)?;
         write_field(out, "Include versions", yes_no(input.confluence_options.include_versions))?;
         let options = &input.confluence_options;
+        write_field(out, "Include attachments", yes_no(options.include_attachments))?;
         if !options.statuses.is_empty() {
             let statuses: Vec<_> = options.statuses.iter().map(|s| s.as_param()).collect();
             write_field(out, "Include statuses", statuses.join(", "))?;

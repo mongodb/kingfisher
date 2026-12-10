@@ -2,13 +2,21 @@ use anyhow::{Context, Result, bail};
 use futures::{StreamExt, stream};
 use reqwest::{Client, header};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::PathBuf, time::Duration};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::io::AsyncWriteExt;
+use tracing::warn;
 use url::Url;
 
 /// Number of results requested per page; Confluence caps this at 100.
 const CONFLUENCE_PAGE_SIZE: usize = 100;
-/// Pages whose version history is fetched at the same time.
+/// Pages whose version history, or attachments, are fetched at the same time.
 const VERSION_FETCH_CONCURRENCY: usize = 4;
+/// Redirects followed to reach an attachment; Cloud answers with one to its media service.
+const MAX_ATTACHMENT_REDIRECTS: usize = 3;
 // Permission filtering can hide individual pages, but an endless stream of fresh empty
 // cursors is not progress, even when the caller requests unlimited results.
 const MAX_CONSECUTIVE_EMPTY_PAGES: usize = 10;
@@ -22,6 +30,10 @@ pub struct ConfluenceFetchOptions {
     pub statuses: Vec<ConfluenceContentStatus>,
     /// Space keys to list for `statuses`; every space when empty.
     pub spaces: Vec<String>,
+    /// Download the file of each attachment the search returns, so its content is scanned.
+    pub include_attachments: bool,
+    /// Attachments larger than this many bytes are skipped.
+    pub max_attachment_bytes: Option<u64>,
 }
 
 /// Page states that a CQL search does not return.
@@ -51,9 +63,18 @@ pub struct ConfluencePage {
     pub body: Option<ConfluenceBody>,
     #[serde(rename = "_links")]
     pub links: ConfluenceLinks,
-    // Read to choose the versions endpoint, but not written, so exported pages keep their shape.
+    // Read to choose the versions endpoint and to find attachments, but not written, so
+    // exported pages keep their shape.
     #[serde(rename = "type", default, skip_serializing)]
     pub content_type: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub extensions: Option<ConfluenceExtensions>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConfluenceExtensions {
+    #[serde(rename = "fileSize", default)]
+    pub file_size: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -71,6 +92,8 @@ pub struct ConfluenceStorage {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ConfluenceLinks {
     pub webui: String,
+    #[serde(default, skip_serializing)]
+    pub download: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -212,21 +235,26 @@ fn build_client(ignore_certs: bool) -> Result<Client> {
     builder.build().context("Failed to build HTTP client")
 }
 
-/// GET with the bounded 429 retry; any other non-success status is an error.
-async fn confluence_get(
+/// Sends a GET with the bounded 429 retry. Credentials go out only when `auth` is given.
+async fn send_with_retry(
     client: &Client,
-    auth: &ConfluenceAuth,
+    auth: Option<&ConfluenceAuth>,
     url: Url,
 ) -> Result<reqwest::Response> {
     let mut attempt = 0;
-    let resp = loop {
-        let response = auth
-            .apply(client.get(url.clone()))
+    loop {
+        let request = client.get(url.clone());
+        let request = match auth {
+            Some(auth) => auth.apply(request),
+            None => request,
+        };
+        let response = request
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("Failed to send Confluence request")?;
         if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || attempt == 3 {
-            break response;
+            return Ok(response);
         }
         let delay = response
             .headers()
@@ -237,7 +265,16 @@ async fn confluence_get(
             .unwrap_or_else(|| Duration::from_millis(250 * (1 << attempt)));
         tokio::time::sleep(delay).await;
         attempt += 1;
-    };
+    }
+}
+
+/// GET with the bounded 429 retry; any other non-success status is an error.
+async fn confluence_get(
+    client: &Client,
+    auth: &ConfluenceAuth,
+    url: Url,
+) -> Result<reqwest::Response> {
+    let resp = send_with_retry(client, Some(auth), url).await?;
 
     let status = resp.status();
     if status.is_success() {
@@ -512,6 +549,155 @@ fn sanitize_filename_component(value: &str) -> String {
     if trimmed.is_empty() { "page".to_string() } else { trimmed.to_string() }
 }
 
+/// An attachment found by the search, with the file still to download.
+struct AttachmentTarget {
+    index: usize,
+    id: String,
+    title: String,
+    url: Url,
+    size: Option<u64>,
+    /// Where the attachment is shown in the Confluence UI.
+    link: String,
+}
+
+/// Longest attachment title kept in a file name; long ones keep their start and their end.
+const MAX_ATTACHMENT_TITLE_CHARS: usize = 80;
+
+fn attachment_file_name(index: usize, id: &str, title: &str) -> String {
+    // Zero-width and text-direction marks can disguise a file's real name.
+    let title: String = title
+        .chars()
+        .map(|ch| match ch {
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}' => '_',
+            c => c,
+        })
+        .collect();
+    let title = sanitize_filename_component(&title);
+    let title = if title.chars().count() > MAX_ATTACHMENT_TITLE_CHARS {
+        let head: String = title.chars().take(64).collect();
+        let tail: Vec<char> = title.chars().rev().take(15).collect();
+        format!("{head}_{}", tail.into_iter().rev().collect::<String>())
+    } else {
+        title
+    };
+    format!("{index}-{}-{title}", sanitize_filename_component(id))
+}
+
+/// Downloads one attachment to `dest`. Returns false, leaving no file, when it exceeds `limit`.
+async fn download_attachment(
+    client: &Client,
+    auth: &ConfluenceAuth,
+    url: Url,
+    dest: &Path,
+    limit: Option<u64>,
+) -> Result<bool> {
+    let origin = url.origin();
+    let https_only = url.scheme() == "https";
+    let mut url = url;
+    let mut redirects = 0;
+    let response = loop {
+        // Cloud redirects to a pre-signed media URL; credentials stay with Confluence.
+        let credentials = (url.origin() == origin).then_some(auth);
+        let response = send_with_retry(client, credentials, url.clone()).await?;
+        if !response.status().is_redirection() {
+            break response;
+        }
+        anyhow::ensure!(
+            redirects < MAX_ATTACHMENT_REDIRECTS,
+            "Confluence attachment download redirected too many times"
+        );
+        redirects += 1;
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .context("Confluence attachment redirect has no Location")?;
+        url = url.join(location).context("Confluence attachment redirect is not a valid URL")?;
+        anyhow::ensure!(
+            url.scheme() == "https" || (url.scheme() == "http" && !https_only),
+            "Confluence attachment redirect does not use HTTPS"
+        );
+    };
+    let status = response.status();
+    anyhow::ensure!(
+        status.is_success(),
+        "Confluence attachment download failed with status {status}"
+    );
+    if let (Some(limit), Some(length)) = (limit, response.content_length())
+        && length > limit
+    {
+        return Ok(false);
+    }
+
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .with_context(|| format!("Failed to create {}", dest.display()))?;
+    let mut body = response.bytes_stream();
+    let mut written = 0u64;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk
+            .map_err(reqwest::Error::without_url)
+            .context("Failed while downloading a Confluence attachment")?;
+        written = written.saturating_add(chunk.len() as u64);
+        if limit.is_some_and(|limit| written > limit) {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Ok(false);
+        }
+        file.write_all(&chunk)
+            .await
+            .with_context(|| format!("Failed to write {}", dest.display()))?;
+    }
+    file.flush().await.with_context(|| format!("Failed to write {}", dest.display()))?;
+    Ok(true)
+}
+
+/// Downloads the attachments next to the exported pages, a few at a time.
+async fn download_attachments(
+    targets: Vec<AttachmentTarget>,
+    client: &Client,
+    auth: &ConfluenceAuth,
+    output_dir: &Path,
+    limit: Option<u64>,
+    paths: &mut Vec<(PathBuf, String)>,
+) -> Result<()> {
+    let mut downloads = stream::iter(targets)
+        .map(|target| async move {
+            let AttachmentTarget { index, id, title, url, size, link } = target;
+            if let (Some(limit), Some(size)) = (limit, size)
+                && size > limit
+            {
+                warn!(
+                    "Skipping Confluence attachment {id}: {size} bytes exceeds the max file size \
+                     limit of {limit} bytes"
+                );
+                return anyhow::Ok(None);
+            }
+            let dest = output_dir.join(attachment_file_name(index, &id, &title));
+            let saved = download_attachment(client, auth, url, &dest, limit)
+                .await
+                .with_context(|| format!("Failed to download Confluence attachment {id}"))?;
+            if !saved {
+                warn!(
+                    "Skipping Confluence attachment {id}: its download exceeds the max file size \
+                     limit"
+                );
+                return Ok(None);
+            }
+            Ok(Some((dest, link)))
+        })
+        .buffered(VERSION_FETCH_CONCURRENCY);
+    while let Some(result) = downloads.next().await {
+        if let Some(entry) = result? {
+            paths.push(entry);
+        }
+    }
+    Ok(())
+}
+
 pub async fn download_pages_to_dir(
     confluence_url: Url,
     cql: Option<&str>,
@@ -539,6 +725,7 @@ pub async fn download_pages_to_dir(
     }
     let mut paths = Vec::new();
     let mut version_targets = Vec::new();
+    let mut attachment_targets = Vec::new();
     // `webui` is relative to the same context path as the API.
     let site_url = normalize_confluence_base(&confluence_url);
     let web_base = site_url.as_str().trim_end_matches('/').to_string();
@@ -547,6 +734,29 @@ pub async fn download_pages_to_dir(
             output_dir.join(format!("{index}-{}.json", sanitize_filename_component(&page.id)));
         tokio::fs::write(&file, serde_json::to_vec(&page)?).await?;
         let link = format!("{}{}", web_base, page.links.webui);
+        if options.include_attachments && page.content_type.as_deref() == Some("attachment") {
+            // Only a path on the Confluence site is followed, never a link to another host.
+            let url = page
+                .links
+                .download
+                .as_deref()
+                .filter(|download| download.starts_with('/') && !download.starts_with("//"))
+                .and_then(|download| Url::parse(&format!("{web_base}{download}")).ok());
+            match url {
+                Some(url) => attachment_targets.push(AttachmentTarget {
+                    index,
+                    id: page.id.clone(),
+                    title: page.title.clone(),
+                    url,
+                    size: page.extensions.as_ref().and_then(|ext| ext.file_size),
+                    link: link.clone(),
+                }),
+                None => tracing::debug!(
+                    attachment = page.id.as_str(),
+                    "Confluence attachment has no usable download link"
+                ),
+            }
+        }
         paths.push((file, link));
         if options.include_versions {
             match page.content_type.as_deref() {
@@ -558,35 +768,47 @@ pub async fn download_pages_to_dir(
         }
     }
 
-    if !version_targets.is_empty() {
+    if !version_targets.is_empty() || !attachment_targets.is_empty() {
         let auth = ConfluenceAuth::from_env()?;
         let client = build_client(ignore_certs)?;
-        let (client, auth, site_url) = (&client, &auth, &site_url);
-        // `buffered` keeps the output order stable while the requests overlap.
-        let mut fetches = stream::iter(version_targets)
-            .map(|(index, collection, id)| async move {
-                let versions = fetch_page_versions(client, auth, site_url, collection, &id).await?;
-                anyhow::Ok((index, id, versions))
-            })
-            .buffered(VERSION_FETCH_CONCURRENCY);
-        while let Some(fetched) = fetches.next().await {
-            let (index, id, versions) = fetched?;
-            for version in versions {
-                let file = output_dir.join(format!(
-                    "{index}-{}.v{}.json",
-                    sanitize_filename_component(&id),
-                    version.version
-                ));
-                tokio::fs::write(&file, serde_json::to_vec(&version)?).await?;
-                let page_id =
-                    url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>();
-                let link = format!(
-                    "{web_base}/pages/viewpage.action?pageId={page_id}&pageVersion={}",
-                    version.version
-                );
-                paths.push((file, link));
+        if !version_targets.is_empty() {
+            let (client, auth, site_url) = (&client, &auth, &site_url);
+            // `buffered` keeps the output order stable while the requests overlap.
+            let mut fetches = stream::iter(version_targets)
+                .map(|(index, collection, id)| async move {
+                    let versions =
+                        fetch_page_versions(client, auth, site_url, collection, &id).await?;
+                    anyhow::Ok((index, id, versions))
+                })
+                .buffered(VERSION_FETCH_CONCURRENCY);
+            while let Some(fetched) = fetches.next().await {
+                let (index, id, versions) = fetched?;
+                for version in versions {
+                    let file = output_dir.join(format!(
+                        "{index}-{}.v{}.json",
+                        sanitize_filename_component(&id),
+                        version.version
+                    ));
+                    tokio::fs::write(&file, serde_json::to_vec(&version)?).await?;
+                    let page_id =
+                        url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>();
+                    let link = format!(
+                        "{web_base}/pages/viewpage.action?pageId={page_id}&pageVersion={}",
+                        version.version
+                    );
+                    paths.push((file, link));
+                }
             }
         }
+        download_attachments(
+            attachment_targets,
+            &client,
+            &auth,
+            output_dir,
+            options.max_attachment_bytes,
+            &mut paths,
+        )
+        .await?;
     }
     Ok(paths)
 }
@@ -1601,5 +1823,208 @@ mod tests {
         assert!(next.query_pairs().any(|(k, v)| k == "start" && v == "100"));
 
         assert!(super::list_next_url(&first, "/rest/api/content?type=page").is_none());
+    }
+
+    const DOWNLOAD: &str = "/rest/api/content/1/child/attachment/att9/download";
+
+    async fn mount_attachment_search(server: &MockServer, download: &str, size: Option<u64>) {
+        let mut attachment = json!({
+            "id": "att9",
+            "type": "attachment",
+            "title": "report.pdf",
+            "_links": {"webui": "/pages/viewpageattachments.action?pageId=1", "download": download}
+        });
+        if let Some(size) = size {
+            attachment["extensions"] = json!({"fileSize": size, "mediaType": "application/pdf"});
+        }
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/search"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"results": [attachment], "_links": {}})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    async fn download_attachments_with(
+        base: &str,
+        dir: &std::path::Path,
+        include_attachments: bool,
+        max_attachment_bytes: Option<u64>,
+    ) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
+        with_confluence_token(super::download_pages_to_dir(
+            Url::parse(base).unwrap(),
+            Some("type=attachment"),
+            5,
+            false,
+            &dir.to_path_buf(),
+            super::ConfluenceFetchOptions {
+                include_attachments,
+                max_attachment_bytes,
+                ..Default::default()
+            },
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn attachments_are_not_downloaded_unless_enabled() {
+        let server = MockServer::start().await;
+        mount_attachment_search(&server, DOWNLOAD, Some(9)).await;
+        Mock::given(method("GET"))
+            .and(path(DOWNLOAD))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_attachments_with(&server.uri(), dir.path(), false, None).await.unwrap();
+
+        assert_eq!(paths.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn attachments_follow_the_media_redirect_without_sending_credentials() {
+        let media = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/media/file"))
+            .respond_with(|request: &wiremock::Request| {
+                if request.headers.contains_key("authorization") {
+                    return ResponseTemplate::new(400);
+                }
+                ResponseTemplate::new(200).set_body_bytes(b"pdf-bytes".to_vec())
+            })
+            .expect(1)
+            .mount(&media)
+            .await;
+        let server = MockServer::start().await;
+        mount_attachment_search(&server, DOWNLOAD, Some(9)).await;
+        let location = format!("{}/media/file", media.uri());
+        Mock::given(method("GET"))
+            .and(path(DOWNLOAD))
+            .respond_with(move |request: &wiremock::Request| {
+                let bearer = request.headers.get("authorization").and_then(|v| v.to_str().ok());
+                if bearer != Some("Bearer test-token") {
+                    return ResponseTemplate::new(401);
+                }
+                ResponseTemplate::new(302).insert_header("location", location.as_str())
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_attachments_with(&server.uri(), dir.path(), true, None).await.unwrap();
+
+        assert_eq!(paths.len(), 2);
+        assert!(paths[1].0.ends_with("0-att9-report.pdf"));
+        assert_eq!(std::fs::read(&paths[1].0).unwrap(), b"pdf-bytes");
+        assert_eq!(
+            paths[1].1,
+            format!("{}/pages/viewpageattachments.action?pageId=1", server.uri())
+        );
+    }
+
+    #[tokio::test]
+    async fn attachments_over_the_size_limit_are_skipped_without_a_request() {
+        let server = MockServer::start().await;
+        mount_attachment_search(&server, DOWNLOAD, Some(10)).await;
+        Mock::given(method("GET"))
+            .and(path(DOWNLOAD))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_attachments_with(&server.uri(), dir.path(), true, Some(5)).await.unwrap();
+
+        assert_eq!(paths.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn attachments_larger_than_announced_leave_no_file() {
+        let server = MockServer::start().await;
+        mount_attachment_search(&server, DOWNLOAD, None).await;
+        Mock::given(method("GET"))
+            .and(path(DOWNLOAD))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 10]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_attachments_with(&server.uri(), dir.path(), true, Some(5)).await.unwrap();
+
+        assert_eq!(paths.len(), 1);
+        assert!(!dir.path().join("0-att9-report.pdf").exists());
+    }
+
+    #[tokio::test]
+    async fn attachment_links_to_other_hosts_are_not_followed() {
+        for download in ["https://evil.example/x", "//evil.example/x", "no-leading-slash"] {
+            let server = MockServer::start().await;
+            mount_attachment_search(&server, download, Some(1)).await;
+            let dir = tempfile::tempdir().unwrap();
+
+            let paths =
+                download_attachments_with(&server.uri(), dir.path(), true, None).await.unwrap();
+
+            assert_eq!(paths.len(), 1, "{download}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_attachment_download_names_the_attachment() {
+        let server = MockServer::start().await;
+        mount_attachment_search(&server, DOWNLOAD, None).await;
+        Mock::given(method("GET"))
+            .and(path(DOWNLOAD))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let error =
+            download_attachments_with(&server.uri(), dir.path(), true, None).await.unwrap_err();
+
+        assert!(error.to_string().contains("att9"));
+    }
+
+    #[tokio::test]
+    async fn attachment_redirect_loops_are_bounded() {
+        let server = MockServer::start().await;
+        mount_attachment_search(&server, DOWNLOAD, None).await;
+        let location = format!("{}{DOWNLOAD}", server.uri());
+        Mock::given(method("GET"))
+            .and(path(DOWNLOAD))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", location.as_str()))
+            .expect(super::MAX_ATTACHMENT_REDIRECTS as u64 + 1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let error =
+            download_attachments_with(&server.uri(), dir.path(), true, None).await.unwrap_err();
+
+        assert!(format!("{error:#}").contains("redirected too many times"));
+    }
+
+    #[test]
+    fn long_attachment_titles_keep_their_extension() {
+        let title = format!("{}.pdf", "a".repeat(300));
+
+        let name = super::attachment_file_name(3, "att9", &title);
+
+        assert!(name.starts_with("3-att9-"));
+        assert!(name.ends_with(".pdf"));
+        assert!(name.len() < 160);
+        assert_eq!(super::attachment_file_name(0, "att9", "../x"), "0-att9-_x");
+        assert_eq!(super::attachment_file_name(0, "att9", "a\u{202e}b.txt"), "0-att9-a_b.txt");
     }
 }

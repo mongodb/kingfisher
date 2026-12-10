@@ -983,6 +983,8 @@ impl ScanCommandArgs {
                             include_versions: args.include_versions,
                             statuses: args.status,
                             spaces: args.spaces,
+                            include_attachments: args.include_attachments,
+                            ..Default::default()
                         };
                     scan_args.input_specifier_args.max_results =
                         if args.all { UNLIMITED_RESULTS } else { args.max_results };
@@ -1537,6 +1539,11 @@ pub struct ConfluenceScanArgs {
     /// Restrict --status to this space key (repeatable); every space when omitted
     #[arg(long = "space", requires = "status")]
     pub spaces: Vec<String>,
+
+    /// Download the file of each attachment the query returns (for example `type = attachment`)
+    /// and scan its content, up to --max-file-size
+    #[arg(long = "include-attachments", default_value_t = false)]
+    pub include_attachments: bool,
 }
 
 #[derive(Args, Debug, Clone)]

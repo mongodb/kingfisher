@@ -134,8 +134,28 @@ fn confluence_extras_are_off_by_default() -> anyhow::Result<()> {
 
     let options = scan_args.input_specifier_args.confluence_options;
     assert!(!options.include_versions);
+    assert!(!options.include_attachments);
     assert!(options.statuses.is_empty());
     assert!(options.spaces.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn confluence_include_attachments_enables_the_download() -> anyhow::Result<()> {
+    let scan_args = scan_args_from(&[
+        "kingfisher",
+        "scan",
+        "confluence",
+        "--url",
+        CONFLUENCE_URL,
+        "--cql",
+        "type = attachment",
+        "--include-attachments",
+        "--no-update-check",
+    ])?;
+
+    assert!(scan_args.input_specifier_args.confluence_options.include_attachments);
 
     Ok(())
 }

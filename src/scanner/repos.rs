@@ -1246,7 +1246,8 @@ pub async fn fetch_confluence_pages(
         return Ok(Vec::new());
     };
     let cql = args.input_specifier_args.cql.as_deref();
-    let options = args.input_specifier_args.confluence_options.clone();
+    let mut options = args.input_specifier_args.confluence_options.clone();
+    options.max_attachment_bytes = args.content_filtering_args.max_file_size_bytes();
     if cql.is_none() && options.statuses.is_empty() {
         return Ok(Vec::new());
     }
