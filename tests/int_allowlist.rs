@@ -131,6 +131,7 @@ fn run_skiplist(skip_regex: Vec<String>, skip_skipword: Vec<String>) -> Result<u
             jira_include_comments: false,
             jira_include_changelog: false,
             jira_include_attachments: false,
+            jira_include_project_properties: false,
             confluence_url: None,
             cql: None,
             slack_query: None,

@@ -975,6 +975,8 @@ impl ScanCommandArgs {
                     scan_args.input_specifier_args.jira_include_changelog = args.include_changelog;
                     scan_args.input_specifier_args.jira_include_attachments =
                         args.include_attachments;
+                    scan_args.input_specifier_args.jira_include_project_properties =
+                        args.include_project_properties;
                     None
                 }
                 ScanInputCommand::Confluence(args) => {
@@ -1503,6 +1505,11 @@ pub struct JiraScanArgs {
     /// Download the files attached to each issue and scan their content, up to --max-file-size
     #[arg(long = "include-attachments", default_value_t = false)]
     pub include_attachments: bool,
+
+    /// Also scan the properties apps store on each project of the matching issues, which can hold
+    /// their configuration and credentials (one request per project and property)
+    #[arg(long = "include-project-properties", default_value_t = false)]
+    pub include_project_properties: bool,
 }
 
 #[derive(Args, Debug, Clone)]

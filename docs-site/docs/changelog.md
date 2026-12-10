@@ -13,9 +13,15 @@ All notable changes to this project will be documented in this file.
 
 - `kingfisher scan jira --include-attachments` downloads the files attached to each issue and
   scans their content, within `--max-file-size`. Off by default.
+- `kingfisher scan jira --include-project-properties` also scans the properties apps store on
+  the project of each matching issue, where some keep their configuration and credentials.
+  Off by default.
 
 ### Changed
 
+- Jira attachments that cannot be downloaded are skipped with a warning instead of ending the
+  scan, and the 30-second timeout now applies to each read of a download rather than to the
+  whole file, so large attachments are no longer cut off.
 - Jira Cloud rich-text fields other than the description and comments (environment, worklog
   comments, custom fields) are now flattened to plain text before scanning, so a secret split
   across formatted runs is matched.

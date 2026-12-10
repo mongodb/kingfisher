@@ -140,6 +140,7 @@ async fn test_scan_teams_messages() -> Result<()> {
             jira_include_comments: false,
             jira_include_changelog: false,
             jira_include_attachments: false,
+            jira_include_project_properties: false,
             confluence_url: None,
             cql: None,
             slack_query: None,
