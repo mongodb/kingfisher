@@ -1200,6 +1200,9 @@ Cloud account email — Confluence Cloud API tokens require Basic auth, not a
 bearer token. Kingfisher paginates results
 by following the server-issued `next` link rather than an offset, since
 Confluence Cloud removed offset-based (`start`) pagination for this endpoint.
+Findings link to the browser address the server reports (`_links.base`), so the links open even
+when you scan through the Atlassian API gateway
+(`https://api.atlassian.com/ex/confluence/<cloudId>/wiki`) that scoped API tokens require.
 
 Generate a personal access token and set it in the `KF_CONFLUENCE_TOKEN` environment variable. By default, Kingfisher sends the token as a bearer token in the `Authorization` header.
 
@@ -1209,7 +1212,7 @@ Add `--include-versions` to also scan the earlier versions of each matching page
 
 A CQL query only returns current pages. Add `--status archived`, `--status trashed` and/or `--status draft` (repeatable) to also scan pages and blog posts in those states; drafts are unpublished content. They are listed through the content listing API (`/rest/api/content`) instead of searched, so `--cql` becomes optional, and `--space KEY` (repeatable) limits the listing to the chosen spaces; without it every space on the site is listed. `--max-results` applies to the CQL results and to the status listing separately. Reading archived or trashed pages requires the matching permission on the space.
 
-A search that returns attachments (`--cql "type = attachment and space = DOCS"`) normally scans only their metadata. Add `--include-attachments` to also download each attachment and scan its content, including archives, Office documents and PDFs that Kingfisher unpacks. Files larger than `--max-file-size` are skipped. On Confluence Cloud the download is redirected to Atlassian's media service; the redirect is followed without sending your credentials to it. To scan the comments of a space, search for them with `type = comment`; no extra option is needed.
+A search that returns attachments (`--cql "type = attachment and space = DOCS"`) normally scans only their metadata. Add `--include-attachments` to also download each attachment and scan its content, including archives, Office documents and PDFs that Kingfisher unpacks. Files larger than `--max-file-size` are skipped. On Confluence Cloud the download is redirected to Atlassian's media service; the redirect is followed without sending your credentials to it. An attachment that cannot be downloaded, such as a restricted one, is skipped with a warning, and the 30-second timeout applies to each read rather than to the whole file, so large attachments can finish. The text entered when a file was uploaded is exported with it and scanned too. To scan the comments of a space, search for them with `type = comment`; no extra option is needed.
 
 A search that returns databases (`--cql "type = database"`) only gets their metadata, because the cells are not part of a search result. Add `--include-databases` to also fetch the fields and rows of each database and scan its text cells, once as JSON and once as plain `field: text` lines. Kingfisher reads them from the Confluence Cloud v2 API (`/wiki/api/v2/databases/{id}/fields` and `/entries`), which Atlassian marks as experimental and may change. A database that cannot be read, such as one Confluence rejects as too large, is skipped with a warning. The option is off by default.
 

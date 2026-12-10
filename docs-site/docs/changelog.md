@@ -33,6 +33,13 @@ All notable changes to this project will be documented in this file.
 - Jira Cloud rich-text fields other than the description and comments (environment, worklog
   comments, custom fields) are now flattened to plain text before scanning, so a secret split
   across formatted runs is matched.
+- Confluence attachments that cannot be downloaded are skipped with a warning instead of ending
+  the scan, and the 30-second timeout now applies to each read of a download rather than to the
+  whole file, so large attachments are no longer cut off. Version messages and attachment upload
+  comments are exported and scanned.
+- Confluence finding links use the browser address the server reports (`_links.base`) instead of
+  the `--url` address, so they open when scanning through the Atlassian API gateway. Warnings
+  about skipped attachments now name the file, its size against `--max-file-size` and its link.
 
 ## [v2.22.0]
 
