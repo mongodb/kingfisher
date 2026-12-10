@@ -1002,9 +1002,11 @@ async fn download_issue_attachments(
             && size > limit
         {
             tracing::warn!(
-                "Skipping Jira attachment {id} of {}: {size} bytes exceeds the max file size \
-                 limit of {limit} bytes",
-                issue.key
+                "Skipping Jira attachment {:?} ({id}) of {}: {} exceeds --max-file-size ({})",
+                attachment.filename,
+                issue.key,
+                mib(size),
+                mib(limit)
             );
             continue;
         }
@@ -1025,7 +1027,11 @@ async fn download_issue_attachments(
             Err(error) => {
                 // One unreadable attachment, such as a restricted one, must not end the scan.
                 let _ = tokio::fs::remove_file(&dest).await;
-                tracing::warn!("Skipping Jira attachment {id} of {}: {error:#}", issue.key);
+                tracing::warn!(
+                    "Skipping Jira attachment {:?} ({id}) of {}: {error:#}",
+                    attachment.filename,
+                    issue.key
+                );
                 continue;
             }
         };
@@ -1033,13 +1039,19 @@ async fn download_issue_attachments(
             saved.push(dest);
         } else {
             tracing::warn!(
-                "Skipping Jira attachment {id} of {}: its download exceeds the max file size \
-                 limit",
+                "Skipping Jira attachment {:?} ({id}) of {}: its download exceeds \
+                 --max-file-size",
+                attachment.filename,
                 issue.key
             );
         }
     }
     Ok(saved)
+}
+
+/// Sizes in warnings, in the unit people compare against `--max-file-size`.
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 pub async fn download_issues_to_dir(
