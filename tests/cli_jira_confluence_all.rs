@@ -162,6 +162,7 @@ fn confluence_extras_are_off_by_default() -> anyhow::Result<()> {
     let options = scan_args.input_specifier_args.confluence_options;
     assert!(!options.include_versions);
     assert!(!options.include_attachments);
+    assert!(!options.include_databases);
     assert!(options.statuses.is_empty());
     assert!(options.spaces.is_empty());
 
@@ -183,6 +184,25 @@ fn confluence_include_attachments_enables_the_download() -> anyhow::Result<()> {
     ])?;
 
     assert!(scan_args.input_specifier_args.confluence_options.include_attachments);
+
+    Ok(())
+}
+
+#[test]
+fn confluence_include_databases_enables_the_export() -> anyhow::Result<()> {
+    let scan_args = scan_args_from(&[
+        "kingfisher",
+        "scan",
+        "confluence",
+        "--url",
+        CONFLUENCE_URL,
+        "--cql",
+        "type = database",
+        "--include-databases",
+        "--no-update-check",
+    ])?;
+
+    assert!(scan_args.input_specifier_args.confluence_options.include_databases);
 
     Ok(())
 }
