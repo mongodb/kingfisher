@@ -105,28 +105,95 @@ fn next_page_url(api_url: &Url, next: &str, cql: &str, limit: usize) -> Option<U
     Some(url)
 }
 
-pub async fn search_pages(
-    confluence_url: Url,
-    cql: &str,
-    max_results: usize,
-    ignore_certs: bool,
-) -> Result<Vec<ConfluencePage>> {
-    let token = std::env::var("KF_CONFLUENCE_TOKEN")
-        .context("KF_CONFLUENCE_TOKEN environment variable must be set")?;
-    let user = std::env::var("KF_CONFLUENCE_USER").ok();
-    if let Some(ref u) = user
-        && !u.contains('@')
-    {
-        bail!("KF_CONFLUENCE_USER must be an email address");
+struct ConfluenceAuth {
+    user: Option<String>,
+    token: String,
+}
+
+impl ConfluenceAuth {
+    fn from_env() -> Result<Self> {
+        let token = std::env::var("KF_CONFLUENCE_TOKEN")
+            .context("KF_CONFLUENCE_TOKEN environment variable must be set")?;
+        let user = std::env::var("KF_CONFLUENCE_USER").ok();
+        if let Some(ref u) = user
+            && !u.contains('@')
+        {
+            bail!("KF_CONFLUENCE_USER must be an email address");
+        }
+        Ok(Self { user, token })
     }
 
+    fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.user {
+            Some(user) => request.basic_auth(user, Some(&self.token)),
+            None => request.bearer_auth(&self.token),
+        }
+    }
+}
+
+fn build_client(ignore_certs: bool) -> Result<Client> {
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .danger_accept_invalid_certs(ignore_certs);
     if !kingfisher_scanner::validation::limits::NetworkLimits::current().no_timeouts {
         builder = builder.timeout(Duration::from_secs(30));
     }
-    let client = builder.build().context("Failed to build HTTP client")?;
+    builder.build().context("Failed to build HTTP client")
+}
+
+/// GET with the bounded 429 retry; any other non-success status is an error.
+async fn confluence_get(
+    client: &Client,
+    auth: &ConfluenceAuth,
+    url: Url,
+) -> Result<reqwest::Response> {
+    let mut attempt = 0;
+    let resp = loop {
+        let response = auth
+            .apply(client.get(url.clone()))
+            .send()
+            .await
+            .context("Failed to send Confluence request")?;
+        if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || attempt == 3 {
+            break response;
+        }
+        let delay = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|secs| Duration::from_secs(secs.min(30)))
+            .unwrap_or_else(|| Duration::from_millis(250 * (1 << attempt)));
+        tokio::time::sleep(delay).await;
+        attempt += 1;
+    };
+
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let location =
+        resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+    let body = resp.text().await.unwrap_or_else(|e| format!("Failed to read response: {}", e));
+
+    if let Some(loc) = location {
+        bail!(
+            "Confluence API request returned {} redirect to {}. Check KF_CONFLUENCE_TOKEN and KF_CONFLUENCE_USER",
+            status,
+            loc
+        );
+    }
+    bail!("Confluence API request failed with status {}: {}", status, body);
+}
+
+pub async fn search_pages(
+    confluence_url: Url,
+    cql: &str,
+    max_results: usize,
+    ignore_certs: bool,
+) -> Result<Vec<ConfluencePage>> {
+    let auth = ConfluenceAuth::from_env()?;
+    let client = build_client(ignore_certs)?;
 
     let site_url = normalize_confluence_base(&confluence_url);
     let base = site_url.as_str().trim_end_matches('/');
@@ -163,49 +230,7 @@ pub async fn search_pages(
             visited.insert(url.as_str().to_owned()),
             "Confluence API repeated a pagination link"
         );
-        let mut attempt = 0;
-        let resp = loop {
-            let req = client.get(url.clone());
-            let req = if let Some(user) = &user {
-                req.basic_auth(user, Some(&token))
-            } else {
-                req.bearer_auth(&token)
-            };
-            let response = req.send().await.context("Failed to send Confluence request")?;
-            if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || attempt == 3 {
-                break response;
-            }
-            let delay = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(|secs| Duration::from_secs(secs.min(30)))
-                .unwrap_or_else(|| Duration::from_millis(250 * (1 << attempt)));
-            tokio::time::sleep(delay).await;
-            attempt += 1;
-        };
-
-        let status = resp.status();
-        if !status.is_success() {
-            let location = resp
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-            let body =
-                resp.text().await.unwrap_or_else(|e| format!("Failed to read response: {}", e));
-
-            if let Some(loc) = location {
-                bail!(
-                    "Confluence API request returned {} redirect to {}. Check KF_CONFLUENCE_TOKEN and KF_CONFLUENCE_USER",
-                    status,
-                    loc
-                );
-            } else {
-                bail!("Confluence API request failed with status {}: {}", status, body);
-            }
-        }
+        let resp = confluence_get(&client, &auth, url).await?;
 
         let body: ConfluenceSearchResponse =
             resp.json().await.context("Failed to parse Confluence response")?;
