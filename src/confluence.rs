@@ -1067,13 +1067,19 @@ pub async fn download_pages_to_dir(
     let mut database_targets = Vec::new();
     // `webui` is relative to the same context path as the API.
     let site_url = normalize_confluence_base(&confluence_url);
-    // Requests go to the API address; shown links use the browser address when the server gave one.
+    // Requests go to the API address. Behind the Atlassian API gateway, which a browser cannot
+    // use, shown links use the site address the server reports; elsewhere `--url` is kept.
     let web_base = site_url.as_str().trim_end_matches('/').to_string();
+    let use_reported_base = site_url.path().starts_with("/ex/confluence/");
     for (index, page) in pages.into_iter().enumerate() {
         let file =
             output_dir.join(format!("{index}-{}.json", sanitize_filename_component(&page.id)));
         tokio::fs::write(&file, serde_json::to_vec(&page)?).await?;
-        let link_base = page.browse_base.clone().unwrap_or_else(|| web_base.clone());
+        let link_base = page
+            .browse_base
+            .clone()
+            .filter(|_| use_reported_base)
+            .unwrap_or_else(|| web_base.clone());
         let link = format!("{link_base}{}", page.links.webui);
         if options.include_attachments && page.content_type.as_deref() == Some("attachment") {
             // Only a path on the Confluence site is followed, never a link to another host.
@@ -2524,10 +2530,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn links_use_the_browser_address_the_server_reports_but_downloads_stay_on_the_api() {
+    async fn the_gateway_links_use_the_browser_address_but_downloads_stay_on_the_api() {
+        let prefix = "/ex/confluence/abc/wiki";
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/rest/api/content/search"))
+            .and(path(format!("{prefix}/rest/api/content/search")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "results": [{
                     "id": "att9",
@@ -2544,14 +2551,17 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path(DOWNLOAD))
+            .and(path(format!("{prefix}{DOWNLOAD}")))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"pdf-bytes".to_vec()))
             .expect(1)
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = download_attachments_with(&server.uri(), dir.path(), true, None).await.unwrap();
+        let paths =
+            download_attachments_with(&format!("{}{prefix}", server.uri()), dir.path(), true, None)
+                .await
+                .unwrap();
 
         assert_eq!(paths.len(), 2);
         for (_, link) in &paths {
@@ -2561,6 +2571,24 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read(&paths[1].0).unwrap(), b"pdf-bytes");
+    }
+
+    #[tokio::test]
+    async fn links_keep_the_url_address_outside_the_gateway() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{"id": "42", "title": "Runbook", "_links": {"webui": "/pages/42"}}],
+                "_links": {"base": "https://internal.example/confluence"}
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_versions(&server.uri(), dir.path(), false).await.unwrap();
+
+        assert_eq!(paths[0].1, format!("{}/pages/42", server.uri()));
     }
 
     #[test]
