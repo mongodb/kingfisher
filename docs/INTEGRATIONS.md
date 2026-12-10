@@ -1196,9 +1196,9 @@ Cloud account email — Confluence Cloud API tokens require Basic auth, not a
 bearer token. Kingfisher paginates results
 by following the server-issued `next` link rather than an offset, since
 Confluence Cloud removed offset-based (`start`) pagination for this endpoint.
-Findings link to the browser address the server reports (`_links.base`), so the links open even
-when you scan through the Atlassian API gateway
-(`https://api.atlassian.com/ex/confluence/<cloudId>/wiki`) that scoped API tokens require.
+Through the Atlassian API gateway (`https://api.atlassian.com/ex/confluence/<cloudId>/wiki`) that
+scoped API tokens require, findings link to the browser address the server reports
+(`_links.base`) so the links open; with any other `--url` they keep using it.
 
 Generate a personal access token and set it in the `KF_CONFLUENCE_TOKEN` environment variable. By default, Kingfisher sends the token as a bearer token in the `Authorization` header.
 
