@@ -75,6 +75,9 @@ pub struct ConfluencePage {
 pub struct ConfluenceExtensions {
     #[serde(rename = "fileSize", default)]
     pub file_size: Option<u64>,
+    /// For comments: `footer`, `inline` or `resolved`.
+    #[serde(default)]
+    pub location: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -126,8 +129,11 @@ struct ConfluenceVersionEntry {
     number: u64,
     #[serde(rename = "createdAt", default)]
     created_at: Option<String>,
+    // Versions of a page or blog post carry `page`; versions of a comment carry `comment`.
     #[serde(default)]
     page: Option<ConfluenceVersionPage>,
+    #[serde(default)]
+    comment: Option<ConfluenceVersionPage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -397,9 +403,28 @@ fn versions_next_url(first: &Url, next: &str) -> Option<Url> {
     Some(url)
 }
 
-/// Earlier versions of a page or blog post with their bodies, through the Cloud v2 API.
-/// `collection` is `pages` or `blogposts`. The current version (the highest number) is left
-/// out because the search already returned it.
+/// Content whose earlier versions are fetched.
+struct VersionTarget {
+    index: usize,
+    /// v2 API collection: `pages`, `blogposts`, `footer-comments` or `inline-comments`.
+    collection: &'static str,
+    id: String,
+    /// Set for comments, whose versions have no URL of their own.
+    comment_link: Option<String>,
+}
+
+/// The v2 collection holding a comment's versions, from where the comment was left.
+fn comment_collection(extensions: Option<&ConfluenceExtensions>) -> Option<&'static str> {
+    match extensions?.location.as_deref()? {
+        "footer" => Some("footer-comments"),
+        "inline" | "resolved" => Some("inline-comments"),
+        _ => None,
+    }
+}
+
+/// Earlier versions of a page, blog post or comment with their bodies, through the Cloud v2 API.
+/// `collection` is `pages`, `blogposts`, `footer-comments` or `inline-comments`. The current
+/// version (the highest number) is left out because the search already returned it.
 async fn fetch_page_versions(
     client: &Client,
     auth: &ConfluenceAuth,
@@ -428,7 +453,7 @@ async fn fetch_page_versions(
         );
         let resp = confluence_get(client, auth, url).await.with_context(|| {
             format!(
-                "Failed to fetch the versions of page {page_id}; --include-versions uses the Confluence Cloud v2 API"
+                "Failed to fetch the versions of content {page_id}; --include-versions uses the Confluence Cloud v2 API"
             )
         })?;
         let body: ConfluenceVersionsResponse =
@@ -445,7 +470,7 @@ async fn fetch_page_versions(
         .into_iter()
         .filter(|entry| Some(entry.number) != current)
         .map(|entry| {
-            let (title, body) = match entry.page {
+            let (title, body) = match entry.page.or(entry.comment) {
                 Some(page) => (page.title.unwrap_or_default(), page.body),
                 None => (String::new(), None),
             };
@@ -893,14 +918,23 @@ pub async fn download_pages_to_dir(
         let text_file = write_text_copy(&file, page.body.as_ref()).await?;
         paths.push((file, link.clone()));
         if let Some(text_file) = text_file {
-            paths.push((text_file, link));
+            paths.push((text_file, link.clone()));
         }
         if options.include_versions {
-            match page.content_type.as_deref() {
-                None | Some("page") => version_targets.push((index, "pages", page.id)),
-                Some("blogpost") => version_targets.push((index, "blogposts", page.id)),
-                // Comments, attachments and other content have no page-style version history.
-                Some(_) => {}
+            let (collection, comment_link) = match page.content_type.as_deref() {
+                None | Some("page") => (Some("pages"), None),
+                Some("blogpost") => (Some("blogposts"), None),
+                Some("comment") => (comment_collection(page.extensions.as_ref()), Some(link)),
+                // Attachments and other content have no version history of this kind.
+                Some(_) => (None, None),
+            };
+            if let Some(collection) = collection {
+                version_targets.push(VersionTarget {
+                    index,
+                    collection,
+                    id: page.id,
+                    comment_link,
+                });
             }
         }
     }
@@ -912,14 +946,15 @@ pub async fn download_pages_to_dir(
             let (client, auth, site_url) = (&client, &auth, &site_url);
             // `buffered` keeps the output order stable while the requests overlap.
             let mut fetches = stream::iter(version_targets)
-                .map(|(index, collection, id)| async move {
+                .map(|target| async move {
                     let versions =
-                        fetch_page_versions(client, auth, site_url, collection, &id).await?;
-                    anyhow::Ok((index, id, versions))
+                        fetch_page_versions(client, auth, site_url, target.collection, &target.id)
+                            .await?;
+                    anyhow::Ok((target, versions))
                 })
                 .buffered(VERSION_FETCH_CONCURRENCY);
             while let Some(fetched) = fetches.next().await {
-                let (index, id, versions) = fetched?;
+                let (VersionTarget { index, id, comment_link, .. }, versions) = fetched?;
                 for version in versions {
                     let file = output_dir.join(format!(
                         "{index}-{}.v{}.json",
@@ -929,10 +964,12 @@ pub async fn download_pages_to_dir(
                     tokio::fs::write(&file, serde_json::to_vec(&version)?).await?;
                     let page_id =
                         url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>();
-                    let link = format!(
-                        "{web_base}/pages/viewpage.action?pageId={page_id}&pageVersion={}",
-                        version.version
-                    );
+                    let link = comment_link.clone().unwrap_or_else(|| {
+                        format!(
+                            "{web_base}/pages/viewpage.action?pageId={page_id}&pageVersion={}",
+                            version.version
+                        )
+                    });
                     let text_file = write_text_copy(&file, version.body.as_ref()).await?;
                     paths.push((file, link.clone()));
                     if let Some(text_file) = text_file {
@@ -1726,6 +1763,82 @@ mod tests {
                 "3-5.v2.txt"
             ]
         );
+    }
+
+    fn comment_version(number: u64, body: &str) -> serde_json::Value {
+        json!({
+            "number": number,
+            "createdAt": "2026-01-02T00:00:00.000Z",
+            "comment": {"id": "7", "body": {"storage": {"value": body}}}
+        })
+    }
+
+    #[tokio::test]
+    async fn comment_versions_use_the_endpoint_of_where_the_comment_was_left() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [
+                    {"id": "7", "type": "comment", "title": "Re: Page",
+                     "extensions": {"location": "footer"}, "_links": {"webui": "/pages/42?c=7"}},
+                    {"id": "8", "type": "comment", "title": "Re: Page",
+                     "extensions": {"location": "inline"}, "_links": {"webui": "/pages/42?c=8"}},
+                    {"id": "9", "type": "comment", "title": "Re: Page",
+                     "extensions": {"location": "resolved"}, "_links": {"webui": "/pages/42?c=9"}},
+                    {"id": "10", "type": "comment", "title": "Re: Page",
+                     "_links": {"webui": "/pages/42?c=10"}}
+                ],
+                "_links": {}
+            })))
+            .mount(&server)
+            .await;
+        for collection in ["footer-comments/7", "inline-comments/8", "inline-comments/9"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/v2/{collection}/versions")))
+                .and(query_param("body-format", "storage"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "results": [comment_version(2, "current"), comment_version(1, "edited-out")],
+                    "_links": {}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        // Without a known location there is no endpoint to ask.
+        Mock::given(method("GET"))
+            .and(path("/api/v2/footer-comments/10/versions"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_versions(&server.uri(), dir.path(), true).await.unwrap();
+
+        let names: Vec<_> = paths
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "0-7.json",
+                "1-8.json",
+                "2-9.json",
+                "3-10.json",
+                "0-7.v1.json",
+                "0-7.v1.txt",
+                "1-8.v1.json",
+                "1-8.v1.txt",
+                "2-9.v1.json",
+                "2-9.v1.txt",
+            ]
+        );
+        assert!(std::fs::read_to_string(&paths[4].0).unwrap().contains("edited-out"));
+        // A comment version has no URL of its own, so it points at the comment.
+        assert_eq!(paths[4].1, format!("{}/pages/42?c=7", server.uri()));
+        assert_eq!(paths[6].1, format!("{}/pages/42?c=8", server.uri()));
     }
 
     fn listed(id: &str) -> serde_json::Value {

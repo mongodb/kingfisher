@@ -12,8 +12,8 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - `kingfisher scan confluence --include-versions` also scans the earlier versions of each
-  page or blog post (Confluence Cloud), so secrets removed from a page are still found. Off by
-  default.
+  page, blog post or comment (Confluence Cloud), so secrets removed from them are still found.
+  Off by default.
 - `kingfisher scan confluence --status archived|trashed|draft` also scans archived, trashed or
   draft pages and blog posts, which a CQL query never returns. `--space` limits the listing to
   chosen spaces and `--cql` becomes optional when `--status` is used.
