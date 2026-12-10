@@ -658,6 +658,7 @@ pub(crate) fn create_minimal_scan_args() -> crate::cli::commands::scan::ScanArgs
             jira_include_changelog: false,
             confluence_url: None,
             cql: None,
+            confluence_options: Default::default(),
             max_results: 100,
             s3_bucket: None,
             s3_prefix: None,

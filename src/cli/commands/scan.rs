@@ -978,6 +978,10 @@ impl ScanCommandArgs {
                 ScanInputCommand::Confluence(args) => {
                     scan_args.input_specifier_args.confluence_url = Some(args.url);
                     scan_args.input_specifier_args.cql = Some(args.cql);
+                    scan_args.input_specifier_args.confluence_options =
+                        crate::confluence::ConfluenceFetchOptions {
+                            include_versions: args.include_versions,
+                        };
                     scan_args.input_specifier_args.max_results =
                         if args.all { UNLIMITED_RESULTS } else { args.max_results };
                     None
@@ -1516,6 +1520,11 @@ pub struct ConfluenceScanArgs {
     /// Fetch every page matching the CQL query, ignoring `--max-results`
     #[arg(long = "all", conflicts_with = "max_results")]
     pub all: bool,
+
+    /// Also scan the earlier versions of each page, which can hold secrets removed later
+    /// (Confluence Cloud)
+    #[arg(long = "include-versions", default_value_t = false)]
+    pub include_versions: bool,
 }
 
 #[derive(Args, Debug, Clone)]

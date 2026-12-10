@@ -154,6 +154,7 @@ fn write_artifact_sources(out: &mut impl Write, args: &ScanArgs) -> io::Result<(
     }
     if let Some(url) = &input.confluence_url {
         write_search(out, "Confluence", url, "CQL", max_results)?;
+        write_field(out, "Include versions", yes_no(input.confluence_options.include_versions))?;
     }
     if write_selectors(
         out,

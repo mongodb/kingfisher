@@ -133,6 +133,7 @@ rules:
             jira_include_changelog: false,
             confluence_url: None,
             cql: None,
+            confluence_options: Default::default(),
             max_results: 100,
             slack_query: None,
             slack_api_url: Url::parse("https://slack.com/api/").unwrap(),

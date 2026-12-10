@@ -7,6 +7,14 @@ description: "Kingfisher release history: new features, rules, bug fixes, and im
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- `kingfisher scan confluence --include-versions` also scans the earlier versions of each
+  page or blog post (Confluence Cloud), so secrets removed from a page are still found. Off by
+  default.
+
 ## [v2.22.0]
 
 ### Changed

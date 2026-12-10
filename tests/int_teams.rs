@@ -141,6 +141,7 @@ async fn test_scan_teams_messages() -> Result<()> {
             jira_include_changelog: false,
             confluence_url: None,
             cql: None,
+            confluence_options: Default::default(),
             slack_query: None,
             slack_api_url: Url::parse("https://slack.com/api/").unwrap(),
             teams_query: Some("secret".into()),

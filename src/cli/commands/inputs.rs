@@ -305,6 +305,10 @@ pub struct InputSpecifierArgs {
     #[arg(long, requires = "confluence_url", hide = true)]
     pub cql: Option<String>,
 
+    /// Extra Confluence content to fetch for each page; set by `scan confluence`.
+    #[arg(skip)]
+    pub confluence_options: crate::confluence::ConfluenceFetchOptions,
+
     /// Slack search query to apply to messages and files
     #[arg(long, hide = true)]
     pub slack_query: Option<String>,

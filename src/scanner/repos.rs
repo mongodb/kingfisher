@@ -1260,6 +1260,7 @@ pub async fn fetch_confluence_pages(
         max_results,
         global_args.ignore_certs,
         &output_dir,
+        args.input_specifier_args.confluence_options,
     )
     .await?;
     {

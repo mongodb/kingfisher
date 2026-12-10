@@ -173,6 +173,7 @@ mod tests {
                 // Confluence options
                 confluence_url: None,
                 cql: None,
+                confluence_options: Default::default(),
                 max_results: 100,
                 // Slack options
                 slack_query: None,
