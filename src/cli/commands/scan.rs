@@ -984,6 +984,7 @@ impl ScanCommandArgs {
                             statuses: args.status,
                             spaces: args.spaces,
                             include_attachments: args.include_attachments,
+                            include_databases: args.include_databases,
                             ..Default::default()
                         };
                     scan_args.input_specifier_args.max_results =
@@ -1544,6 +1545,11 @@ pub struct ConfluenceScanArgs {
     /// and scan its content, up to --max-file-size
     #[arg(long = "include-attachments", default_value_t = false)]
     pub include_attachments: bool,
+
+    /// Export and scan the rows of each database the query returns (`type = database`); uses an
+    /// experimental Confluence Cloud API
+    #[arg(long = "include-databases", default_value_t = false)]
+    pub include_databases: bool,
 }
 
 #[derive(Args, Debug, Clone)]

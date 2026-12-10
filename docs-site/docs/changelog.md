@@ -19,6 +19,9 @@ All notable changes to this project will be documented in this file.
   chosen spaces and `--cql` becomes optional when `--status` is used.
 - `kingfisher scan confluence --include-attachments` downloads the file of each attachment
   a query returns (for example `type = attachment`) and scans it, within `--max-file-size`.
+- `kingfisher scan confluence --include-databases` exports the rows of each database a query
+  returns (`type = database`) and scans its text cells. Uses an experimental Confluence Cloud
+  API. Off by default.
 
 ### Changed
 

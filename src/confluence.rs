@@ -34,6 +34,9 @@ pub struct ConfluenceFetchOptions {
     pub include_attachments: bool,
     /// Attachments larger than this many bytes are skipped.
     pub max_attachment_bytes: Option<u64>,
+    /// Export the rows of each database the search returns (`type = database`); the search
+    /// itself returns no cell content. Uses an experimental Confluence Cloud v2 API.
+    pub include_databases: bool,
 }
 
 /// Page states that a CQL search does not return.
@@ -856,6 +859,108 @@ async fn download_attachments(
     Ok(())
 }
 
+/// A database found by the search, whose rows are still to be fetched.
+struct DatabaseTarget {
+    index: usize,
+    id: String,
+    title: String,
+    link: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfluenceV2List<T> {
+    results: Vec<T>,
+    #[serde(rename = "_links", default)]
+    links: ConfluenceResultLinks,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ConfluenceDatabaseField {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// The rows of a database, as written to disk for scanning.
+#[derive(Debug, Serialize)]
+struct ConfluenceDatabaseRows {
+    id: String,
+    title: String,
+    fields: Vec<ConfluenceDatabaseField>,
+    entries: Vec<serde_json::Value>,
+}
+
+/// Every item of one paginated v2 list of a database; `part` is `fields` or `entries`.
+async fn fetch_database_part<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    auth: &ConfluenceAuth,
+    site_url: &Url,
+    database_id: &str,
+    part: &str,
+) -> Result<Vec<T>> {
+    let mut first = site_url.clone();
+    first
+        .path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("Confluence URL cannot be used as an API base"))?
+        .pop_if_empty()
+        .extend(["api", "v2", "databases", database_id, part]);
+    first.query_pairs_mut().append_pair("limit", &CONFLUENCE_PAGE_SIZE.to_string());
+
+    let mut items = Vec::new();
+    let mut visited = HashSet::new();
+    let mut next_url = Some(first.clone());
+    while let Some(url) = next_url.take() {
+        anyhow::ensure!(
+            visited.insert(url.as_str().to_owned()),
+            "Confluence API repeated a pagination link"
+        );
+        let resp = confluence_get(client, auth, url).await.with_context(|| {
+            format!(
+                "Failed to fetch the {part} of database {database_id}; --include-databases uses \
+                 an experimental Confluence Cloud v2 API"
+            )
+        })?;
+        let body: ConfluenceV2List<T> =
+            resp.json().await.context("Failed to parse Confluence database response")?;
+        if body.results.is_empty() {
+            break;
+        }
+        items.extend(body.results);
+        next_url = body.links.next.as_deref().and_then(|next| list_next_url(&first, next));
+    }
+    Ok(items)
+}
+
+/// The text cells of a database as `field: text` lines, one block per row, so a secret holding
+/// quotes or backslashes is matched as typed rather than as escaped in the JSON.
+fn database_text(fields: &[ConfluenceDatabaseField], entries: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    for entry in entries {
+        let Some(values) = entry.get("values").and_then(|values| values.as_object()) else {
+            continue;
+        };
+        let mut wrote = false;
+        for (field_id, value) in values {
+            let Some(text) =
+                value.get("plain").and_then(|text| text.as_str()).filter(|text| !text.is_empty())
+            else {
+                continue;
+            };
+            let name = fields
+                .iter()
+                .find(|field| &field.id == field_id)
+                .and_then(|field| field.name.as_deref())
+                .unwrap_or(field_id);
+            out.push_str(&format!("{name}: {text}\n"));
+            wrote = true;
+        }
+        if wrote {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 pub async fn download_pages_to_dir(
     confluence_url: Url,
     cql: Option<&str>,
@@ -884,6 +989,7 @@ pub async fn download_pages_to_dir(
     let mut paths = Vec::new();
     let mut version_targets = Vec::new();
     let mut attachment_targets = Vec::new();
+    let mut database_targets = Vec::new();
     // `webui` is relative to the same context path as the API.
     let site_url = normalize_confluence_base(&confluence_url);
     let web_base = site_url.as_str().trim_end_matches('/').to_string();
@@ -915,6 +1021,14 @@ pub async fn download_pages_to_dir(
                 ),
             }
         }
+        if options.include_databases && page.content_type.as_deref() == Some("database") {
+            database_targets.push(DatabaseTarget {
+                index,
+                id: page.id.clone(),
+                title: page.title.clone(),
+                link: link.clone(),
+            });
+        }
         let text_file = write_text_copy(&file, page.body.as_ref()).await?;
         paths.push((file, link.clone()));
         if let Some(text_file) = text_file {
@@ -939,7 +1053,8 @@ pub async fn download_pages_to_dir(
         }
     }
 
-    if !version_targets.is_empty() || !attachment_targets.is_empty() {
+    if !version_targets.is_empty() || !attachment_targets.is_empty() || !database_targets.is_empty()
+    {
         let auth = ConfluenceAuth::from_env()?;
         let client = build_client(ignore_certs)?;
         if !version_targets.is_empty() {
@@ -975,6 +1090,47 @@ pub async fn download_pages_to_dir(
                     if let Some(text_file) = text_file {
                         paths.push((text_file, link));
                     }
+                }
+            }
+        }
+        {
+            let (client, auth, site_url) = (&client, &auth, &site_url);
+            let mut fetches = stream::iter(database_targets)
+                .map(|target| async move {
+                    let rows = async {
+                        let fields: Vec<ConfluenceDatabaseField> =
+                            fetch_database_part(client, auth, site_url, &target.id, "fields")
+                                .await?;
+                        let entries: Vec<serde_json::Value> =
+                            fetch_database_part(client, auth, site_url, &target.id, "entries")
+                                .await?;
+                        anyhow::Ok((fields, entries))
+                    }
+                    .await;
+                    (target, rows)
+                })
+                .buffered(VERSION_FETCH_CONCURRENCY);
+            while let Some((DatabaseTarget { index, id, title, link }, rows)) = fetches.next().await
+            {
+                // The API is experimental and refuses large databases, so one database that
+                // cannot be read must not hide the others.
+                let (fields, entries) = match rows {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        warn!("Skipping Confluence database {id}: {error:#}");
+                        continue;
+                    }
+                };
+                let text = database_text(&fields, &entries);
+                let rows = ConfluenceDatabaseRows { id, title, fields, entries };
+                let file = output_dir
+                    .join(format!("{index}-{}.rows.json", sanitize_filename_component(&rows.id)));
+                tokio::fs::write(&file, serde_json::to_vec(&rows)?).await?;
+                paths.push((file.clone(), link.clone()));
+                if !text.is_empty() {
+                    let text_file = file.with_extension("txt");
+                    tokio::fs::write(&text_file, text).await?;
+                    paths.push((text_file, link));
                 }
             }
         }
@@ -2364,5 +2520,140 @@ mod tests {
         assert_eq!(paths[1].1, paths[0].1);
         assert_eq!(std::fs::read_to_string(&paths[1].0).unwrap(), "token=\"a&b\\c\"\n");
         assert!(std::fs::read_to_string(&paths[0].0).unwrap().contains("a&amp;b"));
+    }
+
+    async fn mount_database_search(server: &MockServer, prefix: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("{prefix}/rest/api/content/search")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [
+                    {"id": "5", "type": "database", "title": "Accounts",
+                     "_links": {"webui": "/spaces/S/database/5"}},
+                    {"id": "6", "type": "page", "title": "Page", "_links": {"webui": "/pages/6"}}
+                ],
+                "_links": {}
+            })))
+            .mount(server)
+            .await;
+    }
+
+    async fn download_with_databases(
+        base: &str,
+        dir: &std::path::Path,
+        include_databases: bool,
+    ) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
+        with_confluence_token(super::download_pages_to_dir(
+            Url::parse(base).unwrap(),
+            Some("type=database"),
+            5,
+            false,
+            &dir.to_path_buf(),
+            super::ConfluenceFetchOptions { include_databases, ..Default::default() },
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn databases_are_not_read_unless_enabled() {
+        let server = MockServer::start().await;
+        mount_database_search(&server, "").await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/databases/5/entries"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_databases(&server.uri(), dir.path(), false).await.unwrap();
+
+        assert_eq!(paths.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn include_databases_exports_the_rows_as_json_and_text() {
+        let server = MockServer::start().await;
+        mount_database_search(&server, "/wiki").await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/databases/5/fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{"id": "f1", "name": "Password", "type": "text"}],
+                "_links": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/databases/5/entries"))
+            .and(query_param_is_missing("cursor"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{"id": "e1", "values": {"f1": {"type": "text", "plain": "a\"b\\c"}}}],
+                "_links": {"next": "/wiki/api/v2/databases/5/entries?limit=100&cursor=abc"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/databases/5/entries"))
+            .and(query_param("cursor", "abc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [
+                    {"id": "e2", "values": {"f1": {"type": "text", "plain": null},
+                                            "f2": {"type": "select", "value": null}}},
+                    {"id": "e3", "values": {"f9": {"type": "text", "plain": "unnamed"}}}
+                ],
+                "_links": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // The page in the same result list is not a database.
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/databases/6/entries"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_databases(&format!("{}/wiki", server.uri()), dir.path(), true)
+            .await
+            .unwrap();
+
+        let names: Vec<_> = paths
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["0-5.json", "1-6.json", "0-5.rows.json", "0-5.rows.txt"]);
+        let link = format!("{}/wiki/spaces/S/database/5", server.uri());
+        assert_eq!(paths[2].1, link);
+        assert_eq!(paths[3].1, link);
+        let rows: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&paths[2].0).unwrap()).unwrap();
+        assert_eq!(rows["title"], "Accounts");
+        assert_eq!(rows["fields"][0]["name"], "Password");
+        assert_eq!(rows["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            std::fs::read_to_string(&paths[3].0).unwrap(),
+            "Password: a\"b\\c\n\nf9: unnamed\n\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_database_that_cannot_be_read_does_not_stop_the_scan() {
+        let server = MockServer::start().await;
+        mount_database_search(&server, "").await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/databases/5/fields"))
+            .respond_with(ResponseTemplate::new(413))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_databases(&server.uri(), dir.path(), true).await.unwrap();
+
+        // Only the search results remain; no rows were written.
+        assert_eq!(paths.len(), 2);
     }
 }
