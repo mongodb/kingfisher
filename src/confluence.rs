@@ -73,6 +73,9 @@ pub struct ConfluencePage {
     // Written only when an attachment carries an upload comment, which is free text.
     #[serde(default, skip_serializing_if = "has_no_upload_comment")]
     pub extensions: Option<ConfluenceExtensions>,
+    /// Where the site is opened in a browser, from the search response (`_links.base`).
+    #[serde(skip)]
+    pub browse_base: Option<String>,
 }
 
 fn has_no_upload_comment(extensions: &Option<ConfluenceExtensions>) -> bool {
@@ -129,6 +132,31 @@ struct ConfluenceSearchResponse {
 #[derive(Debug, Default, Deserialize)]
 struct ConfluenceResultLinks {
     next: Option<String>,
+    /// The address of the site in a browser, which differs from the API address when the
+    /// request went through the Atlassian API gateway.
+    base: Option<String>,
+}
+
+/// The browser address of the site, when the server reports a usable one. It is only used to
+/// build links to show, never to send requests to.
+fn browsable_base(base: Option<&str>) -> Option<String> {
+    let url = Url::parse(base?).ok()?;
+    let usable = matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    usable.then(|| url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn with_browse_base(pages: Vec<ConfluencePage>, base: Option<&str>) -> Vec<ConfluencePage> {
+    let base = browsable_base(base);
+    pages
+        .into_iter()
+        .map(|mut page| {
+            page.browse_base = base.clone();
+            page
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -386,12 +414,13 @@ pub async fn search_pages(
 
         let body: ConfluenceSearchResponse =
             resp.json().await.context("Failed to parse Confluence response")?;
-        if body.results.is_empty() {
+        let results = with_browse_base(body.results, body.links.base.as_deref());
+        if results.is_empty() {
             consecutive_empty_pages += 1;
         } else {
             consecutive_empty_pages = 0;
         }
-        for p in body.results {
+        for p in results {
             pages.push(p);
             if !kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results
                 && pages.len() >= max_results
@@ -441,6 +470,8 @@ struct VersionTarget {
     /// v2 API collection: `pages`, `blogposts`, `footer-comments` or `inline-comments`.
     collection: &'static str,
     id: String,
+    /// Where the site is opened in a browser, for the link to a page version.
+    link_base: String,
     /// Set for comments, whose versions have no URL of their own.
     comment_link: Option<String>,
 }
@@ -588,7 +619,7 @@ async fn list_pages_by_status(
                 if body.results.is_empty() {
                     break;
                 }
-                pages.extend(body.results);
+                pages.extend(with_browse_base(body.results, body.links.base.as_deref()));
                 next_url = body.links.next.as_deref().and_then(|next| list_next_url(&first, next));
             }
         }
@@ -846,6 +877,11 @@ async fn download_attachment(
     Ok(true)
 }
 
+/// Sizes in warnings, in the unit people compare against `--max-file-size`.
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
 /// Downloads the attachments next to the exported pages, a few at a time.
 async fn download_attachments(
     targets: Vec<AttachmentTarget>,
@@ -862,8 +898,10 @@ async fn download_attachments(
                 && size > limit
             {
                 warn!(
-                    "Skipping Confluence attachment {id}: {size} bytes exceeds the max file size \
-                     limit of {limit} bytes"
+                    "Skipping Confluence attachment {title:?} ({id}): {} exceeds --max-file-size \
+                     ({}); see {link}",
+                    mib(size),
+                    mib(limit)
                 );
                 return anyhow::Ok(None);
             }
@@ -874,14 +912,14 @@ async fn download_attachments(
                     // One unreadable attachment, such as a restricted or removed one, must not
                     // end a scan of thousands.
                     let _ = tokio::fs::remove_file(&dest).await;
-                    warn!("Skipping Confluence attachment {id}: {error:#}");
+                    warn!("Skipping Confluence attachment {title:?} ({id}) at {link}: {error:#}");
                     return Ok(None);
                 }
             };
             if !saved {
                 warn!(
-                    "Skipping Confluence attachment {id}: its download exceeds the max file size \
-                     limit"
+                    "Skipping Confluence attachment {title:?} ({id}): its download exceeds \
+                     --max-file-size; see {link}"
                 );
                 return Ok(None);
             }
@@ -1029,12 +1067,14 @@ pub async fn download_pages_to_dir(
     let mut database_targets = Vec::new();
     // `webui` is relative to the same context path as the API.
     let site_url = normalize_confluence_base(&confluence_url);
+    // Requests go to the API address; shown links use the browser address when the server gave one.
     let web_base = site_url.as_str().trim_end_matches('/').to_string();
     for (index, page) in pages.into_iter().enumerate() {
         let file =
             output_dir.join(format!("{index}-{}.json", sanitize_filename_component(&page.id)));
         tokio::fs::write(&file, serde_json::to_vec(&page)?).await?;
-        let link = format!("{}{}", web_base, page.links.webui);
+        let link_base = page.browse_base.clone().unwrap_or_else(|| web_base.clone());
+        let link = format!("{link_base}{}", page.links.webui);
         if options.include_attachments && page.content_type.as_deref() == Some("attachment") {
             // Only a path on the Confluence site is followed, never a link to another host.
             let url = page
@@ -1084,6 +1124,7 @@ pub async fn download_pages_to_dir(
                     index,
                     collection,
                     id: page.id,
+                    link_base,
                     comment_link,
                 });
             }
@@ -1106,7 +1147,7 @@ pub async fn download_pages_to_dir(
                 })
                 .buffered(VERSION_FETCH_CONCURRENCY);
             while let Some(fetched) = fetches.next().await {
-                let (VersionTarget { index, id, comment_link, .. }, versions) = fetched?;
+                let (VersionTarget { index, id, link_base, comment_link, .. }, versions) = fetched?;
                 for version in versions {
                     let file = output_dir.join(format!(
                         "{index}-{}.v{}.json",
@@ -1118,7 +1159,7 @@ pub async fn download_pages_to_dir(
                         url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>();
                     let link = comment_link.clone().unwrap_or_else(|| {
                         format!(
-                            "{web_base}/pages/viewpage.action?pageId={page_id}&pageVersion={}",
+                            "{link_base}/pages/viewpage.action?pageId={page_id}&pageVersion={}",
                             version.version
                         )
                     });
@@ -2480,6 +2521,65 @@ mod tests {
         let paths = download_attachments_with(&server.uri(), dir.path(), true, None).await.unwrap();
 
         assert_eq!(paths.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn links_use_the_browser_address_the_server_reports_but_downloads_stay_on_the_api() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "id": "att9",
+                    "type": "attachment",
+                    "title": "report.pdf",
+                    "extensions": {"fileSize": 9},
+                    "_links": {
+                        "webui": "/pages/viewpageattachments.action?pageId=1",
+                        "download": DOWNLOAD
+                    }
+                }],
+                "_links": {"base": "https://example.atlassian.net/wiki"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(DOWNLOAD))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"pdf-bytes".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_attachments_with(&server.uri(), dir.path(), true, None).await.unwrap();
+
+        assert_eq!(paths.len(), 2);
+        for (_, link) in &paths {
+            assert_eq!(
+                link,
+                "https://example.atlassian.net/wiki/pages/viewpageattachments.action?pageId=1"
+            );
+        }
+        assert_eq!(std::fs::read(&paths[1].0).unwrap(), b"pdf-bytes");
+    }
+
+    #[test]
+    fn only_a_plain_http_address_is_used_as_the_browser_base() {
+        assert_eq!(
+            super::browsable_base(Some("https://example.atlassian.net/wiki/")).as_deref(),
+            Some("https://example.atlassian.net/wiki")
+        );
+        for rejected in [
+            None,
+            Some("javascript:alert(1)"),
+            Some("ftp://example.com/wiki"),
+            Some("/wiki"),
+            Some("https://example.com/wiki?x=1"),
+            Some("https://example.com/wiki#frag"),
+            Some("https://"),
+        ] {
+            assert_eq!(super::browsable_base(rejected), None, "{rejected:?}");
+        }
     }
 
     #[tokio::test]
