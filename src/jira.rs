@@ -326,41 +326,32 @@ fn is_adf(value: &serde_json::Value) -> bool {
     value.get("type").and_then(|v| v.as_str()).map(|t| t == "doc").unwrap_or(false)
 }
 
-fn flatten_adf_fields(issue_value: &mut serde_json::Value) {
-    // Jira Cloud API v3 returns descriptions as Atlassian Document Format (ADF),
-    // a nested JSON tree whose leaf text nodes contain the actual content.
-    // Flatten ADF to a plain string so the secret scanner can match against it.
-    if let Some(desc) = issue_value.pointer("/fields/description")
-        && is_adf(desc)
-    {
-        let plain_text = extract_adf_text(desc);
-        if let Some(fields) =
-            issue_value.pointer_mut("/fields").and_then(|value| value.as_object_mut())
-        {
-            fields.insert(
-                "description".to_string(),
-                serde_json::Value::String(plain_text.trim_end_matches('\n').to_string()),
-            );
-        }
-    }
+/// An ADF document node: the root of a rich-text field's content.
+fn is_adf_document(value: &serde_json::Value) -> bool {
+    is_adf(value) && value.get("content").is_some_and(serde_json::Value::is_array)
+}
 
-    // Apply the same ADF flattening to comment bodies.
-    if let Some(comments) = issue_value.pointer_mut("/fields/comment/comments")
-        && let Some(arr) = comments.as_array_mut()
-    {
-        for comment in arr.iter_mut() {
-            let plain_text = comment
-                .get("body")
-                .and_then(|body| if is_adf(body) { Some(extract_adf_text(body)) } else { None });
-            if let Some(plain_text) = plain_text
-                && let Some(comment_obj) = comment.as_object_mut()
-            {
-                comment_obj.insert(
-                    "body".to_string(),
-                    serde_json::Value::String(plain_text.trim_end_matches('\n').to_string()),
-                );
-            }
-        }
+/// Replaces every ADF document nested in `value` with its plain text.
+fn flatten_adf_nodes(value: &mut serde_json::Value) {
+    if is_adf_document(value) {
+        let plain_text = extract_adf_text(value);
+        *value = serde_json::Value::String(plain_text.trim_end_matches('\n').to_string());
+        return;
+    }
+    match value {
+        serde_json::Value::Object(map) => map.values_mut().for_each(flatten_adf_nodes),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(flatten_adf_nodes),
+        _ => {}
+    }
+}
+
+fn flatten_adf_fields(issue_value: &mut serde_json::Value) {
+    // Jira Cloud API v3 returns rich-text fields (description, comments, environment, worklog
+    // comments and custom fields) as Atlassian Document Format (ADF), a nested JSON tree
+    // whose leaf text nodes contain the actual content, and formatting can split a secret
+    // across several nodes. Flatten each document to a plain string so the rules can match.
+    if let Some(fields) = issue_value.get_mut("fields") {
+        flatten_adf_nodes(fields);
     }
 }
 
@@ -2678,5 +2669,34 @@ mod tests {
         assert!(name.len() < 150);
         assert_eq!(super::attachment_file_name("7", " ... "), "7-attachment");
         assert_eq!(super::attachment_file_name("7", "a\u{202e}b.txt"), "7-a_b.txt");
+    }
+
+    #[test]
+    fn flatten_adf_fields_converts_every_rich_text_field() {
+        let doc = |text: &str| {
+            json!({"type": "doc", "version": 1, "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": text}]}
+            ]})
+        };
+        let mut issue = json!({"fields": {
+            "environment": doc("env-secret"),
+            "customfield_1": doc("custom-secret"),
+            "worklog": {"worklogs": [{"comment": doc("worklog-secret")}]},
+            "customfield_2": {"type": "doc"},
+            "customfield_3": {"nested": ["keep", 42, true]},
+            "customfield_4": {"type": "doc", "content": [{"type": "paragraph", "content": [
+                {"type": "text", "text": "AKIA", "marks": [{"type": "strong"}]},
+                {"type": "text", "text": "IOSFODNN7EXAMPLE"}
+            ]}]}
+        }});
+
+        flatten_adf_fields(&mut issue);
+
+        assert_eq!(issue["fields"]["environment"], "env-secret");
+        assert_eq!(issue["fields"]["customfield_1"], "custom-secret");
+        assert_eq!(issue["fields"]["worklog"]["worklogs"][0]["comment"], "worklog-secret");
+        assert_eq!(issue["fields"]["customfield_2"], json!({"type": "doc"}));
+        assert_eq!(issue["fields"]["customfield_3"], json!({"nested": ["keep", 42, true]}));
+        assert_eq!(issue["fields"]["customfield_4"], "AKIAIOSFODNN7EXAMPLE");
     }
 }

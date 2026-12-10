@@ -14,6 +14,12 @@ All notable changes to this project will be documented in this file.
 - `kingfisher scan jira --include-attachments` downloads the files attached to each issue and
   scans their content, within `--max-file-size`. Off by default.
 
+### Changed
+
+- Jira Cloud rich-text fields other than the description and comments (environment, worklog
+  comments, custom fields) are now flattened to plain text before scanning, so a secret split
+  across formatted runs is matched.
+
 ## [v2.22.0]
 
 ### Changed
