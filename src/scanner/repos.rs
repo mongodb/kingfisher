@@ -1232,6 +1232,7 @@ pub async fn fetch_jira_issues(
             include_comments: args.input_specifier_args.jira_include_comments,
             include_changelog: args.input_specifier_args.jira_include_changelog,
             include_attachments: args.input_specifier_args.jira_include_attachments,
+            include_project_properties: args.input_specifier_args.jira_include_project_properties,
             max_attachment_bytes: args.content_filtering_args.max_file_size_bytes(),
         },
     )

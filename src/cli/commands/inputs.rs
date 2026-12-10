@@ -301,6 +301,10 @@ pub struct InputSpecifierArgs {
     #[arg(long = "jira-include-attachments", requires = "jira_url", hide = true)]
     pub jira_include_attachments: bool,
 
+    /// Export Jira project properties (app configuration) and include them in the scan
+    #[arg(long = "jira-include-project-properties", requires = "jira_url", hide = true)]
+    pub jira_include_project_properties: bool,
+
     /// Confluence base URL (e.g. <https://confluence.example.com>)
     #[arg(long, value_hint = ValueHint::Url, requires = "cql", hide = true)]
     pub confluence_url: Option<Url>,

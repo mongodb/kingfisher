@@ -1109,7 +1109,8 @@ KF_JIRA_TOKEN="token" kingfisher scan jira --url https://jira.company.com \
 
 `--include-comments` writes and scans per-issue `comments.json` artifacts.  
 `--include-changelog` writes and scans per-issue `changelog.json` artifacts.  
-`--include-attachments` downloads the files attached to each issue into a per-issue `attachments/` folder and scans their content, including archives, Office documents and PDFs that Kingfisher unpacks. Files larger than `--max-file-size` are skipped. Jira Cloud serves attachments through a redirect to its media service; Kingfisher requests the file directly, so your credentials stay with Jira.
+`--include-attachments` downloads the files attached to each issue into a per-issue `attachments/` folder and scans their content, including archives, Office documents and PDFs that Kingfisher unpacks. Files larger than `--max-file-size` are skipped. Jira Cloud serves attachments through a redirect to its media service; Kingfisher requests the file directly, so your credentials stay with Jira. An attachment that cannot be downloaded, such as a restricted one, is skipped with a warning, and the 30-second timeout applies to each read rather than to the whole file.  
+`--include-project-properties` also scans the properties that apps store on the project of each matching issue (`/project/{key}/properties`), where some keep their configuration and credentials. They are written to `<PROJECT>/project-properties.json`, and findings link to the project. It costs one request per project plus one per property, with a few in flight at a time; a project whose properties cannot be read is skipped with a warning.
 
 ### Scan the last 1,000 Jira issues
 

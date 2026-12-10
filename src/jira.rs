@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use futures::StreamExt;
+use futures::{StreamExt, stream};
 use kingfisher_scanner::validation::limits::NetworkLimits;
 use reqwest::{Client, RequestBuilder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -140,6 +140,8 @@ pub struct DownloadIssueArtifactsOptions {
     pub include_changelog: bool,
     /// Download the files attached to each issue so their content is scanned.
     pub include_attachments: bool,
+    /// Export the properties apps store on each project, which can hold their configuration.
+    pub include_project_properties: bool,
     /// Attachments larger than this many bytes are skipped.
     pub max_attachment_bytes: Option<u64>,
 }
@@ -371,7 +373,7 @@ fn flatten_comment_bodies(comments: &mut [serde_json::Value]) {
     }
 }
 
-fn build_http_client(ignore_certs: bool) -> Result<Client> {
+fn http_client_builder(ignore_certs: bool) -> Result<reqwest::ClientBuilder> {
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .danger_accept_invalid_certs(ignore_certs);
@@ -393,8 +395,24 @@ fn build_http_client(ignore_certs: bool) -> Result<Client> {
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         builder = builder.tls_backend_preconfigured(tls);
     }
+    Ok(builder)
+}
+
+fn build_http_client(ignore_certs: bool) -> Result<Client> {
+    let mut builder = http_client_builder(ignore_certs)?;
     if !kingfisher_scanner::validation::limits::NetworkLimits::current().no_timeouts {
         builder = builder.timeout(Duration::from_secs(30));
+    }
+    builder.build().context("Failed to build HTTP client")
+}
+
+/// Like `build_http_client`, but a file may take as long as it keeps arriving: the timeout
+/// applies to each read, not to the whole download, which a large attachment would exceed.
+fn build_download_client(ignore_certs: bool) -> Result<Client> {
+    let mut builder = http_client_builder(ignore_certs)?;
+    if !kingfisher_scanner::validation::limits::NetworkLimits::current().no_timeouts {
+        builder =
+            builder.connect_timeout(Duration::from_secs(30)).read_timeout(Duration::from_secs(30));
     }
     builder.build().context("Failed to build HTTP client")
 }
@@ -710,12 +728,12 @@ pub async fn fetch_issues(
 fn validate_issue_key(issue_key: &str) -> Result<()> {
     // Project keys may contain underscores. This guards path/URL syntax, not the
     // administrator-configurable project-key grammar or numeric-ID resolution.
-    anyhow::ensure!(
-        !issue_key.is_empty()
-            && issue_key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-        "Invalid Jira issue key"
-    );
+    anyhow::ensure!(is_path_safe_key(issue_key), "Invalid Jira issue key");
     Ok(())
+}
+
+fn is_path_safe_key(key: &str) -> bool {
+    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 pub async fn fetch_comments(
@@ -809,6 +827,60 @@ pub async fn fetch_changelog(
         start_at = next;
     }
     Ok(JiraChangelog { histories })
+}
+
+#[derive(Deserialize)]
+struct JiraPropertyKeys {
+    #[serde(default)]
+    keys: Vec<JiraPropertyKey>,
+}
+
+#[derive(Deserialize)]
+struct JiraPropertyKey {
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct JiraProperty {
+    #[serde(default)]
+    value: serde_json::Value,
+}
+
+/// Every property stored on a project, by key. Apps keep their configuration here, and some
+/// store credentials in it.
+pub async fn fetch_project_properties(
+    jira_url: &Url,
+    project_key: &str,
+    ignore_certs: bool,
+) -> Result<BTreeMap<String, serde_json::Value>> {
+    anyhow::ensure!(is_path_safe_key(project_key), "Invalid Jira project key");
+    let client = build_http_client(ignore_certs)?;
+    let auth = JiraAuth::from_env()?;
+    let list_url = jira_api_url(jira_url, &format!("project/{project_key}/properties"))?;
+    let listed: JiraPropertyKeys = jira_json(jira_get(&client, &auth, list_url.clone()).await?)
+        .await
+        .context("Failed to parse Jira project properties response")?;
+
+    let (client, auth, list_url) = (&client, &auth, &list_url);
+    let mut values = stream::iter(listed.keys)
+        .map(|entry| async move {
+            // `push` percent-encodes the key, which may hold characters such as `:` or `*`.
+            let mut url = list_url.clone();
+            url.path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("Jira URL cannot be used as an API base"))?
+                .push(&entry.key);
+            let property: JiraProperty = jira_json(jira_get(client, auth, url).await?)
+                .await
+                .context("Failed to parse a Jira project property")?;
+            anyhow::Ok((entry.key, property.value))
+        })
+        .buffered(4);
+    let mut properties = BTreeMap::new();
+    while let Some(property) = values.next().await {
+        let (key, value) = property?;
+        properties.insert(key, value);
+    }
+    Ok(properties)
 }
 
 /// An entry of an issue's `attachment` field.
@@ -930,9 +1002,11 @@ async fn download_issue_attachments(
             && size > limit
         {
             tracing::warn!(
-                "Skipping Jira attachment {id} of {}: {size} bytes exceeds the max file size \
-                 limit of {limit} bytes",
-                issue.key
+                "Skipping Jira attachment {:?} ({id}) of {}: {} exceeds --max-file-size ({})",
+                attachment.filename,
+                issue.key,
+                mib(size),
+                mib(limit)
             );
             continue;
         }
@@ -948,20 +1022,36 @@ async fn download_issue_attachments(
         };
         tokio::fs::create_dir_all(&dir).await?;
         let dest = dir.join(attachment_file_name(&id, &attachment.filename));
-        let complete = download_attachment(client, auth, url, &dest, limit)
-            .await
-            .with_context(|| format!("Failed to download Jira attachment {id} of {}", issue.key))?;
+        let complete = match download_attachment(client, auth, url, &dest, limit).await {
+            Ok(complete) => complete,
+            Err(error) => {
+                // One unreadable attachment, such as a restricted one, must not end the scan.
+                let _ = tokio::fs::remove_file(&dest).await;
+                tracing::warn!(
+                    "Skipping Jira attachment {:?} ({id}) of {}: {error:#}",
+                    attachment.filename,
+                    issue.key
+                );
+                continue;
+            }
+        };
         if complete {
             saved.push(dest);
         } else {
             tracing::warn!(
-                "Skipping Jira attachment {id} of {}: its download exceeds the max file size \
-                 limit",
+                "Skipping Jira attachment {:?} ({id}) of {}: its download exceeds \
+                 --max-file-size",
+                attachment.filename,
                 issue.key
             );
         }
     }
     Ok(saved)
+}
+
+/// Sizes in warnings, in the unit people compare against `--max-file-size`.
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 pub async fn download_issues_to_dir(
@@ -976,13 +1066,23 @@ pub async fn download_issues_to_dir(
     std::fs::create_dir_all(output_dir)?;
     let issues = fetch_issues(jira_url, jql, max_results, ignore_certs).await?;
     let attachment_http = if options.include_attachments {
-        Some((build_http_client(ignore_certs)?, JiraAuth::from_env()?))
+        Some((build_download_client(ignore_certs)?, JiraAuth::from_env()?))
     } else {
         None
     };
     let mut paths = Vec::new();
+    let mut projects = std::collections::BTreeSet::new();
     for issue in issues {
         validate_issue_key(&issue.key)?;
+        if options.include_project_properties {
+            let project = issue
+                .fields
+                .get("project")
+                .and_then(|project| project.get("key"))
+                .and_then(|key| key.as_str())
+                .or_else(|| issue.key.rsplit_once('-').map(|(project, _)| project));
+            projects.extend(project.map(str::to_owned));
+        }
         let issue_dir = issue_artifact_dir(output_dir, &issue.key);
         std::fs::create_dir_all(&issue_dir)?;
 
@@ -1022,6 +1122,23 @@ pub async fn download_issues_to_dir(
                 )
                 .await?,
             );
+        }
+    }
+
+    for project in projects {
+        match fetch_project_properties(jira_url, &project, ignore_certs).await {
+            Ok(properties) if !properties.is_empty() => {
+                // The first path segment is the project, so findings link to `/browse/<project>`.
+                let dir = issue_artifact_dir(output_dir, &project);
+                std::fs::create_dir_all(&dir)?;
+                let file = dir.join("project-properties.json");
+                std::fs::write(&file, serde_json::to_vec(&properties)?)?;
+                paths.push(file);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!("Skipping the properties of Jira project {project}: {error:#}");
+            }
         }
     }
     Ok(paths)
@@ -2641,7 +2758,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_attachment_download_names_the_attachment_and_issue() {
+    async fn a_failed_attachment_download_is_skipped_and_leaves_no_file() {
         let server = MockServer::start().await;
         mount_issue_with_attachments(
             &server,
@@ -2651,13 +2768,132 @@ mod tests {
         Mock::given(method("GET"))
             .and(path(CONTENT_501))
             .respond_with(ResponseTemplate::new(404))
+            .expect(1)
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let error = download_attachments_with(&server, dir.path(), true, None).await.unwrap_err();
+        let paths = download_attachments_with(&server, dir.path(), true, None).await.unwrap();
 
-        assert!(error.to_string().contains("attachment 501 of TEST-1"));
+        assert_eq!(paths, [dir.path().join("TEST-1").join("issue.json")]);
+        assert!(!dir.path().join("TEST-1").join("attachments").join("501-a.txt").exists());
+    }
+
+    async fn download_with_project_properties(
+        server: &MockServer,
+        dir: &Path,
+        include_project_properties: bool,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        temp_env::async_with_vars(
+            [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
+            super::download_issues_to_dir(
+                &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
+                "project = TEST",
+                10,
+                false,
+                &dir.to_path_buf(),
+                super::DownloadIssueArtifactsOptions {
+                    include_project_properties,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+    }
+
+    const PROJECT_PROPERTIES: &str = "/jira/rest/api/latest/project/TEST/properties";
+
+    #[tokio::test]
+    async fn project_properties_are_not_requested_unless_enabled() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(&server, json!([])).await;
+        Mock::given(method("GET"))
+            .and(path(PROJECT_PROPERTIES))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_project_properties(&server, dir.path(), false).await.unwrap();
+
+        assert_eq!(paths.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn project_properties_are_exported_once_per_project() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(&server, json!([])).await;
+        Mock::given(method("GET"))
+            .and(path(PROJECT_PROPERTIES))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "keys": [{"key": "app.config"}, {"key": "my key"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{PROJECT_PROPERTIES}/app.config")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"key": "app.config", "value": {"appToken": "token-value"}}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{PROJECT_PROPERTIES}/my%20key")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"key": "my key", "value": 7})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_project_properties(&server, dir.path(), true).await.unwrap();
+
+        // The project directory is named after the project, so findings link to its page.
+        let file = dir.path().join("TEST").join("project-properties.json");
+        assert_eq!(paths.last(), Some(&file));
+        let properties: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(properties["app.config"]["appToken"], "token-value");
+        assert_eq!(properties["my key"], 7);
+    }
+
+    #[tokio::test]
+    async fn unreadable_or_empty_project_properties_write_nothing() {
+        for listing in [
+            ResponseTemplate::new(403),
+            ResponseTemplate::new(200).set_body_json(json!({"keys": []})),
+        ] {
+            let server = MockServer::start().await;
+            mount_issue_with_attachments(&server, json!([])).await;
+            Mock::given(method("GET"))
+                .and(path(PROJECT_PROPERTIES))
+                .respond_with(listing)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+
+            let paths = download_with_project_properties(&server, dir.path(), true).await.unwrap();
+
+            assert_eq!(paths.len(), 1);
+            assert!(!dir.path().join("TEST").exists());
+        }
+    }
+
+    #[test]
+    fn project_keys_cannot_escape_the_url_or_the_output_directory() {
+        for key in ["", "A/B", "..", "A B", "A?x=1", "A\\B"] {
+            assert!(!super::is_path_safe_key(key), "{key:?}");
+        }
+        for key in ["TEST", "MY_PROJECT", "AB1", "TEST-1"] {
+            assert!(super::is_path_safe_key(key), "{key:?}");
+        }
     }
 
     #[test]

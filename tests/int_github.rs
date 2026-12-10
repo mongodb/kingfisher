@@ -118,6 +118,7 @@ fn test_github_remote_scan() -> Result<()> {
             jira_include_comments: false,
             jira_include_changelog: false,
             jira_include_attachments: false,
+            jira_include_project_properties: false,
             confluence_url: None,
             cql: None,
             confluence_options: Default::default(),

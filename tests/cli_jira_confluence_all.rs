@@ -103,6 +103,33 @@ fn jira_attachments_are_off_unless_requested() -> anyhow::Result<()> {
 }
 
 #[test]
+fn jira_project_properties_are_off_unless_requested() -> anyhow::Result<()> {
+    let argv = |extra: &[&'static str]| {
+        let mut argv = vec![
+            "kingfisher",
+            "scan",
+            "jira",
+            "--url",
+            "https://example.atlassian.net",
+            "--jql",
+            "project = TEST",
+            "--no-update-check",
+        ];
+        argv.extend_from_slice(extra);
+        argv
+    };
+
+    assert!(!scan_args_from(&argv(&[]))?.input_specifier_args.jira_include_project_properties);
+    assert!(
+        scan_args_from(&argv(&["--include-project-properties"]))?
+            .input_specifier_args
+            .jira_include_project_properties
+    );
+
+    Ok(())
+}
+
+#[test]
 fn jira_all_conflicts_with_an_explicit_max_results() {
     // The default value of `--max-results` must not trigger the conflict, but
     // passing both explicitly is contradictory and should be rejected.

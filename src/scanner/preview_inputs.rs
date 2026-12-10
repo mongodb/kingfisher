@@ -152,6 +152,11 @@ fn write_artifact_sources(out: &mut impl Write, args: &ScanArgs) -> io::Result<(
         write_field(out, "Include comments", yes_no(input.jira_include_comments))?;
         write_field(out, "Include changelog", yes_no(input.jira_include_changelog))?;
         write_field(out, "Include attachments", yes_no(input.jira_include_attachments))?;
+        write_field(
+            out,
+            "Include project properties",
+            yes_no(input.jira_include_project_properties),
+        )?;
     }
     if let Some(url) = &input.confluence_url {
         write_search(out, "Confluence", url, "CQL", max_results)?;
