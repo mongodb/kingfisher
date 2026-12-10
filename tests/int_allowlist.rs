@@ -130,6 +130,7 @@ fn run_skiplist(skip_regex: Vec<String>, skip_skipword: Vec<String>) -> Result<u
             jql: None,
             jira_include_comments: false,
             jira_include_changelog: false,
+            jira_include_attachments: false,
             confluence_url: None,
             cql: None,
             confluence_options: Default::default(),

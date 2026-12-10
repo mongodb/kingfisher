@@ -1231,6 +1231,8 @@ pub async fn fetch_jira_issues(
         jira::DownloadIssueArtifactsOptions {
             include_comments: args.input_specifier_args.jira_include_comments,
             include_changelog: args.input_specifier_args.jira_include_changelog,
+            include_attachments: args.input_specifier_args.jira_include_attachments,
+            max_attachment_bytes: args.content_filtering_args.max_file_size_bytes(),
         },
     )
     .await?;

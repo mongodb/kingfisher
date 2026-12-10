@@ -19,12 +19,17 @@ All notable changes to this project will be documented in this file.
   chosen spaces and `--cql` becomes optional when `--status` is used.
 - `kingfisher scan confluence --include-attachments` downloads the file of each attachment
   a query returns (for example `type = attachment`) and scans it, within `--max-file-size`.
+- `kingfisher scan jira --include-attachments` downloads the files attached to each issue and
+  scans their content, within `--max-file-size`. Off by default.
 
 ### Changed
 
 - Confluence scans now also write a plain-text copy of each page body next to its JSON export
   (tags removed, entities decoded, CDATA kept as written), so secrets holding characters such
   as `&`, `<`, quotes or backslashes are matched as typed.
+- Jira Cloud rich-text fields other than the description and comments (environment, worklog
+  comments, custom fields) are now flattened to plain text before scanning, so a secret split
+  across formatted runs is matched.
 
 ## [v2.22.0]
 
