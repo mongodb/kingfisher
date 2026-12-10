@@ -70,17 +70,28 @@ pub struct ConfluencePage {
     // exported pages keep their shape.
     #[serde(rename = "type", default, skip_serializing)]
     pub content_type: Option<String>,
-    #[serde(default, skip_serializing)]
+    // Written only when an attachment carries an upload comment, which is free text.
+    #[serde(default, skip_serializing_if = "has_no_upload_comment")]
     pub extensions: Option<ConfluenceExtensions>,
 }
 
-#[derive(Debug, Deserialize)]
+fn has_no_upload_comment(extensions: &Option<ConfluenceExtensions>) -> bool {
+    !extensions
+        .as_ref()
+        .and_then(|extensions| extensions.comment.as_deref())
+        .is_some_and(|comment| !comment.trim().is_empty())
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ConfluenceExtensions {
-    #[serde(rename = "fileSize", default)]
+    #[serde(rename = "fileSize", default, skip_serializing_if = "Option::is_none")]
     pub file_size: Option<u64>,
     /// For comments: `footer`, `inline` or `resolved`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// For attachments: the text entered when the file was uploaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -132,6 +143,9 @@ struct ConfluenceVersionEntry {
     number: u64,
     #[serde(rename = "createdAt", default)]
     created_at: Option<String>,
+    /// The note the editor left with this version, which is free text.
+    #[serde(default)]
+    message: Option<String>,
     // Versions of a page or blog post carry `page`; versions of a comment carry `comment`.
     #[serde(default)]
     page: Option<ConfluenceVersionPage>,
@@ -155,6 +169,8 @@ pub struct ConfluencePageVersion {
     pub version: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     pub body: Option<ConfluenceBody>,
 }
 
@@ -246,6 +262,19 @@ fn build_client(ignore_certs: bool) -> Result<Client> {
         .danger_accept_invalid_certs(ignore_certs);
     if !kingfisher_scanner::validation::limits::NetworkLimits::current().no_timeouts {
         builder = builder.timeout(Duration::from_secs(30));
+    }
+    builder.build().context("Failed to build HTTP client")
+}
+
+/// Like `build_client`, but a file may take as long as it keeps arriving: the timeout applies to
+/// each read, not to the whole download, which a large attachment would exceed.
+fn build_download_client(ignore_certs: bool) -> Result<Client> {
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(ignore_certs);
+    if !kingfisher_scanner::validation::limits::NetworkLimits::current().no_timeouts {
+        builder =
+            builder.connect_timeout(Duration::from_secs(30)).read_timeout(Duration::from_secs(30));
     }
     builder.build().context("Failed to build HTTP client")
 }
@@ -480,6 +509,7 @@ async fn fetch_page_versions(
             ConfluencePageVersion {
                 id: page_id.to_owned(),
                 title,
+                message: entry.message.filter(|message| !message.trim().is_empty()),
                 version: entry.number,
                 created_at: entry.created_at,
                 body,
@@ -838,9 +868,16 @@ async fn download_attachments(
                 return anyhow::Ok(None);
             }
             let dest = output_dir.join(attachment_file_name(index, &id, &title));
-            let saved = download_attachment(client, auth, url, &dest, limit)
-                .await
-                .with_context(|| format!("Failed to download Confluence attachment {id}"))?;
+            let saved = match download_attachment(client, auth, url, &dest, limit).await {
+                Ok(saved) => saved,
+                Err(error) => {
+                    // One unreadable attachment, such as a restricted or removed one, must not
+                    // end a scan of thousands.
+                    let _ = tokio::fs::remove_file(&dest).await;
+                    warn!("Skipping Confluence attachment {id}: {error:#}");
+                    return Ok(None);
+                }
+            };
             if !saved {
                 warn!(
                     "Skipping Confluence attachment {id}: its download exceeds the max file size \
@@ -1134,15 +1171,18 @@ pub async fn download_pages_to_dir(
                 }
             }
         }
-        download_attachments(
-            attachment_targets,
-            &client,
-            &auth,
-            output_dir,
-            options.max_attachment_bytes,
-            &mut paths,
-        )
-        .await?;
+        if !attachment_targets.is_empty() {
+            let download_client = build_download_client(ignore_certs)?;
+            download_attachments(
+                attachment_targets,
+                &download_client,
+                &auth,
+                output_dir,
+                options.max_attachment_bytes,
+                &mut paths,
+            )
+            .await?;
+        }
     }
     Ok(paths)
 }
@@ -2407,20 +2447,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_attachment_download_names_the_attachment() {
+    async fn a_failed_attachment_download_is_skipped_and_leaves_no_file() {
         let server = MockServer::start().await;
         mount_attachment_search(&server, DOWNLOAD, None).await;
         Mock::given(method("GET"))
             .and(path(DOWNLOAD))
             .respond_with(ResponseTemplate::new(404))
+            .expect(1)
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let error =
-            download_attachments_with(&server.uri(), dir.path(), true, None).await.unwrap_err();
+        let paths = download_attachments_with(&server.uri(), dir.path(), true, None).await.unwrap();
 
-        assert!(error.to_string().contains("att9"));
+        assert_eq!(paths.len(), 1);
+        assert!(!dir.path().join("0-att9-report.pdf").exists());
     }
 
     #[tokio::test]
@@ -2436,10 +2477,64 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let error =
-            download_attachments_with(&server.uri(), dir.path(), true, None).await.unwrap_err();
+        let paths = download_attachments_with(&server.uri(), dir.path(), true, None).await.unwrap();
 
-        assert!(format!("{error:#}").contains("redirected too many times"));
+        assert_eq!(paths.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_upload_comment_of_an_attachment_is_exported() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [
+                    {"id": "att1", "type": "attachment", "title": "a.txt",
+                     "extensions": {"fileSize": 3, "comment": "upload note"},
+                     "_links": {"webui": "/pages/1"}},
+                    {"id": "att2", "type": "attachment", "title": "b.txt",
+                     "extensions": {"fileSize": 3, "comment": ""},
+                     "_links": {"webui": "/pages/1"}}
+                ],
+                "_links": {}
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_attachments_with(&server.uri(), dir.path(), false, None).await.unwrap();
+
+        let with_comment = std::fs::read_to_string(&paths[0].0).unwrap();
+        assert!(with_comment.contains("upload note"));
+        let without = std::fs::read_to_string(&paths[1].0).unwrap();
+        assert!(!without.contains("extensions"));
+    }
+
+    #[tokio::test]
+    async fn version_messages_are_exported_when_present() {
+        let server = MockServer::start().await;
+        mount_search(&server, "").await;
+        let mut noted = version(2, "earlier");
+        noted["message"] = json!("rotated the key");
+        let mut blank = version(1, "first");
+        blank["message"] = json!(" ");
+        Mock::given(method("GET"))
+            .and(path("/api/v2/pages/42/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [version(3, "current"), noted, blank],
+                "_links": {}
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_versions(&server.uri(), dir.path(), true).await.unwrap();
+
+        let second = std::fs::read_to_string(&paths[1].0).unwrap();
+        assert!(second.contains("rotated the key"));
+        let first = std::fs::read_to_string(&paths[3].0).unwrap();
+        assert!(!first.contains("message"));
     }
 
     #[test]

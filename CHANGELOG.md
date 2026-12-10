@@ -23,6 +23,10 @@ All notable changes to this project will be documented in this file.
 - Confluence scans now also write a plain-text copy of each page body next to its JSON export
   (tags removed, entities decoded, CDATA kept as written), so secrets holding characters such
   as `&`, `<`, quotes or backslashes are matched as typed.
+- Confluence attachments that cannot be downloaded are skipped with a warning instead of ending
+  the scan, and the 30-second timeout now applies to each read of a download rather than to the
+  whole file, so large attachments are no longer cut off. Version messages and attachment upload
+  comments are exported and scanned.
 
 ## [v2.22.0]
 
