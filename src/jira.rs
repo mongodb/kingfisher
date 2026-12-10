@@ -483,6 +483,39 @@ async fn jira_get(client: &Client, auth: &JiraAuth, url: Url) -> Result<reqwest:
     unreachable!("bounded retry loop returns")
 }
 
+/// The address people open the site at, for links shown in reports. Only the Atlassian API
+/// gateway (`/ex/jira/<cloudId>`) needs it, because a browser cannot use that address; every
+/// other `--url` returns `None` without a request, as does any failure.
+pub async fn browser_site_url(jira_url: &Url, ignore_certs: bool) -> Option<String> {
+    if !jira_url.path().starts_with("/ex/jira/") {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct ServerInfo {
+        #[serde(rename = "baseUrl")]
+        base_url: String,
+    }
+    let fetched: Result<ServerInfo> = async {
+        let client = build_http_client(ignore_certs)?;
+        let auth = JiraAuth::from_env()?;
+        let url = jira_api_url(jira_url, "serverInfo")?;
+        jira_json(jira_get(&client, &auth, url).await?).await
+    }
+    .await;
+    let base = match fetched {
+        Ok(info) => Url::parse(&info.base_url).ok(),
+        Err(error) => {
+            tracing::debug!("Could not resolve the Jira site address for links: {error:#}");
+            None
+        }
+    }?;
+    let usable = matches!(base.scheme(), "http" | "https")
+        && base.host_str().is_some()
+        && base.query().is_none()
+        && base.fragment().is_none();
+    usable.then(|| base.as_str().trim_end_matches('/').to_owned())
+}
+
 /// Fail before acquiring issue artifacts when a URL or credentials are invalid.
 pub async fn check_access(jira_url: &Url, ignore_certs: bool) -> Result<()> {
     let auth = JiraAuth::from_env()?;
@@ -1692,6 +1725,58 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    async fn site_url_with(
+        base: &str,
+        server_info: Option<wiremock::ResponseTemplate>,
+    ) -> Option<String> {
+        let server = wiremock::MockServer::start().await;
+        let expected = u64::from(server_info.is_some());
+        if let Some(response) = server_info {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/ex/jira/abc/rest/api/3/serverInfo"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let url = url::Url::parse(&format!("{}{base}", server.uri())).unwrap();
+        let site = temp_env::async_with_vars(
+            [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
+            super::browser_site_url(&url, false),
+        )
+        .await;
+        assert_eq!(server.received_requests().await.unwrap().len() as u64, expected);
+        site
+    }
+
+    #[tokio::test]
+    async fn the_gateway_site_address_comes_from_server_info() {
+        let info = wiremock::ResponseTemplate::new(200)
+            .set_body_json(json!({"baseUrl": "https://example.atlassian.net/"}));
+
+        let site = site_url_with("/ex/jira/abc/rest/api/3", Some(info)).await;
+
+        assert_eq!(site.as_deref(), Some("https://example.atlassian.net"));
+    }
+
+    #[tokio::test]
+    async fn other_urls_are_not_asked_for_a_site_address() {
+        assert_eq!(site_url_with("/jira/rest/api/latest", None).await, None);
+        assert_eq!(site_url_with("", None).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_unusable_site_address_is_ignored() {
+        for response in [
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({"baseUrl": "javascript:x"})),
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({"baseUrl": "/relative"})),
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({"other": 1})),
+            wiremock::ResponseTemplate::new(403),
+        ] {
+            assert_eq!(site_url_with("/ex/jira/abc/rest/api/3", Some(response)).await, None);
         }
     }
 

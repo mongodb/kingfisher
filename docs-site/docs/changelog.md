@@ -47,6 +47,8 @@ All notable changes to this project will be documented in this file.
   address the server reports (`_links.base`) instead of the `--url` address, so they open.
   Warnings about skipped attachments now name the file, its size against `--max-file-size` and
   its link.
+- When scanning through the Atlassian API gateway, Jira finding links use the site address that
+  `serverInfo` reports instead of the `--url` address, so they open in a browser.
 
 ## [v2.22.0]
 
