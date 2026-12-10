@@ -20,6 +20,8 @@ All notable changes to this project will be documented in this file.
 - Jira Cloud rich-text fields other than the description and comments (environment, worklog
   comments, custom fields) are now flattened to plain text before scanning, so a secret split
   across formatted runs is matched.
+- When scanning through the Atlassian API gateway, Jira finding links use the site address that
+  `serverInfo` reports instead of the `--url` address, so they open in a browser.
 
 ## [v2.22.0]
 

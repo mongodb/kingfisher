@@ -453,10 +453,18 @@ impl DetailsReporter {
         path: &std::path::Path,
         args: &cli::commands::scan::ScanArgs,
     ) -> Option<String> {
-        // drop any trailing slash so we don’t end up with “//browse/…”
-        let jira_url = args.input_specifier_args.jira_url.as_ref()?.as_str().trim_end_matches('/');
-
         let ds = self.datastore.lock().ok()?;
+        // Behind the Atlassian API gateway the site address was resolved while fetching.
+        let jira_url = match ds.jira_site_url() {
+            Some(site) => site.to_owned(),
+            None => args
+                .input_specifier_args
+                .jira_url
+                .as_ref()?
+                .as_str()
+                .trim_end_matches('/')
+                .to_owned(),
+        };
         let root = ds.clone_root();
         let jira_dir = root.join("jira_issues");
         if path.starts_with(&jira_dir) {

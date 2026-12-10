@@ -1237,6 +1237,9 @@ pub async fn fetch_jira_issues(
         },
     )
     .await?;
+    if let Some(site) = jira::browser_site_url(&jira_url, global_args.ignore_certs).await {
+        datastore.lock().unwrap().set_jira_site_url(site);
+    }
     Ok(vec![output_dir])
 }
 
