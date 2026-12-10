@@ -83,6 +83,12 @@ pub struct ConfluenceBody {
     pub storage: Option<ConfluenceStorage>,
 }
 
+impl ConfluenceBody {
+    fn storage_value(&self) -> Option<&str> {
+        self.storage.as_ref()?.value.as_deref()
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ConfluenceStorage {
     #[serde(default)]
@@ -535,6 +541,133 @@ async fn list_pages_by_status(
     Ok(pages)
 }
 
+/// Index of the `>` that ends the tag starting `tag`, ignoring any inside quoted attributes.
+fn tag_end(tag: &str) -> usize {
+    let mut quote = None;
+    for (index, ch) in tag.char_indices().skip(1) {
+        match (quote, ch) {
+            (None, '>') => return index,
+            (None, '"' | '\'') => quote = Some(ch),
+            (Some(open), c) if c == open => quote = None,
+            _ => {}
+        }
+    }
+    tag.len()
+}
+
+/// Tags that end a line of text; Confluence macros and their parameters count as blocks.
+fn is_block_tag(tag: &str) -> bool {
+    let name = tag.trim_start_matches('/');
+    let name = name.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+    let name = name.to_ascii_lowercase();
+    name.starts_with("ac:")
+        || name.starts_with("ri:")
+        || matches!(
+            name.as_str(),
+            "p" | "br"
+                | "div"
+                | "li"
+                | "ul"
+                | "ol"
+                | "tr"
+                | "td"
+                | "th"
+                | "table"
+                | "pre"
+                | "blockquote"
+                | "hr"
+        )
+        || (name.len() == 2 && name.starts_with('h') && name.as_bytes()[1].is_ascii_digit())
+}
+
+fn decode_entity(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some(' '),
+        _ => {
+            let digits = name.strip_prefix('#')?;
+            let code = match digits.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => digits.parse().ok()?,
+            };
+            char::from_u32(code)
+        }
+    }
+}
+
+/// Appends `text` with its character references decoded; unknown ones are kept as written.
+fn push_decoded(out: &mut String, text: &str) {
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let decoded = rest[1..]
+            .find(';')
+            .filter(|&semi| semi <= 8)
+            .and_then(|semi| decode_entity(&rest[1..=semi]).map(|ch| (ch, semi + 2)));
+        match decoded {
+            Some((ch, len)) => {
+                out.push(ch);
+                rest = &rest[len..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+}
+
+/// Plain text of a Confluence storage-format body: tags and comments dropped, CDATA kept as
+/// written and character references decoded, with a line break after block elements.
+fn storage_to_text(storage: &str) -> String {
+    let mut out = String::with_capacity(storage.len() / 2);
+    let mut rest = storage;
+    while let Some(start) = rest.find('<') {
+        push_decoded(&mut out, &rest[..start]);
+        rest = &rest[start..];
+        if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
+            let end = cdata.find("]]>").unwrap_or(cdata.len());
+            out.push_str(&cdata[..end]);
+            rest = cdata.get(end + 3..).unwrap_or("");
+        } else if let Some(comment) = rest.strip_prefix("<!--") {
+            rest = comment.find("-->").and_then(|end| comment.get(end + 3..)).unwrap_or("");
+        } else {
+            let end = tag_end(rest);
+            if is_block_tag(&rest[1..end]) && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            rest = rest.get(end + 1..).unwrap_or("");
+        }
+    }
+    push_decoded(&mut out, rest);
+    out
+}
+
+/// Writes the plain text of `body` next to its JSON export. The JSON keeps the markup, encodes
+/// entities and escapes quotes and backslashes, so a secret holding such characters would not
+/// match there as typed.
+async fn write_text_copy(
+    json_file: &Path,
+    body: Option<&ConfluenceBody>,
+) -> Result<Option<PathBuf>> {
+    let Some(storage) = body.and_then(ConfluenceBody::storage_value) else {
+        return Ok(None);
+    };
+    let text = storage_to_text(storage);
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let file = json_file.with_extension("txt");
+    tokio::fs::write(&file, text).await?;
+    Ok(Some(file))
+}
+
 fn sanitize_filename_component(value: &str) -> String {
     let sanitized: String = value
         .chars()
@@ -757,7 +890,11 @@ pub async fn download_pages_to_dir(
                 ),
             }
         }
-        paths.push((file, link));
+        let text_file = write_text_copy(&file, page.body.as_ref()).await?;
+        paths.push((file, link.clone()));
+        if let Some(text_file) = text_file {
+            paths.push((text_file, link));
+        }
         if options.include_versions {
             match page.content_type.as_deref() {
                 None | Some("page") => version_targets.push((index, "pages", page.id)),
@@ -796,7 +933,11 @@ pub async fn download_pages_to_dir(
                         "{web_base}/pages/viewpage.action?pageId={page_id}&pageVersion={}",
                         version.version
                     );
-                    paths.push((file, link));
+                    let text_file = write_text_copy(&file, version.body.as_ref()).await?;
+                    paths.push((file, link.clone()));
+                    if let Some(text_file) = text_file {
+                        paths.push((text_file, link));
+                    }
                 }
             }
         }
@@ -1419,6 +1560,8 @@ mod tests {
             [
                 format!("{}/pages/42", server.uri()),
                 format!("{}/pages/viewpage.action?pageId=42&pageVersion=2", server.uri()),
+                format!("{}/pages/viewpage.action?pageId=42&pageVersion=2", server.uri()),
+                format!("{}/pages/viewpage.action?pageId=42&pageVersion=1", server.uri()),
                 format!("{}/pages/viewpage.action?pageId=42&pageVersion=1", server.uri()),
             ]
         );
@@ -1426,7 +1569,10 @@ mod tests {
             .iter()
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["0-42.json", "0-42.v2.json", "0-42.v1.json"]);
+        assert_eq!(
+            names,
+            ["0-42.json", "0-42.v2.json", "0-42.v2.txt", "0-42.v1.json", "0-42.v1.txt"]
+        );
         let old = std::fs::read_to_string(&paths[1].0).unwrap();
         assert!(old.contains("removed-secret"));
         assert!(!old.contains("current-body"));
@@ -1463,8 +1609,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(paths.len(), 3);
-        assert!(paths[2].0.ends_with("0-42.v1.json"));
+        assert_eq!(paths.len(), 5);
+        assert!(paths[3].0.ends_with("0-42.v1.json"));
     }
 
     #[tokio::test]
@@ -1569,7 +1715,16 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            ["0-42.json", "0-42.v2.json", "1-7.json", "2-att9.json", "3-5.json", "3-5.v2.json"]
+            [
+                "0-42.json",
+                "0-42.v2.json",
+                "0-42.v2.txt",
+                "1-7.json",
+                "2-att9.json",
+                "3-5.json",
+                "3-5.v2.json",
+                "3-5.v2.txt"
+            ]
         );
     }
 
@@ -1656,7 +1811,7 @@ mod tests {
             .iter()
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["0-7.json", "1-8.json"]);
+        assert_eq!(names, ["0-7.json", "0-7.txt", "1-8.json", "1-8.txt"]);
         assert_eq!(paths[0].1, format!("{}/pages/7", server.uri()));
         assert!(std::fs::read_to_string(&paths[0].0).unwrap().contains("body-7"));
     }
@@ -1700,8 +1855,11 @@ mod tests {
         let paths =
             download_with_status(&server.uri(), dir.path(), None, 10, options).await.unwrap();
 
-        assert_eq!(paths.len(), 2);
-        assert!(paths[1].0.ends_with("1-XYZ.json"));
+        let names: Vec<_> = paths
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["0-ABC.json", "0-ABC.txt", "1-XYZ.json", "1-XYZ.txt"]);
     }
 
     #[tokio::test]
@@ -1730,7 +1888,7 @@ mod tests {
             .iter()
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["0-42.json", "1-7.json"]);
+        assert_eq!(names, ["0-42.json", "1-7.json", "1-7.txt"]);
     }
 
     #[tokio::test]
@@ -1752,7 +1910,7 @@ mod tests {
         let paths =
             download_with_status(&server.uri(), dir.path(), None, 1, archived()).await.unwrap();
 
-        assert_eq!(paths.len(), 1);
+        assert_eq!(paths.len(), 2);
     }
 
     #[tokio::test]
@@ -1779,7 +1937,7 @@ mod tests {
         let paths =
             download_with_status(&server.uri(), dir.path(), None, 10, options).await.unwrap();
 
-        assert_eq!(paths.len(), 1);
+        assert_eq!(paths.len(), 2);
     }
 
     #[tokio::test]
@@ -1802,7 +1960,7 @@ mod tests {
         let paths =
             download_with_status(&server.uri(), dir.path(), None, 10, archived()).await.unwrap();
 
-        assert_eq!(paths.len(), 1);
+        assert_eq!(paths.len(), 2);
         assert!(paths[0].0.ends_with("0-5.json"));
     }
 
@@ -2026,5 +2184,72 @@ mod tests {
         assert!(name.len() < 160);
         assert_eq!(super::attachment_file_name(0, "att9", "../x"), "0-att9-_x");
         assert_eq!(super::attachment_file_name(0, "att9", "a\u{202e}b.txt"), "0-att9-a_b.txt");
+    }
+
+    #[test]
+    fn storage_text_drops_tags_and_decodes_entities() {
+        let text = super::storage_to_text(
+            "<p>pass &amp; word &lt;x&gt; &quot;q&quot; &#65;&#x42;&nbsp;z</p>",
+        );
+
+        assert_eq!(text, "pass & word <x> \"q\" AB z\n");
+    }
+
+    #[test]
+    fn storage_text_keeps_cdata_as_written() {
+        let text = super::storage_to_text(
+            "<ac:structured-macro ac:name=\"code\"><ac:plain-text-body><![CDATA[a<b>&amp;c]]></ac:plain-text-body></ac:structured-macro>",
+        );
+
+        assert_eq!(text, "a<b>&amp;c\n");
+    }
+
+    #[test]
+    fn storage_text_ignores_angle_brackets_inside_quoted_attributes() {
+        let text = super::storage_to_text("<a href=\"https://x/?a>b\" title='>'>link</a>");
+
+        assert_eq!(text, "link");
+    }
+
+    #[test]
+    fn storage_text_separates_blocks_and_skips_comments() {
+        assert_eq!(super::storage_to_text("<p>a</p><p>b</p>"), "a\nb\n");
+        assert_eq!(super::storage_to_text("x<!-- hidden -->y"), "xy");
+        assert_eq!(super::storage_to_text("one<br/>two<h2>three</h2>"), "one\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn storage_text_keeps_unknown_entities_and_survives_broken_markup() {
+        assert_eq!(super::storage_to_text("R&D &unknown; &"), "R&D &unknown; &");
+        assert_eq!(super::storage_to_text("a<b"), "a");
+        assert_eq!(super::storage_to_text("é&amp;ü<![CDATA[open"), "é&üopen");
+    }
+
+    #[tokio::test]
+    async fn page_bodies_are_also_written_as_plain_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "id": "42",
+                    "title": "Runbook",
+                    "body": {"storage": {"value": "<p>token=\"a&amp;b\\c\"</p>"}},
+                    "_links": {"webui": "/pages/42"}
+                }],
+                "_links": {}
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_versions(&server.uri(), dir.path(), false).await.unwrap();
+
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].0.ends_with("0-42.json"));
+        assert!(paths[1].0.ends_with("0-42.txt"));
+        assert_eq!(paths[1].1, paths[0].1);
+        assert_eq!(std::fs::read_to_string(&paths[1].0).unwrap(), "token=\"a&b\\c\"\n");
+        assert!(std::fs::read_to_string(&paths[0].0).unwrap().contains("a&amp;b"));
     }
 }

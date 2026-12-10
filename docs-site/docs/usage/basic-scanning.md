@@ -2093,6 +2093,8 @@ A CQL query only returns current pages. Add `--status archived`, `--status trash
 
 A search that returns attachments (`--cql "type = attachment and space = DOCS"`) normally scans only their metadata. Add `--include-attachments` to also download each attachment and scan its content, including archives, Office documents and PDFs that Kingfisher unpacks. Files larger than `--max-file-size` are skipped. On Confluence Cloud the download is redirected to Atlassian's media service; the redirect is followed without sending your credentials to it. To scan the comments of a space, search for them with `type = comment`; no extra option is needed.
 
+Each page body is scanned twice: as exported (JSON that keeps the Confluence markup) and as a plain-text copy with the tags removed and entities such as `&amp;` decoded, so a secret containing `&`, `<`, quotes or backslashes is matched as it was typed. The same finding is reported once.
+
 ```bash
 KF_CONFLUENCE_USER="user@example.com" KF_CONFLUENCE_TOKEN="token" \
   kingfisher scan confluence --url https://example.atlassian.net \

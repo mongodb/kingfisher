@@ -20,6 +20,12 @@ All notable changes to this project will be documented in this file.
 - `kingfisher scan confluence --include-attachments` downloads the file of each attachment
   a query returns (for example `type = attachment`) and scans it, within `--max-file-size`.
 
+### Changed
+
+- Confluence scans now also write a plain-text copy of each page body next to its JSON export
+  (tags removed, entities decoded, CDATA kept as written), so secrets holding characters such
+  as `&`, `<`, quotes or backslashes are matched as typed.
+
 ## [v2.22.0]
 
 ### Changed
