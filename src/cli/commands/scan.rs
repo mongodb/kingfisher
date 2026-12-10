@@ -973,6 +973,8 @@ impl ScanCommandArgs {
                         if args.all { UNLIMITED_RESULTS } else { args.max_results };
                     scan_args.input_specifier_args.jira_include_comments = args.include_comments;
                     scan_args.input_specifier_args.jira_include_changelog = args.include_changelog;
+                    scan_args.input_specifier_args.jira_include_attachments =
+                        args.include_attachments;
                     None
                 }
                 ScanInputCommand::Confluence(args) => {
@@ -1497,6 +1499,10 @@ pub struct JiraScanArgs {
     /// Include Jira issue changelog entries in the scan
     #[arg(long = "include-changelog", default_value_t = false)]
     pub include_changelog: bool,
+
+    /// Download the files attached to each issue and scan their content, up to --max-file-size
+    #[arg(long = "include-attachments", default_value_t = false)]
+    pub include_attachments: bool,
 }
 
 #[derive(Args, Debug, Clone)]

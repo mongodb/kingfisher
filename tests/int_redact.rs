@@ -98,6 +98,7 @@ async fn test_redact_hashes_finding_values() -> Result<()> {
             jql: None,
             jira_include_comments: false,
             jira_include_changelog: false,
+            jira_include_attachments: false,
             confluence_url: None,
             cql: None,
             max_results: 100,

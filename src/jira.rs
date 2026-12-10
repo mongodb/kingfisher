@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use futures::StreamExt;
 use kingfisher_scanner::validation::limits::NetworkLimits;
 use reqwest::{Client, RequestBuilder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -7,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use tokio::io::AsyncWriteExt;
 use url::Url;
 
 /// A Jira issue with its complete, untyped field map, including custom fields.
@@ -136,6 +138,10 @@ const JIRA_ISSUES_PAGE_SIZE: usize = 100;
 pub struct DownloadIssueArtifactsOptions {
     pub include_comments: bool,
     pub include_changelog: bool,
+    /// Download the files attached to each issue so their content is scanned.
+    pub include_attachments: bool,
+    /// Attachments larger than this many bytes are skipped.
+    pub max_attachment_bytes: Option<u64>,
 }
 
 /// Recursively extracts plain text from an Atlassian Document Format (ADF) node.
@@ -814,6 +820,159 @@ pub async fn fetch_changelog(
     Ok(JiraChangelog { histories })
 }
 
+/// An entry of an issue's `attachment` field.
+#[derive(Deserialize)]
+struct JiraAttachment {
+    id: serde_json::Value,
+    filename: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+impl JiraAttachment {
+    /// Jira ids are numeric, as a string or a number depending on the endpoint.
+    fn id(&self) -> Option<String> {
+        let id = match &self.id {
+            serde_json::Value::String(id) => id.clone(),
+            serde_json::Value::Number(id) => id.to_string(),
+            _ => return None,
+        };
+        (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+    }
+}
+
+/// Longest attachment name kept in a file name; long ones keep their start and their end.
+const MAX_ATTACHMENT_NAME_CHARS: usize = 80;
+
+fn attachment_file_name(id: &str, filename: &str) -> String {
+    let cleaned: String = filename
+        .chars()
+        .map(|ch| match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            // Zero-width and text-direction marks can disguise a file's real name.
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}' => '_',
+            c => c,
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches([' ', '.']);
+    let name = if cleaned.is_empty() {
+        "attachment".to_string()
+    } else if cleaned.chars().count() > MAX_ATTACHMENT_NAME_CHARS {
+        let head: String = cleaned.chars().take(64).collect();
+        let tail: Vec<char> = cleaned.chars().rev().take(15).collect();
+        format!("{head}_{}", tail.into_iter().rev().collect::<String>())
+    } else {
+        cleaned.to_string()
+    };
+    format!("{id}-{name}")
+}
+
+/// Downloads one attachment to `dest`. Returns false, leaving no file, when it exceeds `limit`.
+async fn download_attachment(
+    client: &Client,
+    auth: &JiraAuth,
+    mut url: Url,
+    dest: &Path,
+    limit: Option<u64>,
+) -> Result<bool> {
+    // Without this Jira Cloud answers with a redirect to its media service.
+    url.query_pairs_mut().append_pair("redirect", "false");
+    let response = jira_get(client, auth, url).await?;
+    if let (Some(limit), Some(length)) = (limit, response.content_length())
+        && length > limit
+    {
+        return Ok(false);
+    }
+
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .with_context(|| format!("Failed to create {}", dest.display()))?;
+    let mut body = response.bytes_stream();
+    let mut written = 0u64;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk
+            .map_err(reqwest::Error::without_url)
+            .context("Failed while downloading a Jira attachment")?;
+        written = written.saturating_add(chunk.len() as u64);
+        if limit.is_some_and(|limit| written > limit) {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Ok(false);
+        }
+        file.write_all(&chunk)
+            .await
+            .with_context(|| format!("Failed to write {}", dest.display()))?;
+    }
+    file.flush().await.with_context(|| format!("Failed to write {}", dest.display()))?;
+    Ok(true)
+}
+
+/// Downloads the files attached to an issue into `<issue dir>/attachments`.
+async fn download_issue_attachments(
+    client: &Client,
+    auth: &JiraAuth,
+    jira_url: &Url,
+    issue: &JiraIssue,
+    issue_dir: &Path,
+    limit: Option<u64>,
+) -> Result<Vec<PathBuf>> {
+    let mut saved = Vec::new();
+    let Some(entries) = issue.fields.get("attachment").and_then(|value| value.as_array()) else {
+        return Ok(saved);
+    };
+    let dir = issue_dir.join("attachments");
+    for entry in entries {
+        let Ok(attachment) = serde_json::from_value::<JiraAttachment>(entry.clone()) else {
+            continue;
+        };
+        let Some(id) = attachment.id() else {
+            tracing::debug!(issue = issue.key.as_str(), "Jira attachment has no numeric id");
+            continue;
+        };
+        if let (Some(limit), Some(size)) = (limit, attachment.size)
+            && size > limit
+        {
+            tracing::warn!(
+                "Skipping Jira attachment {id} of {}: {size} bytes exceeds the max file size \
+                 limit of {limit} bytes",
+                issue.key
+            );
+            continue;
+        }
+        // `content` is the download URL, on the same host as the API; anything else is ignored.
+        let url = match attachment
+            .content
+            .as_deref()
+            .and_then(|content| Url::parse(content).ok())
+            .filter(|content| content.origin() == jira_url.origin())
+        {
+            Some(url) => url,
+            None => jira_api_url(jira_url, &format!("attachment/content/{id}"))?,
+        };
+        tokio::fs::create_dir_all(&dir).await?;
+        let dest = dir.join(attachment_file_name(&id, &attachment.filename));
+        let complete = download_attachment(client, auth, url, &dest, limit)
+            .await
+            .with_context(|| format!("Failed to download Jira attachment {id} of {}", issue.key))?;
+        if complete {
+            saved.push(dest);
+        } else {
+            tracing::warn!(
+                "Skipping Jira attachment {id} of {}: its download exceeds the max file size \
+                 limit",
+                issue.key
+            );
+        }
+    }
+    Ok(saved)
+}
+
 pub async fn download_issues_to_dir(
     jira_url: &Url,
     jql: &str,
@@ -825,6 +984,11 @@ pub async fn download_issues_to_dir(
     check_access(jira_url, ignore_certs).await?;
     std::fs::create_dir_all(output_dir)?;
     let issues = fetch_issues(jira_url, jql, max_results, ignore_certs).await?;
+    let attachment_http = if options.include_attachments {
+        Some((build_http_client(ignore_certs)?, JiraAuth::from_env()?))
+    } else {
+        None
+    };
     let mut paths = Vec::new();
     for issue in issues {
         validate_issue_key(&issue.key)?;
@@ -853,6 +1017,20 @@ pub async fn download_issues_to_dir(
             let file = issue_dir.join("changelog.json");
             std::fs::write(&file, serde_json::to_vec(&changelog)?)?;
             paths.push(file);
+        }
+
+        if let Some((client, auth)) = &attachment_http {
+            paths.extend(
+                download_issue_attachments(
+                    client,
+                    auth,
+                    jira_url,
+                    &issue,
+                    &issue_dir,
+                    options.max_attachment_bytes,
+                )
+                .await?,
+            );
         }
     }
     Ok(paths)
@@ -1048,6 +1226,7 @@ mod tests {
             super::DownloadIssueArtifactsOptions {
                 include_comments: true,
                 include_changelog: false,
+                ..Default::default()
             },
         ))
         .await
@@ -1105,6 +1284,7 @@ mod tests {
             super::DownloadIssueArtifactsOptions {
                 include_comments: true,
                 include_changelog: false,
+                ..Default::default()
             },
         ))
         .await
@@ -1315,6 +1495,7 @@ mod tests {
                 super::DownloadIssueArtifactsOptions {
                     include_comments: true,
                     include_changelog: true,
+                    ..Default::default()
                 },
             ),
         )
@@ -1430,6 +1611,7 @@ mod tests {
     };
     use kingfisher_scanner::validation::limits::NetworkLimits;
     use serde_json::json;
+    use std::path::{Path, PathBuf};
     use url::Url;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -2250,5 +2432,251 @@ mod tests {
             issue_value.pointer("/fields/description").and_then(|v| v.as_str()),
             Some("AKIAIOSFODNN7EXAMPLE")
         );
+    }
+
+    fn attachment_entry(
+        server: &MockServer,
+        id: u64,
+        name: &str,
+        size: Option<u64>,
+    ) -> serde_json::Value {
+        let mut entry = json!({
+            "id": id.to_string(),
+            "filename": name,
+            "content": format!("{}/jira/rest/api/latest/attachment/content/{id}", server.uri())
+        });
+        if let Some(size) = size {
+            entry["size"] = json!(size);
+        }
+        entry
+    }
+
+    async fn mount_issue_with_attachments(server: &MockServer, attachments: serde_json::Value) {
+        let issue = json!({
+            "self": format!("{}/jira/rest/api/latest/issue/TEST-1", server.uri()),
+            "key": "TEST-1",
+            "id": "10000",
+            "fields": {"summary": "example", "attachment": attachments}
+        });
+        for (endpoint, body) in [
+            ("myself", json!({"accountId": "user-1"})),
+            ("search", json!({"issues": [issue], "total": 1})),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/jira/rest/api/latest/{endpoint}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(server)
+                .await;
+        }
+    }
+
+    async fn download_attachments_with(
+        server: &MockServer,
+        dir: &Path,
+        include_attachments: bool,
+        max_attachment_bytes: Option<u64>,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        temp_env::async_with_vars(
+            [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
+            super::download_issues_to_dir(
+                &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
+                "project = TEST",
+                10,
+                false,
+                &dir.to_path_buf(),
+                super::DownloadIssueArtifactsOptions {
+                    include_attachments,
+                    max_attachment_bytes,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+    }
+
+    const CONTENT_501: &str = "/jira/rest/api/latest/attachment/content/501";
+
+    #[tokio::test]
+    async fn attachments_are_not_downloaded_unless_enabled() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(
+            &server,
+            json!([attachment_entry(&server, 501, "a.txt", Some(9))]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(CONTENT_501))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_attachments_with(&server, dir.path(), false, None).await.unwrap();
+
+        assert_eq!(paths.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn attachments_are_downloaded_without_the_media_redirect() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(
+            &server,
+            json!([attachment_entry(&server, 501, "config.txt", Some(11))]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(CONTENT_501))
+            .and(query_param("redirect", "false"))
+            .and(wiremock::matchers::basic_auth("user@example.com", "test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"file-bytes!".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_attachments_with(&server, dir.path(), true, None).await.unwrap();
+
+        let expected = dir.path().join("TEST-1").join("attachments").join("501-config.txt");
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&expected));
+        assert_eq!(std::fs::read(expected).unwrap(), b"file-bytes!");
+    }
+
+    #[tokio::test]
+    async fn attachments_over_the_size_limit_are_skipped_without_a_request() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(
+            &server,
+            json!([attachment_entry(&server, 501, "big.bin", Some(100))]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(CONTENT_501))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_attachments_with(&server, dir.path(), true, Some(5)).await.unwrap();
+
+        assert_eq!(paths.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn attachments_larger_than_announced_leave_no_file() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(
+            &server,
+            json!([attachment_entry(&server, 501, "big.bin", None)]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(CONTENT_501))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 10]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_attachments_with(&server, dir.path(), true, Some(5)).await.unwrap();
+
+        assert_eq!(paths.len(), 1);
+        assert!(!dir.path().join("TEST-1").join("attachments").join("501-big.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn a_content_url_on_another_host_is_replaced_by_the_api_url() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(
+            &server,
+            json!([{"id": 501, "filename": "a.txt", "content": "https://evil.example/x"}]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(CONTENT_501))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ok".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_attachments_with(&server, dir.path(), true, None).await.unwrap();
+
+        assert_eq!(paths.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn malformed_attachment_entries_are_ignored() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(
+            &server,
+            json!([{"id": "../1", "filename": "x"}, {"id": 501}, "text", {"id": true, "filename": "y"}]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_attachments_with(&server, dir.path(), true, None).await;
+
+        assert_eq!(paths.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn attachment_names_cannot_escape_the_attachments_directory() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(
+            &server,
+            json!([attachment_entry(&server, 501, "../../etc/passwd", None)]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(CONTENT_501))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".to_vec()))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_attachments_with(&server, dir.path(), true, None).await.unwrap();
+
+        let saved = paths.last().unwrap();
+        assert_eq!(saved.parent().unwrap(), dir.path().join("TEST-1").join("attachments"));
+        assert_eq!(saved.file_name().unwrap(), "501-_.._etc_passwd");
+    }
+
+    #[tokio::test]
+    async fn a_failed_attachment_download_names_the_attachment_and_issue() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(
+            &server,
+            json!([attachment_entry(&server, 501, "a.txt", None)]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(CONTENT_501))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let error = download_attachments_with(&server, dir.path(), true, None).await.unwrap_err();
+
+        assert!(error.to_string().contains("attachment 501 of TEST-1"));
+    }
+
+    #[test]
+    fn long_attachment_names_keep_their_extension() {
+        let name = super::attachment_file_name("7", &format!("{}.pdf", "a".repeat(300)));
+
+        assert!(name.starts_with("7-"));
+        assert!(name.ends_with(".pdf"));
+        assert!(name.len() < 150);
+        assert_eq!(super::attachment_file_name("7", " ... "), "7-attachment");
+        assert_eq!(super::attachment_file_name("7", "a\u{202e}b.txt"), "7-a_b.txt");
     }
 }

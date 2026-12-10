@@ -297,6 +297,10 @@ pub struct InputSpecifierArgs {
     #[arg(long = "jira-include-changelog", requires = "jira_url", hide = true)]
     pub jira_include_changelog: bool,
 
+    /// Download Jira issue attachments and include their content in the scan
+    #[arg(long = "jira-include-attachments", requires = "jira_url", hide = true)]
+    pub jira_include_attachments: bool,
+
     /// Confluence base URL (e.g. <https://confluence.example.com>)
     #[arg(long, value_hint = ValueHint::Url, requires = "cql", hide = true)]
     pub confluence_url: Option<Url>,

@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- `kingfisher scan jira --include-attachments` downloads the files attached to each issue and
+  scans their content, within `--max-file-size`. Off by default.
+
 ## [v2.22.0]
 
 ### Changed

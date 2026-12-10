@@ -2023,7 +2023,8 @@ KF_JIRA_TOKEN="token" kingfisher scan jira --url https://jira.company.com \
 ```
 
 `--include-comments` writes and scans per-issue `comments.json` artifacts.  
-`--include-changelog` writes and scans per-issue `changelog.json` artifacts.
+`--include-changelog` writes and scans per-issue `changelog.json` artifacts.  
+`--include-attachments` downloads the files attached to each issue into a per-issue `attachments/` folder and scans their content, including archives, Office documents and PDFs that Kingfisher unpacks. Files larger than `--max-file-size` are skipped. Jira Cloud serves attachments through a redirect to its media service; Kingfisher requests the file directly, so your credentials stay with Jira.
 
 ### Scan the last 1,000 Jira issues
 

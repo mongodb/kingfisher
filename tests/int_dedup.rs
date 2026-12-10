@@ -131,6 +131,7 @@ rules:
             jql: None,
             jira_include_comments: false,
             jira_include_changelog: false,
+            jira_include_attachments: false,
             confluence_url: None,
             cql: None,
             max_results: 100,
