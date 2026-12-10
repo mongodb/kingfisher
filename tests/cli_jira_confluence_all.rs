@@ -116,3 +116,106 @@ fn confluence_all_conflicts_with_an_explicit_max_results() {
 
     assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
 }
+
+const CONFLUENCE_URL: &str = "https://example.atlassian.net/wiki";
+
+#[test]
+fn confluence_extras_are_off_by_default() -> anyhow::Result<()> {
+    let scan_args = scan_args_from(&[
+        "kingfisher",
+        "scan",
+        "confluence",
+        "--url",
+        CONFLUENCE_URL,
+        "--cql",
+        "label = secret",
+        "--no-update-check",
+    ])?;
+
+    let options = scan_args.input_specifier_args.confluence_options;
+    assert!(!options.include_versions);
+    assert!(options.statuses.is_empty());
+    assert!(options.spaces.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn confluence_status_can_replace_the_cql_query() -> anyhow::Result<()> {
+    use kingfisher::confluence::ConfluenceContentStatus::{Archived, Trashed};
+
+    let scan_args = scan_args_from(&[
+        "kingfisher",
+        "scan",
+        "confluence",
+        "--url",
+        CONFLUENCE_URL,
+        "--status",
+        "archived",
+        "--status",
+        "trashed",
+        "--space",
+        "ABC",
+        "--include-versions",
+        "--no-update-check",
+    ])?;
+
+    assert_eq!(scan_args.input_specifier_args.cql, None);
+    let options = scan_args.input_specifier_args.confluence_options;
+    assert_eq!(options.statuses, [Archived, Trashed]);
+    assert_eq!(options.spaces, ["ABC"]);
+    assert!(options.include_versions);
+
+    Ok(())
+}
+
+#[test]
+fn confluence_needs_a_cql_query_or_a_status() {
+    let err = CommandLineArgs::try_parse_from([
+        "kingfisher",
+        "scan",
+        "confluence",
+        "--url",
+        CONFLUENCE_URL,
+        "--no-update-check",
+    ])
+    .expect_err("a selection is required");
+
+    assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+}
+
+#[test]
+fn confluence_space_requires_a_status() {
+    let err = CommandLineArgs::try_parse_from([
+        "kingfisher",
+        "scan",
+        "confluence",
+        "--url",
+        CONFLUENCE_URL,
+        "--cql",
+        "label = secret",
+        "--space",
+        "ABC",
+        "--no-update-check",
+    ])
+    .expect_err("--space only applies to --status");
+
+    assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+}
+
+#[test]
+fn confluence_status_rejects_unknown_states() {
+    let err = CommandLineArgs::try_parse_from([
+        "kingfisher",
+        "scan",
+        "confluence",
+        "--url",
+        CONFLUENCE_URL,
+        "--status",
+        "current",
+        "--no-update-check",
+    ])
+    .expect_err("current pages are found by the CQL query");
+
+    assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+}

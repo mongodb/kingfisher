@@ -2084,6 +2084,14 @@ To use basic authentication instead, also set `KF_CONFLUENCE_USER` to your Confl
 
 Add `--include-versions` to also scan the earlier versions of each matching page or blog post, since a secret removed from a page stays in its history. The current version is scanned as before and not repeated. Other results of the query, such as comments and attachments, are left alone. Kingfisher reads the versions from the Confluence Cloud v2 API (`/wiki/api/v2/pages/{id}/versions`), at least one extra request per page, with a few pages in flight at a time; findings link to the exact `pageVersion`. The option is off by default and is not available for Confluence Server or Data Center, where the scan stops with an error.
 
+A CQL query only returns current pages. Add `--status archived`, `--status trashed` and/or `--status draft` (repeatable) to also scan pages and blog posts in those states; drafts are unpublished content. They are listed through the content listing API (`/rest/api/content`) instead of searched, so `--cql` becomes optional, and `--space KEY` (repeatable) limits the listing to the chosen spaces; without it every space on the site is listed. `--max-results` applies to the CQL results and to the status listing separately. Reading archived or trashed pages requires the matching permission on the space.
+
+```bash
+KF_CONFLUENCE_USER="user@example.com" KF_CONFLUENCE_TOKEN="token" \
+  kingfisher scan confluence --url https://example.atlassian.net \
+    --status archived --status trashed --space DOCS --include-versions
+```
+
 ---
 
 ## Slack

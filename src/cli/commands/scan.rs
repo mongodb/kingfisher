@@ -977,10 +977,12 @@ impl ScanCommandArgs {
                 }
                 ScanInputCommand::Confluence(args) => {
                     scan_args.input_specifier_args.confluence_url = Some(args.url);
-                    scan_args.input_specifier_args.cql = Some(args.cql);
+                    scan_args.input_specifier_args.cql = args.cql;
                     scan_args.input_specifier_args.confluence_options =
                         crate::confluence::ConfluenceFetchOptions {
                             include_versions: args.include_versions,
+                            statuses: args.status,
+                            spaces: args.spaces,
                         };
                     scan_args.input_specifier_args.max_results =
                         if args.all { UNLIMITED_RESULTS } else { args.max_results };
@@ -1509,9 +1511,9 @@ pub struct ConfluenceScanArgs {
     #[arg(long = "url", alias = "confluence-url", value_hint = ValueHint::Url)]
     pub url: Url,
 
-    /// CQL query to select Confluence content
-    #[arg(long, alias = "cql")]
-    pub cql: String,
+    /// CQL query to select Confluence content (current pages only; see --status)
+    #[arg(long, alias = "cql", required_unless_present = "status")]
+    pub cql: Option<String>,
 
     /// Maximum number of results to fetch
     #[arg(long = "max-results", default_value_t = 100)]
@@ -1525,6 +1527,16 @@ pub struct ConfluenceScanArgs {
     /// (Confluence Cloud)
     #[arg(long = "include-versions", default_value_t = false)]
     pub include_versions: bool,
+
+    /// Also scan pages and blog posts in this state, which a CQL query never returns
+    /// (repeatable). They are listed rather than searched; the limit applies to this list
+    /// separately.
+    #[arg(long = "status", value_enum)]
+    pub status: Vec<crate::confluence::ConfluenceContentStatus>,
+
+    /// Restrict --status to this space key (repeatable); every space when omitted
+    #[arg(long = "space", requires = "status")]
+    pub spaces: Vec<String>,
 }
 
 #[derive(Args, Debug, Clone)]

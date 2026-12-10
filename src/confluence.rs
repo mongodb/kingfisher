@@ -14,10 +14,33 @@ const VERSION_FETCH_CONCURRENCY: usize = 4;
 const MAX_CONSECUTIVE_EMPTY_PAGES: usize = 10;
 
 /// Extra content fetched for each page found by the search. Every option is off by default.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ConfluenceFetchOptions {
     /// Scan earlier versions of each page, which can still hold secrets removed later.
     pub include_versions: bool,
+    /// Also list pages in these states, which a CQL search never returns.
+    pub statuses: Vec<ConfluenceContentStatus>,
+    /// Space keys to list for `statuses`; every space when empty.
+    pub spaces: Vec<String>,
+}
+
+/// Page states that a CQL search does not return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ConfluenceContentStatus {
+    Archived,
+    Trashed,
+    /// Unpublished drafts.
+    Draft,
+}
+
+impl ConfluenceContentStatus {
+    pub fn as_param(self) -> &'static str {
+        match self {
+            Self::Archived => "archived",
+            Self::Trashed => "trashed",
+            Self::Draft => "draft",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -394,6 +417,87 @@ async fn fetch_page_versions(
         .collect())
 }
 
+/// Re-anchors a listing `next` link onto our own URL so it cannot redirect requests elsewhere.
+fn list_next_url(first: &Url, next: &str) -> Option<Url> {
+    let query = next.split_once('?').map(|(_, query)| query)?;
+    let mut url = first.clone();
+    url.set_query(Some(query));
+    // A `next` without pagination state would re-request the first page forever.
+    url.query_pairs().any(|(key, _)| key == "start" || key == "cursor").then_some(url)
+}
+
+/// Lists pages and blog posts in the given states with their bodies, through the content
+/// listing API. A CQL search only returns current content, so archived, trashed and draft
+/// content is found this way.
+async fn list_pages_by_status(
+    confluence_url: &Url,
+    statuses: &[ConfluenceContentStatus],
+    spaces: &[String],
+    max_results: usize,
+    ignore_certs: bool,
+) -> Result<Vec<ConfluencePage>> {
+    let unlimited =
+        kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results;
+    if !unlimited && max_results == 0 {
+        return Ok(Vec::new());
+    }
+    let auth = ConfluenceAuth::from_env()?;
+    let client = build_client(ignore_certs)?;
+    let site_url = normalize_confluence_base(confluence_url);
+    let api_url =
+        Url::parse(&format!("{}/rest/api/content", site_url.as_str().trim_end_matches('/')))?;
+    let limit =
+        if unlimited { CONFLUENCE_PAGE_SIZE } else { CONFLUENCE_PAGE_SIZE.min(max_results) };
+
+    let space_filters: Vec<Option<&str>> = if spaces.is_empty() {
+        vec![None]
+    } else {
+        spaces.iter().map(|space| Some(space.as_str())).collect()
+    };
+    let mut pages = Vec::new();
+    for space in space_filters {
+        for content_type in ["page", "blogpost"] {
+            let mut first = api_url.clone();
+            {
+                let mut query = first.query_pairs_mut();
+                query.append_pair("type", content_type);
+                for status in statuses {
+                    query.append_pair("status", status.as_param());
+                }
+                if let Some(space) = space {
+                    query.append_pair("spaceKey", space);
+                }
+                query
+                    .append_pair("limit", &limit.to_string())
+                    .append_pair("expand", "body.storage");
+            }
+            let mut visited = HashSet::new();
+            let mut next_url = Some(first.clone());
+            while let Some(url) = next_url.take() {
+                if !unlimited && pages.len() >= max_results {
+                    break;
+                }
+                anyhow::ensure!(
+                    visited.insert(url.as_str().to_owned()),
+                    "Confluence API repeated a pagination link"
+                );
+                let resp = confluence_get(&client, &auth, url).await?;
+                let body: ConfluenceSearchResponse =
+                    resp.json().await.context("Failed to parse Confluence response")?;
+                if body.results.is_empty() {
+                    break;
+                }
+                pages.extend(body.results);
+                next_url = body.links.next.as_deref().and_then(|next| list_next_url(&first, next));
+            }
+        }
+    }
+    if !unlimited {
+        pages.truncate(max_results);
+    }
+    Ok(pages)
+}
+
 fn sanitize_filename_component(value: &str) -> String {
     let sanitized: String = value
         .chars()
@@ -410,14 +514,29 @@ fn sanitize_filename_component(value: &str) -> String {
 
 pub async fn download_pages_to_dir(
     confluence_url: Url,
-    cql: &str,
+    cql: Option<&str>,
     max_results: usize,
     ignore_certs: bool,
     output_dir: &PathBuf,
     options: ConfluenceFetchOptions,
 ) -> Result<Vec<(PathBuf, String)>> {
     tokio::fs::create_dir_all(output_dir).await?;
-    let pages = search_pages(confluence_url.clone(), cql, max_results, ignore_certs).await?;
+    let mut pages = match cql {
+        Some(cql) => search_pages(confluence_url.clone(), cql, max_results, ignore_certs).await?,
+        None => Vec::new(),
+    };
+    if !options.statuses.is_empty() {
+        pages.extend(
+            list_pages_by_status(
+                &confluence_url,
+                &options.statuses,
+                &options.spaces,
+                max_results,
+                ignore_certs,
+            )
+            .await?,
+        );
+    }
     let mut paths = Vec::new();
     let mut version_targets = Vec::new();
     // `webui` is relative to the same context path as the API.
@@ -491,7 +610,7 @@ mod tests {
         let output_dir = tempfile::tempdir().unwrap();
         let paths = with_confluence_token(super::download_pages_to_dir(
             Url::parse(&server.uri()).unwrap(),
-            "type=page",
+            Some("type=page"),
             10,
             false,
             &output_dir.path().to_path_buf(),
@@ -985,7 +1104,7 @@ mod tests {
         let output_dir = dir.path().to_path_buf();
         let paths = with_confluence_token(super::download_pages_to_dir(
             Url::parse(&server.uri()).unwrap(),
-            "type=page",
+            Some("type=page"),
             5,
             false,
             &output_dir,
@@ -1024,11 +1143,11 @@ mod tests {
     ) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
         with_confluence_token(super::download_pages_to_dir(
             Url::parse(base).unwrap(),
-            "type=page",
+            Some("type=page"),
             5,
             false,
             &dir.to_path_buf(),
-            super::ConfluenceFetchOptions { include_versions },
+            super::ConfluenceFetchOptions { include_versions, ..Default::default() },
         ))
         .await
     }
@@ -1230,5 +1349,257 @@ mod tests {
             names,
             ["0-42.json", "0-42.v2.json", "1-7.json", "2-att9.json", "3-5.json", "3-5.v2.json"]
         );
+    }
+
+    fn listed(id: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "title": "Old page",
+            "body": {"storage": {"value": format!("body-{id}")}},
+            "_links": {"webui": format!("/pages/{id}")}
+        })
+    }
+
+    async fn download_with_status(
+        base: &str,
+        dir: &std::path::Path,
+        cql: Option<&str>,
+        max_results: usize,
+        options: super::ConfluenceFetchOptions,
+    ) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
+        with_confluence_token(super::download_pages_to_dir(
+            Url::parse(base).unwrap(),
+            cql,
+            max_results,
+            false,
+            &dir.to_path_buf(),
+            options,
+        ))
+        .await
+    }
+
+    fn archived() -> super::ConfluenceFetchOptions {
+        super::ConfluenceFetchOptions {
+            statuses: vec![super::ConfluenceContentStatus::Archived],
+            ..Default::default()
+        }
+    }
+
+    /// The listing also asks for blog posts; none unless a test says otherwise.
+    async fn mount_no_blog_posts(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content"))
+            .and(query_param("type", "blogpost"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"results": [], "_links": {}})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn status_listing_fetches_bodies_and_follows_the_next_link() {
+        let server = MockServer::start().await;
+        mount_no_blog_posts(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content"))
+            .and(query_param("type", "page"))
+            .and(query_param("status", "archived"))
+            .and(query_param("expand", "body.storage"))
+            .and(query_param_is_missing("start"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [listed("7")],
+                "_links": {"next": "/rest/api/content?next=true&limit=100&start=1&type=page&status=archived"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content"))
+            .and(query_param("start", "1"))
+            .and(query_param("status", "archived"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"results": [listed("8")], "_links": {}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 10, archived()).await.unwrap();
+
+        let names: Vec<_> = paths
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["0-7.json", "1-8.json"]);
+        assert_eq!(paths[0].1, format!("{}/pages/7", server.uri()));
+        assert!(std::fs::read_to_string(&paths[0].0).unwrap().contains("body-7"));
+    }
+
+    #[tokio::test]
+    async fn status_listing_sends_every_status_and_lists_each_space() {
+        let server = MockServer::start().await;
+        mount_no_blog_posts(&server).await;
+        for space in ["ABC", "XYZ"] {
+            Mock::given(method("GET"))
+                .and(path("/rest/api/content"))
+                .and(query_param("type", "page"))
+                .and(query_param("spaceKey", space))
+                .respond_with(move |request: &wiremock::Request| {
+                    let statuses: Vec<String> = request
+                        .url
+                        .query_pairs()
+                        .filter(|(key, _)| key == "status")
+                        .map(|(_, value)| value.into_owned())
+                        .collect();
+                    if statuses != ["archived", "trashed"] {
+                        return ResponseTemplate::new(400);
+                    }
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"results": [listed(space)], "_links": {}}))
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let options = super::ConfluenceFetchOptions {
+            statuses: vec![
+                super::ConfluenceContentStatus::Archived,
+                super::ConfluenceContentStatus::Trashed,
+            ],
+            spaces: vec!["ABC".into(), "XYZ".into()],
+            ..Default::default()
+        };
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 10, options).await.unwrap();
+
+        assert_eq!(paths.len(), 2);
+        assert!(paths[1].0.ends_with("1-XYZ.json"));
+    }
+
+    #[tokio::test]
+    async fn status_results_are_numbered_after_the_search_results() {
+        let server = MockServer::start().await;
+        mount_search(&server, "").await;
+        mount_no_blog_posts(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content"))
+            .and(query_param("type", "page"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"results": [listed("7")], "_links": {}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), Some("type=page"), 10, archived())
+                .await
+                .unwrap();
+
+        let names: Vec<_> = paths
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["0-42.json", "1-7.json"]);
+    }
+
+    #[tokio::test]
+    async fn max_results_limits_the_status_listing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content"))
+            .and(query_param("type", "page"))
+            .and(query_param("limit", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [listed("7")],
+                "_links": {"next": "/rest/api/content?next=true&limit=1&start=1&type=page&status=archived"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 1, archived()).await.unwrap();
+
+        assert_eq!(paths.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn draft_content_is_requested_with_the_draft_status() {
+        let server = MockServer::start().await;
+        mount_no_blog_posts(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content"))
+            .and(query_param("type", "page"))
+            .and(query_param("status", "draft"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"results": [listed("9")], "_links": {}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let options = super::ConfluenceFetchOptions {
+            statuses: vec![super::ConfluenceContentStatus::Draft],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 10, options).await.unwrap();
+
+        assert_eq!(paths.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn status_listing_includes_blog_posts() {
+        let server = MockServer::start().await;
+        for (content_type, results) in [("page", json!([])), ("blogpost", json!([listed("5")]))] {
+            Mock::given(method("GET"))
+                .and(path("/rest/api/content"))
+                .and(query_param("type", content_type))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"results": results, "_links": {}})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 10, archived()).await.unwrap();
+
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].0.ends_with("0-5.json"));
+    }
+
+    #[test]
+    fn list_next_url_stays_on_our_host_and_requires_pagination_state() {
+        let first = Url::parse(
+            "https://example.atlassian.net/wiki/rest/api/content?type=page&status=archived",
+        )
+        .unwrap();
+
+        let next = super::list_next_url(
+            &first,
+            "https://untrusted.example/rest/api/content?next=true&start=100&type=page",
+        )
+        .expect("next URL should be built");
+        assert_eq!(next.host_str(), Some("example.atlassian.net"));
+        assert_eq!(next.path(), "/wiki/rest/api/content");
+        assert!(next.query_pairs().any(|(k, v)| k == "start" && v == "100"));
+
+        assert!(super::list_next_url(&first, "/rest/api/content?type=page").is_none());
     }
 }

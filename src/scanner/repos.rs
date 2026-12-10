@@ -1245,9 +1245,11 @@ pub async fn fetch_confluence_pages(
     let Some(confluence_url) = args.input_specifier_args.confluence_url.clone() else {
         return Ok(Vec::new());
     };
-    let Some(cql) = args.input_specifier_args.cql.as_deref() else {
+    let cql = args.input_specifier_args.cql.as_deref();
+    let options = args.input_specifier_args.confluence_options.clone();
+    if cql.is_none() && options.statuses.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     let max_results = args.input_specifier_args.max_results;
     let output_root = {
         let ds = datastore.lock().unwrap();
@@ -1260,7 +1262,7 @@ pub async fn fetch_confluence_pages(
         max_results,
         global_args.ignore_certs,
         &output_dir,
-        args.input_specifier_args.confluence_options,
+        options,
     )
     .await?;
     {
