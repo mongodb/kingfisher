@@ -532,7 +532,7 @@ impl DetailsReporter {
     /// return the URL for that page.
     fn confluence_page_url(&self, path: &std::path::Path) -> Option<String> {
         let ds = self.datastore.lock().ok()?;
-        ds.confluence_links().get(path).cloned()
+        link_for_path_or_archive(ds.confluence_links(), path).cloned()
     }
 
     /// If the given path corresponds to a Slack message or file downloaded to disk,
@@ -1711,6 +1711,26 @@ impl From<finding_data::FindingDataEntry> for ReportMatch {
     }
 }
 
+/// The link registered for `path`, or for the archive it was extracted from: a file inside an
+/// archive is reported as `<archive>!<member>`, and nested archives repeat the `!`.
+fn link_for_path_or_archive<'a, S: std::hash::BuildHasher>(
+    links: &'a std::collections::HashMap<std::path::PathBuf, String, S>,
+    path: &std::path::Path,
+) -> Option<&'a String> {
+    if let Some(link) = links.get(path) {
+        return Some(link);
+    }
+    let text = path.to_str()?;
+    let mut end = text.len();
+    while let Some(bang) = text[..end].rfind('!') {
+        end = bang;
+        if let Some(link) = links.get(std::path::Path::new(&text[..end])) {
+            return Some(link);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use crate::git_test_fixture as fixture;
@@ -1741,6 +1761,29 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
+
+    #[test]
+    fn a_file_inside_an_archive_gets_the_link_of_the_archive() {
+        let links = std::collections::HashMap::from([
+            (PathBuf::from("/t/pages/3-att1-app.zip"), "https://site/att1".to_string()),
+            (PathBuf::from("/t/pages/4-att2-a!b.zip"), "https://site/att2".to_string()),
+        ]);
+        let find = |path: &str| {
+            link_for_path_or_archive(&links, std::path::Path::new(path)).map(String::as_str)
+        };
+
+        assert_eq!(find("/t/pages/3-att1-app.zip"), Some("https://site/att1"));
+        assert_eq!(find("/t/pages/3-att1-app.zip!.env.sample"), Some("https://site/att1"));
+        assert_eq!(
+            find("/t/pages/3-att1-app.zip!inner.zip!deep/key.pem"),
+            Some("https://site/att1")
+        );
+        // A `!` in the file's own name still resolves, with or without a member.
+        assert_eq!(find("/t/pages/4-att2-a!b.zip"), Some("https://site/att2"));
+        assert_eq!(find("/t/pages/4-att2-a!b.zip!member"), Some("https://site/att2"));
+        assert_eq!(find("/t/pages/other.zip!member"), None);
+        assert_eq!(find("/t/pages"), None);
+    }
 
     fn sample_scan_args() -> ScanArgs {
         ScanArgs {

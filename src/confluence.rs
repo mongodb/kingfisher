@@ -39,9 +39,12 @@ pub struct ConfluenceFetchOptions {
     pub include_databases: bool,
 }
 
-/// Page states that a CQL search does not return.
+/// Page states to list instead of searching for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ConfluenceContentStatus {
+    /// Current pages, listed through the pages API instead of the search index, for spaces the
+    /// search returns nothing for.
+    Current,
     Archived,
     Trashed,
     /// Unpublished drafts.
@@ -51,6 +54,7 @@ pub enum ConfluenceContentStatus {
 impl ConfluenceContentStatus {
     pub fn as_param(self) -> &'static str {
         match self {
+            Self::Current => "current",
             Self::Archived => "archived",
             Self::Trashed => "trashed",
             Self::Draft => "draft",
@@ -560,13 +564,15 @@ fn list_next_url(first: &Url, next: &str) -> Option<Url> {
 
 /// Lists pages and blog posts in the given states with their bodies, through the content
 /// listing API. A CQL search only returns current content, so archived, trashed and draft
-/// content is found this way.
+/// content is found this way. Current content is listed through the v2 pages API, which does
+/// not depend on the search index.
 async fn list_pages_by_status(
     confluence_url: &Url,
     statuses: &[ConfluenceContentStatus],
     spaces: &[String],
     max_results: usize,
     ignore_certs: bool,
+    include_attachments: bool,
 ) -> Result<Vec<ConfluencePage>> {
     let unlimited =
         kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results;
@@ -581,7 +587,12 @@ async fn list_pages_by_status(
     let limit =
         if unlimited { CONFLUENCE_PAGE_SIZE } else { CONFLUENCE_PAGE_SIZE.min(max_results) };
 
-    let space_filters: Vec<Option<&str>> = if spaces.is_empty() {
+    let listed_statuses: Vec<ConfluenceContentStatus> =
+        statuses.iter().copied().filter(|s| *s != ConfluenceContentStatus::Current).collect();
+    // Without a status the listing API would return current content, so it is skipped.
+    let space_filters: Vec<Option<&str>> = if listed_statuses.is_empty() {
+        Vec::new()
+    } else if spaces.is_empty() {
         vec![None]
     } else {
         spaces.iter().map(|space| Some(space.as_str())).collect()
@@ -593,7 +604,7 @@ async fn list_pages_by_status(
             {
                 let mut query = first.query_pairs_mut();
                 query.append_pair("type", content_type);
-                for status in statuses {
+                for status in &listed_statuses {
                     query.append_pair("status", status.as_param());
                 }
                 if let Some(space) = space {
@@ -627,7 +638,207 @@ async fn list_pages_by_status(
     if !unlimited {
         pages.truncate(max_results);
     }
+    if statuses.contains(&ConfluenceContentStatus::Current) {
+        let max = (!unlimited).then_some(max_results);
+        pages.extend(
+            list_current_pages(&client, &auth, &site_url, spaces, max, include_attachments).await?,
+        );
+    }
     Ok(pages)
+}
+
+/// The id of a space, which the v2 API needs instead of its key.
+async fn space_id(
+    client: &Client,
+    auth: &ConfluenceAuth,
+    site_url: &Url,
+    key: &str,
+) -> Result<Option<String>> {
+    let mut url = site_url.clone();
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("Confluence URL cannot be used as an API base"))?
+        .pop_if_empty()
+        .extend(["api", "v2", "spaces"]);
+    url.query_pairs_mut().append_pair("keys", key).append_pair("limit", "1");
+    let resp = confluence_get(client, auth, url).await?;
+    let body: ConfluenceV2List<serde_json::Value> =
+        resp.json().await.context("Failed to parse Confluence spaces response")?;
+    Ok(body
+        .results
+        .first()
+        .and_then(|space| space.get("id"))
+        .and_then(|id| id.as_str())
+        .map(str::to_owned))
+}
+
+/// Every item of a paginated v2 list, with the browser address the server reports for the site.
+async fn fetch_v2_list<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    auth: &ConfluenceAuth,
+    first: Url,
+    max_items: Option<usize>,
+) -> Result<(Vec<T>, Option<String>)> {
+    let mut items = Vec::new();
+    let mut base = None;
+    let mut visited = HashSet::new();
+    let mut next_url = Some(first.clone());
+    while let Some(url) = next_url.take() {
+        if max_items.is_some_and(|max| items.len() >= max) {
+            break;
+        }
+        anyhow::ensure!(
+            visited.insert(url.as_str().to_owned()),
+            "Confluence API repeated a pagination link"
+        );
+        let resp = confluence_get(client, auth, url).await?;
+        let body: ConfluenceV2List<T> =
+            resp.json().await.context("Failed to parse Confluence response")?;
+        if body.results.is_empty() {
+            break;
+        }
+        base = base.or(body.links.base);
+        items.extend(body.results);
+        next_url = body.links.next.as_deref().and_then(|next| list_next_url(&first, next));
+    }
+    if let Some(max) = max_items {
+        items.truncate(max);
+    }
+    Ok((items, base))
+}
+
+/// An attachment as the v2 API lists it.
+#[derive(Debug, Deserialize)]
+struct ConfluenceV2Attachment {
+    id: String,
+    title: String,
+    #[serde(rename = "fileSize", default)]
+    file_size: Option<u64>,
+    #[serde(default)]
+    comment: Option<String>,
+    #[serde(rename = "webuiLink", default)]
+    webui_link: Option<String>,
+    #[serde(rename = "downloadLink", default)]
+    download_link: Option<String>,
+}
+
+impl ConfluenceV2Attachment {
+    /// The same shape a search returns for an attachment, so one path downloads both.
+    fn into_page(self, page_id: &str, browse_base: Option<String>) -> ConfluencePage {
+        ConfluencePage {
+            id: self.id,
+            title: self.title,
+            body: None,
+            links: ConfluenceLinks {
+                webui: self.webui_link.unwrap_or_else(|| {
+                    format!("/pages/viewpageattachments.action?pageId={page_id}")
+                }),
+                download: self.download_link,
+            },
+            content_type: Some("attachment".to_owned()),
+            extensions: Some(ConfluenceExtensions {
+                file_size: self.file_size,
+                location: None,
+                comment: self.comment,
+            }),
+            browse_base,
+        }
+    }
+}
+
+/// Lists the current pages and blog posts, and with `include_attachments` their attachments,
+/// through the v2 API. A CQL search relies on a search index that can lag or miss a space, while
+/// this listing does not.
+async fn list_current_pages(
+    client: &Client,
+    auth: &ConfluenceAuth,
+    site_url: &Url,
+    spaces: &[String],
+    max_results: Option<usize>,
+    include_attachments: bool,
+) -> Result<Vec<ConfluencePage>> {
+    // Each entry is the path below `api/v2` that holds `pages` and `blogposts`.
+    let mut scopes: Vec<Vec<String>> = Vec::new();
+    if spaces.is_empty() {
+        scopes.push(Vec::new());
+    }
+    for key in spaces {
+        match space_id(client, auth, site_url, key).await? {
+            Some(id) => scopes.push(vec!["spaces".to_owned(), id]),
+            None => warn!("Confluence space {key:?} was not found, so its pages are not listed"),
+        }
+    }
+
+    let mut listed: Vec<(ConfluencePage, &'static str)> = Vec::new();
+    for scope in &scopes {
+        for collection in ["pages", "blogposts"] {
+            let mut first = site_url.clone();
+            first
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("Confluence URL cannot be used as an API base"))?
+                .pop_if_empty()
+                .extend(["api", "v2"])
+                .extend(scope.iter().map(String::as_str))
+                .push(collection);
+            first
+                .query_pairs_mut()
+                .append_pair("status", "current")
+                .append_pair("body-format", "storage")
+                .append_pair("limit", &CONFLUENCE_PAGE_SIZE.to_string());
+            let remaining = max_results.map(|max| max.saturating_sub(listed.len()));
+            let (pages, base) = fetch_v2_list::<ConfluencePage>(client, auth, first, remaining)
+                .await
+                .with_context(|| format!("Failed to list the current {collection}"))?;
+            let base = browsable_base(base.as_deref());
+            listed.extend(pages.into_iter().map(|mut page| {
+                page.browse_base = base.clone();
+                (page, collection)
+            }));
+        }
+    }
+
+    let mut result = Vec::new();
+    let mut attachments = Vec::new();
+    if include_attachments {
+        let mut fetches =
+            stream::iter(listed.iter().map(|(page, collection)| {
+                (page.id.clone(), *collection, page.browse_base.clone())
+            }))
+            .map(|(id, collection, base)| async move {
+                let mut url = site_url.clone();
+                let built = url.path_segments_mut().map(|mut segments| {
+                    segments.pop_if_empty().extend([
+                        "api",
+                        "v2",
+                        collection,
+                        id.as_str(),
+                        "attachments",
+                    ]);
+                });
+                let fetched = match built {
+                    Ok(()) => {
+                        url.query_pairs_mut()
+                            .append_pair("limit", &CONFLUENCE_PAGE_SIZE.to_string());
+                        fetch_v2_list::<ConfluenceV2Attachment>(client, auth, url, None).await
+                    }
+                    Err(()) => Err(anyhow::anyhow!("Confluence URL cannot be used as an API base")),
+                };
+                (id, base, fetched)
+            })
+            .buffered(VERSION_FETCH_CONCURRENCY);
+        while let Some((page_id, base, fetched)) = fetches.next().await {
+            match fetched {
+                Ok((items, _)) => attachments
+                    .extend(items.into_iter().map(|item| item.into_page(&page_id, base.clone()))),
+                // One page whose attachments cannot be listed must not hide the others.
+                Err(error) => {
+                    warn!("Skipping the attachments of Confluence page {page_id}: {error:#}")
+                }
+            }
+        }
+    }
+    result.extend(listed.into_iter().map(|(page, _)| page));
+    result.extend(attachments);
+    Ok(result)
 }
 
 /// Index of the `>` that ends the tag starting `tag`, ignoring any inside quoted attributes.
@@ -1057,9 +1268,13 @@ pub async fn download_pages_to_dir(
                 &options.spaces,
                 max_results,
                 ignore_certs,
+                options.include_attachments,
             )
             .await?,
         );
+        // A page the query already returned is not scanned a second time.
+        let mut seen = HashSet::new();
+        pages.retain(|page| seen.insert(page.id.clone()));
     }
     let mut paths = Vec::new();
     let mut version_targets = Vec::new();
@@ -2318,6 +2533,209 @@ mod tests {
 
         assert_eq!(paths.len(), 2);
         assert!(paths[0].0.ends_with("0-5.json"));
+    }
+
+    fn current() -> super::ConfluenceFetchOptions {
+        super::ConfluenceFetchOptions {
+            statuses: vec![super::ConfluenceContentStatus::Current],
+            spaces: vec!["HELP".to_owned()],
+            include_attachments: true,
+            ..Default::default()
+        }
+    }
+
+    async fn mount_space(server: &MockServer, key: &str, found: bool) {
+        let results = if found { json!([{"id": "9", "key": key}]) } else { json!([]) };
+        Mock::given(method("GET"))
+            .and(path("/api/v2/spaces"))
+            .and(query_param("keys", key))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"results": results, "_links": {}})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_v2_list(server: &MockServer, list_path: &str, results: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path(list_path))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"results": results, "_links": {}})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn current_pages_and_their_attachments_are_listed_through_the_pages_api() {
+        let server = MockServer::start().await;
+        mount_space(&server, "HELP", true).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/spaces/9/pages"))
+            .and(query_param("status", "current"))
+            .and(query_param("body-format", "storage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "id": "11",
+                    "title": "Templates",
+                    "body": {"storage": {"value": "<p>page-text</p>"}},
+                    "_links": {"webui": "/spaces/HELP/pages/11"}
+                }],
+                "_links": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_v2_list(&server, "/api/v2/spaces/9/blogposts", json!([])).await;
+        mount_v2_list(
+            &server,
+            "/api/v2/pages/11/attachments",
+            json!([{
+                "id": "att5",
+                "title": "form.txt",
+                "fileSize": 3,
+                "webuiLink": "/pages/viewpageattachments.action?pageId=11&preview=%2F11%2F5%2Fform.txt",
+                "downloadLink": "/rest/api/content/11/child/attachment/att5/download"
+            }]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/11/child/attachment/att5/download"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abc".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Neither the search nor the content listing is used for current pages.
+        for index_backed in ["/rest/api/content/search", "/rest/api/content"] {
+            Mock::given(method("GET"))
+                .and(path(index_backed))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 10, current()).await.unwrap();
+
+        let names: Vec<_> = paths
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["0-11.json", "0-11.txt", "1-att5.json", "1-att5-form.txt"]);
+        assert_eq!(paths[0].1, format!("{}/spaces/HELP/pages/11", server.uri()));
+        assert_eq!(
+            paths[3].1,
+            format!(
+                "{}/pages/viewpageattachments.action?pageId=11&preview=%2F11%2F5%2Fform.txt",
+                server.uri()
+            )
+        );
+        assert_eq!(std::fs::read(&paths[3].0).unwrap(), b"abc");
+    }
+
+    #[tokio::test]
+    async fn without_a_space_the_whole_site_is_listed() {
+        let server = MockServer::start().await;
+        mount_v2_list(
+            &server,
+            "/api/v2/pages",
+            json!([{"id": "1", "title": "A", "_links": {"webui": "/pages/1"}}]),
+        )
+        .await;
+        mount_v2_list(
+            &server,
+            "/api/v2/blogposts",
+            json!([{"id": "2", "title": "B", "_links": {"webui": "/blog/2"}}]),
+        )
+        .await;
+        let options = super::ConfluenceFetchOptions {
+            statuses: vec![super::ConfluenceContentStatus::Current],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 10, options).await.unwrap();
+
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].0.ends_with("0-1.json"));
+        assert!(paths[1].0.ends_with("1-2.json"));
+    }
+
+    #[tokio::test]
+    async fn a_page_the_query_already_returned_is_not_scanned_twice() {
+        let server = MockServer::start().await;
+        mount_search(&server, "").await;
+        mount_space(&server, "HELP", true).await;
+        mount_v2_list(
+            &server,
+            "/api/v2/spaces/9/pages",
+            json!([
+                {"id": "42", "title": "Runbook", "_links": {"webui": "/pages/42"}},
+                {"id": "43", "title": "Other", "_links": {"webui": "/pages/43"}}
+            ]),
+        )
+        .await;
+        mount_v2_list(&server, "/api/v2/spaces/9/blogposts", json!([])).await;
+        let options = super::ConfluenceFetchOptions { include_attachments: false, ..current() };
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_status(&server.uri(), dir.path(), Some("type=page"), 10, options)
+            .await
+            .unwrap();
+
+        let names: Vec<_> = paths
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["0-42.json", "1-43.json"]);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_space_lists_nothing_and_does_not_stop_the_scan() {
+        let server = MockServer::start().await;
+        mount_space(&server, "NOPE", false).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/spaces/9/pages"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let options =
+            super::ConfluenceFetchOptions { spaces: vec!["NOPE".to_owned()], ..current() };
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 10, options).await.unwrap();
+
+        assert!(paths.is_empty());
+    }
+
+    #[tokio::test]
+    async fn attachments_that_cannot_be_listed_are_skipped() {
+        let server = MockServer::start().await;
+        mount_space(&server, "HELP", true).await;
+        mount_v2_list(
+            &server,
+            "/api/v2/spaces/9/pages",
+            json!([{"id": "11", "title": "A", "_links": {"webui": "/pages/11"}}]),
+        )
+        .await;
+        mount_v2_list(&server, "/api/v2/spaces/9/blogposts", json!([])).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/pages/11/attachments"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 10, current()).await.unwrap();
+
+        assert_eq!(paths.len(), 1);
     }
 
     #[test]

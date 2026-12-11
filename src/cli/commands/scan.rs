@@ -1544,9 +1544,11 @@ pub struct ConfluenceScanArgs {
     #[arg(long = "include-versions", default_value_t = false)]
     pub include_versions: bool,
 
-    /// Also scan pages and blog posts in this state, which a CQL query never returns
-    /// (repeatable). They are listed rather than searched; the limit applies to this list
-    /// separately.
+    /// Also scan pages and blog posts in this state (repeatable): archived, trashed and draft
+    /// content, which a CQL query never returns, or `current` to list current pages through the
+    /// pages API (with their attachments when --include-attachments is set) for spaces the
+    /// search returns nothing for. They are listed rather than searched; the limit applies to
+    /// this list separately.
     #[arg(long = "status", value_enum)]
     pub status: Vec<crate::confluence::ConfluenceContentStatus>,
 

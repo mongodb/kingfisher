@@ -306,10 +306,37 @@ fn confluence_status_rejects_unknown_states() {
         "--url",
         CONFLUENCE_URL,
         "--status",
-        "current",
+        "deleted",
         "--no-update-check",
     ])
-    .expect_err("current pages are found by the CQL query");
+    .expect_err("only current, archived, trashed and draft are states");
 
     assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+}
+
+#[test]
+fn confluence_status_current_lists_pages_without_a_cql_query() -> anyhow::Result<()> {
+    use kingfisher::confluence::ConfluenceContentStatus::Current;
+
+    let scan_args = scan_args_from(&[
+        "kingfisher",
+        "scan",
+        "confluence",
+        "--url",
+        CONFLUENCE_URL,
+        "--status",
+        "current",
+        "--space",
+        "ABC",
+        "--include-attachments",
+        "--no-update-check",
+    ])?;
+
+    assert_eq!(scan_args.input_specifier_args.cql, None);
+    let options = scan_args.input_specifier_args.confluence_options;
+    assert_eq!(options.statuses, [Current]);
+    assert_eq!(options.spaces, ["ABC"]);
+    assert!(options.include_attachments);
+
+    Ok(())
 }
