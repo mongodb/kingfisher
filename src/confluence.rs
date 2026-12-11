@@ -34,6 +34,8 @@ pub struct ConfluenceFetchOptions {
     pub include_attachments: bool,
     /// Attachments larger than this many bytes are skipped.
     pub max_attachment_bytes: Option<u64>,
+    /// Attachments whose extension is on its skip list are not downloaded.
+    pub path_selection: crate::path_selection::PathSelection,
     /// Export the rows of each database the search returns (`type = database`); the search
     /// itself returns no cell content. Uses an experimental Confluence Cloud v2 API.
     pub include_databases: bool,
@@ -1297,26 +1299,34 @@ pub async fn download_pages_to_dir(
             .unwrap_or_else(|| web_base.clone());
         let link = format!("{link_base}{}", page.links.webui);
         if options.include_attachments && page.content_type.as_deref() == Some("attachment") {
-            // Only a path on the Confluence site is followed, never a link to another host.
-            let url = page
-                .links
-                .download
-                .as_deref()
-                .filter(|download| download.starts_with('/') && !download.starts_with("//"))
-                .and_then(|download| Url::parse(&format!("{web_base}{download}")).ok());
-            match url {
-                Some(url) => attachment_targets.push(AttachmentTarget {
-                    index,
-                    id: page.id.clone(),
-                    title: page.title.clone(),
-                    url,
-                    size: page.extensions.as_ref().and_then(|ext| ext.file_size),
-                    link: link.clone(),
-                }),
-                None => tracing::debug!(
+            if options.path_selection.skips_file_name(&page.title) {
+                tracing::debug!(
                     attachment = page.id.as_str(),
-                    "Confluence attachment has no usable download link"
-                ),
+                    "Not downloading Confluence attachment {:?}: its extension is skipped",
+                    page.title
+                );
+            } else {
+                // Only a path on the Confluence site is followed, never a link to another host.
+                let url = page
+                    .links
+                    .download
+                    .as_deref()
+                    .filter(|download| download.starts_with('/') && !download.starts_with("//"))
+                    .and_then(|download| Url::parse(&format!("{web_base}{download}")).ok());
+                match url {
+                    Some(url) => attachment_targets.push(AttachmentTarget {
+                        index,
+                        id: page.id.clone(),
+                        title: page.title.clone(),
+                        url,
+                        size: page.extensions.as_ref().and_then(|ext| ext.file_size),
+                        link: link.clone(),
+                    }),
+                    None => tracing::debug!(
+                        attachment = page.id.as_str(),
+                        "Confluence attachment has no usable download link"
+                    ),
+                }
             }
         }
         if options.include_databases && page.content_type.as_deref() == Some("database") {
@@ -2815,6 +2825,40 @@ mod tests {
         let paths =
             download_attachments_with(&server.uri(), dir.path(), false, None).await.unwrap();
 
+        assert_eq!(paths.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn attachments_with_a_skipped_extension_are_never_requested() {
+        let server = MockServer::start().await;
+        mount_attachment_search(&server, DOWNLOAD, Some(9)).await;
+        Mock::given(method("GET"))
+            .and(path(DOWNLOAD))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = with_confluence_token(super::download_pages_to_dir(
+            Url::parse(&server.uri()).unwrap(),
+            Some("type=attachment"),
+            5,
+            false,
+            &dir.path().to_path_buf(),
+            super::ConfluenceFetchOptions {
+                include_attachments: true,
+                path_selection: crate::path_selection::PathSelection {
+                    exclude_extensions: vec![".PDF".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+
+        // The attachment's metadata is still exported; only its file is left alone.
         assert_eq!(paths.len(), 1);
     }
 

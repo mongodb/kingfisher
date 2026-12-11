@@ -50,6 +50,9 @@ All notable changes to this project will be documented in this file.
   `serverInfo` reports instead of the `--url` address, so they open in a browser.
 - A finding inside an archive attached to a Confluence page (for example a `.zip`) now links to
   that attachment instead of showing a temporary local path.
+- Confluence and Jira attachments whose extension is on the skip list (`--skip-file-extension`
+  or `filters.skip_file_extensions`) are no longer downloaded, instead of being downloaded and
+  then ignored at scan time.
 
 ## [v2.22.0]
 

@@ -1234,6 +1234,7 @@ pub async fn fetch_jira_issues(
             include_attachments: args.input_specifier_args.jira_include_attachments,
             include_project_properties: args.input_specifier_args.jira_include_project_properties,
             max_attachment_bytes: args.content_filtering_args.max_file_size_bytes(),
+            path_selection: args.content_filtering_args.path_selection.clone(),
         },
     )
     .await?;
@@ -1254,6 +1255,7 @@ pub async fn fetch_confluence_pages(
     let cql = args.input_specifier_args.cql.as_deref();
     let mut options = args.input_specifier_args.confluence_options.clone();
     options.max_attachment_bytes = args.content_filtering_args.max_file_size_bytes();
+    options.path_selection = args.content_filtering_args.path_selection.clone();
     if cql.is_none() && options.statuses.is_empty() {
         return Ok(Vec::new());
     }

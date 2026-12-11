@@ -134,7 +134,7 @@ const JIRA_SEARCH_FIELDS: &str = "*all";
 /// Issues per search request; `--max-results` is a total, not a page size.
 const JIRA_ISSUES_PAGE_SIZE: usize = 100;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DownloadIssueArtifactsOptions {
     pub include_comments: bool,
     pub include_changelog: bool,
@@ -144,6 +144,8 @@ pub struct DownloadIssueArtifactsOptions {
     pub include_project_properties: bool,
     /// Attachments larger than this many bytes are skipped.
     pub max_attachment_bytes: Option<u64>,
+    /// Attachments whose extension is on its skip list are not downloaded.
+    pub path_selection: crate::path_selection::PathSelection,
 }
 
 /// Recursively extracts plain text from an Atlassian Document Format (ADF) node.
@@ -1016,6 +1018,7 @@ async fn download_issue_attachments(
     jira_url: &Url,
     issue: &JiraIssue,
     issue_dir: &Path,
+    selection: &crate::path_selection::PathSelection,
     limit: Option<u64>,
 ) -> Result<Vec<PathBuf>> {
     let mut saved = Vec::new();
@@ -1031,6 +1034,14 @@ async fn download_issue_attachments(
             tracing::debug!(issue = issue.key.as_str(), "Jira attachment has no numeric id");
             continue;
         };
+        if selection.skips_file_name(&attachment.filename) {
+            tracing::debug!(
+                issue = issue.key.as_str(),
+                "Not downloading Jira attachment {:?} ({id}): its extension is skipped",
+                attachment.filename
+            );
+            continue;
+        }
         if let (Some(limit), Some(size)) = (limit, attachment.size)
             && size > limit
         {
@@ -1151,6 +1162,7 @@ pub async fn download_issues_to_dir(
                     jira_url,
                     &issue,
                     &issue_dir,
+                    &options.path_selection,
                     options.max_attachment_bytes,
                 )
                 .await?,
@@ -2862,6 +2874,57 @@ mod tests {
 
         assert_eq!(paths, [dir.path().join("TEST-1").join("issue.json")]);
         assert!(!dir.path().join("TEST-1").join("attachments").join("501-a.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn attachments_with_a_skipped_extension_are_never_requested() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(
+            &server,
+            json!([
+                attachment_entry(&server, 501, "notes.txt", Some(3)),
+                attachment_entry(&server, 502, "VID_20261117.MP4", Some(3)),
+            ]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(CONTENT_501))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abc".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/jira/rest/api/latest/attachment/content/502"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = temp_env::async_with_vars(
+            [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
+            super::download_issues_to_dir(
+                &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
+                "project = TEST",
+                10,
+                false,
+                &dir.path().to_path_buf(),
+                super::DownloadIssueArtifactsOptions {
+                    include_attachments: true,
+                    path_selection: crate::path_selection::PathSelection {
+                        exclude_extensions: vec!["mp4".into()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+        let names: Vec<_> =
+            paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["issue.json", "501-notes.txt"]);
     }
 
     async fn download_with_project_properties(
