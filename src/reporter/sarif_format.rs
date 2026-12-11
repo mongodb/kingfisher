@@ -286,6 +286,7 @@ mod tests {
                 column_end: 5,
                 path: "src/lib.rs".to_string(),
                 encoding: None,
+                source_file: None,
                 git_metadata: None,
                 validate_command: None,
                 revoke_command: None,

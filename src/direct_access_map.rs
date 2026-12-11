@@ -235,6 +235,7 @@ pub fn build_viewer_report_bytes(results: &[DirectAccessMapResult]) -> Result<Ve
                 column_end: 0,
                 path: "direct input".to_string(),
                 encoding: None,
+                source_file: None,
                 git_metadata: None,
                 validate_command: None,
                 revoke_command: None,

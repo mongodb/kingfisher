@@ -30,6 +30,9 @@ All notable changes to this project will be documented in this file.
   (`KEY-1`, `KEY-2`, ...), which reaches archived projects that a JQL search returns nothing
   for. `--jql` becomes optional, `--max-issue-number` sets the last key to read, and keys that
   do not exist or cannot be seen are skipped.
+- Jira and Confluence findings in the JSON report carry `finding.source_file`, the path of the
+  file inside the download folder (`<archive>!<member>`, nested archives repeat the `!`), next
+  to `path`, which stays the link to the issue or page.
 
 ### Changed
 

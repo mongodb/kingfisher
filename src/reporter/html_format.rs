@@ -1014,6 +1014,7 @@ mod tests {
                 column_end: 6,
                 path: "src/example.rs".to_string(),
                 encoding: None,
+                source_file: None,
                 git_metadata: Some(serde_json::json!({
                     "file": {"url": "https://example.test/repo/blob/main/src/example.rs#L42"}
                 })),

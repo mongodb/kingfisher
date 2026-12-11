@@ -446,6 +446,20 @@ impl DetailsReporter {
         }
     }
 
+    /// The path of a file downloaded by a Jira or Confluence scan, relative to the download
+    /// folder and with `/` separators; `None` for anything else.
+    fn path_within_download(&self, path: &std::path::Path) -> Option<String> {
+        let ds = self.datastore.lock().ok()?;
+        let relative = path.strip_prefix(ds.clone_root()).ok()?;
+        let first = relative.components().next()?.as_os_str();
+        if first != "jira_issues" && first != "confluence_pages" {
+            return None;
+        }
+        let parts: Vec<_> =
+            relative.components().map(|part| part.as_os_str().to_string_lossy()).collect();
+        Some(parts.join("/"))
+    }
+
     /// If the given file path corresponds to a Jira issue downloaded to disk,
     /// return the online Jira URL for that issue.
     fn jira_issue_url(
@@ -835,6 +849,15 @@ impl DetailsReporter {
             .or_else(|| self.git_object_fallback_path(rm))
             .unwrap_or_else(|| format!("blob:{}", rm.blob_metadata.id.hex()));
 
+        let source_file = if file_path.starts_with("http") {
+            rm.origin.iter().find_map(|origin| match origin {
+                Origin::File(e) => self.path_within_download(&e.path),
+                _ => None,
+            })
+        } else {
+            None
+        };
+
         // Only a match read directly from a plain file can be mapped back to its source line;
         // decoded (base64), git-history, and extracted-archive content cannot.
         let local_file = if rm.m.is_base64 {
@@ -1010,6 +1033,7 @@ impl DetailsReporter {
                 column_start: source_span.start.column as u32,
                 column_end: source_span.end.column as u32,
                 path: file_path,
+                source_file,
                 encoding: if rm.m.is_base64 { Some("base64".to_string()) } else { None },
                 git_metadata: git_metadata_val,
                 validate_command,
@@ -1648,6 +1672,11 @@ pub struct FindingRecordData {
     pub column_start: u32,
     pub column_end: u32,
     pub path: String,
+    /// For downloaded sources (Jira, Confluence): where the match sits inside the item, relative
+    /// to the download folder; a file inside an archive is `<archive>!<member>`, nested archives
+    /// repeat the `!`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2344,6 +2373,60 @@ mod tests {
             .unwrap();
         assert_eq!(git_file_path, "path/in/history.txt");
         assert!(record.finding.git_metadata.as_ref().unwrap().get("repository_id").is_none());
+    }
+
+    #[test]
+    fn jira_and_confluence_findings_name_the_file_inside_the_download() {
+        let temp = tempdir().unwrap();
+        let datastore =
+            Arc::new(Mutex::new(findings_store::FindingsStore::new(temp.path().to_path_buf())));
+        {
+            let mut ds = datastore.lock().unwrap();
+            ds.register_confluence_page(
+                temp.path().join("confluence_pages").join("3-att-app.zip"),
+                "https://site.example/wiki/att".to_string(),
+            );
+            ds.register_slack_message(
+                temp.path().join("slack").join("c.json"),
+                "https://slack.example/c".to_string(),
+            );
+        }
+        let reporter = DetailsReporter {
+            datastore,
+            styles: Styles::new(false),
+            validation_filter: cli::commands::scan::ValidationFilter::All,
+            audit_context: None,
+        };
+        let mut args = sample_scan_args();
+        args.input_specifier_args.jira_url = Some(Url::parse("https://jira.example").unwrap());
+        let finding = |path: String| {
+            let (mut report_match, _) = sample_report_match("", StatusCode::OK.as_u16(), false);
+            report_match.origin = OriginSet::single(Origin::from_file(PathBuf::from(path)));
+            reporter.build_finding_record(&report_match, &args).finding
+        };
+        let root = temp.path().display().to_string();
+
+        let jira = finding(format!(
+            "{root}/jira_issues/ABC-1/attachments/1-logs.zip!inner.zip!dir/app.log"
+        ));
+        assert_eq!(jira.path, "https://jira.example/browse/ABC-1");
+        assert_eq!(
+            jira.source_file.as_deref(),
+            Some("jira_issues/ABC-1/attachments/1-logs.zip!inner.zip!dir/app.log")
+        );
+
+        let confluence = finding(format!("{root}/confluence_pages/3-att-app.zip!.env"));
+        assert_eq!(confluence.path, "https://site.example/wiki/att");
+        assert_eq!(confluence.source_file.as_deref(), Some("confluence_pages/3-att-app.zip!.env"));
+
+        // Other downloaded sources and local files keep their path and gain no field.
+        let slack = finding(format!("{root}/slack/c.json"));
+        assert_eq!(slack.path, "https://slack.example/c");
+        assert_eq!(slack.source_file, None);
+        let local = finding(format!("{root}/other/x.txt"));
+        assert_eq!(local.source_file, None);
+        let outside = finding("elsewhere/x.txt".to_string());
+        assert_eq!(outside.source_file, None);
     }
 
     #[test]
