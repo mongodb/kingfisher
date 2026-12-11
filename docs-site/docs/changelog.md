@@ -17,6 +17,10 @@ All notable changes to this project will be documented in this file.
 - `kingfisher scan confluence --status archived|trashed|draft` also scans archived, trashed or
   draft pages and blog posts, which a CQL query never returns. `--space` limits the listing to
   chosen spaces and `--cql` becomes optional when `--status` is used.
+- `kingfisher scan confluence --status current` lists current pages and blog posts (and, with
+  `--include-attachments`, their attachments) through the v2 pages API instead of the search
+  index, for spaces the search returns nothing for. Pages the query already returned are not
+  scanned twice.
 - `kingfisher scan confluence --include-attachments` downloads the file of each attachment
   a query returns (for example `type = attachment`) and scans it, within `--max-file-size`.
 - `kingfisher scan confluence --include-databases` exports the rows of each database a query
@@ -36,6 +40,8 @@ All notable changes to this project will be documented in this file.
   address the server reports (`_links.base`) instead of the `--url` address, so they open.
   Warnings about skipped attachments now name the file, its size against `--max-file-size` and
   its link.
+- A finding inside an archive attached to a Confluence page (for example a `.zip`) now links to
+  that attachment instead of showing a temporary local path.
 
 ## [v2.22.0]
 
