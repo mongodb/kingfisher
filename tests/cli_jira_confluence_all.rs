@@ -130,6 +130,60 @@ fn jira_project_properties_are_off_unless_requested() -> anyhow::Result<()> {
 }
 
 #[test]
+fn jira_walk_project_replaces_the_jql_and_honours_skip_project() -> anyhow::Result<()> {
+    let args = scan_args_from(&[
+        "kingfisher",
+        "scan",
+        "jira",
+        "--url",
+        "https://example.atlassian.net",
+        "--walk-project",
+        "OLD",
+        "--walk-project",
+        "Skipped",
+        "--skip-project",
+        "skipped",
+        "--max-issue-number",
+        "250",
+        "--no-update-check",
+    ])?;
+    let input = args.input_specifier_args;
+
+    assert_eq!(input.jql, None);
+    assert_eq!(input.jira_walk_projects, ["OLD"]);
+    assert_eq!(input.jira_max_issue_number, Some(250));
+
+    Ok(())
+}
+
+#[test]
+fn jira_needs_a_jql_or_a_project_to_walk() {
+    let without = CommandLineArgs::try_parse_from([
+        "kingfisher",
+        "scan",
+        "jira",
+        "--url",
+        "https://example.atlassian.net",
+        "--no-update-check",
+    ]);
+    assert!(without.is_err());
+
+    let number_alone = CommandLineArgs::try_parse_from([
+        "kingfisher",
+        "scan",
+        "jira",
+        "--url",
+        "https://example.atlassian.net",
+        "--jql",
+        "project = TEST",
+        "--max-issue-number",
+        "5",
+        "--no-update-check",
+    ]);
+    assert!(number_alone.is_err());
+}
+
+#[test]
 fn jira_all_conflicts_with_an_explicit_max_results() {
     // The default value of `--max-results` must not trigger the conflict, but
     // passing both explicitly is contradictory and should be rejected.

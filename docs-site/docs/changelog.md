@@ -31,6 +31,10 @@ All notable changes to this project will be documented in this file.
 - `kingfisher scan jira --include-project-properties` also scans the properties apps store on
   the project of each matching issue, where some keep their configuration and credentials.
   Off by default.
+- `kingfisher scan jira --walk-project KEY` reads the issues of a project one by one
+  (`KEY-1`, `KEY-2`, ...), which reaches archived projects that a JQL search returns nothing
+  for. `--jql` becomes optional, `--max-issue-number` sets the last key to read, and keys that
+  do not exist or cannot be seen are skipped.
 
 ### Changed
 

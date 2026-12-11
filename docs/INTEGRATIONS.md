@@ -1109,6 +1109,18 @@ KF_JIRA_TOKEN="token" kingfisher scan jira --url https://jira.company.com \
 `--include-attachments` downloads the files attached to each issue into a per-issue `attachments/` folder and scans their content, including archives, Office documents and PDFs that Kingfisher unpacks. Files larger than `--max-file-size` are skipped, and so are files whose extension is skipped (`--skip-file-extension`, or `filters.skip_file_extensions` in a config file), which are not downloaded at all. Jira Cloud serves attachments through a redirect to its media service; Kingfisher requests the file directly, so your credentials stay with Jira. An attachment that cannot be downloaded, such as a restricted one, is skipped with a warning, and the 30-second timeout applies to each read rather than to the whole file.  
 `--include-project-properties` also scans the properties that apps store on the project of each matching issue (`/project/{key}/properties`), where some keep their configuration and credentials. They are written to `<PROJECT>/project-properties.json`, and findings link to the project. It costs one request per project plus one per property, with a few in flight at a time; a project whose properties cannot be read is skipped with a warning.
 
+### Scan archived Jira projects
+
+A JQL search returns nothing for an archived project, but its issues can still be read by key. `--walk-project KEY` (repeatable) reads `KEY-1`, `KEY-2`, and so on, and scans each issue like a search result, with all the `--include-*` options. `--jql` becomes optional; when both are given, the searched and the walked issues are scanned once each.
+
+```bash
+KF_JIRA_USER="you@example.com" KF_JIRA_TOKEN="token" kingfisher scan jira \
+  --url https://your-site.atlassian.net \
+  --walk-project OLDPROJ --max-issue-number 5000 --include-comments
+```
+
+Keys that do not exist, or that the account cannot see (HTTP 404 or 403), are skipped. Without `--max-issue-number` the walk stops after 300 missing keys in a row; set it when you know roughly how many issues the project has, since some projects start at a high number or have long gaps. An issue that was moved out of the project is left to its new project. `--max-results` (or `--all`) still limits the issues collected per project, and `--skip-project` skips a walk project too. Eight keys are requested at a time.
+
 ### Scan the last 1,000 Jira issues
 
 ```bash

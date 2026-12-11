@@ -1213,9 +1213,11 @@ pub async fn fetch_jira_issues(
     let Some(jira_url) = args.input_specifier_args.jira_url.clone() else {
         return Ok(Vec::new());
     };
-    let Some(jql) = args.input_specifier_args.jql.as_deref() else {
+    let jql = args.input_specifier_args.jql.as_deref().unwrap_or("");
+    let walk_projects = args.input_specifier_args.jira_walk_projects.clone();
+    if jql.is_empty() && walk_projects.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     let max_results = args.input_specifier_args.max_results;
     let output_dir = {
         let ds = datastore.lock().unwrap();
@@ -1235,6 +1237,8 @@ pub async fn fetch_jira_issues(
             include_project_properties: args.input_specifier_args.jira_include_project_properties,
             max_attachment_bytes: args.content_filtering_args.max_file_size_bytes(),
             path_selection: args.content_filtering_args.path_selection.clone(),
+            walk_projects,
+            walk_max_number: args.input_specifier_args.jira_max_issue_number,
         },
     )
     .await?;

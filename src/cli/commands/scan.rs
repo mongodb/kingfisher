@@ -967,8 +967,23 @@ impl ScanCommandArgs {
                 }
                 ScanInputCommand::Jira(args) => {
                     scan_args.input_specifier_args.jira_url = Some(args.url);
-                    scan_args.input_specifier_args.jql =
-                        Some(crate::jira::excluding_projects(&args.jql, &args.exclude_projects)?);
+                    scan_args.input_specifier_args.jql = match &args.jql {
+                        Some(jql) => {
+                            Some(crate::jira::excluding_projects(jql, &args.exclude_projects)?)
+                        }
+                        None => None,
+                    };
+                    scan_args.input_specifier_args.jira_walk_projects = args
+                        .walk_projects
+                        .into_iter()
+                        .filter(|project| {
+                            !args
+                                .exclude_projects
+                                .iter()
+                                .any(|skipped| skipped.eq_ignore_ascii_case(project))
+                        })
+                        .collect();
+                    scan_args.input_specifier_args.jira_max_issue_number = args.max_issue_number;
                     scan_args.input_specifier_args.max_results =
                         if args.all { UNLIMITED_RESULTS } else { args.max_results };
                     scan_args.input_specifier_args.jira_include_comments = args.include_comments;
@@ -1488,8 +1503,19 @@ pub struct JiraScanArgs {
     pub url: Url,
 
     /// JQL query to select Jira issues
-    #[arg(long, alias = "jql")]
-    pub jql: String,
+    #[arg(long, alias = "jql", required_unless_present = "walk_projects")]
+    pub jql: Option<String>,
+
+    /// Read every issue of this project by key (KEY-1, KEY-2, ...) instead of searching
+    /// (repeatable). For archived projects, whose issues a JQL search no longer returns; keys
+    /// that do not exist are skipped.
+    #[arg(long = "walk-project", value_name = "KEY")]
+    pub walk_projects: Vec<String>,
+
+    /// Last issue number to read for --walk-project; without it the walk ends after 300
+    /// missing keys in a row
+    #[arg(long = "max-issue-number", requires = "walk_projects")]
+    pub max_issue_number: Option<u64>,
 
     /// Project key to exclude, regardless of case (repeatable)
     #[arg(long = "skip-project")]

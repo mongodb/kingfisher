@@ -146,6 +146,12 @@ pub struct DownloadIssueArtifactsOptions {
     pub max_attachment_bytes: Option<u64>,
     /// Attachments whose extension is on its skip list are not downloaded.
     pub path_selection: crate::path_selection::PathSelection,
+    /// Projects whose issues are read key by key (`KEY-1`, `KEY-2`, ...) instead of searched,
+    /// for archived projects that a JQL search no longer returns.
+    pub walk_projects: Vec<String>,
+    /// Last issue number to read for `walk_projects`; without it the walk ends after a run of
+    /// keys that do not exist.
+    pub walk_max_number: Option<u64>,
 }
 
 /// Recursively extracts plain text from an Atlassian Document Format (ADF) node.
@@ -454,7 +460,8 @@ fn jira_api_url(jira_url: &Url, endpoint: &str) -> Result<Url> {
     Url::parse(&format!("{api}/{endpoint}")).context("Invalid Jira API URL")
 }
 
-async fn jira_get(client: &Client, auth: &JiraAuth, url: Url) -> Result<reqwest::Response> {
+/// Sends a GET with the bounded 429 retry and returns whatever status the server answers.
+async fn jira_send(client: &Client, auth: &JiraAuth, url: Url) -> Result<reqwest::Response> {
     for attempt in 0..=3 {
         let response = auth
             .apply(client.get(url.clone()))
@@ -472,17 +479,39 @@ async fn jira_get(client: &Client, auth: &JiraAuth, url: Url) -> Result<reqwest:
             tokio::time::sleep(delay).await;
             continue;
         }
-        match response.status().as_u16() {
-            200..=299 => return Ok(response),
-            401 | 403 => bail!(
-                "Jira authentication or permission check failed (HTTP {}); check KF_JIRA_TOKEN and KF_JIRA_USER",
-                response.status()
-            ),
-            429 => bail!("Jira rate limit persisted after 3 retries (HTTP 429)"),
-            status => bail!("Jira API returned HTTP {status}; check --url and API permissions"),
-        }
+        return Ok(response);
     }
     unreachable!("bounded retry loop returns")
+}
+
+fn jira_checked(response: reqwest::Response) -> Result<reqwest::Response> {
+    match response.status().as_u16() {
+        200..=299 => Ok(response),
+        401 | 403 => bail!(
+            "Jira authentication or permission check failed (HTTP {}); check KF_JIRA_TOKEN and KF_JIRA_USER",
+            response.status()
+        ),
+        429 => bail!("Jira rate limit persisted after 3 retries (HTTP 429)"),
+        status => bail!("Jira API returned HTTP {status}; check --url and API permissions"),
+    }
+}
+
+async fn jira_get(client: &Client, auth: &JiraAuth, url: Url) -> Result<reqwest::Response> {
+    jira_checked(jira_send(client, auth, url).await?)
+}
+
+/// Like `jira_get`, but an issue that does not exist, or that the account may not see, is
+/// `None`: Jira answers 404 for both, and 403 when an issue security level hides it.
+async fn jira_get_if_visible(
+    client: &Client,
+    auth: &JiraAuth,
+    url: Url,
+) -> Result<Option<reqwest::Response>> {
+    let response = jira_send(client, auth, url).await?;
+    if matches!(response.status().as_u16(), 403 | 404) {
+        return Ok(None);
+    }
+    jira_checked(response).map(Some)
 }
 
 /// The address people open the site at, for links shown in reports. Only the Atlassian API
@@ -756,6 +785,77 @@ pub async fn fetch_issues(
 
     if !kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results {
         issues.truncate(max_results);
+    }
+    Ok(issues)
+}
+
+/// Issues requested at the same time while walking the keys of a project.
+const KEY_WALK_BATCH: u64 = 8;
+/// Without a last number, a walk ends after this many keys in a row that do not exist.
+const KEY_WALK_MAX_MISSES: u64 = 300;
+
+/// Reads the issues of `project` one by one as `PROJECT-1`, `PROJECT-2`, ... This reaches an
+/// archived project, whose issues a JQL search no longer returns but whose keys still resolve.
+/// An issue that was moved is returned by Jira under its new key and is left to its new project.
+/// Keys that do not exist, or that the account cannot see, are skipped.
+pub async fn fetch_issues_by_key(
+    jira_url: &Url,
+    project: &str,
+    max_number: Option<u64>,
+    max_issues: usize,
+    ignore_certs: bool,
+) -> Result<Vec<JiraIssue>> {
+    anyhow::ensure!(
+        is_path_safe_key(project) && !project.contains('-'),
+        "Invalid Jira project key"
+    );
+    let client = build_http_client(ignore_certs)?;
+    let auth = JiraAuth::from_env()?;
+    let unlimited = NetworkLimits::current().unlimited_results;
+    let mut issues = Vec::new();
+    let mut next = 1u64;
+    let mut misses = 0u64;
+    loop {
+        let end = match max_number {
+            Some(max) if next > max => break,
+            Some(max) => (next + KEY_WALK_BATCH).min(max + 1),
+            None => next + KEY_WALK_BATCH,
+        };
+        let (client, auth) = (&client, &auth);
+        let batch: Vec<Result<Option<JiraIssue>>> = stream::iter(next..end)
+            .map(|number| async move {
+                let url = jira_api_url(jira_url, &format!("issue/{project}-{number}?fields=*all"))?;
+                match jira_get_if_visible(client, auth, url).await? {
+                    Some(response) => jira_json::<JiraIssue>(response).await.map(Some),
+                    None => Ok(None),
+                }
+            })
+            .buffered(KEY_WALK_BATCH as usize)
+            .collect()
+            .await;
+        for result in batch {
+            match result? {
+                Some(issue) => {
+                    misses = 0;
+                    let own = issue
+                        .key
+                        .rsplit_once('-')
+                        .is_some_and(|(key, _)| key.eq_ignore_ascii_case(project));
+                    if own {
+                        issues.push(issue);
+                    }
+                }
+                None => misses += 1,
+            }
+        }
+        next = end;
+        if !unlimited && issues.len() >= max_issues {
+            issues.truncate(max_issues);
+            break;
+        }
+        if max_number.is_none() && misses >= KEY_WALK_MAX_MISSES {
+            break;
+        }
     }
     Ok(issues)
 }
@@ -1108,7 +1208,27 @@ pub async fn download_issues_to_dir(
 ) -> Result<Vec<PathBuf>> {
     check_access(jira_url, ignore_certs).await?;
     std::fs::create_dir_all(output_dir)?;
-    let issues = fetch_issues(jira_url, jql, max_results, ignore_certs).await?;
+    let mut issues = if jql.is_empty() {
+        Vec::new()
+    } else {
+        fetch_issues(jira_url, jql, max_results, ignore_certs).await?
+    };
+    let mut seen: HashSet<String> = issues.iter().map(|issue| issue.key.clone()).collect();
+    for project in &options.walk_projects {
+        let walked = fetch_issues_by_key(
+            jira_url,
+            project,
+            options.walk_max_number,
+            max_results,
+            ignore_certs,
+        )
+        .await?;
+        for issue in walked {
+            if seen.insert(issue.key.clone()) {
+                issues.push(issue);
+            }
+        }
+    }
     let attachment_http = if options.include_attachments {
         Some((build_download_client(ignore_certs)?, JiraAuth::from_env()?))
     } else {
@@ -1811,8 +1931,8 @@ mod tests {
     }
     use super::{
         JIRA_CHANGELOG_PAGE_SIZE, JIRA_COMMENTS_PAGE_SIZE, JiraAuth, extract_adf_text,
-        extract_embedded_comments, fetch_comments, fetch_issues, flatten_adf_fields,
-        flatten_comment_bodies, is_adf,
+        extract_embedded_comments, fetch_comments, fetch_issues, fetch_issues_by_key,
+        flatten_adf_fields, flatten_comment_bodies, is_adf,
     };
     use kingfisher_scanner::validation::limits::NetworkLimits;
     use serde_json::json;
@@ -1826,6 +1946,14 @@ mod tests {
     async fn without_jira_credentials<T>(future: impl std::future::Future<Output = T>) -> T {
         temp_env::async_with_vars([("KF_JIRA_USER", None::<&str>), ("KF_JIRA_TOKEN", None)], future)
             .await
+    }
+
+    async fn with_jira_credentials<T>(future: impl std::future::Future<Output = T>) -> T {
+        temp_env::async_with_vars(
+            [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
+            future,
+        )
+        .await
     }
 
     #[test]
@@ -2637,6 +2765,227 @@ mod tests {
             issue_value.pointer("/fields/description").and_then(|v| v.as_str()),
             Some("AKIAIOSFODNN7EXAMPLE")
         );
+    }
+
+    fn walked_issue(key: &str) -> serde_json::Value {
+        json!({
+            "self": format!("https://jira.example.com/rest/api/latest/issue/{key}"),
+            "key": key,
+            "id": "10000",
+            "fields": {"summary": "example", "description": "AKIAIOSFODNN7EXAMPLE"}
+        })
+    }
+
+    async fn mount_walked_issues(server: &MockServer, project: &str, numbers: &[u64]) {
+        for number in numbers {
+            let key = format!("{project}-{number}");
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/latest/issue/{key}")))
+                .and(query_param("fields", "*all"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(walked_issue(&key)))
+                .mount(server)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn key_walk_reads_existing_keys_and_skips_gaps_up_to_the_last_number() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        // The project starts at 3, has a gap at 4 and a 403 at 5; 9 lies past the last number.
+        mount_walked_issues(&server, "OLD", &[3, 6, 7, 9]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/latest/issue/OLD-5"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/latest/issue/OLD-9"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let jira_url = Url::parse(&server.uri()).expect("server URL");
+        let issues =
+            without_jira_credentials(fetch_issues_by_key(&jira_url, "OLD", Some(8), 100, false))
+                .await
+                .expect("walk should succeed");
+
+        let keys: Vec<_> = issues.iter().map(|issue| issue.key.as_str()).collect();
+        assert_eq!(keys, ["OLD-3", "OLD-6", "OLD-7"]);
+    }
+
+    #[tokio::test]
+    async fn key_walk_without_a_last_number_stops_after_a_run_of_missing_keys() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        mount_walked_issues(&server, "OLD", &[1, 2, 10]).await;
+
+        let jira_url = Url::parse(&server.uri()).expect("server URL");
+        let issues =
+            without_jira_credentials(fetch_issues_by_key(&jira_url, "OLD", None, 100, false))
+                .await
+                .expect("walk should succeed");
+
+        assert_eq!(issues.len(), 3);
+        let requests = server.received_requests().await.unwrap();
+        // 10 keys up to the last issue, then 300 misses, rounded up to whole batches.
+        assert!(requests.len() >= 310 && requests.len() < 330, "{} requests", requests.len());
+    }
+
+    #[tokio::test]
+    async fn key_walk_leaves_moved_issues_to_their_new_project() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        mount_walked_issues(&server, "OLD", &[1, 3]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/latest/issue/OLD-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(walked_issue("NEW-41")))
+            .mount(&server)
+            .await;
+
+        let jira_url = Url::parse(&server.uri()).expect("server URL");
+        let issues =
+            without_jira_credentials(fetch_issues_by_key(&jira_url, "OLD", Some(3), 100, false))
+                .await
+                .expect("walk should succeed");
+
+        let keys: Vec<_> = issues.iter().map(|issue| issue.key.as_str()).collect();
+        assert_eq!(keys, ["OLD-1", "OLD-3"]);
+    }
+
+    #[tokio::test]
+    async fn key_walk_stops_at_max_results() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        mount_walked_issues(&server, "OLD", &(1..=30).collect::<Vec<_>>()).await;
+
+        let jira_url = Url::parse(&server.uri()).expect("server URL");
+        let issues =
+            without_jira_credentials(fetch_issues_by_key(&jira_url, "OLD", Some(30), 12, false))
+                .await
+                .expect("walk should succeed");
+
+        assert_eq!(issues.len(), 12);
+        assert!(server.received_requests().await.unwrap().len() < 30);
+    }
+
+    #[tokio::test]
+    async fn key_walk_fails_on_authentication_errors_and_bad_project_keys() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
+        let jira_url = Url::parse(&server.uri()).expect("server URL");
+
+        let error =
+            without_jira_credentials(fetch_issues_by_key(&jira_url, "OLD", Some(3), 100, false))
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("authentication"));
+
+        for project in ["OLD-1", "../OLD", ""] {
+            let result = without_jira_credentials(fetch_issues_by_key(
+                &jira_url,
+                project,
+                Some(3),
+                100,
+                false,
+            ))
+            .await;
+            assert!(result.is_err(), "{project:?} must be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn key_walk_issues_are_written_next_to_searched_ones_without_duplicates() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        mount_walked_issues(&server, "OLD", &[1, 2]).await;
+        for (endpoint, body) in [
+            ("myself", json!({"accountId": "user-1"})),
+            (
+                "search",
+                json!({"issues": [walked_issue("OLD-2"), walked_issue("LIVE-1")], "total": 2}),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/latest/{endpoint}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = with_jira_credentials(super::download_issues_to_dir(
+            &Url::parse(&server.uri()).unwrap(),
+            "project = LIVE",
+            10,
+            false,
+            &dir.path().to_path_buf(),
+            super::DownloadIssueArtifactsOptions {
+                walk_projects: vec!["OLD".to_string()],
+                walk_max_number: Some(3),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(paths.len(), 3);
+        for key in ["OLD-1", "OLD-2", "LIVE-1"] {
+            assert!(dir.path().join(key).join("issue.json").is_file(), "{key} missing");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_walked_projects_need_no_jql_search() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        mount_walked_issues(&server, "OLD", &[1]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/latest/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"accountId": "u"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/latest/search"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = with_jira_credentials(super::download_issues_to_dir(
+            &Url::parse(&server.uri()).unwrap(),
+            "",
+            10,
+            false,
+            &dir.path().to_path_buf(),
+            super::DownloadIssueArtifactsOptions {
+                walk_projects: vec!["OLD".to_string()],
+                walk_max_number: Some(2),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(paths.len(), 1);
     }
 
     fn attachment_entry(
