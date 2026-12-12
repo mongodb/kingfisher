@@ -14,7 +14,7 @@ use url::Url;
 /// Number of results requested per page; Confluence caps this at 100.
 const CONFLUENCE_PAGE_SIZE: usize = 100;
 /// Pages whose version history, or attachments, are fetched at the same time.
-const VERSION_FETCH_CONCURRENCY: usize = 4;
+const VERSION_FETCH_CONCURRENCY: usize = 8;
 /// Redirects followed to reach an attachment; Cloud answers with one to its media service.
 const MAX_ATTACHMENT_REDIRECTS: usize = 3;
 // Permission filtering can hide individual pages, but an endless stream of fresh empty

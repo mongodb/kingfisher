@@ -72,6 +72,8 @@ All notable changes to this project will be documented in this file.
 - Jira comments, changelogs and attachments are fetched for several issues at a time (6), and
   the next page of results is requested while the current one is written, which makes scans
   with `--include-changelog` several times faster.
+- Confluence version history, database rows and attachment listings are fetched 8 pages at a
+  time instead of 4, which roughly halves the time of `--include-versions` on large spaces.
 - A Jira project directory the file system refuses (such as `CON` on Windows) is skipped with a
   warning when exporting project properties instead of ending the scan, and a failed
   `--status current` listing names the Confluence Cloud v2 API it needs.
