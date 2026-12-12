@@ -983,6 +983,11 @@ impl ScanCommandArgs {
                                 .any(|skipped| skipped.eq_ignore_ascii_case(project))
                         })
                         .collect();
+                    if args.jql.is_none()
+                        && scan_args.input_specifier_args.jira_walk_projects.is_empty()
+                    {
+                        anyhow::bail!("every --walk-project is also listed in --skip-project");
+                    }
                     scan_args.input_specifier_args.jira_max_issue_number = args.max_issue_number;
                     scan_args.input_specifier_args.max_results =
                         if args.all { UNLIMITED_RESULTS } else { args.max_results };

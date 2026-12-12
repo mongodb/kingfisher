@@ -598,18 +598,22 @@ async fn jira_get(client: &Client, auth: &JiraAuth, url: Url) -> Result<reqwest:
     jira_checked(jira_send(client, auth, url).await?)
 }
 
-/// Like `jira_get`, but an issue that does not exist, or that the account may not see, is
-/// `None`: Jira answers 404 for both, and 403 when an issue security level hides it.
-async fn jira_get_if_visible(
-    client: &Client,
-    auth: &JiraAuth,
-    url: Url,
-) -> Result<Option<reqwest::Response>> {
+/// How a read of one issue by key ended.
+enum IssueRead {
+    Found(reqwest::Response),
+    NotFound,
+    /// The account may not see it, for example because of an issue security level.
+    Forbidden,
+}
+
+/// Like `jira_get`, but a key without a readable issue is an outcome rather than an error.
+async fn jira_get_issue(client: &Client, auth: &JiraAuth, url: Url) -> Result<IssueRead> {
     let response = jira_send(client, auth, url).await?;
-    if matches!(response.status().as_u16(), 403 | 404) {
-        return Ok(None);
+    match response.status().as_u16() {
+        404 => Ok(IssueRead::NotFound),
+        403 => Ok(IssueRead::Forbidden),
+        _ => jira_checked(response).map(IssueRead::Found),
     }
-    jira_checked(response).map(Some)
 }
 
 /// The address people open the site at, for links shown in reports. Only the Atlassian API
@@ -786,7 +790,8 @@ fn raw_embedded_comments(issue: &JiraIssue) -> Result<Option<(Vec<serde_json::Va
         return Ok(None);
     };
 
-    let is_complete = comments.start_at + comments.comments.len() as u32 >= comments.total;
+    let is_complete =
+        comments.start_at.saturating_add(comments.comments.len() as u32) >= comments.total;
     let comments_json = comments
         .comments
         .into_iter()
@@ -921,6 +926,7 @@ pub async fn fetch_issues_by_key(
     let mut issues = Vec::new();
     let mut next = 1u64;
     let mut misses = 0u64;
+    let mut forbidden = 0u64;
     loop {
         let end = match max_number {
             Some(max) if next > max => break,
@@ -928,12 +934,15 @@ pub async fn fetch_issues_by_key(
             None => next + KEY_WALK_BATCH,
         };
         let (client, auth) = (&client, &auth);
-        let batch: Vec<Result<Option<JiraIssue>>> = stream::iter(next..end)
+        let batch: Vec<Result<KeyRead>> = stream::iter(next..end)
             .map(|number| async move {
                 let url = jira_api_url(jira_url, &format!("issue/{project}-{number}?fields=*all"))?;
-                match jira_get_if_visible(client, auth, url).await? {
-                    Some(response) => jira_json::<JiraIssue>(response).await.map(Some),
-                    None => Ok(None),
+                match jira_get_issue(client, auth, url).await? {
+                    IssueRead::Found(response) => {
+                        jira_json::<JiraIssue>(response).await.map(KeyRead::Issue)
+                    }
+                    IssueRead::NotFound => Ok(KeyRead::Missing),
+                    IssueRead::Forbidden => Ok(KeyRead::Forbidden),
                 }
             })
             .buffered(KEY_WALK_BATCH as usize)
@@ -941,7 +950,7 @@ pub async fn fetch_issues_by_key(
             .await;
         for result in batch {
             match result? {
-                Some(issue) => {
+                KeyRead::Issue(issue) => {
                     misses = 0;
                     let own = issue
                         .key
@@ -951,7 +960,11 @@ pub async fn fetch_issues_by_key(
                         issues.push(issue);
                     }
                 }
-                None => misses += 1,
+                KeyRead::Missing => misses += 1,
+                KeyRead::Forbidden => {
+                    forbidden += 1;
+                    misses += 1;
+                }
             }
         }
         next = end;
@@ -963,7 +976,20 @@ pub async fn fetch_issues_by_key(
             break;
         }
     }
+    if forbidden > 0 {
+        tracing::warn!(
+            "{forbidden} issue(s) of Jira project {project} answered HTTP 403 and were skipped; \
+             the account may lack permission on the project or on those issues"
+        );
+    }
     Ok(issues)
+}
+
+/// What reading one key of a project walk found.
+enum KeyRead {
+    Issue(JiraIssue),
+    Missing,
+    Forbidden,
 }
 
 fn validate_issue_key(issue_key: &str) -> Result<()> {
@@ -997,7 +1023,7 @@ async fn fetch_raw_comments(
 
     let client = build_http_client(ignore_certs)?;
     let auth = JiraAuth::from_env()?;
-    let mut start_at = 0;
+    let mut start_at = 0u32;
     let mut all_comments = Vec::new();
 
     loop {
@@ -1013,7 +1039,7 @@ async fn fetch_raw_comments(
         let received = page.comments.len() as u32;
         all_comments.extend(page.comments);
 
-        if received == 0 || start_at + received >= page.total {
+        if received == 0 || start_at.saturating_add(received) >= page.total {
             break;
         }
 

@@ -21,6 +21,22 @@ const MAX_ATTACHMENT_REDIRECTS: usize = 3;
 // cursors is not progress, even when the caller requests unlimited results.
 const MAX_CONSECUTIVE_EMPTY_PAGES: usize = 10;
 
+/// Counts empty pages in a row. Permission filtering can leave a page of a listing empty while
+/// later pages still hold content, so a `next` link is followed past a few of them.
+#[derive(Default)]
+struct EmptyPages(usize);
+
+impl EmptyPages {
+    /// Whether the listing should go on to the page after this one.
+    fn keep_going(&mut self, page_is_empty: bool) -> bool {
+        if !page_is_empty {
+            self.0 = 0;
+            return true;
+        }
+        self.0 += 1;
+        self.0 < MAX_CONSECUTIVE_EMPTY_PAGES
+    }
+}
 /// Extra content fetched for each page found by the search. Every option is off by default.
 #[derive(Debug, Clone, Default)]
 pub struct ConfluenceFetchOptions {
@@ -514,6 +530,7 @@ async fn fetch_page_versions(
 
     let mut entries = Vec::new();
     let mut visited = HashSet::new();
+    let mut empty = EmptyPages::default();
     let mut next_url = Some(first.clone());
     while let Some(url) = next_url.take() {
         anyhow::ensure!(
@@ -527,11 +544,11 @@ async fn fetch_page_versions(
         })?;
         let body: ConfluenceVersionsResponse =
             resp.json().await.context("Failed to parse Confluence versions response")?;
-        if body.results.is_empty() {
-            break;
-        }
+        let keep_going = empty.keep_going(body.results.is_empty());
         entries.extend(body.results);
-        next_url = body.links.next.as_deref().and_then(|next| versions_next_url(&first, next));
+        if keep_going {
+            next_url = body.links.next.as_deref().and_then(|next| versions_next_url(&first, next));
+        }
     }
 
     let current = entries.iter().map(|entry| entry.number).max();
@@ -629,6 +646,7 @@ async fn list_pages_by_status(
                     .append_pair("expand", "body.storage");
             }
             let mut visited = HashSet::new();
+            let mut empty = EmptyPages::default();
             let mut next_url = Some(first.clone());
             while let Some(url) = next_url.take() {
                 if !unlimited && pages.len() >= max_results {
@@ -641,11 +659,12 @@ async fn list_pages_by_status(
                 let resp = confluence_get(&client, &auth, url).await?;
                 let body: ConfluenceSearchResponse =
                     resp.json().await.context("Failed to parse Confluence response")?;
-                if body.results.is_empty() {
-                    break;
-                }
+                let keep_going = empty.keep_going(body.results.is_empty());
                 pages.extend(with_browse_base(body.results, body.links.base.as_deref()));
-                next_url = body.links.next.as_deref().and_then(|next| list_next_url(&first, next));
+                if keep_going {
+                    next_url =
+                        body.links.next.as_deref().and_then(|next| list_next_url(&first, next));
+                }
             }
         }
     }
@@ -699,6 +718,7 @@ async fn fetch_v2_list<T: serde::de::DeserializeOwned>(
     let mut items = Vec::new();
     let mut base = None;
     let mut visited = HashSet::new();
+    let mut empty = EmptyPages::default();
     let mut next_url = Some(first.clone());
     while let Some(url) = next_url.take() {
         if max_items.is_some_and(|max| items.len() >= max) {
@@ -711,12 +731,12 @@ async fn fetch_v2_list<T: serde::de::DeserializeOwned>(
         let resp = confluence_get(client, auth, url).await?;
         let body: ConfluenceV2List<T> =
             resp.json().await.context("Failed to parse Confluence response")?;
-        if body.results.is_empty() {
-            break;
-        }
+        let keep_going = empty.keep_going(body.results.is_empty());
         base = base.or(body.links.base);
         items.extend(body.results);
-        next_url = body.links.next.as_deref().and_then(|next| list_next_url(&first, next));
+        if keep_going {
+            next_url = body.links.next.as_deref().and_then(|next| list_next_url(&first, next));
+        }
     }
     if let Some(max) = max_items {
         items.truncate(max);
@@ -1212,6 +1232,7 @@ async fn fetch_database_part<T: serde::de::DeserializeOwned>(
 
     let mut items = Vec::new();
     let mut visited = HashSet::new();
+    let mut empty = EmptyPages::default();
     let mut next_url = Some(first.clone());
     while let Some(url) = next_url.take() {
         anyhow::ensure!(
@@ -1226,11 +1247,11 @@ async fn fetch_database_part<T: serde::de::DeserializeOwned>(
         })?;
         let body: ConfluenceV2List<T> =
             resp.json().await.context("Failed to parse Confluence database response")?;
-        if body.results.is_empty() {
-            break;
-        }
+        let keep_going = empty.keep_going(body.results.is_empty());
         items.extend(body.results);
-        next_url = body.links.next.as_deref().and_then(|next| list_next_url(&first, next));
+        if keep_going {
+            next_url = body.links.next.as_deref().and_then(|next| list_next_url(&first, next));
+        }
     }
     Ok(items)
 }
@@ -2662,6 +2683,74 @@ mod tests {
         // What the server did send wins over the first request.
         assert!(pairs.contains(&("limit".to_owned(), "50".to_owned())));
         assert_eq!(pairs.iter().filter(|(k, _)| k == "limit").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_listing_goes_on_past_an_empty_page_that_has_a_next_link() {
+        let server = MockServer::start().await;
+        mount_v2_list(&server, "/api/v2/blogposts", json!([])).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/pages"))
+            .and(query_param("cursor", "a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{"id": "9", "title": "Later", "_links": {"webui": "/pages/9"}}],
+                "_links": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/pages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [],
+                "_links": {"next": "/api/v2/pages?cursor=a&limit=100"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let options = super::ConfluenceFetchOptions {
+            statuses: vec![super::ConfluenceContentStatus::Current],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 10, options).await.unwrap();
+
+        assert!(paths.iter().any(|(p, _)| p.ends_with("0-9.json")), "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn endless_empty_pages_do_not_loop_forever() {
+        let server = MockServer::start().await;
+        mount_v2_list(&server, "/api/v2/blogposts", json!([])).await;
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = counter.clone();
+        Mock::given(method("GET"))
+            .and(path("/api/v2/pages"))
+            .respond_with(move |_: &wiremock::Request| {
+                let n = served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "results": [],
+                    "_links": {"next": format!("/api/v2/pages?cursor=c{n}&limit=100")}
+                }))
+            })
+            .mount(&server)
+            .await;
+        let options = super::ConfluenceFetchOptions {
+            statuses: vec![super::ConfluenceContentStatus::Current],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 10, options).await.unwrap();
+
+        assert!(paths.is_empty());
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            super::MAX_CONSECUTIVE_EMPTY_PAGES
+        );
     }
 
     fn current() -> super::ConfluenceFetchOptions {

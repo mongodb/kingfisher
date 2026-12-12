@@ -60,6 +60,11 @@ All notable changes to this project will be documented in this file.
   so `--include-versions` reads their version history from the blog post endpoint.
 - `kingfisher scan jira --jql ''` is sent as a search (Server and Data Center return every
   visible issue); only leaving `--jql` out, with `--walk-project`, skips the search.
+- Confluence listings (version history, `--status` and database rows) now follow a `next` link
+  past an empty page, as the CQL search already did, because permission filtering can leave a
+  page empty while later ones hold content.
+- `--walk-project` reports how many keys answered HTTP 403, and fails when every walk project
+  is also given to `--skip-project`.
 - Confluence attachments that cannot be downloaded are skipped with a warning instead of ending
   the scan, and the 30-second timeout now applies to each read of a download rather than to the
   whole file, so large attachments are no longer cut off. Version messages and attachment upload

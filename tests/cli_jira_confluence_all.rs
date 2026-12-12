@@ -184,6 +184,28 @@ fn jira_needs_a_jql_or_a_project_to_walk() {
 }
 
 #[test]
+fn jira_walk_projects_that_are_all_skipped_are_an_error() {
+    let args = CommandLineArgs::try_parse_from([
+        "kingfisher",
+        "scan",
+        "jira",
+        "--url",
+        "https://example.atlassian.net",
+        "--walk-project",
+        "OLD",
+        "--skip-project",
+        "old",
+        "--no-update-check",
+    ])
+    .unwrap();
+    let Command::Scan(command) = args.command else { panic!("expected scan") };
+
+    let error = command.into_operation().unwrap_err();
+
+    assert!(error.to_string().contains("--skip-project"));
+}
+
+#[test]
 fn jira_all_conflicts_with_an_explicit_max_results() {
     // The default value of `--max-results` must not trigger the conflict, but
     // passing both explicitly is contradictory and should be rejected.
