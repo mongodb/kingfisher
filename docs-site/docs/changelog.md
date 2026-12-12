@@ -52,6 +52,9 @@ All notable changes to this project will be documented in this file.
   across formatted runs is matched. The attributes that flattening drops (the URLs of links,
   cards and mentions) are written to `rich-text-attributes.json` next to `issue.json` and
   scanned as well.
+- Jira text that JSON would escape (quotes, backslashes, line breaks) is also written as plain
+  text to `issue.txt` and `comments.txt`, so a pasted `"apiKey": "..."` is matched as typed
+  instead of as `\"apiKey\": \"...\"`.
 - Attachment file names are shortened by bytes rather than characters, so a long name of
   multi-byte characters no longer fails to create its file.
 - `--status current` combined with other statuses now counts its pages against `--max-results`

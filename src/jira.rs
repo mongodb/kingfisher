@@ -770,6 +770,36 @@ impl JiraAuth {
     }
 }
 
+/// True when JSON would escape part of `text`: quotes, backslashes and line breaks.
+fn json_escapes(text: &str) -> bool {
+    text.chars().any(|c| c == '"' || c == '\\' || c.is_control())
+}
+
+/// Collects the strings under `value` that JSON would escape.
+fn collect_escaped_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) if json_escapes(text) => out.push(text.clone()),
+        serde_json::Value::Object(map) => {
+            map.values().for_each(|child| collect_escaped_strings(child, out));
+        }
+        serde_json::Value::Array(items) => {
+            items.iter().for_each(|child| collect_escaped_strings(child, out));
+        }
+        _ => {}
+    }
+}
+
+/// Writes `texts` unescaped, so that rules for `"key": "value"` pairs and multi-line secrets
+/// see what users typed rather than the JSON encoding of it (`\"key\": \"value\"`).
+fn write_plain_text(file: PathBuf, texts: &[String], paths: &mut Vec<PathBuf>) -> Result<()> {
+    if texts.is_empty() {
+        return Ok(());
+    }
+    std::fs::write(&file, texts.join("\n\n") + "\n")?;
+    paths.push(file);
+    Ok(())
+}
+
 fn normalize_issue(issue: &JiraIssue) -> Result<serde_json::Value> {
     let mut issue_value = serde_json::to_value(issue)?;
     flatten_adf_fields(&mut issue_value);
@@ -1568,6 +1598,15 @@ impl IssueSink<'_> {
         std::fs::write(&file, serde_json::to_vec(&issue_value)?)?;
         paths.push(file);
 
+        // Embedded comments are covered by the comments artifact.
+        let mut texts = Vec::new();
+        if let Some(fields) = issue_value.get("fields").and_then(|fields| fields.as_object()) {
+            for (_, value) in fields.iter().filter(|(key, _)| key.as_str() != "comment") {
+                collect_escaped_strings(value, &mut texts);
+            }
+        }
+        write_plain_text(issue_dir.join("issue.txt"), &texts, &mut paths)?;
+
         let mut rich_text = issue_rich_text_attributes(&issue)?;
         if options.include_comments {
             let mut comments = match raw_embedded_comments(&issue)? {
@@ -1580,6 +1619,14 @@ impl IssueSink<'_> {
             let file = issue_dir.join("comments.json");
             std::fs::write(&file, serde_json::to_vec(&comments)?)?;
             paths.push(file);
+
+            let mut texts = Vec::new();
+            for comment in &comments {
+                if let Some(body) = comment.get("body") {
+                    collect_escaped_strings(body, &mut texts);
+                }
+            }
+            write_plain_text(issue_dir.join("comments.txt"), &texts, &mut paths)?;
         }
 
         // Flattening to text drops the URLs of links and cards; keep them scannable.
@@ -3385,6 +3432,56 @@ mod tests {
         assert!(entry("/comments/7/body").contains("COMMENTSECRET"));
         // A document with only layout attributes (such as a paragraph id) leaves no entry.
         assert!(attributes.get("/fields/environment").is_none());
+    }
+
+    #[tokio::test]
+    async fn text_that_json_escapes_is_also_written_unescaped() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        let paragraph = |text: &str| {
+            json!({"type": "doc", "version": 1, "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": text}]}
+            ]})
+        };
+        let mut issue = rich_text_issue();
+        issue["fields"] = json!({
+            "summary": "plain",
+            "description": paragraph("{ \"apiKey\": \"DESCRIPTIONVALUE\" }"),
+            "comment": {
+                "self": "https://jira.example.com/rest/api/3/issue/RICH-1/comment",
+                "startAt": 0, "maxResults": 2, "total": 2,
+                "comments": [
+                    {"self": "https://jira.example.com/rest/api/3/issue/RICH-1/comment/7",
+                     "id": "7", "body": paragraph("{ \"apiKey\": \"COMMENTVALUE\" }")},
+                    {"self": "https://jira.example.com/rest/api/3/issue/RICH-1/comment/8",
+                     "id": "8", "body": paragraph("nothing to escape")}
+                ]
+            }
+        });
+        mount_search_returning(&server, json!([issue])).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        with_jira_credentials(super::download_issues_to_dir(
+            &Url::parse(&server.uri()).unwrap(),
+            Some("project = RICH"),
+            10,
+            false,
+            &dir.path().to_path_buf(),
+            super::DownloadIssueArtifactsOptions { include_comments: true, ..Default::default() },
+        ))
+        .await
+        .unwrap();
+
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.path().join("RICH-1").join(name)).unwrap_or_default()
+        };
+        assert!(read("issue.json").contains(r#"\"apiKey\": \"DESCRIPTIONVALUE\""#));
+        assert_eq!(read("issue.txt"), "{ \"apiKey\": \"DESCRIPTIONVALUE\" }\n");
+        // Only the comment that JSON escapes is repeated, and the issue file leaves them out.
+        assert_eq!(read("comments.txt"), "{ \"apiKey\": \"COMMENTVALUE\" }\n");
+        assert!(!read("issue.txt").contains("COMMENTVALUE"));
     }
 
     #[tokio::test]
