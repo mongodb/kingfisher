@@ -1108,7 +1108,25 @@ KF_JIRA_TOKEN="token" kingfisher scan jira --url https://jira.company.com \
 ```
 
 `--include-comments` writes and scans per-issue `comments.json` artifacts.  
-`--include-changelog` writes and scans per-issue `changelog.json` artifacts.
+`--include-changelog` writes and scans per-issue `changelog.json` artifacts.  
+`--include-attachments` downloads the files attached to each issue into a per-issue `attachments/` folder and scans their content, including archives, Office documents and PDFs that Kingfisher unpacks. Files larger than `--max-file-size` are skipped, and so are files whose extension is skipped (`--skip-file-extension`, or `filters.skip_file_extensions` in a config file), which are not downloaded at all. Jira Cloud serves attachments through a redirect to its media service; Kingfisher requests the file directly, so your credentials stay with Jira. An attachment that cannot be downloaded, such as a restricted one, is skipped with a warning, and the 30-second timeout applies to each read rather than to the whole file.  
+`--include-project-properties` also scans the properties that apps store on the project of each matching issue (`/project/{key}/properties`), where some keep their configuration and credentials. They are written to `<PROJECT>/project-properties.json`, and findings link to the project. It costs one request per project plus one per property, with a few in flight at a time; a project whose properties cannot be read is skipped with a warning.
+
+Rich-text fields (description, comments, environment, worklog comments and custom fields) are flattened to plain text, so a secret split across formatted runs is matched. The attributes that flattening drops, such as the URLs of links, cards and mentions, are written to `<ISSUE>/rich-text-attributes.json` and scanned too; the file only exists for issues that have some.
+
+In the JSON report the `path` of a Jira or Confluence finding is the link to the issue or page. When the match is in a downloaded file, `finding.source_file` also gives that file's path inside the download folder, for example `jira_issues/ABC-1/attachments/12-logs.zip!inner.zip!dir/app.log`; a `!` separates each archive level. The field is absent for other sources.
+
+### Scan archived Jira projects
+
+A JQL search returns nothing for an archived project, but its issues can still be read by key. `--walk-project KEY` (repeatable) reads `KEY-1`, `KEY-2`, and so on, and scans each issue like a search result, with all the `--include-*` options. `--jql` becomes optional; when both are given, the searched and the walked issues are scanned once each.
+
+```bash
+KF_JIRA_USER="you@example.com" KF_JIRA_TOKEN="token" kingfisher scan jira \
+  --url https://your-site.atlassian.net \
+  --walk-project OLDPROJ --max-issue-number 5000 --include-comments
+```
+
+Keys that do not exist, or that the account cannot see (HTTP 404 or 403), are skipped. Without `--max-issue-number` the walk stops after 300 missing keys in a row; set it when you know roughly how many issues the project has, since some projects start at a high number or have long gaps. An issue that was moved out of the project is left to its new project. `--max-results` (or `--all`) still limits the issues collected per project, and `--skip-project` skips a walk project too. Eight keys are requested at a time.
 
 ### Scan the last 1,000 Jira issues
 
@@ -1140,6 +1158,11 @@ Generate the API token from
 [id.atlassian.com](https://id.atlassian.com/manage-profile/security/api-tokens).
 Jira Server/Data Center Personal Access Tokens keep working as a bearer
 token when `KF_JIRA_USER` is unset.
+
+Scoped Cloud API tokens only work through the Atlassian API gateway
+(`--url https://api.atlassian.com/ex/jira/<cloudId>/rest/api/3`). Findings then link to the site
+address that `/rest/api/3/serverInfo` reports instead of the gateway, so the links open in a
+browser; with any other `--url` they keep using it.
 
 Searches request `fields=*all`, so issue descriptions and custom text fields
 are scanned on both Cloud and Server/Data Center. Jira Cloud's search endpoint
@@ -1199,10 +1222,31 @@ Cloud account email — Confluence Cloud API tokens require Basic auth, not a
 bearer token. Kingfisher paginates results
 by following the server-issued `next` link rather than an offset, since
 Confluence Cloud removed offset-based (`start`) pagination for this endpoint.
+Through the Atlassian API gateway (`https://api.atlassian.com/ex/confluence/<cloudId>/wiki`) that
+scoped API tokens require, findings link to the browser address the server reports
+(`_links.base`) so the links open; with any other `--url` they keep using it.
 
 Generate a personal access token and set it in the `KF_CONFLUENCE_TOKEN` environment variable. By default, Kingfisher sends the token as a bearer token in the `Authorization` header.
 
 To use basic authentication instead, also set `KF_CONFLUENCE_USER` to your Confluence email address; Kingfisher will then send the username and `KF_CONFLUENCE_TOKEN` as a Basic auth header. If the server responds with a redirect to a login page, the credentials are invalid or lack the required permissions.
+
+Add `--include-versions` to also scan the earlier versions of each matching page or blog post, since a secret removed from a page stays in its history. The current version is scanned as before and not repeated. Comments returned by the query (`type = comment`) have their earlier versions scanned too, since an edited comment can still hold a removed secret; attachments and other results are left alone. Kingfisher reads the versions from the Confluence Cloud v2 API (`/wiki/api/v2/pages/{id}/versions`, or `footer-comments` and `inline-comments` for comments), at least one extra request per page or comment, with a few in flight at a time; findings link to the exact `pageVersion`, or to the comment for a comment version. The option is off by default and is not available for Confluence Server or Data Center, where the scan stops with an error.
+
+A CQL query only returns current pages. Add `--status archived`, `--status trashed` and/or `--status draft` (repeatable) to also scan pages and blog posts in those states; drafts are unpublished content. They are listed through the content listing API (`/rest/api/content`) instead of searched, so `--cql` becomes optional, and `--space KEY` (repeatable) limits the listing to the chosen spaces; without it every space on the site is listed. `--max-results` applies to the CQL results and to the status listing separately. Reading archived or trashed pages requires the matching permission on the space.
+
+A CQL search relies on Confluence's search index, which can miss a whole space: a scan of such a space reports 0 blobs although it has pages and files (compare with the space's page count in the browser). `--status current` lists the current pages and blog posts of the chosen spaces (`--space KEY`, or every space) through the Confluence Cloud v2 pages API instead (so it does not work on Server or Data Center), which does not use the index, and with `--include-attachments` also lists and downloads their attachments. A page the query already returned is not scanned twice. Comments and databases are still found only through the query.
+
+A search that returns attachments (`--cql "type = attachment and space = DOCS"`) normally scans only their metadata. Add `--include-attachments` to also download each attachment and scan its content, including archives, Office documents and PDFs that Kingfisher unpacks. Files larger than `--max-file-size` are skipped, and so are files whose extension is skipped (`--skip-file-extension`, or `filters.skip_file_extensions` in a config file), which are not downloaded at all. On Confluence Cloud the download is redirected to Atlassian's media service; the redirect is followed without sending your credentials to it. An attachment that cannot be downloaded, such as a restricted one, is skipped with a warning, and the 30-second timeout applies to each read rather than to the whole file, so large attachments can finish. The text entered when a file was uploaded is exported with it and scanned too. To scan the comments of a space, search for them with `type = comment`; no extra option is needed.
+
+A search that returns databases (`--cql "type = database"`) only gets their metadata, because the cells are not part of a search result. Add `--include-databases` to also fetch the fields and rows of each database and scan its text cells, once as JSON and once as plain `field: text` lines. Kingfisher reads them from the Confluence Cloud v2 API (`/wiki/api/v2/databases/{id}/fields` and `/entries`), which Atlassian marks as experimental and may change. A database that cannot be read, such as one Confluence rejects as too large, is skipped with a warning. The option is off by default.
+
+Each page body is scanned twice: as exported (JSON that keeps the Confluence markup) and as a plain-text copy with the tags removed and entities such as `&amp;` decoded, so a secret containing `&`, `<`, quotes or backslashes is matched as it was typed. The same finding is reported once.
+
+```bash
+KF_CONFLUENCE_USER="user@example.com" KF_CONFLUENCE_TOKEN="token" \
+  kingfisher scan confluence --url https://example.atlassian.net \
+    --status archived --status trashed --space DOCS --include-versions
+```
 
 ## Slack
 

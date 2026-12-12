@@ -170,9 +170,14 @@ mod tests {
                 jql: None,
                 jira_include_comments: false,
                 jira_include_changelog: false,
+                jira_include_attachments: false,
+                jira_include_project_properties: false,
+                jira_walk_projects: Vec::new(),
+                jira_max_issue_number: None,
                 // Confluence options
                 confluence_url: None,
                 cql: None,
+                confluence_options: Default::default(),
                 max_results: 100,
                 // Slack options
                 slack_query: None,

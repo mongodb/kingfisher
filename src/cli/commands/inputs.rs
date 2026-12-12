@@ -297,6 +297,22 @@ pub struct InputSpecifierArgs {
     #[arg(long = "jira-include-changelog", requires = "jira_url", hide = true)]
     pub jira_include_changelog: bool,
 
+    /// Download Jira issue attachments and include their content in the scan
+    #[arg(long = "jira-include-attachments", requires = "jira_url", hide = true)]
+    pub jira_include_attachments: bool,
+
+    /// Export Jira project properties (app configuration) and include them in the scan
+    #[arg(long = "jira-include-project-properties", requires = "jira_url", hide = true)]
+    pub jira_include_project_properties: bool,
+
+    /// Read the issues of this project key by key instead of searching (archived projects)
+    #[arg(long = "jira-walk-project", requires = "jira_url", hide = true)]
+    pub jira_walk_projects: Vec<String>,
+
+    /// Last issue number to read for --jira-walk-project
+    #[arg(long = "jira-max-issue-number", requires = "jira_walk_projects", hide = true)]
+    pub jira_max_issue_number: Option<u64>,
+
     /// Confluence base URL (e.g. <https://confluence.example.com>)
     #[arg(long, value_hint = ValueHint::Url, requires = "cql", hide = true)]
     pub confluence_url: Option<Url>,
@@ -304,6 +320,10 @@ pub struct InputSpecifierArgs {
     /// CQL query to select Confluence pages
     #[arg(long, requires = "confluence_url", hide = true)]
     pub cql: Option<String>,
+
+    /// Extra Confluence content to fetch for each page; set by `scan confluence`.
+    #[arg(skip)]
+    pub confluence_options: crate::confluence::ConfluenceFetchOptions,
 
     /// Slack search query to apply to messages and files
     #[arg(long, hide = true)]

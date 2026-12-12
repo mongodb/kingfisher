@@ -475,6 +475,7 @@ mod tests {
                 column_end: 7,
                 path: "/tmp/private.pem".to_string(),
                 encoding: None,
+                source_file: None,
                 git_metadata: None,
                 validate_command: None,
                 revoke_command: None,

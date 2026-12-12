@@ -7,6 +7,87 @@ description: "Kingfisher release history: new features, rules, bug fixes, and im
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- `kingfisher scan confluence --include-versions` also scans the earlier versions of each
+  page, blog post or comment (Confluence Cloud), so secrets removed from them are still found.
+  Off by default.
+- `kingfisher scan confluence --status archived|trashed|draft` also scans archived, trashed or
+  draft pages and blog posts, which a CQL query never returns. `--space` limits the listing to
+  chosen spaces and `--cql` becomes optional when `--status` is used.
+- `kingfisher scan confluence --status current` lists current pages and blog posts (and, with
+  `--include-attachments`, their attachments) through the v2 pages API instead of the search
+  index, for spaces the search returns nothing for. Pages the query already returned are not
+  scanned twice.
+- `kingfisher scan confluence --include-attachments` downloads the file of each attachment
+  a query returns (for example `type = attachment`) and scans it, within `--max-file-size`.
+- `kingfisher scan confluence --include-databases` exports the rows of each database a query
+  returns (`type = database`) and scans its text cells. Uses an experimental Confluence Cloud
+  API. Off by default.
+- `kingfisher scan jira --include-attachments` downloads the files attached to each issue and
+  scans their content, within `--max-file-size`. Off by default.
+- `kingfisher scan jira --include-project-properties` also scans the properties apps store on
+  the project of each matching issue, where some keep their configuration and credentials.
+  Off by default.
+- `kingfisher scan jira --walk-project KEY` reads the issues of a project one by one
+  (`KEY-1`, `KEY-2`, ...), which reaches archived projects that a JQL search returns nothing
+  for. `--jql` becomes optional, `--max-issue-number` sets the last key to read, and keys that
+  do not exist or cannot be seen are skipped.
+- Jira and Confluence findings in the JSON report carry `finding.source_file`, the path of the
+  file inside the download folder (`<archive>!<member>`, nested archives repeat the `!`), next
+  to `path`, which stays the link to the issue or page.
+
+### Changed
+
+- Confluence scans now also write a plain-text copy of each page body next to its JSON export
+  (tags removed, entities decoded, CDATA kept as written), so secrets holding characters such
+  as `&`, `<`, quotes or backslashes are matched as typed.
+- Jira attachments that cannot be downloaded are skipped with a warning instead of ending the
+  scan, and the 30-second timeout now applies to each read of a download rather than to the
+  whole file, so large attachments are no longer cut off.
+- Jira Cloud rich-text fields other than the description and comments (environment, worklog
+  comments, custom fields) are now flattened to plain text before scanning, so a secret split
+  across formatted runs is matched. The attributes that flattening drops (the URLs of links,
+  cards and mentions) are written to `rich-text-attributes.json` next to `issue.json` and
+  scanned as well.
+- Attachment file names are shortened by bytes rather than characters, so a long name of
+  multi-byte characters no longer fails to create its file.
+- `--status current` combined with other statuses now counts its pages against `--max-results`
+  together with theirs, and a Confluence listing page that follows a `next` link keeps the body
+  format, status and space of the first request. Current blog posts are listed with their type,
+  so `--include-versions` reads their version history from the blog post endpoint.
+- `kingfisher scan jira --jql ''` is sent as a search (Server and Data Center return every
+  visible issue); only leaving `--jql` out, with `--walk-project`, skips the search.
+- Confluence listings (version history, `--status` and database rows) now follow a `next` link
+  past an empty page, as the CQL search already did, because permission filtering can leave a
+  page empty while later ones hold content.
+- `--walk-project` reports how many keys answered HTTP 403, and fails when every walk project
+  is also given to `--skip-project`.
+- Jira scans write each page of search results (and each batch of a `--walk-project`) to disk
+  before requesting the next, instead of collecting every issue first. A project with tens of
+  thousands of issues no longer needs gigabytes of memory, and its files appear while the
+  search is still running.
+- A Jira project directory the file system refuses (such as `CON` on Windows) is skipped with a
+  warning when exporting project properties instead of ending the scan, and a failed
+  `--status current` listing names the Confluence Cloud v2 API it needs.
+- Confluence attachments that cannot be downloaded are skipped with a warning instead of ending
+  the scan, and the 30-second timeout now applies to each read of a download rather than to the
+  whole file, so large attachments are no longer cut off. Version messages and attachment upload
+  comments are exported and scanned.
+- When scanning through the Atlassian API gateway, Confluence finding links use the browser
+  address the server reports (`_links.base`) instead of the `--url` address, so they open.
+  Warnings about skipped attachments now name the file, its size against `--max-file-size` and
+  its link.
+- When scanning through the Atlassian API gateway, Jira finding links use the site address that
+  `serverInfo` reports instead of the `--url` address, so they open in a browser.
+- A finding inside an archive attached to a Confluence page (for example a `.zip`) now links to
+  that attachment instead of showing a temporary local path.
+- Confluence and Jira attachments whose extension is on the skip list (`--skip-file-extension`
+  or `filters.skip_file_extensions`) are no longer downloaded, instead of being downloaded and
+  then ignored at scan time.
+
 ## [v2.22.0]
 
 ### Changed
