@@ -1442,10 +1442,17 @@ pub async fn download_issues_to_dir(
             Ok(properties) if !properties.is_empty() => {
                 // The first path segment is the project, so findings link to `/browse/<project>`.
                 let dir = issue_artifact_dir(output_dir, &project);
-                std::fs::create_dir_all(&dir)?;
                 let file = dir.join("project-properties.json");
-                std::fs::write(&file, serde_json::to_vec(&properties)?)?;
-                paths.push(file);
+                let bytes = serde_json::to_vec(&properties)?;
+                // A key the file system cannot name (such as CON on Windows) must not end the scan.
+                match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, bytes)) {
+                    Ok(()) => paths.push(file),
+                    Err(error) => tracing::warn!(
+                        "Skipping the properties of Jira project {project}: cannot write {}: \
+                         {error}",
+                        file.display()
+                    ),
+                }
             }
             Ok(_) => {}
             Err(error) => {
@@ -3685,6 +3692,33 @@ mod tests {
             assert_eq!(paths.len(), 1);
             assert!(!dir.path().join("TEST").exists());
         }
+    }
+
+    #[tokio::test]
+    async fn a_project_directory_that_cannot_be_created_does_not_end_the_scan() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(&server, json!([])).await;
+        Mock::given(method("GET"))
+            .and(path(PROJECT_PROPERTIES))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"keys": [{"key": "app"}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{PROJECT_PROPERTIES}/app")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"key": "app", "value": 1})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the project directory belongs stands in for a name the system refuses.
+        std::fs::write(dir.path().join("TEST"), b"in the way").unwrap();
+
+        let paths = download_with_project_properties(&server, dir.path(), true).await.unwrap();
+
+        assert_eq!(paths.len(), 1);
     }
 
     #[test]

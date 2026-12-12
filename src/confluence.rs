@@ -825,7 +825,12 @@ async fn list_current_pages(
             let remaining = max_results.map(|max| max.saturating_sub(listed.len()));
             let (pages, base) = fetch_v2_list::<ConfluencePage>(client, auth, first, remaining)
                 .await
-                .with_context(|| format!("Failed to list the current {collection}"))?;
+                .with_context(|| {
+                    format!(
+                        "Failed to list the current {collection}; --status current uses the \
+                         Confluence Cloud v2 API"
+                    )
+                })?;
             let base = browsable_base(base.as_deref());
             listed.extend(pages.into_iter().map(|mut page| {
                 page.browse_base = base.clone();
@@ -2751,6 +2756,27 @@ mod tests {
             counter.load(std::sync::atomic::Ordering::SeqCst),
             super::MAX_CONSECUTIVE_EMPTY_PAGES
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_current_listing_names_the_v2_api() {
+        let server = MockServer::start().await;
+        mount_v2_list(&server, "/api/v2/blogposts", json!([])).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/pages"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let options = super::ConfluenceFetchOptions {
+            statuses: vec![super::ConfluenceContentStatus::Current],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let error =
+            download_with_status(&server.uri(), dir.path(), None, 10, options).await.unwrap_err();
+
+        assert!(format!("{error:#}").contains("Confluence Cloud v2 API"));
     }
 
     fn current() -> super::ConfluenceFetchOptions {
