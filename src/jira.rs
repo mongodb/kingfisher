@@ -812,49 +812,68 @@ struct JiraCommentsPage {
     total: u32,
 }
 
-pub async fn fetch_issues(
-    jira_url: &Url,
-    jql: &str,
+/// Reads the pages of a JQL search one at a time, so a caller can write each page out before
+/// asking for the next instead of holding every issue of a large project in memory.
+struct SearchPager {
+    client: Client,
+    auth: JiraAuth,
+    jira_url: Url,
+    jql: String,
+    cloud: bool,
     max_results: usize,
-    ignore_certs: bool,
-) -> Result<Vec<JiraIssue>> {
-    let client = build_http_client(ignore_certs)?;
-    let auth = JiraAuth::from_env()?;
-    let cloud = jira_api_url(jira_url, "")?.path().trim_end_matches('/').ends_with("/3");
-    let endpoint = if cloud { "search/jql" } else { "search" };
-    let mut seen_cursors = HashSet::new();
+    unlimited: bool,
+    seen_cursors: HashSet<String>,
+    // Cloud paginates by cursor, Server/Data Center by offset.
+    start_at: u64,
+    next_page_token: Option<String>,
+    received: u64,
+    kept: usize,
+    done: bool,
+}
 
-    let mut issues: Vec<JiraIssue> = Vec::new();
-    // Cloud paginates by cursor, Server/Data Center by offset; both report
-    // `is_last_page`.
-    let mut start_at: u64 = 0;
-    let mut next_page_token: Option<String> = None;
+impl SearchPager {
+    fn new(jira_url: &Url, jql: &str, max_results: usize, ignore_certs: bool) -> Result<Self> {
+        Ok(Self {
+            client: build_http_client(ignore_certs)?,
+            auth: JiraAuth::from_env()?,
+            jira_url: jira_url.clone(),
+            jql: jql.to_owned(),
+            cloud: jira_api_url(jira_url, "")?.path().trim_end_matches('/').ends_with("/3"),
+            max_results,
+            unlimited: NetworkLimits::current().unlimited_results,
+            seen_cursors: HashSet::new(),
+            start_at: 0,
+            next_page_token: None,
+            received: 0,
+            kept: 0,
+            done: false,
+        })
+    }
 
-    while kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results
-        || issues.len() < max_results
-    {
-        let page_size =
-            if kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results {
-                JIRA_ISSUES_PAGE_SIZE
-            } else {
-                std::cmp::min(JIRA_ISSUES_PAGE_SIZE, max_results - issues.len())
-            };
-
-        let mut url = jira_api_url(jira_url, endpoint)?;
+    /// The next page of issues, or `None` once the search is exhausted or `max_results` reached.
+    /// Errors propagate: a rate limit partway through must not look like "no more issues".
+    async fn next_page(&mut self) -> Result<Option<Vec<JiraIssue>>> {
+        if self.done || (!self.unlimited && self.kept >= self.max_results) {
+            return Ok(None);
+        }
+        let page_size = if self.unlimited {
+            JIRA_ISSUES_PAGE_SIZE
+        } else {
+            std::cmp::min(JIRA_ISSUES_PAGE_SIZE, self.max_results - self.kept)
+        };
+        let endpoint = if self.cloud { "search/jql" } else { "search" };
+        let mut url = jira_api_url(&self.jira_url, endpoint)?;
         url.query_pairs_mut()
-            .append_pair("jql", jql)
+            .append_pair("jql", &self.jql)
             .append_pair("maxResults", &page_size.to_string())
             .append_pair("fields", JIRA_SEARCH_FIELDS);
-        let used_cursor = next_page_token.is_some();
-        if let Some(token) = &next_page_token {
+        let used_cursor = self.next_page_token.is_some();
+        if let Some(token) = &self.next_page_token {
             url.query_pairs_mut().append_pair("nextPageToken", token);
-        } else if start_at > 0 {
-            url.query_pairs_mut().append_pair("startAt", &start_at.to_string());
+        } else if self.start_at > 0 {
+            url.query_pairs_mut().append_pair("startAt", &self.start_at.to_string());
         }
 
-        // Errors propagate: a rate limit partway through must not look like
-        // "no more issues". This is why `stream()` is unused — it maps a failed
-        // page to end-of-stream.
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct SearchPage {
@@ -864,38 +883,52 @@ pub async fn fetch_issues(
             #[serde(alias = "next_page_token")]
             next_page_token: Option<String>,
         }
-        let results: SearchPage = jira_json(jira_get(&client, &auth, url).await?)
+        let results: SearchPage = jira_json(jira_get(&self.client, &self.auth, url).await?)
             .await
             .context("Failed to parse Jira search response")?;
         let received = results.issues.len();
-        issues.extend(results.issues);
+        self.received += received as u64;
+        let mut issues = results.issues;
+        if !self.unlimited {
+            issues.truncate(self.max_results - self.kept);
+        }
+        self.kept += issues.len();
 
-        // An empty page keeps the loop bounded if the server keeps advertising
-        // more.
+        // An empty page keeps the loop bounded if the server keeps advertising more.
         if received == 0
             || results.is_last == Some(true)
-            || results.total.is_some_and(|total| issues.len() as u64 >= total)
+            || results.total.is_some_and(|total| self.received >= total)
         {
-            break;
-        }
-
-        match results.next_page_token {
-            Some(token) => {
-                anyhow::ensure!(
-                    seen_cursors.insert(token.clone()),
-                    "Jira search repeated a pagination cursor"
-                );
-                next_page_token = Some(token);
+            self.done = true;
+        } else {
+            match results.next_page_token {
+                Some(token) => {
+                    anyhow::ensure!(
+                        self.seen_cursors.insert(token.clone()),
+                        "Jira search repeated a pagination cursor"
+                    );
+                    self.next_page_token = Some(token);
+                }
+                // Reusing a spent cursor re-requests the same page forever, and an
+                // offset means nothing to a cursor API.
+                None if used_cursor || self.cloud => self.done = true,
+                None => self.start_at += received as u64,
             }
-            // Reusing a spent cursor re-requests the same page forever, and an
-            // offset means nothing to a cursor API.
-            None if used_cursor || cloud => break,
-            None => start_at += received as u64,
         }
+        Ok(Some(issues))
     }
+}
 
-    if !kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results {
-        issues.truncate(max_results);
+pub async fn fetch_issues(
+    jira_url: &Url,
+    jql: &str,
+    max_results: usize,
+    ignore_certs: bool,
+) -> Result<Vec<JiraIssue>> {
+    let mut pager = SearchPager::new(jira_url, jql, max_results, ignore_certs)?;
+    let mut issues = Vec::new();
+    while let Some(page) = pager.next_page().await? {
+        issues.extend(page);
     }
     Ok(issues)
 }
@@ -905,10 +938,134 @@ const KEY_WALK_BATCH: u64 = 8;
 /// Without a last number, a walk ends after this many keys in a row that do not exist.
 const KEY_WALK_MAX_MISSES: u64 = 300;
 
-/// Reads the issues of `project` one by one as `PROJECT-1`, `PROJECT-2`, ... This reaches an
-/// archived project, whose issues a JQL search no longer returns but whose keys still resolve.
-/// An issue that was moved is returned by Jira under its new key and is left to its new project.
-/// Keys that do not exist, or that the account cannot see, are skipped.
+/// Reads the issues of a project one batch at a time, as `PROJECT-1`, `PROJECT-2`, ... This
+/// reaches an archived project, whose issues a JQL search no longer returns but whose keys still
+/// resolve. An issue that was moved is returned by Jira under its new key and is left to its new
+/// project. Keys that do not exist, or that the account cannot see, are skipped.
+struct KeyWalker {
+    client: Client,
+    auth: JiraAuth,
+    jira_url: Url,
+    project: String,
+    max_number: Option<u64>,
+    max_issues: usize,
+    unlimited: bool,
+    next: u64,
+    misses: u64,
+    forbidden: u64,
+    kept: usize,
+    done: bool,
+}
+
+impl KeyWalker {
+    fn new(
+        jira_url: &Url,
+        project: &str,
+        max_number: Option<u64>,
+        max_issues: usize,
+        ignore_certs: bool,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            is_path_safe_key(project) && !project.contains('-'),
+            "Invalid Jira project key"
+        );
+        Ok(Self {
+            client: build_http_client(ignore_certs)?,
+            auth: JiraAuth::from_env()?,
+            jira_url: jira_url.clone(),
+            project: project.to_owned(),
+            max_number,
+            max_issues,
+            unlimited: NetworkLimits::current().unlimited_results,
+            next: 1,
+            misses: 0,
+            forbidden: 0,
+            kept: 0,
+            done: false,
+        })
+    }
+
+    fn finish(&mut self) {
+        if !self.done && self.forbidden > 0 {
+            tracing::warn!(
+                "{} issue(s) of Jira project {} answered HTTP 403 and were skipped; the account \
+                 may lack permission on the project or on those issues",
+                self.forbidden,
+                self.project
+            );
+        }
+        self.done = true;
+    }
+
+    /// The issues of the next batch of keys, or `None` when the walk is over.
+    async fn next_batch(&mut self) -> Result<Option<Vec<JiraIssue>>> {
+        loop {
+            if self.done {
+                return Ok(None);
+            }
+            let end = match self.max_number {
+                Some(max) if self.next > max => {
+                    self.finish();
+                    return Ok(None);
+                }
+                Some(max) => (self.next + KEY_WALK_BATCH).min(max + 1),
+                None => self.next + KEY_WALK_BATCH,
+            };
+            let (client, auth, jira_url, project) =
+                (&self.client, &self.auth, &self.jira_url, self.project.as_str());
+            let batch: Vec<Result<KeyRead>> = stream::iter(self.next..end)
+                .map(|number| async move {
+                    let url =
+                        jira_api_url(jira_url, &format!("issue/{project}-{number}?fields=*all"))?;
+                    match jira_get_issue(client, auth, url).await? {
+                        IssueRead::Found(response) => {
+                            jira_json::<JiraIssue>(response).await.map(KeyRead::Issue)
+                        }
+                        IssueRead::NotFound => Ok(KeyRead::Missing),
+                        IssueRead::Forbidden => Ok(KeyRead::Forbidden),
+                    }
+                })
+                .buffered(KEY_WALK_BATCH as usize)
+                .collect()
+                .await;
+            let mut issues = Vec::new();
+            for result in batch {
+                match result? {
+                    KeyRead::Issue(issue) => {
+                        self.misses = 0;
+                        let own = issue
+                            .key
+                            .rsplit_once('-')
+                            .is_some_and(|(key, _)| key.eq_ignore_ascii_case(&self.project));
+                        if own {
+                            issues.push(issue);
+                        }
+                    }
+                    KeyRead::Missing => self.misses += 1,
+                    KeyRead::Forbidden => {
+                        self.forbidden += 1;
+                        self.misses += 1;
+                    }
+                }
+            }
+            self.next = end;
+            if !self.unlimited {
+                issues.truncate(self.max_issues - self.kept);
+            }
+            self.kept += issues.len();
+            if (!self.unlimited && self.kept >= self.max_issues)
+                || (self.max_number.is_none() && self.misses >= KEY_WALK_MAX_MISSES)
+            {
+                self.finish();
+            }
+            if issues.is_empty() {
+                continue;
+            }
+            return Ok(Some(issues));
+        }
+    }
+}
+
 pub async fn fetch_issues_by_key(
     jira_url: &Url,
     project: &str,
@@ -916,71 +1073,10 @@ pub async fn fetch_issues_by_key(
     max_issues: usize,
     ignore_certs: bool,
 ) -> Result<Vec<JiraIssue>> {
-    anyhow::ensure!(
-        is_path_safe_key(project) && !project.contains('-'),
-        "Invalid Jira project key"
-    );
-    let client = build_http_client(ignore_certs)?;
-    let auth = JiraAuth::from_env()?;
-    let unlimited = NetworkLimits::current().unlimited_results;
+    let mut walker = KeyWalker::new(jira_url, project, max_number, max_issues, ignore_certs)?;
     let mut issues = Vec::new();
-    let mut next = 1u64;
-    let mut misses = 0u64;
-    let mut forbidden = 0u64;
-    loop {
-        let end = match max_number {
-            Some(max) if next > max => break,
-            Some(max) => (next + KEY_WALK_BATCH).min(max + 1),
-            None => next + KEY_WALK_BATCH,
-        };
-        let (client, auth) = (&client, &auth);
-        let batch: Vec<Result<KeyRead>> = stream::iter(next..end)
-            .map(|number| async move {
-                let url = jira_api_url(jira_url, &format!("issue/{project}-{number}?fields=*all"))?;
-                match jira_get_issue(client, auth, url).await? {
-                    IssueRead::Found(response) => {
-                        jira_json::<JiraIssue>(response).await.map(KeyRead::Issue)
-                    }
-                    IssueRead::NotFound => Ok(KeyRead::Missing),
-                    IssueRead::Forbidden => Ok(KeyRead::Forbidden),
-                }
-            })
-            .buffered(KEY_WALK_BATCH as usize)
-            .collect()
-            .await;
-        for result in batch {
-            match result? {
-                KeyRead::Issue(issue) => {
-                    misses = 0;
-                    let own = issue
-                        .key
-                        .rsplit_once('-')
-                        .is_some_and(|(key, _)| key.eq_ignore_ascii_case(project));
-                    if own {
-                        issues.push(issue);
-                    }
-                }
-                KeyRead::Missing => misses += 1,
-                KeyRead::Forbidden => {
-                    forbidden += 1;
-                    misses += 1;
-                }
-            }
-        }
-        next = end;
-        if !unlimited && issues.len() >= max_issues {
-            issues.truncate(max_issues);
-            break;
-        }
-        if max_number.is_none() && misses >= KEY_WALK_MAX_MISSES {
-            break;
-        }
-    }
-    if forbidden > 0 {
-        tracing::warn!(
-            "{forbidden} issue(s) of Jira project {project} answered HTTP 403 and were skipped; \
-             the account may lack permission on the project or on those issues"
-        );
+    while let Some(batch) = walker.next_batch().await? {
+        issues.extend(batch);
     }
     Ok(issues)
 }
@@ -1346,35 +1442,89 @@ pub async fn download_issues_to_dir(
 ) -> Result<Vec<PathBuf>> {
     check_access(jira_url, ignore_certs).await?;
     std::fs::create_dir_all(output_dir)?;
-    // An empty query is still a search (Server and Data Center return every visible issue).
-    let mut issues = match jql {
-        Some(jql) => fetch_issues(jira_url, jql, max_results, ignore_certs).await?,
-        None => Vec::new(),
-    };
-    let mut seen: HashSet<String> = issues.iter().map(|issue| issue.key.clone()).collect();
-    for project in &options.walk_projects {
-        let walked = fetch_issues_by_key(
-            jira_url,
-            project,
-            options.walk_max_number,
-            max_results,
-            ignore_certs,
-        )
-        .await?;
-        for issue in walked {
-            if seen.insert(issue.key.clone()) {
-                issues.push(issue);
-            }
-        }
-    }
     let attachment_http = if options.include_attachments {
         Some((build_download_client(ignore_certs)?, JiraAuth::from_env()?))
     } else {
         None
     };
+    let sink = IssueSink {
+        jira_url,
+        ignore_certs,
+        output_dir,
+        options: &options,
+        attachment_http: attachment_http.as_ref(),
+    };
     let mut paths = Vec::new();
     let mut projects = std::collections::BTreeSet::new();
-    for issue in issues {
+    let mut seen = HashSet::new();
+    // Each page of issues is written out before the next is requested, so a large project is
+    // never held in memory and its files appear while the search is still running.
+    // An empty query is still a search (Server and Data Center return every visible issue).
+    if let Some(jql) = jql {
+        let mut pager = SearchPager::new(jira_url, jql, max_results, ignore_certs)?;
+        while let Some(page) = pager.next_page().await? {
+            for issue in page {
+                if seen.insert(issue.key.clone()) {
+                    sink.write(issue, &mut paths, &mut projects).await?;
+                }
+            }
+        }
+    }
+    for project in &options.walk_projects {
+        let mut walker =
+            KeyWalker::new(jira_url, project, options.walk_max_number, max_results, ignore_certs)?;
+        while let Some(batch) = walker.next_batch().await? {
+            for issue in batch {
+                if seen.insert(issue.key.clone()) {
+                    sink.write(issue, &mut paths, &mut projects).await?;
+                }
+            }
+        }
+    }
+
+    for project in projects {
+        match fetch_project_properties(jira_url, &project, ignore_certs).await {
+            Ok(properties) if !properties.is_empty() => {
+                // The first path segment is the project, so findings link to `/browse/<project>`.
+                let dir = issue_artifact_dir(output_dir, &project);
+                let file = dir.join("project-properties.json");
+                let bytes = serde_json::to_vec(&properties)?;
+                // A key the file system cannot name (such as CON on Windows) must not end the scan.
+                match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, bytes)) {
+                    Ok(()) => paths.push(file),
+                    Err(error) => tracing::warn!(
+                        "Skipping the properties of Jira project {project}: cannot write {}: \
+                         {error}",
+                        file.display()
+                    ),
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!("Skipping the properties of Jira project {project}: {error:#}");
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Where and how the artifacts of one issue are written.
+struct IssueSink<'a> {
+    jira_url: &'a Url,
+    ignore_certs: bool,
+    output_dir: &'a Path,
+    options: &'a DownloadIssueArtifactsOptions,
+    attachment_http: Option<&'a (Client, JiraAuth)>,
+}
+
+impl IssueSink<'_> {
+    async fn write(
+        &self,
+        issue: JiraIssue,
+        paths: &mut Vec<PathBuf>,
+        projects: &mut std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        let IssueSink { jira_url, ignore_certs, output_dir, options, attachment_http } = *self;
         validate_issue_key(&issue.key)?;
         if options.include_project_properties {
             let project = issue
@@ -1435,32 +1585,8 @@ pub async fn download_issues_to_dir(
                 .await?,
             );
         }
+        Ok(())
     }
-
-    for project in projects {
-        match fetch_project_properties(jira_url, &project, ignore_certs).await {
-            Ok(properties) if !properties.is_empty() => {
-                // The first path segment is the project, so findings link to `/browse/<project>`.
-                let dir = issue_artifact_dir(output_dir, &project);
-                let file = dir.join("project-properties.json");
-                let bytes = serde_json::to_vec(&properties)?;
-                // A key the file system cannot name (such as CON on Windows) must not end the scan.
-                match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, bytes)) {
-                    Ok(()) => paths.push(file),
-                    Err(error) => tracing::warn!(
-                        "Skipping the properties of Jira project {project}: cannot write {}: \
-                         {error}",
-                        file.display()
-                    ),
-                }
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!("Skipping the properties of Jira project {project}: {error:#}");
-            }
-        }
-    }
-    Ok(paths)
 }
 
 #[cfg(test)]
@@ -3297,6 +3423,58 @@ mod tests {
         .unwrap();
 
         assert_eq!(paths.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_page_of_issues_is_written_before_the_next_page_is_requested() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let first_file = dir.path().join("STR-1").join("issue.json");
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"accountId": "u"})))
+            .mount(&server)
+            .await;
+        // The second page only succeeds when the first issue is already on disk.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(query_param("nextPageToken", "t"))
+            .respond_with(move |_: &wiremock::Request| {
+                if first_file.exists() {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"issues": [walked_issue("STR-2")], "isLast": true}))
+                } else {
+                    ResponseTemplate::new(500)
+                }
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(query_param_is_missing("nextPageToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [walked_issue("STR-1")], "nextPageToken": "t"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let paths = with_jira_credentials(super::download_issues_to_dir(
+            &Url::parse(&format!("{}/rest/api/3", server.uri())).unwrap(),
+            Some("project = STR"),
+            10,
+            false,
+            &dir.path().to_path_buf(),
+            super::DownloadIssueArtifactsOptions::default(),
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(paths.len(), 2);
     }
 
     fn attachment_entry(

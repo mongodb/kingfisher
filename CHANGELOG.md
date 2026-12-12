@@ -60,6 +60,10 @@ All notable changes to this project will be documented in this file.
   page empty while later ones hold content.
 - `--walk-project` reports how many keys answered HTTP 403, and fails when every walk project
   is also given to `--skip-project`.
+- Jira scans write each page of search results (and each batch of a `--walk-project`) to disk
+  before requesting the next, instead of collecting every issue first. A project with tens of
+  thousands of issues no longer needs gigabytes of memory, and its files appear while the
+  search is still running.
 - A Jira project directory the file system refuses (such as `CON` on Windows) is skipped with a
   warning when exporting project properties instead of ending the scan, and a failed
   `--status current` listing names the Confluence Cloud v2 API it needs.
