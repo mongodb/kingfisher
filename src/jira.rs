@@ -935,6 +935,8 @@ pub async fn fetch_issues(
 
 /// Issues requested at the same time while walking the keys of a project.
 const KEY_WALK_BATCH: u64 = 8;
+/// Issues whose comments, changelog and attachments are fetched at the same time.
+const ISSUE_CONCURRENCY: usize = 6;
 /// Without a last number, a walk ends after this many keys in a row that do not exist.
 const KEY_WALK_MAX_MISSES: u64 = 300;
 
@@ -1462,23 +1464,28 @@ pub async fn download_issues_to_dir(
     // An empty query is still a search (Server and Data Center return every visible issue).
     if let Some(jql) = jql {
         let mut pager = SearchPager::new(jira_url, jql, max_results, ignore_certs)?;
-        while let Some(page) = pager.next_page().await? {
-            for issue in page {
-                if seen.insert(issue.key.clone()) {
-                    sink.write(issue, &mut paths, &mut projects).await?;
-                }
-            }
+        let mut page = pager.next_page().await?;
+        while let Some(current) = page {
+            let fresh: Vec<JiraIssue> =
+                current.into_iter().filter(|issue| seen.insert(issue.key.clone())).collect();
+            // The next page is requested while this one is written.
+            let (next, written) =
+                tokio::join!(pager.next_page(), sink.write_all(fresh, &mut paths, &mut projects));
+            written?;
+            page = next?;
         }
     }
     for project in &options.walk_projects {
         let mut walker =
             KeyWalker::new(jira_url, project, options.walk_max_number, max_results, ignore_certs)?;
-        while let Some(batch) = walker.next_batch().await? {
-            for issue in batch {
-                if seen.insert(issue.key.clone()) {
-                    sink.write(issue, &mut paths, &mut projects).await?;
-                }
-            }
+        let mut batch = walker.next_batch().await?;
+        while let Some(current) = batch {
+            let fresh: Vec<JiraIssue> =
+                current.into_iter().filter(|issue| seen.insert(issue.key.clone())).collect();
+            let (next, written) =
+                tokio::join!(walker.next_batch(), sink.write_all(fresh, &mut paths, &mut projects));
+            written?;
+            batch = next?;
         }
     }
 
@@ -1518,12 +1525,30 @@ struct IssueSink<'a> {
 }
 
 impl IssueSink<'_> {
-    async fn write(
+    /// Writes a page of issues, several at a time: each one needs its own requests for
+    /// comments, changelog and attachments, which would otherwise run one after the other.
+    async fn write_all(
         &self,
-        issue: JiraIssue,
+        issues: Vec<JiraIssue>,
         paths: &mut Vec<PathBuf>,
         projects: &mut std::collections::BTreeSet<String>,
     ) -> Result<()> {
+        let mut written =
+            stream::iter(issues).map(|issue| self.write(issue)).buffered(ISSUE_CONCURRENCY);
+        while let Some(result) = written.next().await {
+            let (issue_paths, issue_projects) = result?;
+            paths.extend(issue_paths);
+            projects.extend(issue_projects);
+        }
+        Ok(())
+    }
+
+    async fn write(
+        &self,
+        issue: JiraIssue,
+    ) -> Result<(Vec<PathBuf>, std::collections::BTreeSet<String>)> {
+        let mut paths = Vec::new();
+        let mut projects = std::collections::BTreeSet::new();
         let IssueSink { jira_url, ignore_certs, output_dir, options, attachment_http } = *self;
         validate_issue_key(&issue.key)?;
         if options.include_project_properties {
@@ -1585,7 +1610,7 @@ impl IssueSink<'_> {
                 .await?,
             );
         }
-        Ok(())
+        Ok((paths, projects))
     }
 }
 
@@ -3426,31 +3451,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_page_of_issues_is_written_before_the_next_page_is_requested() {
+    async fn issues_of_a_page_are_on_disk_even_when_a_later_page_fails() {
         if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
             return;
         }
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
-        let first_file = dir.path().join("STR-1").join("issue.json");
         Mock::given(method("GET"))
             .and(path("/rest/api/3/myself"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"accountId": "u"})))
             .mount(&server)
             .await;
-        // The second page only succeeds when the first issue is already on disk.
         Mock::given(method("GET"))
             .and(path("/rest/api/3/search/jql"))
             .and(query_param("nextPageToken", "t"))
-            .respond_with(move |_: &wiremock::Request| {
-                if first_file.exists() {
-                    ResponseTemplate::new(200)
-                        .set_body_json(json!({"issues": [walked_issue("STR-2")], "isLast": true}))
-                } else {
-                    ResponseTemplate::new(500)
-                }
-            })
-            .expect(1)
+            .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -3459,11 +3474,10 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "issues": [walked_issue("STR-1")], "nextPageToken": "t"
             })))
-            .expect(1)
             .mount(&server)
             .await;
 
-        let paths = with_jira_credentials(super::download_issues_to_dir(
+        let result = with_jira_credentials(super::download_issues_to_dir(
             &Url::parse(&format!("{}/rest/api/3", server.uri())).unwrap(),
             Some("project = STR"),
             10,
@@ -3471,10 +3485,58 @@ mod tests {
             &dir.path().to_path_buf(),
             super::DownloadIssueArtifactsOptions::default(),
         ))
+        .await;
+
+        // Collecting every page first would have left nothing on disk.
+        assert!(result.is_err());
+        assert!(dir.path().join("STR-1").join("issue.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn the_extras_of_several_issues_are_fetched_at_the_same_time() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        let issues: Vec<_> = (1..=12).map(|n| walked_issue(&format!("PAR-{n}"))).collect();
+        mount_search_returning(&server, json!(issues)).await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(r"^/rest/api/latest/issue/PAR-\d+/changelog$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"values": [], "isLast": true, "total": 0}))
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .expect(12)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+
+        let paths = with_jira_credentials(super::download_issues_to_dir(
+            &Url::parse(&server.uri()).unwrap(),
+            Some("project = PAR"),
+            100,
+            false,
+            &dir.path().to_path_buf(),
+            super::DownloadIssueArtifactsOptions { include_changelog: true, ..Default::default() },
+        ))
         .await
         .unwrap();
 
-        assert_eq!(paths.len(), 2);
+        // One after the other this takes 12 x 300 ms.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(2400),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(paths.len(), 24);
+        let first: Vec<_> = paths
+            .iter()
+            .take(4)
+            .map(|p| p.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(first, ["PAR-1", "PAR-1", "PAR-2", "PAR-2"]);
     }
 
     fn attachment_entry(

@@ -64,6 +64,9 @@ All notable changes to this project will be documented in this file.
   before requesting the next, instead of collecting every issue first. A project with tens of
   thousands of issues no longer needs gigabytes of memory, and its files appear while the
   search is still running.
+- Jira comments, changelogs and attachments are fetched for several issues at a time (6), and
+  the next page of results is requested while the current one is written, which makes scans
+  with `--include-changelog` several times faster.
 - A Jira project directory the file system refuses (such as `CON` on Windows) is skipped with a
   warning when exporting project properties instead of ending the scan, and a failed
   `--status current` listing names the Confluence Cloud v2 API it needs.
