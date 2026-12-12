@@ -365,8 +365,105 @@ fn flatten_adf_fields(issue_value: &mut serde_json::Value) {
     }
 }
 
-fn flatten_comment_bodies(comments: &mut [serde_json::Value]) {
-    for comment in comments {
+/// Attributes that only place or number a node, which most documents carry on every paragraph.
+const ADF_LAYOUT_ATTRIBUTES: [&str; 13] = [
+    "localId",
+    "order",
+    "level",
+    "layout",
+    "width",
+    "colspan",
+    "rowspan",
+    "colwidth",
+    "language",
+    "panelType",
+    "isNumberColumnEnabled",
+    "id",
+    "collection",
+];
+
+/// Gathers the `attrs` of every node and mark of an ADF document, where link, card and
+/// mention URLs live; flattening to plain text drops them.
+fn collect_adf_attributes(node: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+    match node {
+        serde_json::Value::Object(map) => {
+            if let Some(attrs) = map.get("attrs").and_then(|attrs| attrs.as_object()) {
+                let kept: serde_json::Map<String, serde_json::Value> = attrs
+                    .iter()
+                    .filter(|(key, _)| !ADF_LAYOUT_ATTRIBUTES.contains(&key.as_str()))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                if !kept.is_empty() {
+                    out.push(serde_json::json!({"type": map.get("type"), "attrs": kept}));
+                }
+            }
+            for (key, child) in map {
+                if key != "attrs" {
+                    collect_adf_attributes(child, out);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            items.iter().for_each(|child| collect_adf_attributes(child, out));
+        }
+        _ => {}
+    }
+}
+
+/// The attributes of every ADF document nested in `value`, keyed by where it sits.
+fn collect_rich_text_attributes(
+    value: &serde_json::Value,
+    path: &str,
+    out: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    if is_adf_document(value) {
+        let mut attributes = Vec::new();
+        collect_adf_attributes(value, &mut attributes);
+        if !attributes.is_empty() {
+            out.insert(path.to_owned(), serde_json::Value::Array(attributes));
+        }
+        return;
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                collect_rich_text_attributes(child, &format!("{path}/{key}"), out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                collect_rich_text_attributes(child, &format!("{path}/{index}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What flattening the rich-text fields of an issue leaves out of `issue.json`.
+fn issue_rich_text_attributes(
+    issue: &JiraIssue,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let mut attributes = serde_json::Map::new();
+    let issue_value = serde_json::to_value(issue)?;
+    if let Some(fields) = issue_value.get("fields") {
+        collect_rich_text_attributes(fields, "/fields", &mut attributes);
+    }
+    Ok(attributes)
+}
+
+/// Flattens ADF comment bodies to plain text and returns the attributes they carried.
+fn flatten_comment_bodies(
+    comments: &mut [serde_json::Value],
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut attributes = serde_json::Map::new();
+    for (index, comment) in comments.iter_mut().enumerate() {
+        if let Some(body) = comment.get("body").filter(|body| is_adf(body)) {
+            let id = comment
+                .get("id")
+                .and_then(|id| id.as_str())
+                .map_or_else(|| index.to_string(), str::to_owned);
+            collect_rich_text_attributes(body, &format!("/comments/{id}/body"), &mut attributes);
+        }
         let plain_text = comment
             .get("body")
             .and_then(|body| if is_adf(body) { Some(extract_adf_text(body)) } else { None });
@@ -379,6 +476,7 @@ fn flatten_comment_bodies(comments: &mut [serde_json::Value]) {
             );
         }
     }
+    attributes
 }
 
 fn http_client_builder(ignore_certs: bool) -> Result<reqwest::ClientBuilder> {
@@ -674,18 +772,26 @@ fn normalize_issue(issue: &JiraIssue) -> Result<serde_json::Value> {
     Ok(issue_value)
 }
 
+#[cfg(test)]
 fn extract_embedded_comments(issue: &JiraIssue) -> Result<Option<(Vec<serde_json::Value>, bool)>> {
+    Ok(raw_embedded_comments(issue)?.map(|(mut comments, is_complete)| {
+        flatten_comment_bodies(&mut comments);
+        (comments, is_complete)
+    }))
+}
+
+/// The comments of the issue response with their bodies as returned, and whether they are all.
+fn raw_embedded_comments(issue: &JiraIssue) -> Result<Option<(Vec<serde_json::Value>, bool)>> {
     let Some(comments) = issue.comments() else {
         return Ok(None);
     };
 
     let is_complete = comments.start_at + comments.comments.len() as u32 >= comments.total;
-    let mut comments_json = comments
+    let comments_json = comments
         .comments
         .into_iter()
         .map(serde_json::to_value)
         .collect::<serde_json::Result<Vec<_>>>()?;
-    flatten_comment_bodies(&mut comments_json);
     Ok(Some((comments_json, is_complete)))
 }
 
@@ -876,6 +982,17 @@ pub async fn fetch_comments(
     issue_key: &str,
     ignore_certs: bool,
 ) -> Result<Vec<serde_json::Value>> {
+    let mut comments = fetch_raw_comments(jira_url, issue_key, ignore_certs).await?;
+    flatten_comment_bodies(&mut comments);
+    Ok(comments)
+}
+
+/// All comments of an issue with their bodies as the server returns them.
+async fn fetch_raw_comments(
+    jira_url: &Url,
+    issue_key: &str,
+    ignore_certs: bool,
+) -> Result<Vec<serde_json::Value>> {
     validate_issue_key(issue_key)?;
 
     let client = build_http_client(ignore_certs)?;
@@ -905,7 +1022,6 @@ pub async fn fetch_comments(
         start_at = next;
     }
 
-    flatten_comment_bodies(&mut all_comments);
     Ok(all_comments)
 }
 
@@ -1041,8 +1157,8 @@ impl JiraAttachment {
     }
 }
 
-/// Longest attachment name kept in a file name; long ones keep their start and their end.
-const MAX_ATTACHMENT_NAME_CHARS: usize = 80;
+/// Longest attachment name kept in a file name, in bytes; long ones keep their start and end.
+const MAX_ATTACHMENT_NAME_BYTES: usize = 100;
 
 fn attachment_file_name(id: &str, filename: &str) -> String {
     let cleaned: String = filename
@@ -1061,12 +1177,8 @@ fn attachment_file_name(id: &str, filename: &str) -> String {
     let cleaned = cleaned.trim_matches([' ', '.']);
     let name = if cleaned.is_empty() {
         "attachment".to_string()
-    } else if cleaned.chars().count() > MAX_ATTACHMENT_NAME_CHARS {
-        let head: String = cleaned.chars().take(64).collect();
-        let tail: Vec<char> = cleaned.chars().rev().take(15).collect();
-        format!("{head}_{}", tail.into_iter().rev().collect::<String>())
     } else {
-        cleaned.to_string()
+        crate::util::shorten_file_name(cleaned, MAX_ATTACHMENT_NAME_BYTES)
     };
     format!("{id}-{name}")
 }
@@ -1200,7 +1312,7 @@ fn mib(bytes: u64) -> String {
 
 pub async fn download_issues_to_dir(
     jira_url: &Url,
-    jql: &str,
+    jql: Option<&str>,
     max_results: usize,
     ignore_certs: bool,
     output_dir: &PathBuf,
@@ -1208,10 +1320,10 @@ pub async fn download_issues_to_dir(
 ) -> Result<Vec<PathBuf>> {
     check_access(jira_url, ignore_certs).await?;
     std::fs::create_dir_all(output_dir)?;
-    let mut issues = if jql.is_empty() {
-        Vec::new()
-    } else {
-        fetch_issues(jira_url, jql, max_results, ignore_certs).await?
+    // An empty query is still a search (Server and Data Center return every visible issue).
+    let mut issues = match jql {
+        Some(jql) => fetch_issues(jira_url, jql, max_results, ignore_certs).await?,
+        None => Vec::new(),
     };
     let mut seen: HashSet<String> = issues.iter().map(|issue| issue.key.clone()).collect();
     for project in &options.walk_projects {
@@ -1255,15 +1367,24 @@ pub async fn download_issues_to_dir(
         std::fs::write(&file, serde_json::to_vec(&issue_value)?)?;
         paths.push(file);
 
+        let mut rich_text = issue_rich_text_attributes(&issue)?;
         if options.include_comments {
-            let comments = match extract_embedded_comments(&issue)? {
+            let mut comments = match raw_embedded_comments(&issue)? {
                 Some((comments, true)) => comments,
                 Some((_, false)) | None => {
-                    fetch_comments(jira_url, &issue.key, ignore_certs).await?
+                    fetch_raw_comments(jira_url, &issue.key, ignore_certs).await?
                 }
             };
+            rich_text.extend(flatten_comment_bodies(&mut comments));
             let file = issue_dir.join("comments.json");
             std::fs::write(&file, serde_json::to_vec(&comments)?)?;
+            paths.push(file);
+        }
+
+        // Flattening to text drops the URLs of links and cards; keep them scannable.
+        if !rich_text.is_empty() {
+            let file = issue_dir.join("rich-text-attributes.json");
+            std::fs::write(&file, serde_json::to_vec(&rich_text)?)?;
             paths.push(file);
         }
 
@@ -1492,7 +1613,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = without_jira_credentials(super::download_issues_to_dir(
             &Url::parse(&server.uri()).unwrap(),
-            "project = COMPAT",
+            Some("project = COMPAT"),
             1,
             false,
             &dir.path().to_path_buf(),
@@ -1550,7 +1671,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         without_jira_credentials(super::download_issues_to_dir(
             &Url::parse(&server.uri()).unwrap(),
-            "project = COMPAT",
+            Some("project = COMPAT"),
             1,
             false,
             &dir.path().to_path_buf(),
@@ -1761,7 +1882,7 @@ mod tests {
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
             super::download_issues_to_dir(
                 &url::Url::parse(&format!("{}/jira", server.uri())).unwrap(),
-                "project = TEST",
+                Some("project = TEST"),
                 10,
                 false,
                 &dir.path().to_path_buf(),
@@ -1846,7 +1967,7 @@ mod tests {
                 [("KF_JIRA_TOKEN", Some("test-token")), ("KF_JIRA_USER", None)],
                 super::download_issues_to_dir(
                     &base,
-                    "project = APP",
+                    Some("project = APP"),
                     10,
                     false,
                     &dir.path().to_path_buf(),
@@ -2931,7 +3052,7 @@ mod tests {
 
         let paths = with_jira_credentials(super::download_issues_to_dir(
             &Url::parse(&server.uri()).unwrap(),
-            "project = LIVE",
+            Some("project = LIVE"),
             10,
             false,
             &dir.path().to_path_buf(),
@@ -2972,7 +3093,7 @@ mod tests {
 
         let paths = with_jira_credentials(super::download_issues_to_dir(
             &Url::parse(&server.uri()).unwrap(),
-            "",
+            None,
             10,
             false,
             &dir.path().to_path_buf(),
@@ -2981,6 +3102,163 @@ mod tests {
                 walk_max_number: Some(2),
                 ..Default::default()
             },
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(paths.len(), 1);
+    }
+
+    fn rich_text_issue() -> serde_json::Value {
+        let link = |label: &str, href: &str| {
+            json!({"type": "text", "text": label,
+                   "marks": [{"type": "link", "attrs": {"href": href}}]})
+        };
+        json!({
+            "self": "https://jira.example.com/rest/api/3/issue/RICH-1",
+            "key": "RICH-1",
+            "id": "10001",
+            "fields": {
+                "summary": "plain",
+                "description": {"type": "doc", "version": 1, "content": [
+                    {"type": "paragraph", "content": [
+                        {"type": "text", "text": "see "},
+                        link("Open", "https://hooks.example/T0/B0/DESCRIPTIONSECRET")
+                    ]}
+                ]},
+                "customfield_9": {"type": "doc", "version": 1, "content": [
+                    {"type": "inlineCard", "attrs": {"url": "https://card.example/?token=CARDSECRET"}}
+                ]},
+                "environment": {"type": "doc", "version": 1, "content": [
+                    {"type": "paragraph", "attrs": {"localId": "abc-123"},
+                     "content": [{"type": "text", "text": "no links"}]}
+                ]},
+                "comment": {
+                    "self": "https://jira.example.com/rest/api/3/issue/RICH-1/comment",
+                    "startAt": 0, "maxResults": 1, "total": 1,
+                    "comments": [{
+                        "self": "https://jira.example.com/rest/api/3/issue/RICH-1/comment/7",
+                        "id": "7",
+                        "body": {"type": "doc", "version": 1, "content": [
+                            {"type": "paragraph", "content": [
+                                link("here", "https://hooks.example/COMMENTSECRET")
+                            ]}
+                        ]},
+                        "created": "2026-10-18T12:34:56.123+0530",
+                        "updated": "2026-10-19T01:02:03Z"
+                    }]
+                }
+            }
+        })
+    }
+
+    async fn mount_search_returning(server: &MockServer, issues: serde_json::Value) {
+        for (endpoint, body) in [
+            ("myself", json!({"accountId": "user-1"})),
+            ("search", json!({"issues": issues, "total": 1})),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/latest/{endpoint}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(server)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn link_and_card_urls_stay_scannable_next_to_the_flattened_text() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        mount_search_returning(&server, json!([rich_text_issue()])).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        with_jira_credentials(super::download_issues_to_dir(
+            &Url::parse(&server.uri()).unwrap(),
+            Some("project = RICH"),
+            10,
+            false,
+            &dir.path().to_path_buf(),
+            super::DownloadIssueArtifactsOptions { include_comments: true, ..Default::default() },
+        ))
+        .await
+        .unwrap();
+
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.path().join("RICH-1").join(name)).unwrap_or_default()
+        };
+        let flattened = read("issue.json");
+        assert!(flattened.contains("see Open"));
+        assert!(!flattened.contains("DESCRIPTIONSECRET"));
+        assert!(!read("comments.json").contains("COMMENTSECRET"));
+
+        let attributes: serde_json::Value =
+            serde_json::from_str(&read("rich-text-attributes.json")).unwrap();
+        let entry = |key: &str| attributes[key].to_string();
+        assert!(entry("/fields/description").contains("DESCRIPTIONSECRET"));
+        assert!(entry("/fields/customfield_9").contains("CARDSECRET"));
+        assert!(entry("/comments/7/body").contains("COMMENTSECRET"));
+        // A document with only layout attributes (such as a paragraph id) leaves no entry.
+        assert!(attributes.get("/fields/environment").is_none());
+    }
+
+    #[tokio::test]
+    async fn issues_without_link_attributes_write_no_attributes_file() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        let mut issue = rich_text_issue();
+        issue["fields"] =
+            json!({"summary": "plain", "environment": issue["fields"]["environment"]});
+        mount_search_returning(&server, json!([issue])).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        with_jira_credentials(super::download_issues_to_dir(
+            &Url::parse(&server.uri()).unwrap(),
+            Some("project = RICH"),
+            10,
+            false,
+            &dir.path().to_path_buf(),
+            super::DownloadIssueArtifactsOptions::default(),
+        ))
+        .await
+        .unwrap();
+
+        assert!(dir.path().join("RICH-1").join("issue.json").is_file());
+        assert!(!dir.path().join("RICH-1").join("rich-text-attributes.json").exists());
+    }
+
+    #[tokio::test]
+    async fn an_empty_jql_is_still_sent_as_a_search() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/latest/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"accountId": "u"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/latest/search"))
+            .and(query_param("jql", ""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [walked_issue("ALL-1")], "total": 1
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = with_jira_credentials(super::download_issues_to_dir(
+            &Url::parse(&server.uri()).unwrap(),
+            Some(""),
+            10,
+            false,
+            &dir.path().to_path_buf(),
+            super::DownloadIssueArtifactsOptions::default(),
         ))
         .await
         .unwrap();
@@ -3034,7 +3312,7 @@ mod tests {
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
             super::download_issues_to_dir(
                 &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
-                "project = TEST",
+                Some("project = TEST"),
                 10,
                 false,
                 &dir.to_path_buf(),
@@ -3254,7 +3532,7 @@ mod tests {
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
             super::download_issues_to_dir(
                 &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
-                "project = TEST",
+                Some("project = TEST"),
                 10,
                 false,
                 &dir.path().to_path_buf(),
@@ -3285,7 +3563,7 @@ mod tests {
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
             super::download_issues_to_dir(
                 &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
-                "project = TEST",
+                Some("project = TEST"),
                 10,
                 false,
                 &dir.to_path_buf(),

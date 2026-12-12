@@ -556,12 +556,24 @@ async fn fetch_page_versions(
 }
 
 /// Re-anchors a listing `next` link onto our own URL so it cannot redirect requests elsewhere.
+/// A `next` link can carry only the cursor or offset, so the body format, status and scope of
+/// the first request are put back when it leaves them out.
 fn list_next_url(first: &Url, next: &str) -> Option<Url> {
     let query = next.split_once('?').map(|(_, query)| query)?;
     let mut url = first.clone();
     url.set_query(Some(query));
     // A `next` without pagination state would re-request the first page forever.
-    url.query_pairs().any(|(key, _)| key == "start" || key == "cursor").then_some(url)
+    if !url.query_pairs().any(|(key, _)| key == "start" || key == "cursor") {
+        return None;
+    }
+    let present: HashSet<String> = url.query_pairs().map(|(key, _)| key.into_owned()).collect();
+    let missing: Vec<(String, String)> = first
+        .query_pairs()
+        .filter(|(key, _)| !matches!(key.as_ref(), "start" | "cursor") && !present.contains(&**key))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.query_pairs_mut().extend_pairs(missing);
+    Some(url)
 }
 
 /// Lists pages and blog posts in the given states with their bodies, through the content
@@ -641,10 +653,14 @@ async fn list_pages_by_status(
         pages.truncate(max_results);
     }
     if statuses.contains(&ConfluenceContentStatus::Current) {
-        let max = (!unlimited).then_some(max_results);
-        pages.extend(
-            list_current_pages(&client, &auth, &site_url, spaces, max, include_attachments).await?,
-        );
+        // The limit covers the pages of every status together.
+        let max = (!unlimited).then(|| max_results.saturating_sub(pages.len()));
+        if max != Some(0) {
+            pages.extend(
+                list_current_pages(&client, &auth, &site_url, spaces, max, include_attachments)
+                    .await?,
+            );
+        }
     }
     Ok(pages)
 }
@@ -793,6 +809,10 @@ async fn list_current_pages(
             let base = browsable_base(base.as_deref());
             listed.extend(pages.into_iter().map(|mut page| {
                 page.browse_base = base.clone();
+                // The v2 API leaves `type` out, and the version history needs it.
+                page.content_type.get_or_insert_with(|| {
+                    if collection == "blogposts" { "blogpost" } else { "page" }.to_owned()
+                });
                 (page, collection)
             }));
         }
@@ -995,8 +1015,8 @@ struct AttachmentTarget {
     link: String,
 }
 
-/// Longest attachment title kept in a file name; long ones keep their start and their end.
-const MAX_ATTACHMENT_TITLE_CHARS: usize = 80;
+/// Longest attachment title kept in a file name, in bytes; long ones keep their start and end.
+const MAX_ATTACHMENT_TITLE_BYTES: usize = 100;
 
 fn attachment_file_name(index: usize, id: &str, title: &str) -> String {
     // Zero-width and text-direction marks can disguise a file's real name.
@@ -1010,14 +1030,10 @@ fn attachment_file_name(index: usize, id: &str, title: &str) -> String {
             c => c,
         })
         .collect();
-    let title = sanitize_filename_component(&title);
-    let title = if title.chars().count() > MAX_ATTACHMENT_TITLE_CHARS {
-        let head: String = title.chars().take(64).collect();
-        let tail: Vec<char> = title.chars().rev().take(15).collect();
-        format!("{head}_{}", tail.into_iter().rev().collect::<String>())
-    } else {
-        title
-    };
+    let title = crate::util::shorten_file_name(
+        &sanitize_filename_component(&title),
+        MAX_ATTACHMENT_TITLE_BYTES,
+    );
     format!("{index}-{}-{title}", sanitize_filename_component(id))
 }
 
@@ -2367,15 +2383,18 @@ mod tests {
             .and(query_param_is_missing("start"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "results": [listed("7")],
-                "_links": {"next": "/rest/api/content?next=true&limit=100&start=1&type=page&status=archived"}
+                "_links": {"next": "/rest/api/content?next=true&limit=100&start=1"}
             })))
             .expect(1)
             .mount(&server)
             .await;
+        // The next link carries only the offset: the body, type and status must come along.
         Mock::given(method("GET"))
             .and(path("/rest/api/content"))
             .and(query_param("start", "1"))
             .and(query_param("status", "archived"))
+            .and(query_param("type", "page"))
+            .and(query_param("expand", "body.storage"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"results": [listed("8")], "_links": {}})),
@@ -2395,6 +2414,7 @@ mod tests {
         assert_eq!(names, ["0-7.json", "0-7.txt", "1-8.json", "1-8.txt"]);
         assert_eq!(paths[0].1, format!("{}/pages/7", server.uri()));
         assert!(std::fs::read_to_string(&paths[0].0).unwrap().contains("body-7"));
+        assert!(std::fs::read_to_string(&paths[2].0).unwrap().contains("body-8"));
     }
 
     #[tokio::test]
@@ -2543,6 +2563,105 @@ mod tests {
 
         assert_eq!(paths.len(), 2);
         assert!(paths[0].0.ends_with("0-5.json"));
+    }
+
+    #[tokio::test]
+    async fn the_result_limit_covers_every_status_of_the_listing() {
+        let server = MockServer::start().await;
+        mount_no_blog_posts(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content"))
+            .and(query_param("type", "page"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"results": [listed("7")], "_links": {}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        // The one allowed page is used up, so the current pages are not listed at all.
+        for current_listing in ["/api/v2/pages", "/api/v2/blogposts"] {
+            Mock::given(method("GET"))
+                .and(path(current_listing))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        let options = super::ConfluenceFetchOptions {
+            statuses: vec![
+                super::ConfluenceContentStatus::Archived,
+                super::ConfluenceContentStatus::Current,
+            ],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 1, options).await.unwrap();
+
+        assert_eq!(paths.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn current_blog_posts_without_a_type_use_the_blog_post_versions_endpoint() {
+        let server = MockServer::start().await;
+        mount_v2_list(&server, "/api/v2/pages", json!([])).await;
+        mount_v2_list(
+            &server,
+            "/api/v2/blogposts",
+            json!([{"id": "5", "title": "Post", "_links": {"webui": "/blog/5"}}]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/blogposts/5/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [version(3, "current"), version(2, "earlier")],
+                "_links": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/pages/5/versions"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let options = super::ConfluenceFetchOptions {
+            statuses: vec![super::ConfluenceContentStatus::Current],
+            include_versions: true,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_with_status(&server.uri(), dir.path(), None, 10, options).await.unwrap();
+
+        let names: Vec<_> = paths
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"0-5.v2.json".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn a_listing_next_link_gets_back_the_parameters_it_leaves_out() {
+        let first = Url::parse(
+            "https://example.atlassian.net/wiki/api/v2/pages?status=current&body-format=storage&limit=100",
+        )
+        .unwrap();
+
+        let next = super::list_next_url(&first, "/wiki/api/v2/pages?cursor=abc&limit=50")
+            .expect("next URL should be built");
+        let pairs: Vec<_> =
+            next.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        assert!(pairs.contains(&("cursor".to_owned(), "abc".to_owned())));
+        assert!(pairs.contains(&("body-format".to_owned(), "storage".to_owned())));
+        assert!(pairs.contains(&("status".to_owned(), "current".to_owned())));
+        // What the server did send wins over the first request.
+        assert!(pairs.contains(&("limit".to_owned(), "50".to_owned())));
+        assert_eq!(pairs.iter().filter(|(k, _)| k == "limit").count(), 1);
     }
 
     fn current() -> super::ConfluenceFetchOptions {

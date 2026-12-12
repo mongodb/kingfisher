@@ -283,6 +283,25 @@ pub fn is_base64(input: &str) -> bool {
             .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'='))
 }
 
+/// Shortens a file name to at most `max_bytes` bytes, keeping its start and its end (where the
+/// extension is) and cutting only between characters.
+pub fn shorten_file_name(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_owned();
+    }
+    let tail_budget = max_bytes / 5;
+    let head_budget = max_bytes.saturating_sub(tail_budget + 1);
+    let mut head_end = head_budget.min(name.len());
+    while !name.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = name.len().saturating_sub(tail_budget);
+    while !name.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!("{}_{}", &name[..head_end], &name[tail_start..])
+}
+
 /// Heuristic check whether a path points to test files or directories.
 ///
 /// Looks for common substrings like "test", "tests", "spec", "fixture", or
@@ -314,6 +333,21 @@ mod tests {
     };
 
     use super::{is_test_like_path, *};
+
+    #[test]
+    fn long_file_names_are_cut_by_bytes_between_characters() {
+        assert_eq!(shorten_file_name("report.txt", 100), "report.txt");
+
+        let emoji = format!("{}.txt", "\u{1F600}".repeat(76));
+        assert!(emoji.chars().count() <= 80 && emoji.len() > 255);
+        let short = shorten_file_name(&emoji, 100);
+        assert!(short.len() <= 100, "{} bytes", short.len());
+        assert!(short.starts_with('\u{1F600}') && short.ends_with(".txt"));
+
+        let ascii = format!("{}.tar.gz", "a".repeat(300));
+        let short = shorten_file_name(&ascii, 100);
+        assert!(short.len() <= 100 && short.ends_with(".tar.gz"));
+    }
 
     #[test]
     fn cli_utility_path_normalization_does_not_require_existing_components() {

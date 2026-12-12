@@ -1213,9 +1213,9 @@ pub async fn fetch_jira_issues(
     let Some(jira_url) = args.input_specifier_args.jira_url.clone() else {
         return Ok(Vec::new());
     };
-    let jql = args.input_specifier_args.jql.as_deref().unwrap_or("");
+    let jql = args.input_specifier_args.jql.as_deref();
     let walk_projects = args.input_specifier_args.jira_walk_projects.clone();
-    if jql.is_empty() && walk_projects.is_empty() {
+    if jql.is_none() && walk_projects.is_empty() {
         return Ok(Vec::new());
     }
     let max_results = args.input_specifier_args.max_results;
