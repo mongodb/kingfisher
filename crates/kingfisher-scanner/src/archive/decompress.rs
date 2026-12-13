@@ -796,11 +796,23 @@ fn handle_hwp_archive_in_memory(
 /// upper-cased property id and type, e.g. `("1000", "001F")` for the body.
 fn msg_property(name: &str) -> Option<(String, String)> {
     let rest = name.strip_prefix("__substg1.0_")?;
-    if rest.len() != 8 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let (head, index) = match rest.split_once('-') {
+        Some((head, index)) => (head, Some(index)),
+        None => (rest, None),
+    };
+    if head.len() != 8 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let (id, ty) = rest.split_at(4);
-    Some((id.to_ascii_uppercase(), ty.to_ascii_uppercase()))
+    if index.is_some_and(|i| i.is_empty() || !i.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return None;
+    }
+    let (id, ty) = head.split_at(4);
+    let mut ty = ty.to_ascii_uppercase();
+    // Each value of a multi-valued property sits in its own `-<index>` stream.
+    if index.is_some() && ty.starts_with('1') {
+        ty.replace_range(0..1, "0");
+    }
+    Some((id.to_ascii_uppercase(), ty))
 }
 
 /// Decode an Outlook string property to UTF-8: type `001F` is UTF-16LE (which a
@@ -836,10 +848,10 @@ fn msg_attachment_entry_name(name: Option<&str>, index: usize) -> String {
 /// body, headers, recipients, embedded messages) are decoded into one
 /// `message.txt` entry, and each attachment's data is returned as
 /// `attachments/<file name>` so that archives and documents inside are
-/// expanded in turn. Other binary properties (HTML body, compressed RTF)
-/// are returned together as `properties.bin`, so nothing a raw scan sees is lost. Files that
-/// are not valid compound files return an error so the caller scans the raw
-/// bytes.
+/// expanded in turn. Other binary properties (HTML body, compressed RTF) and
+/// streams that are not MAPI properties are returned together as
+/// `properties.bin`, so nothing a raw scan sees is lost. Files that are not
+/// valid compound files return an error so the caller scans the raw bytes.
 fn handle_msg_archive_in_memory(
     path: &Path,
     archive_path: &Path,
@@ -923,7 +935,12 @@ fn handle_msg_archive_in_memory(
         if let Some(budget) = budget {
             budget.control.check()?;
         }
-        let Some((id, ty)) = stream_name(sp).as_deref().and_then(msg_property) else { continue };
+        // Streams that are not MAPI properties (property tables, embedded OLE objects) go to
+        // `properties.bin` as they are.
+        let (id, ty) = stream_name(sp)
+            .as_deref()
+            .and_then(msg_property)
+            .unwrap_or_else(|| (String::new(), "0102".to_owned()));
         let is_attachment_data = id == "3701" && ty == "0102" && in_attachment(sp);
         let is_text = ty == "001F" || ty == "001E";
         if !is_attachment_data && !is_text && ty != "0102" {
@@ -3575,6 +3592,15 @@ mod tests {
             let mut rtf = cf.create_stream("/__substg1.0_10090102")?;
             rtf.write_all(format!("{{\\rtf1 rtf-secret-5555555555 {body_secret}}}").as_bytes())?;
             drop(rtf);
+            let mut keywords = cf.create_stream("/__substg1.0_8005101F-00000000")?;
+            keywords.write_all(&utf16("keyword-secret-4444444444"))?;
+            drop(keywords);
+            let mut lengths = cf.create_stream("/__substg1.0_8005101F")?;
+            lengths.write_all(&utf16("ZQ"))?;
+            drop(lengths);
+            let mut other = cf.create_stream("/Workbook")?;
+            other.write_all(b"ole-secret-3333333333")?;
+            drop(other);
             cf.create_storage("/__attach_version1.0_#00000000")?;
             let mut name =
                 cf.create_stream("/__attach_version1.0_#00000000/__substg1.0_3707001F")?;
@@ -3603,6 +3629,9 @@ mod tests {
         assert_eq!(attachment, format!("password={attachment_secret}"));
         let rtf = find("!properties.bin").expect("binary properties kept as is");
         assert!(rtf.contains("rtf-secret-5555555555"));
+        assert!(rtf.contains("ole-secret-3333333333"), "non-property stream kept");
+        assert!(message.contains("keyword-secret-4444444444"), "multi-valued string missing");
+        assert!(!message.contains("ZQ"), "multi-valued length array must not be decoded as text");
         Ok(())
     }
 
