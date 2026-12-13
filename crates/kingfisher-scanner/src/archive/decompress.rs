@@ -1,7 +1,7 @@
 use crate::{ScanControl, archive::limits::ResourceLimits};
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{BufReader, Read, Write},
     path::{Component, Path, PathBuf},
@@ -792,6 +792,184 @@ fn handle_hwp_archive_in_memory(
     Ok(CompressedContent::Archive(out))
 }
 
+/// Split a MAPI property stream name (`__substg1.0_<id><type>`) into its
+/// upper-cased property id and type, e.g. `("1000", "001F")` for the body.
+fn msg_property(name: &str) -> Option<(String, String)> {
+    let rest = name.strip_prefix("__substg1.0_")?;
+    if rest.len() != 8 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (id, ty) = rest.split_at(4);
+    Some((id.to_ascii_uppercase(), ty.to_ascii_uppercase()))
+}
+
+/// Decode an Outlook string property to UTF-8: type `001F` is UTF-16LE (which a
+/// raw byte scan cannot match), type `001E` is an 8-bit string kept as is.
+fn decode_msg_text(raw: &[u8], unicode: bool) -> Vec<u8> {
+    let mut text = if unicode {
+        let units: Vec<u16> =
+            raw.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+        String::from_utf16_lossy(&units).into_bytes()
+    } else {
+        raw.to_vec()
+    };
+    while text.last() == Some(&0) {
+        text.pop();
+    }
+    text
+}
+
+fn msg_attachment_entry_name(name: Option<&str>, index: usize) -> String {
+    let base = name
+        .map(|name| name.rsplit(['/', '\\']).next().unwrap_or(name))
+        .map(|name| name.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty() && name != "." && name != "..");
+    format!("attachments/{}", base.unwrap_or_else(|| format!("attachment-{index}")))
+}
+
+/// Extract text and attachments from an Outlook message (`.msg`).
+///
+/// A `.msg` is a Microsoft Compound File whose MAPI properties live in
+/// `__substg1.0_<id><type>` streams. Strings are normally stored as UTF-16LE,
+/// so a raw scan misses credentials in them. All string properties (subject,
+/// body, headers, recipients, embedded messages) are decoded into one
+/// `message.txt` entry, and each attachment's data is returned as
+/// `attachments/<file name>` so that archives and documents inside are
+/// expanded in turn. Other binary properties (HTML body, compressed RTF)
+/// are returned together as `properties.bin`, so nothing a raw scan sees is lost. Files that
+/// are not valid compound files return an error so the caller scans the raw
+/// bytes.
+fn handle_msg_archive_in_memory(
+    path: &Path,
+    archive_path: &Path,
+    resources: ResourceLimits,
+    budget: Option<&ArchiveBudget<'_>>,
+) -> Result<CompressedContent> {
+    // Defensive per-stream caps, in the same spirit as the HWP handler.
+    const MAX_MSG_STREAM_BYTES: u64 = 128 * 1024 * 1024;
+    const MAX_MSG_NAME_BYTES: u64 = 64 * 1024;
+
+    let file = safe_open_for_read(path)?;
+    let mut cf = CompoundFile::open(file)?;
+    let mut streams = Vec::new();
+    for entry in cf.walk().filter(|e| e.is_stream()) {
+        if let Some(budget) = budget {
+            budget.check_entry(streams.len())?;
+        }
+        streams.push(entry.path().to_path_buf());
+    }
+
+    let mut read_stream = |sp: &Path, cap: u64, used: u64| -> Result<Option<Vec<u8>>> {
+        let stream = match cf.open_stream(sp) {
+            Ok(stream) => stream,
+            Err(e) => {
+                tracing::debug!("failed to open msg stream {}: {}", sp.display(), e);
+                return Ok(None);
+            }
+        };
+        if let Some(budget) = budget {
+            return budget.read(stream, cap.min(budget.bytes.saturating_sub(used))).map(Some);
+        }
+        let mut raw = Vec::new();
+        match resources.reader(stream, cap).read_to_end(&mut raw) {
+            Ok(_) => Ok(Some(raw)),
+            Err(e) => {
+                tracing::debug!("failed to read msg stream {}: {}", sp.display(), e);
+                Ok(None)
+            }
+        }
+    };
+    let stream_name = |sp: &Path| sp.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+    let in_attachment = |sp: &Path| {
+        sp.parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("__attach_version1.0_"))
+    };
+
+    // File name of each attachment: long name, then short name, then display name.
+    let mut attachment_names: BTreeMap<PathBuf, (u8, String)> = BTreeMap::new();
+    for sp in &streams {
+        if !in_attachment(sp) {
+            continue;
+        }
+        let Some((id, ty)) = stream_name(sp).as_deref().and_then(msg_property) else { continue };
+        let rank = match id.as_str() {
+            "3707" => 0u8,
+            "3704" => 1,
+            "3001" => 2,
+            _ => continue,
+        };
+        if ty != "001F" && ty != "001E" {
+            continue;
+        }
+        let Some(raw) = read_stream(sp, MAX_MSG_NAME_BYTES, 0)? else { continue };
+        let name = String::from_utf8_lossy(&decode_msg_text(&raw, ty == "001F")).into_owned();
+        if let Some(storage) = sp.parent() {
+            let better = attachment_names.get(storage).is_none_or(|(current, _)| rank < *current);
+            if better && !name.trim().is_empty() {
+                attachment_names.insert(storage.to_path_buf(), (rank, name));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut message = Vec::new();
+    let mut properties = Vec::new();
+    let mut used_names = HashSet::new();
+    let mut total = 0u64;
+    for (index, sp) in streams.iter().enumerate() {
+        if let Some(budget) = budget {
+            budget.control.check()?;
+        }
+        let Some((id, ty)) = stream_name(sp).as_deref().and_then(msg_property) else { continue };
+        let is_attachment_data = id == "3701" && ty == "0102" && in_attachment(sp);
+        let is_text = ty == "001F" || ty == "001E";
+        if !is_attachment_data && !is_text && ty != "0102" {
+            continue;
+        }
+        let Some(raw) = read_stream(sp, MAX_MSG_STREAM_BYTES, total)? else { continue };
+        if raw.is_empty() {
+            continue;
+        }
+        if is_text {
+            let text = decode_msg_text(&raw, ty == "001F");
+            if text.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            total += text.len() as u64;
+            message.extend_from_slice(&text);
+            message.extend_from_slice(b"\n\n");
+            continue;
+        }
+        total += raw.len() as u64;
+        if !is_attachment_data {
+            properties.extend_from_slice(&raw);
+            properties.extend_from_slice(b"\n\n");
+            continue;
+        }
+        let archive = archive_path.display();
+        let name = sp
+            .parent()
+            .and_then(|storage| attachment_names.get(storage))
+            .map(|(_, name)| name.as_str());
+        let mut entry = msg_attachment_entry_name(name, index);
+        if !used_names.insert(entry.clone()) {
+            entry = format!("attachments/{index}-{}", &entry["attachments/".len()..]);
+            used_names.insert(entry.clone());
+        }
+        out.push((format!("{archive}!{entry}"), raw));
+    }
+    if !properties.is_empty() {
+        out.insert(0, (format!("{}!properties.bin", archive_path.display()), properties));
+    }
+    if !message.is_empty() {
+        out.insert(0, (format!("{}!message.txt", archive_path.display()), message));
+    }
+    Ok(CompressedContent::Archive(out))
+}
+
 fn handle_asar_archive_in_memory(
     buffer: &[u8],
     archive_path: &Path,
@@ -1100,6 +1278,9 @@ fn decompress_once_with_single_stream_cap(
             }
             "hwp" => {
                 return handle_hwp_archive_in_memory(path, path, resources, budget);
+            }
+            "msg" => {
+                return handle_msg_archive_in_memory(path, path, resources, budget);
             }
             "egg" => {
                 // EGG extraction is not implemented here; retain the raw bytes
@@ -3365,6 +3546,72 @@ mod tests {
             panic!("expected Archive for hwp, got {:?}", content);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn decompress_msg_decodes_utf16_text_and_attachments() -> anyhow::Result<()> {
+        use cfb::CompoundFile;
+
+        fn utf16(text: &str) -> Vec<u8> {
+            text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        }
+
+        let dir = tempdir()?;
+        let msg_path = dir.path().join("mail.msg");
+        let body_secret = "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"; // this is not a real secret
+        let subject_secret = "subject-secret-1234567890"; // this is not a real secret
+        let attachment_secret = "attachment-secret-0987654321"; // this is not a real secret
+
+        {
+            let file = File::create(&msg_path)?;
+            let mut cf = CompoundFile::create(file)?;
+            let mut body = cf.create_stream("/__substg1.0_1000001F")?;
+            body.write_all(&utf16(&format!("Hi, my token is {body_secret}\u{e9}\u{0}")))?;
+            drop(body);
+            let mut subject = cf.create_stream("/__substg1.0_0037001E")?;
+            subject.write_all(format!("pw {subject_secret}\0").as_bytes())?;
+            drop(subject);
+            let mut rtf = cf.create_stream("/__substg1.0_10090102")?;
+            rtf.write_all(format!("{{\\rtf1 rtf-secret-5555555555 {body_secret}}}").as_bytes())?;
+            drop(rtf);
+            cf.create_storage("/__attach_version1.0_#00000000")?;
+            let mut name =
+                cf.create_stream("/__attach_version1.0_#00000000/__substg1.0_3707001F")?;
+            name.write_all(&utf16("..\\notes.txt"))?;
+            drop(name);
+            let mut data =
+                cf.create_stream("/__attach_version1.0_#00000000/__substg1.0_37010102")?;
+            data.write_all(format!("password={attachment_secret}").as_bytes())?;
+            drop(data);
+            cf.flush()?;
+        }
+
+        let CompressedContent::Archive(entries) = decompress_once(&msg_path, None)? else {
+            panic!("expected Archive for msg");
+        };
+        let find = |suffix: &str| {
+            entries
+                .iter()
+                .find(|(logical, _)| logical.ends_with(suffix))
+                .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
+        };
+        let message = find("!message.txt").expect("message.txt entry");
+        assert!(message.contains(body_secret), "UTF-16 body not decoded: {message:?}");
+        assert!(message.contains(subject_secret), "8-bit subject missing: {message:?}");
+        let attachment = find("!attachments/notes.txt").expect("attachment named after its file");
+        assert_eq!(attachment, format!("password={attachment_secret}"));
+        let rtf = find("!properties.bin").expect("binary properties kept as is");
+        assert!(rtf.contains("rtf-secret-5555555555"));
+        Ok(())
+    }
+
+    #[test]
+    fn decompress_msg_rejects_non_compound_file() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("plain.msg");
+        std::fs::write(&path, "just text, token=abc")?;
+        assert!(decompress_once(&path, None).is_err());
         Ok(())
     }
 

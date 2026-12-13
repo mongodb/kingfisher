@@ -11,6 +11,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Outlook messages (`.msg`) are opened like other archives. Their UTF-16 subject, body, headers
+  and recipients, which a raw byte scan cannot match, are decoded and scanned, the HTML body
+  is scanned, and each attachment is scanned under its own file name and expanded in turn
+  (zip, pdf, office documents). A `.msg` that is not an OLE compound file is scanned as raw
+  bytes.
+
 - `kingfisher scan confluence --include-versions` also scans the earlier versions of each
   page, blog post or comment (Confluence Cloud), so secrets removed from them are still found.
   Off by default.
