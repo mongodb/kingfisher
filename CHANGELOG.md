@@ -49,9 +49,10 @@ All notable changes to this project will be documented in this file.
   scanned as well.
 - Jira text that JSON would escape (quotes, backslashes, line breaks) is also written as plain
   text to `issue.txt` and `comments.txt`, so a pasted `"apiKey": "..."` is matched as typed
-  instead of as `\"apiKey\": \"...\"`. Jira project properties (`project-properties.txt`),
-  Confluence upload comments (`*.upload-comment.txt`) and Confluence edit notes
-  (`*.message.txt`) get the same copy.
+  instead of as `\"apiKey\": \"...\"`. Jira changelogs (`changelog.txt`), project properties
+  (`project-properties.txt`), Confluence upload comments (`*.upload-comment.txt`) and Confluence
+  edit notes (`*.message.txt`) get the same copy, and so do the embedded comments of an issue
+  scanned without `--include-comments`.
 - With `--include-versions`, the edit note of the latest Confluence version is scanned too
   (its body is not repeated), including on a page with a single version.
 - An attachment named like a dotfile (`.env`) keeps its leading dot in the downloaded name, so

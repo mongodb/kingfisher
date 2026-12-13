@@ -3536,6 +3536,35 @@ mod tests {
     }
 
     #[test]
+    fn attachment_names_cannot_escape_their_directory() {
+        for title in
+            ["..", ".", "...", "../..", "..\\x", "a/../b", ". .", "/etc/passwd", "C:\\x", ".../x"]
+        {
+            let name = super::attachment_file_name(1, "att9", title);
+
+            assert!(name.starts_with("1-att9-"), "{title:?} -> {name:?}");
+            assert!(!name.contains(['/', '\\', ':']), "{title:?} -> {name:?}");
+            assert!(!name.ends_with(['.', ' ']), "{title:?} -> {name:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_bodies_are_converted_in_linear_time() {
+        for unit in ["<", "<a \"", "<a '", "<![CDATA[", "<!--", "&#", "&#x", "&amp", "<p>&", "</"] {
+            let text = unit.repeat(1 << 18);
+            let started = std::time::Instant::now();
+
+            let _ = super::storage_to_text(&text);
+
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{unit:?}: {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
     fn long_attachment_titles_keep_their_extension() {
         let title = format!("{}.pdf", "a".repeat(300));
 

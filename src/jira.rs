@@ -1606,10 +1606,13 @@ impl IssueSink<'_> {
         std::fs::write(&file, serde_json::to_vec(&issue_value)?)?;
         paths.push(file);
 
-        // Embedded comments are covered by the comments artifact.
+        // With --include-comments the comments artifact covers the embedded comments.
         let mut texts = Vec::new();
         if let Some(fields) = issue_value.get("fields").and_then(|fields| fields.as_object()) {
-            for (_, value) in fields.iter().filter(|(key, _)| key.as_str() != "comment") {
+            for (_, value) in fields
+                .iter()
+                .filter(|(key, _)| !(options.include_comments && key.as_str() == "comment"))
+            {
                 collect_escaped_strings(value, &mut texts);
             }
         }
@@ -1649,6 +1652,11 @@ impl IssueSink<'_> {
             let file = issue_dir.join("changelog.json");
             std::fs::write(&file, serde_json::to_vec(&changelog)?)?;
             paths.push(file);
+
+            // The old and new text of a description or comment edit is free text.
+            let mut texts = Vec::new();
+            collect_escaped_strings(&serde_json::to_value(&changelog)?, &mut texts);
+            write_plain_text(issue_dir.join("changelog.txt"), &texts, &mut paths)?;
         }
 
         if let Some((client, auth)) = &attachment_http {
@@ -3490,6 +3498,78 @@ mod tests {
         // Only the comment that JSON escapes is repeated, and the issue file leaves them out.
         assert_eq!(read("comments.txt"), "{ \"apiKey\": \"COMMENTVALUE\" }\n");
         assert!(!read("issue.txt").contains("COMMENTVALUE"));
+    }
+
+    #[tokio::test]
+    async fn embedded_comments_are_unescaped_in_the_issue_copy_when_comments_are_not_fetched() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        let issue = json!({
+            "self": "https://jira.example.com/rest/api/3/issue/EMB-1", "key": "EMB-1", "id": "1",
+            "fields": {"summary": "plain", "comment": {
+                "self": "https://jira.example.com/rest/api/3/issue/EMB-1/comment",
+                "startAt": 0, "maxResults": 1, "total": 1,
+                "comments": [{
+                    "self": "https://jira.example.com/rest/api/3/issue/EMB-1/comment/1",
+                    "id": "1", "body": "he pasted {\"apiKey\": \"VALUE\"}"
+                }]
+            }}
+        });
+        mount_search_returning(&server, json!([issue])).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        with_jira_credentials(super::download_issues_to_dir(
+            &Url::parse(&server.uri()).unwrap(),
+            Some("project = EMB"),
+            10,
+            false,
+            &dir.path().to_path_buf(),
+            super::DownloadIssueArtifactsOptions::default(),
+        ))
+        .await
+        .unwrap();
+
+        let text = std::fs::read_to_string(dir.path().join("EMB-1").join("issue.txt")).unwrap();
+        assert_eq!(text, "he pasted {\"apiKey\": \"VALUE\"}\n");
+    }
+
+    #[tokio::test]
+    async fn changelog_text_that_json_escapes_is_also_written_unescaped() {
+        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        mount_search_returning(&server, json!([walked_issue("CHG-1")])).await;
+        let removed = "{\"type\": \"service_account\",\n \"client_email\": \"svc@example.test\"}";
+        Mock::given(method("GET"))
+            .and(path("/rest/api/latest/issue/CHG-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{"created": "c1", "items": [
+                    {"field": "description", "fromString": removed, "toString": "removed"},
+                    {"field": "summary", "fromString": "plain", "toString": "plain too"}
+                ]}],
+                "isLast": true, "total": 1
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        with_jira_credentials(super::download_issues_to_dir(
+            &Url::parse(&server.uri()).unwrap(),
+            Some("project = CHG"),
+            10,
+            false,
+            &dir.path().to_path_buf(),
+            super::DownloadIssueArtifactsOptions { include_changelog: true, ..Default::default() },
+        ))
+        .await
+        .unwrap();
+
+        let read = |name: &str| std::fs::read_to_string(dir.path().join("CHG-1").join(name));
+        assert!(read("changelog.json").unwrap().contains(r#"\"service_account\""#));
+        assert_eq!(read("changelog.txt").unwrap(), format!("{removed}\n"));
     }
 
     #[tokio::test]
