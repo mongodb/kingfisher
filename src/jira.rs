@@ -558,14 +558,22 @@ fn jira_api_url(jira_url: &Url, endpoint: &str) -> Result<Url> {
     Url::parse(&format!("{api}/{endpoint}")).context("Invalid Jira API URL")
 }
 
-/// Sends a GET with the bounded 429 retry and returns whatever status the server answers.
+/// Sends a GET with a bounded retry of rate limits (429), gateway errors (502 to 504) and
+/// dropped connections, and returns whatever status the server finally answers.
 async fn jira_send(client: &Client, auth: &JiraAuth, url: Url) -> Result<reqwest::Response> {
     for attempt in 0..=3 {
-        let response = auth
-            .apply(client.get(url.clone()))
-            .send()
-            .await
-            .context("Cannot reach Jira API; check --url and network connectivity")?;
+        let response = match auth.apply(client.get(url.clone())).send().await {
+            Ok(response) => response,
+            Err(error) if attempt < 3 && crate::util::is_transient_reqwest_error(&error) => {
+                tracing::debug!("Retrying a Jira request after: {}", error.without_url());
+                tokio::time::sleep(crate::util::retry_delay(attempt)).await;
+                continue;
+            }
+            Err(error) => {
+                return Err(error)
+                    .context("Cannot reach Jira API; check --url and network connectivity");
+            }
+        };
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 3 {
             let delay = response
                 .headers()
@@ -575,6 +583,10 @@ async fn jira_send(client: &Client, auth: &JiraAuth, url: Url) -> Result<reqwest
                 .map(|secs| Duration::from_secs(secs.min(30)))
                 .unwrap_or_else(|| Duration::from_millis(250 * (1 << attempt)));
             tokio::time::sleep(delay).await;
+            continue;
+        }
+        if matches!(response.status().as_u16(), 502..=504) && attempt < 3 {
+            tokio::time::sleep(crate::util::retry_delay(attempt)).await;
             continue;
         }
         return Ok(response);
@@ -1374,6 +1386,28 @@ async fn download_attachment(
     Ok(true)
 }
 
+/// Retries a download cut short by a dropped connection, which large files often suffer.
+async fn download_attachment_with_retry(
+    client: &Client,
+    auth: &JiraAuth,
+    url: &Url,
+    dest: &Path,
+    limit: Option<u64>,
+) -> Result<bool> {
+    let mut attempt = 0;
+    loop {
+        match download_attachment(client, auth, url.clone(), dest, limit).await {
+            Err(error) if attempt < 2 && crate::util::is_transient_transport_error(&error) => {
+                tracing::debug!("Retrying a Jira attachment download after: {error:#}");
+                let _ = tokio::fs::remove_file(dest).await;
+                tokio::time::sleep(crate::util::retry_delay(attempt)).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Downloads the files attached to an issue into `<issue dir>/attachments`.
 async fn download_issue_attachments(
     client: &Client,
@@ -1429,7 +1463,8 @@ async fn download_issue_attachments(
         };
         tokio::fs::create_dir_all(&dir).await?;
         let dest = dir.join(attachment_file_name(&id, &attachment.filename));
-        let complete = match download_attachment(client, auth, url, &dest, limit).await {
+        let complete = match download_attachment_with_retry(client, auth, &url, &dest, limit).await
+        {
             Ok(complete) => complete,
             Err(error) => {
                 // One unreadable attachment, such as a restricted one, must not end the scan.
@@ -2296,6 +2331,96 @@ mod tests {
         ))
         .await;
         assert!(result.unwrap_err().to_string().contains("after 3 retries"));
+    }
+
+    #[tokio::test]
+    async fn a_gateway_error_is_retried() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"ok": 1})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = super::build_http_client(false).unwrap();
+        let url = url::Url::parse(&format!("{}/x", server.uri())).unwrap();
+
+        let response = super::jira_get(&client, &super::JiraAuth::Anonymous, url).await.unwrap();
+
+        assert_eq!(response.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_is_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await else {
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // The first connection is dropped, as a reset by a busy server would be.
+            drop(listener.accept().await.unwrap());
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let client = super::build_http_client(false).unwrap();
+        let url = url::Url::parse(&format!("http://{address}/x")).unwrap();
+
+        let response = super::jira_get(&client, &super::JiraAuth::Anonymous, url).await.unwrap();
+
+        assert_eq!(response.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn an_attachment_cut_short_is_downloaded_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await else {
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // The first answer promises ten bytes and closes after four.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nabcd").await.unwrap();
+            drop(stream);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut request).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n0123456789",
+                )
+                .await
+                .unwrap();
+        });
+        let client = super::build_download_client(false).unwrap();
+        let url = url::Url::parse(&format!("http://{address}/file")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("file");
+
+        let complete = super::download_attachment_with_retry(
+            &client,
+            &super::JiraAuth::Anonymous,
+            &url,
+            &dest,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(complete);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
     }
     use super::{
         JIRA_CHANGELOG_PAGE_SIZE, JIRA_COMMENTS_PAGE_SIZE, JiraAuth, extract_adf_text,

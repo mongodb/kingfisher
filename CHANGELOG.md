@@ -59,6 +59,10 @@ All notable changes to this project will be documented in this file.
   `--file-extension env` and `--skip-file-extension` see it.
 - Decoding the character references of a Confluence page no longer rescans the rest of the text
   for each `&`, which made a long run of ampersands take quadratic time.
+- Jira and Confluence requests are retried (up to three times, after 1, 2 and 4 seconds) after a
+  dropped connection, a timeout or a gateway error (502 to 504), and an attachment download cut
+  short is retried twice, so one connection reset no longer ends a scan of thousands of issues
+  or skips a large attachment.
 - Attachment file names are shortened by bytes rather than characters, so a long name of
   multi-byte characters no longer fails to create its file.
 - `--status current` combined with other statuses now counts its pages against `--max-results`

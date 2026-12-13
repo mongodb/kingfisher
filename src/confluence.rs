@@ -342,11 +342,23 @@ async fn send_with_retry(
             Some(auth) => auth.apply(request),
             None => request,
         };
-        let response = request
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)
-            .context("Failed to send Confluence request")?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) if attempt < 3 && crate::util::is_transient_reqwest_error(&error) => {
+                tracing::debug!("Retrying a Confluence request after: {}", error.without_url());
+                tokio::time::sleep(crate::util::retry_delay(attempt)).await;
+                attempt += 1;
+                continue;
+            }
+            Err(error) => {
+                return Err(error.without_url()).context("Failed to send Confluence request");
+            }
+        };
+        if matches!(response.status().as_u16(), 502..=504) && attempt < 3 {
+            tokio::time::sleep(crate::util::retry_delay(attempt)).await;
+            attempt += 1;
+            continue;
+        }
         if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || attempt == 3 {
             return Ok(response);
         }
@@ -1154,6 +1166,28 @@ async fn download_attachment(
     Ok(true)
 }
 
+/// Retries a download cut short by a dropped connection, which large files often suffer.
+async fn download_attachment_with_retry(
+    client: &Client,
+    auth: &ConfluenceAuth,
+    url: &Url,
+    dest: &Path,
+    limit: Option<u64>,
+) -> Result<bool> {
+    let mut attempt = 0;
+    loop {
+        match download_attachment(client, auth, url.clone(), dest, limit).await {
+            Err(error) if attempt < 2 && crate::util::is_transient_transport_error(&error) => {
+                tracing::debug!("Retrying a Confluence attachment download after: {error:#}");
+                let _ = tokio::fs::remove_file(dest).await;
+                tokio::time::sleep(crate::util::retry_delay(attempt)).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Sizes in warnings, in the unit people compare against `--max-file-size`.
 fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
@@ -1183,7 +1217,8 @@ async fn download_attachments(
                 return anyhow::Ok(None);
             }
             let dest = output_dir.join(attachment_file_name(index, &id, &title));
-            let saved = match download_attachment(client, auth, url, &dest, limit).await {
+            let saved = match download_attachment_with_retry(client, auth, &url, &dest, limit).await
+            {
                 Ok(saved) => saved,
                 Err(error) => {
                     // One unreadable attachment, such as a restricted or removed one, must not
@@ -3509,6 +3544,51 @@ mod tests {
             .unwrap();
         assert!(link.ends_with("/pages/1"), "{link}");
         assert!(file_named(&paths, "-att2.upload-comment.txt").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_gateway_error_or_dropped_connection_is_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = super::build_client(false).unwrap();
+
+        let response = super::send_with_retry(
+            &client,
+            None,
+            Url::parse(&format!("{}/x", server.uri())).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 200);
+
+        let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await else {
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            drop(listener.accept().await.unwrap());
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let url = Url::parse(&format!("http://{address}/x")).unwrap();
+        let response = super::send_with_retry(&client, None, url).await.unwrap();
+        assert_eq!(response.status(), 200);
     }
 
     #[test]

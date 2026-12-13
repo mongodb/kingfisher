@@ -318,6 +318,27 @@ pub fn json_escapes(text: &str) -> bool {
     text.chars().any(|c| c == '"' || c == '\\' || c.is_control())
 }
 
+/// A dropped connection, a timeout or a body cut short: another attempt may succeed.
+pub fn is_transient_reqwest_error(error: &reqwest::Error) -> bool {
+    error.is_connect()
+        || error.is_timeout()
+        || error.is_request()
+        || error.is_body()
+        || error.is_decode()
+}
+
+/// Like [`is_transient_reqwest_error`], for an error that wraps one.
+pub fn is_transient_transport_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(is_transient_reqwest_error))
+}
+
+/// How long to wait before retry number `attempt` (counted from 0): 1, 2, 4 seconds.
+pub fn retry_delay(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(1 << attempt.min(4))
+}
+
 /// Heuristic check whether a path points to test files or directories.
 ///
 /// Looks for common substrings like "test", "tests", "spec", "fixture", or
