@@ -80,6 +80,17 @@ impl PathSelection {
             && self.exclude_extensions.is_empty()
     }
 
+    /// Whether the file's own extension is on the skip list, so a downloader can leave it
+    /// unfetched. Only the skip list counts: what to scan inside an archive is decided later.
+    pub fn skips_file_name(&self, name: &str) -> bool {
+        let leaf = name.rsplit('/').next().unwrap_or(name);
+        leaf.rsplit_once('.').is_some_and(|(_, actual)| {
+            self.exclude_extensions
+                .iter()
+                .any(|ext| actual.eq_ignore_ascii_case(ext.trim_start_matches('.')))
+        })
+    }
+
     pub fn check(&self) -> Result<()> {
         ensure!(
             self.include_prefixes
@@ -124,6 +135,25 @@ mod tests {
             assert!(selection.check().is_err());
         }
         assert!(PathSelection::default().check().is_ok());
+    }
+
+    #[test]
+    fn only_the_skip_list_decides_whether_a_file_name_is_left_unfetched() {
+        let selection = PathSelection {
+            exclude_extensions: vec!["mp4".into(), ".MOV".into()],
+            include_extensions: vec!["env".into()],
+            include_prefixes: vec!["configs/".into()],
+            ..Default::default()
+        };
+
+        assert!(selection.skips_file_name("VID_20261117.mp4"));
+        assert!(selection.skips_file_name("clip.mov"));
+        assert!(selection.skips_file_name("dir/clip.Mp4"));
+        // Names the skip list does not mention are fetched, whatever else is selected.
+        assert!(!selection.skips_file_name("sdcard.zip"));
+        assert!(!selection.skips_file_name("mp4"));
+        assert!(!selection.skips_file_name("archive.mp4.txt"));
+        assert!(!PathSelection::default().skips_file_name("clip.mp4"));
     }
 
     #[test]

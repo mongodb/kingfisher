@@ -12,7 +12,7 @@ pub fn is_compressed_file(path: &Path) -> bool {
     // without allocating in the common ASCII case.
     let folded = (!ext.is_ascii()).then(|| ext.to_lowercase());
     let ext = folded.as_deref().unwrap_or(ext);
-    ["gz", "gzip", "tgz", "bz2", "bzip2", "xz", "tar", "zlib", "asar", "hwp", "egg"]
+    ["gz", "gzip", "tgz", "bz2", "bzip2", "xz", "tar", "zlib", "asar", "hwp", "msg", "egg"]
         .into_iter()
         .chain(ZIP_BASED_FORMATS.iter().copied())
         .any(|supported| ext.eq_ignore_ascii_case(supported))

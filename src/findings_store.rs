@@ -81,6 +81,8 @@ pub struct FindingsStore {
     slack_links: FxHashMap<PathBuf, String>,
     teams_links: FxHashMap<PathBuf, String>,
     confluence_links: FxHashMap<PathBuf, String>,
+    // Where the Jira site is opened in a browser, when it differs from the API address.
+    jira_site_url: Option<String>,
     postman_links: FxHashMap<PathBuf, String>,
     s3_buckets: FxHashMap<PathBuf, String>,
     repo_links: FxHashMap<PathBuf, String>,
@@ -107,6 +109,7 @@ impl FindingsStore {
             slack_links: FxHashMap::default(),
             teams_links: FxHashMap::default(),
             confluence_links: FxHashMap::default(),
+            jira_site_url: None,
             postman_links: FxHashMap::default(),
             s3_buckets: FxHashMap::default(),
             repo_links: FxHashMap::default(),
@@ -463,6 +466,14 @@ impl FindingsStore {
         &self.confluence_links
     }
 
+    pub fn set_jira_site_url(&mut self, url: String) {
+        self.jira_site_url = Some(url);
+    }
+
+    pub fn jira_site_url(&self) -> Option<&str> {
+        self.jira_site_url.as_deref()
+    }
+
     pub fn register_postman_resource(&mut self, path: PathBuf, link: String) {
         self.postman_links.insert(path, link);
     }
@@ -551,6 +562,10 @@ impl FindingsStore {
 
         for (dir, link) in other.confluence_links() {
             self.confluence_links.entry(dir.clone()).or_insert_with(|| link.clone());
+        }
+
+        if self.jira_site_url.is_none() {
+            self.jira_site_url = other.jira_site_url().map(str::to_owned);
         }
 
         for (dir, link) in other.postman_links() {

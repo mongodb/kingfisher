@@ -967,17 +967,50 @@ impl ScanCommandArgs {
                 }
                 ScanInputCommand::Jira(args) => {
                     scan_args.input_specifier_args.jira_url = Some(args.url);
-                    scan_args.input_specifier_args.jql =
-                        Some(crate::jira::excluding_projects(&args.jql, &args.exclude_projects)?);
+                    scan_args.input_specifier_args.jql = match &args.jql {
+                        Some(jql) => {
+                            Some(crate::jira::excluding_projects(jql, &args.exclude_projects)?)
+                        }
+                        None => None,
+                    };
+                    scan_args.input_specifier_args.jira_walk_projects = args
+                        .walk_projects
+                        .into_iter()
+                        .filter(|project| {
+                            !args
+                                .exclude_projects
+                                .iter()
+                                .any(|skipped| skipped.eq_ignore_ascii_case(project))
+                        })
+                        .collect();
+                    if args.jql.is_none()
+                        && scan_args.input_specifier_args.jira_walk_projects.is_empty()
+                    {
+                        anyhow::bail!("every --walk-project is also listed in --skip-project");
+                    }
+                    scan_args.input_specifier_args.jira_max_issue_number = args.max_issue_number;
                     scan_args.input_specifier_args.max_results =
                         if args.all { UNLIMITED_RESULTS } else { args.max_results };
                     scan_args.input_specifier_args.jira_include_comments = args.include_comments;
                     scan_args.input_specifier_args.jira_include_changelog = args.include_changelog;
+                    scan_args.input_specifier_args.jira_include_attachments =
+                        args.include_attachments;
+                    scan_args.input_specifier_args.jira_include_project_properties =
+                        args.include_project_properties;
                     None
                 }
                 ScanInputCommand::Confluence(args) => {
                     scan_args.input_specifier_args.confluence_url = Some(args.url);
-                    scan_args.input_specifier_args.cql = Some(args.cql);
+                    scan_args.input_specifier_args.cql = args.cql;
+                    scan_args.input_specifier_args.confluence_options =
+                        crate::confluence::ConfluenceFetchOptions {
+                            include_versions: args.include_versions,
+                            statuses: args.status,
+                            spaces: args.spaces,
+                            include_attachments: args.include_attachments,
+                            include_databases: args.include_databases,
+                            ..Default::default()
+                        };
                     scan_args.input_specifier_args.max_results =
                         if args.all { UNLIMITED_RESULTS } else { args.max_results };
                     None
@@ -1475,8 +1508,19 @@ pub struct JiraScanArgs {
     pub url: Url,
 
     /// JQL query to select Jira issues
-    #[arg(long, alias = "jql")]
-    pub jql: String,
+    #[arg(long, alias = "jql", required_unless_present = "walk_projects")]
+    pub jql: Option<String>,
+
+    /// Read every issue of this project by key (KEY-1, KEY-2, ...) instead of searching
+    /// (repeatable). For archived projects, whose issues a JQL search no longer returns; keys
+    /// that do not exist are skipped.
+    #[arg(long = "walk-project", value_name = "KEY")]
+    pub walk_projects: Vec<String>,
+
+    /// Last issue number to read for --walk-project; without it the walk ends after 300
+    /// missing keys in a row
+    #[arg(long = "max-issue-number", requires = "walk_projects")]
+    pub max_issue_number: Option<u64>,
 
     /// Project key to exclude, regardless of case (repeatable)
     #[arg(long = "skip-project")]
@@ -1497,6 +1541,15 @@ pub struct JiraScanArgs {
     /// Include Jira issue changelog entries in the scan
     #[arg(long = "include-changelog", default_value_t = false)]
     pub include_changelog: bool,
+
+    /// Download the files attached to each issue and scan their content, up to --max-file-size
+    #[arg(long = "include-attachments", default_value_t = false)]
+    pub include_attachments: bool,
+
+    /// Also scan the properties apps store on each project of the matching issues, which can hold
+    /// their configuration and credentials (one request per project and property)
+    #[arg(long = "include-project-properties", default_value_t = false)]
+    pub include_project_properties: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -1505,9 +1558,9 @@ pub struct ConfluenceScanArgs {
     #[arg(long = "url", alias = "confluence-url", value_hint = ValueHint::Url)]
     pub url: Url,
 
-    /// CQL query to select Confluence content
-    #[arg(long, alias = "cql")]
-    pub cql: String,
+    /// CQL query to select Confluence content (current pages only; see --status)
+    #[arg(long, alias = "cql", required_unless_present = "status")]
+    pub cql: Option<String>,
 
     /// Maximum number of results to fetch
     #[arg(long = "max-results", default_value_t = 100)]
@@ -1516,6 +1569,33 @@ pub struct ConfluenceScanArgs {
     /// Fetch every page matching the CQL query, ignoring `--max-results`
     #[arg(long = "all", conflicts_with = "max_results")]
     pub all: bool,
+
+    /// Also scan the earlier versions of each page, which can hold secrets removed later
+    /// (Confluence Cloud)
+    #[arg(long = "include-versions", default_value_t = false)]
+    pub include_versions: bool,
+
+    /// Also scan pages and blog posts in this state (repeatable): archived, trashed and draft
+    /// content, which a CQL query never returns, or `current` to list current pages through the
+    /// pages API (with their attachments when --include-attachments is set) for spaces the
+    /// search returns nothing for. They are listed rather than searched; the limit applies to
+    /// this list separately.
+    #[arg(long = "status", value_enum)]
+    pub status: Vec<crate::confluence::ConfluenceContentStatus>,
+
+    /// Restrict --status to this space key (repeatable); every space when omitted
+    #[arg(long = "space", requires = "status")]
+    pub spaces: Vec<String>,
+
+    /// Download the file of each attachment the query returns (for example `type = attachment`)
+    /// and scan its content, up to --max-file-size
+    #[arg(long = "include-attachments", default_value_t = false)]
+    pub include_attachments: bool,
+
+    /// Export and scan the rows of each database the query returns (`type = database`); uses an
+    /// experimental Confluence Cloud API
+    #[arg(long = "include-databases", default_value_t = false)]
+    pub include_databases: bool,
 }
 
 #[derive(Args, Debug, Clone)]

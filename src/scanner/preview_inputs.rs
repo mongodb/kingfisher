@@ -148,12 +148,42 @@ fn write_artifact_sources(out: &mut impl Write, args: &ScanArgs) -> io::Result<(
         write_search(out, "Teams", &input.teams_api_url, "Search query", max_results)?;
     }
     if let Some(url) = &input.jira_url {
-        write_search(out, "Jira", url, "JQL", max_results)?;
+        if input.jql.is_some() {
+            write_search(out, "Jira", url, "JQL", max_results)?;
+        } else {
+            writeln!(out, "  Jira")?;
+            write_field(out, "API URL", safe_url(url))?;
+            write_result_limit(out, max_results)?;
+        }
+        if !input.jira_walk_projects.is_empty() {
+            write_field(out, "Read by key", input.jira_walk_projects.join(", "))?;
+            match input.jira_max_issue_number {
+                Some(max) => write_field(out, "Last issue number", max)?,
+                None => write_field(out, "Last issue number", "until 300 missing keys in a row")?,
+            }
+        }
         write_field(out, "Include comments", yes_no(input.jira_include_comments))?;
         write_field(out, "Include changelog", yes_no(input.jira_include_changelog))?;
+        write_field(out, "Include attachments", yes_no(input.jira_include_attachments))?;
+        write_field(
+            out,
+            "Include project properties",
+            yes_no(input.jira_include_project_properties),
+        )?;
     }
     if let Some(url) = &input.confluence_url {
         write_search(out, "Confluence", url, "CQL", max_results)?;
+        write_field(out, "Include versions", yes_no(input.confluence_options.include_versions))?;
+        let options = &input.confluence_options;
+        write_field(out, "Include attachments", yes_no(options.include_attachments))?;
+        write_field(out, "Include databases", yes_no(options.include_databases))?;
+        if !options.statuses.is_empty() {
+            let statuses: Vec<_> = options.statuses.iter().map(|s| s.as_param()).collect();
+            write_field(out, "Include statuses", statuses.join(", "))?;
+            if !options.spaces.is_empty() {
+                write_field(out, "Status spaces", options.spaces.join(", "))?;
+            }
+        }
     }
     if write_selectors(
         out,
