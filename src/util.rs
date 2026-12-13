@@ -302,6 +302,22 @@ pub fn shorten_file_name(name: &str, max_bytes: usize) -> String {
     format!("{}_{}", &name[..head_end], &name[tail_start..])
 }
 
+/// Trims the edges of a downloaded file name: spaces and trailing dots, which Windows drops, and
+/// leading dots, except the single one of a dotfile such as `.env` that extension filters need.
+pub fn trim_file_name_edges(name: &str) -> &str {
+    let name = name.trim_start_matches(' ');
+    let name = match name.strip_prefix('.') {
+        Some(rest) if !rest.starts_with('.') => name,
+        _ => name.trim_start_matches('.'),
+    };
+    name.trim_end_matches([' ', '.'])
+}
+
+/// True when JSON would escape part of `text`: quotes, backslashes and line breaks.
+pub fn json_escapes(text: &str) -> bool {
+    text.chars().any(|c| c == '"' || c == '\\' || c.is_control())
+}
+
 /// Heuristic check whether a path points to test files or directories.
 ///
 /// Looks for common substrings like "test", "tests", "spec", "fixture", or

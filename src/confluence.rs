@@ -508,8 +508,9 @@ fn comment_collection(extensions: Option<&ConfluenceExtensions>) -> Option<&'sta
 }
 
 /// Earlier versions of a page, blog post or comment with their bodies, through the Cloud v2 API.
-/// `collection` is `pages`, `blogposts`, `footer-comments` or `inline-comments`. The current
-/// version (the highest number) is left out because the search already returned it.
+/// `collection` is `pages`, `blogposts`, `footer-comments` or `inline-comments`. The body of the
+/// current version (the highest number) is left out because the search already returned it, but
+/// its edit note is kept, as the search result carries no note.
 async fn fetch_page_versions(
     client: &Client,
     auth: &ConfluenceAuth,
@@ -554,20 +555,24 @@ async fn fetch_page_versions(
     let current = entries.iter().map(|entry| entry.number).max();
     Ok(entries
         .into_iter()
-        .filter(|entry| Some(entry.number) != current)
-        .map(|entry| {
+        .filter_map(|entry| {
+            let is_current = Some(entry.number) == current;
+            let message = entry.message.filter(|message| !message.trim().is_empty());
+            if is_current && message.is_none() {
+                return None;
+            }
             let (title, body) = match entry.page.or(entry.comment) {
                 Some(page) => (page.title.unwrap_or_default(), page.body),
                 None => (String::new(), None),
             };
-            ConfluencePageVersion {
+            Some(ConfluencePageVersion {
                 id: page_id.to_owned(),
                 title,
-                message: entry.message.filter(|message| !message.trim().is_empty()),
+                message,
                 version: entry.number,
                 created_at: entry.created_at,
-                body,
-            }
+                body: if is_current { None } else { body },
+            })
         })
         .collect())
 }
@@ -952,9 +957,12 @@ fn push_decoded(out: &mut String, text: &str) {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let decoded = rest[1..]
-            .find(';')
-            .filter(|&semi| semi <= 8)
+        // Only the first nine bytes can hold an entity name and its `;`, so a long run of bare
+        // ampersands is not rescanned to the end of the text each time.
+        let decoded = rest.as_bytes()[1..]
+            .iter()
+            .take(9)
+            .position(|&byte| byte == b';')
             .and_then(|semi| decode_entity(&rest[1..=semi]).map(|ch| (ch, semi + 2)));
         match decoded {
             Some((ch, len)) => {
@@ -1015,6 +1023,21 @@ async fn write_text_copy(
     Ok(Some(file))
 }
 
+/// Writes free text such as an upload comment or an edit note, as typed, next to its JSON export
+/// when JSON would escape it, so a pasted `"key": "value"` document still matches its rule.
+async fn write_unescaped_note(
+    json_file: &Path,
+    kind: &str,
+    note: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    let Some(note) = note.filter(|note| crate::util::json_escapes(note)) else {
+        return Ok(None);
+    };
+    let file = json_file.with_extension(format!("{kind}.txt"));
+    tokio::fs::write(&file, note).await?;
+    Ok(Some(file))
+}
+
 fn sanitize_filename_component(value: &str) -> String {
     let sanitized: String = value
         .chars()
@@ -1025,7 +1048,7 @@ fn sanitize_filename_component(value: &str) -> String {
         })
         .collect();
 
-    let trimmed = sanitized.trim_matches([' ', '.']);
+    let trimmed = crate::util::trim_file_name_edges(&sanitized);
     if trimmed.is_empty() { "page".to_string() } else { trimmed.to_string() }
 }
 
@@ -1380,9 +1403,18 @@ pub async fn download_pages_to_dir(
             });
         }
         let text_file = write_text_copy(&file, page.body.as_ref()).await?;
+        let comment_file = write_unescaped_note(
+            &file,
+            "upload-comment",
+            page.extensions.as_ref().and_then(|ext| ext.comment.as_deref()),
+        )
+        .await?;
         paths.push((file, link.clone()));
         if let Some(text_file) = text_file {
             paths.push((text_file, link.clone()));
+        }
+        if let Some(comment_file) = comment_file {
+            paths.push((comment_file, link.clone()));
         }
         if options.include_versions {
             let (collection, comment_link) = match page.content_type.as_deref() {
@@ -1437,9 +1469,14 @@ pub async fn download_pages_to_dir(
                         )
                     });
                     let text_file = write_text_copy(&file, version.body.as_ref()).await?;
+                    let message_file =
+                        write_unescaped_note(&file, "message", version.message.as_deref()).await?;
                     paths.push((file, link.clone()));
                     if let Some(text_file) = text_file {
-                        paths.push((text_file, link));
+                        paths.push((text_file, link.clone()));
+                    }
+                    if let Some(message_file) = message_file {
+                        paths.push((message_file, link));
                     }
                 }
             }
@@ -3359,6 +3396,143 @@ mod tests {
         assert!(second.contains("rotated the key"));
         let first = std::fs::read_to_string(&paths[3].0).unwrap();
         assert!(!first.contains("message"));
+    }
+
+    fn file_named(paths: &[(std::path::PathBuf, String)], suffix: &str) -> Option<String> {
+        paths
+            .iter()
+            .find(|(file, _)| file.to_string_lossy().ends_with(suffix))
+            .map(|(file, _)| std::fs::read_to_string(file).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_note_of_the_latest_version_is_scanned_without_repeating_its_body() {
+        let server = MockServer::start().await;
+        mount_search(&server, "").await;
+        let mut latest = version(3, "body of the current version");
+        latest["message"] = json!("latest edit note");
+        Mock::given(method("GET"))
+            .and(path("/api/v2/pages/42/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [latest, version(2, "earlier body")],
+                "_links": {}
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_versions(&server.uri(), dir.path(), true).await.unwrap();
+
+        let note = file_named(&paths, ".v3.json").expect("the latest version is exported");
+        assert!(note.contains("latest edit note"));
+        assert!(!note.contains("body of the current version"));
+        assert!(file_named(&paths, ".v2.json").unwrap().contains("earlier body"));
+    }
+
+    #[tokio::test]
+    async fn the_note_of_a_page_with_one_version_is_scanned() {
+        let server = MockServer::start().await;
+        mount_search(&server, "").await;
+        let mut only = version(1, "the body");
+        only["message"] = json!("only edit note");
+        Mock::given(method("GET"))
+            .and(path("/api/v2/pages/42/versions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"results": [only], "_links": {}})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_versions(&server.uri(), dir.path(), true).await.unwrap();
+
+        assert!(file_named(&paths, ".v1.json").unwrap().contains("only edit note"));
+    }
+
+    #[tokio::test]
+    async fn version_notes_are_also_exported_unescaped() {
+        let server = MockServer::start().await;
+        mount_search(&server, "").await;
+        let note = r#"{"type": "service_account", "client_email": "svc@example.test"}"#;
+        let mut noted = version(2, "earlier");
+        noted["message"] = json!(note);
+        let mut plain = version(1, "first");
+        plain["message"] = json!("nothing to escape");
+        Mock::given(method("GET"))
+            .and(path("/api/v2/pages/42/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [version(3, "current"), noted, plain],
+                "_links": {}
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_versions(&server.uri(), dir.path(), true).await.unwrap();
+
+        assert!(file_named(&paths, ".v2.json").unwrap().contains(r#"\"service_account\""#));
+        assert_eq!(file_named(&paths, ".v2.message.txt").as_deref(), Some(note));
+        let (_, link) =
+            paths.iter().find(|(f, _)| f.to_string_lossy().ends_with(".v2.message.txt")).unwrap();
+        assert!(link.ends_with("pageVersion=2"), "{link}");
+        assert!(file_named(&paths, ".v1.message.txt").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_upload_comment_that_json_escapes_is_also_exported_unescaped() {
+        let server = MockServer::start().await;
+        let note = r#"{"type": "service_account", "client_email": "svc@example.test"}"#;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [
+                    {"id": "att1", "type": "attachment", "title": "a.txt",
+                     "extensions": {"fileSize": 3, "comment": note},
+                     "_links": {"webui": "/pages/1"}},
+                    {"id": "att2", "type": "attachment", "title": "b.txt",
+                     "extensions": {"fileSize": 3, "comment": "plain note"},
+                     "_links": {"webui": "/pages/2"}}
+                ],
+                "_links": {}
+            })))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths =
+            download_attachments_with(&server.uri(), dir.path(), false, None).await.unwrap();
+
+        assert_eq!(file_named(&paths, "-att1.upload-comment.txt").as_deref(), Some(note));
+        let (_, link) = paths
+            .iter()
+            .find(|(f, _)| f.to_string_lossy().ends_with("-att1.upload-comment.txt"))
+            .unwrap();
+        assert!(link.ends_with("/pages/1"), "{link}");
+        assert!(file_named(&paths, "-att2.upload-comment.txt").is_none());
+    }
+
+    #[test]
+    fn attachment_names_keep_the_leading_dot_of_a_dotfile() {
+        assert_eq!(super::attachment_file_name(0, "att9", ".env"), "0-att9-.env");
+        assert_eq!(super::attachment_file_name(0, "att9", "..env"), "0-att9-env");
+        assert_eq!(super::attachment_file_name(0, "att9", "name. "), "0-att9-name");
+        let selection = crate::path_selection::PathSelection {
+            include_extensions: vec!["env".into()],
+            ..Default::default()
+        };
+        assert!(selection.matches(&super::attachment_file_name(0, "att9", ".env")));
+    }
+
+    #[test]
+    fn many_ampersands_without_a_semicolon_are_converted_in_linear_time() {
+        let text = "&".repeat(1 << 20);
+        let started = std::time::Instant::now();
+
+        let mut out = String::new();
+        super::push_decoded(&mut out, &text);
+
+        assert_eq!(out, text);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]

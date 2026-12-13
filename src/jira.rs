@@ -770,15 +770,12 @@ impl JiraAuth {
     }
 }
 
-/// True when JSON would escape part of `text`: quotes, backslashes and line breaks.
-fn json_escapes(text: &str) -> bool {
-    text.chars().any(|c| c == '"' || c == '\\' || c.is_control())
-}
-
 /// Collects the strings under `value` that JSON would escape.
 fn collect_escaped_strings(value: &serde_json::Value, out: &mut Vec<String>) {
     match value {
-        serde_json::Value::String(text) if json_escapes(text) => out.push(text.clone()),
+        serde_json::Value::String(text) if crate::util::json_escapes(text) => {
+            out.push(text.clone());
+        }
         serde_json::Value::Object(map) => {
             map.values().for_each(|child| collect_escaped_strings(child, out));
         }
@@ -1328,7 +1325,7 @@ fn attachment_file_name(id: &str, filename: &str) -> String {
             c => c,
         })
         .collect();
-    let cleaned = cleaned.trim_matches([' ', '.']);
+    let cleaned = crate::util::trim_file_name_edges(&cleaned);
     let name = if cleaned.is_empty() {
         "attachment".to_string()
     } else {
@@ -1528,7 +1525,18 @@ pub async fn download_issues_to_dir(
                 let bytes = serde_json::to_vec(&properties)?;
                 // A key the file system cannot name (such as CON on Windows) must not end the scan.
                 match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, bytes)) {
-                    Ok(()) => paths.push(file),
+                    Ok(()) => {
+                        paths.push(file);
+                        let mut texts = Vec::new();
+                        collect_escaped_strings(&serde_json::to_value(&properties)?, &mut texts);
+                        let text_file = dir.join("project-properties.txt");
+                        if let Err(error) = write_plain_text(text_file, &texts, &mut paths) {
+                            tracing::warn!(
+                                "Skipping the plain-text properties of Jira project {project}: \
+                                 {error:#}"
+                            );
+                        }
+                    }
                     Err(error) => tracing::warn!(
                         "Skipping the properties of Jira project {project}: cannot write {}: \
                          {error}",
@@ -4066,6 +4074,57 @@ mod tests {
         for key in ["TEST", "MY_PROJECT", "AB1", "TEST-1"] {
             assert!(super::is_path_safe_key(key), "{key:?}");
         }
+    }
+
+    #[test]
+    fn attachment_names_keep_the_leading_dot_of_a_dotfile() {
+        assert_eq!(super::attachment_file_name("12", ".env"), "12-.env");
+        assert_eq!(super::attachment_file_name("12", "..env"), "12-env");
+        assert_eq!(super::attachment_file_name("12", "name. "), "12-name");
+        let selection = crate::path_selection::PathSelection {
+            include_extensions: vec!["env".into()],
+            ..Default::default()
+        };
+        assert!(selection.matches(&super::attachment_file_name("12", ".env")));
+    }
+
+    #[tokio::test]
+    async fn a_project_property_that_json_escapes_is_also_exported_unescaped() {
+        let server = MockServer::start().await;
+        mount_issue_with_attachments(&server, json!([])).await;
+        Mock::given(method("GET"))
+            .and(path(PROJECT_PROPERTIES))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "keys": [{"key": "app.gcp"}, {"key": "app.plain"}]
+            })))
+            .mount(&server)
+            .await;
+        let document = r#"{"type": "service_account", "client_email": "svc@example.test"}"#;
+        Mock::given(method("GET"))
+            .and(path(format!("{PROJECT_PROPERTIES}/app.gcp")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"key": "app.gcp", "value": document})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{PROJECT_PROPERTIES}/app.plain")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"key": "app.plain", "value": "nothing to escape"})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let paths = download_with_project_properties(&server, dir.path(), true).await.unwrap();
+
+        let json_file = dir.path().join("TEST").join("project-properties.json");
+        let text_file = dir.path().join("TEST").join("project-properties.txt");
+        assert!(std::fs::read_to_string(&json_file).unwrap().contains(r#"\"service_account\""#));
+        assert_eq!(std::fs::read_to_string(&text_file).unwrap(), format!("{document}\n"));
+        assert!(paths.contains(&text_file));
     }
 
     #[test]
