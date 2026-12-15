@@ -8,13 +8,30 @@ use anyhow::{Result, bail};
 use zip::ZipArchive;
 
 use super::{
-    ScanArchive, ScanArchiveBuffer, ScanArchiveMember,
+    HPROF_MAGIC, ScanArchive, ScanArchiveBuffer, ScanArchiveMember,
     decompress::{
         MAX_INMEM_ZIP_ARCHIVE_BYTES, MAX_INMEM_ZIP_DECOMPRESSED_BYTES, MAX_ZIP_ARCHIVE_ENTRIES,
         is_safe_extract_path,
     },
     limits::ResourceLimits,
 };
+
+/// A Java heap dump member is read up to this size even when it exceeds the aggregate budget,
+/// and the dumps of one archive share the second limit. They spill to a temporary file.
+const MAX_HPROF_MEMBER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_HPROF_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Read until `buffer` is full or the reader ends; returns the bytes read.
+fn peek(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..])? {
+            0 => break,
+            count => filled += count,
+        }
+    }
+    Ok(filled)
+}
 
 /// Read ZIP members from a seekable source. The iterator retains only the current
 /// member's storage and uses the same decoded-byte budget as CLI extraction.
@@ -53,6 +70,7 @@ pub(crate) fn scan_zip_with_budget<R: Read + Seek + Send + 'static>(
 
     let mut index = 0;
     let mut total = 0u64;
+    let mut hprof_total = 0u64;
     let mut members = std::iter::from_fn(move || {
         while index < entry_limit && !resources.reached(total, max_decompressed_bytes) {
             let i = index;
@@ -85,12 +103,34 @@ pub(crate) fn scan_zip_with_budget<R: Read + Seek + Send + 'static>(
             let remaining = resources
                 .limit(max_decompressed_bytes)
                 .map_or(u64::MAX, |limit| limit.saturating_sub(total));
+            let mut prefix = [0u8; HPROF_MAGIC.len()];
+            let peeked = match peek(&mut entry, &mut prefix) {
+                Ok(peeked) => peeked,
+                Err(error) => {
+                    tracing::debug!(archive = %label, member = %name, %error, "ZIP member decoding failed");
+                    continue;
+                }
+            };
+            let hprof_room = MAX_HPROF_TOTAL_BYTES.saturating_sub(hprof_total);
+            let is_hprof = &prefix[..peeked] == HPROF_MAGIC && hprof_room > 0;
+            let limit = if is_hprof {
+                resources.limit(MAX_HPROF_MEMBER_BYTES.min(hprof_room)).unwrap_or(u64::MAX)
+            } else {
+                remaining
+            };
             let mut output = ScanArchiveBuffer::default();
-            let decoded = io::copy(&mut resources.reader(&mut entry, remaining), &mut output)
+            let mut source = resources.reader((&prefix[..peeked]).chain(&mut entry), limit);
+            let decoded = io::copy(&mut source, &mut output)
                 .and_then(|count| output.finish().map(|data| (count, data)));
             match decoded {
                 Ok((count, data)) => {
-                    total = total.saturating_add(count);
+                    // A heap dump is parsed rather than scanned as text and must not use up the
+                    // budget of the members that follow it.
+                    if is_hprof {
+                        hprof_total = hprof_total.saturating_add(count);
+                    } else {
+                        total = total.saturating_add(count);
+                    }
                     return Some(ScanArchiveMember { name: format!("{label}!{name}"), data });
                 }
                 Err(error) => {
@@ -282,6 +322,44 @@ mod tests {
             assert_eq!(member.name, format!("{label}!{name}"));
             assert!(matches!(member.data, ScanArchiveData::Bytes(bytes) if bytes == b"message"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_heap_dump_member_is_read_in_full_and_spares_the_budget_of_the_next_member() -> Result<()> {
+        let mut dump = HPROF_MAGIC.to_vec();
+        dump.extend(vec![b'x'; 100]);
+        let mut not_a_dump = b"JAVA PROFILE 2.0".to_vec();
+        not_a_dump.extend(vec![b'y'; 100]);
+        let file = zip_with_entries(&[
+            ("dump.hprof", dump.as_slice()),
+            ("after.txt", b"after"),
+            ("other.bin", not_a_dump.as_slice()),
+        ])?;
+        let size = file.metadata()?.len();
+
+        let ScanArchive::Members(members) = scan_zip_with_budget(
+            file,
+            Path::new("dumps.zip"),
+            size,
+            false,
+            ResourceLimits { unlimited: false },
+            15,
+        )?
+        else {
+            panic!("expected ZIP members");
+        };
+        let members: Vec<_> = members
+            .map(|member| match member.data {
+                ScanArchiveData::Bytes(bytes) => (member.name, bytes),
+                _ => panic!("small member spilled to disk"),
+            })
+            .collect();
+
+        assert_eq!(members[0], ("dumps.zip!dump.hprof".to_owned(), dump));
+        assert_eq!(members[1], ("dumps.zip!after.txt".to_owned(), b"after".to_vec()));
+        // Anything else still stops at the aggregate budget.
+        assert_eq!(members[2].1.len(), 10);
         Ok(())
     }
 

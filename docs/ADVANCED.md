@@ -1025,6 +1025,47 @@ archives have no repository deadline. Individual parser calls cannot be preempte
 and byte caps are not a process-memory limit. Use a job/process timeout when a
 hard wall-clock limit is required. See [SDK PDF extraction](PYPI.md#extract-pdf-page-text).
 
+### Java heap dumps (HPROF)
+
+A file whose first bytes are `JAVA PROFILE 1.0.` is a Java heap dump, whatever its name
+(`.dmp`, `.bin`, `.hprof`). A password that sits alone in a `String` object has no
+`password=` text around it, so a raw scan misses it, but the field that refers to the string
+is named `password`. The extractor parses the dump (it never runs anything), follows the
+instance and static fields whose name matches a pattern, and writes one line per distinct value:
+
+```text
+com.mchange.v2.c3p0.impl.DbAuth.password = "value"
+```
+
+The keyword rules (`password`, `secret`, `token`, `api key` assignments) match these lines as
+they are. A credential-looking name with a harmless value (`passwordAlgorithm`) is written too;
+the rules decide. Findings point at `<file>/hprof-credentials.txt`, or
+`<archive>!<member>!hprof-credentials.txt` inside an archive. A second blob,
+`hprof-strings.txt`, holds the strings that a raw scan cannot read, the UTF-16 ones (a `char[]`,
+or a compact string stored as UTF-16). The raw bytes stay scanned as well.
+
+- **Field names**: the default pattern is case-insensitive and covers `pass(word|wd|phrase)`,
+  `secret`, `token`, `api_?key`, `credential`, `private_?key`, `access_?key`, `authorization`,
+  `bearer`, `session_?id`, `signing_?key`, `encryption_?key`, `keystore_?pass` and
+  `truststore_?pass`. Set `KF_HPROF_FIELD_PATTERN` to a regular expression to replace it
+  (matched case-insensitively against each field name).
+- **Identifier size**: 4 and 8 bytes, `HEAP DUMP` and `HEAP DUMP SEGMENT`. Compact strings are
+  decoded by their coder (Latin-1, or UTF-16 little-endian as written on x86); a `char[]` is
+  UTF-16 big-endian. A truncated dump, or a sub-record that is not understood (some Android
+  dumps), is read as far as it goes.
+- **Size**: a dump is mapped from disk, never loaded into memory. A dump inside a zip is read in
+  full, up to 2 GiB per member and 4 GiB per archive, and does not use up the 256 MiB budget of
+  the other members; the member is spilled to a temporary file. `--max-file-size` still applies
+  to a file scanned directly and to the zip itself, so a dump above it needs a larger value.
+  The credential lines have a 64 MiB output budget and fail rather than return a partial list;
+  the strings blob stops at 128 MiB with a warning. A dump with more than 8 million distinct
+  names, 2 million classes or 8 million object references fails with a warning instead of
+  exhausting memory. `--no-limits` removes these limits, `--no-extract-archives` disables the
+  extraction. A dump that cannot be parsed is scanned as raw bytes.
+- **Not covered**: a dump inside a `tar` archive is parsed only within the tar limits (256 MiB
+  for the whole archive), and one inside a single `.gz` file is scanned as raw bytes; those
+  paths cap each member and stream separately.
+
 ### Exclude specific paths
 
 ```bash

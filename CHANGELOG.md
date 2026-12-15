@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Java heap dumps (HPROF, recognised by their header, whatever the file is called) are parsed
+  for the credentials they hold. A database, mail or HTTP password sits alone in a `String`
+  object, with no `password=` text next to it, so a scan of the raw bytes cannot see it. The
+  fields whose name looks like a credential (`password`, `secret`, `token`, `apiKey`, ...) are
+  followed, static ones too, and each value is scanned as
+  `com.example.Db.password = "value"`, which the keyword rules already match. The UTF-16
+  strings of the dump (a `char[]`, or a compact string stored as UTF-16) are scanned as text,
+  and the raw bytes stay scanned. A dump inside a zip is read in full, up to 2 GiB, instead of
+  being cut at the 256 MiB archive budget; it still needs `--max-file-size` to allow the zip
+  itself, or the file when it is scanned directly. `KF_HPROF_FIELD_PATTERN` replaces the
+  field-name regular expression. A dump in a `tar` archive is parsed only within the tar limits,
+  and one in a single `.gz` file is scanned as raw bytes.
+
 ## [v2.25.0]
 
 ### Changed

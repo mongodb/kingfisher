@@ -1,4 +1,5 @@
 //! Offline content extraction. Bytecode is parsed, never executed.
+pub mod hprof;
 pub mod pdf;
 pub mod pyc;
 pub mod sqlite;
@@ -16,4 +17,7 @@ pub enum ExtractionLimitExceeded {
     /// A bytecode nesting/collection/number limit was reached before parsing completed.
     #[error("bytecode extraction exceeds work limit")]
     BytecodeWork,
+    /// A heap dump holds more names, classes or credential references than are kept.
+    #[error("heap dump extraction exceeds object limit")]
+    HeapObjects,
 }

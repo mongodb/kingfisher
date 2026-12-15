@@ -22,6 +22,7 @@ use kingfisher_scanner::archive::{
     scan_tar::{scan_tar, scan_tar_bytes},
     scan_zip::scan_zip,
 };
+use kingfisher_scanner::extraction::hprof;
 use kingfisher_scanner::extraction::pdf::{
     extract_pdf_text_from_bytes_with_budget, extract_pdf_text_from_bytes_with_control,
     extract_pdf_text_from_bytes_with_limits, extract_pdf_text_with_limits, has_pdf_magic,
@@ -1302,6 +1303,36 @@ impl FileResult {
             };
         }
 
+        if extraction_enabled && prefix == b"JAVA " {
+            let entries = hprof_entries(
+                |pattern| hprof::extract_hprof_file(&file, pattern, resources, &Default::default()),
+                &self.path.display(),
+            );
+            if let Some(entries) = entries {
+                // The credential lines and UTF-16 strings add to the raw bytes, which stay scanned.
+                let origin = OriginSet::new(Origin::from_file(self.path.clone()), vec![]);
+                let mut items = vec![(
+                    origin,
+                    self.raw_blob(file, prefix, file_size, buffered)?,
+                    None,
+                    LoadedBlobContext::default(),
+                )];
+                for (name, data) in entries {
+                    let origin = OriginSet::new(Origin::from_file(self.path.join(name)), vec![]);
+                    items.push((
+                        origin,
+                        Blob::from_bytes(data),
+                        None,
+                        LoadedBlobContext::default(),
+                    ));
+                }
+                return Ok(Some(FileResultIter {
+                    iter_kind: FileResultIterKind::Archive(items),
+                    _marker: PhantomData,
+                }));
+            }
+        }
+
         if has_pdf_magic(prefix) {
             let pages = match &buffered {
                 Some(bytes) => extract_pdf_text_from_bytes_with_limits(bytes, resources),
@@ -1533,6 +1564,52 @@ impl FileResult {
 
 type OwnedArchiveEntry = (String, Vec<u8>);
 
+/// Environment variable that replaces the field-name pattern of heap dump extraction: a
+/// regular expression matched case-insensitively against each field name.
+const HPROF_FIELD_PATTERN_ENV: &str = "KF_HPROF_FIELD_PATTERN";
+
+/// The pattern in force: `KF_HPROF_FIELD_PATTERN` when it is set and valid, else the default.
+fn hprof_field_pattern() -> &'static regex::Regex {
+    static PATTERN: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    PATTERN
+        .get_or_init(|| {
+            let value = std::env::var(HPROF_FIELD_PATTERN_ENV).ok().filter(|v| !v.is_empty())?;
+            regex::Regex::new(&format!("(?i){value}"))
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        "Ignoring {HPROF_FIELD_PATTERN_ENV}, which is not a valid regular expression: {error}"
+                    );
+                })
+                .ok()
+        })
+        .as_ref()
+        .unwrap_or_else(hprof::default_field_pattern)
+}
+
+/// The credential lines and UTF-16 strings of a Java heap dump, or `None` when the bytes are
+/// not one or nothing could be extracted. Raw bytes are scanned in every case; a dump whose
+/// object graph exceeds a limit is reported, since `--no-limits` would read it.
+fn hprof_entries(
+    extract: impl FnOnce(&regex::Regex) -> Result<Vec<(String, Vec<u8>)>>,
+    name: &dyn std::fmt::Display,
+) -> Option<Vec<(String, Vec<u8>)>> {
+    match extract(hprof_field_pattern()) {
+        Ok(entries) if !entries.is_empty() => Some(entries),
+        Ok(_) => None,
+        Err(error) if error.is::<kingfisher_scanner::extraction::ExtractionLimitExceeded>() => {
+            tracing::warn!(
+                "Heap dump {name} exceeds an extraction limit, only its raw bytes are scanned \
+                 (--no-limits lifts the limits): {error:#}"
+            );
+            None
+        }
+        Err(error) => {
+            debug!("Heap dump {name} was not extracted: {error:#}");
+            None
+        }
+    }
+}
+
 fn stream_file_archive(
     file: &mut File,
     path: &Path,
@@ -1642,6 +1719,54 @@ fn streamed_archive_blobs(
                 ScanArchiveData::Mapped(mapped) => read_prefix(&mut &mapped[..], &mut header),
                 ScanArchiveData::File(file) => read_prefix(file, &mut header),
             };
+            if prefix == b"JAVA "
+                && let Some(entries) = hprof_entries(
+                    |pattern| match &data {
+                        ScanArchiveData::Bytes(bytes) => {
+                            hprof::extract_hprof(bytes, pattern, resources, &Default::default())
+                        }
+                        ScanArchiveData::Mapped(mapped) => {
+                            hprof::extract_hprof(mapped, pattern, resources, &Default::default())
+                        }
+                        ScanArchiveData::File(file) => {
+                            hprof::extract_hprof_file(file, pattern, resources, &Default::default())
+                        }
+                    },
+                    &name,
+                )
+            {
+                let raw = match data {
+                    ScanArchiveData::Bytes(bytes) => Ok(Blob::from_bytes(bytes)),
+                    ScanArchiveData::File(file) => Blob::from_open_file(file, prefix),
+                    ScanArchiveData::Mapped(mapped) => Ok(Blob::from_memory_map(mapped)),
+                };
+                let mut items: Vec<LoadedBlob<'static>> = Vec::new();
+                match raw {
+                    Ok(blob) => {
+                        let origin =
+                            OriginSet::new(Origin::from_file(PathBuf::from(&name)), vec![]);
+                        items.push((
+                            origin,
+                            blob,
+                            member_path(&name, &parent),
+                            LoadedBlobContext::default(),
+                        ));
+                    }
+                    Err(e) => debug!("Failed to load archive member {name}: {e}"),
+                }
+                for (extracted, bytes) in entries {
+                    let logical = format!("{name}!{extracted}");
+                    let member = member_path(&logical, &parent);
+                    let origin = OriginSet::new(Origin::from_file(PathBuf::from(logical)), vec![]);
+                    items.push((
+                        origin,
+                        Blob::from_bytes(bytes),
+                        member,
+                        LoadedBlobContext::default(),
+                    ));
+                }
+                return Box::new(items.into_iter());
+            }
             if has_pdf_magic(prefix)
                 || depth != Some(0)
                     && (is_compressed_file(Path::new(&name)) || looks_like_zip(prefix))

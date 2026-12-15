@@ -55,8 +55,8 @@ SDK detection runs offline in your process. Call validation and revocation expli
 
 Kingfisher handles local files and directories, Git repositories and history, compressed and
 office-document archives, PDFs, Outlook `.msg` files, SQLite databases, Python bytecode,
-Docker images, source-hosting organizations, cloud object storage, collaboration tools,
-and API-development platforms.
+Java heap dumps, Docker images, source-hosting organizations, cloud object storage,
+collaboration tools, and API-development platforms.
 
 <div align="center">
 

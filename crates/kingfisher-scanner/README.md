@@ -620,7 +620,11 @@ marshal strings without executing Python. These low-level helpers use the CLI's
 best-effort limits and may skip/truncate content. The strict
 `extract_sqlite_contents_with_budget` and `extract_pyc_strings_from_bytes_with_budget`
 counterparts enforce output budgets and controls during extraction, propagating
-`ExtractionLimitExceeded` without partial text. Extraction is explicit and
+`ExtractionLimitExceeded` without partial text. `extraction::hprof::extract_hprof_file`
+and `extract_hprof` parse Java heap dumps (never executing them) into
+`hprof-credentials.txt` and `hprof-strings.txt` text blobs, with the same
+`ResourceLimits` and `ScanControl` arguments; a dump past the object caps fails
+with `ExtractionLimitExceeded::HeapObjects`. Extraction is explicit and
 separate from scanning; findings refer to extracted content. The Python
 `expand_content()` adapter stages a separate copy and adds per-input budgets and
 cooperative controls. Choose a protected `temp_dir` parent on every platform.
