@@ -184,6 +184,83 @@ fn jira_needs_a_jql_or_a_project_to_walk() {
 }
 
 #[test]
+fn flat_jira_walk_project_works_without_jql() -> anyhow::Result<()> {
+    let args = scan_args_from(&[
+        "kingfisher",
+        "scan",
+        "--jira-url",
+        "https://example.atlassian.net",
+        "--jira-walk-project",
+        "OLD",
+        "--jira-max-issue-number",
+        "50",
+        "--no-update-check",
+    ])?;
+    let input = args.input_specifier_args;
+
+    assert_eq!(input.jql, None);
+    assert_eq!(input.jira_walk_projects, ["OLD"]);
+    assert_eq!(input.jira_max_issue_number, Some(50));
+
+    let preview = CommandLineArgs::try_parse_from([
+        "kingfisher",
+        "scan",
+        "--jira-url",
+        "https://example.atlassian.net",
+        "--jira-walk-project",
+        "OLD",
+        "--preview",
+        "--no-update-check",
+    ])?;
+    let Command::Scan(command) = preview.command else { panic!("expected scan") };
+    assert!(command.preview);
+    let ScanOperation::Scan(preview_args) = command.into_operation()? else {
+        panic!("expected scan operation");
+    };
+    assert_eq!(preview_args.input_specifier_args.jql, None);
+    assert_eq!(preview_args.input_specifier_args.jira_walk_projects, ["OLD"]);
+
+    let both = scan_args_from(&[
+        "kingfisher",
+        "scan",
+        "--jira-url",
+        "https://example.atlassian.net",
+        "--jql",
+        "project = TEST",
+        "--jira-walk-project",
+        "OLD",
+        "--no-update-check",
+    ])?;
+    assert_eq!(both.input_specifier_args.jql.as_deref(), Some("project = TEST"));
+    assert_eq!(both.input_specifier_args.jira_walk_projects, ["OLD"]);
+
+    Ok(())
+}
+
+#[test]
+fn flat_jira_url_requires_jql_or_walk_project() {
+    let url_alone = CommandLineArgs::try_parse_from([
+        "kingfisher",
+        "scan",
+        "--jira-url",
+        "https://example.atlassian.net",
+        "--no-update-check",
+    ])
+    .expect_err("--jira-url needs --jql or --jira-walk-project");
+    assert_eq!(url_alone.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+
+    let walk_alone = CommandLineArgs::try_parse_from([
+        "kingfisher",
+        "scan",
+        "--jira-walk-project",
+        "OLD",
+        "--no-update-check",
+    ])
+    .expect_err("--jira-walk-project needs --jira-url");
+    assert_eq!(walk_alone.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+}
+
+#[test]
 fn jira_walk_projects_that_are_all_skipped_are_an_error() {
     let args = CommandLineArgs::try_parse_from([
         "kingfisher",

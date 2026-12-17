@@ -28,6 +28,11 @@ const DEFAULT_POSTMAN_API_URL: &str = "https://api.getpostman.com/";
 // Inputs
 // -----------------------------------------------------------------------------
 #[derive(Args, Debug, Clone)]
+#[command(group(
+    clap::ArgGroup::new("jira_selection")
+        .args(["jql", "jira_walk_projects"])
+        .multiple(true)
+))]
 pub struct InputSpecifierArgs {
     /// Scan a file, directory, local Git repository, or HTTP(S)/SSH repository URL
     #[arg(num_args = 0.., value_hint = ValueHint::AnyPath)]
@@ -282,7 +287,7 @@ pub struct InputSpecifierArgs {
     pub azure_repo_type: AzureRepoType,
 
     /// Jira base URL (e.g. <https://jira.example.com>)
-    #[arg(long, value_hint = ValueHint::Url, requires = "jql", hide = true)]
+    #[arg(long, value_hint = ValueHint::Url, requires = "jira_selection", hide = true)]
     pub jira_url: Option<Url>,
 
     /// JQL query to select Jira issues
@@ -667,7 +672,7 @@ impl InputSpecifierArgs {
             );
         }
 
-        if self.jira_url.is_some() || self.jql.is_some() {
+        if self.jira_url.is_some() || self.jql.is_some() || !self.jira_walk_projects.is_empty() {
             warn_deprecated_provider(
                 "Jira",
                 "Use `kingfisher scan jira …` instead of the legacy `--jira-*` flags.",
