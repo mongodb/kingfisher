@@ -256,7 +256,7 @@ setup-darwin:
 		echo "Rust not found or out-of-date. Installing via Homebrew..." && \
 		brew install rust && $(MAKE) check-rust \
 	)
-	@set -- cmake gcc libpcap pkg-config sqlite coreutils gnu-tar; \
+	@set -- cmake pkg-config; \
 	if [ "$${VECTORSCAN_BUILD_FROM_SOURCE:-0}" = "1" ]; then set -- "$$@" boost ragel; fi; \
 	for formula do \
 		if ! brew list --formula --versions "$$formula" >/dev/null 2>&1; then \
