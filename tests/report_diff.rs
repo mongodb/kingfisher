@@ -386,3 +386,106 @@ fn distinguishes_findings_by_source_file_on_same_url() -> Result<()> {
     assert!(pretty_text.contains("jira_issues/PROJ-1-att-b.txt"));
     Ok(())
 }
+
+#[test]
+fn confluence_source_file_ordinal_shifts_preserve_identity_and_reintroduction() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+
+    let exported = |url: &str, source_file: &str| {
+        let mut entry = finding(url, "same-fp", "verified_active");
+        entry["finding"]["source_file"] = json!(source_file);
+        entry
+    };
+
+    let page_url = "https://example.atlassian.net/wiki/spaces/ENG/pages/42";
+    let att_url = "https://example.atlassian.net/wiki/pages/viewpageattachments.action?pageId=42";
+
+    fs::write(
+        root.join("first.json"),
+        snapshot(
+            FIRST,
+            &[
+                exported(page_url, "confluence_pages/0-42.txt"),
+                exported(page_url, "confluence_pages/0-42.v2.txt"),
+                exported(att_url, "confluence_pages/2-att9-app.zip!.env"),
+            ],
+        )
+        .to_string(),
+    )?;
+    // Same content exported at shifted result ordinals plus a new distinct archive member.
+    fs::write(
+        root.join("reordered.json"),
+        snapshot(
+            SECOND,
+            &[
+                exported(page_url, "confluence_pages/3-42.txt"),
+                exported(page_url, "confluence_pages/3-42.v2.txt"),
+                exported(att_url, "confluence_pages/7-att9-app.zip!.env"),
+                exported(att_url, "confluence_pages/7-att9-app.zip!.prod.env"),
+            ],
+        )
+        .to_string(),
+    )?;
+
+    diff(root, "first.json", "reordered.json").args(["-o", "history.json"]).assert().success();
+    let report: Value = serde_json::from_str(&fs::read_to_string(root.join("history.json"))?)?;
+    let summary = &report["comparison"]["summary"];
+    assert_eq!(summary["known"], 3);
+    assert_eq!(summary["new"], 1);
+    assert_eq!(summary["resolved"], 0);
+
+    // Removing the page finding resolves it; reappearing at yet another ordinal marks it
+    // reintroduced with the same comparison ID.
+    fs::write(
+        root.join("removed.json"),
+        snapshot(
+            THIRD,
+            &[
+                exported(page_url, "confluence_pages/1-42.v2.txt"),
+                exported(att_url, "confluence_pages/4-att9-app.zip!.env"),
+                exported(att_url, "confluence_pages/4-att9-app.zip!.prod.env"),
+            ],
+        )
+        .to_string(),
+    )?;
+    diff(root, "history.json", "removed.json").args(["-o", "after_remove.json"]).assert().success();
+    let resolved_report: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("after_remove.json"))?)?;
+    assert_eq!(resolved_report["comparison"]["summary"]["resolved"], 1);
+    let resolved_id = resolved_report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["comparison"]["change"] == "resolved")
+        .unwrap()["comparison"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    fs::write(
+        root.join("reintroduced.json"),
+        snapshot(
+            "2026-04-04T00:00:00Z",
+            &[
+                exported(page_url, "confluence_pages/9-42.txt"),
+                exported(page_url, "confluence_pages/9-42.v2.txt"),
+                exported(att_url, "confluence_pages/12-att9-app.zip!.env"),
+                exported(att_url, "confluence_pages/12-att9-app.zip!.prod.env"),
+            ],
+        )
+        .to_string(),
+    )?;
+    let final_report = output_json(&mut diff(root, "after_remove.json", "reintroduced.json"))?;
+    assert_eq!(final_report["comparison"]["summary"]["known"], 3);
+    assert_eq!(final_report["comparison"]["summary"]["reintroduced"], 1);
+    let reintroduced = final_report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["finding"]["source_file"] == "confluence_pages/9-42.txt")
+        .unwrap();
+    assert_eq!(reintroduced["comparison"]["id"], resolved_id);
+    assert_eq!(reintroduced["comparison"]["change"], "reintroduced");
+    Ok(())
+}

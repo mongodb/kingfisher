@@ -1,6 +1,7 @@
 //! Compare saved snapshots without loading rules, validating credentials, or
 //! retaining snippets, response bodies, commands, or access-map data.
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufReader, Write},
@@ -306,6 +307,7 @@ impl Row {
         } else {
             // Keep this tuple stable across comparisons. Fingerprints alone
             // omit the repository, path, downloaded source file, and rule.
+            let stable_source = finding.source_file.as_deref().map(stable_source_file);
             let mut identity = vec![
                 "kingfisher",
                 repo,
@@ -314,7 +316,7 @@ impl Row {
                 &finding.path,
                 &finding.fingerprint,
             ];
-            if let Some(source_file) = finding.source_file.as_deref() {
+            if let Some(source_file) = stable_source.as_deref() {
                 identity.push(source_file);
             }
             row.comparison = History {
@@ -326,6 +328,21 @@ impl Row {
         finding.git_metadata = Repository::for_display(repo, repo_id);
         Ok(row)
     }
+}
+
+/// Strips the volatile search-result ordinal from `confluence_pages/<index>-<rest>`
+/// paths so comparison identity depends on stable content/attachment IDs, version
+/// suffixes, and archive members rather than export ordering.
+fn stable_source_file(source_file: &str) -> Cow<'_, str> {
+    if let Some(rest) = source_file.strip_prefix("confluence_pages/")
+        && let Some((ordinal, tail)) = rest.split_once('-')
+        && !ordinal.is_empty()
+        && ordinal.bytes().all(|b| b.is_ascii_digit())
+        && !tail.is_empty()
+    {
+        return Cow::Owned(format!("confluence_pages/{tail}"));
+    }
+    Cow::Borrowed(source_file)
 }
 
 #[derive(Default)]
