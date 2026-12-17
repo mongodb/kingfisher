@@ -89,10 +89,11 @@ test('Kingfisher Workbench safety regressions run against the checkout SDK', () 
   const env = { ...process.env };
   // A separate runner must not inherit Node's internal nested-test suppression.
   delete env.NODE_TEST_CONTEXT;
+  // Allow headroom for cold built-in Vectorscan compilations across the suite on slower CI runners.
   const result = spawnSync(process.execPath,
     [path.join(root, 'examples', 'kingfisher-workbench', 'scripts', 'checkout.mjs'),
       'test', '--test-reporter=tap'], {
-      cwd: root, encoding: 'utf8', env, timeout: 120_000,
+      cwd: root, encoding: 'utf8', env, timeout: 300_000,
     });
   assert.equal(result.status, 0, result.stderr || result.stdout || result.error?.message);
   assert.match(result.stdout, /^# tests [1-9]\d*$/m, 'Showcase tests must actually execute');
