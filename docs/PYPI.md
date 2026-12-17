@@ -11,26 +11,22 @@ Kingfisher has two independent Python distributions:
 | Distribution | Import / command | Purpose |
 | --- | --- | --- |
 | `kingfisher-secret-scanner` | `import kingfisher_sdk` | Native, in-process bindings to the Rust core, rules, scanner, validation and revocation code |
-| `kingfisher-bin` | `uvx kingfisher-bin` / `kingfisher` | Existing packaged CLI; full repository, archive and remote-source enumeration |
+| `kingfisher-bin` | `uvx --from kingfisher-bin kingfisher` | CLI for repositories, archives and remote sources |
 
 They can be installed together without module or entry-point conflicts. The SDK
 requires CPython 3.10+ with the standard GIL build. Wheels target Linux x64/ARM64
 (glibc 2.28+), macOS x64/ARM64 (11+), and native Windows x64/ARM64. PyPy,
 free-threaded Python and musl wheels are not currently part of the release matrix.
 
-The prepared SDK release is **1.7.2**, with third-party notices scoped to the Python SDK.
+The prepared SDK release is **1.7.3**, versioned independently of the CLI and Rust crates.
 
 CLI and low-level Rust validation responses can include
 [allowlisted identity metadata](RULES.md#validation-response-identity-metadata)
 without additional requests. Python validation result representations and
 serialization remain unchanged and omit provider responses and private evidence.
 Use the SDK's explicit analysis API for identity or permission details.
-The SDK includes offline revocation preparation, structured input
-diagnostics, result-based and batch revocation, validation variables and SMTP
-support, opt-in CLI detection policies, SQLite/bytecode extraction, richer Git
-scopes and metadata, composable input enumeration, per-call controls, a reusable
-compiled rule cache and `Rules.detail()` inspection. Its version is independent
-of the CLI and Rust library packages; Python modules share the SDK version.
+See [runnable examples](#runnable-examples) for complete workflows, including a
+loopback mock that needs no provider account.
 
 ## Install and scan
 
@@ -90,15 +86,6 @@ All rules use their configured confidence; there are no dynamic upgrades, demoti
 confidence variants. Existing custom YAML/TOML rules still load without edits. Legacy
 one-string-argument `setConfidence(...)` and `filter.setConfidence(...)` calls are inert string
 passthroughs; rejection filters and association helpers remain active.
-
-```python
-from kingfisher_sdk import Rules, Scanner
-
-rules = Rules(["company.yml", "team.toml"], builtins=False)
-scanner = Scanner(rules, dedup=True)
-findings = scanner.scan_file("application.conf")
-scanner.reset_dedup()
-```
 
 `Finding.rule_id`, `.visible` and `.secret` expose the matching ID, visibility and
 raw secret. Additional native properties expose `.rule_name`, `.confidence`,
@@ -256,9 +243,9 @@ implementation code is not embedded as inspectable Python text. Configuration
 presence alone does not establish authoritative live validation or successful
 revocation.
 
-Inspection is offline and performs no validation or revocation. The output is
-rule configuration, without finding redaction; literals supplied in custom rules
-are returned as configured.
+Inspection is offline. `detail()` masks literal OAuth2 usernames, passwords and
+client secrets in every environment. Other custom literals and the names of
+environment variables remain visible. Treat inspected configurations as sensitive.
 
 The [rule inspection example](../python/examples/rules.py) lists the catalog,
 filters by ID glob or configured capabilities, and displays full details or
@@ -345,6 +332,26 @@ report selectors; these do not prevent provider requests for other findings.
 
 ## Custom rule requirements and component validation
 
+From a checkout, try the [synthetic YAML rule](../python/examples/demo.yml)
+from the repository root. This checks one match and one near miss offline.
+
+```python
+from kingfisher_sdk import Rules, Scanner
+
+rules = Rules(["python/examples/demo.yml"], builtins=False, cache=False)
+scanner = Scanner(rules)
+findings = scanner.scan("token=demo_abcd1234efgh5678")
+assert [f.rule_id for f in findings] == ["acme.python-demo"]
+assert not scanner.scan("token=demo_short")
+print(findings[0].to_dict())
+```
+
+Replace the path with your [custom rules](RULES.md). You can mix YAML and TOML,
+for example `Rules(["company.yml", "team.toml"], builtins=False)`. Check the
+loaded IDs with `rules.metadata()`. If a rule uses a path filter, pass the
+logical filename with `scanner.scan_input(ScanInput(path="config.env", data=payload))`
+where `payload` is bytes and `ScanInput` comes from `kingfisher_sdk`.
+
 `Scanner` and `DetectionScanner` enforce YAML `pattern_requirements` during offline
 detection, including character minimums, custom special characters, case-insensitive
 `ignore_if_contains`, and Liquid checksums. This includes Base64 matches. Named
@@ -367,15 +374,15 @@ per-input findings, including invisible helpers, through `Validator.validate()`.
 Distinct component values normally skip validation. Rules explicitly setting
 `verify_candidates: true` use the same fixed-origin eligibility and bounded search
 as the CLI: at most 16 combinations, four concurrent searches, and the shorter of
-30 seconds or the validator timeout. Setting timeout to zero disables the deadline.
+30 seconds or the validator timeout. Python requires a finite, positive timeout.
 Only a verified active result selects a component. Rejection of every combination
 leaves the primary unresolved, not verified inactive. Offline input inspection still
 reports ambiguity until explicit validation resolves it.
 
-Each validation batch groups repeated identical rule/resolved-input checks into one
-request, including candidate attempts. Different rules and resolved components stay
-independent; a later batch checks again. Validation is explicit, and revocation
-continues to require `confirm=True`.
+Within one batch, identical rules and resolved inputs share completed checks,
+including inconclusive results. A later occurrence with a larger remaining time
+budget can retry a deadline failure once. Cancellation discards unfinished work.
+Each new batch checks again.
 
 ## Comparing SDK and CLI results
 
@@ -383,11 +390,11 @@ The SDK and CLI share native detection primitives, but their surrounding pipelin
 are different. A recursive Python scan is not automatically equivalent to
 `kingfisher scan ~/example-repo`:
 
-- The SDK can enumerate filesystem inputs, reachable Git history and archives
-  explicitly through its input APIs. These do not read CLI configuration or
-  apply CLI configuration or every exclusion policy. `git_inputs()` exposes explicit history, snapshot, diff and staged scopes. `scan.py` walks the current directory
-  tree, skips `.git`, `.venv`, `node_modules` and symlink entries, and supports
-  relative path globs; it does not read `.gitignore` or CLI configuration.
+- The SDK input APIs enumerate files, local Git objects and archives independently
+  of CLI configuration. `git_inputs()` offers history, snapshot, diff and staged
+  scopes. The [scan example](../python/examples/scan.py) walks the supplied
+  paths, skips `.git`, `.venv`, `node_modules` and symlink entries, and supports
+  relative path globs. It ignores `.gitignore` files.
 - Use `scan_file(path)` to preserve path-aware rule/filter behavior. `scan(bytes)`
   has no source path, which can change matching and filtering.
 - Use `DetectionScanner` to opt into shared CLI matching windows, bounded
@@ -410,7 +417,7 @@ kingfisher scan ~/example-repo \
   --no-validate \
   --no-dedup \
   --no-update-check \
-  --format json
+  --redact --format json
 ```
 
 Then align the exact file list, rules/catalog version, confidence and Base64
@@ -422,9 +429,8 @@ validation and reporting differences can still change results.
 
 ## Compose filesystem, Git history and archives
 
-Existing `scan()` and `scan_file()` signatures and behavior are unchanged: neither
-method enumerates inputs or automatically extracts archives. Use the new input
-layer to choose each stage independently:
+`scan()` and `scan_file()` inspect one input each. To enumerate files and expand
+archives, compose iterators and pass them to `scan_inputs()`.
 
 ```python
 from itertools import chain
@@ -445,11 +451,11 @@ filesystem yourself, replace `filesystem()` with your own iterator:
 
 ```python
 from pathlib import Path
-from kingfisher_sdk import ScanInput
+from kingfisher_sdk import ScanInput, Scanner, expand_archives
 
 sources = (ScanInput.from_file(path) for path in Path("./repo").rglob("*.conf")
            if path.is_file() and not path.is_symlink())
-results = scanner.scan_inputs(expand_archives(sources))
+results = Scanner().scan_inputs(expand_archives(sources))
 ```
 
 For Git enumeration in Python, adapt your Git library's file versions to
@@ -567,7 +573,7 @@ from kingfisher_sdk import DetectionPolicy, Scanner, ScanInput
 
 policy = DetectionPolicy(ignore_comments=("acme:ignore",))
 scanner = Scanner(policy=policy)
-findings = scanner.scan_input(ScanInput("config.html", html_bytes))
+findings = scanner.scan_input(ScanInput("config.html", b"<p>ordinary content</p>"))
 ```
 
 `inline_ignores=True` recognizes `kingfisher:ignore` and optional case-insensitive
@@ -877,12 +883,12 @@ using blob identity, encoding and proximity. Do not merge unrelated inputs into
 one validation call. `Scanner(redact=True)` prevents subsequent validation;
 retain raw findings internally and redact when reporting instead.
 
-`Validator` accepts `timeout` (seconds), `concurrency`, `retries` (default 0),
-`max_response_bytes` (default 1 MiB for YAML HTTP), `allow_internal_ips` (default
-false) and `variables` (trusted template variables/endpoints). Response-size
-limits for other validator families remain provider-specific. TLS verification
-is enabled and the shared HTTP client disables redirects. The internal-address
-check is not a network sandbox or DNS-pinning guarantee.
+`Validator` defaults to 10 seconds per check, 8 concurrent checks, zero retries,
+and `allow_internal_ips=False`. Supply trusted template values through `variables`.
+The default `max_response_bytes` is 1 MiB. Positive overrides apply to YAML HTTP.
+Zero disables size caps for YAML HTTP, Betterleaks and gRPC. The shared HTTP
+client verifies TLS and disables redirects. Enforce network policy separately
+from internal-address checks.
 
 SMTP session cleanup has a short independent timeout so stalled cleanup writes
 finish promptly after an authentication result is established.
@@ -984,8 +990,8 @@ A family considers **every selected detector**, not every provider API. Preparat
 uses a reusable shared native scanner over the loaded catalog, then filters
 findings. `rule_ids` includes selected rules without revocation support;
 `candidate_rule_ids` includes only detected visible rules defining revocation.
-Unsupported rules and nonmatching token formats are not revocation candidates.
-`plan.validate()` checks detected candidates using their complete transitive
+`plan.candidates` also includes selected visible detections without revocation
+for diagnostics. `plan.validate()` checks only revocation candidates with their full
 supporting context, preserving native association of captures, companion values
 and windows. Supporting rules may be outside the selected family; helpers are
 not separately checked against provider APIs. Unrelated findings are excluded
@@ -998,10 +1004,11 @@ needed for detection. Use `prepare_from_text(text, path=...)` for logical paths,
 or `prepare_from_file(path)` to read one real source file. Unlike normal scanning,
 preparation retains primary matches missing required companions so it can explain
 which supporting values are needed. It never fabricates context or companion
-findings. Preparation preserves overlapping catalog candidates and neither reads nor
-changes the scanner's cross-call deduplication state; other detection filters still apply. Empty candidates mean no revocable
-match, not proof that the credential is inactive. Empty plans make no provider
-requests. `prepare(data, provider=None, variables=None, timeout=None, cancellation=None)`
+findings. Preparation preserves overlapping matches and leaves cross-call deduplication
+state untouched. Other detection filters still apply. If `candidate_rule_ids` is empty,
+`plan.validate()` makes no provider requests. The credential could still be active.
+
+`prepare(data, provider=None, variables=None, timeout=None, cancellation=None)`
 accepts UTF-8 text or bytes and delegates to text preparation. All three methods
 accept the same selector, explicit variables, deadline and cancellation controls.
 The total preparation deadline covers native file reading (when applicable),
@@ -1129,11 +1136,10 @@ the original custom action and resolved endpoint/companion values retained by
 validation. The low-level `revoker.revoke("acme.python-demo", secret,
 variables=..., confirm=True)` instead looks up that exact ID in the revoker's catalog.
 
-A custom rule must actually define a revocation action; detection alone does not
-make a credential revocable. Custom Betterleaks TOML can supply detection and
-validation but does not import a revocation action. Use Kingfisher YAML for custom
-revocation flows, and inspect `Rules.metadata()` for each loaded rule's capabilities.
-See [rule authoring](RULES.md) and the [revocation schema guide](TOKEN_REVOCATION_SUPPORT.md).
+Custom rules need an explicit action, either YAML `revocation:` or a
+[Betterleaks v2 TOML `revoke` expression](RULES.md#betterleaks-v2-programs).
+Check `Rules.metadata()` for configured capabilities and `result.revocation_ready`
+for a specific validated credential. See [revocation support](TOKEN_REVOCATION_SUPPORT.md).
 
 Both preparation examples accept repeated `--rules-path` and optional `--no-builtins`:
 
@@ -1153,6 +1159,9 @@ Pass any required endpoint/companion values through `KINGFISHER_VARIABLES` JSON.
 
 ## Revoke explicitly
 
+The following example makes live validation requests and shows eligible results.
+Review the target and obtain separate approval before calling `revoke()`.
+
 ```python
 from kingfisher_sdk import Rules, Scanner, Validator, Revoker
 
@@ -1162,14 +1171,17 @@ validator = Validator(timeout=10, concurrency=4)
 revoker = Revoker(rules)
 
 # Validate this input's complete findings, including invisible helpers.
-for result in validator.validate(findings):
-    if result.finding.visible and result.revocation_ready:
-        revoked = revoker.revoke(result, confirm=True)
-        print(result.finding.rule_id, revoked.revoked, revoked.http_status)
+results = validator.validate(findings)
+ready = [r for r in results if r.finding.visible and r.revocation_ready]
+for index, result in enumerate(ready):
+    print(index, result.to_dict())
+
+# After review, use the approved index from this same batch.
+# revoked = revoker.revoke(ready[approved_index], confirm=True)
 ```
 
-**This performs real revocations.** Validation alone never revokes. Result-based
-revocation requires a verified active result with resolved revocation inputs and
+The commented call can disable or delete a credential. Result-based revocation
+requires a verified active result with resolved revocation inputs and
 `confirm=True`. It uses the original rule and the exact input snapshot retained
 by validation, including captures, companion credentials and explicitly supplied
 endpoint overrides. It does not re-associate components, read credential environment
@@ -1333,9 +1345,9 @@ program, and the example files are also included in the source distribution.
   limits, request timeout/concurrency/retries and report filters.
   Scan controls do not cancel validation or revocation.
 - [Scan, validate and revoke six providers](../python/examples/scan_validate_revoke.py):
-  `uv run --no-sync python python/examples/scan_validate_revoke.py path/to/file --confirm`
-  uses only scanned credentials and retained validation inputs; omit `--confirm`
-  to report validation and readiness without revoking.
+  `uv run --no-sync python python/examples/scan_validate_revoke.py path/to/file`
+  performs live checks and reports readiness. Adding `--confirm` revokes eligible
+  credentials using their retained validation inputs.
 - [Explicit live revocation](../python/examples/revoke.py):
   `uv run --no-sync python python/examples/revoke.py EXACT_RULE_ID --confirm`
   reads `KINGFISHER_SECRET` and optional JSON `KINGFISHER_VARIABLES` from the environment.
@@ -1558,7 +1570,7 @@ in sync. The read-only preflight runs **before** wheel/source jobs:
 For a read-only local/orchestrator check (Python 3.11+), run:
 
 ```bash
-python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.2
+python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.3
 ```
 
 Omit `--expected-version` to infer the prepared manifest version. The command
@@ -1573,7 +1585,7 @@ that `HEAD` is the current upstream `main` commit, and use the exact version/SHA
 gh workflow run release.yml --repo mongodb/kingfisher --ref main \
   -f publish=true \
   -f expected_sha="$(git rev-parse HEAD)" \
-  -f expected_version=1.7.2
+  -f expected_version=1.7.3
 ```
 
 `publish` defaults to `false`. Publication requires both safety inputs: the full
@@ -1746,51 +1758,40 @@ The following commands package `kingfisher-bin`, not the SDK.
 
 ### Build a wheel
 
-Run the helper script from the repo root:
+From a Git checkout, run the Bash helper with a binary built for the declared
+platform. Substitute your binary path, version and matching platform tag.
 
 ```bash
-uv run --no-project --with build scripts/build-pypi-wheel.sh \
+uv run --no-project --with build bash scripts/build-pypi-wheel.sh \
   --binary ./path/to/kingfisher \
   --version 1.2.3 \
   --plat-name manylinux_2_17_x86_64
 ```
 
-For Windows, pass the `.exe` binary and a Windows platform tag:
+For Windows x64, pass the matching `.exe` and `win_amd64` tag.
 
 ```bash
-uv run --no-project --with build scripts/build-pypi-wheel.sh \
-  --binary .\\path\\to\\kingfisher.exe \
+uv run --no-project --with build bash scripts/build-pypi-wheel.sh \
+  --binary ./path/to/kingfisher.exe \
   --version 1.2.3 \
   --plat-name win_amd64
 ```
 
-If you only build a Windows x64 binary, you can still ship a `win_arm64` wheel
-using the same executable (it runs under emulation on ARM64 Windows):
-
-```bash
-uv run --no-project --with build scripts/build-pypi-wheel.sh \
-  --binary .\\path\\to\\kingfisher.exe \
-  --version 1.2.3 \
-  --plat-name win_arm64
-```
-
-The resulting wheel will be placed in `dist-pypi/` by default.
+Use a native ARM64 executable for `win_arm64`, as in the
+[wheel build matrix](../.github/workflows/pypi.yml). The script writes to
+`dist-pypi/` by default.
 
 ### Test locally
 
 ```bash
 uv venv .venv-cli
-uv pip install --python .venv-cli dist-pypi/kingfisher_bin-*.whl
-uv run --no-project --python .venv-cli kingfisher --help
+uv pip install --python .venv-cli --no-index --find-links dist-pypi kingfisher-bin
+uv run --no-project --python .venv-cli python -m kingfisher --help
 ```
 
 ### Publish
 
-Upload the wheels to PyPI using `twine` (or your preferred tool):
-
-```bash
-uvx twine upload dist-pypi/*
-```
+Use the [release coordinator](../.github/workflows/release.yml) for CLI releases.
 
 #### GitHub Actions (recommended)
 
@@ -1808,7 +1809,3 @@ An authorized owner must add the `kingfisher-bin` PyPI Trusted Publisher for own
 This is distinct from the SDK's `release.yml` / `pypi-sdk` record. Keep legacy
 records until the new flow is verified; see [publisher setup](#configure-pypi-trusted-publishers).
 No API token is required once Trusted Publishing is configured.
-
-If you do not use Trusted Publishing, generate a PyPI API token and provide it
-to `twine` (for example via `TWINE_USERNAME=__token__` and
-`TWINE_PASSWORD=<pypi-token>`).

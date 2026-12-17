@@ -5,8 +5,7 @@ description: "Task-oriented map of Kingfisher documentation for users, operators
 
 # Kingfisher Documentation Index
 
-This page routes users, operators, LLM agents, rule authors, and library developers to the
-authoritative Kingfisher documentation for each task.
+Choose a task below or jump to the [automation guidance](#guidance-for-llms-and-automation).
 
 ## Start by Goal
 
@@ -29,9 +28,11 @@ authoritative Kingfisher documentation for each task.
 | Deploy in CI, pre-commit, or a central service | [Deployment](../usage/deployment.md) |
 | Tune performance, validation, filtering, or CI behavior | [Advanced configuration](../usage/advanced.md) |
 | Track accepted findings without hiding new ones | [Baseline management](../usage/baseline.md) |
+| Track changes across saved scans | [Report comparison](../usage/basic-scanning.md#compare-reports) |
 | Preserve repository coverage evidence | [Repository audit log](../features/repository-audit.md) |
 | Check built-in rule coverage | [Built-in rules](../rules/builtin-rules.md) |
-| Write, import, or verify detection rules | [Rule authoring](../rules/overview.md) |
+| Write, import, or verify detection rules | [YAML walkthrough](../rules/overview.md#write-and-test-a-detection-rule), [Betterleaks TOML](../rules/overview.md#betterleaks-toml), [troubleshooting](../rules/overview.md#load-and-troubleshoot-a-rule-pack) |
+| Ask a coding agent to add a detector | [Copyable prompt and acceptance checks](../rules/overview.md#ask-an-agent-to-add-a-rule) |
 | Embed scanning and validation in Rust | [Library API and integration recipes](../reference/library.md#integration-recipes-for-rust-projects-and-llm-agents) |
 | Embed the Python SDK or maintain PyPI distributions | [Python/PyPI](../reference/python-bindings.md) |
 | Embed the JavaScript/TypeScript SDK in Node.js or VS Code | [Node SDK](../reference/javascript-bindings.md) |
@@ -88,13 +89,14 @@ authoritative Kingfisher documentation for each task.
 ## Guidance for LLMs and Automation
 
 1. Read the repository [AGENTS.md](https://github.com/mongodb/kingfisher/blob/main/AGENTS.md) before changing code or documentation.
-2. Use `kingfisher scan --format toon` for token-efficient scan output. Add
-   `--no-update-check` in reproducible automation.
+2. Start with `kingfisher scan . --git-history none --no-validate --redact --format toon --no-update-check`
+   for a local working tree. Review [exit codes and coverage](../usage/basic-scanning.md#exit-codes).
 3. Use structured `validation.outcome` values and finding fingerprints; do not infer state by
    parsing human-readable labels.
 4. Treat [USAGE.md](../usage/basic-scanning.md), [CONFIG.md](../usage/configuration.md), and command `--help` as authoritative for
    CLI behavior. Use [ARCHITECTURE.md](../reference/architecture.md) for source routing.
-5. Read [RULES.md](../rules/overview.md) before non-trivial detector or schema changes. Generally useful rules
-   belong upstream in Betterleaks; custom rules can use either the Kingfisher rule format (YAML) or Betterleaks TOML.
+5. For detector work, read the [rule guide](../rules/overview.md) and
+   [authoring instructions](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-rules/AGENTS.md). Test custom packs offline.
+   Generally useful detectors belong upstream in Betterleaks.
 6. Live validation, blast-radius mapping, alerts, and revocation can make network requests or cause
    external effects. Follow the authorization and safety guidance in the relevant document.

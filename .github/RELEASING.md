@@ -49,11 +49,14 @@ coordinator's completed gates and exact artifacts; it is not an independent publ
 
 ## Before publishing
 
+Use the versions in the [package manifests](../docs/PUBLISHING.md#package-versions-and-consumers)
+at the commit being released. Version numbers in recovery examples describe past incidents.
+
 1. Prepare and merge the release PR into `main`: update the root Cargo version and changelog,
    and update any library versions and dependencies being released. Follow the
    [package preparation checks](../docs/PUBLISHING.md).
-2. Include regenerated rule-bundle provenance when required, including after root `Cargo.toml`
-   or `Cargo.lock` changes. Run `python3 scripts/update-rule-bundle.py --check`.
+2. Include regenerated rule-bundle provenance when required, including after root `Cargo.toml`,
+   `Cargo.lock` or `LICENSE` changes. Run `python3 scripts/update-rule-bundle.py --check`.
 3. Confirm CI passed and that **Release build gate** and **Authorize the complete release
    cohort** both succeeded on the intended merged `main` commit; an overall green run with
    those jobs skipped is not release-ready. The **Public GitHub Release** job is expected to
@@ -211,7 +214,10 @@ pending crates/Python SDKs, plus npm only when its existing tag matches the same
 CLI assets. A free-form tag input or checking out a tag inside a main run does not provide
 the CLI tag-based signing identity consumers verify.
 
-### Complete the prepared releases without version bumps
+### Historical recovery example for CLI 2.19.1
+
+This sequence applies only to the incident below. For a new release, follow the
+[normal checklist](#before-publishing).
 
 For CLI **2.19.1**, Python SDK **1.6.4** and npm SDK **1.0.2**, incident checks found
 crates.io already published, including `kingfisher-bin 2.19.1`, but no `v2.19.1`,

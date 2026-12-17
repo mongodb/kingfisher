@@ -10,6 +10,9 @@ betterleaks:
   # upstream confidence-only branch while preserving every rejection filter.
   generic-api-key:
     confidence: low
+  # Lower broad prefix-only BSA token detection to low confidence so default medium scans skip noisy matches.
+  brave-search-api-key:
+    confidence: low
   # Derive bare token patterns from upstream captures; keep formats and validators upstream.
   deepseek-api-key:
     bare: true
@@ -139,34 +142,6 @@ betterleaks:
           )
 
   # Temporary operational bindings for existing detectors. Retire when available upstream.
-  assemblyai-api-key:
-    references:
-      - https://github.com/AssemblyAI/assemblyai-go-sdk/blob/4e4ab7d55fcd1c7b5502d044da88b8b3e545539b/assemblyai.go#L122-L139
-      - https://github.com/AssemblyAI/assemblyai-go-sdk/blob/4e4ab7d55fcd1c7b5502d044da88b8b3e545539b/transcript.go#L187-L208
-      - https://www.assemblyai.com/docs/pre-recorded-audio/api-reference/transcripts/list
-      - https://www.assemblyai.com/changelog#deleted-api-key-error-fix
-    validation_override: |
-      let r = http.get("https://api.assemblyai.com/v2/transcript?limit=1", {"Authorization": finding.secret, "Accept": "application/json"});
-      let error = r.json?.error;
-      r.status == 200 && type(r.json?.transcripts) == "array" && type(r.json?.page_details) == "map" &&
-        type(r.json.page_details?.result_count) == "int"
-        ? {"result": "valid"}
-        : (r.status == 401 && error == "Authentication error, API token missing/invalid") ||
-          (r.status == 409 && type(error) == "string" && error startsWith "This API key has been disabled or deleted.")
-          ? {"result": "invalid"} : validate.unknown(r)
-
-  deepgram-api-key:
-    references:
-      - https://github.com/deepgram/deepgram-python-sdk/blob/7bb602334316f6fa5ee02a4771ca77dc0e96514a/src/deepgram/core/client_wrapper.py#L42-L52
-      - https://github.com/deepgram/deepgram-python-sdk/blob/7bb602334316f6fa5ee02a4771ca77dc0e96514a/src/deepgram/manage/v1/projects/raw_client.py#L29-L58
-    validation_override: |
-      let r = http.get("https://api.deepgram.com/v1/projects", {"Authorization": "Token " + finding.secret, "Accept": "application/json"});
-      r.status == 200 && type(r.json?.projects) == "array" &&
-        all(r.json.projects, type(#) == "map" && type(#?.project_id) == "string" && type(#?.name) == "string")
-        ? {"result": "valid"}
-        : r.status == 401 && r.json?.category == "UNAUTHORIZED" && r.json?.message == "Authentication failed."
-          ? {"result": "invalid"} : validate.unknown(r)
-
   greptile-api-key:
     references:
       - https://www.greptile.com/docs/code-review/greptile-cli#sign-in

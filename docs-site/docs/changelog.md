@@ -7,113 +7,60 @@ description: "Kingfisher release history: new features, rules, bug fixes, and im
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [v2.23.0]
 
 ### Added
 
-- Outlook messages (`.msg`) are opened like other archives. Their UTF-16 subject, body, headers
-  and recipients, which a raw byte scan cannot match, are decoded and scanned, the HTML body
-  is scanned, and each attachment is scanned under its own file name and expanded in turn
-  (zip, pdf, office documents). A `.msg` that is not an OLE compound file is scanned as raw
-  bytes.
-
-- `kingfisher scan confluence --include-versions` also scans the earlier versions of each
-  page, blog post or comment (Confluence Cloud), so secrets removed from them are still found.
-  Off by default.
-- `kingfisher scan confluence --status archived|trashed|draft` also scans archived, trashed or
-  draft pages and blog posts, which a CQL query never returns. `--space` limits the listing to
-  chosen spaces and `--cql` becomes optional when `--status` is used.
-- `kingfisher scan confluence --status current` lists current pages and blog posts (and, with
-  `--include-attachments`, their attachments) through the v2 pages API instead of the search
-  index, for spaces the search returns nothing for. Pages the query already returned are not
-  scanned twice.
-- `kingfisher scan confluence --include-attachments` downloads the file of each attachment
-  a query returns (for example `type = attachment`) and scans it, within `--max-file-size`.
-- `kingfisher scan confluence --include-databases` exports the rows of each database a query
-  returns (`type = database`) and scans its text cells. Uses an experimental Confluence Cloud
-  API. Off by default.
-- `kingfisher scan jira --include-attachments` downloads the files attached to each issue and
-  scans their content, within `--max-file-size`. Off by default.
-- `kingfisher scan jira --include-project-properties` also scans the properties apps store on
-  the project of each matching issue, where some keep their configuration and credentials.
-  Off by default.
-- `kingfisher scan jira --walk-project KEY` reads the issues of a project one by one
-  (`KEY-1`, `KEY-2`, ...), which reaches archived projects that a JQL search returns nothing
-  for. `--jql` becomes optional, `--max-issue-number` sets the last key to read, and keys that
-  do not exist or cannot be seen are skipped.
-- Jira and Confluence findings in the JSON report carry `finding.source_file`, the path of the
-  file inside the download folder (`<archive>!<member>`, nested archives repeat the `!`), next
-  to `path`, which stays the link to the issue or page.
+- Compare saved JSON and JSONL scans with `kingfisher diff`. Track new, known,
+  resolved, reintroduced and unconfirmed findings across successive comparisons.
+  Filter these changes in the report viewer.
+- Add `scan --no-safe-list` and `filters.no_safe_list` to review likely placeholders
+  while keeping `--skip-word`, `--skip-regex`, and other filters in effect. The built-in
+  safe-list remains enabled by default ([#594](https://github.com/mongodb/kingfisher/issues/594)).
+- Scan Jira attachments and project properties, and use `--walk-project` for
+  archived projects. Select Confluence content by status or space and include
+  attachments, version history and database rows. JSON findings now include
+  `finding.source_file` alongside the issue or page link.
+- Scan Outlook `.msg` text and attachments, including nested archives.
+  Thanks to [Nicolas](https://github.com/nclv) for these contributions
+  ([#595](https://github.com/mongodb/kingfisher/pull/595)).
 
 ### Changed
 
-- Confluence scans now also write a plain-text copy of each page body next to its JSON export
-  (tags removed, entities decoded, CDATA kept as written), so secrets holding characters such
-  as `&`, `<`, quotes or backslashes are matched as typed.
-- Jira attachments that cannot be downloaded are skipped with a warning instead of ending the
-  scan, and the 30-second timeout now applies to each read of a download rather than to the
-  whole file, so large attachments are no longer cut off.
-- Jira Cloud rich-text fields other than the description and comments (environment, worklog
-  comments, custom fields) are now flattened to plain text before scanning, so a secret split
-  across formatted runs is matched. The attributes that flattening drops (the URLs of links,
-  cards and mentions) are written to `rich-text-attributes.json` next to `issue.json` and
-  scanned as well.
-- Jira text that JSON would escape (quotes, backslashes, line breaks) is also written as plain
-  text to `issue.txt` and `comments.txt`, so a pasted `"apiKey": "..."` is matched as typed
-  instead of as `\"apiKey\": \"...\"`. Jira changelogs (`changelog.txt`), project properties
-  (`project-properties.txt`), Confluence upload comments (`*.upload-comment.txt`) and Confluence
-  edit notes (`*.message.txt`) get the same copy, and so do the embedded comments of an issue
-  scanned without `--include-comments`.
-- With `--include-versions`, the edit note of the latest Confluence version is scanned too
-  (its body is not repeated), including on a page with a single version.
-- An attachment named like a dotfile (`.env`) keeps its leading dot in the downloaded name, so
-  `--file-extension env` and `--skip-file-extension` see it.
-- Decoding the character references of a Confluence page no longer rescans the rest of the text
-  for each `&`, which made a long run of ampersands take quadratic time.
-- Jira and Confluence requests are retried (up to three times, after 1, 2 and 4 seconds) after a
-  dropped connection, a timeout or a gateway error (502 to 504), and an attachment download cut
-  short is retried twice, so one connection reset no longer ends a scan of thousands of issues
-  or skips a large attachment.
-- Attachment file names are shortened by bytes rather than characters, so a long name of
-  multi-byte characters no longer fails to create its file.
-- `--status current` combined with other statuses now counts its pages against `--max-results`
-  together with theirs, and a Confluence listing page that follows a `next` link keeps the body
-  format, status and space of the first request. Current blog posts are listed with their type,
-  so `--include-versions` reads their version history from the blog post endpoint.
-- `kingfisher scan jira --jql ''` is sent as a search (Server and Data Center return every
-  visible issue); only leaving `--jql` out, with `--walk-project`, skips the search.
-- Confluence listings (version history, `--status` and database rows) now follow a `next` link
-  past an empty page, as the CQL search already did, because permission filtering can leave a
-  page empty while later ones hold content.
-- `--walk-project` reports how many keys answered HTTP 403, and fails when every walk project
-  is also given to `--skip-project`.
-- Jira scans write each page of search results (and each batch of a `--walk-project`) to disk
-  before requesting the next, instead of collecting every issue first. A project with tens of
-  thousands of issues no longer needs gigabytes of memory, and its files appear while the
-  search is still running.
-- Jira comments, changelogs and attachments are fetched for several issues at a time (6), and
-  the next page of results is requested while the current one is written, which makes scans
-  with `--include-changelog` several times faster.
-- Confluence version history, database rows and attachment listings are fetched 8 pages at a
-  time instead of 4, which roughly halves the time of `--include-versions` on large spaces.
-- A Jira project directory the file system refuses (such as `CON` on Windows) is skipped with a
-  warning when exporting project properties instead of ending the scan, and a failed
-  `--status current` listing names the Confluence Cloud v2 API it needs.
-- Confluence attachments that cannot be downloaded are skipped with a warning instead of ending
-  the scan, and the 30-second timeout now applies to each read of a download rather than to the
-  whole file, so large attachments are no longer cut off. Version messages and attachment upload
-  comments are exported and scanned.
-- When scanning through the Atlassian API gateway, Confluence finding links use the browser
-  address the server reports (`_links.base`) instead of the `--url` address, so they open.
-  Warnings about skipped attachments now name the file, its size against `--max-file-size` and
-  its link.
-- When scanning through the Atlassian API gateway, Jira finding links use the site address that
-  `serverInfo` reports instead of the `--url` address, so they open in a browser.
-- A finding inside an archive attached to a Confluence page (for example a `.zip`) now links to
-  that attachment instead of showing a temporary local path.
-- Confluence and Jira attachments whose extension is on the skip list (`--skip-file-extension`
-  or `filters.skip_file_extensions`) are no longer downloaded, instead of being downloaded and
-  then ignored at scan time.
+- Update the bundled Betterleaks catalog from `v2.0.0-rc.17` to `v2.0.3` (609
+  rules total, 607 at default `medium` confidence; 355 with validation). Adds
+  `betterleaks.dropbox-short-lived-api-token.2`, live validation for 9 providers
+  (retiring the temporary AssemblyAI and Deepgram validation overlays), and
+  expanded multiline YAML/TOML/object assignment matching; merges
+  `bittrex-secret-key` into `bittrex-access-key`, replaces `adobe-client-id`
+  with the hidden `adobe-client-secret-identifier` helper, and lowers
+  `betterleaks.brave-search-api-key` to `low` confidence to cut false positives.
+- Stream per-repository audits using a direct lookup and build the complete
+  audit once. JSON reports and the final JSONL audit now include the selected
+  rule IDs and a digest of scan filters.
+- Speed up HTML triage with one-click validation filters, keyboard navigation,
+  paginated occurrences, and a more compact mobile layout.
+- Avoid repeated keyword searches, reduce memory use when generating large HTML
+  reports, and shrink the CLI by bundling only public viewer assets.
+- Reduce duplicate allocations in TOON reports and scan bookkeeping. Embed only
+  the pinned Betterleaks TOML needed for offline `useDefault` imports and keep
+  the full source archive in the rules crate.
+- Process Jira issues in batches. Scan rich text, Jira comment properties and
+  Confluence edit notes and upload comments as plain text. Skip excluded
+  attachments before download.
+
+### Fixed
+
+- Emit a single JSON, SARIF, HTML or TOON document on stdout for parallel scans.
+  Read the JSON summary at `metadata.summary`. Structured formats send rule
+  statistics to stderr.
+- Honor `--only-valid` and `--validation-filter` when determining scan exit codes.
+- Preserve existing findings when selecting files through **Merge reports**.
+- Isolate Jira and Confluence downloads so reusing `--git-clone-dir` does not
+  rescan earlier results. Cap retries at three per request and omit request
+  URLs from transport errors.
+- Enforce strict byte limits on decoded Outlook messages. Long filenames no
+  longer prevent scanning attachments or messages inside ZIP and TAR files.
 
 ## [v2.22.0]
 

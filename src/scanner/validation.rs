@@ -10,7 +10,6 @@ use std::{
 };
 
 use anyhow::Result;
-use crossbeam_skiplist::SkipMap;
 use dashmap::DashMap;
 use futures::{FutureExt, StreamExt, stream};
 use kingfisher_core::ValidationOutcome;
@@ -29,9 +28,9 @@ use crate::{
     provider_endpoints::ProviderEndpointOverrides,
     rules::rule::{BetterleaksAccessMapHandler, Rule, Validation},
     validation::{
-        CachedResponse, CredentialUriTarget, classify_credential_uri,
-        collect_variables_and_dependencies, internal_ip_policy::RuleInternalIpPolicy, utils,
-        validate_single_match, validation_context_values,
+        CachedResponse, CredentialUriTarget, classify_credential_uri, collect_missing_dependencies,
+        internal_ip_policy::RuleInternalIpPolicy, utils, validate_scan_match,
+        validation_context_values,
     },
     validation_body,
     validation_rate_limit::ValidationRateLimiter,
@@ -690,7 +689,6 @@ pub async fn run_secret_validation(
     datastore: Arc<Mutex<FindingsStore>>,
     parser: &Parser,
     clients: &crate::validation::ValidationClients,
-    cache: &Arc<SkipMap<String, CachedResponse>>,
     num_jobs: usize,
     range: Option<std::ops::Range<usize>>,
     access_map: Option<AccessMapCollector>,
@@ -789,7 +787,6 @@ pub async fn run_secret_validation(
         let validation_results = DashMap::<String, CachedResponse>::new();
 
         // Shared empty maps — avoids allocating throwaway DashMaps per task
-        let empty_dep_vars: FxHashMap<String, Vec<(String, OffsetSpan)>> = FxHashMap::default();
         let empty_missing: FxHashMap<String, Vec<String>> = FxHashMap::default();
         let empty_cache: Arc<DashMap<String, CachedResponse>> = Arc::new(DashMap::new());
         let empty_inflight: Arc<DashMap<String, Arc<ValidationInFlight>>> =
@@ -801,7 +798,6 @@ pub async fn run_secret_validation(
         .for_each_concurrent(concurrency, |(rep_arc, checked)| {
             let parser = parser.clone();
             let clients = clients.clone();
-            let cache_glob = cache.clone();
             let val_res = &validation_results;
             let success = success_count.clone();
             let fail = fail_count.clone();
@@ -809,7 +805,6 @@ pub async fn run_secret_validation(
             let access_map = access_map.clone();
             let rate_limiter = rate_limiter.clone();
             let provider_endpoints = provider_endpoints.clone();
-            let empty_dep_vars = &empty_dep_vars;
             let empty_missing = &empty_missing;
             let empty_cache = empty_cache.clone();
             let empty_inflight = empty_inflight.clone();
@@ -844,13 +839,11 @@ pub async fn run_secret_validation(
                     &mut om,
                     &parser,
                     &clients,
-                    empty_dep_vars,
                     empty_missing,
                     &empty_cache,
                     &empty_inflight,
                     &success,
                     &fail,
-                    &cache_glob,
                     access_map.as_ref(),
                     rate_limiter.as_deref(),
                     &provider_endpoints,
@@ -970,7 +963,6 @@ pub async fn run_secret_validation(
                     let in_flight = in_flight.clone();
                     let success = success_count.clone();
                     let fail = fail_count.clone();
-                    let cache_glob = cache.clone();
                     let access_map = access_map.clone();
                     let rate_limiter = rate_limiter.clone();
                     let provider_endpoints = provider_endpoints.clone();
@@ -986,9 +978,7 @@ pub async fn run_secret_validation(
                             })
                             .collect::<Vec<_>>();
 
-                        let (dep_vars, missing_deps) = collect_variables_and_dependencies(&owned);
-                        let dep_vars = Arc::new(dep_vars);
-                        let missing_deps = Arc::new(missing_deps);
+                        let missing_deps = Arc::new(collect_missing_dependencies(&owned, None));
 
                         // Baseline suppression changes the stored occurrence's visibility,
                         // not the rule's. Keep its reportable count through grouping and
@@ -1006,13 +996,11 @@ pub async fn run_secret_validation(
                             stream::iter(reps.into_iter().map(|(mut rep, mut dups, checked)| {
                                 let parser = parser.clone();
                                 let clients = clients.clone();
-                                let dep_vars = dep_vars.clone();
                                 let miss_deps = missing_deps.clone();
                                 let val_cache = val_cache.clone();
                                 let in_flight = in_flight.clone();
                                 let success = success.clone();
                                 let fail = fail.clone();
-                                let cache_glob = cache_glob.clone();
                                 let access_map = access_map.clone();
                                 let rate_limiter = rate_limiter.clone();
                                 let provider_endpoints = provider_endpoints.clone();
@@ -1021,13 +1009,11 @@ pub async fn run_secret_validation(
                                         &mut rep,
                                         &parser,
                                         &clients,
-                                        &dep_vars,
                                         &miss_deps,
                                         &val_cache,
                                         &in_flight,
                                         &success,
                                         &fail,
-                                        &cache_glob,
                                         access_map.as_ref(),
                                         rate_limiter.as_deref(),
                                         &provider_endpoints,
@@ -1154,13 +1140,11 @@ async fn validate_single(
     om: &mut OwnedBlobMatch,
     parser: &Parser,
     clients: &crate::validation::ValidationClients,
-    dep_vars: &FxHashMap<String, Vec<(String, OffsetSpan)>>,
     missing_deps: &FxHashMap<String, Vec<String>>,
     cache: &DashMap<String, CachedResponse>,
     in_progress: &DashMap<String, Arc<ValidationInFlight>>,
     success_count: &AtomicUsize,
     fail_count: &AtomicUsize,
-    cache2: &Arc<SkipMap<String, CachedResponse>>,
     access_map: Option<&AccessMapCollector>,
     rate_limiter: Option<&ValidationRateLimiter>,
     provider_endpoints: &Arc<ProviderEndpointOverrides>,
@@ -1176,18 +1160,16 @@ async fn validate_single(
         return;
     }
 
-    // Candidate searches cache each resolved tuple in validate_single_match.
+    // Candidate searches cache each resolved tuple in validate_scan_match.
     // Do not cache an aggregate response without its selected dependencies.
     // Each attempt contains validator panics in validate_resolved_match. An
     // unresolved search is inconclusive, so it must not increment fail_count.
     if crate::validation::candidates::ready_with_fallbacks(om, clients.http_fallbacks) {
-        validate_single_match(
+        validate_scan_match(
             om,
             parser,
             clients,
-            dep_vars,
             missing_deps,
-            cache2,
             validation_timeout,
             validation_retries,
             rate_limiter,
@@ -1205,31 +1187,8 @@ async fn validate_single(
         return;
     }
     let cache_key = build_cache_key_with_policy(om, clients.http_fallbacks);
-    // Check cache first
     if let Some(cached) = cache.get(&cache_key) {
-        om.validation_success = cached.is_valid;
-        om.validation_response_body = cached.body.clone();
-        om.validation_response_status = cached.status;
-        om.validation_outcome = cached.outcome;
-        crate::validation::apply_endpoint_variables(
-            &om.rule,
-            &mut om.dependent_captures,
-            cached.endpoint_variables.clone(),
-        );
-        if om.validation_outcome.is_verified_active()
-            || matches!(
-                om.validation_outcome,
-                ValidationOutcome::Assumed | ValidationOutcome::LocallyDerived
-            )
-        {
-            success_count.fetch_add(1, Ordering::Relaxed);
-        } else if matches!(
-            om.validation_outcome,
-            ValidationOutcome::VerifiedInactive | ValidationOutcome::InvalidMaterial
-        ) {
-            fail_count.fetch_add(1, Ordering::Relaxed);
-        }
-        maybe_record_access_map(om, access_map);
+        apply_cached_response(om, &cached, success_count, fail_count, access_map);
         return;
     }
 
@@ -1254,32 +1213,8 @@ async fn validate_single(
             }
             notified.await;
         }
-        // cached result now present
         if let Some(cached) = cache.get(&cache_key) {
-            om.validation_success = cached.is_valid;
-            om.validation_response_body = cached.body.clone();
-            om.validation_response_status = cached.status;
-            om.validation_outcome = cached.outcome;
-            crate::validation::apply_endpoint_variables(
-                &om.rule,
-                &mut om.dependent_captures,
-                cached.endpoint_variables.clone(),
-            );
-            if om.validation_outcome.is_verified_active()
-                || matches!(
-                    om.validation_outcome,
-                    ValidationOutcome::Assumed | ValidationOutcome::LocallyDerived
-                )
-            {
-                success_count.fetch_add(1, Ordering::Relaxed);
-            } else if matches!(
-                om.validation_outcome,
-                ValidationOutcome::VerifiedInactive | ValidationOutcome::InvalidMaterial
-            ) {
-                fail_count.fetch_add(1, Ordering::Relaxed);
-            }
-            maybe_record_access_map(om, access_map);
-            return; // Exit early if cached result is found
+            apply_cached_response(om, &cached, success_count, fail_count, access_map);
         }
         return;
     }
@@ -1287,13 +1222,11 @@ async fn validate_single(
     // Perform validation
     let outcome = ValidationRunOutcome::from_panic_result(
         catch_validation_panic(
-            validate_single_match(
+            validate_scan_match(
                 om,
                 parser,
                 clients,
-                dep_vars,
                 missing_deps,
-                cache2,
                 validation_timeout,
                 validation_retries,
                 rate_limiter,
@@ -1316,7 +1249,7 @@ async fn validate_single(
 ///
 /// Flattens panic handling into a self-describing enum so call sites and
 /// signatures stay readable. Validation timeouts are handled inside
-/// `validate_single_match`, where the module-local de-dupe state can be cleaned.
+/// `validate_scan_match`, where the module-local de-dupe state can be cleaned.
 enum ValidationRunOutcome {
     /// Validation ran to completion; the match's own fields describe whether it
     /// succeeded or failed.
@@ -1334,6 +1267,41 @@ impl ValidationRunOutcome {
     }
 }
 
+fn count_validation_outcome(
+    outcome: ValidationOutcome,
+    success_count: &AtomicUsize,
+    fail_count: &AtomicUsize,
+) {
+    if outcome.is_actionable() {
+        success_count.fetch_add(1, Ordering::Relaxed);
+    } else if matches!(
+        outcome,
+        ValidationOutcome::VerifiedInactive | ValidationOutcome::InvalidMaterial
+    ) {
+        fail_count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn apply_cached_response(
+    om: &mut OwnedBlobMatch,
+    cached: &CachedResponse,
+    success_count: &AtomicUsize,
+    fail_count: &AtomicUsize,
+    access_map: Option<&AccessMapCollector>,
+) {
+    om.validation_success = cached.is_valid;
+    om.validation_response_body = cached.body.clone();
+    om.validation_response_status = cached.status;
+    om.validation_outcome = cached.outcome;
+    crate::validation::apply_endpoint_variables(
+        &om.rule,
+        &mut om.dependent_captures,
+        cached.endpoint_variables.clone(),
+    );
+    count_validation_outcome(om.validation_outcome, success_count, fail_count);
+    maybe_record_access_map(om, access_map);
+}
+
 fn apply_validation_outcome(
     om: &mut OwnedBlobMatch,
     cache_key: &str,
@@ -1344,32 +1312,7 @@ fn apply_validation_outcome(
 ) {
     match outcome {
         ValidationRunOutcome::Completed => {
-            if om.validation_outcome.is_verified_active()
-                || matches!(
-                    om.validation_outcome,
-                    ValidationOutcome::Assumed | ValidationOutcome::LocallyDerived
-                )
-            {
-                success_count.fetch_add(1, Ordering::Relaxed);
-            } else if matches!(
-                om.validation_outcome,
-                ValidationOutcome::VerifiedInactive | ValidationOutcome::InvalidMaterial
-            ) {
-                fail_count.fetch_add(1, Ordering::Relaxed);
-            }
-            cache.insert(
-                cache_key.to_owned(),
-                CachedResponse {
-                    is_valid: om.validation_success,
-                    status: om.validation_response_status,
-                    body: om.validation_response_body.clone(),
-                    outcome: om.validation_outcome,
-                    endpoint_variables: crate::validation::endpoint_variables(
-                        &om.dependent_captures,
-                    ),
-                    timestamp: Instant::now(),
-                },
-            );
+            count_validation_outcome(om.validation_outcome, success_count, fail_count);
         }
         ValidationRunOutcome::Panicked => {
             warn!(
@@ -1383,21 +1326,19 @@ fn apply_validation_outcome(
             ));
             om.validation_response_status = StatusCode::INTERNAL_SERVER_ERROR;
             om.refresh_validation_outcome();
-            cache.insert(
-                cache_key.to_owned(),
-                CachedResponse {
-                    is_valid: om.validation_success,
-                    status: om.validation_response_status,
-                    body: om.validation_response_body.clone(),
-                    outcome: om.validation_outcome,
-                    endpoint_variables: crate::validation::endpoint_variables(
-                        &om.dependent_captures,
-                    ),
-                    timestamp: Instant::now(),
-                },
-            );
         }
     }
+    cache.insert(
+        cache_key.to_owned(),
+        CachedResponse {
+            is_valid: om.validation_success,
+            status: om.validation_response_status,
+            body: om.validation_response_body.clone(),
+            outcome: om.validation_outcome,
+            endpoint_variables: crate::validation::endpoint_variables(&om.dependent_captures),
+            timestamp: Instant::now(),
+        },
+    );
 }
 
 #[cfg(test)]
@@ -2875,7 +2816,6 @@ mod tests {
             Arc::clone(&store),
             &parser,
             &clients,
-            &Arc::new(SkipMap::new()),
             2,
             Some(1..2),
             None,

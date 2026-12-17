@@ -7,7 +7,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
 use tracing::warn;
 use url::Url;
 
@@ -80,6 +79,7 @@ impl ConfluenceContentStatus {
     }
 }
 
+/// Page returned by [`search_pages`].
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ConfluencePage {
     pub id: String,
@@ -88,16 +88,33 @@ pub struct ConfluencePage {
     pub body: Option<ConfluenceBody>,
     #[serde(rename = "_links")]
     pub links: ConfluenceLinks,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ConfluenceLinks {
+    pub webui: String,
+}
+
+// Keep attachment, routing and version metadata private to the download path.
+// Callers can continue to construct ConfluencePage and ConfluenceLinks directly.
+#[derive(Debug, Deserialize, Serialize)]
+struct ContentPage {
+    id: String,
+    title: String,
+    #[serde(default)]
+    body: Option<ConfluenceBody>,
+    #[serde(rename = "_links")]
+    links: ContentLinks,
     // Read to choose the versions endpoint and to find attachments, but not written, so
     // exported pages keep their shape.
     #[serde(rename = "type", default, skip_serializing)]
-    pub content_type: Option<String>,
+    content_type: Option<String>,
     // Written only when an attachment carries an upload comment, which is free text.
     #[serde(default, skip_serializing_if = "has_no_upload_comment")]
-    pub extensions: Option<ConfluenceExtensions>,
+    extensions: Option<ConfluenceExtensions>,
     /// Where the site is opened in a browser, from the search response (`_links.base`).
     #[serde(skip)]
-    pub browse_base: Option<String>,
+    browse_base: Option<String>,
 }
 
 fn has_no_upload_comment(extensions: &Option<ConfluenceExtensions>) -> bool {
@@ -138,15 +155,15 @@ pub struct ConfluenceStorage {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub struct ConfluenceLinks {
-    pub webui: String,
+struct ContentLinks {
+    webui: String,
     #[serde(default, skip_serializing)]
-    pub download: Option<String>,
+    download: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ConfluenceSearchResponse {
-    results: Vec<ConfluencePage>,
+    results: Vec<ContentPage>,
     #[serde(rename = "_links")]
     links: ConfluenceResultLinks,
 }
@@ -170,7 +187,7 @@ fn browsable_base(base: Option<&str>) -> Option<String> {
     usable.then(|| url.as_str().trim_end_matches('/').to_owned())
 }
 
-fn with_browse_base(pages: Vec<ConfluencePage>, base: Option<&str>) -> Vec<ConfluencePage> {
+fn with_browse_base(pages: Vec<ContentPage>, base: Option<&str>) -> Vec<ContentPage> {
     let base = browsable_base(base);
     pages
         .into_iter()
@@ -329,75 +346,36 @@ fn build_download_client(ignore_certs: bool) -> Result<Client> {
     builder.build().context("Failed to build HTTP client")
 }
 
-/// Sends a GET with the bounded 429 retry. Credentials go out only when `auth` is given.
-async fn send_with_retry(
-    client: &Client,
-    auth: Option<&ConfluenceAuth>,
-    url: Url,
-) -> Result<reqwest::Response> {
-    let mut attempt = 0;
-    loop {
-        let request = client.get(url.clone());
-        let request = match auth {
-            Some(auth) => auth.apply(request),
-            None => request,
-        };
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) if attempt < 3 && crate::util::is_transient_reqwest_error(&error) => {
-                tracing::debug!("Retrying a Confluence request after: {}", error.without_url());
-                tokio::time::sleep(crate::util::retry_delay(attempt)).await;
-                attempt += 1;
-                continue;
-            }
-            Err(error) => {
-                return Err(error.without_url()).context("Failed to send Confluence request");
-            }
-        };
-        if matches!(response.status().as_u16(), 502..=504) && attempt < 3 {
-            tokio::time::sleep(crate::util::retry_delay(attempt)).await;
-            attempt += 1;
-            continue;
-        }
-        if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || attempt == 3 {
-            return Ok(response);
-        }
-        let delay = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|secs| Duration::from_secs(secs.min(30)))
-            .unwrap_or_else(|| Duration::from_millis(250 * (1 << attempt)));
-        tokio::time::sleep(delay).await;
-        attempt += 1;
-    }
-}
+const CONFLUENCE_CONNECTION_ERROR: &str = "Failed to send Confluence request";
 
-/// GET with the bounded 429 retry; any other non-success status is an error.
-async fn confluence_get(
+async fn confluence_get<T: serde::de::DeserializeOwned>(
     client: &Client,
     auth: &ConfluenceAuth,
     url: Url,
-) -> Result<reqwest::Response> {
-    let resp = send_with_retry(client, Some(auth), url).await?;
-
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp);
-    }
-    let location =
-        resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-    let body = resp.text().await.unwrap_or_else(|e| format!("Failed to read response: {}", e));
-
-    if let Some(loc) = location {
-        bail!(
-            "Confluence API request returned {} redirect to {}. Check KF_CONFLUENCE_TOKEN and KF_CONFLUENCE_USER",
-            status,
-            loc
-        );
-    }
-    bail!("Confluence API request failed with status {}: {}", status, body);
+) -> Result<T> {
+    crate::util::AtlassianRetries::default()
+        .get(
+            || auth.apply(client.get(url.clone())),
+            CONFLUENCE_CONNECTION_ERROR,
+            |response| async move {
+                let status = response.status();
+                // Both the Location header and an error page can echo sensitive query parameters.
+                if status.is_redirection() {
+                    bail!(
+                        "Confluence API request returned {status} redirect. Check KF_CONFLUENCE_TOKEN and KF_CONFLUENCE_USER"
+                    );
+                }
+                anyhow::ensure!(status.is_success(), "Confluence API request failed with status {status}");
+                // Retry an interrupted read, but never retry malformed JSON.
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(reqwest::Error::without_url)
+                    .context("Failed to read Confluence response body")?;
+                serde_json::from_slice(&bytes).context("Failed to parse Confluence response")
+            },
+        )
+        .await
 }
 
 pub async fn search_pages(
@@ -406,6 +384,24 @@ pub async fn search_pages(
     max_results: usize,
     ignore_certs: bool,
 ) -> Result<Vec<ConfluencePage>> {
+    let pages = search_content(confluence_url, cql, max_results, ignore_certs).await?;
+    Ok(pages
+        .into_iter()
+        .map(|page| ConfluencePage {
+            id: page.id,
+            title: page.title,
+            body: page.body,
+            links: ConfluenceLinks { webui: page.links.webui },
+        })
+        .collect())
+}
+
+async fn search_content(
+    confluence_url: Url,
+    cql: &str,
+    max_results: usize,
+    ignore_certs: bool,
+) -> Result<Vec<ContentPage>> {
     let auth = ConfluenceAuth::from_env()?;
     let client = build_client(ignore_certs)?;
 
@@ -444,10 +440,7 @@ pub async fn search_pages(
             visited.insert(url.as_str().to_owned()),
             "Confluence API repeated a pagination link"
         );
-        let resp = confluence_get(&client, &auth, url).await?;
-
-        let body: ConfluenceSearchResponse =
-            resp.json().await.context("Failed to parse Confluence response")?;
+        let body: ConfluenceSearchResponse = confluence_get(&client, &auth, url).await?;
         let results = with_browse_base(body.results, body.links.base.as_deref());
         if results.is_empty() {
             consecutive_empty_pages += 1;
@@ -550,13 +543,11 @@ async fn fetch_page_versions(
             visited.insert(url.as_str().to_owned()),
             "Confluence API repeated a pagination link"
         );
-        let resp = confluence_get(client, auth, url).await.with_context(|| {
+        let body: ConfluenceVersionsResponse = confluence_get(client, auth, url).await.with_context(|| {
             format!(
                 "Failed to fetch the versions of content {page_id}; --include-versions uses the Confluence Cloud v2 API"
             )
         })?;
-        let body: ConfluenceVersionsResponse =
-            resp.json().await.context("Failed to parse Confluence versions response")?;
         let keep_going = empty.keep_going(body.results.is_empty());
         entries.extend(body.results);
         if keep_going {
@@ -621,7 +612,7 @@ async fn list_pages_by_status(
     max_results: usize,
     ignore_certs: bool,
     include_attachments: bool,
-) -> Result<Vec<ConfluencePage>> {
+) -> Result<Vec<ContentPage>> {
     let unlimited =
         kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results;
     if !unlimited && max_results == 0 {
@@ -673,9 +664,7 @@ async fn list_pages_by_status(
                     visited.insert(url.as_str().to_owned()),
                     "Confluence API repeated a pagination link"
                 );
-                let resp = confluence_get(&client, &auth, url).await?;
-                let body: ConfluenceSearchResponse =
-                    resp.json().await.context("Failed to parse Confluence response")?;
+                let body: ConfluenceSearchResponse = confluence_get(&client, &auth, url).await?;
                 let keep_going = empty.keep_going(body.results.is_empty());
                 pages.extend(with_browse_base(body.results, body.links.base.as_deref()));
                 if keep_going {
@@ -714,9 +703,7 @@ async fn space_id(
         .pop_if_empty()
         .extend(["api", "v2", "spaces"]);
     url.query_pairs_mut().append_pair("keys", key).append_pair("limit", "1");
-    let resp = confluence_get(client, auth, url).await?;
-    let body: ConfluenceV2List<serde_json::Value> =
-        resp.json().await.context("Failed to parse Confluence spaces response")?;
+    let body: ConfluenceV2List<serde_json::Value> = confluence_get(client, auth, url).await?;
     Ok(body
         .results
         .first()
@@ -745,9 +732,7 @@ async fn fetch_v2_list<T: serde::de::DeserializeOwned>(
             visited.insert(url.as_str().to_owned()),
             "Confluence API repeated a pagination link"
         );
-        let resp = confluence_get(client, auth, url).await?;
-        let body: ConfluenceV2List<T> =
-            resp.json().await.context("Failed to parse Confluence response")?;
+        let body: ConfluenceV2List<T> = confluence_get(client, auth, url).await?;
         let keep_going = empty.keep_going(body.results.is_empty());
         base = base.or(body.links.base);
         items.extend(body.results);
@@ -778,12 +763,12 @@ struct ConfluenceV2Attachment {
 
 impl ConfluenceV2Attachment {
     /// The same shape a search returns for an attachment, so one path downloads both.
-    fn into_page(self, page_id: &str, browse_base: Option<String>) -> ConfluencePage {
-        ConfluencePage {
+    fn into_page(self, page_id: &str, browse_base: Option<String>) -> ContentPage {
+        ContentPage {
             id: self.id,
             title: self.title,
             body: None,
-            links: ConfluenceLinks {
+            links: ContentLinks {
                 webui: self.webui_link.unwrap_or_else(|| {
                     format!("/pages/viewpageattachments.action?pageId={page_id}")
                 }),
@@ -810,7 +795,7 @@ async fn list_current_pages(
     spaces: &[String],
     max_results: Option<usize>,
     include_attachments: bool,
-) -> Result<Vec<ConfluencePage>> {
+) -> Result<Vec<ContentPage>> {
     // Each entry is the path below `api/v2` that holds `pages` and `blogposts`.
     let mut scopes: Vec<Vec<String>> = Vec::new();
     if spaces.is_empty() {
@@ -823,7 +808,7 @@ async fn list_current_pages(
         }
     }
 
-    let mut listed: Vec<(ConfluencePage, &'static str)> = Vec::new();
+    let mut listed: Vec<(ContentPage, &'static str)> = Vec::new();
     for scope in &scopes {
         for collection in ["pages", "blogposts"] {
             let mut first = site_url.clone();
@@ -840,7 +825,7 @@ async fn list_current_pages(
                 .append_pair("body-format", "storage")
                 .append_pair("limit", &CONFLUENCE_PAGE_SIZE.to_string());
             let remaining = max_results.map(|max| max.saturating_sub(listed.len()));
-            let (pages, base) = fetch_v2_list::<ConfluencePage>(client, auth, first, remaining)
+            let (pages, base) = fetch_v2_list::<ContentPage>(client, auth, first, remaining)
                 .await
                 .with_context(|| {
                     format!(
@@ -1097,76 +1082,7 @@ fn attachment_file_name(index: usize, id: &str, title: &str) -> String {
     format!("{index}-{}-{title}", sanitize_filename_component(id))
 }
 
-/// Downloads one attachment to `dest`. Returns false, leaving no file, when it exceeds `limit`.
-async fn download_attachment(
-    client: &Client,
-    auth: &ConfluenceAuth,
-    url: Url,
-    dest: &Path,
-    limit: Option<u64>,
-) -> Result<bool> {
-    let origin = url.origin();
-    let https_only = url.scheme() == "https";
-    let mut url = url;
-    let mut redirects = 0;
-    let response = loop {
-        // Cloud redirects to a pre-signed media URL; credentials stay with Confluence.
-        let credentials = (url.origin() == origin).then_some(auth);
-        let response = send_with_retry(client, credentials, url.clone()).await?;
-        if !response.status().is_redirection() {
-            break response;
-        }
-        anyhow::ensure!(
-            redirects < MAX_ATTACHMENT_REDIRECTS,
-            "Confluence attachment download redirected too many times"
-        );
-        redirects += 1;
-        let location = response
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .context("Confluence attachment redirect has no Location")?;
-        url = url.join(location).context("Confluence attachment redirect is not a valid URL")?;
-        anyhow::ensure!(
-            url.scheme() == "https" || (url.scheme() == "http" && !https_only),
-            "Confluence attachment redirect does not use HTTPS"
-        );
-    };
-    let status = response.status();
-    anyhow::ensure!(
-        status.is_success(),
-        "Confluence attachment download failed with status {status}"
-    );
-    if let (Some(limit), Some(length)) = (limit, response.content_length())
-        && length > limit
-    {
-        return Ok(false);
-    }
-
-    let mut file = tokio::fs::File::create(dest)
-        .await
-        .with_context(|| format!("Failed to create {}", dest.display()))?;
-    let mut body = response.bytes_stream();
-    let mut written = 0u64;
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk
-            .map_err(reqwest::Error::without_url)
-            .context("Failed while downloading a Confluence attachment")?;
-        written = written.saturating_add(chunk.len() as u64);
-        if limit.is_some_and(|limit| written > limit) {
-            drop(file);
-            let _ = tokio::fs::remove_file(dest).await;
-            return Ok(false);
-        }
-        file.write_all(&chunk)
-            .await
-            .with_context(|| format!("Failed to write {}", dest.display()))?;
-    }
-    file.flush().await.with_context(|| format!("Failed to write {}", dest.display()))?;
-    Ok(true)
-}
-
-/// Retries a download cut short by a dropped connection, which large files often suffer.
+/// Follow redirects with a single retry allowance for the whole download.
 async fn download_attachment_with_retry(
     client: &Client,
     auth: &ConfluenceAuth,
@@ -1174,18 +1090,55 @@ async fn download_attachment_with_retry(
     dest: &Path,
     limit: Option<u64>,
 ) -> Result<bool> {
-    let mut attempt = 0;
-    loop {
-        match download_attachment(client, auth, url.clone(), dest, limit).await {
-            Err(error) if attempt < 2 && crate::util::is_transient_transport_error(&error) => {
-                tracing::debug!("Retrying a Confluence attachment download after: {error:#}");
-                let _ = tokio::fs::remove_file(dest).await;
-                tokio::time::sleep(crate::util::retry_delay(attempt)).await;
-                attempt += 1;
-            }
-            result => return result,
+    enum Download {
+        Redirect(Url),
+        Complete(bool),
+    }
+
+    let origin = url.origin();
+    let https_only = url.scheme() == "https";
+    let mut url = url.clone();
+    let mut retries = crate::util::AtlassianRetries::default();
+    for _ in 0..=MAX_ATTACHMENT_REDIRECTS {
+        // Cloud redirects to a pre-signed media URL; credentials stay with Confluence.
+        let request = || {
+            let request = client.get(url.clone());
+            if url.origin() == origin { auth.apply(request) } else { request }
+        };
+        let result = retries
+            .get(request, CONFLUENCE_CONNECTION_ERROR, |response| async move {
+                let status = response.status();
+                if status.is_redirection() {
+                    let location = response
+                        .headers()
+                        .get(header::LOCATION)
+                        .and_then(|value| value.to_str().ok())
+                        .context("Confluence attachment redirect has no Location")?;
+                    let next = response
+                        .url()
+                        .join(location)
+                        .context("Confluence attachment redirect is not a valid URL")?;
+                    anyhow::ensure!(
+                        next.scheme() == "https" || (next.scheme() == "http" && !https_only),
+                        "Confluence attachment redirect does not use HTTPS"
+                    );
+                    return Ok(Download::Redirect(next));
+                }
+                anyhow::ensure!(
+                    status.is_success(),
+                    "Confluence attachment download failed with status {status}"
+                );
+                crate::util::save_atlassian_attachment(response, dest, limit)
+                    .await
+                    .map(Download::Complete)
+            })
+            .await?;
+        match result {
+            Download::Redirect(next) => url = next,
+            Download::Complete(saved) => return Ok(saved),
         }
     }
+    bail!("Confluence attachment download redirected too many times")
 }
 
 /// Sizes in warnings, in the unit people compare against `--max-file-size`.
@@ -1302,14 +1255,12 @@ async fn fetch_database_part<T: serde::de::DeserializeOwned>(
             visited.insert(url.as_str().to_owned()),
             "Confluence API repeated a pagination link"
         );
-        let resp = confluence_get(client, auth, url).await.with_context(|| {
+        let body: ConfluenceV2List<T> = confluence_get(client, auth, url).await.with_context(|| {
             format!(
                 "Failed to fetch the {part} of database {database_id}; --include-databases uses \
                  an experimental Confluence Cloud v2 API"
             )
         })?;
-        let body: ConfluenceV2List<T> =
-            resp.json().await.context("Failed to parse Confluence database response")?;
         let keep_going = empty.keep_going(body.results.is_empty());
         items.extend(body.results);
         if keep_going {
@@ -1349,17 +1300,38 @@ fn database_text(fields: &[ConfluenceDatabaseField], entries: &[serde_json::Valu
     out
 }
 
+/// Download pages matching a CQL query using the default content selection.
+#[allow(clippy::ptr_arg)] // Preserve the original function signature.
 pub async fn download_pages_to_dir(
+    confluence_url: Url,
+    cql: &str,
+    max_results: usize,
+    ignore_certs: bool,
+    output_dir: &PathBuf,
+) -> Result<Vec<(PathBuf, String)>> {
+    download_pages_to_dir_with_options(
+        confluence_url,
+        Some(cql),
+        max_results,
+        ignore_certs,
+        output_dir,
+        ConfluenceFetchOptions::default(),
+    )
+    .await
+}
+
+/// Download content selected by CQL, status listings, or both.
+pub async fn download_pages_to_dir_with_options(
     confluence_url: Url,
     cql: Option<&str>,
     max_results: usize,
     ignore_certs: bool,
-    output_dir: &PathBuf,
+    output_dir: &Path,
     options: ConfluenceFetchOptions,
 ) -> Result<Vec<(PathBuf, String)>> {
     tokio::fs::create_dir_all(output_dir).await?;
     let mut pages = match cql {
-        Some(cql) => search_pages(confluence_url.clone(), cql, max_results, ignore_certs).await?,
+        Some(cql) => search_content(confluence_url.clone(), cql, max_results, ignore_certs).await?,
         None => Vec::new(),
     };
     if !options.statuses.is_empty() {
@@ -1592,11 +1564,10 @@ mod tests {
         let output_dir = tempfile::tempdir().unwrap();
         let paths = with_confluence_token(super::download_pages_to_dir(
             Url::parse(&server.uri()).unwrap(),
-            Some("type=page"),
+            "type=page",
             10,
             false,
             &output_dir.path().to_path_buf(),
-            super::ConfluenceFetchOptions::default(),
         ))
         .await
         .unwrap();
@@ -2084,7 +2055,7 @@ mod tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let output_dir = dir.path().to_path_buf();
-        let paths = with_confluence_token(super::download_pages_to_dir(
+        let paths = with_confluence_token(super::download_pages_to_dir_with_options(
             Url::parse(&server.uri()).unwrap(),
             Some("type=page"),
             5,
@@ -2123,12 +2094,12 @@ mod tests {
         dir: &std::path::Path,
         include_versions: bool,
     ) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
-        with_confluence_token(super::download_pages_to_dir(
+        with_confluence_token(super::download_pages_to_dir_with_options(
             Url::parse(base).unwrap(),
             Some("type=page"),
             5,
             false,
-            &dir.to_path_buf(),
+            dir,
             super::ConfluenceFetchOptions { include_versions, ..Default::default() },
         ))
         .await
@@ -2439,12 +2410,12 @@ mod tests {
         max_results: usize,
         options: super::ConfluenceFetchOptions,
     ) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
-        with_confluence_token(super::download_pages_to_dir(
+        with_confluence_token(super::download_pages_to_dir_with_options(
             Url::parse(base).unwrap(),
             cql,
             max_results,
             false,
-            &dir.to_path_buf(),
+            dir,
             options,
         ))
         .await
@@ -3101,12 +3072,12 @@ mod tests {
         include_attachments: bool,
         max_attachment_bytes: Option<u64>,
     ) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
-        with_confluence_token(super::download_pages_to_dir(
+        with_confluence_token(super::download_pages_to_dir_with_options(
             Url::parse(base).unwrap(),
             Some("type=attachment"),
             5,
             false,
-            &dir.to_path_buf(),
+            dir,
             super::ConfluenceFetchOptions {
                 include_attachments,
                 max_attachment_bytes,
@@ -3146,12 +3117,12 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = with_confluence_token(super::download_pages_to_dir(
+        let paths = with_confluence_token(super::download_pages_to_dir_with_options(
             Url::parse(&server.uri()).unwrap(),
             Some("type=attachment"),
             5,
             false,
-            &dir.path().to_path_buf(),
+            dir.path(),
             super::ConfluenceFetchOptions {
                 include_attachments: true,
                 path_selection: crate::path_selection::PathSelection {
@@ -3547,6 +3518,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attachment_redirects_share_the_original_retry_budget() {
+        let server = MockServer::start().await;
+        let limited = ResponseTemplate::new(429).insert_header("retry-after", "0");
+        Mock::given(path("/attachment"))
+            .respond_with(limited.clone())
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/attachment"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/media"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/media")).respond_with(limited).expect(2).mount(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("file");
+        let error = super::download_attachment_with_retry(
+            &super::build_download_client(false).unwrap(),
+            &super::ConfluenceAuth { user: None, token: "test".into() },
+            &Url::parse(&format!("{}/attachment", server.uri())).unwrap(),
+            &dest,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("429"), "{error:#}");
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn complete_but_invalid_json_is_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = with_confluence_token(search_pages(
+            Url::parse(&server.uri()).unwrap(),
+            "type=page",
+            10,
+            false,
+        ))
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Failed to parse Confluence response"));
+    }
+
+    #[tokio::test]
     async fn a_gateway_error_or_dropped_connection_is_retried() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let server = MockServer::start().await;
@@ -3557,38 +3578,42 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
             .expect(1)
             .mount(&server)
             .await;
         let client = super::build_client(false).unwrap();
+        let auth = super::ConfluenceAuth { user: None, token: "test".into() };
 
-        let response = super::send_with_retry(
+        let response: serde_json::Value = super::confluence_get(
             &client,
-            None,
+            &auth,
             Url::parse(&format!("{}/x", server.uri())).unwrap(),
         )
         .await
         .unwrap();
-        assert_eq!(response.status(), 200);
+        assert_eq!(response, json!({}));
 
-        let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await else {
-            return;
-        };
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
             drop(listener.accept().await.unwrap());
+            // The following GET succeeds at the HTTP level but loses the JSON body.
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0u8; 1024];
             let _ = stream.read(&mut request).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{").await.unwrap();
+            drop(stream);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut request).await;
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
                 .await
                 .unwrap();
         });
         let url = Url::parse(&format!("http://{address}/x")).unwrap();
-        let response = super::send_with_retry(&client, None, url).await.unwrap();
-        assert_eq!(response.status(), 200);
+        let response: serde_json::Value = super::confluence_get(&client, &auth, url).await.unwrap();
+        assert_eq!(response, json!({}));
     }
 
     #[test]
@@ -3744,12 +3769,12 @@ mod tests {
         dir: &std::path::Path,
         include_databases: bool,
     ) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
-        with_confluence_token(super::download_pages_to_dir(
+        with_confluence_token(super::download_pages_to_dir_with_options(
             Url::parse(base).unwrap(),
             Some("type=database"),
             5,
             false,
-            &dir.to_path_buf(),
+            dir,
             super::ConfluenceFetchOptions { include_databases, ..Default::default() },
         ))
         .await

@@ -100,10 +100,10 @@ use kingfisher::{
         commands::{inputs::InputSpecifierArgs, rules::RulesCommand},
         global::Command,
     },
-    direct_access_map, direct_revoke, direct_validate, findings_store,
+    direct_access_map, direct_revoke, direct_validate,
     findings_store::FindingsStore,
     gitea, github, huggingface,
-    reporter::{DetailsReporter, ScanAuditContext, styles::Styles},
+    reporter::{DetailsReporter, ScanAuditContext, filtered_validation_outcome, styles::Styles},
     scanner::{load_and_record_rules, run_scan_with_pre_commit_files, write_scan_preview},
     update::{UpdateCheckStatus, check_for_update_async, rewrite_argv_for_reexec},
     util::tokio_blocking_threads_limit,
@@ -118,7 +118,7 @@ use tracing_subscriber::{
 };
 
 use crate::cli::commands::{
-    scan::{ListRepositoriesCommand, ScanArgs, ScanOperation},
+    scan::{ListRepositoriesCommand, ScanArgs, ScanOperation, ValidationFilter},
     view,
 };
 
@@ -298,7 +298,7 @@ fn run(
         Command::Validate(_) => 1, // Single validation request
         Command::Revoke(_) => 1,   // Single revocation request
         Command::BlastRadius(_) => 1,
-        Command::View(_) => 1,
+        Command::View(_) | Command::Diff(_) => 1,
         Command::Config(_) => 1,
     };
 
@@ -660,43 +660,22 @@ fn warn_on_alert_misconfiguration(scan_args: &cli::commands::scan::ScanArgs) {
     }
 }
 
-pub fn determine_exit_code(datastore: &Arc<Mutex<findings_store::FindingsStore>>) -> i32 {
-    // exit with code 200 if _any_ findings are discovered
-    // exit with code 205 if VALIDATED findings are discovered
-    // exit with code 0 if there are NO findings discovered
-    let ds = datastore.lock().unwrap();
-
-    // Only consider visible matches when determining the exit code
-    let all_matches = ds
-        .get_matches()
-        .iter()
-        .filter(|msg| {
-            let (_, _, match_item) = &***msg;
-            match_item.visible
-        })
-        .collect::<Vec<_>>();
-
-    if all_matches.is_empty() {
-        // No findings discovered
-        0
-    } else {
-        // Check if there are any validated findings
-        let validated_matches = all_matches
-            .iter()
-            .filter(|msg| {
-                let (_, _, match_item) = &****msg;
-                match_item.rule.syntax().is_authoritative()
-                    && match_item.validation_outcome.is_verified_active()
-            })
-            .count();
-        if validated_matches > 0 {
-            // Validated findings discovered
-            205
-        } else {
-            // Findings discovered, but not validated
-            200
+fn determine_exit_code(datastore: &FindingsStore, filter: ValidationFilter) -> u8 {
+    let mut code = 0;
+    for message in datastore.get_matches() {
+        // Hidden helpers and baseline-suppressed matches never affect the exit code.
+        let finding = &message.2;
+        if !finding.visible {
+            continue;
+        }
+        if let Some(outcome) = filtered_validation_outcome(finding, filter) {
+            if outcome.is_verified_active() {
+                return 205;
+            }
+            code = 200;
         }
     }
+    code
 }
 
 fn effective_scan_args(
@@ -740,6 +719,7 @@ async fn async_main(
             Ok(if failed { AsyncMainOutcome::Exit(1) } else { AsyncMainOutcome::Done })
         }
         Command::View(view_args) => view::run(view_args).await.map(|_| AsyncMainOutcome::Done),
+        Command::Diff(args) => app::diff::run(args).map(|_| AsyncMainOutcome::Done),
         Command::BlastRadius(blast_radius_args) => {
             if blast_radius_args.rule.is_none() {
                 let view_report = blast_radius_args.view_report;
@@ -954,7 +934,10 @@ async fn async_main(
                         {
                             let _ = writeln!(std::io::stderr(), "{}", styled);
                         }
-                        let exit_code = determine_exit_code(&datastore);
+                        let exit_code = determine_exit_code(
+                            &datastore.lock().unwrap(),
+                            scan_args.effective_validation_filter(),
+                        );
 
                         // Dispatch alert webhooks (best-effort; failures are warned, not fatal).
                         if !scan_args.alert_webhook.is_empty() {
@@ -1039,7 +1022,7 @@ async fn async_main(
                             eprintln!("Failed to close temporary directory: {}", e);
                         }
 
-                        return Ok(AsyncMainOutcome::Exit(exit_code as u8));
+                        return Ok(AsyncMainOutcome::Exit(exit_code));
                     }
                     ScanOperation::ListRepositories(list_command) => match list_command {
                         ListRepositoriesCommand::Github { api_url, specifiers } => {
@@ -1149,8 +1132,8 @@ async fn async_main(
                         run_rules_list(list_args)?;
                     }
                 },
-                Command::View(_) => {
-                    anyhow::bail!("View command should not reach this branch")
+                Command::View(_) | Command::Diff(_) => {
+                    anyhow::bail!("Offline report command should not reach this branch")
                 }
                 Command::BlastRadius(_) => {
                     anyhow::bail!("BlastRadius command should not reach this branch")

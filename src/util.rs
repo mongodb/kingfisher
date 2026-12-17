@@ -339,6 +339,111 @@ pub fn retry_delay(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_secs(1 << attempt.min(4))
 }
 
+/// One retry allowance for a logical GET, including the response body and any
+/// redirect hops. Retrying the entire download around a separate request retry
+/// loop would multiply the number of attempts on a persistent failure.
+#[derive(Default)]
+pub(crate) struct AtlassianRetries {
+    retries: u32,
+}
+
+impl AtlassianRetries {
+    pub(crate) async fn get<T, F: Future<Output = anyhow::Result<T>>>(
+        &mut self,
+        request: impl Fn() -> reqwest::RequestBuilder,
+        context: &'static str,
+        read: impl Fn(reqwest::Response) -> F,
+    ) -> anyhow::Result<T> {
+        use std::time::Duration;
+
+        const MAX_RETRIES: u32 = 3;
+        loop {
+            let result = match request().send().await {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    if self.retries < MAX_RETRIES && matches!(status, 429 | 502..=504) {
+                        let delay = if status == 429 {
+                            response
+                                .headers()
+                                .get(reqwest::header::RETRY_AFTER)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .map(|secs| Duration::from_secs(secs.min(30)))
+                                .unwrap_or_else(|| Duration::from_millis(250 << self.retries))
+                        } else {
+                            retry_delay(self.retries)
+                        };
+                        drop(response);
+                        self.retries += 1;
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    read(response).await
+                }
+                // Query strings can include search text or signed download parameters.
+                Err(error) => Err(anyhow::Error::new(error.without_url()).context(context)),
+            };
+            match result {
+                Err(error)
+                    if self.retries < MAX_RETRIES && is_transient_transport_error(&error) =>
+                {
+                    tracing::debug!("Retrying an Atlassian GET after: {error:#}");
+                    let delay = retry_delay(self.retries);
+                    self.retries += 1;
+                    tokio::time::sleep(delay).await;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+/// Stream an attachment into a fresh file on every attempt. Discard a partial
+/// file before retrying or skipping an oversized download.
+pub(crate) async fn save_atlassian_attachment(
+    mut response: reqwest::Response,
+    dest: &Path,
+    limit: Option<u64>,
+) -> anyhow::Result<bool> {
+    use anyhow::Context;
+    use tokio::io::AsyncWriteExt;
+
+    if let (Some(limit), Some(length)) = (limit, response.content_length())
+        && length > limit
+    {
+        return Ok(false);
+    }
+
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .with_context(|| format!("Failed to create {}", dest.display()))?;
+    let mut written = 0u64;
+    let result = async {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Failed while downloading an attachment")?
+        {
+            written = written.saturating_add(chunk.len() as u64);
+            if limit.is_some_and(|limit| written > limit) {
+                return Ok(false);
+            }
+            file.write_all(&chunk)
+                .await
+                .with_context(|| format!("Failed to write {}", dest.display()))?;
+        }
+        file.flush().await.with_context(|| format!("Failed to write {}", dest.display()))?;
+        Ok(true)
+    }
+    .await;
+    drop(file);
+    if !matches!(result, Ok(true)) {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    result
+}
+
 /// Heuristic check whether a path points to test files or directories.
 ///
 /// Looks for common substrings like "test", "tests", "spec", "fixture", or

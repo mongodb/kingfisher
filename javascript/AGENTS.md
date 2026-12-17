@@ -28,7 +28,13 @@ Guidance for extending and maintaining the JavaScript/TypeScript SDK.
 
 - Preserve public exports, CJS/ESM and subpath class identity, [TypeScript declarations](index.d.ts),
   defaults, serialization shapes, byte-offset semantics, and lossless string fingerprints.
-  Add capabilities through explicit options or composable APIs, not silent scope expansion.
+  Keep new capabilities opt-in and preserve the default input scope.
+  Keep subpath declarations and runtime exports aligned with [package.json](package.json).
+  The build copies the addon but does not regenerate the loader or declarations.
+- Follow [the rule guide](../docs/RULES.md) for rule changes. Exercise both custom
+  formats with `node examples/custom-rules.mjs` from a built `javascript/` checkout.
+  Preserve the distinction between loading helpers (`includeDependencies`), selecting
+  original findings for validation (`candidates`) and filtering reports.
 - Preserve original per-input raw findings and scan context, including invisible
   component helpers, until dependent validation completes. Keep original native
   `ValidationResult` snapshots for analysis and revocation; never rebuild operational
@@ -83,7 +89,10 @@ Guidance for extending and maintaining the JavaScript/TypeScript SDK.
   root `make notices` updates attribution; `npm run check:notices` verifies coverage.
 - Add commented runnable [examples](examples) and update the [SDK guide](../docs/JAVASCRIPT.md)
   and [package README](README.md) for public changes. Keep sample output redacted.
-- **1.1.2 is the prepared stable npm SDK version**, versioned independently of the CLI, Python
+- Run `python3 -m unittest scripts.tests.test_node_sdk_docs` from the repository
+  root after SDK documentation changes. The [npm preflight](../scripts/check-node-sdk-release.py)
+  counts packaged READMEs and examples as release inputs.
+- **1.1.3 is the prepared stable npm SDK version**, versioned independently of the CLI, Python
   SDK, and Rust crates. Follow semantic versioning for SDK changes; do not bump it
   just for a CLI release. Follow the [npm publishing guidance](../docs/PUBLISHING.md#npm-publishing-with-github-actions); account
   changes, tags, and uploads require separate authorization. Never publish the

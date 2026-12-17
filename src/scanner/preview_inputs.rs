@@ -320,6 +320,7 @@ fn write_content_filters(out: &mut impl Write, args: &ScanArgs) -> io::Result<()
     write_field(out, "Base64 decoding", yes_no(!args.no_base64 && !args.turbo))?;
     write_field(out, "Inline ignore directives", yes_no(!args.no_inline_ignore))?;
     write_field(out, "Rule-level substring ignores", yes_no(!args.no_ignore_if_contains))?;
+    write_field(out, "Built-in safe-list", yes_no(!args.no_safe_list))?;
     write_field(out, "Report findings", args.effective_validation_filter())?;
     if let Some(path) = &args.baseline_file {
         writeln!(out, "    Baseline  {:?}", path.as_os_str())?;

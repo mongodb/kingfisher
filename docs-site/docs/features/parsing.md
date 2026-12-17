@@ -5,53 +5,39 @@ description: "Available language parser backends and the scan-time context verif
 
 # Kingfisher Source Code Parsing
 
-Kingfisher uses a parser-based context verifier as a second pass on supported source files. After its initial regex scan (powered by Vectorscan/Hyperscan), it extracts assignment-style snippets from code and configuration files to confirm that generic keyword+token matches appear in plausible contexts.
+Kingfisher uses [context verification](../features/context-verification.md) to filter
+ambiguous regex hits in **HTML and CSS**. It checks whether a value appears in
+an attribute, element text, embedded code, or a CSS declaration.
 
-The implementation favors lightweight extractors over full AST parsing:
+The [parser module](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-scanner/src/context/parser/mod.rs)
+provides three kinds of extractors.
 
-- **Handwritten lexers** for common programming and config languages — comment-aware stripping followed by regex-based `key = value` extraction
-- **`tl`** for HTML — attribute values, element text, and embedded `<script>` / `<style>` delegation
-- **`cssparser`** for CSS — declaration parsing via Mozilla’s CSS tokenizer
+- **Handwritten lexers** extract `key = value` pairs from code and configuration files.
+- **`tl`** reads HTML attributes and element text. The JavaScript lexer handles
+  embedded `<script>` blocks and the CSS extractor handles `<style>` blocks.
+- **`cssparser`** tokenizes CSS declarations and function arguments.
 
-> **History:** Earlier parser implementations relied on 17 statically-linked
-> grammar crates and required building a full syntax tree just to extract
-> assignment pairs. The current lexer-based approach achieves the same extraction
-> quality without building a full syntax tree or depending on external grammars.
+Earlier versions linked 17 tree-sitter grammar crates. Removing those grammars
+reduced the release binary size. The current extractors recognize selected
+patterns and can miss valid assignments.
 
 ## How It’s Called
 
-In the scanning phase (in the Matcher’s implementation), Kingfisher does the following:
-
-- **Primary Regex Pass:** Kingfisher always scans the full blob with Vectorscan/Hyperscan first.
-- **Candidate Selection:** Findings from rules classified as context-dependent become parser-verification candidates.
-- **Language Detection:** If a language string is provided (for example from metadata or extension), the code maps it to a supported parser backend.
-- **Parsing and Querying:** The parser streams normalized snippets such as `key = value` without materializing a full syntax tree.
-- **Verification Decision:** Strict contextual candidates are kept only if parser-extracted context verifies the matched secret. More explicit assignment-style rules can still survive on raw regex evidence when parser verification is unavailable.
+After the initial Vectorscan/Hyperscan and regex checks, the CLI matcher runs
+eligible rules against normalized snippets from the parser. It keeps a match
+if the same rule captures the same secret bytes in any snippet from the blob.
+This step can discard existing hits but cannot add new ones.
 
 ## Supported Languages
 
-The design supports many common source code languages. The Language enum (defined in the parser module) includes variants for:
-
-- **Scripting:** Bash, Python, Ruby, PHP
-- **Compiled languages:** C, C++, C#, Rust, Java
-- **Web-related languages:** CSS, HTML, JavaScript, TypeScript, YAML, TOML
-- **Others:** Go
-
-These are available parser backends. The scanner currently invokes its context
-verification gate only for HTML and CSS; other source languages, including Python,
-do not receive comment/docstring filtering from that gate.
+The `Language` enum includes Bash, C, C++, C#, CSS, Go, HTML, Java, JavaScript,
+PHP, Python, Ruby, Rust, TOML, TypeScript, and YAML. Only HTML and CSS trigger
+verification during scans. For example, a standalone Python file receives no
+comment or docstring filtering from this step.
 
 ## When Context Verification Is Not Called
 
-Context verification is skipped in certain cases:
-
-- **No Language Identified:** If the file isn’t recognized as belonging to one of the supported languages or no language hint is provided, the context verifier isn’t even constructed.
-- **Non-source Files:** Binary files or files that aren’t expected to contain code (or aren’t extracted from archives) bypass parser-based context verification.
-- **Large Blobs:** Files larger than 2 MiB skip context verification to avoid spending time on generated or minified content.
-- **Verification Errors:** If extraction fails, rules whose match profile strictly requires parser confirmation are suppressed. Assignment-style contextual rules can still fall back to their raw regex hit.
-
-## Summary
-
-Parser-based context verification is conditional and complementary. The scan-time gate is called only for eligible HTML or CSS blobs, and its role is to reduce noisy strict-context findings by checking them against extracted code/config structure without unnecessarily dropping clear assignment-style secrets from raw text inputs.
-
-This layered approach helps improve the accuracy of secret detection while maintaining high performance.
+The CLI skips verification for blobs larger than 2 MiB, scans with `--turbo`,
+and inputs without an HTML or CSS language hint. Self-identifying rules,
+Base64-derived matches, and secrets containing invalid UTF-8 also bypass the
+check. Skipping verification leaves the regex matches unchanged.

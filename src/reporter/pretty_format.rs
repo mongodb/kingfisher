@@ -22,10 +22,10 @@ impl DetailsReporter {
         mut writer: W,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
-        let envelope = self.build_report_envelope(args)?;
+        let envelope = self.build_report_records(args)?;
         let num_findings = envelope.findings.len();
         for (index, record) in envelope.findings.iter().enumerate() {
-            self.write_finding_record(&mut writer, record, index + 1, num_findings)?;
+            self.write_finding_record(&mut writer, record)?;
             if index + 1 != num_findings {
                 writeln!(writer)?;
             }
@@ -96,25 +96,18 @@ impl DetailsReporter {
         &self,
         writer: &mut W,
         record: &FindingReporterRecord,
-        _finding_num: usize,
-        _num_findings: usize,
     ) -> Result<()> {
+        use kingfisher_core::ValidationOutcome;
+
         let validation_outcome = record.finding.validation.outcome;
-        let is_active = validation_outcome.is_verified_active();
-        let is_high_confidence = validation_outcome == kingfisher_core::ValidationOutcome::Assumed;
-        let is_local = validation_outcome == kingfisher_core::ValidationOutcome::LocallyDerived;
-        let is_actionable = is_active || is_high_confidence || is_local;
-        let lock_icon = if is_active {
-            "🔓 "
-        } else if is_high_confidence {
-            "🔒 "
-        } else if is_local {
-            "◇ "
-        } else {
-            ""
+        let lock_icon = match validation_outcome {
+            ValidationOutcome::VerifiedActive => "🔓 ",
+            ValidationOutcome::Assumed => "🔒 ",
+            ValidationOutcome::LocallyDerived => "◇ ",
+            _ => "",
         };
-        let formatted_heading = format!("{}{}", lock_icon, record.rule.title);
-        if is_actionable {
+        let formatted_heading = format_args!("{}{}", lock_icon, record.rule.title);
+        if validation_outcome.is_actionable() {
             writeln!(writer, "{}", self.style_finding_active_heading(formatted_heading))?;
         } else {
             writeln!(writer, "{}", self.style_finding_heading(formatted_heading))?;
@@ -288,18 +281,14 @@ impl<'a> Display for PrettyFindingRecord<'a> {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         let reporter = self.0;
         let record = self.1;
-        let validation_outcome = record.finding.validation.outcome;
-        let is_active = validation_outcome.is_verified_active();
-        let is_high_confidence = validation_outcome == kingfisher_core::ValidationOutcome::Assumed;
-        let is_local = validation_outcome == kingfisher_core::ValidationOutcome::LocallyDerived;
-        let is_actionable = is_active || is_high_confidence || is_local;
-        let style_fn: Box<dyn Fn(&str) -> String> = if is_actionable {
-            Box::new(|s| reporter.style_active_creds(s).to_string())
-        } else {
-            Box::new(|s| reporter.style_match(s).to_string())
-        };
         let finding = &record.finding;
-        writeln!(f, " |Finding.........: {}", style_fn(&finding.snippet))?;
+        let is_actionable = finding.validation.outcome.is_actionable();
+        let style = if is_actionable {
+            &reporter.styles.style_active_creds
+        } else {
+            &reporter.styles.style_match
+        };
+        writeln!(f, " |Finding.........: {}", style.apply_to(&finding.snippet))?;
         writeln!(f, " |Description.....: {}", record.rule.description)?;
         if let Some(enc) = &finding.encoding {
             writeln!(f, " |Encoding........: {}", enc)?;
@@ -317,7 +306,7 @@ impl<'a> Display for PrettyFindingRecord<'a> {
             writeln!(f, " |Validation......: {}", finding.validation.status)?;
         }
         if !finding.validation.response.is_empty() {
-            writeln!(f, " |__Response......: {}", style_fn(&finding.validation.response))?;
+            writeln!(f, " |__Response......: {}", style.apply_to(&finding.validation.response))?;
         }
         if let Some(validate_cmd) = &finding.validate_command {
             writeln!(f, " |Validate Cmd....: {}", reporter.style_metadata(validate_cmd))?;
@@ -330,7 +319,7 @@ impl<'a> Display for PrettyFindingRecord<'a> {
         }
         writeln!(f, " |Language........: {}", finding.language)?;
         writeln!(f, " |Line Num........: {}", finding.line)?;
-        writeln!(f, " |Path............: {}", style_fn(&finding.path))?;
+        writeln!(f, " |Path............: {}", style.apply_to(&finding.path))?;
         if let Some(git) = &finding.git_metadata {
             reporter.write_git_metadata_value(f, git)?;
         }
@@ -492,7 +481,7 @@ mod tests {
             reporter.style_finding_active_heading("Assumed Valid (Not Live-Validated)").to_string();
 
         let mut output = Vec::new();
-        reporter.write_finding_record(&mut output, &record, 1, 1).unwrap();
+        reporter.write_finding_record(&mut output, &record).unwrap();
         let output = String::from_utf8(output).unwrap();
 
         assert!(output.contains(&expected_heading));

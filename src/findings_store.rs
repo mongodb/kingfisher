@@ -71,6 +71,7 @@ pub struct FindingsStore {
     index_map: FxHashMap<(BlobId, OffsetSpan), usize>,
     blobs: FxHashSet<BlobId>,
     clone_dir: PathBuf,
+    atlassian_dir: Option<PathBuf>,
     // Deduplicate with full cryptographic digests, without retaining another
     // copy of each secret. Storage is fixed-size per unique finding.
     dedup_exact: FxHashSet<[u8; 32]>,
@@ -80,7 +81,9 @@ pub struct FindingsStore {
     docker_images: FxHashMap<PathBuf, String>,
     slack_links: FxHashMap<PathBuf, String>,
     teams_links: FxHashMap<PathBuf, String>,
-    confluence_links: FxHashMap<PathBuf, String>,
+    // A complete download can contain one link per page, version and attachment.
+    // Share it with the per-root reporter without copying the entire map.
+    confluence_links: Arc<FxHashMap<PathBuf, String>>,
     // Where the Jira site is opened in a browser, when it differs from the API address.
     jira_site_url: Option<String>,
     postman_links: FxHashMap<PathBuf, String>,
@@ -103,12 +106,13 @@ impl FindingsStore {
             blob_meta: FxHashMap::default(),
             origin_meta: FxHashMap::default(),
             clone_dir,
+            atlassian_dir: None,
             dedup_exact: FxHashSet::default(),
             blob_scoped_dependency_rule_ids: FxHashSet::default(),
             docker_images: FxHashMap::default(),
             slack_links: FxHashMap::default(),
             teams_links: FxHashMap::default(),
-            confluence_links: FxHashMap::default(),
+            confluence_links: Arc::default(),
             jira_site_url: None,
             postman_links: FxHashMap::default(),
             s3_buckets: FxHashMap::default(),
@@ -434,6 +438,27 @@ impl FindingsStore {
         self.clone_dir.clone()
     }
 
+    /// Keep concurrent and successive downloads separate in a persistent clone directory.
+    /// The CLI already gives each scan its own private root without --git-clone-dir.
+    pub(crate) fn isolate_atlassian_downloads(&mut self) -> Result<()> {
+        std::fs::create_dir_all(&self.clone_dir)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("atlassian-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir =
+            builder.tempdir_in(&self.clone_dir).context("Creating Atlassian scan directory")?;
+        self.atlassian_dir = Some(dir.keep());
+        Ok(())
+    }
+
+    pub(crate) fn atlassian_root(&self) -> &std::path::Path {
+        self.atlassian_dir.as_deref().unwrap_or(&self.clone_dir)
+    }
+
     pub fn register_docker_image(&mut self, dir: PathBuf, image: String) {
         self.docker_images.insert(dir, image);
     }
@@ -459,7 +484,7 @@ impl FindingsStore {
     }
 
     pub fn register_confluence_page(&mut self, path: PathBuf, link: String) {
-        self.confluence_links.insert(path, link);
+        Arc::make_mut(&mut self.confluence_links).insert(path, link);
     }
 
     pub fn confluence_links(&self) -> &FxHashMap<PathBuf, String> {
@@ -517,6 +542,13 @@ impl FindingsStore {
 
     /// Carry repository metadata into a per-repository reporting store.
     pub(crate) fn copy_repo_metadata_from(&mut self, other: &Self, root: &std::path::Path) {
+        self.atlassian_dir.clone_from(&other.atlassian_dir);
+        self.jira_site_url.clone_from(&other.jira_site_url);
+        if !other.confluence_links.is_empty()
+            && root == other.atlassian_root().join("confluence_pages")
+        {
+            self.confluence_links.clone_from(&other.confluence_links);
+        }
         if let Some(link) = other.repo_links.get(root) {
             self.register_repo_link(root.to_path_buf(), link.clone());
             if let Some(id) = other.repo_id(link) {
@@ -560,10 +592,18 @@ impl FindingsStore {
             self.teams_links.entry(dir.clone()).or_insert_with(|| link.clone());
         }
 
-        for (dir, link) in other.confluence_links() {
-            self.confluence_links.entry(dir.clone()).or_insert_with(|| link.clone());
+        if !other.confluence_links.is_empty()
+            && !Arc::ptr_eq(&self.confluence_links, &other.confluence_links)
+        {
+            let links = Arc::make_mut(&mut self.confluence_links);
+            for (dir, link) in other.confluence_links() {
+                links.entry(dir.clone()).or_insert_with(|| link.clone());
+            }
         }
 
+        if self.atlassian_dir.is_none() {
+            self.atlassian_dir.clone_from(&other.atlassian_dir);
+        }
         if self.jira_site_url.is_none() {
             self.jira_site_url = other.jira_site_url().map(str::to_owned);
         }
@@ -650,6 +690,29 @@ mod tests {
 
     use super::FindingsStore;
     use crate::rules::rule::{DependsOnRule, Rule, RuleSyntax};
+
+    #[test]
+    fn isolated_atlassian_downloads_preserve_links_and_other_clone_paths() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut first = FindingsStore::new(temp.path().to_owned());
+        let mut second = FindingsStore::new(temp.path().to_owned());
+        first.isolate_atlassian_downloads()?;
+        second.isolate_atlassian_downloads()?;
+        assert_ne!(first.atlassian_root(), second.atlassian_root());
+        assert_eq!(first.clone_root(), temp.path());
+
+        let root = first.atlassian_root().join("confluence_pages");
+        let page = root.join("0-42.json");
+        let link = "https://site.example/wiki/42";
+        first.register_confluence_page(page.clone(), link.into());
+        let mut streamed = FindingsStore::new(first.clone_root());
+        streamed.copy_repo_metadata_from(&first, &root);
+        assert_eq!(streamed.atlassian_root(), first.atlassian_root());
+        assert_eq!(streamed.confluence_links().get(&page).map(String::as_str), Some(link));
+        first.merge_from(&streamed, false);
+        assert!(Arc::ptr_eq(&first.confluence_links, &streamed.confluence_links));
+        Ok(())
+    }
 
     #[test]
     fn repository_ids_survive_per_repo_reporting_and_merge() {

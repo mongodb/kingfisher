@@ -3,260 +3,93 @@ title: "Multi-Step Revocation"
 description: "Configure lookup-then-delete HTTP revocation workflows for credentials that require multiple API requests."
 ---
 
-# Multi-Step Revocation Implementation
+# Multi-step HTTP revocation
 
-## Overview
+Use `HttpMultiStep` in a Kingfisher YAML rule when a provider requires an
+authenticated lookup before it can disable the **same credential**. For a
+single request, use `Http`. Scanning and validation never invoke revocation.
 
-This document describes the implementation of 2-step revocation support in Kingfisher. Some services require a two-step revocation process:
+## Start with a complete rule
 
-1. **Step 1 (Lookup)**: Query the API to retrieve an internal ID, token identifier, or other metadata
-2. **Step 2 (Delete)**: Use the extracted value(s) to perform the actual revocation/deletion
+Save the [example deployment token rule](../rules/overview.md#multi-step-revocation) as
+`deployment.yml`. It uses a fictional provider and synthetic examples. Check
+the rule and its detection examples offline.
 
-## Architecture
-
-### New Types
-
-#### `HttpMultiStepRevocation`
-```rust
-pub struct HttpMultiStepRevocation {
-    /// Sequential steps to execute (minimum 1, maximum 2).
-    pub steps: Vec<RevocationStep>,
-}
+```sh
+kingfisher rules check --rules-path ./deployment.yml --load-builtins=false \
+  --warnings-as-errors --no-update-check
 ```
 
-#### `RevocationStep`
-```rust
-pub struct RevocationStep {
-    /// Human-readable name for this step (e.g., "lookup_id", "delete").
-    pub name: Option<String>,
-    
-    /// HTTP request configuration for this step.
-    pub request: HttpRequest,
-    
-    /// Optional multipart configuration for this step.
-    pub multipart: Option<MultipartConfig>,
-    
-    /// Variables to extract from the response for use in subsequent steps.
-    pub extract: Option<BTreeMap<String, ResponseExtractor>>,
-}
-```
+This checks rule loading and detection. It does **not** exercise the provider
+workflow. Calling `kingfisher revoke` submits the configured action and can
+disable a real credential.
 
-#### `ResponseExtractor`
-```rust
-pub enum ResponseExtractor {
-    /// Extract from JSON response using JSONPath syntax
-    JsonPath { path: String },
-    
-    /// Extract using regex with a capture group
-    Regex { pattern: String },
-    
-    /// Extract an HTTP response header value
-    Header { name: String },
-    
-    /// Use the entire response body as-is
-    Body,
-    
-    /// Extract the HTTP status code as a string
-    StatusCode,
-}
-```
+## How the example works
 
-### Revocation Enum
+1. The first request reads the authenticated token's metadata from a fixed
+   origin. The example assumes the provider returns `{"current":{"id":"fixture-key"}}`
+   only on success.
+2. The `JsonPath` extractor reads `$.current.id` and stores `fixture-key` as
+   `TOKEN_ID`. The second request renders `{{ TOKEN_ID | url_encode }}` in its
+   path. Keep the origin fixed and use the ID only as a path component.
+3. The final `DELETE` must return the provider's documented completion signal,
+   HTTP 204 in this example. A response that only queues work cannot establish
+   that the credential has been disabled.
 
-The `Revocation` enum has been extended with:
+**Only the final step evaluates `response_matcher`.** A matcher on the lookup
+does not guard the second request. Missing fields and failed extractions stop
+the workflow, but a field present in an error response can still be extracted.
+For example, `JsonPath` converts a JSON `null` to the string `null`. Check that
+the success-only field always contains a usable, unambiguous ID. If you must
+branch on status, inspect multiple records, or reject ambiguous targets,
+consider an [explicit Betterleaks program](../rules/overview.md#betterleaks-v2-programs).
+Omit automated revocation if the API cannot identify exactly one target.
 
-```rust
-pub enum Revocation {
-    AWS,
-    GCP,
-    Http(HttpValidation),
-    HttpMultiStep(HttpMultiStepRevocation),  // New variant
-}
-```
+## Request and extraction reference
 
-## Implementation Details
+`revocation.content.steps` takes one or two entries in order. Each step has a
+`request`, an optional diagnostic `name`, and an optional `extract` map. The
+final request must have a nonempty `response_matcher`. Give extracted variables
+distinct uppercase names. The executor uppercases the keys before inserting
+them into the Liquid context and rejects attempts to overwrite validated
+endpoint variables.
 
-### Execution Flow
+| Extractor | Example configuration | Value |
+| --- | --- | --- |
+| `JsonPath` | `{type: JsonPath, path: '$.current.id'}` | Object field or numeric array index. No filters or wildcards. |
+| `Regex` | `{type: Regex, pattern: 'id=([A-Za-z0-9_-]+)'}` | First capture group in the response body. |
+| `Header` | `{type: Header, name: X-Account-ID}` | Named response header. |
+| `Body` | `{type: Body}` | Full response text. |
+| `StatusCode` | `{type: StatusCode}` | HTTP status as text. Extracting it alone makes no decision. |
 
-1. **Validation**: Checks that 1-2 steps are defined
-2. **Sequential Execution**: Each step executes in order
-3. **Variable Extraction**: After each step completes, extract variables from response
-4. **Variable Injection**: Extracted variables are available as Liquid templates in subsequent steps
-5. **Response Validation**: Final step's `response_matcher` determines success/failure
+## Fallbacks and retries
 
-### Key Functions
+Existing YAML and TOML rules keep their primary behavior. By default the CLI
+revokes directly against the primary configuration. With `revoke --fallbacks`,
+the CLI first validates to select one environment. SDK result-based revocation
+uses the original validation snapshot. Neither path tries another environment
+after a mutation fails.
 
-#### `extract_value_from_response()`
-Extracts a value from an HTTP response based on the specified extractor type.
+For [named HTTP fallbacks](../rules/overview.md#ordered-http-fallback-endpoints),
+`reuse_primary_validation_logic` and `reuse_primary_revocation_logic` default to
+`false` independently. Reusing a multi-step action requires one explicit
+`revocation_urls` entry per step, in order. Do not supply `VALIDATION_*` values
+manually.
 
-**Supported Extractors:**
-- **JsonPath**: Basic JSONPath implementation supporting:
-  - Nested fields: `$.data.user.id`
-  - Array indexing: `$.items[0].id`
-  - Combined: `$.data.sessions[0].session_id`
-- **Regex**: Uses first capture group from pattern match
-- **Header**: Extracts value from response header by name
-- **Body**: Returns entire response body
-- **StatusCode**: Returns HTTP status code as string
+Only a read-only lookup (`GET`, `HEAD`, or `OPTIONS`) can retry an HTTP 429
+under `--retries`. The final request is never retried automatically, even if
+it uses `GET`. If submission may have succeeded, verify the provider's state
+before retrying. Protect debug logs, which may include response content.
 
-#### `execute_revocation_step()`
-Executes a single revocation step:
-1. Renders URL and request templates with current variables
-2. Builds and sends HTTP request
-3. Extracts variables from response if configured
-4. Adds extracted variables to globals for next step
+## Test the provider contract
 
-#### `execute_multi_step_revocation()`
-Orchestrates the multi-step revocation process:
-1. Validates step count (1-2 steps)
-2. Iterates through steps sequentially
-3. Tracks intermediate results
-4. Returns final result from last step
+Use a controlled mock with synthetic data for both requests. Assert the exact
+destination, path, method, and number of requests. Include a successful lookup,
+a missing ID, a rejected lookup, an ambiguous response, and a timeout after
+submission. Check that failed lookups never issue the mutation and that a lost
+response never triggers a second mutation.
 
-### Backwards Compatibility
-
-All existing single-step revocations continue to work unchanged:
-- `Revocation::AWS`
-- `Revocation::GCP`
-- `Revocation::Http(_)`
-
-## Usage Examples
-
-### Basic 2-Step Revocation
-
-```yaml
-revocation:
-  type: HttpMultiStep
-  content:
-    steps:
-      # Step 1: Get the token ID
-      - name: lookup_token_id
-        request:
-          method: GET
-          url: https://api.example.com/v1/tokens/current
-          headers:
-            Authorization: "Bearer {{ TOKEN }}"
-          response_matcher:
-            - type: StatusMatch
-              status: [200]
-        extract:
-          TOKEN_ID:
-            type: JsonPath
-            path: "$.data.token_id"
-      
-      # Step 2: Delete the token
-      - name: delete_token
-        request:
-          method: DELETE
-          url: https://api.example.com/v1/tokens/{{ TOKEN_ID }}
-          headers:
-            Authorization: "Bearer {{ TOKEN }}"
-          response_matcher:
-            - type: StatusMatch
-              status: [204]
-```
-
-### Multiple Extractions
-
-```yaml
-revocation:
-  type: HttpMultiStep
-  content:
-    steps:
-      - name: get_metadata
-        request:
-          method: GET
-          url: https://api.service.com/tokens/info
-          headers:
-            Authorization: "Bearer {{ TOKEN }}"
-          response_matcher:
-            - type: StatusMatch
-              status: [200]
-        extract:
-          TOKEN_ID:
-            type: JsonPath
-            path: "$.id"
-          ACCOUNT_ID:
-            type: Header
-            name: X-Account-ID
-          TOKEN_TYPE:
-            type: Regex
-            pattern: '"type":\s*"([^"]+)"'
-      
-      - name: revoke_token
-        request:
-          method: POST
-          url: https://api.service.com/accounts/{{ ACCOUNT_ID }}/tokens/{{ TOKEN_ID }}/revoke
-          headers:
-            Authorization: "Bearer {{ TOKEN }}"
-            Content-Type: application/json
-          body: '{"token_type":"{{ TOKEN_TYPE }}"}'
-          response_matcher:
-            - type: StatusMatch
-              status: [200, 204]
-```
-
-## Testing
-
-Test your multi-step revocation using:
-
-```bash
-# Revoke a token using multi-step revocation
-kingfisher revoke --rule <rule_id> <token>
-
-# With additional variables if needed
-kingfisher revoke --rule <rule_id> --var EXTRA_VAR=value <token>
-```
-
-## Files Modified
-
-### Core Implementation
-- `crates/kingfisher-rules/src/rule.rs`: Added new types and enum variants
-- `crates/kingfisher-rules/src/lib.rs`: Exported new types
-- `src/direct_revoke.rs`: Added multi-step execution logic
-
-### Documentation
-- `docs/RULES.md`: Added comprehensive multi-step revocation documentation
-- `docs/MULTI_STEP_REVOCATION.md`: This file
-
-### Examples
-- [RULES.md](../rules/overview.md): Kingfisher custom-rule examples and schema guidance
-
-### Supporting Changes
-- `src/reporter.rs`: Added pattern match for `HttpMultiStep` variant
-
-## Constraints
-
-1. **Maximum 2 steps**: The implementation supports 1-2 steps only
-2. **Sequential execution**: Steps execute in order; no parallel execution
-3. **Final step validation**: The last step must include `response_matcher`
-4. **Variable naming**: Extracted variable names should be uppercase (convention)
-5. **JSONPath limitations**: Basic implementation supporting common patterns only
-
-## Error Handling
-
-The implementation provides clear error messages for:
-- Empty steps array
-- More than 2 steps
-- Missing response_matcher on final step
-- Failed variable extraction
-- Invalid JSONPath syntax
-- Missing required headers or fields
-- HTTP request failures
-
-All errors are propagated with context about which step failed and why.
-
-## Debug Logging
-
-Enable debug logging to see multi-step execution details:
-
-```bash
-RUST_LOG=debug kingfisher revoke --rule <rule_id> <token>
-```
-
-Debug logs include:
-- Step execution start/completion
-- URLs being called
-- Variables extracted and their values
-- Response status codes
-- Intermediate step results
+The schema lives in `crates/kingfisher-rules/src/rule.rs`. The shared executor
+and its tests live in `crates/kingfisher-scanner/src/validation/revocation.rs`.
+See [provider requirements](../features/revocation.md) before using a built-in
+action.

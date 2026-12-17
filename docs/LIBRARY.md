@@ -6,9 +6,9 @@ For native JavaScript/TypeScript and VS Code embedding, see the [Node SDK](JAVAS
 [← Back to README](../README.md)
 
 The prepared library releases are **kingfisher-core 3.0.0**,
-**kingfisher-rules 4.0.1**, and **kingfisher-scanner 5.0.1**.
+**kingfisher-rules 4.0.2**, and **kingfisher-scanner 5.0.2**.
 They require Rust **1.99** or newer and are versioned independently of the
-`kingfisher-bin` CLI, currently **2.22.0**. See [publishing](PUBLISHING.md) and the
+`kingfisher-bin` CLI (**2.23.0** in this checkout). See [publishing](PUBLISHING.md) and the
 [dependency modernization migration](#dependency-modernization-migration).
 
 ## Crate Overview
@@ -44,6 +44,13 @@ new embedding work. CLI configuration merging, configuration generation, and
 rule commands are private binary modules, rather than additional public APIs.
 Public fallible scanner, rule-compilation, validator-builder, and revocation
 methods document their error conditions in rustdoc.
+
+The application library retains `jira::download_issues_to_dir` and
+`confluence::download_pages_to_dir` for existing callers. To include attachments,
+project walks or version history, use `jira::download_issues_to_dir_with_options`
+with `JiraFetchOptions` or `confluence::download_pages_to_dir_with_options` with
+`ConfluenceFetchOptions`. Each accepts an optional query. Passing `Some("")`
+still performs a search, while `None` skips the query.
 
 For lower-level matching, `kingfisher_scanner::primitives::CandidateMatchIndex::new_in_range`
 indexes a byte range while retaining offsets relative to the complete input. Confirmation
@@ -114,7 +121,8 @@ Each publishable package includes runnable source examples. Run these from the r
 | `kingfisher-scanner` | [Read-only Git scopes and provenance](../crates/kingfisher-scanner/examples/git_inputs.rs) | `cargo run -p kingfisher-scanner --features git --example git_inputs -- path/to/repo` |
 | `kingfisher-scanner` | [Explicit local validation](../crates/kingfisher-scanner/examples/local_validation.rs) | `cargo run -p kingfisher-scanner --example local_validation --features validation` |
 | `kingfisher-scanner` | [Scan file batches to JSON Lines](../crates/kingfisher-scanner/examples/scan_files.rs) | `cargo run -p kingfisher-scanner --example scan_files -- Cargo.toml README.md` |
-| `kingfisher-scanner` | [Scan with private YAML/TOML rules](../crates/kingfisher-scanner/examples/scan_custom_rules.rs) | `cargo run -p kingfisher-scanner --example scan_custom_rules -- crates/kingfisher-scanner/examples/fixtures/acme-http.yml README.md` |
+| `kingfisher-scanner` | [Scan with private YAML/TOML rules](../crates/kingfisher-scanner/examples/scan_custom_rules.rs) | `cargo run -p kingfisher-scanner --example scan_custom_rules -- javascript/examples/fixtures/acme-token.yml javascript/examples/fixtures/project/config.env` |
+| `kingfisher-scanner` | [Extract and scan PDF pages](../crates/kingfisher-scanner/examples/pdf.rs) | `cargo run -p kingfisher-scanner --features extraction --example pdf -- path/to/document.pdf` |
 | `kingfisher-scanner` | [Bound scanning work in Tokio](../crates/kingfisher-scanner/examples/scan_async.rs) | `cargo run -p kingfisher-scanner --example scan_async` |
 | `kingfisher-scanner` | [Validate a file with built-in rules](../crates/kingfisher-scanner/examples/validate_file.rs) | `cargo run -p kingfisher-scanner --example validate_file --features validation -- path/to/config.env` |
 | `kingfisher-scanner` | [Scan and validate via YAML HTTP](../crates/kingfisher-scanner/examples/http_validation.rs) | `cargo run -p kingfisher-scanner --example http_validation --features validation` |
@@ -127,18 +135,18 @@ requests. `scan_files` and `scan_custom_rules` require the paths shown above.
 CI exercises these examples, including both custom rule formats and HTTP outcome
 classification. They are included in the published crate archives. The HTTP example
 starts its own loopback mock; it makes no external provider requests.
-`validate_file` explicitly contacts providers for detected credentials; enable the
-additional validator features your project needs.
+`validate_file` can send detected credentials to providers. Use it only for
+authorized inputs. The `validation` feature enables all validator families.
 
-To install the CLI from crates.io:
+To install the latest published CLI from crates.io, run
 
 ```sh
-cargo install --locked kingfisher-bin --version 2.21.0
-kingfisher scan path/to/project --no-validate --format json --no-update-check
+cargo install --locked kingfisher-bin
+kingfisher scan path/to/project --no-validate --redact --format json --no-update-check
 ```
 
 For the `kingfisher-bin` library example in your own application, use
-`kingfisher = { package = "kingfisher-bin", version = "2.21.0" }` and `anyhow = "1"`.
+`kingfisher = { package = "kingfisher-bin", version = "2.23.0" }` and `anyhow = "1"`.
 The focused library examples use the crate versions listed above;
 `kingfisher-rules` and `kingfisher-scanner` examples also use `anyhow = "1"`.
 
@@ -152,7 +160,8 @@ module is required. Choose dependencies from this table in addition to
 | Recipe | Additional dependencies / features |
 | ------ | ---------------------------------- |
 | `scan_content` | None |
-| `detection_policy` | Scanner feature `context` |
+| `detection_policy` | Scanner feature `context` and `base64 = "0.23"` |
+| `pdf` | Scanner feature `extraction` |
 | `inspect_rules` | `serde_json = "1"`; `kingfisher-rules = "4.0.0"` for loading custom YAML/TOML |
 | `scan_files` | `serde_json = "1"` |
 | `scan_custom_rules` | `kingfisher-rules = "4.0.0"` |
@@ -212,8 +221,10 @@ For your own application, use these public APIs:
 | `rule.syntax().validation` | Configured validation type and content, or `None` |
 | `rule.syntax().revocation` | Configured revocation type and content, or `None` |
 
-Serialize `rule.syntax()` or individual fields with `serde_json::to_string_pretty`.
-This avoids maintaining a second schema and preserves the loaded definition.
+For inspection, serialize `rule.syntax().redacted_for_inspection()` with
+`serde_json::to_string_pretty`. This copy masks literal OAuth2 usernames, passwords
+and client secrets across the primary and fallback environments. Other literals
+can still be sensitive. Serializing `rule.syntax()` directly preserves all values.
 HTTP/gRPC configurations expose requests and response matchers; Betterleaks
 validation exposes a portable expression tree, components and operational
 capabilities. Original expression text may be absent in release builds. Typed/raw
@@ -224,8 +235,7 @@ The historical `anchored_regexes()` accessor returns original search patterns,
 without the internal endpoint wrapper. A regex match alone is a candidate:
 reported findings still pass capture selection, entropy, filters and dependency
 requirements. Inspection makes no validation/revocation requests, and configured
-actions alone do not establish successful validation or revocation. Custom rule
-literals are returned as configured; this is not finding redaction.
+actions alone do not establish successful validation or revocation.
 
 ### Rule requirements and precise component context
 
@@ -234,18 +244,23 @@ custom special characters, ignored substrings and Liquid checksums. The shared
 `luhn_valid` and `iban_valid` filters return booleans for offline checksum templates;
 see [rule semantics and examples](RULES.md#character-requirements).
 
-For full-match dependency windows and assignment/object candidate ranking, retain
-compact source context with the findings:
+For full-match dependency windows and candidate ranking, retain the context
+with each input's findings. This function requires the `validation` feature
+and can send credentials to providers when called.
 
 ```rust
-# use kingfisher_scanner::{Blob, Scanner, Validator};
-# async fn example(scanner: &Scanner, validator: &Validator) -> anyhow::Result<()> {
-let blob = Blob::from_borrowed(b"token=demo_abcd1234efgh5678");
-let output = scanner.scan_blob_with_context(&blob, "config.env")?;
-let validator = validator.clone().with_scan_context(output.context);
-let results = validator.validate_findings(output.findings).await;
-# Ok(())
-# }
+use kingfisher_scanner::{Blob, Scanner, ValidatedFinding, Validator};
+
+async fn check_config(
+    scanner: &Scanner,
+    validator: &Validator,
+    data: &[u8],
+) -> anyhow::Result<Vec<ValidatedFinding>> {
+    let blob = Blob::from_borrowed(data);
+    let output = scanner.scan_blob_with_context(&blob, "config.env")?;
+    let check = validator.clone().with_scan_context(output.context);
+    Ok(check.validate_findings(output.findings).await)
+}
 ```
 
 Context retains spans, assignment families and scope identifiers, not input bytes or
@@ -255,7 +270,7 @@ satisfy one another's required components. Explicit `DetectionOptions` still hon
 `cli_match_semantics` even when context is collected; retaining metadata does not
 override that policy. Finding fields and serialization remain unchanged. Existing
 vector-only scan/validation methods remain available and use their historical
-finding-location windows. Python retains and passes the context automatically.
+finding-location windows. Python and Node retain and pass the context automatically.
 See the runnable [HTTP example](../crates/kingfisher-scanner/examples/http_validation.rs).
 
 With `validation` enabled, typed credential-URI rules also use the CLI's offline
@@ -263,11 +278,12 @@ syntax checks before reporting. `Validator` honors explicit `verify_candidates`
 opt-ins using shared fixed-origin eligibility, ranked combinations, a 16-attempt
 budget, four concurrent searches and the shorter of 30 seconds or its timeout.
 Zero timeout disables the deadline. Unsupported or endpoint dependencies remain
-ambiguous; failed searches never classify the primary as inactive. Validation batches
-reuse definitive active/inactive results for identical rules and resolved inputs
-while preserving each occurrence, even with different remaining attempt budgets. Inconclusive failures and
-cancellation are not memoized, so later occurrences can retry; separate batches
-recheck. Validation and revocation remain explicit operations.
+ambiguous. An unsuccessful search cannot establish inactivity.
+
+Within one batch, identical rules and resolved inputs share completed checks,
+including inconclusive results. A later occurrence with a larger remaining time
+budget can retry a deadline failure once. Cancellation discards unfinished work.
+Each occurrence still gets its own result, and a new batch checks again.
 
 ### Scan strings, uploads, and application configuration
 
@@ -318,13 +334,14 @@ Avoid serializing entire `Finding` objects into logs or API responses.
 
 ### Add private detectors without rebuilding Kingfisher
 
-`scan_custom_rules` loads a YAML file, a Betterleaks TOML file, or a directory of
-both formats, then compiles and scans with that collection. This example uses only
-the custom collection; it does not implicitly add built-ins. TOML IDs gain a
-`custom.` prefix. The included [Acme YAML fixture](../crates/kingfisher-scanner/examples/fixtures/acme-http.yml)
-contains a synthetic token pattern, positive/negative samples, and a validation
-request. Loading it still performs detection only. See [rule authoring](RULES.md)
-for adapting patterns and adding supporting credential components.
+`scan_custom_rules` loads only the supplied file or directory, across all confidence
+levels. The command in [Runnable Examples](#runnable-examples) uses the Node SDK's
+[YAML fixture](../javascript/examples/fixtures/acme-token.yml) and
+[synthetic input](../javascript/examples/fixtures/project/config.env) to demonstrate
+the shared format. Expect `acme.example-token at 2:11` (line 2, byte column 11).
+Substitute your own rule path and input file to test a detector offline.
+YAML IDs stay unchanged and Betterleaks TOML IDs gain a `custom.` prefix.
+See [rule authoring](RULES.md) for patterns, negative samples and components.
 
 ### Add scanning to an async request handler or ingestion worker
 
@@ -338,7 +355,10 @@ does not stop an already-running blocking scan.
 
 ### Scan and validate HTTP credentials end to end
 
-Copy `http_validation.rs` and its YAML fixture with this manifest:
+Copy [http_validation.rs](../crates/kingfisher-scanner/examples/http_validation.rs)
+to `src/main.rs`, [support/mod.rs](../crates/kingfisher-scanner/examples/support/mod.rs)
+to `src/support/mod.rs`, and [acme-http.yml](../crates/kingfisher-scanner/examples/fixtures/acme-http.yml)
+to `src/fixtures/acme-http.yml`. Use this `Cargo.toml`.
 
 ```toml
 [package]
@@ -648,8 +668,10 @@ trusted; unsafe ownership, permissions or symlinks bypass caching. Without a
 per-user directory, automatic cache configuration disables disk use. SHA-256
 checks payload integrity before native deserialization.
 
-All scanning methods return `anyhow::Result<Vec<Finding>>`; propagate or explicitly
-handle errors. A failed scan is not an empty successful scan.
+The four methods below return `anyhow::Result<Vec<Finding>>`.
+`scan_blob_with_context` returns `anyhow::Result<ScanOutput>` with both
+`findings` and `context`. Propagate errors so callers can distinguish a failed
+scan from a successful scan with no findings.
 
 An error evaluating a Betterleaks filter, including a malformed custom
 `betterleaks_filter`, fails the entire scan call for that input. No partial findings
@@ -935,40 +957,23 @@ input limits and bound worker counts for untrusted or large workloads.
 The full application's library is available separately:
 
 ```toml
-kingfisher = { package = "kingfisher-bin", version = "2.21.0" }
+kingfisher = { package = "kingfisher-bin", version = "2.23.0" }
 ```
 
 It carries CLI dependencies and all validator features. The stable embedding
 contract described here applies to the three focused library crates within each
 stable major; prefer those for detection, validation, and revocation integration.
 
+If you construct the application crate's CLI types with Rust struct literals,
+add `no_safe_list: false` to `ScanArgs` and `no_safe_list: None` to `FiltersConfig`
+when upgrading to 2.23.0. These values preserve the default placeholder filtering.
+
 ## API Stability
 
-Scanner 1.4.0 adds non-exhaustive AWS revocation options and structured outcomes while retaining
-the existing self-deactivation wrapper.
-
-Scanner and Python SDK 1.3.0 add opt-in CLI detection policies, shared
-SQLite/bytecode extraction and richer Python Git scopes/provenance. Existing
-scanner configuration, method signatures and defaults remain unchanged.
-
-Rules 1.1.0 adds endpoint-confirmation helpers and reduces filter input copying.
-Scanner 1.2.0 adds optional cooperative scan deadlines/cancellation and improves
-candidate confirmation and span tracking while retaining existing scan methods
-and public helper signatures. Python SDK 1.1.0 adds per-call scan controls and
-`Rules.detail()` inspection. Core 1.0.3 avoids duplicate hashing of borrowed
-content while preserving its public API; the CLI is versioned separately.
-
-Scanner 1.1.0 introduced `Revoker` and made validation all-or-nothing. Existing
-provider feature names remain aliases, so existing manifests keep working while
-compiling all validators. Python SDK 1.0.2 delegated revocation to the shared Rust
-runner.
-
-
-The first published `1.0.0` established the stable contract. Rules and scanner
-3.0.0 established the schema generation described below while core remained at
-1.0.6; core 2.x / scanner 4.x modernized dependencies onto `gix` 0.90; and the
-current prepared releases move core to 3.x (`gix` 0.91), rules to 4.x
-(`BetterleaksValidation::expr_semantics`), and scanner to 5.x. Within each stable major:
+The focused crates follow semantic versioning. Pair core 3.x (`gix` 0.91),
+rules 4.x (`BetterleaksValidation::expr_semantics`) and scanner 5.x when
+sharing public types. See the [migration guide](#dependency-modernization-migration)
+before crossing major versions. Within a stable major, these guarantees apply.
 
 - Existing reachable public Rust items, signatures, fields, trait implementations,
   and feature names remain compatible. Hidden-but-public items are not exempt.
@@ -1141,8 +1146,13 @@ With no output directory, TAR/ZIP extraction returns `CompressedContent::Archive
 with member bytes in memory. To retain disk-backed members, use
 `decompress_file_to_temp_with_limits` and keep its returned `TempDir` alive.
 `ArchiveExpansion::inspected_entries` counts all inspected TAR/ZIP members,
-including directories and non-payload entries, ASAR indexed files, and HWP streams.
+including directories and non-payload entries, ASAR indexed files, and HWP or MSG streams.
 Unsafe TAR/ZIP/ASAR paths fail the entire root rather than being skipped.
+
+Outlook `.msg` extraction returns in-memory members. Attachment names remain
+logical paths, so host filename limits do not prevent scanning the message.
+`decompress_file_with_budget` counts inspected streams and includes decoded
+UTF-8 text, field separators, binary properties and attachments in its byte limit.
 
 Owned directories from `decompress_file_to_temp` use Unix mode 0700; standalone
 decoded files created without an output directory use mode 0600 and require caller
@@ -1157,24 +1167,24 @@ use encrypted or memory-backed storage when needed.
 Enable `context` for opt-in CLI matching, bounded Base64 decoding, inline-ignore
 and HTML/CSS parser policies.
 Existing `ScannerConfig` and scanner methods retain their signatures and behavior.
-Use `context::DetectionOptions` with `scan_blob_at_path_with_options` for unlimited
-controls, or `scan_blob_at_path_with_options_and_control` for a deadline/cancellation:
+Use `context::DetectionOptions` with `scan_blob_at_path_with_options` for a plain
+scan. Its `_and_control` variant also accepts deadlines and cancellation tokens.
 
 ```rust
-# use std::sync::Arc;
-# use kingfisher_scanner::{Blob, RulesDatabase, Scanner, ScanControl, get_builtin_rules};
-# #[cfg(feature = "context")]
-# fn main() -> anyhow::Result<()> {
-# let scanner = Scanner::new(Arc::new(RulesDatabase::from_rule_collection(get_builtin_rules(None)?)?));
+use std::sync::Arc;
+use kingfisher_scanner::{Blob, RulesDatabase, Scanner, ScanControl, get_builtin_rules};
 use kingfisher_scanner::context::DetectionOptions;
-let blob = Blob::from_bytes(b"ordinary configuration".to_vec());
-let findings = scanner.scan_blob_at_path_with_options_and_control(
-    &blob, "config.html", &DetectionOptions::default(), &ScanControl::default(),
-)?;
-# Ok(())
-# }
-# #[cfg(not(feature = "context"))]
-# fn main() {}
+
+fn main() -> anyhow::Result<()> {
+    let database = RulesDatabase::from_rule_collection(get_builtin_rules(None)?)?;
+    let scanner = Scanner::new(Arc::new(database));
+    let blob = Blob::from_bytes(b"ordinary configuration".to_vec());
+    let findings = scanner.scan_blob_at_path_with_options_and_control(
+        &blob, "config.html", &DetectionOptions::default(), &ScanControl::default(),
+    )?;
+    assert!(findings.is_empty());
+    Ok(())
+}
 ```
 
 The options entry point enables CLI matching by default: a 4 KiB initial
@@ -1197,7 +1207,8 @@ separately encoded sibling secrets even when they share the outer region's offse
 Inline-ignore and containment filtering run before markup verification, followed
 by component requirements, URI fallback suppression, catalog deduplication and
 redaction. Interrupted calls return no partial findings and do not commit dedup
-state. The dedup key is the blob ID and path; it does not include detection options.
+state. The dedup key includes blob ID, path and any supplied source attributes.
+Detection options are excluded.
 With deduplication enabled, use a separate scanner per detection policy.
 The markup gate uses shared language inference, bypasses self-identifying/Base64
 candidates and retains candidates above 2 MiB or with invalid UTF-8 secrets.

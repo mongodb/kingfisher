@@ -5,70 +5,48 @@ description: "Deployment strategies for Kingfisher: self-serve CLI, CI/pre-commi
 
 # Deployment Strategies
 
-This guide summarizes practical ways to deploy Kingfisher in teams, CI systems, and shared security workflows.
-
 ## Deployment Models
 
 ### Self-Serve CLI
 
-Best for developers, security engineers, and incident responders who want a local tool.
+[Install the CLI](../getting-started/installation.md) for local triage. To check a working tree
+without provider requests or update checks, use the following options.
 
-- Install via Homebrew, mise, PyPI, Docker, or release binaries.
-- Run scans directly against local repositories, remote git hosts, cloud storage, chat exports, and other supported inputs.
-- Use `--format json` for scripts and automation. Other options include `pretty` for interactive terminals, `toon` for token-efficient LLM input, `sarif` for code-scanning integrations, and `html` for audit reports.
+```bash
+kingfisher scan . --git-history none --no-validate --no-update-check --redact --format toon
+```
 
-Good fit:
-
-- local triage
-- ad hoc repo reviews
-- one-off credential validation or revocation
-- pre-commit and developer workstation enforcement
-
-See:
-
-- [INSTALLATION.md](../getting-started/installation.md)
-- [USAGE.md](../usage/basic-scanning.md)
-- [INTEGRATIONS.md](../usage/integrations.md)
+Omit `--git-history none` to include history. See [Usage](../usage/basic-scanning.md) for
+remote sources, report formats and validation.
 
 ### CI and Pre-Commit
 
-Best for preventing new secrets from landing in repositories.
+Use a [pre-commit hook](../getting-started/installation.md#pre-commit-hooks) for staged changes.
+A CI job can check the commits introduced by a pull request if the checkout
+includes both the base ref and the branch history.
 
-- Run `kingfisher scan` in CI against the working tree or a branch diff.
-- Use pre-commit hooks for developer-side enforcement before code is pushed.
-- Emit SARIF when integrating with code scanning or security dashboards.
+```bash
+kingfisher scan . --since-commit origin/main --branch HEAD --no-validate \
+  --redact --format sarif --output findings.sarif
+```
 
-Common patterns:
-
-- scan the entire repository on protected branches
-- scan only changed content in pull request workflows
-- fail builds on findings or validated findings depending on policy
-
-See:
-
-- [INSTALLATION.md](../getting-started/installation.md)
-- [ADVANCED.md](../usage/advanced.md)
+Preserve the report even when the scan exits with findings. See
+[exit codes](../usage/basic-scanning.md#exit-codes) and [CI scan scopes](../usage/advanced.md#scanning-in-ci-pipelines).
 
 ### Centralized Security Scanning
 
-Best for security teams scanning many repositories or data sources from a controlled environment.
+Run scheduled jobs from a controlled host or container. Inject [provider
+credentials](../usage/integrations.md#environment-variables) from a secret manager.
+Archive both the findings and [repository audit events](../features/repository-audit.md)
+to distinguish clean results from partial scans.
 
-- Run Kingfisher from a dedicated automation host, container job, or scheduled workflow.
-- Store platform credentials in your existing secret manager and inject them at runtime.
-- Prefer structured outputs like JSON, SARIF, or HTML for downstream ingestion and review.
-- Use `--blast-radius` when you are authorized to assess blast radius for validated credentials.
+```bash
+kingfisher scan github --organization my-org --repo-type all --redact \
+  --audit-log repository-events.jsonl --format json --output findings.json
+```
 
-Typical centralized inputs:
-
-- GitHub, GitLab, Gitea, Bitbucket, Azure Repos, Hugging Face
-- Jira, Confluence, Slack, Microsoft Teams
-- S3, GCS, Azure Blob Storage, Hugging Face buckets, and Docker images
-
-See:
-
-- [INTEGRATIONS.md](../usage/integrations.md)
-- [BLAST_RADIUS.md](../features/blast-radius.md)
-- [ARCHITECTURE.md](../reference/architecture.md)
+This command validates supported findings. Add `--no-validate` for detection
+only. Enable [blast-radius mapping](../features/blast-radius.md) only when authorized.
 
 ### Embedded Library Usage
 
@@ -80,7 +58,7 @@ Best when you want Kingfisher scanning inside a Rust, Python, or Node.js applica
 - Install `kingfisher-secret-scanner` and import `kingfisher_sdk` for Python.
 - For JavaScript/TypeScript, the `kingfisher-secret-scanner` npm SDK is versioned
   independently of the CLI, Python SDK, and Rust crates. The prepared stable
-  release is **1.1.2**. The SDK calls the same Rust crates in process through Node-API.
+  release is **1.1.3**. The SDK calls the same Rust crates in process through Node-API.
 - For Python services, prewarm the compiled rule cache during image construction
   with the same SDK wheel, rules and confidence used at startup. Give the runtime account ownership
   of both the directory and files; `COPY --chown` supports root builds with a
@@ -88,18 +66,7 @@ Best when you want Kingfisher scanning inside a Rust, Python, or Node.js applica
 - Compose local input enumeration and extraction explicitly; detection stays offline,
   while validation and revocation are separate calls.
 
-This model is useful for:
-
-- internal developer platforms
-- custom ingestion pipelines
-- security automation services
-- specialized report generation
-
-See:
-
-- [LIBRARY.md](../reference/library.md)
-- [PYPI.md](../reference/python-bindings.md)
-- [JAVASCRIPT.md](../reference/javascript-bindings.md)
+See the [Rust](../reference/library.md), [Python](../reference/python-bindings.md) and [JavaScript](../reference/javascript-bindings.md) guides.
 
 For a source checkout, follow the canonical
 [Node SDK build/test steps](https://github.com/mongodb/kingfisher/blob/main/CONTRIBUTING.md#javascripttypescript-sdk-development).
@@ -114,12 +81,3 @@ the [runnable recipes](https://github.com/mongodb/kingfisher/blob/main/javascrip
 - Use structured output formats when results are consumed by other systems.
 - Treat `--blast-radius`, validation, and revocation as privileged operations and run them only where authorized.
 - Keep rules and binaries updated together so documentation, features, and provider coverage stay aligned.
-
-## Related Documentation
-
-- [INSTALLATION.md](../getting-started/installation.md)
-- [USAGE.md](../usage/basic-scanning.md)
-- [ADVANCED.md](../usage/advanced.md)
-- [INTEGRATIONS.md](../usage/integrations.md)
-- [BLAST_RADIUS.md](../features/blast-radius.md)
-- [LIBRARY.md](../reference/library.md)

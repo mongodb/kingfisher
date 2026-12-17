@@ -9,45 +9,48 @@ Kingfisher can POST a scan summary (and optionally per-finding details) to one
 or more webhooks when a scan completes — Slack, Microsoft Teams, Discord,
 Mattermost, Google Chat, or any HTTPS endpoint that accepts a JSON POST.
 
-Alerting is **best-effort**. A bad webhook produces a `WARN` line on stderr and
-*never* changes the scan exit code; this avoids breaking CI when paging
-infrastructure is having a bad day.
+Delivery is best-effort. A failed POST logs a warning and leaves the scan exit
+code unchanged.
+
+**Use `--redact` for scans that send or preview generic JSON alerts.** Hiding the
+snippet alone can leave credentials in generated commands, supporting captures
+and validation responses. `--alert-dry-run` suppresses delivery but still logs
+the payload. It does not disable live credential validation.
 
 ## Quick start
 
 ```bash
 # Slack incoming webhook (format inferred from the URL host).
-kingfisher scan ./repo \
+kingfisher scan ./repo --redact \
   --alert-webhook "$SLACK_SECURITY_WEBHOOK"
 
 # Teams + a generic webhook in one run.
-kingfisher scan ./repo \
+kingfisher scan ./repo --redact \
   --alert-webhook "$TEAMS_WEBHOOK" \
-  --alert-webhook "https://siem.example.com/ingest" \
-  --alert-format generic
+  --alert-webhook "https://siem.example.com/ingest"
 
 # Discord webhook (auto-detected from discord.com).
-kingfisher scan ./repo --alert-webhook "$DISCORD_SECURITY_WEBHOOK"
+kingfisher scan ./repo --redact --alert-webhook "$DISCORD_SECURITY_WEBHOOK"
 
 # Mattermost (self-hosted — format must be specified explicitly).
-kingfisher scan ./repo \
+kingfisher scan ./repo --redact \
   --alert-webhook "https://mattermost.example.com/hooks/abc123" \
   --alert-format mattermost
 ```
 
-The format is inferred from the URL host:
+The CLI infers formats from the following hosts and their subdomains.
 
 | Host pattern                          | Inferred format |
 |---------------------------------------|-----------------|
-| `*.slack.com`                         | `slack`         |
-| `*.office.com` / `webhook.office.*`   | `teams`         |
+| `slack.com`                           | `slack`         |
+| `office.com` / `webhook.office.net`   | `teams`         |
 | `discord.com` / `discordapp.com`      | `discord`       |
 | `chat.googleapis.com`                 | `googlechat`    |
 | anything else                         | `generic`       |
 
-Set `--alert-format` to override. Mattermost has no canonical hostname (it is
-always self-hosted), so it is **never** inferred — pass
-`--alert-format mattermost` whenever you target a Mattermost server.
+`--alert-format` sets the format for **every** CLI webhook. For mixed destinations,
+omit it to infer formats separately, or use [per-webhook YAML](#configuring-via-kingfisheryaml).
+Mattermost requires an explicit format.
 
 ## Flags
 
@@ -56,21 +59,24 @@ always self-hosted), so it is **never** inferred — pass
 | `--alert-webhook URL` | *(none, repeatable)* | Destination URL; pass once per webhook. |
 | `--alert-format slack\|teams\|generic\|discord\|mattermost\|googlechat` | inferred | Payload shape. |
 | `--alert-on findings\|always` | `findings` | `always` posts even on a clean run. |
-| `--alert-min-confidence low\|medium\|high` | `medium` | Findings below this are dropped from the payload. |
-| `--alert-include-secret` | off | Include the (truncated to ~32 chars) secret value in the payload. |
+| `--alert-min-confidence low\|medium\|high` | `medium` | Per-webhook threshold. See the current limitation below. |
+| `--alert-include-secret` | off | Include snippets. Chat formats can truncate them. Generic JSON can include the entire snippet. |
 | `--alert-report-url URL` | *(none)* | Pivot link rendered in every payload — typically a CI run URL or report-artifact URL. Reads `KINGFISHER_ALERT_REPORT_URL` env var as a fallback. |
 | `--alert-detail summary\|detail\|auto` | `auto` | How much per-finding detail to render. `auto` switches to `summary` once the per-sink filtered finding count exceeds 25. |
 | `--alert-finding-filter all\|exclude-inactive\|only-active\|access-map-only` | `all` | Restrict which findings a sink reports, on top of `--alert-min-confidence`. See [Finding filters](#finding-filters) below. |
-| `--alert-prevent-empty` | off | Skip a sink entirely when `--alert-min-confidence` / `--alert-finding-filter` leave nothing to report, instead of posting an alert with an empty findings list. `--alert-on always` sinks are heartbeats and always post, so silence keeps meaning "the scan never ran". Off by default to preserve existing behavior on upgrade. |
-| `--alert-dry-run` | off | Build and log each sink's resolved payload instead of POSTing it. Secret values are always redacted, even with `--alert-include-secret`. |
+| `--alert-prevent-empty` | off | Skip a webhook when its filters leave no findings. `--alert-on always` still sends a heartbeat. |
+| `--alert-dry-run` | off | Log the payload without sending it. Ignores `--alert-include-secret`. Use `--redact` as well for generic JSON. |
 
-Webhook URLs are sensitive: the host/path/query are redacted in logs. Pass them
-via environment variables (`$SLACK_SECURITY_WEBHOOK`) or CI secrets, never
-inline in committed files. Dry-run output is also always secret-redacted,
-regardless of `--alert-include-secret`, because terminal and CI logs are often
-retained.
+Logs retain the destination scheme, host and port while hiding webhook paths
+and query strings. Supply real URLs from CI secrets or a protected config file.
 
 ## Finding filters
+
+**Confidence limitation in 2.23.0.** The alert filter treats lowercase scan
+confidence values as medium. Setting `--alert-min-confidence high` can drop
+even high-confidence findings. To restrict the whole scan to high-confidence
+rules, use `--confidence high` and leave the alert threshold at its default.
+Check the result with `--redact --alert-dry-run` before enabling delivery.
 
 `--alert-finding-filter` narrows which findings a sink is allowed to report,
 independent of confidence:
@@ -83,13 +89,10 @@ independent of confidence:
   This deliberately excludes `Assumed Valid (Not Live-Validated)`, which was
   never confirmed against the provider — use `exclude-inactive` if you want
   assumed-valid findings to page you too.
-- **`access-map-only`** — keep only findings that have a successful, matching
-  `--blast-radius` result. Failed mapping attempts do not qualify. This requires
-  `--blast-radius` to also be passed; without it, the filter matches nothing and
-  a `WARN` is logged before the scan starts. Add `--alert-prevent-empty` if the sink should
-  skip delivery when no findings match. Since access-mapping only ever runs on
-  validated, active credentials, this is the strictest tier — a subset of
-  `only-active`.
+- **`access-map-only`** — require both a verified-active finding and a
+  successful matching `--blast-radius` result. A mapping alone is insufficient.
+  Without `--blast-radius`, this filter matches nothing and logs a warning.
+  Use `--alert-prevent-empty` to skip empty notifications.
 
 Every summary count in a payload (total/active/inactive/unknown, and
 `impacted_resources` when access-map data is available) reflects that sink's
@@ -99,13 +102,13 @@ didn't list.
 
 ```bash
 # Page only on findings with confirmed cloud impact.
-kingfisher scan ./repo --blast-radius \
+kingfisher scan ./repo --redact --blast-radius \
   --alert-webhook "$SLACK_SECURITY_WEBHOOK" \
   --alert-finding-filter access-map-only \
   --alert-prevent-empty
 
 # Preview what a filter change would send, without touching the real webhook.
-kingfisher scan ./repo \
+kingfisher scan ./repo --redact \
   --alert-webhook "$SLACK_SECURITY_WEBHOOK" \
   --alert-finding-filter only-active \
   --alert-dry-run
@@ -113,22 +116,18 @@ kingfisher scan ./repo \
 
 ## Detail modes
 
-Chat is a notification surface, not a report viewer. `--alert-detail` controls
-how much per-finding detail Kingfisher tries to cram into a single message:
+`--alert-detail` controls how many findings each webhook receives.
 
-- **`detail`** — header + summary stats + up to 10 findings inline + report link.
-  Best for low-volume runs where the reviewer wants triage info in chat.
-- **`summary`** — header + summary stats + report link, *no* per-finding lines.
-  Best for high-volume runs and SOC/SIEM ingestion where chat just needs to
-  page someone with a count.
-- **`auto`** (default) — `detail` when filtered findings ≤ 25, otherwise
-  `summary`. Avoids the "10 shown, 190 omitted" anti-pattern on large repos.
+- **`detail`** includes up to 10 findings in chat or 200 in generic JSON.
+- **`summary`** omits individual findings.
+- **`auto`** (default) uses `detail` for up to 25 filtered findings per webhook
+  and `summary` above that threshold.
 
 Pair `summary` (or `auto` at scale) with `--alert-report-url` so the operator
 has a one-click pivot to the full report:
 
 ```bash
-kingfisher scan ./repo \
+kingfisher scan ./repo --redact \
   --alert-webhook "$SLACK_SECURITY_WEBHOOK" \
   --alert-report-url "$GITHUB_RUN_URL" \
   --alert-detail auto \
@@ -137,14 +136,10 @@ kingfisher scan ./repo \
 
 ## Per-finding fingerprints
 
-Every finding line in `detail` mode (and every record in the Generic JSON
-payload) carries a stable `fingerprint`. Downstream automation (SIEM/SOAR,
-Jira webhooks, custom dedupe) can use it to:
-
-- Suppress repeat alerts when the same secret reappears in subsequent runs.
-- Correlate the chat alert with the matching `kingfisher.fingerprint` in the
-  baseline file or the SARIF report.
-- Build per-finding triage threads / tickets keyed by fingerprint.
+A detail record’s [fingerprint](../features/fingerprints.md) matches the baseline
+`fingerprint` and SARIF `partialFingerprints.fingerprint`. Keep this decimal
+value as a string. Include repository and path when tracking individual
+locations across runs.
 
 ## Payload shapes
 
@@ -164,7 +159,7 @@ red if any active. Facts list active/inactive/unknown counts and the top rules.
 ```json
 {
   "schema_version": "1",
-  "kingfisher_version": "1.99.0",
+  "kingfisher_version": "2.23.0",
   "summary": {
     "total": 3,
     "active": 1,
@@ -172,16 +167,17 @@ red if any active. Facts list active/inactive/unknown counts and the top rules.
     "unknown": 1,
     "impacted_resources": 4,
     "unfiltered_total": 3,
-    "by_rule": [{"rule_id": "betterleaks.aws-access-token", "count": 2}],
+    "by_rule": [{"rule_id": "betterleaks.aws-access-token", "count": 3}],
     "target": "./repo"
   },
-  "findings": [ /* array of FindingReporterRecord, capped at 200 */ ],
-  "findings_omitted": 0
+  "findings": [],
+  "findings_omitted": 3
 }
 ```
 
-Findings are the same shape as `kingfisher scan --format json` produces, so
-existing JSON consumers work unchanged.
+This example uses `--alert-detail summary`. In detail mode, each entry has
+the same `rule` and `finding` objects as `kingfisher scan --format json`.
+Read `findings_omitted` to count filtered findings left out of the payload.
 
 Every count in `summary` describes this sink's own filtered result set, with
 one exception: `unfiltered_total` is the whole-scan finding count, present so a
@@ -225,9 +221,8 @@ prefixed with 🚨 when any verified-active credential is detected.
 
 ## Configuring via `kingfisher.yaml`
 
-CLI flags and config-file webhooks are concatenated. Per-webhook overrides live
-in the config so you can mix one Slack channel for active findings with a
-broader Teams channel that paged on every run:
+Use a protected config file for per-webhook settings. The URLs below are
+placeholders. CLI and config-file webhooks are combined.
 
 ```yaml
 alerts:
@@ -235,7 +230,8 @@ alerts:
     - url: https://hooks.slack.com/services/T0/B0/AAA
       format: slack
       on: findings
-      min_confidence: high
+      finding_filter: only-active
+      prevent_empty: true
     - url: https://outlook.office.com/webhook/XXX
       format: teams
       on: always

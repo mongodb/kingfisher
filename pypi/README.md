@@ -49,8 +49,6 @@ You can also run `uvx --from kingfisher-bin kingfisher --help` without a persist
 If the console command is not on your `PATH`, use `python -m kingfisher` in the environment
 where you installed the package.
 
-Run `kingfisher --help` to explore commands or `kingfisher scan --help` for scanning options.
-
 ## Run your first scan
 
 Replace `./my-project` with a directory or local repository you are authorized to inspect:
@@ -73,7 +71,7 @@ Write a redacted JSON report, then open it in the bundled browser-based viewer:
 
 ```sh
 kingfisher scan ./my-project --no-validate --no-update-check --redact --format json --output findings.json
-kingfisher view findings.json
+kingfisher view findings.json --no-update-check
 ```
 
 Reports can still contain sensitive paths, source context, and metadata. Store and share them
@@ -119,6 +117,7 @@ listed in the [installation guide](https://mongodb.github.io/kingfisher/getting-
 ## Documentation and support
 
 - [Usage and scan targets](https://mongodb.github.io/kingfisher/usage/basic-scanning/)
+- [Write and test custom rules](https://github.com/mongodb/kingfisher/blob/main/docs/RULES.md)
 - [Integrations and authentication](https://mongodb.github.io/kingfisher/usage/integrations/)
 - [Defender workflow](https://github.com/mongodb/kingfisher/blob/main/docs/DEFENDER_WORKFLOW.md)
 - [Python SDK guide](https://mongodb.github.io/kingfisher/reference/python-bindings/)

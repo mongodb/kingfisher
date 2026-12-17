@@ -1,6 +1,6 @@
 [package]
 name = "kingfisher-scanner"
-version = "5.0.1"
+version = "5.0.2"
 description = "High-level scanning API for Kingfisher secret scanner"
 edition.workspace = true
 rust-version.workspace = true
@@ -52,7 +52,6 @@ validation = [
     "dep:crossbeam-skiplist",
     "dep:http",
     "dep:liquid",
-    "dep:liquid-core",
     "dep:quick-xml",
     "dep:sha1",
     "dep:md-5",
@@ -111,7 +110,7 @@ validation-all = ["validation"]
 [dependencies]
 # Internal dependencies
 kingfisher-core = { version = "3.0.0", path = "../kingfisher-core" }
-kingfisher-rules = { version = "4.0.1", path = "../kingfisher-rules", features = ["__scanner-internals"] }
+kingfisher-rules = { version = "4.0.2", path = "../kingfisher-rules", features = ["__scanner-internals"] }
 
 # Error handling
 anyhow.workspace = true
@@ -158,7 +157,8 @@ gix = { version = "0.91", default-features = false, features = ["max-performance
 cssparser = { version = "0.38.0", default-features = false, optional = true }
 tl = { version = "0.7.8", optional = true }
 memchr = { version = "2.8", optional = true }
-rusqlite = { version = "0.43", features = ["bundled", "hooks", "limits"], optional = true }
+# Extraction uses one-shot statements and never calls prepare_cached.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "ffi-sqlite-wasm-rs", "hooks", "limits"], optional = true }
 lopdf = { version = "0.48", default-features = false, optional = true }
 
 # ---- Optional archive dependencies ----
@@ -189,7 +189,6 @@ reqwest = { version = "0.13", default-features = false, features = [
 ], optional = true }
 tokio = { version = "1.54", features = ["net", "time", "sync", "io-util"], optional = true }
 liquid = { version = "0.26", optional = true }
-liquid-core = { version = "0.26", optional = true }
 quick-xml = { version = "0.42", features = ["serialize"], optional = true }
 md-5 = { version = "0.11", optional = true }
 sha1 = { workspace = true, optional = true }

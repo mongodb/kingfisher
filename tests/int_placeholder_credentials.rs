@@ -1,5 +1,90 @@
-//! Placeholder credentials are excluded before live validation.
+//! Placeholder credentials are excluded by default before live validation.
 use std::fs;
+
+#[test]
+fn no_safe_list_only_disables_builtin_filters_on_raw_and_decoded_captures() {
+    use assert_cmd::prelude::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Issue #594 needs the assignment in the capture. The bare value "secret"
+    // would not trigger the built-in placeholder filter.
+    fs::write(
+        root.join("rules.yml"),
+        r#"rules:
+  - id: acme.portal
+    name: Portal fixture
+    pattern: 'config\.userName="svc-[a-z]+",config\.(password="[[:alnum:]]+")'
+    pattern_requirements:
+      ignore_if_contains: [none]
+"#,
+    )
+    .unwrap();
+    let encoded = STANDARD.encode(r#"config.userName="svc-encoded",config.password="null";"#);
+    // An intervening statement keeps the inline directive from also suppressing
+    // the preceding rule-filtered candidate across a blank line.
+    fs::write(
+        root.join("input.txt"),
+        format!(
+            r#"config.userName="svc-portal",config.password="secret";
+{encoded}
+config.userName="svc-portal",config.password="none";
+config.enabled = true;
+config.userName="svc-portal",config.password="passwd"; // kingfisher:ignore
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("kingfisher.yml"), "filters:\n  no_safe_list: true\n").unwrap();
+
+    let assert_scan = |args: &[&str], expected: &[(&str, Option<&str>)]| {
+        std::process::Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
+            .current_dir(root)
+            .args([
+                "scan",
+                "input.txt",
+                "--git-history=none",
+                "--no-validate",
+                "--no-update-check",
+                "--no-rule-cache",
+                "--load-builtins=false",
+                "--rules-path=rules.yml",
+                "--format=json",
+                "--output=report.json",
+            ])
+            .args(args)
+            .assert()
+            .code(if expected.is_empty() { 0 } else { 200 });
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("report.json")).unwrap()).unwrap();
+        let mut actual: Vec<_> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| {
+                let finding = &record["finding"];
+                (finding["snippet"].as_str().unwrap(), finding["encoding"].as_str())
+            })
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "{args:?}");
+    };
+
+    let raw = (r#"password="secret""#, None);
+    let decoded = (r#"password="null""#, Some("base64"));
+    let ignored_by_rule = (r#"password="none""#, None);
+    let ignored_inline = (r#"password="passwd""#, None);
+    assert_scan(&[], &[]);
+    assert_scan(&["--no-ignore", "--no-ignore-if-contains"], &[]);
+    assert_scan(&["--no-safe-list"], &[decoded, raw]);
+    assert_scan(&["--config=kingfisher.yml"], &[decoded, raw]);
+    assert_scan(&["--no-safe-list", "--no-ignore"], &[decoded, ignored_inline, raw]);
+    assert_scan(&["--no-safe-list", "--no-ignore-if-contains"], &[ignored_by_rule, decoded, raw]);
+    assert_scan(&["--no-safe-list", "--skip-word=SVC-PORTAL"], &[decoded]);
+    assert_scan(&["--no-safe-list", r#"--skip-regex=^password="null"$"#], &[raw]);
+    assert_scan(&["--no-safe-list", "--min-entropy=5"], &[]);
+}
 
 #[test]
 fn excludes_short_private_keys_and_unresolved_mongodb_passwords() {

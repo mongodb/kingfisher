@@ -6,7 +6,7 @@ use kingfisher_scanner::validation::{
     betterleaks::{BetterleaksAnalysisEvidence, analyze_with_evidence, validate_with_evidence},
     limits::{ResourceTimeout, timeout},
 };
-use liquid_core::ValueView;
+use liquid::ValueView;
 use serde_json::Value;
 
 use super::{AccessMapResult, AccessSummary, PermissionSummary, ProviderMetadata, Severity};

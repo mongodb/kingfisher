@@ -2,52 +2,49 @@
 
 [← Back to README](../README.md)
 
-Kingfisher starts with a fast regex pass powered by Vectorscan/Hyperscan. For rules classified as `ContextDependent`, it can then run a lightweight parser-based verification pass that extracts likely assignment-style snippets such as `api_key = secret`.
-
-> **Why not a full AST parser?** Earlier implementations used statically linked
-> grammar crates for this step and required a full AST parse just to extract
-> `key = value` pairs. The current approach — handwritten regex-based lexers with
-> comment-aware stripping — produces the same (or better) extraction quality at
-> a fraction of the runtime cost.
+Kingfisher checks ambiguous regex matches in **HTML and CSS** against values
+extracted from the same blob. For example, a match found only in an HTML comment
+can be discarded, while a matching assignment in a `<script>` block can confirm it.
+This pass can remove findings but cannot discover secrets the regex scan missed.
 
 ## Where It Runs
 
-1. `BlobProcessor::run` decides whether to compute a language hint.
-2. `Matcher::scan_blob` performs the primary regex scan and other filtering.
-3. `maybe_apply_markup_context_gate` streams parser candidates near the end of `scan_blob`.
-4. Only context-dependent, non-Base64 matches are checked.
-5. Candidates whose match profile strictly requires parser confirmation are removed if they cannot be verified.
-
-The scan-time gate currently applies only to **HTML and CSS** blobs. Other language
-backends exist, but are not wired into this gate. Python comments and docstrings,
-for example, are not suppressed by parser-based context verification.
+The CLI matcher calls `maybe_apply_markup_context_gate`
+after the Vectorscan/Hyperscan and regex checks, before associating component
+matches. Other languages bypass this step. For example, it does not suppress
+matches in Python comments or docstrings.
 
 ## Gates
 
-Context verification runs only when all of these are true:
+The CLI checks four conditions before running the parser.
 
-- Blob length is between `0 KiB` and `2 MiB` (`should_attempt_context_verification`).
-- Turbo mode is disabled.
+- The blob is at most 2 MiB.
+- The CLI runs without `--turbo`, which disables language detection.
 - An HTML or CSS language hint is available.
+- At least one match is eligible for verification.
 
-If any gate fails, only strict contextual matches are suppressed. Assignment-style contextual rules may still fall back to their raw regex hit when the parser cannot run.
+If verification is skipped or the verifier returns an error, this step leaves
+the regex matches unchanged. Self-identifying rules, Base64 matches, and
+non-UTF-8 secrets bypass verification even when other matches are checked.
 
 ## Backends
 
-Kingfisher uses lightweight language-specific extractors instead of a full AST layer:
-
-- Handwritten lexers for Bash, C, C#, C++, Go, Java, JavaScript, PHP, Python, Ruby, Rust, TOML, TypeScript, and YAML
-- `tl` for HTML attributes, element text, and embedded `<script>` / `<style>` blocks
-- `cssparser` for CSS declarations and function-style values
-
-Each lexer runs a comment-aware stripping pass (tracking string boundaries to avoid false comment detection) followed by a small set of regex patterns that extract assignment-style pairs.
+The [HTML extractor](../crates/kingfisher-scanner/src/context/parser/html.rs)
+uses `tl` for attributes and element text. It passes embedded `<script>` blocks
+to the JavaScript lexer and `<style>` blocks to the
+[CSS extractor](../crates/kingfisher-scanner/src/context/parser/css.rs), which
+uses `cssparser` for declaration values and function arguments.
 
 ## Verification Model
 
-- Rule profiling decides which matches are `ContextDependent`.
-- A narrower subset of those profiles are treated as parser-mandatory (`strict_contextual_shape`).
-- The parser streams candidate text snippets like `secret_key = abcd1234`.
-- Kingfisher re-runs the rule's anchored regex against each candidate snippet.
-- Verification succeeds only when the regex secret capture exactly matches the original hit.
+1. The matcher groups eligible matches by rule and exact secret bytes.
+2. The parser streams normalized snippets such as `secret_key = abcd1234`.
+3. The matcher runs each pending rule's regex against the snippets. A capture
+   that matches the original secret byte for byte confirms every occurrence
+   of that value for the same rule in the blob.
+4. When extraction completes, the matcher drops any unconfirmed groups.
 
-This keeps the fast regex engine on the hot path while still filtering noisy generic keyword+token matches with language-aware context, without dropping clear assignment-style secrets from raw text files just because no parser backend is available.
+The check does not compare source offsets. A value confirmed in one assignment
+can also retain a duplicate in a comment. Conversely, if extraction completes
+without emitting a matching snippet, an eligible hit can be lost even if the
+original value was real.

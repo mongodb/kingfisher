@@ -170,6 +170,8 @@ fn config_wins_when_cli_uses_default() {
 scan:
   confidence: high
   redact: true
+filters:
+  no_safe_list: true
 output:
   format: json
 "#;
@@ -177,9 +179,11 @@ output:
     let (args, matches) = parse(&["kingfisher", "scan", "."]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
+    assert!(!scan_args.no_safe_list);
     super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
     assert_eq!(scan_args.confidence, ConfidenceLevel::High);
     assert!(scan_args.redact);
+    assert!(scan_args.no_safe_list);
     assert_eq!(scan_args.output_args.format, ReportOutputFormat::Json);
 }
 
@@ -305,18 +309,29 @@ fn cli_beats_config_for_scalars() {
 scan:
   confidence: high
   redact: true
+filters:
+  no_safe_list: false
 output:
   format: json
 "#;
     let cfg = parse_str(yaml).unwrap();
-    let (args, matches) =
-        parse(&["kingfisher", "scan", "--confidence", "low", "--format", "toon", "."]);
+    let (args, matches) = parse(&[
+        "kingfisher",
+        "scan",
+        "--confidence",
+        "low",
+        "--format",
+        "toon",
+        "--no-safe-list",
+        ".",
+    ]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
     super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
     // CLI wins
     assert_eq!(scan_args.confidence, ConfidenceLevel::Low);
     assert_eq!(scan_args.output_args.format, ReportOutputFormat::Toon);
+    assert!(scan_args.no_safe_list);
     // Bool with no CLI flag still picks up config
     assert!(scan_args.redact);
 }
@@ -557,6 +572,7 @@ fn config_init_round_trips_supplied_flags_only() {
         "vendor/",
         "--skip-word",
         "EXAMPLE",
+        "--no-safe-list",
         "--exclude-rule",
         "betterleaks.github-pat",
         "--format",
@@ -601,6 +617,7 @@ fn config_init_round_trips_supplied_flags_only() {
 
     assert_eq!(cfg.filters.exclude, vec!["vendor/".to_string()]);
     assert_eq!(cfg.filters.skip_words, vec!["EXAMPLE".to_string()]);
+    assert_eq!(cfg.filters.no_safe_list, Some(true));
     assert!(cfg.filters.max_file_size_mb.is_none(), "should not emit unset filters");
     assert_eq!(cfg.rules.disabled, vec!["betterleaks.github-pat".to_string()]);
 

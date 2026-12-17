@@ -31,8 +31,10 @@ a TLS tunnel and traffic that bypasses the proxy are not observed.
 The November 20, 2026 benchmark used Kingfisher 2.20.0, TruffleHog 3.100.0,
 and Gitleaks 8.30.1 across nine repositories. See the [runtime results](../COMPARISON.md#runtime-comparison-seconds)
 and the [three-tool chart](../runtime-comparison.png).
-Use the saved detection-only report to regenerate a chart without running the
-scanners again.
+That runtime run used `-trufflehog-in-place`. Its published network table came
+from a separate single-trial run with a rejecting proxy. The current harness
+forwards traffic and measures five trials, so its validation mode does not
+reproduce those blocked attempts.
 
 ### Audit before publishing
 
@@ -120,13 +122,10 @@ rather than secret values.
   - `trufflehog`
   - `gitleaks` *(unless `-gitleaks=false` is passed)*
 
-Use the latest published binaries from the official
+Choose and record scanner versions from the official
 [TruffleHog releases](https://github.com/trufflesecurity/trufflehog/releases/latest) and
 [Gitleaks releases](https://github.com/gitleaks/gitleaks/releases/latest).
-The installed binaries used on October 20, 2026 were Kingfisher 2.14.0,
-TruffleHog 3.99.2, and Gitleaks 8.30.1. The runner uses the
-executables on `PATH` and records their actual versions; it does not install or
-upgrade scanners.
+The runner uses the executables on `PATH` and records their versions.
 
 ## Build
 
@@ -158,8 +157,9 @@ stderr files for each trial. `commands.jsonl` records exact subprocess argument 
 and exit errors. Reports record repository HEADs, refs fingerprints, shallow
 status, and working-tree changes alongside tool versions and environment. Do not
 update, fetch, checkout, edit, or run garbage collection on the corpus between runs.
-Validation-enabled runs contact credential providers; they do not request
-revocation or access-map enumeration.
+Validation-enabled runs contact credential providers. Use this mode only on
+inputs whose credentials you are authorized to validate. The harness does not
+request revocation or access-map enumeration.
 
 ### Scanner command lines
 

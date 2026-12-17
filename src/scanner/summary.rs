@@ -51,16 +51,61 @@ impl ScanSummaryTotals {
 
 macro_rules! safe_println {
     ($($arg:tt)*) => {
-        if let Err(e) = writeln!(io::stdout(), $($arg)*) {
-            if e.kind() == io::ErrorKind::BrokenPipe {
-                // Silently exit: the consumer went away
-                std::process::exit(0);
-            } else {
-                // Unexpected stdout failures remain fatal.
-                panic!("stdout error: {}", e);
-            }
-        }
+        check_stdout(writeln!(io::stdout(), $($arg)*));
     };
+}
+
+fn check_stdout(result: io::Result<()>) {
+    if let Err(e) = result {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            // Silently exit when the consumer goes away.
+            std::process::exit(0);
+        }
+        panic!("stdout error: {}", e);
+    }
+}
+
+fn print_rule_stats(args: &scan::ScanArgs, profiler: Option<&ConcurrentRuleProfiler>) {
+    let Some(profiler) = profiler.filter(|_| args.rule_stats) else {
+        return;
+    };
+    let stats = profiler.generate_report();
+    if stats.is_empty() {
+        return;
+    }
+    let name_w = stats.iter().map(|s| s.rule_name.len()).max().unwrap_or(4);
+    let id_w = stats.iter().map(|s| s.rule_id.len()).max().unwrap_or(2);
+    let render = |out: &mut dyn Write| -> io::Result<()> {
+        writeln!(out, "\n{:-^1$}", " Rule Performance Stats ", name_w + id_w + 47)?;
+        writeln!(
+            out,
+            "Confirmation/filter stage only; average = total stage time / accepted matches."
+        )?;
+        writeln!(
+            out,
+            "{: <name_w$}  {: <id_w$}  {: >8}  {: >15}  {: >15}",
+            "Rule", "ID", "Matches", "Slowest", "Average"
+        )?;
+        writeln!(out, "{:-<width$}", "", width = name_w + id_w + 49)?;
+        for rs in stats {
+            writeln!(
+                out,
+                "{: <name_w$}  {: <id_w$}  {: >8}  {: >15?}  {: >15?}",
+                rs.rule_name,
+                rs.rule_id,
+                rs.total_matches,
+                rs.slowest_match_time,
+                rs.average_match_time
+            )?;
+        }
+        Ok(())
+    };
+    if args.output_args.format == ReportOutputFormat::Pretty {
+        check_stdout(render(&mut io::stdout().lock()));
+    } else {
+        // Keep diagnostics separate from a structured report, even with --quiet.
+        let _ = render(&mut io::stderr().lock());
+    }
 }
 
 pub fn compute_scan_totals(
@@ -154,42 +199,7 @@ pub fn print_scan_summary(
     precomputed_summary: Option<(ScanSummaryTotals, Vec<(&'static str, usize)>)>,
 ) {
     if global_args.quiet {
-        if args.rule_stats
-            && let Some(prof) = profiler
-        {
-            let stats = prof.generate_report();
-            if !stats.is_empty() {
-                let name_w = stats.iter().map(|s| s.rule_name.len()).max().unwrap_or(4);
-                let id_w = stats.iter().map(|s| s.rule_id.len()).max().unwrap_or(2);
-                safe_println!("\n{:-^1$}", " Rule Performance Stats ", name_w + id_w + 47);
-                safe_println!(
-                    "Confirmation/filter stage only; average = total stage time / accepted matches."
-                );
-                safe_println!(
-                    "{: <name_w$}  {: <id_w$}  {: >8}  {: >15}  {: >15}",
-                    "Rule",
-                    "ID",
-                    "Matches",
-                    "Slowest",
-                    "Average",
-                    name_w = name_w,
-                    id_w = id_w
-                );
-                safe_println!("{:-<width$}", "", width = name_w + id_w + 49);
-                for rs in stats {
-                    safe_println!(
-                        "{: <name_w$}  {: <id_w$}  {: >8}  {: >15?}  {: >15?}",
-                        rs.rule_name,
-                        rs.rule_id,
-                        rs.total_matches,
-                        rs.slowest_match_time,
-                        rs.average_match_time,
-                        name_w = name_w,
-                        id_w = id_w
-                    );
-                }
-            }
-        }
+        print_rule_stats(args, profiler);
         return;
     }
 
@@ -214,8 +224,9 @@ pub fn print_scan_summary(
 
     let should_print_overall = repo_context.is_none();
 
-    if args.output_args.format == ReportOutputFormat::Json
-        || args.output_args.format == ReportOutputFormat::Jsonl
+    // JSON on stdout already includes its summary in the report envelope.
+    if args.output_args.format == ReportOutputFormat::Jsonl
+        || (args.output_args.format == ReportOutputFormat::Json && args.output_args.has_output())
     {
         if should_print_overall {
             let summary = json!({
@@ -318,43 +329,8 @@ pub fn print_scan_summary(
         }
     }
 
-    if should_print_overall
-        && args.rule_stats
-        && let Some(prof) = profiler
-    {
-        let stats = prof.generate_report();
-        if !stats.is_empty() {
-            let name_w = stats.iter().map(|s| s.rule_name.len()).max().unwrap_or(4);
-            let id_w = stats.iter().map(|s| s.rule_id.len()).max().unwrap_or(2);
-            safe_println!("\n{:-^1$}", " Rule Performance Stats ", name_w + id_w + 47);
-            safe_println!(
-                "Confirmation/filter stage only; average = total stage time / accepted matches."
-            );
-            safe_println!(
-                "{: <name_w$}  {: <id_w$}  {: >8}  {: >15}  {: >15}",
-                "Rule",
-                "ID",
-                "Matches",
-                "Slowest",
-                "Average",
-                name_w = name_w,
-                id_w = id_w
-            );
-            safe_println!("{:-<width$}", "", width = name_w + id_w + 49);
-
-            for rs in stats {
-                safe_println!(
-                    "{: <name_w$}  {: <id_w$}  {: >8}  {: >15?}  {: >15?}",
-                    rs.rule_name,
-                    rs.rule_id,
-                    rs.total_matches,
-                    rs.slowest_match_time,
-                    rs.average_match_time,
-                    name_w = name_w,
-                    id_w = id_w
-                );
-            }
-        }
+    if should_print_overall {
+        print_rule_stats(args, profiler);
     }
 
     debug!("\nAll Rules with Matches:");

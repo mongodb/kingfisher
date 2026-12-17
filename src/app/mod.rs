@@ -2,6 +2,7 @@
 
 mod config;
 mod config_init;
+pub(crate) mod diff;
 mod rules;
 
 pub(crate) use config::{apply_config, load_project_config};

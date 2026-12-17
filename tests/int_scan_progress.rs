@@ -105,12 +105,7 @@ fn report(output: &Output) -> Value {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // Non-quiet JSON scans also emit a separate JSON summary document.
-    let report = serde_json::Deserializer::from_slice(&output.stdout)
-        .into_iter::<Value>()
-        .next()
-        .unwrap()
-        .unwrap();
+    let report = serde_json::from_slice(&output.stdout).unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains(" inputs · "), "non-TTY output must not render live progress");
     assert!(!stderr.contains("findings checked"), "non-TTY output must not render live progress");

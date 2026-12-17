@@ -5,12 +5,9 @@ description: "Use kingfisher.yaml as project-default policy: confidence, filters
 
 # Project Configuration (`kingfisher.yaml`)
 
-Long CLI invocations are awkward in CI. Kingfisher loads a project-local
-`kingfisher.yaml` to provide defaults for nearly every `kingfisher scan` flag,
-plus alert webhooks and filter lists. Lists are **additive** (config + CLI
-concatenated); scalars are **default-only** — a config value applies only when
-the user did not pass the matching `--flag`. This keeps CI overrides
-predictable and makes the CLI authoritative.
+Use `kingfisher.yaml` to share scan defaults across developer machines and CI.
+Set targets and credentials at run time. The [schema](#schema) lists the settings
+the CLI can load.
 
 ## Loading a config
 
@@ -24,11 +21,8 @@ kingfisher scan . --config ./kingfisher.yaml
 Add [`--preview`](../usage/basic-scanning.md#preview-a-scan) to inspect the inputs, filters, rule selection,
 and internal-IP grants after config and CLI options are merged.
 
-A missing or malformed file is a fatal error — there is no silent fallback,
-so a typo in the path or a broken YAML block fails fast instead of running
-with surprising defaults. Auto-discovery was rejected because it makes scan
-results depend on where the binary was launched from, which is too easy to
-get wrong in CI.
+A missing or malformed file passed to `--config` stops the scan. Without
+`--config`, the CLI ignores any `kingfisher.yaml` in the current directory.
 
 ## Precedence
 
@@ -110,13 +104,11 @@ kingfisher scan ./repo --config ./kingfisher.yaml
 
 ### Step 1 — generate the config
 
-Don't write the YAML by hand. Start from the **scan-default flags** you
-already pass to `kingfisher scan` (the policy-shaped ones — confidence,
-redaction, filters, output, alerts, TLS, self-hosted API roots) and pass
-them to `kingfisher config init`:
+Generate YAML from the settings you already pass to `kingfisher scan`.
+Omit `--out` to print the file to stdout. An existing output file is preserved
+unless you add `--force`.
 
 ```bash
-# Print to stdout, redirect to file:
 kingfisher config init \
   --confidence high \
   --redact \
@@ -124,16 +116,12 @@ kingfisher config init \
   --skip-word EXAMPLE \
   --format sarif \
   --output ./kingfisher.sarif \
-  --alert-min-confidence high \
-  --alert-webhook https://hooks.slack.com/services/T0/B0/AAA \
-  --tls-mode lax \
-  --github-api-url https://ghe.corp.example.com/api/v3/ \
-  --gitlab-api-url https://gitlab.corp.example.com/ \
-  > kingfisher.yaml
-
-# Or write the file directly (pass --force to overwrite):
-kingfisher config init [...flags...] --out kingfisher.yaml
+  --alert-detail summary \
+  --out kingfisher.yaml
 ```
+
+`--output` sets the report path for future scans. `--out` writes the config itself.
+Keep real webhook URLs in your CI secret store and inject them at run time.
 
 Only flags you actually supply appear in the output; clap defaults are
 omitted to keep the file minimal. Scan-target inputs (paths, `--git-url`,
@@ -157,7 +145,7 @@ kingfisher scan . --config ./kingfisher.yaml
 ```
 
 `--config FILE` is required: there is no auto-discovery. CLI flags can
-still override any individual value for a single run:
+still override a scalar value for a single run.
 
 ```bash
 kingfisher scan . --config ./kingfisher.yaml --confidence low
@@ -189,21 +177,16 @@ into permitting `http://` for a remote host.
 
 ## What is *not* config-overridable
 
-Scan-target inputs are intentionally CLI-only — they describe *what* this
-invocation is scanning, not project policy:
-
-- positional paths, `--git-url`
-- `--github-user` / `--github-org`, `--gitlab-user` / `--gitlab-group` and
-  the equivalent Gitea / Bitbucket / Azure / Hugging Face flags
-- `--s3-bucket`, `--gcs-bucket`, `--docker-image`, Docker `--archive`
-- `--jira-url`, `--confluence-url`, `--slack-query`, `--teams-query`,
-  `--postman-*`
-
-Auth tokens are also intentionally not in YAML; they continue to come from
-env vars (`KINGFISHER_GITHUB_TOKEN`, etc.) so secrets stay out of
-checked-in config files.
+Pass scan targets on the CLI, including local paths, Git URLs, organization
+selectors, buckets, containers, images and collaboration-platform queries.
+Supply provider credentials through [environment variables](../usage/integrations.md#environment-variables),
+such as `KF_GITHUB_TOKEN`. Pass `--fallbacks` explicitly on each invocation
+that should use rule-defined fallback environments.
 
 ## Schema
+
+This example illustrates the available fields. Values such as `jobs`, `min_entropy` and
+`validation_filter` are examples. Copy only the sections you need.
 
 ```yaml
 scan:
@@ -243,6 +226,10 @@ validation:
   max_response_length: 2048     # bytes                          (--max-validation-response-length)
 
 filters:
+  path_prefixes: []             # list, additive                 (--path-prefix)
+  skip_path_prefixes: []        # list, additive                 (--skip-path-prefix)
+  file_extensions: []           # list, additive                 (--file-extension)
+  skip_file_extensions: []      # list, additive                 (--skip-file-extension)
   skip_words:                   # list, additive                 (--skip-word)
     - EXAMPLE
     - PLACEHOLDER
@@ -257,16 +244,17 @@ filters:
   extraction_depth: 2           # int, 0 = unlimited                    (--extraction-depth)
   no_inline_ignore: false       # bool                           (--no-ignore)
   no_ignore_if_contains: false  # bool                           (--no-ignore-if-contains)
+  no_safe_list: false           # bool, default false            (--no-safe-list)
   extra_ignore_comments: []     # list, additive                 (--ignore-comment)
   skip_aws_accounts: []         # list, additive                 (--skip-aws-account)
   skip_aws_account_file: null   # path                           (--skip-aws-account-file)
 
 output:
-  format: pretty                # pretty|json|jsonl|bson|toon|sarif|html  (--format)
+  format: json                  # pretty|json|jsonl|bson|toon|sarif|html  (--format)
   path: ./kingfisher-report.json  # path                         (--output)
 
 baseline:
-  file: ./baseline.json         # path                           (--baseline-file)
+  file: ./baseline.yaml         # path                           (--baseline-file)
   manage: false                 # bool                           (--manage-baseline)
 
 alerts:
@@ -310,33 +298,31 @@ git:
   gitlab_api_url: null          # URL  self-hosted GitLab         (--gitlab-api-url)
 ```
 
-`scan.only_valid: true` is a compatibility alias for `validation_filter: active`. They are mutually
-exclusive; configure one or the other. Use `validation_filter: actionable` to retain active
-credentials and high-confidence static secrets marked assumed valid. Use `validation_filter: all`
-to also retain inconclusive, skipped, inactive, and not-attempted findings.
+Set `filters.no_safe_list: true` to [review likely placeholders](../usage/advanced.md#review-likely-placeholders).
+Kingfisher still applies `filters.skip_words` and `filters.skip_regex`. For offline
+review, also set `scan.no_validate: true`.
 
-High-confidence assumed-valid secrets count as skipped validations by default. With
-`validation_filter: actionable`, they count as successful validations so the summary matches the
-actionable output.
+See [alert filters](../usage/alerts.md#finding-filters) before setting a high webhook
+confidence threshold.
 
-Unknown fields are rejected (typo protection). Empty sections and a missing
-top-level file are both fine.
+Use either `scan.only_valid: true` or `scan.validation_filter: active` to keep
+verified-active findings. `actionable` also includes assumed-valid and locally
+derived findings. These count as skipped by default and successful under
+`actionable`. See [validation outcomes](../usage/basic-scanning.md#finding-validation-statuses).
+
+Unknown fields are rejected. Omit unused sections or leave them empty.
 
 Rule cache pruning is intentionally CLI-only. Use `kingfisher rules prune-cache` for manual cleanup, or pass `--prune-rule-cache` with optional `--rule-cache-max-entries` and `--rule-cache-max-age` thresholds on scans.
 
 ## Example: CI workflow
 
-A typical `kingfisher.yaml` for a CI repo, paired with a workflow step
-that runs `kingfisher scan` against it:
+Inject the webhook URL into the scan step from a CI secret.
 
 ```bash
 # .github/workflows/secrets.yml — run step
 kingfisher scan . \
   --config ./kingfisher.yaml \
   --alert-webhook "$SLACK_SECURITY_WEBHOOK"
-# `--alert-webhook` here is appended to any webhooks already in
-# kingfisher.yaml (lists are additive). Everything else comes from the
-# config file.
 ```
 
 The committed `kingfisher.yaml`:
@@ -354,14 +340,11 @@ filters:
     - "**/node_modules/**"
     - "**/__snapshots__/**"
   skip_aws_accounts:
-    - "111122223333"   # a test account whose creds we tolerate in test fixtures
+    - "111122223333"   # skip live AWS validation for this test account
 alerts:
   defaults:
-    min_confidence: high
-  webhooks:
-    - url: https://hooks.slack.com/services/T0/B0/AAA
-      format: slack
+    detail: summary
 ```
 
-Combined with [`docs/ALERTS.md`](../usage/alerts.md), this lets one repo own its
-webhook configuration and CI policy without baking it into command-line strings.
+CLI webhook URLs are added to any [webhooks](../usage/alerts.md) in the config. Avoid
+listing the same destination twice.

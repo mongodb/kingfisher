@@ -2,6 +2,52 @@
 function createFindingFilters(container, fields, onChange, onClear) {
   const operators = { equals: "is", contains: "contains", not_equals: "is not", not_contains: "does not contain", missing: "is empty", present: "is not empty" };
   let filters = [];
+  let groups = [];
+
+  // Keep the original spelling and order for chips and URLs. Only rebuild the
+  // case-insensitive tests when the filters change, never for each finding.
+  function compileFilters() {
+    const byField = new Map();
+    for (const { field, op, value } of filters) {
+      let group = byField.get(field);
+      if (!group) {
+        group = { field: fields[field], include: [], exclude: [], missing: false, present: false };
+        byField.set(field, group);
+      }
+      if (op === "missing" || op === "present") {
+        group[op] = true;
+      } else {
+        const tests = op.startsWith("not_") ? group.exclude : group.include;
+        tests.push({ exact: op.endsWith("equals"), text: value.toLowerCase() });
+      }
+    }
+    return [...byField.values()];
+  }
+
+  function matchesAny(tests, value) {
+    for (const test of tests) {
+      if (test.exact ? value === test.text : value.includes(test.text)) return true;
+    }
+    return false;
+  }
+
+  function matchesGroup(group, record) {
+    // "Missing" is an alternative inclusion. "Present" is a requirement.
+    let included = !group.missing && !group.include.length;
+    let present = false;
+    for (const raw of group.field.values(record)) {
+      if (raw == null) continue;
+      const value = String(raw).toLowerCase();
+      if (!value) continue;
+      present = true;
+      // An exclusion can veto a match on another value of this field.
+      if (matchesAny(group.exclude, value)) return false;
+      included ||= matchesAny(group.include, value);
+      if (included && !group.exclude.length) return true;
+    }
+    return present ? included : !group.present && (group.missing || included);
+  }
+
   const form = document.createElement("form");
   form.className = "finding-filter-form";
   const control = (label, tag) => {
@@ -32,7 +78,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
   clear.textContent = "Clear all filters";
   form.append(add, clear, suggestions);
   const help = document.createElement("p");
-  help.textContent = "Include values in the same field match ANY; different fields and exclusions must ALL match. Filters also combine with the search and dropdowns above. Matching ignores case.";
+  help.textContent = "Any included value can match within a field. All other fields, exclusions, and search terms must match. Matching ignores case.";
   const chips = document.createElement("div");
   chips.className = "finding-filter-chips";
   chips.setAttribute("aria-label", "Applied finding filters");
@@ -40,6 +86,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
   status.setAttribute("role", "status");
   container.append(form, help, chips, status);
   function render() {
+    groups = compileFilters();
     chips.replaceChildren();
     filters.forEach((filter, index) => {
       const chip = document.createElement("button");
@@ -84,32 +131,23 @@ function createFindingFilters(container, fields, onChange, onClear) {
   clear.addEventListener("click", () => { filters = []; render(); onClear(); onChange(); });
   render();
   return {
+    get size() { return filters.length; },
     serialize: () => JSON.stringify(filters),
     restore(raw) {
       try {
         const parsed = JSON.parse(raw || "[]");
-        filters = Array.isArray(parsed) ? parsed.filter((f) => f && Object.hasOwn(fields, f.field) && Object.hasOwn(operators, f.op) && typeof f.value === "string" && (["missing", "present"].includes(f.op) || f.value.trim())) : [];
+        filters = Array.isArray(parsed) ? parsed.filter((f) =>
+          f && Object.hasOwn(fields, f.field) && typeof f.op === "string" &&
+          Object.hasOwn(operators, f.op) && typeof f.value === "string" &&
+          (["missing", "present"].includes(f.op) || f.value.trim())) : [];
       } catch (_) { filters = []; }
       render();
     },
     matches(record) {
-      const groups = new Map();
-      for (const filter of filters) {
-        if (!groups.has(filter.field)) groups.set(filter.field, []);
-        groups.get(filter.field).push(filter);
+      for (let i = 0; i < groups.length; i++) {
+        if (!matchesGroup(groups[i], record)) return false;
       }
-      return [...groups].every(([key, group]) => {
-        const values = fields[key].values(record).filter((v) => v != null && String(v) !== "").map((v) => String(v).toLowerCase());
-        const matches = (f) => {
-          if (f.op === "missing") return values.length === 0;
-          if (f.op === "present") return values.length > 0;
-          const match = values.some((v) => f.op.endsWith("equals") ? v === f.value.toLowerCase() : v.includes(f.value.toLowerCase()));
-          return f.op.startsWith("not_") ? !match : match;
-        };
-        const includes = group.filter((f) => !f.op.startsWith("not_") && f.op !== "present");
-        const excludes = group.filter((f) => f.op.startsWith("not_") || f.op === "present");
-        return (!includes.length || includes.some(matches)) && excludes.every(matches);
-      });
+      return true;
     },
   };
 }

@@ -22,7 +22,7 @@ rules:
       type: Assumed
 "#;
 
-fn scan_private_key(rule: &str, filter_args: &[&str]) -> Result<Value> {
+fn scan_private_key(filter_args: &[&str], expected_exit: i32) -> Result<Value> {
     let temp = tempdir()?;
     let input = temp.path().join("private-key.pem");
     let report = temp.path().join("report.json");
@@ -34,7 +34,7 @@ fn scan_private_key(rule: &str, filter_args: &[&str]) -> Result<Value> {
         "scan",
         input.to_str().unwrap(),
         "--rule",
-        rule,
+        "custom.private-key",
         "--rules-path",
         rules.to_str().unwrap(),
         "--load-builtins=false",
@@ -47,14 +47,17 @@ fn scan_private_key(rule: &str, filter_args: &[&str]) -> Result<Value> {
     ];
     args.extend_from_slice(filter_args);
 
-    Command::new(assert_cmd::cargo::cargo_bin!("kingfisher")).args(args).assert().code(200);
+    Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
+        .args(args)
+        .assert()
+        .code(expected_exit);
 
     Ok(serde_json::from_str(&fs::read_to_string(report)?)?)
 }
 
 #[test]
 fn actionable_filter_includes_assumed_private_keys() -> Result<()> {
-    let report = scan_private_key("custom.private-key", &["--validation-filter", "actionable"])?;
+    let report = scan_private_key(&["--validation-filter", "actionable"], 200)?;
     let findings = report["findings"].as_array().unwrap();
 
     assert_eq!(findings.len(), 1);
@@ -72,11 +75,13 @@ fn actionable_filter_includes_assumed_private_keys() -> Result<()> {
 
 #[test]
 fn only_valid_remains_strictly_verified_active() -> Result<()> {
-    let report = scan_private_key("custom.private-key", &["--only-valid"])?;
-    assert!(report["findings"].as_array().unwrap().is_empty());
-    assert_eq!(report["metadata"]["summary"]["successful_validations"], 0);
-    assert_eq!(report["metadata"]["summary"]["skipped_validations"], 1);
-    assert!(report["metadata"]["summary"].get("high_confidence_secrets").is_none());
+    for filter in [&["--only-valid"][..], &["--validation-filter", "active"]] {
+        let report = scan_private_key(filter, 0)?;
+        assert!(report["findings"].as_array().unwrap().is_empty());
+        assert_eq!(report["metadata"]["summary"]["successful_validations"], 0);
+        assert_eq!(report["metadata"]["summary"]["skipped_validations"], 1);
+        assert!(report["metadata"]["summary"].get("high_confidence_secrets").is_none());
+    }
     Ok(())
 }
 
@@ -97,7 +102,7 @@ fn only_valid_conflicts_with_explicit_validation_filter() {
 
 #[test]
 fn assumed_findings_count_as_skipped_without_actionable_filter() -> Result<()> {
-    let report = scan_private_key("custom.private-key", &[])?;
+    let report = scan_private_key(&[], 200)?;
 
     assert_eq!(report["findings"].as_array().unwrap().len(), 1);
     assert_eq!(report["metadata"]["summary"]["successful_validations"], 0);
@@ -199,7 +204,7 @@ async fn library_scan_and_direct_validation_agree_on_http_outcomes() -> Result<(
             .and(path("/identity"))
             .and(header("authorization", "Bearer demo_abcd1234efgh5678"))
             .respond_with(ResponseTemplate::new(status).set_body_string(body))
-            .expect(3)
+            .expect(4)
             .mount(&server)
             .await;
         let temp = tempdir()?;
@@ -271,7 +276,8 @@ rules:
         assert_eq!(direct["validation_outcome"], expected);
         assert_eq!(direct["status_code"], status);
 
-        Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
+        let mut scan_command = Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"));
+        scan_command
             .arg("scan")
             .arg(&input)
             .args(["--rule", "acme.parity", "--rules-path"])
@@ -285,11 +291,26 @@ rules:
                 "--output",
             ])
             .arg(&report_path)
-            .args(["--allow-internal-ips", "--no-update-check"])
-            .assert()
-            .code(if expected == "verified_active" { 205 } else { 200 });
+            .args(["--allow-internal-ips", "--no-update-check"]);
+        let active = expected == "verified_active";
+        scan_command.assert().code(if active { 205 } else { 200 });
         let scan: Value = serde_json::from_slice(&fs::read(&report_path)?)?;
         assert_eq!(scan["findings"][0]["finding"]["validation"]["outcome"], expected);
+
+        // A second, rejected finding cannot fail an empty filtered report or
+        // mask a verified active finding.
+        Mock::given(method("GET"))
+            .and(path("/identity"))
+            .and(header("authorization", "Bearer demo_qrst1234uvwx5678"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        fs::write(&input, "demo_qrst1234uvwx5678\ndemo_abcd1234efgh5678\n")?;
+        scan_command.args(["--validation-filter", "actionable"]);
+        scan_command.assert().code(if active { 205 } else { 0 });
+        let filtered: Value = serde_json::from_slice(&fs::read(&report_path)?)?;
+        assert_eq!(filtered["findings"].as_array().unwrap().len(), usize::from(active));
         server.verify().await;
     }
     Ok(())

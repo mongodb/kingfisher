@@ -1,8 +1,9 @@
 # Git clone performance: native Git versus Kingfisher/gix
 
 Measured on 2026-11-14 against <https://github.com/mongodb/mongo.git>.
-These are **full-history mirror clones**, not shallow/filtered clones or scanner timings.
-There is no checkout; HEAD tree entries are compared to verify the same files.
+These timings cover **full-history mirror clones** with Kingfisher 2.19.0 and
+native Git. Both skip checkout. The harness compares HEAD tree entries to verify
+file parity and excludes scanning from the timings.
 
 ## macOS results
 

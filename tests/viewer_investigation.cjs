@@ -215,12 +215,13 @@ const created = [];
 const element = tag => {
   const item = { tag, children: [], style: {}, dataset: {}, attributes: {}, handlers: new Map(),
     appendChild(child) { this.children.push(child); return child; }, append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
     insertAdjacentHTML(position, markup) { assert.equal(position, 'beforeend'); this.children.push(markup); },
     setAttribute(key, value) { this.attributes[key] = value; }, addEventListener(name, fn) { this.handlers.set(name, fn); },
     querySelector() { return null; }, click() { this.handlers.get('click')?.({}); },
     focus() { context.document.activeElement = this; },
   };
-  item.classList = { contains(name) { return (item.className || '').split(' ').includes(name); }, add(name) { item.className = (item.className || '') + ' ' + name; }, remove(name) { item.className = (item.className || '').split(' ').filter(value => value !== name).join(' '); }, toggle(name) { if (this.contains(name)) this.remove(name); else this.add(name); } };
+  item.classList = { contains(name) { return (item.className || '').split(' ').includes(name); }, add(name) { if (!this.contains(name)) item.className = (item.className || '') + ' ' + name; }, remove(name) { item.className = (item.className || '').split(' ').filter(value => value !== name).join(' '); }, toggle(name, force = !this.contains(name)) { if (force) this.add(name); else this.remove(name); } };
   created.push(item); return item;
 };
 context.document = { createElement: element };
@@ -276,7 +277,10 @@ context.document.getElementById = id => {
 };
 context.fdPathInput = element('textarea');
 context.modalReturnFocus = null;
-context.findings = [{ rule: { id: 'example', name: 'Example credential' }, finding: { path: 'example.txt', snippet: 'example', fingerprint: 'example' } }];
+context.findings = [{ rule: { id: 'example', name: 'Example credential' }, finding: {
+  path: 'example.txt', snippet: 'example', fingerprint: 'example',
+  validation: { status: 'Active Credential', response: '{"metadata":{"account":"example-account"},"result":"valid"}' },
+} }];
 queue.children.length = 0;
 context.renderInvestigationWorkspace();
 const investigateButton = queue.children[0].children[0];
@@ -287,6 +291,9 @@ investigateButton.click();
 assert.equal(detailModal.classList.contains('hidden'), false);
 assert.equal(detailModal.attributes['aria-hidden'], 'false');
 assert.equal(context.document.getElementById('finding-detail-title').textContent, 'Example credential');
+const detailResponse = context.document.getElementById('fd-validation-response');
+assert.equal(detailResponse.classList.contains('hidden'), false);
+assert.equal(detailResponse.children[0].children[0].children[1].textContent, 'example-account');
 assert.equal(body.classList.contains('modal-open'), true);
 assert.equal(context.document.activeElement, context.document.getElementById('finding-detail-close'));
 context.closeFindingDetail();
@@ -299,10 +306,18 @@ assert.equal(context.document.activeElement, investigateButton);
 context.viewRegistry = { 'view-dashboard': {} };
 context.window = { location: { search: '' } };
 assert.equal(context.readUrlState().accessView, 'details');
+assert.equal(context.readUrlState('view-findings').view, 'view-findings');
+context.window.location.search = '?view=view-dashboard&rule=betterleaks.aws-access-token';
+assert.equal(context.readUrlState('view-findings').view, 'view-dashboard');
+assert.equal(context.readUrlState().rule, 'betterleaks.aws-access-token');
 context.window.location.search = '?access-view=map&access-provider=aws&access-evidence=conditional';
 assert.equal(context.readUrlState().accessView, 'map');
 assert.equal(context.readUrlState().accessProvider, 'aws');
 assert.equal(context.readUrlState().accessEvidence, 'conditional');
+context.window.location.search = '?change=newly_active';
+assert.equal(context.readUrlState().change, 'newly_active');
+context.window.location.search = '?change=constructor';
+assert.equal(context.readUrlState().change, 'all');
 context.window.location.search = '?access-evidence=untrusted';
 assert.equal(context.readUrlState().accessEvidence, 'all');
 

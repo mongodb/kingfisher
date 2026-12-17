@@ -524,6 +524,16 @@ pub(crate) fn parse_custom_provider_expression(
     }
 }
 
+fn archived_defaults() -> Result<String> {
+    use std::io::Read;
+
+    let mut defaults = String::new();
+    flate2::read::GzDecoder::new(include_bytes!("../data/betterleaks.toml.gz").as_slice())
+        .read_to_string(&mut defaults)
+        .context("failed to read archived Betterleaks defaults")?;
+    Ok(defaults)
+}
+
 fn resolve_config(
     contents: &str,
     ancestry: &mut Vec<std::path::PathBuf>,
@@ -582,20 +592,7 @@ fn resolve_config(
         std::fs::read_to_string(path)
             .with_context(|| format!("failed to load extended Betterleaks config {path:?}"))?
     } else {
-        use std::io::Read;
-        let mut decoded = String::new();
-        flate2::read::GzDecoder::new(
-            include_bytes!("../generated/upstream-sources.json.gz").as_slice(),
-        )
-        .read_to_string(&mut decoded)
-        .context("failed to read archived Betterleaks defaults")?;
-        let sources: BTreeMap<String, Option<String>> = serde_json::from_str(&decoded)?;
-        sources
-            .into_iter()
-            .find_map(|(url, contents)| {
-                url.ends_with("/config/betterleaks.toml").then_some(contents).flatten()
-            })
-            .ok_or_else(|| anyhow!("archived Betterleaks defaults are missing"))?
+        archived_defaults()?
     };
     let base = resolve_config(&base_contents, ancestry, depth + 1)?;
     if path.is_some() {
@@ -3073,6 +3070,18 @@ regex = 'new-token'
         }
         let blank_programs = "minVersion=''\nprefilter=' '\nfilter=''\n[[rules]]\nid='x'\nregex='token'\nvalidate=' '\nanalyze=''\nrevoke=''\nfilter=' '\n";
         assert!(import_custom_config(blank_programs, "blank-programs").is_ok());
+    }
+
+    #[test]
+    fn embedded_defaults_match_the_archived_toml_byte_for_byte() {
+        let archive = include_bytes!("../generated/upstream-sources.json.gz");
+        let sources: BTreeMap<String, Option<String>> =
+            serde_json::from_reader(flate2::read::GzDecoder::new(archive.as_slice())).unwrap();
+        let (_, source) = sources
+            .iter()
+            .find(|(url, _)| url.ends_with("/config/betterleaks.toml"))
+            .expect("Betterleaks defaults must be in the pinned source archive");
+        assert_eq!(archived_defaults().unwrap(), source.as_deref().unwrap());
     }
 
     #[test]

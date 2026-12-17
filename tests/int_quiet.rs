@@ -76,12 +76,12 @@ fn scan_quiet_suppresses_summary() {
 fn scan_quiet_with_rule_stats_prints_rule_stats() {
     let fixture = build_fixture();
     for format in FORMATS {
-        quiet_scan_command(&fixture, format, true)
+        let result = quiet_scan_command(&fixture, format, true)
             .assert()
             .code(200)
-            .stdout(predicate::function(|out: &[u8]| !contains_bytes(out, b"Scan Summary")))
-            .stdout(predicate::function(|out: &[u8]| {
-                contains_bytes(out, b"Rule Performance Stats")
-            }));
+            .stdout(predicate::function(|out: &[u8]| !contains_bytes(out, b"Scan Summary")));
+        let output = result.get_output();
+        assert_eq!(contains_bytes(&output.stdout, b"Rule Performance Stats"), format == "pretty");
+        assert_eq!(contains_bytes(&output.stderr, b"Rule Performance Stats"), format != "pretty");
     }
 }

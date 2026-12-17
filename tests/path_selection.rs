@@ -51,17 +51,10 @@ fn scan_from(
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let output = command.assert().code(200).get_output().stdout.clone();
-    // JSON stdout includes report envelopes and a separate numeric scan summary.
-    let mut findings = Vec::new();
-    for report in serde_json::Deserializer::from_slice(&output).into_iter::<serde_json::Value>() {
-        let report = report?;
-        if let Some(records) = report["findings"].as_array() {
-            findings.extend(records.iter().cloned());
-        } else {
-            assert!(report["findings"].is_u64() && report["blobs_scanned"].is_u64());
-        }
-    }
+    let result = command.assert().code(200);
+    let report: serde_json::Value = serde_json::from_slice(&result.get_output().stdout)?;
+    let findings = report["findings"].as_array().unwrap().clone();
+    assert!(report["metadata"]["summary"]["blobs_scanned"].is_u64());
     assert_eq!(findings.len(), 1, "only the selected file must contribute findings");
     assert_eq!(findings[0]["finding"]["snippet"], KEPT);
     Ok(findings)

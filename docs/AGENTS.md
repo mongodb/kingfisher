@@ -7,15 +7,23 @@ Guidance for editing documentation under `docs/`.
 - Applies to `docs/` and all files under it.
 - This file overrides broader repository guidance for documentation work in this subtree.
 
-## Purpose
+## Source of truth
 
-- Keep documentation accurate, link-safe, and aligned with the current CLI, library APIs, and repository structure.
+- Edit source guides here. [prepare-docs.py](../docs-site/scripts/prepare-docs.py) maps them
+  to `docs-site/docs/`, adds frontmatter and rewrites links. It also copies the root changelog,
+  `llms.txt`, the imported capabilities guide and viewer assets. Check `DOC_MAP` before editing
+  a site page directly. Blog posts, comparisons, quick start and the agent guide are site sources.
+- The [built-in rules listing](../docs-site/docs/rules/builtin-rules.md) comes from the
+  [bundle generator](../tools/rule-bundle/src/main.rs). Follow the [catalog workflow](../AGENTS.md#updating-the-bundled-catalog)
+  for detector changes. Editing the rule guide alone needs no bundle update.
+- Preserve historical release notes. Verify current claims against the workspace manifests,
+  generated rule metadata, CLI help and SDK sources.
 
 ## Documentation Conventions
 
 - Prefer concise, task-oriented docs over long narrative prose.
 - Use relative links for repo-local documentation (`INSTALLATION.md`, `../README.md`, etc.).
-- When adding a new top-level doc that users should discover, update the README documentation table.
+- When adding a new top-level doc that users should discover, link it from the README and [index](INDEX.md).
 - Keep command examples consistent with current CLI syntax and option names.
 - When documenting output formats, prefer `toon` for agent/LLM-oriented examples unless human-interactive formatting is the point.
 
@@ -49,5 +57,19 @@ Guidance for editing documentation under `docs/`.
 
 ## Validation
 
-- For doc-only changes, verify link targets and obvious command/example consistency.
-- If examples depend on current crate/module names, confirm they still exist before updating prose.
+1. Verify flags with the checkout's CLI, including subcommand-specific `--help`.
+   Use synthetic data, `--no-validate` and `--no-update-check` for detection examples.
+   For [custom rules](RULES.md#write-and-test-a-detection-rule), check the complete YAML
+   and TOML examples, then verify positive and negative fixtures, IDs, captures and exit codes.
+2. From the repository root, prepare the site, build as CI does and check the docs tests.
+
+```sh
+uv run docs-site/scripts/prepare-docs.py
+uv run docs-site/scripts/mkdocs.py build --strict
+python3 -m unittest scripts.tests.test_prepare_docs scripts.tests.test_node_sdk_docs
+git diff --check
+```
+
+3. Review the generated diff and verify relative links and anchors in both source and
+   rendered pages. Commit mirrored Markdown with its source. `make docs-build` runs
+   preparation and a non-strict build. `make docs-serve` starts a local preview.

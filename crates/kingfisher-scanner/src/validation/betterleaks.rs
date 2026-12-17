@@ -14,8 +14,7 @@ use kingfisher_core::ValidationOutcome;
 use kingfisher_rules::rule::{
     BetterleaksAccessMapHandler, BetterleaksExpr, BetterleaksExprSemantics, BetterleaksValidation,
 };
-use liquid::Object as LiquidObject;
-use liquid_core::ValueView;
+use liquid::{Object as LiquidObject, ValueView};
 use reqwest::{Client, Method, Url};
 use serde_json::Value as JsonValue;
 use sha1::Sha1;
@@ -2820,7 +2819,7 @@ mod tests {
     use axum::{Router, response::Redirect, routing::get};
     use kingfisher_rules::{Validation, get_betterleaks_rules};
 
-    use liquid_core::Value as LiquidValue;
+    use liquid::model::Value as LiquidValue;
     use std::{
         collections::BTreeSet,
         sync::{Arc, Mutex},
@@ -4490,7 +4489,7 @@ mod tests {
 
     #[test]
     fn generated_snapshot_uses_only_supported_expression_operations() {
-        let rules = get_betterleaks_rules(None).unwrap();
+        let rules = get_betterleaks_rules(Some(kingfisher_rules::Confidence::Low)).unwrap();
         let mut validations = 0;
         let mut calls = BTreeSet::new();
         let mut builtins = BTreeSet::new();
@@ -4535,6 +4534,7 @@ mod tests {
                 "flatten",
                 "fromJSON",
                 "fromPairs",
+                "get",
                 "keys",
                 "last",
                 "lower",
@@ -4584,42 +4584,46 @@ mod tests {
             ])),
             "unsupported calls: {calls:?}"
         );
-        assert!(builtins.is_subset(&set(&[
-            "any",
-            "all",
-            "none",
-            "one",
-            "filter",
-            "map",
-            "find",
-            "findLast",
-            "findIndex",
-            "findLastIndex",
-            "count",
-            "lastIndexOf",
-            "replace",
-            "flatten",
-            "sort",
-            "uniq",
-            "concat",
-            "last",
-            "first",
-            "join",
-            "lower",
-            "upper",
-            "keys",
-            "values",
-            "reverse",
-            "get",
-            "sum",
-            "min",
-            "max",
-            "mean",
-            "abs",
-            "ceil",
-            "floor",
-            "round"
-        ])));
+        assert!(
+            builtins.is_subset(&set(&[
+                "any",
+                "all",
+                "none",
+                "one",
+                "filter",
+                "map",
+                "reduce",
+                "find",
+                "findLast",
+                "findIndex",
+                "findLastIndex",
+                "count",
+                "lastIndexOf",
+                "replace",
+                "flatten",
+                "sort",
+                "uniq",
+                "concat",
+                "last",
+                "first",
+                "join",
+                "lower",
+                "upper",
+                "keys",
+                "values",
+                "reverse",
+                "get",
+                "sum",
+                "min",
+                "max",
+                "mean",
+                "abs",
+                "ceil",
+                "floor",
+                "round"
+            ])),
+            "unsupported builtins: {builtins:?}"
+        );
         assert!(binary.is_subset(&set(&[
             "!=",
             "&&",

@@ -8,7 +8,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
 use url::Url;
 
 /// A Jira issue with its complete, untyped field map, including custom fields.
@@ -134,8 +133,16 @@ const JIRA_SEARCH_FIELDS: &str = "*all";
 /// Issues per search request; `--max-results` is a total, not a page size.
 const JIRA_ISSUES_PAGE_SIZE: usize = 100;
 
-#[derive(Clone, Debug, Default)]
+/// Options for the original JQL download API. Keep exhaustive struct literals working.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DownloadIssueArtifactsOptions {
+    pub include_comments: bool,
+    pub include_changelog: bool,
+}
+
+/// Options for [`download_issues_to_dir_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct JiraFetchOptions {
     pub include_comments: bool,
     pub include_changelog: bool,
     /// Download the files attached to each issue so their content is scanned.
@@ -525,7 +532,12 @@ fn build_download_client(ignore_certs: bool) -> Result<Client> {
 
 async fn jira_response_body(mut response: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("Failed to read Jira response body")? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("Failed to read Jira response body")?
+    {
         anyhow::ensure!(
             NetworkLimits::current().unlimited_response
                 || body.len().saturating_add(chunk.len()) <= max_bytes,
@@ -558,41 +570,7 @@ fn jira_api_url(jira_url: &Url, endpoint: &str) -> Result<Url> {
     Url::parse(&format!("{api}/{endpoint}")).context("Invalid Jira API URL")
 }
 
-/// Sends a GET with a bounded retry of rate limits (429), gateway errors (502 to 504) and
-/// dropped connections, and returns whatever status the server finally answers.
-async fn jira_send(client: &Client, auth: &JiraAuth, url: Url) -> Result<reqwest::Response> {
-    for attempt in 0..=3 {
-        let response = match auth.apply(client.get(url.clone())).send().await {
-            Ok(response) => response,
-            Err(error) if attempt < 3 && crate::util::is_transient_reqwest_error(&error) => {
-                tracing::debug!("Retrying a Jira request after: {}", error.without_url());
-                tokio::time::sleep(crate::util::retry_delay(attempt)).await;
-                continue;
-            }
-            Err(error) => {
-                return Err(error)
-                    .context("Cannot reach Jira API; check --url and network connectivity");
-            }
-        };
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 3 {
-            let delay = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(|secs| Duration::from_secs(secs.min(30)))
-                .unwrap_or_else(|| Duration::from_millis(250 * (1 << attempt)));
-            tokio::time::sleep(delay).await;
-            continue;
-        }
-        if matches!(response.status().as_u16(), 502..=504) && attempt < 3 {
-            tokio::time::sleep(crate::util::retry_delay(attempt)).await;
-            continue;
-        }
-        return Ok(response);
-    }
-    unreachable!("bounded retry loop returns")
-}
+const JIRA_CONNECTION_ERROR: &str = "Cannot reach Jira API; check --url and network connectivity";
 
 fn jira_checked(response: reqwest::Response) -> Result<reqwest::Response> {
     match response.status().as_u16() {
@@ -606,26 +584,36 @@ fn jira_checked(response: reqwest::Response) -> Result<reqwest::Response> {
     }
 }
 
-async fn jira_get(client: &Client, auth: &JiraAuth, url: Url) -> Result<reqwest::Response> {
-    jira_checked(jira_send(client, auth, url).await?)
+async fn jira_get<T: DeserializeOwned>(
+    client: &Client,
+    auth: &JiraAuth,
+    url: Url,
+    parse_context: &'static str,
+) -> Result<T> {
+    crate::util::AtlassianRetries::default()
+        .get(
+            || auth.apply(client.get(url.clone())),
+            JIRA_CONNECTION_ERROR,
+            |response| async move { jira_json(jira_checked(response)?).await.context(parse_context) },
+        )
+        .await
 }
 
-/// How a read of one issue by key ended.
-enum IssueRead {
-    Found(reqwest::Response),
-    NotFound,
-    /// The account may not see it, for example because of an issue security level.
-    Forbidden,
-}
-
-/// Like `jira_get`, but a key without a readable issue is an outcome rather than an error.
-async fn jira_get_issue(client: &Client, auth: &JiraAuth, url: Url) -> Result<IssueRead> {
-    let response = jira_send(client, auth, url).await?;
-    match response.status().as_u16() {
-        404 => Ok(IssueRead::NotFound),
-        403 => Ok(IssueRead::Forbidden),
-        _ => jira_checked(response).map(IssueRead::Found),
-    }
+/// A key without a readable issue is an outcome rather than an error.
+async fn jira_get_issue(client: &Client, auth: &JiraAuth, url: Url) -> Result<KeyRead> {
+    crate::util::AtlassianRetries::default()
+        .get(
+            || auth.apply(client.get(url.clone())),
+            JIRA_CONNECTION_ERROR,
+            |response| async move {
+                match response.status().as_u16() {
+                    404 => Ok(KeyRead::Missing),
+                    403 => Ok(KeyRead::Forbidden),
+                    _ => jira_json(jira_checked(response)?).await.map(KeyRead::Issue),
+                }
+            },
+        )
+        .await
 }
 
 /// The address people open the site at, for links shown in reports. Only the Atlassian API
@@ -644,7 +632,7 @@ pub async fn browser_site_url(jira_url: &Url, ignore_certs: bool) -> Option<Stri
         let client = build_http_client(ignore_certs)?;
         let auth = JiraAuth::from_env()?;
         let url = jira_api_url(jira_url, "serverInfo")?;
-        jira_json(jira_get(&client, &auth, url).await?).await
+        jira_get(&client, &auth, url, "Failed to parse Jira server information").await
     }
     .await;
     let base = match fetched {
@@ -665,12 +653,13 @@ pub async fn browser_site_url(jira_url: &Url, ignore_certs: bool) -> Option<Stri
 pub async fn check_access(jira_url: &Url, ignore_certs: bool) -> Result<()> {
     let auth = JiraAuth::from_env()?;
     let endpoint = if matches!(auth, JiraAuth::Anonymous) { "serverInfo" } else { "myself" };
-    let response =
-        jira_get(&build_http_client(ignore_certs)?, &auth, jira_api_url(jira_url, endpoint)?)
-            .await?;
-    let body: serde_json::Value = jira_json(response)
-        .await
-        .context("Jira access check returned invalid JSON; check --url")?;
+    let body: serde_json::Value = jira_get(
+        &build_http_client(ignore_certs)?,
+        &auth,
+        jira_api_url(jira_url, endpoint)?,
+        "Jira access check returned invalid JSON; check --url",
+    )
+    .await?;
     anyhow::ensure!(
         body.is_object(),
         "Jira access check did not return an API object; check --url"
@@ -922,9 +911,8 @@ impl SearchPager {
             #[serde(alias = "next_page_token")]
             next_page_token: Option<String>,
         }
-        let results: SearchPage = jira_json(jira_get(&self.client, &self.auth, url).await?)
-            .await
-            .context("Failed to parse Jira search response")?;
+        let results: SearchPage =
+            jira_get(&self.client, &self.auth, url, "Failed to parse Jira search response").await?;
         let received = results.issues.len();
         self.received += received as u64;
         let mut issues = results.issues;
@@ -1058,13 +1046,7 @@ impl KeyWalker {
                 .map(|number| async move {
                     let url =
                         jira_api_url(jira_url, &format!("issue/{project}-{number}?fields=*all"))?;
-                    match jira_get_issue(client, auth, url).await? {
-                        IssueRead::Found(response) => {
-                            jira_json::<JiraIssue>(response).await.map(KeyRead::Issue)
-                        }
-                        IssueRead::NotFound => Ok(KeyRead::Missing),
-                        IssueRead::Forbidden => Ok(KeyRead::Forbidden),
-                    }
+                    jira_get_issue(client, auth, url).await
                 })
                 .buffered(KEY_WALK_BATCH as usize)
                 .collect()
@@ -1170,9 +1152,8 @@ async fn fetch_raw_comments(
                 "issue/{issue_key}/comment?startAt={start_at}&maxResults={JIRA_COMMENTS_PAGE_SIZE}"
             ),
         )?;
-        let response = jira_get(&client, &auth, url).await?;
         let page: JiraCommentsPage =
-            jira_json(response).await.context("Failed to parse Jira comments JSON")?;
+            jira_get(&client, &auth, url, "Failed to parse Jira comments JSON").await?;
         let received = page.comments.len() as u32;
         all_comments.extend(page.comments);
 
@@ -1215,9 +1196,8 @@ pub async fn fetch_changelog(
                 "issue/{issue_key}/changelog?startAt={start_at}&maxResults={JIRA_CHANGELOG_PAGE_SIZE}"
             ),
         )?;
-        let page: JiraChangelogPage = jira_json(jira_get(&client, &auth, url).await?)
-            .await
-            .context("Failed to parse Jira changelog response")?;
+        let page: JiraChangelogPage =
+            jira_get(&client, &auth, url, "Failed to parse Jira changelog response").await?;
         let received = page.values.len() as u64;
         histories.extend(page.values);
         let page_start = page.start_at.unwrap_or(start_at);
@@ -1271,9 +1251,13 @@ pub async fn fetch_project_properties(
     let client = build_http_client(ignore_certs)?;
     let auth = JiraAuth::from_env()?;
     let list_url = jira_api_url(jira_url, &format!("project/{project_key}/properties"))?;
-    let listed: JiraPropertyKeys = jira_json(jira_get(&client, &auth, list_url.clone()).await?)
-        .await
-        .context("Failed to parse Jira project properties response")?;
+    let listed: JiraPropertyKeys = jira_get(
+        &client,
+        &auth,
+        list_url.clone(),
+        "Failed to parse Jira project properties response",
+    )
+    .await?;
 
     let (client, auth, list_url) = (&client, &auth, &list_url);
     let mut values = stream::iter(listed.keys)
@@ -1283,9 +1267,8 @@ pub async fn fetch_project_properties(
             url.path_segments_mut()
                 .map_err(|_| anyhow::anyhow!("Jira URL cannot be used as an API base"))?
                 .push(&entry.key);
-            let property: JiraProperty = jira_json(jira_get(client, auth, url).await?)
-                .await
-                .context("Failed to parse a Jira project property")?;
+            let property: JiraProperty =
+                jira_get(client, auth, url, "Failed to parse a Jira project property").await?;
             anyhow::Ok((entry.key, property.value))
         })
         .buffered(4);
@@ -1346,47 +1329,7 @@ fn attachment_file_name(id: &str, filename: &str) -> String {
     format!("{id}-{name}")
 }
 
-/// Downloads one attachment to `dest`. Returns false, leaving no file, when it exceeds `limit`.
-async fn download_attachment(
-    client: &Client,
-    auth: &JiraAuth,
-    mut url: Url,
-    dest: &Path,
-    limit: Option<u64>,
-) -> Result<bool> {
-    // Without this Jira Cloud answers with a redirect to its media service.
-    url.query_pairs_mut().append_pair("redirect", "false");
-    let response = jira_get(client, auth, url).await?;
-    if let (Some(limit), Some(length)) = (limit, response.content_length())
-        && length > limit
-    {
-        return Ok(false);
-    }
-
-    let mut file = tokio::fs::File::create(dest)
-        .await
-        .with_context(|| format!("Failed to create {}", dest.display()))?;
-    let mut body = response.bytes_stream();
-    let mut written = 0u64;
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk
-            .map_err(reqwest::Error::without_url)
-            .context("Failed while downloading a Jira attachment")?;
-        written = written.saturating_add(chunk.len() as u64);
-        if limit.is_some_and(|limit| written > limit) {
-            drop(file);
-            let _ = tokio::fs::remove_file(dest).await;
-            return Ok(false);
-        }
-        file.write_all(&chunk)
-            .await
-            .with_context(|| format!("Failed to write {}", dest.display()))?;
-    }
-    file.flush().await.with_context(|| format!("Failed to write {}", dest.display()))?;
-    Ok(true)
-}
-
-/// Retries a download cut short by a dropped connection, which large files often suffer.
+/// Downloads one attachment to `dest`. Returns false when it exceeds `limit`.
 async fn download_attachment_with_retry(
     client: &Client,
     auth: &JiraAuth,
@@ -1394,18 +1337,18 @@ async fn download_attachment_with_retry(
     dest: &Path,
     limit: Option<u64>,
 ) -> Result<bool> {
-    let mut attempt = 0;
-    loop {
-        match download_attachment(client, auth, url.clone(), dest, limit).await {
-            Err(error) if attempt < 2 && crate::util::is_transient_transport_error(&error) => {
-                tracing::debug!("Retrying a Jira attachment download after: {error:#}");
-                let _ = tokio::fs::remove_file(dest).await;
-                tokio::time::sleep(crate::util::retry_delay(attempt)).await;
-                attempt += 1;
-            }
-            result => return result,
-        }
-    }
+    // Without this Jira Cloud answers with a redirect to its media service.
+    let mut url = url.clone();
+    url.query_pairs_mut().append_pair("redirect", "false");
+    crate::util::AtlassianRetries::default()
+        .get(
+            || auth.apply(client.get(url.clone())),
+            JIRA_CONNECTION_ERROR,
+            |response| async move {
+                crate::util::save_atlassian_attachment(jira_checked(response)?, dest, limit).await
+            },
+        )
+        .await
 }
 
 /// Downloads the files attached to an issue into `<issue dir>/attachments`.
@@ -1496,13 +1439,39 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
+/// Download issues matching a JQL query, including any requested comments and history.
+#[allow(clippy::ptr_arg)] // Preserve the original function signature.
 pub async fn download_issues_to_dir(
     jira_url: &Url,
-    jql: Option<&str>,
+    jql: &str,
     max_results: usize,
     ignore_certs: bool,
     output_dir: &PathBuf,
     options: DownloadIssueArtifactsOptions,
+) -> Result<Vec<PathBuf>> {
+    download_issues_to_dir_with_options(
+        jira_url,
+        Some(jql),
+        max_results,
+        ignore_certs,
+        output_dir,
+        JiraFetchOptions {
+            include_comments: options.include_comments,
+            include_changelog: options.include_changelog,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Download issues by JQL, project walk, or both. An empty JQL string remains a search.
+pub async fn download_issues_to_dir_with_options(
+    jira_url: &Url,
+    jql: Option<&str>,
+    max_results: usize,
+    ignore_certs: bool,
+    output_dir: &Path,
+    options: JiraFetchOptions,
 ) -> Result<Vec<PathBuf>> {
     check_access(jira_url, ignore_certs).await?;
     std::fs::create_dir_all(output_dir)?;
@@ -1593,7 +1562,7 @@ struct IssueSink<'a> {
     jira_url: &'a Url,
     ignore_certs: bool,
     output_dir: &'a Path,
-    options: &'a DownloadIssueArtifactsOptions,
+    options: &'a JiraFetchOptions,
     attachment_http: Option<&'a (Client, JiraAuth)>,
 }
 
@@ -1655,10 +1624,10 @@ impl IssueSink<'_> {
 
         let mut rich_text = issue_rich_text_attributes(&issue)?;
         if options.include_comments {
-            let mut comments = match raw_embedded_comments(&issue)? {
-                Some((comments, true)) => comments,
+            let (mut comments, fetched) = match raw_embedded_comments(&issue)? {
+                Some((comments, true)) => (comments, false),
                 Some((_, false)) | None => {
-                    fetch_raw_comments(jira_url, &issue.key, ignore_certs).await?
+                    (fetch_raw_comments(jira_url, &issue.key, ignore_certs).await?, true)
                 }
             };
             rich_text.extend(flatten_comment_bodies(&mut comments));
@@ -1666,11 +1635,21 @@ impl IssueSink<'_> {
             std::fs::write(&file, serde_json::to_vec(&comments)?)?;
             paths.push(file);
 
+            // The typed embedded comments omit app-specific properties. Keep the
+            // original fields (with ADF flattened) even if a separate page was fetched.
             let mut texts = Vec::new();
-            for comment in &comments {
-                if let Some(body) = comment.get("body") {
-                    collect_escaped_strings(body, &mut texts);
+            if let Some(embedded) = issue_value.pointer("/fields/comment") {
+                collect_escaped_strings(embedded, &mut texts);
+            }
+            if fetched {
+                let mut extra = Vec::new();
+                for comment in &comments {
+                    collect_escaped_strings(comment, &mut extra);
                 }
+                // A fetched page can overlap the embedded preview.
+                let embedded: HashSet<_> = texts.iter().collect();
+                extra.retain(|text| !embedded.contains(text));
+                texts.extend(extra);
             }
             write_plain_text(issue_dir.join("comments.txt"), &texts, &mut paths)?;
         }
@@ -1895,14 +1874,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = without_jira_credentials(super::download_issues_to_dir(
             &Url::parse(&server.uri()).unwrap(),
-            Some("project = COMPAT"),
+            "project = COMPAT",
             1,
             false,
             &dir.path().to_path_buf(),
             super::DownloadIssueArtifactsOptions {
                 include_comments: true,
                 include_changelog: false,
-                ..Default::default()
             },
         ))
         .await
@@ -1930,8 +1908,14 @@ mod tests {
         let server = MockServer::start().await;
         let mut issue = compatibility_issue();
         issue["fields"]["comment"]["total"] = json!(2);
+        let preview = r#"{"setting":"preview"}"#;
+        let fetched = r#"{"setting":"fetched"}"#;
+        issue["fields"]["comment"]["comments"][0]["properties"] =
+            json!([{"key": "config", "value": preview}]);
         let comments = json!([{
             "id": "fetched", "custom_comment": {"nested": ["fetched-custom-secret"]},
+            "properties": [{"key": "config", "value": fetched}],
+            "overlapping_field": preview,
             "created": "2026-10-18T12:34:56.123+0530",
             "body": compatibility_issue()["fields"]["description"].clone()
         }]);
@@ -1953,14 +1937,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         without_jira_credentials(super::download_issues_to_dir(
             &Url::parse(&server.uri()).unwrap(),
-            Some("project = COMPAT"),
+            "project = COMPAT",
             1,
             false,
             &dir.path().to_path_buf(),
             super::DownloadIssueArtifactsOptions {
                 include_comments: true,
                 include_changelog: false,
-                ..Default::default()
             },
         ))
         .await
@@ -1972,6 +1955,9 @@ mod tests {
         let mut expected = comments;
         expected[0]["body"] = json!("description-secret");
         assert_eq!(output, expected);
+        let text =
+            std::fs::read_to_string(dir.path().join("COMPAT-1").join("comments.txt")).unwrap();
+        assert_eq!(text, format!("{preview}\n\n{fetched}\n"));
     }
 
     #[tokio::test]
@@ -2162,13 +2148,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = temp_env::async_with_vars(
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
-            super::download_issues_to_dir(
+            super::download_issues_to_dir_with_options(
                 &url::Url::parse(&format!("{}/jira", server.uri())).unwrap(),
                 Some("project = TEST"),
                 10,
                 false,
-                &dir.path().to_path_buf(),
-                super::DownloadIssueArtifactsOptions {
+                dir.path(),
+                super::JiraFetchOptions {
                     include_comments: true,
                     include_changelog: true,
                     ..Default::default()
@@ -2247,12 +2233,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let result = temp_env::async_with_vars(
                 [("KF_JIRA_TOKEN", Some("test-token")), ("KF_JIRA_USER", None)],
-                super::download_issues_to_dir(
+                super::download_issues_to_dir_with_options(
                     &base,
                     Some("project = APP"),
                     10,
                     false,
-                    &dir.path().to_path_buf(),
+                    dir.path(),
                     Default::default(),
                 ),
             )
@@ -2350,62 +2336,79 @@ mod tests {
         let client = super::build_http_client(false).unwrap();
         let url = url::Url::parse(&format!("{}/x", server.uri())).unwrap();
 
-        let response = super::jira_get(&client, &super::JiraAuth::Anonymous, url).await.unwrap();
+        let response: serde_json::Value =
+            super::jira_get(&client, &super::JiraAuth::Anonymous, url, "invalid JSON")
+                .await
+                .unwrap();
 
-        assert_eq!(response.status(), 200);
+        assert_eq!(response, json!({"ok": 1}));
+    }
+
+    /// A raw HTTP fixture for connection resets and bodies shorter than Content-Length.
+    async fn serve_replies(replies: Vec<&'static [u8]>) -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request).await.unwrap();
+                stream.write_all(reply).await.unwrap();
+            }
+        });
+        Url::parse(&format!("http://{address}/")).unwrap()
     }
 
     #[tokio::test]
-    async fn a_dropped_connection_is_retried() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            // The first connection is dropped, as a reset by a busy server would be.
-            drop(listener.accept().await.unwrap());
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 1024];
-            let _ = stream.read(&mut request).await;
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+    async fn a_dropped_connection_or_interrupted_search_body_is_retried() {
+        for first in [b"".as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{"] {
+            let url = serve_replies(vec![
+                first,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"issues\":[]}",
+            ])
+            .await;
+            let issues = without_jira_credentials(fetch_issues(&url, "project = APP", 10, false))
                 .await
                 .unwrap();
-        });
-        let client = super::build_http_client(false).unwrap();
-        let url = url::Url::parse(&format!("http://{address}/x")).unwrap();
+            assert!(issues.is_empty());
+        }
+    }
 
-        let response = super::jira_get(&client, &super::JiraAuth::Anonymous, url).await.unwrap();
-
-        assert_eq!(response.status(), 200);
+    #[tokio::test]
+    async fn attachment_retries_share_one_budget_and_strip_the_url_from_errors() {
+        let limited = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let url = serve_replies(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcd",
+            limited,
+            limited,
+            b"", // Drop the connection on the last allowed request.
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK", // Any fifth attempt would succeed.
+        ])
+        .await
+        .join("/file?signature=private-fixture")
+        .unwrap();
+        let client = super::build_download_client(false).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("file");
+        let error =
+            super::download_attachment_with_retry(&client, &JiraAuth::Anonymous, &url, &dest, None)
+                .await
+                .unwrap_err();
+        let transport = error.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(transport.url().is_none(), "{error:#}");
+        assert!(!format!("{error:#}").contains("private-fixture"));
+        assert!(!dest.exists());
     }
 
     #[tokio::test]
     async fn an_attachment_cut_short_is_downloaded_again() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await else {
-            return;
-        };
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            // The first answer promises ten bytes and closes after four.
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 1024];
-            let _ = stream.read(&mut request).await;
-            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nabcd").await.unwrap();
-            drop(stream);
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let _ = stream.read(&mut request).await;
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n0123456789",
-                )
-                .await
-                .unwrap();
-        });
+        let url = serve_replies(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcd",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+        ])
+        .await;
         let client = super::build_download_client(false).unwrap();
-        let url = url::Url::parse(&format!("http://{address}/file")).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("file");
 
@@ -3422,13 +3425,13 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = with_jira_credentials(super::download_issues_to_dir(
+        let paths = with_jira_credentials(super::download_issues_to_dir_with_options(
             &Url::parse(&server.uri()).unwrap(),
             Some("project = LIVE"),
             10,
             false,
-            &dir.path().to_path_buf(),
-            super::DownloadIssueArtifactsOptions {
+            dir.path(),
+            super::JiraFetchOptions {
                 walk_projects: vec!["OLD".to_string()],
                 walk_max_number: Some(3),
                 ..Default::default()
@@ -3463,13 +3466,13 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = with_jira_credentials(super::download_issues_to_dir(
+        let paths = with_jira_credentials(super::download_issues_to_dir_with_options(
             &Url::parse(&server.uri()).unwrap(),
             None,
             10,
             false,
-            &dir.path().to_path_buf(),
-            super::DownloadIssueArtifactsOptions {
+            dir.path(),
+            super::JiraFetchOptions {
                 walk_projects: vec!["OLD".to_string()],
                 walk_max_number: Some(2),
                 ..Default::default()
@@ -3546,13 +3549,13 @@ mod tests {
         mount_search_returning(&server, json!([rich_text_issue()])).await;
         let dir = tempfile::tempdir().unwrap();
 
-        with_jira_credentials(super::download_issues_to_dir(
+        with_jira_credentials(super::download_issues_to_dir_with_options(
             &Url::parse(&server.uri()).unwrap(),
             Some("project = RICH"),
             10,
             false,
-            &dir.path().to_path_buf(),
-            super::DownloadIssueArtifactsOptions { include_comments: true, ..Default::default() },
+            dir.path(),
+            super::JiraFetchOptions { include_comments: true, ..Default::default() },
         ))
         .await
         .unwrap();
@@ -3604,13 +3607,13 @@ mod tests {
         mount_search_returning(&server, json!([issue])).await;
         let dir = tempfile::tempdir().unwrap();
 
-        with_jira_credentials(super::download_issues_to_dir(
+        with_jira_credentials(super::download_issues_to_dir_with_options(
             &Url::parse(&server.uri()).unwrap(),
             Some("project = RICH"),
             10,
             false,
-            &dir.path().to_path_buf(),
-            super::DownloadIssueArtifactsOptions { include_comments: true, ..Default::default() },
+            dir.path(),
+            super::JiraFetchOptions { include_comments: true, ..Default::default() },
         ))
         .await
         .unwrap();
@@ -3626,10 +3629,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn embedded_comments_are_unescaped_in_the_issue_copy_when_comments_are_not_fetched() {
-        if std::net::TcpListener::bind(("127.0.0.1", 0)).is_err() {
-            return;
-        }
+    async fn embedded_comment_properties_stay_scannable_with_or_without_include_comments() {
         let server = MockServer::start().await;
         let issue = json!({
             "self": "https://jira.example.com/rest/api/3/issue/EMB-1", "key": "EMB-1", "id": "1",
@@ -3638,26 +3638,28 @@ mod tests {
                 "startAt": 0, "maxResults": 1, "total": 1,
                 "comments": [{
                     "self": "https://jira.example.com/rest/api/3/issue/EMB-1/comment/1",
-                    "id": "1", "body": "he pasted {\"apiKey\": \"VALUE\"}"
+                    "id": "1", "body": "he pasted {\"apiKey\": \"VALUE\"}",
+                    "properties": [{"key": "config", "value": "{\"setting\": \"EMBEDDED\"}"}]
                 }]
             }}
         });
         mount_search_returning(&server, json!([issue])).await;
-        let dir = tempfile::tempdir().unwrap();
+        for (include_comments, file) in [(false, "issue.txt"), (true, "comments.txt")] {
+            let dir = tempfile::tempdir().unwrap();
+            with_jira_credentials(super::download_issues_to_dir_with_options(
+                &Url::parse(&server.uri()).unwrap(),
+                Some("project = EMB"),
+                10,
+                false,
+                dir.path(),
+                super::JiraFetchOptions { include_comments, ..Default::default() },
+            ))
+            .await
+            .unwrap();
 
-        with_jira_credentials(super::download_issues_to_dir(
-            &Url::parse(&server.uri()).unwrap(),
-            Some("project = EMB"),
-            10,
-            false,
-            &dir.path().to_path_buf(),
-            super::DownloadIssueArtifactsOptions::default(),
-        ))
-        .await
-        .unwrap();
-
-        let text = std::fs::read_to_string(dir.path().join("EMB-1").join("issue.txt")).unwrap();
-        assert_eq!(text, "he pasted {\"apiKey\": \"VALUE\"}\n");
+            let text = std::fs::read_to_string(dir.path().join("EMB-1").join(file)).unwrap();
+            assert_eq!(text, "he pasted {\"apiKey\": \"VALUE\"}\n\n{\"setting\": \"EMBEDDED\"}\n");
+        }
     }
 
     #[tokio::test]
@@ -3681,13 +3683,13 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        with_jira_credentials(super::download_issues_to_dir(
+        with_jira_credentials(super::download_issues_to_dir_with_options(
             &Url::parse(&server.uri()).unwrap(),
             Some("project = CHG"),
             10,
             false,
-            &dir.path().to_path_buf(),
-            super::DownloadIssueArtifactsOptions { include_changelog: true, ..Default::default() },
+            dir.path(),
+            super::JiraFetchOptions { include_changelog: true, ..Default::default() },
         ))
         .await
         .unwrap();
@@ -3709,13 +3711,13 @@ mod tests {
         mount_search_returning(&server, json!([issue])).await;
         let dir = tempfile::tempdir().unwrap();
 
-        with_jira_credentials(super::download_issues_to_dir(
+        with_jira_credentials(super::download_issues_to_dir_with_options(
             &Url::parse(&server.uri()).unwrap(),
             Some("project = RICH"),
             10,
             false,
-            &dir.path().to_path_buf(),
-            super::DownloadIssueArtifactsOptions::default(),
+            dir.path(),
+            super::JiraFetchOptions::default(),
         ))
         .await
         .unwrap();
@@ -3746,13 +3748,13 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = with_jira_credentials(super::download_issues_to_dir(
+        let paths = with_jira_credentials(super::download_issues_to_dir_with_options(
             &Url::parse(&server.uri()).unwrap(),
             Some(""),
             10,
             false,
-            &dir.path().to_path_buf(),
-            super::DownloadIssueArtifactsOptions::default(),
+            dir.path(),
+            super::JiraFetchOptions::default(),
         ))
         .await
         .unwrap();
@@ -3787,13 +3789,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let result = with_jira_credentials(super::download_issues_to_dir(
+        let result = with_jira_credentials(super::download_issues_to_dir_with_options(
             &Url::parse(&format!("{}/rest/api/3", server.uri())).unwrap(),
             Some("project = STR"),
             10,
             false,
-            &dir.path().to_path_buf(),
-            super::DownloadIssueArtifactsOptions::default(),
+            dir.path(),
+            super::JiraFetchOptions::default(),
         ))
         .await;
 
@@ -3823,13 +3825,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let started = std::time::Instant::now();
 
-        let paths = with_jira_credentials(super::download_issues_to_dir(
+        let paths = with_jira_credentials(super::download_issues_to_dir_with_options(
             &Url::parse(&server.uri()).unwrap(),
             Some("project = PAR"),
             100,
             false,
-            &dir.path().to_path_buf(),
-            super::DownloadIssueArtifactsOptions { include_changelog: true, ..Default::default() },
+            dir.path(),
+            super::JiraFetchOptions { include_changelog: true, ..Default::default() },
         ))
         .await
         .unwrap();
@@ -3893,13 +3895,13 @@ mod tests {
     ) -> anyhow::Result<Vec<PathBuf>> {
         temp_env::async_with_vars(
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
-            super::download_issues_to_dir(
+            super::download_issues_to_dir_with_options(
                 &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
                 Some("project = TEST"),
                 10,
                 false,
-                &dir.to_path_buf(),
-                super::DownloadIssueArtifactsOptions {
+                dir,
+                super::JiraFetchOptions {
                     include_attachments,
                     max_attachment_bytes,
                     ..Default::default()
@@ -4113,13 +4115,13 @@ mod tests {
 
         let paths = temp_env::async_with_vars(
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
-            super::download_issues_to_dir(
+            super::download_issues_to_dir_with_options(
                 &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
                 Some("project = TEST"),
                 10,
                 false,
-                &dir.path().to_path_buf(),
-                super::DownloadIssueArtifactsOptions {
+                dir.path(),
+                super::JiraFetchOptions {
                     include_attachments: true,
                     path_selection: crate::path_selection::PathSelection {
                         exclude_extensions: vec!["mp4".into()],
@@ -4144,16 +4146,13 @@ mod tests {
     ) -> anyhow::Result<Vec<PathBuf>> {
         temp_env::async_with_vars(
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
-            super::download_issues_to_dir(
+            super::download_issues_to_dir_with_options(
                 &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
                 Some("project = TEST"),
                 10,
                 false,
-                &dir.to_path_buf(),
-                super::DownloadIssueArtifactsOptions {
-                    include_project_properties,
-                    ..Default::default()
-                },
+                dir,
+                super::JiraFetchOptions { include_project_properties, ..Default::default() },
             ),
         )
         .await

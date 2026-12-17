@@ -12,8 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use kingfisher_core::ValidationOutcome;
-use liquid::Object;
-use liquid_core::{Value, ValueView};
+use liquid::{Object, ValueView, model::Value};
 use reqwest::Client;
 use serde::Serialize;
 use tracing::debug;
@@ -736,6 +735,7 @@ pub(crate) fn create_minimal_scan_args() -> crate::cli::commands::scan::ScanArgs
         turbo: false,
         no_inline_ignore: false,
         no_ignore_if_contains: false,
+        no_safe_list: false,
         view_report_port: 7890,
         view_report_address: "127.0.0.1".to_string(),
         alert_webhook: Vec::new(),

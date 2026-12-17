@@ -416,3 +416,110 @@ fn confluence_status_current_lists_pages_without_a_cql_query() -> anyhow::Result
 
     Ok(())
 }
+
+#[tokio::test]
+async fn retained_atlassian_downloads_are_isolated_between_scans() -> anyhow::Result<()> {
+    use std::{fs, time::Duration};
+
+    use serde_json::json;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let work = tempfile::tempdir()?;
+    let clones = work.path().join("retained downloads");
+    let rule = work.path().join("demo.yml");
+    fs::write(
+        &rule,
+        r#"
+rules:
+  - id: demo.secret
+    name: Demo secret
+    pattern: "demo_secret_[0-9]{4}"
+    confidence: low
+"#,
+    )?;
+    let server = MockServer::start().await;
+    let scan = |provider: &str, query: [&str; 2], code: i32| -> anyhow::Result<serde_json::Value> {
+        let output = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
+            .current_dir(work.path())
+            .env_remove("KF_JIRA_USER")
+            .env_remove("KF_JIRA_TOKEN")
+            .env_remove("KF_CONFLUENCE_USER")
+            .env("KF_CONFLUENCE_TOKEN", "local-test")
+            .env("NO_PROXY", "127.0.0.1")
+            .args([
+                "scan",
+                "--no-validate",
+                "--no-update-check",
+                "--quiet",
+                "--jobs=2",
+                "--format=json",
+                "--confidence=low",
+                "--load-builtins=false",
+                "--rules-path",
+            ])
+            .arg(&rule)
+            .arg("--git-clone-dir")
+            .arg(&clones)
+            .args([provider, "--url", &server.uri()])
+            .args(query)
+            .timeout(Duration::from_secs(30))
+            .assert()
+            .code(code);
+        Ok(serde_json::from_slice(&output.get_output().stdout)?)
+    };
+    for (provider, query, api, results, empty, link, source) in [
+        (
+            "jira",
+            ["--jql", "project = TEST"],
+            "/rest/api/latest/search",
+            json!({"issues": [{
+                "id": "1", "key": "TEST-1", "self": "https://example.invalid/issue/1",
+                "fields": {"summary": "demo_secret_1234"}
+            }], "total": 1}),
+            json!({"issues": [], "total": 0}),
+            "/browse/TEST-1",
+            "jira_issues/TEST-1/issue.json",
+        ),
+        (
+            "confluence",
+            ["--cql", "type = page"],
+            "/rest/api/content/search",
+            json!({"results": [{
+                "id": "42", "title": "demo_secret_1234", "_links": {"webui": "/pages/42"}
+            }], "_links": {}}),
+            json!({"results": [], "_links": {}}),
+            "/pages/42",
+            "confluence_pages/0-42.json",
+        ),
+    ] {
+        let legacy = clones.join(source);
+        fs::create_dir_all(legacy.parent().unwrap())?;
+        fs::write(&legacy, "demo_secret_4567")?;
+        Mock::given(path("/rest/api/latest/serverInfo"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(path(api))
+            .respond_with(ResponseTemplate::new(200).set_body_json(results))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path(api))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty))
+            .mount(&server)
+            .await;
+
+        let report = scan(provider, query, 200)?;
+        assert_eq!(report["findings"].as_array().unwrap().len(), 1);
+        let finding = &report["findings"][0]["finding"];
+        assert_eq!(finding["path"], format!("{}{link}", server.uri()));
+        assert_eq!(finding["source_file"], source);
+        assert_eq!(scan(provider, query, 0)?["findings"], json!([]));
+
+        // Neither a previous run's artifacts nor existing user data should be modified.
+        assert_eq!(fs::read_to_string(&legacy)?, "demo_secret_4567");
+        assert!(fs::read_dir(&clones)?.any(|entry| entry.unwrap().path().join(source).is_file()));
+        server.reset().await;
+    }
+    Ok(())
+}

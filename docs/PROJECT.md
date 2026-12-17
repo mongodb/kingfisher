@@ -4,8 +4,7 @@
 
 ## Production Use and Integrations
 
-Kingfisher is used in production security workflows and integrated into other open source tools.
-These public references are not an exhaustive list:
+These projects describe how they use or integrate Kingfisher.
 
 - [MongoDB](https://www.mongodb.com/company/blog/product-release-announcements/introducing-kingfisher-real-time-secret-detection-validation)
   uses Kingfisher in internal security workflows including pre-commit scanning, CI/CD integration,
@@ -46,24 +45,22 @@ Kingfisher's additions cover the full workflow:
 | **[Repository content beyond code](INTEGRATIONS.md)** | Scanning of issues, wikis, gists, and snippets, including gist and snippet history where supported. |
 | **[Cloud storage and containers](INTEGRATIONS.md)** | S3, Google Cloud Storage, Azure Blob Storage, Hugging Face buckets, and Docker/OCI images and image archives. |
 | **[Collaboration and API platforms](INTEGRATIONS.md)** | Secrets discovery in Jira, Confluence, Slack, Microsoft Teams, and Postman workspaces, collections, and environments. |
-| **[Content extraction](ADVANCED.md)** | Scanning inside archives, office documents, SQLite databases, and Python bytecode. |
+| **[Content extraction](ADVANCED.md)** | Scanning archives, office documents, PDF text, Outlook `.msg` files, SQLite databases and Python bytecode. |
 | **[Detection and filtering](CONTEXT_VERIFICATION.md)** | Base64 secret discovery, entropy and checksum checks, and targeted HTML/CSS context verification to reduce noisy matches. |
 | **[Multi-part credentials](RULES.md)** | Association of nearby keys, secrets, endpoints, and other supporting values so complete credentials can be validated together. |
 | **[Upstream detector coverage](RULES.md)** | A catalog built from pinned Betterleaks and selected Veles sources, with reproducible generation, archived licenses, and provenance hashes. Kingfisher adds validation, access-map, and revocation capabilities to imported detectors. |
 | **[Custom rules](RULES.md)** | Support for both Kingfisher YAML and Betterleaks TOML. Kingfisher's rule schema also supports HTTP/gRPC validation, Liquid templates, component dependencies, filters, checksums, and revocation definitions. |
+| **[Report comparison](USAGE.md#compare-reports)** | Compare saved JSON or JSONL reports with `kingfisher diff` and review changes in the viewer. |
 | **[CI and developer workflows](ADVANCED.md)** | [Baselines](BASELINE.md) and [finding fingerprints](FINGERPRINT.md) for tracking known findings, plus staged-file, branch, and commit-range scanning for focused checks. |
 | **[Repository coverage and audit](AUDIT_LOG.md)** | Per-repository discovery, fetch, and scan status, resolved Git revisions, scan scope, timing, and incremental audit logs. |
 | **Visual triage** | A [local browser viewer](USAGE.md#report-viewer-local-and-hosted) with finding filters and an interactive blast-radius graph. |
 | **[Additional report formats](USAGE.md)** | Token-efficient TOON for agents and LLMs, BSON, and standalone HTML audit reports, with credential validation and blast-radius context in supported outputs. |
 | **[Notifications](ALERTS.md)** | Filtered scan summaries and finding details sent to Slack, Teams, Discord, Mattermost, Google Chat, or generic webhooks. |
-| **[Rust](LIBRARY.md), [Python](PYPI.md), and [JavaScript/TypeScript](JAVASCRIPT.md) SDKs** | Composable scanning APIs backed by the same core, rules, and scanner crates, with separate validation and revocation. Python and Node call the native engine in process, not through the CLI; detection stays offline. The prepared stable Node SDK release **1.1.2** is versioned independently. |
+| **[Rust](LIBRARY.md), [Python](PYPI.md), and [JavaScript/TypeScript](JAVASCRIPT.md) SDKs** | Composable scanning APIs backed by the same core, rules, and scanner crates, with separate validation and revocation. Python and Node call the native engine in process, not through the CLI; detection stays offline. The prepared stable Node SDK release **1.1.3** is versioned independently. |
 | **[Native Windows support](INSTALLATION.md)** | Windows builds alongside Linux and macOS, across x64 and ARM64. |
 
-The application has changed underneath these features, too. Kingfisher replaces the SQLite-backed
-scan datastore with in-memory findings storage and optional temporary disk offload. Its scan
-pipeline brings discovery, detection, validation, access mapping, and reporting into one run,
-backed by shared core, rules, and scanner crates, reusable scanner pools, and bounded regex
-confirmation.
+Kingfisher stores findings in memory and can temporarily offload completed inputs
+to disk. The CLI and SDKs share the core, rules and scanner crates.
 
 See [Architecture](ARCHITECTURE.md) for the current implementation and
 [Changelog](../CHANGELOG.md) for release-by-release development.

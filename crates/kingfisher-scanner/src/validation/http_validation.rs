@@ -3,8 +3,7 @@ use std::{collections::BTreeMap, future::Future, net::IpAddr, str::FromStr, time
 
 use anyhow::{Error, Result, anyhow, bail};
 use http::StatusCode;
-use liquid::Object;
-use liquid_core::Value;
+use liquid::{Object, model::Value};
 use quick_xml::de::from_str as xml_from_str;
 use reqwest::{
     Client, Method, RequestBuilder, Response, Url, header,
@@ -766,7 +765,7 @@ pub async fn check_url_resolvable_safe(url: &Url) -> Result<(), Box<dyn std::err
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liquid_core::ValueView;
+    use liquid::ValueView;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use time::OffsetDateTime;
 

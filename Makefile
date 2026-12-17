@@ -557,6 +557,8 @@ windows-test: windows-test-x64 windows-test-arm64
 # Match the Alpine baseline used by the Vectorscan musl release archives.
 # A caller can still set VECTORSCAN_BUILD_FROM_SOURCE=1 for a source build.
 # Stage archive inputs together: BusyBox tar applies -C to every input path.
+# Resolve crates.io before remapping its directory. Release diagnostics keep
+# the crate name, version and source location without repeating the registry path.
 linux-x64 linux-arm64: check-docker create-dockerignore prepare-release-notices
 	@mkdir -p target/release
 	@set --; \
@@ -588,10 +590,19 @@ linux-x64 linux-arm64: check-docker create-dockerignore prepare-release-notices
 		export RUSTUP_TOOLCHAIN=$$RUST_VERSION && \
 		rustup target add $(BUILD_TARGET) && \
 		\
-		if [ "$(SKIP_TESTS)" != "1" ]; then cargo test --locked --workspace --all-targets --jobs 1 --target $(BUILD_TARGET); fi && \
+		if [ "$(SKIP_TESTS)" != "1" ]; then \
+		    cargo test --locked --workspace --all-targets --jobs 1 --target $(BUILD_TARGET); \
+		else \
+		    cargo fetch --locked --target $(BUILD_TARGET); \
+		fi && \
 		\
 		export PKG_CONFIG_ALLOW_CROSS=1 && \
 		export RUSTFLAGS="-C target-feature=+crt-static" && \
+		for registry in "$$CARGO_HOME"/registry/src/index.crates.io-*; do \
+		    if [ -d "$$registry" ]; then \
+		        export RUSTFLAGS="$$RUSTFLAGS --remap-path-prefix=$$registry=/cargo"; \
+		    fi; \
+		done && \
 		if [ "$$RELEASE_LINKER_ICF" = "1" ]; then \
 		    apk add --no-cache lld && \
 		    cargo rustc --locked --release --target $(BUILD_TARGET) --bin $(PROJECT_NAME) -- $(RELEASE_ICF_FLAGS); \
@@ -705,6 +716,7 @@ viewer-tests:
 	node tests/viewer_import_grouping.cjs
 	node tests/viewer_hardening.cjs
 	node tests/viewer_investigation.cjs
+	node tests/viewer_filters.cjs
 
 tests: viewer-tests
 	@echo "🔍 checking for cargo-nextest …"

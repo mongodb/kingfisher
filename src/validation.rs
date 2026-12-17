@@ -19,8 +19,7 @@ use dashmap::DashMap;
 use futures::FutureExt;
 use http::StatusCode;
 use kingfisher_core::ValidationOutcome;
-use liquid::Object;
-use liquid_core::{Value, ValueView};
+use liquid::{Object, ValueView, model::Value};
 use parking_lot::Mutex;
 use reqwest::Client;
 #[cfg(test)]
@@ -61,30 +60,6 @@ pub(crate) mod internal_ip_policy;
 pub mod utils;
 
 use internal_ip_policy::RuleInternalIpPolicy;
-
-fn truncate_to_char_boundary(s: &mut String, max_len: usize) {
-    if s.len() <= max_len {
-        return;
-    }
-
-    let mut new_len = max_len;
-    while new_len > 0 && !s.is_char_boundary(new_len) {
-        new_len -= 1;
-    }
-
-    s.truncate(new_len);
-}
-
-/// Build a truncated preview from `body` without cloning the full string.
-/// When `max_len` is 0, truncation is disabled and the full body is returned.
-fn truncate_preview(body: &str, max_len: usize) -> String {
-    if max_len == 0 || body.len() <= max_len {
-        return body.to_string();
-    }
-    let mut preview = body.to_string();
-    truncate_to_char_boundary(&mut preview, max_len);
-    preview
-}
 
 static USER_AGENT_SUFFIX: OnceLock<String> = OnceLock::new();
 
@@ -428,7 +403,6 @@ pub(crate) fn build_credential_uri_client(timeout: Duration, use_lax_tls: bool) 
     build_credential_uri_client_with_ssrf(timeout, use_lax_tls, false)
 }
 
-// Use SkipMap-based cache instead of a mutex-wrapped FxHashMap.
 type Cache = kingfisher_scanner::validation::Cache;
 
 /// Return validator capture context before storage deduplication.
@@ -752,63 +726,64 @@ use kingfisher_scanner::validation::credential_uri::{
 pub use kingfisher_scanner::validation::credential_uri::{
     is_parseable_mongodb_uri, is_parseable_mysql_uri, is_parseable_postgres_uri,
 };
+
+type DependentVariables = FxHashMap<String, Vec<(String, OffsetSpan)>>;
+
 /// Collect dependent variables and missing dependencies from the provided matches.
-#[allow(clippy::type_complexity)]
 pub fn collect_variables_and_dependencies(
     matches: &[OwnedBlobMatch],
-) -> (FxHashMap<String, Vec<(String, OffsetSpan)>>, FxHashMap<String, Vec<String>>) {
-    let mut variable_map: FxHashMap<String, Vec<(String, OffsetSpan)>> = FxHashMap::default();
-    let mut missing_deps: FxHashMap<String, Vec<String>> = FxHashMap::default();
+) -> (DependentVariables, FxHashMap<String, Vec<String>>) {
+    let mut variables = DependentVariables::default();
+    let missing = collect_missing_dependencies(matches, Some(&mut variables));
+    (variables, missing)
+}
 
+/// The scanner already has resolved captures. Only callers of the public
+/// collection API need another copy of every value and offset.
+pub(crate) fn collect_missing_dependencies(
+    matches: &[OwnedBlobMatch],
+    mut variables: Option<&mut DependentVariables>,
+) -> FxHashMap<String, Vec<String>> {
+    let mut missing: FxHashMap<String, Vec<String>> = FxHashMap::default();
     for m in matches {
-        let rule_id = m.rule.syntax().id.clone();
         for dependency in m.rule.syntax().depends_on_rule.iter().flatten() {
-            if dependency.within.is_some()
-                || m.dependent_captures.contains_key(&dependency.variable.to_uppercase())
-            {
-                let variable = dependency.variable.to_uppercase();
-                if let Some(value) = m.dependent_captures.get(&variable) {
-                    variable_map
-                        .entry(variable)
+            let name = dependency.variable.to_uppercase();
+            if let Some(value) = m.dependent_captures.get(&name) {
+                if let Some(map) = &mut variables {
+                    map.entry(name)
                         .or_default()
                         .push((value.clone(), m.matching_input_offset_span));
-                } else if !dependency.optional {
-                    missing_deps
-                        .entry(rule_id.clone())
-                        .or_default()
-                        .push(dependency.rule_id.clone());
                 }
                 continue;
             }
-            let dependency_rule_id = &dependency.rule_id;
-            // Use iterator adapter to get all matching dependencies.
-            let matching_dependencies: Vec<_> =
-                matches.iter().filter(|x| x.rule.syntax().id == *dependency_rule_id).collect();
-
-            if !matching_dependencies.is_empty() {
-                for other_match in matching_dependencies {
-                    // VALIDATION: Use get(0) for the primary capture value when collecting
-                    // dependent variables. This ensures we get the main captured value rather
-                    // than inner unnamed groups from nested captures like (?<REGEX>...(ABC)...).
-                    //
-                    // Note: This differs from fingerprint/reporting code which uses
-                    // get(1).or_else(get(0)) for backward compatibility.
-                    let matching_input = other_match
-                        .captures
-                        .captures
-                        .first()
-                        .expect("Expected at least one capture");
-                    variable_map.entry(dependency.variable.to_uppercase()).or_default().push((
-                        matching_input.raw_value().to_string(),
-                        other_match.matching_input_offset_span,
-                    ));
+            if dependency.within.is_none() {
+                let mut related =
+                    matches.iter().filter(|other| other.rule.id() == dependency.rule_id).peekable();
+                if related.peek().is_some() {
+                    if let Some(map) = &mut variables {
+                        let entries = map.entry(name).or_default();
+                        for other in related {
+                            // The first capture is the primary value, even with nested groups.
+                            let capture = other
+                                .captures
+                                .captures
+                                .first()
+                                .expect("Expected at least one capture");
+                            entries.push((
+                                capture.raw_value().to_owned(),
+                                other.matching_input_offset_span,
+                            ));
+                        }
+                    }
+                    continue;
                 }
-            } else if !dependency.optional {
-                missing_deps.entry(rule_id.clone()).or_default().push(dependency.rule_id.clone());
+            }
+            if !dependency.optional {
+                missing.entry(m.rule.id().to_owned()).or_default().push(dependency.rule_id.clone());
             }
         }
     }
-    (variable_map, missing_deps)
+    missing
 }
 
 /// Resolve candidate inputs and run the shared validation engine with scan-scoped caching.
@@ -817,9 +792,37 @@ pub async fn validate_single_match(
     m: &mut OwnedBlobMatch,
     parser: &liquid::Parser,
     clients: &ValidationClients,
-    dependent_variables: &FxHashMap<String, Vec<(String, OffsetSpan)>>,
+    _dependent_variables: &DependentVariables,
     missing_dependencies: &FxHashMap<String, Vec<String>>,
-    cache: &Cache,
+    _cache: &Cache,
+    validation_timeout: Duration,
+    validation_retries: u32,
+    rate_limiter: Option<&crate::validation_rate_limit::ValidationRateLimiter>,
+    provider_endpoints: &ProviderEndpointOverrides,
+    max_body_len: usize,
+) {
+    // Preserve the existing library signature. These two legacy arguments
+    // are unnecessary for scans, which share the scan-scoped result cache.
+    validate_scan_match(
+        m,
+        parser,
+        clients,
+        missing_dependencies,
+        validation_timeout,
+        validation_retries,
+        rate_limiter,
+        provider_endpoints,
+        max_body_len,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn validate_scan_match(
+    m: &mut OwnedBlobMatch,
+    parser: &liquid::Parser,
+    clients: &ValidationClients,
+    missing_dependencies: &FxHashMap<String, Vec<String>>,
     validation_timeout: Duration,
     validation_retries: u32,
     rate_limiter: Option<&crate::validation_rate_limit::ValidationRateLimiter>,
@@ -865,9 +868,7 @@ pub async fn validate_single_match(
                     &mut attempt,
                     parser,
                     clients,
-                    dependent_variables,
                     missing_dependencies,
-                    cache,
                     remaining,
                     validation_retries,
                     rate_limiter,
@@ -883,9 +884,7 @@ pub async fn validate_single_match(
                 m,
                 parser,
                 clients,
-                dependent_variables,
                 missing_dependencies,
-                cache,
                 validation_timeout,
                 validation_retries,
                 rate_limiter,
@@ -904,9 +903,7 @@ async fn validate_resolved_match(
     m: &mut OwnedBlobMatch,
     parser: &liquid::Parser,
     clients: &ValidationClients,
-    dependent_variables: &FxHashMap<String, Vec<(String, OffsetSpan)>>,
     missing_dependencies: &FxHashMap<String, Vec<String>>,
-    cache: &Cache,
     validation_timeout: Duration,
     validation_retries: u32,
     rate_limiter: Option<&crate::validation_rate_limit::ValidationRateLimiter>,
@@ -945,12 +942,11 @@ async fn validate_resolved_match(
         AssertUnwindSafe(
             timed_validate_single_match(
                 &mut owns_in_flight,
+                fp,
                 m,
                 parser,
                 clients,
-                dependent_variables,
                 missing_dependencies,
-                cache,
                 validation_timeout,
                 validation_retries,
                 rate_limiter,
@@ -1004,12 +1000,11 @@ async fn validate_resolved_match(
 #[allow(clippy::too_many_arguments)]
 async fn timed_validate_single_match(
     owns_in_flight: &mut bool,
+    fp: [u8; 32],
     m: &mut OwnedBlobMatch,
     parser: &liquid::Parser,
     clients: &ValidationClients,
-    _dependent_variables: &FxHashMap<String, Vec<(String, OffsetSpan)>>,
     missing_dependencies: &FxHashMap<String, Vec<String>>,
-    _cache: &Cache,
     validation_timeout: Duration,
     validation_retries: u32,
     rate_limiter: Option<&crate::validation_rate_limit::ValidationRateLimiter>,
@@ -1026,10 +1021,6 @@ async fn timed_validate_single_match(
             clients.client_for_rule_policy(rule_tls_mode, allow_internal_ips)
         };
     let use_lax_tls = clients.should_use_lax(rule_tls_mode);
-    // ──────────────────────────────────────────────────────────
-    // 1. process-wide fingerprint de-dup
-    // ──────────────────────────────────────────────────────────
-    let fp = validation_dedup_key_with_policy(m, clients.http_fallbacks);
 
     // This cache is cleared at the start and end of every scan, so entries
     // remain valid for the full scan even when a large scan runs longer than
@@ -1229,11 +1220,9 @@ async fn timed_validate_single_match(
         result.response_body
     };
     let response_is_html = matches!(m.rule.syntax().validation.as_ref(), Some(Validation::Http(config)) if config.request.response_is_html);
-    m.validation_response_body = validation_body::from_string(if response_is_html {
-        utils::format_response_body_for_display(&body, max_body_len, true)
-    } else {
-        truncate_preview(&body, max_body_len)
-    });
+    m.validation_response_body = validation_body::from_string(
+        utils::format_response_body_for_display(&body, max_body_len, response_is_html),
+    );
 
     // 5. persist result for success path
     commit_and_return(m);
@@ -1953,9 +1942,35 @@ mod tests {
         };
         primary.dependent_captures.insert("COMPONENT".into(), "associated".into());
 
-        let (variables, missing) = collect_variables_and_dependencies(&[primary]);
+        let matches = std::slice::from_ref(&primary);
+        let (variables, missing) = collect_variables_and_dependencies(matches);
         assert_eq!(variables["COMPONENT"][0].0, "associated");
         assert!(missing.is_empty());
+        assert_eq!(collect_missing_dependencies(matches, None), missing);
+
+        primary.dependent_captures.clear();
+        let matches = std::slice::from_ref(&primary);
+        let (variables, missing) = collect_variables_and_dependencies(matches);
+        assert!(variables.is_empty());
+        assert_eq!(missing["betterleaks.primary"], ["betterleaks.component"]);
+        assert_eq!(collect_missing_dependencies(matches, None), missing);
+
+        // Without a proximity window, the public collector returns every
+        // matching component in input order. Scans need only its presence.
+        let mut syntax = primary.rule.syntax().clone();
+        syntax.depends_on_rule[0].as_mut().unwrap().within = None;
+        primary.rule = Arc::new(Rule::new(syntax));
+        let mut first = primary.clone();
+        first.rule = Arc::new(aws_rule("betterleaks.component", false));
+        first.captures.captures[0].value = "first".into();
+        let mut second = first.clone();
+        second.captures.captures[0].value = "second".into();
+        let matches = [primary, first, second];
+        let (variables, missing) = collect_variables_and_dependencies(&matches);
+        let values: Vec<_> = variables["COMPONENT"].iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(values, ["first", "second"]);
+        assert!(missing.is_empty());
+        assert_eq!(collect_missing_dependencies(&matches, None), missing);
     }
 
     #[test]
@@ -1979,12 +1994,12 @@ mod tests {
     }
 
     #[test]
-    fn truncate_to_char_boundary_handles_multibyte_characters() {
+    fn response_preview_handles_multibyte_characters() {
         let max_len = 2048;
         let mut body = "a".repeat(max_len);
         body.push('é');
 
-        truncate_to_char_boundary(&mut body, max_len);
+        let body = utils::format_response_body_for_display(&body, max_len + 1, false);
 
         assert_eq!(body.len(), max_len);
         assert!(body.is_char_boundary(body.len()));
@@ -1996,7 +2011,7 @@ mod tests {
         let original_len = 4096;
         let body = "x".repeat(original_len);
 
-        let preview = truncate_preview(&body, 0);
+        let preview = utils::format_response_body_for_display(&body, 0, false);
 
         assert_eq!(preview.len(), original_len);
     }
@@ -2005,7 +2020,7 @@ mod tests {
     fn truncate_applies_custom_max_body_len() {
         let body = "y".repeat(5000);
 
-        let preview = truncate_preview(&body, 1024);
+        let preview = utils::format_response_body_for_display(&body, 1024, false);
 
         assert_eq!(preview.len(), 1024);
     }

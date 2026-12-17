@@ -258,6 +258,11 @@ pub struct ScanArgs {
     #[arg(global = true, long = "no-ignore-if-contains", default_value_t = false)]
     pub no_ignore_if_contains: bool,
 
+    /// Disable only the built-in safe-list for placeholders, examples, and redactions.
+    /// Explicit `--skip-regex` and `--skip-word` filters still apply.
+    #[arg(global = true, long = "no-safe-list", default_value_t = false)]
+    pub no_safe_list: bool,
+
     #[arg(skip)]
     pub view_report_port: u16,
     #[arg(skip)]

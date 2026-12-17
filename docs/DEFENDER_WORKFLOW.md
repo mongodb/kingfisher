@@ -70,24 +70,23 @@ for investigation.
 
 ## 3. Find the validation command in the report
 
-For a finding with validation configured, Kingfisher includes a ready-to-run `Validate Cmd....` line
-in pretty scan output. JSON and TOON reports expose the same value as `validate_command`; SARIF
-stores it as a `validate_command` property.
-
-For a JSON report, use `jq` to print the validation commands without printing the rest of the
-finding:
+The redacted report from step 2 omits generated commands. Use it to review
+the rule, path, line and validation outcome without displaying secret values.
 
 ```bash
 REPORT=./kingfisher-report.json
-jq -r '.findings[] | .finding.validate_command? // empty' "$REPORT"
+jq '.findings[] | {rule: .rule.id, path: .finding.path, line: .finding.line,
+    outcome: .finding.validation.outcome}' "$REPORT"
 ```
 
-The output contains the detected credential, so review it only in a protected terminal. Do not
-paste the output into a shared shell, ticket, or chat.
+If you already have a protected **unredacted** report, you can inspect
+generated commands in a private terminal. Set `REPORT` to that file first.
+The commands contain credentials. Review them before use and keep them out
+of shared logs, tickets and chat.
 
-The command contains the finding, so it is present only in an unredacted report. When `--redact` is
-enabled, Kingfisher omits the validate, revoke, and blast-radius commands. Treat an unredacted
-report as sensitive and keep it in a protected location.
+```bash
+jq -r '.findings[] | .finding.validate_command? // empty' "$REPORT"
+```
 
 The following is a synthetic example; the token and response are not real:
 
@@ -96,7 +95,7 @@ The following is a synthetic example; the token and response are not real:
  |Finding.........: ghp_example0000000000000000000000000000
  |Description.....: GitHub Personal Access Token
  |Fingerprint.....: 1234567890123456789
- |Confidence......: medium
+ |Confidence......: high
  |Entropy.........: 4.20
  |Validation......: Active Credential
  |__Response......: {"active":true,"login":"example-user","scopes":["repo"]}
@@ -108,13 +107,10 @@ The following is a synthetic example; the token and response are not real:
  |Path............: checkout-service/config/example.env
 ```
 
-The generated command reflects the rule and any supporting values captured during the scan. Review
-it before use; do not paste a secret-bearing command into a shared terminal, ticket, or chat.
-
 ## 4. Map impact when needed
 
 Validation answers whether a credential is accepted. `--blast-radius` goes further for supported
-providers by collecting identity, permissions, and reachable resources:
+providers by collecting identity, permissions, and reachable resources.
 
 For an unredacted JSON report, use `jq` to print the generated blast-radius commands:
 
@@ -184,8 +180,8 @@ provider coverage and limitations.
 ## 5. Contain the credential
 
 For supported credentials, revoke the credential after confirming the affected workload and likely
-impact. Passing the value through standard input keeps it out of shell history and the process
-argument list:
+impact. A GitHub PAT report can succeed when GitHub accepts the request. Verify
+that the credential has been disabled before closing the incident.
 
 If an unredacted JSON report contains a generated revocation command, extract it with `jq`:
 
@@ -196,6 +192,8 @@ jq -r '.findings[] | .finding.revoke_command? // empty' "$REPORT"
 An empty result means that no revocation command was emitted for the findings in the report. The
 rule may not support revocation, or the report may have been redacted. Review any extracted command
 before using it; its output contains the detected credential.
+
+Pass the credential through standard input to keep it out of the shell history and argument list.
 
 ```bash
 kingfisher revoke --rule betterleaks.github-pat -

@@ -54,7 +54,7 @@
         "entropy": "4.67",
         "validation": {
           "status": "Active Credential",
-          "response": "AKIAFAKEKEY123456789 --- ARN: arn:aws:iam::000000000000:user/example_user --- AWS Account Number: 000000000000"
+          "response": "{\"metadata\":{\"account\":\"123456789012\",\"arn\":\"arn:aws:iam::123456789012:user/deploy-bot\",\"userid\":\"AIDAEXAMPLE\"},\"result\":\"valid\"}"
         },
         "language": "Unknown",
         "line": 1,

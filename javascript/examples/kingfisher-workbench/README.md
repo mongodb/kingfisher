@@ -1,6 +1,6 @@
 # Kingfisher Workbench — runnable Node SDK application
 
-A complete local application targeting the stable **Kingfisher Node SDK 1.1.2**.
+A complete local application targeting the stable **Kingfisher Node SDK 1.1.3**.
 Scan a directory and its Git history, inspect a searchable HTML report, optionally
 validate findings, and explicitly revoke an authorized credential from the live
 report. Detection uses Rust **in process through Node-API**, not a scanner CLI,
@@ -23,7 +23,7 @@ as a subprocess for the application's native SDK history scanner.
 From the repository's `javascript` directory, build the local SDK once:
 
 ```sh
-npm ci
+npm ci --ignore-scripts
 npm run build:debug
 node examples/kingfisher-workbench/scripts/checkout.mjs demo
 ```
@@ -50,7 +50,7 @@ npm run test:checkout
 
 ### With the installed npm SDK
 
-After npm SDK 1.1.2 is published, copy this example into a directory outside
+After npm SDK 1.1.3 is published, copy this example into a directory outside
 the checkout or use the example included in the npm package. Then install its
 exact stable dependency:
 
@@ -62,7 +62,7 @@ npm test
 ```
 
 The [private example manifest](<package.json>) pins
-`"kingfisher-secret-scanner": "1.1.2"`. Normal commands import that installed
+`"kingfisher-secret-scanner": "1.1.3"`. Normal commands import that installed
 package; they never auto-discover a source-tree addon. Only the explicit checkout
 runner overrides SDK selection. Installation and native build details are in the
 [SDK guide](<https://github.com/mongodb/kingfisher/blob/main/docs/JAVASCRIPT.md#build-and-test-from-a-checkout>).
@@ -91,9 +91,9 @@ Do not adapt it to real credentials without reviewing the safety boundaries belo
 
 ## Browser screenshots
 
-These are headless-Chrome captures of `npm run demo` with the current renderer
-(1440×1100). The confirmation screenshot shows the unchecked consent box and
-disabled destructive button; nothing was revoked.
+These 1440×1100 screenshots show the synthetic report from `npm run demo:checkout`.
+The confirmation dialog shows the unchecked consent box and disabled revocation
+button. No revocation request was sent.
 
 ![Redacted report with active and historical inactive findings](<screenshots/report-overview.png>)
 
@@ -120,8 +120,11 @@ npm start -- --root /path/to/project --rules /path/to/rules --no-builtins --no-s
 npm start -- --help
 ```
 
-Choose one positional directory or `--root`, not both. Paths are resolved from
-the calling directory; quote paths with spaces. Options support `--name=value`.
+Supply one directory as a positional argument or with `--root`. Relative paths
+resolve from the Workbench process's working directory. The checkout runner
+sets it to `javascript/examples/kingfisher-workbench/`, even when invoked from
+`javascript/`. Use absolute paths to target another project and quote paths
+with spaces. Options that take values also support `--name=value`.
 
 | Option | Default / behavior |
 | --- | --- |
@@ -281,7 +284,7 @@ cancellation/error identity, HTML escaping, tokenless snapshots,
 Host/Origin/token/confirmation guards, concurrent one-shot mutations, unknown
 outcomes, and private output handling.
 
-Verified locally on **macOS arm64 / Node 26.13.0** with native SDK 1.0.0.
+Verified locally on **macOS arm64 / Node 26.13.0** with native SDK 1.1.3.
 The screenshots were regenerated from the synthetic demo in headless Chrome on macOS.
 **Windows x64 and Windows arm64 execution remain pending**; local success is not
 cross-platform verification. The application's subprocess calls use argument

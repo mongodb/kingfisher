@@ -57,7 +57,11 @@ impl ScanAuditManifest {
             .iter()
             .filter(|record| record.key == repository_key)
             .cloned()
-            .collect::<Vec<_>>();
+            .collect();
+        self.with_repositories(repositories)
+    }
+
+    fn with_repositories(&self, repositories: Vec<RepositoryAuditRecord>) -> Self {
         let summary = summarize(&repositories);
         Self {
             schema: self.schema.clone(),
@@ -383,6 +387,12 @@ impl ScanAuditCollector {
     pub fn snapshot(&mut self) -> ScanAuditManifest {
         self.refresh_manifest();
         self.manifest.clone()
+    }
+
+    /// Build a streaming report without cloning every discovered repository
+    /// under the shared audit lock for each completed scan.
+    pub(crate) fn repository_snapshot(&self, key: &str) -> ScanAuditManifest {
+        self.manifest.with_repositories(self.records.get(key).cloned().into_iter().collect())
     }
 
     fn refresh_manifest(&mut self) {

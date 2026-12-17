@@ -9,7 +9,7 @@ use clap::{
 use tracing::Level;
 
 use crate::cli::commands::{
-    blast_radius::BlastRadiusArgs, config_command::ConfigArgs, revoke::RevokeArgs,
+    blast_radius::BlastRadiusArgs, config_command::ConfigArgs, diff::DiffArgs, revoke::RevokeArgs,
     rules::RulesArgs, scan::ScanCommandArgs, validate::ValidateArgs, view::ViewArgs,
 };
 
@@ -102,6 +102,9 @@ pub enum Command {
 
     /// View JSON, JSONL, and SARIF reports in a local web UI
     View(ViewArgs),
+
+    /// Compare two saved Kingfisher reports offline and track changes over time
+    Diff(DiffArgs),
 
     /// Generate a reusable `kingfisher.yaml` project config
     Config(ConfigArgs),

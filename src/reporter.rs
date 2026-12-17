@@ -353,6 +353,25 @@ pub struct DetailsReporter {
     pub audit_context: Option<ScanAuditContext>,
 }
 
+/// Apply the same validation policy to report rows and the scan exit status.
+pub fn filtered_validation_outcome(
+    finding: &Match,
+    filter: cli::commands::scan::ValidationFilter,
+) -> Option<kingfisher_core::ValidationOutcome> {
+    use cli::commands::scan::ValidationFilter;
+
+    let outcome = if finding.rule.syntax().is_authoritative() {
+        finding.validation_outcome
+    } else {
+        kingfisher_core::ValidationOutcome::NotAttempted
+    };
+    match filter {
+        ValidationFilter::All => Some(outcome),
+        ValidationFilter::Active => outcome.is_verified_active().then_some(outcome),
+        ValidationFilter::Actionable => outcome.is_actionable().then_some(outcome),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ScanAuditContext {
     pub scan_timestamp: Option<String>,
@@ -450,7 +469,7 @@ impl DetailsReporter {
     /// folder and with `/` separators; `None` for anything else.
     fn path_within_download(&self, path: &std::path::Path) -> Option<String> {
         let ds = self.datastore.lock().ok()?;
-        let relative = path.strip_prefix(ds.clone_root()).ok()?;
+        let relative = path.strip_prefix(ds.atlassian_root()).ok()?;
         let first = relative.components().next()?.as_os_str();
         if first != "jira_issues" && first != "confluence_pages" {
             return None;
@@ -479,8 +498,7 @@ impl DetailsReporter {
                 .trim_end_matches('/')
                 .to_owned(),
         };
-        let root = ds.clone_root();
-        let jira_dir = root.join("jira_issues");
+        let jira_dir = ds.atlassian_root().join("jira_issues");
         if path.starts_with(&jira_dir) {
             let relative = path.strip_prefix(&jira_dir).ok()?;
             let mut components = relative.components();
@@ -607,18 +625,8 @@ impl DetailsReporter {
             .get_matches()
             .iter()
             .filter(|msg| {
-                let (_origin, _blob_metadata, match_item) = &***msg;
-                let outcome = if !match_item.rule.syntax().is_authoritative() {
-                    kingfisher_core::ValidationOutcome::NotAttempted
-                } else {
-                    match_item.validation_outcome
-                };
-                let outcome_matches = match validation_filter {
-                    cli::commands::scan::ValidationFilter::All => true,
-                    cli::commands::scan::ValidationFilter::Active => outcome.is_verified_active(),
-                    cli::commands::scan::ValidationFilter::Actionable => outcome.is_actionable(),
-                };
-                outcome_matches && (!filter_visible || match_item.visible)
+                (!filter_visible || msg.2.visible)
+                    && filtered_validation_outcome(&msg.2, validation_filter).is_some()
             })
             .map(|msg| {
                 let (origin, blob_metadata, match_item) = &**msg;
@@ -1111,12 +1119,19 @@ impl DetailsReporter {
         &self,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<ReportEnvelope> {
+        let mut report = self.build_report_records(args)?;
+        report.metadata =
+            Some(self.build_report_metadata(args, &report.findings, report.access_map.as_ref()));
+        Ok(report)
+    }
+
+    // JSONL, BSON, SARIF and pretty output don't emit scan metadata. Avoid
+    // collecting command-line arguments and recounting findings for them.
+    fn build_report_records(&self, args: &cli::commands::scan::ScanArgs) -> Result<ReportEnvelope> {
         let findings = self.build_finding_records(args)?;
         let access_map = self.build_access_map_records(args);
         let audit = self.datastore.lock().unwrap().scan_audit().cloned();
-        let metadata = self.build_report_metadata(args, &findings, access_map.as_ref());
-
-        Ok(ReportEnvelope { findings, access_map, audit, metadata: Some(metadata) })
+        Ok(ReportEnvelope { findings, access_map, audit, metadata: None })
     }
 
     fn build_report_metadata(
@@ -1150,7 +1165,7 @@ impl DetailsReporter {
         let scan_timestamp = scan_timestamp.unwrap_or_else(|| generated_at.clone());
 
         ScanReportMetadata {
-            generated_at: generated_at.clone(),
+            generated_at,
             scan_timestamp,
             target: derive_scan_target(args),
             command_line_args: sanitized_command_line_args,
@@ -1278,17 +1293,8 @@ impl DetailsReporter {
         self.styles.style_finding_active_heading.apply_to(val)
     }
 
-    #[expect(dead_code)]
-    fn style_rule<D>(&self, val: D) -> StyledObject<D> {
-        self.styles.style_rule.apply_to(val)
-    }
-
     fn style_heading<D>(&self, val: D) -> StyledObject<D> {
         self.styles.style_heading.apply_to(val)
-    }
-
-    fn style_match<D>(&self, val: D) -> StyledObject<D> {
-        self.styles.style_match.apply_to(val)
     }
 
     fn style_metadata<D>(&self, val: D) -> StyledObject<D> {
@@ -1955,6 +1961,7 @@ mod tests {
             skip_aws_account_file: None,
             no_inline_ignore: false,
             no_ignore_if_contains: false,
+            no_safe_list: false,
             view_report_port: 7890,
             view_report_address: "127.0.0.1".to_string(),
             validation_timeout: 10,

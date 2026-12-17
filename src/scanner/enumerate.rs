@@ -407,6 +407,7 @@ pub fn enumerate_filesystem_inputs(
         args.no_inline_ignore,
         !args.no_ignore_if_contains,
     )?
+    .with_builtin_safe_list(!args.no_safe_list)
     .with_resource_limits(args.content_filtering_args.resource_limits());
     let blob_processor_init_time = Mutex::new(t1.elapsed());
     let make_blob_processor = || -> BlobProcessor {
@@ -1662,13 +1663,17 @@ fn lazy_expand_entry(
 }
 
 fn archive_staged_name(logical: &str) -> String {
-    let entry = logical.rsplit_once('!').map_or(logical, |(_, entry)| entry);
-    Path::new(entry)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
-        .unwrap_or("archive")
-        .to_string()
+    // Each archive has a private staging directory. Only the codec suffix needs
+    // to survive on disk. Attachment names can exceed filesystem limits or use
+    // reserved device names, and are preserved separately for reporting.
+    let Some((stem, ext)) =
+        logical.rsplit_once('.').filter(|_| is_compressed_file(Path::new(logical)))
+    else {
+        return "archive".into();
+    };
+    let tar = stem.rsplit_once('.').is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("tar"));
+    let base = if tar { "archive.tar" } else { "archive" };
+    format!("{base}.{}", ext.to_lowercase())
 }
 
 fn archive_staging_tempdir() -> std::io::Result<tempfile::TempDir> {
@@ -4350,6 +4355,22 @@ mod tests {
         assert_eq!(entries[0].0, "dir/payload.zip!nested/secret.txt");
         assert_eq!(entries[0].1, b"token=not-a-real-secret");
         assert_eq!(entries[0].2.as_deref(), Some("nested/secret.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn staged_archives_preserve_long_attachment_names_only_in_logical_paths() -> Result<()> {
+        use flate2::{Compression, write::GzEncoder};
+
+        let name = format!("outer.msg!attachments/{}.gz", "x".repeat(260));
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(b"nested content")?;
+        let compressed = encoder.finish()?;
+        let members: Vec<_> =
+            super::extract_archive_bytes(&name, &compressed, Default::default())?.collect();
+        assert_eq!(members, [(format!("{name}!content"), b"nested content".to_vec())]);
+        assert_eq!(super::archive_staged_name("mail.msg!attachments/CON.MSG"), "archive.msg");
+        assert_eq!(super::archive_staged_name("mail.msg!attachments/a.TAR.GZ"), "archive.tar.gz");
         Ok(())
     }
 

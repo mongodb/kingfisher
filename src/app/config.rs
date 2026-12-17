@@ -249,6 +249,11 @@ pub(crate) fn apply_config(
     {
         scan_args.no_ignore_if_contains = v;
     }
+    if let Some(v) = cfg.filters.no_safe_list
+        && config_wins(scan_matches, "no_safe_list")
+    {
+        scan_args.no_safe_list = v;
+    }
     scan_args.extra_ignore_comments.extend(cfg.filters.extra_ignore_comments.iter().cloned());
     scan_args.skip_aws_account.extend(cfg.filters.skip_aws_accounts.iter().cloned());
     if let Some(p) = &cfg.filters.skip_aws_account_file

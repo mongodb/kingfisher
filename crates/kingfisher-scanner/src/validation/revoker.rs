@@ -3,8 +3,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use kingfisher_rules::{Revocation, Rule};
-use liquid::{Object, model::Value};
-use liquid_core::ValueView;
+use liquid::{Object, ValueView, model::Value};
 use reqwest::Client;
 
 use super::revocation::{

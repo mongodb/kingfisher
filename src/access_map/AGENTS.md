@@ -1,44 +1,44 @@
-# AGENTS.md
+# Access-map provider guidance
 
-Guidance for working in `src/access_map/`.
+Applies to `src/access_map/`. Read [the blast-radius guide](../../docs/BLAST_RADIUS.md)
+for the public input formats, evidence model, and coverage limits.
 
-## Scope
+## Behavior
 
-- Applies to `src/access_map/` and all files under it.
-- This file overrides broader repository guidance for this subtree.
+- Keep mapping read-only. Use identity and metadata calls. Avoid probes that
+  could write data, deliver messages, or trigger workflows.
+- Preserve the credential's approved destination. Never redirect credentials to
+  another origin or expand regional/project scope without explicit selection.
+- Bound requests and pagination. Keep useful partial results when another
+  permission is denied, and record the limitation. Missing data does not prove
+  a lack of access.
+- Distinguish observed API results, policy grants, and inferred role paths.
+  Preserve finding fingerprints, avoid exporting credential-bearing URLs or
+  response bodies, and keep recoverable diagnostics at `DEBUG`.
 
-## Purpose
+## Wiring
 
-- Keep access-map providers consistent, read-only by default, and aligned with the shared result model.
-
-## Provider Layout
-
-- Prefer one provider per file.
-- Keep provider-specific HTTP/API logic inside the provider module.
-- Shared rendering belongs in `report.rs`; shared types and dispatch stay in `src/access_map.rs`.
-
-## Behavioral Rules
-
-- Access map should inspect blast radius, not modify remote state.
-- Prefer read-only enumeration and metadata lookups.
-- If a provider requires best-effort probing because APIs are limited, document that behavior clearly in code comments or docs.
-- Return partial but useful results instead of failing hard when a provider can still identify the principal or some resources.
-
-## Result Shape
-
-- Populate `AccessMapResult` consistently: identity, roles, permissions, resources, severity, recommendations, and risk notes.
-- Use provider-specific metadata only when it adds clear value and fits the shared schema.
-- Keep severity and recommendation logic understandable and comparable across providers.
-
-## Wiring Checklist
-
-- Add the provider module here.
-- Wire the provider into `src/access_map.rs`.
-- Wire the CLI enum/aliases in `src/cli/commands/access_map.rs`.
-- Update `docs/BLAST_RADIUS.md` and any relevant README/docs mentions.
-- If scan-time auto-collection should support the provider, verify the validation-to-access-map path too.
+1. Keep provider API logic in its own module. Shared types and dispatch live
+   in `src/access_map.rs`, risk and coverage in `assessment.rs`, and standalone
+   HTML rendering in `report.rs`.
+2. Populate `AccessMapResult` with identity, roles, permissions, resources,
+   severity, recommendations, risk notes, and applicable provider metadata.
+3. For standalone file input, update `AccessMapProvider`, aliases, and
+   `ACCESS_MAP_PROVIDER_NAMES` in `src/cli/commands/access_map.rs`, plus the
+   dispatch in `src/access_map.rs`. The public options are in
+   `src/cli/commands/blast_radius.rs`.
+4. For scan-time and direct rule mapping, check `AccessMapRequest`,
+   `AccessMapCollector` in `src/scanner/validation.rs`, and
+   `src/direct_access_map.rs`. Keep Betterleaks mappings in
+   `crates/kingfisher-rules/data/imported-rules-capabilities.yml`. Follow
+   [the rules guidance](../../crates/kingfisher-rules/AGENTS.md) for changes
+   to handlers, component bindings, or generated data.
+5. Update the provider guide, README, and relevant examples. Distinguish
+   standalone support from the subset of rules eligible for automatic mapping.
 
 ## Testing
 
-- Prefer focused tests around result shaping, severity classification, and graceful handling of partial permissions.
-- Avoid introducing provider implementations that require destructive credentials or side effects for normal verification.
+Use synthetic credentials and local mocks. Test denied permissions, partial
+results, scope limits, severity, redaction, and fingerprint association. Run
+the relevant provider tests and, for CLI output changes,
+`cargo test --locked -p kingfisher-bin --test cli_access_map_output`.

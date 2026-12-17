@@ -26,7 +26,7 @@
 Git history with the same Rust engine and rule catalog used by Kingfisher's CLI
 and Python SDK—directly inside your Node.js process.
 
-The prepared **stable SDK release 1.1.2** updates the bundled rule catalog.
+The prepared **stable SDK release 1.1.3** uses a smaller archive for offline Betterleaks TOML imports.
 SDK 1.1.0 introduced cryptographic authentication helpers in Liquid and
 Betterleaks expressions. The SDK includes ESM, CommonJS and TypeScript declarations.
 
@@ -235,7 +235,9 @@ try {
 }
 ```
 
-YAML and Betterleaks TOML are supported. The default minimum confidence is
+The loader accepts [Kingfisher YAML and Betterleaks TOML](https://github.com/mongodb/kingfisher/blob/main/docs/RULES.md).
+YAML IDs are unchanged and TOML IDs gain a `custom.` prefix. Use `builtins: false`
+to isolate a custom rule while testing. The default minimum confidence is
 **medium**; opt into low-confidence rules with `Rules.load({ confidence: 'low' })`.
 `betterleaks.generic-api-key` is low confidence; `generic-credential-uri` remains
 medium. `generic-password` and `generic-username` are not bundled. Confidence is
@@ -250,12 +252,12 @@ detection pipeline. Rule inspection also requires the native addon.
 | Need | API / typed subpath |
 | --- | --- |
 | Load, inspect and resolve rules | `Rules` · `/rules` |
-| Scan text, bytes, files or input streams | `Scanner`, `DetectionScanner` · `/scanner` |
-| Enumerate files; expand archives and content | `filesystem`, `expandArchives`, `expandContent` · `/inputs` |
+| Scan text, bytes, files or input streams | `Scanner`, `DetectionScanner`, `CancellationToken` · `/scanner` |
+| Supply inputs, enumerate files and expand content | `ScanInput`, `filesystem`, `expandArchives`, `expandContent` · `/inputs` |
 | Scan Git snapshots, history, diffs or staged blobs | `gitInputs`, `gitHistory` · `/git` |
 | Inspect prerequisites, validate or analyze | `Validator` · `/validation` |
 | Prepare and explicitly revoke credentials | `Revoker` · `/revocation` |
-| Findings, inputs, cancellation and typed errors | `Finding`, `ScanInput`, `CancellationToken` · `/core` |
+| Findings, entropy and typed errors | `Finding`, `shannonEntropy`, `KingfisherError`, `AbortError`, `TimeoutError` · `/core` |
 
 All APIs are also exported at the package root. Pass `timeoutMs`, an `AbortSignal`,
 or a `CancellationToken` to supported operations. Cancellation is cooperative,

@@ -10,14 +10,13 @@ use crate::{
     entropy::calculate_shannon_entropy,
     inline_ignore::{InlineIgnoreConfig, InlineIgnoreIndex},
     location::OffsetSpan,
-    origin::OriginSet,
     rule_profiling::{ConcurrentRuleProfiler, RuleTimer},
     rules::rule::{Rule, Validation},
     safe_list::{is_safe_match_reason, is_user_match},
 };
 
 use super::{
-    BlobMatch,
+    BlobMatch, MatchFilters,
     captures::SerializableCaptures,
     dedup::{compute_match_key, record_match},
 };
@@ -62,17 +61,12 @@ fn rule_matches_example_with_substring_filter(
     example: &[u8],
     respect_ignore_if_contains: bool,
 ) -> bool {
-    let mut rule = Arc::clone(&rules_db.rules()[rule_index]);
-    if rule.syntax().path.is_some() {
-        Arc::make_mut(&mut rule).syntax.path = None;
-    }
     let blob = Blob::from_bytes(example.to_vec());
-    let origin = OriginSet::from(crate::origin::Origin::from_file("rule-example".into()));
     let mut matches = Vec::new();
     filter_match(
         rules_db,
         &blob,
-        rule,
+        &rules_db.rules()[rule_index],
         &rules_db.anchored_regexes()[rule_index],
         0,
         example.len(),
@@ -81,15 +75,14 @@ fn rule_matches_example_with_substring_filter(
         &mut FxHashMap::default(),
         rule_index,
         &mut FxHashSet::default(),
-        &origin,
+        &mut None,
         None,
         false,
         false,
         "",
         None,
         None,
-        respect_ignore_if_contains,
-        &InlineIgnoreConfig::disabled(),
+        &MatchFilters::new(InlineIgnoreConfig::disabled(), respect_ignore_if_contains),
         &std::sync::OnceLock::new(),
         false,
         None,
@@ -108,12 +101,13 @@ fn check_entropy_and_safelist(
     entropy_bytes: &[u8],
     full_bytes: &[u8],
     min_entropy: f32,
+    use_builtin_safe_list: bool,
 ) -> Option<f32> {
     let calculated_entropy = calculate_shannon_entropy(entropy_bytes);
     if calculated_entropy <= min_entropy {
         debug!("Skipping match: entropy {} <= min_entropy {}", calculated_entropy, min_entropy);
         None
-    } else if let Some(reason) = is_safe_match_reason(entropy_bytes) {
+    } else if use_builtin_safe_list && let Some(reason) = is_safe_match_reason(entropy_bytes) {
         debug!("Skipping match: safe-list match - {reason}");
         None
     } else if is_user_match(entropy_bytes, full_bytes) {
@@ -250,11 +244,13 @@ pub(super) fn source_attributes(
     attributes
 }
 
+/// Callers check the source path before confirmation. Examples intentionally skip that gate.
+/// Cache only the fallback search, scoped to this rule and the complete raw or decoded buffer.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn filter_match<'b>(
+pub(super) fn filter_match<'b>(
     rules_db: &RulesDatabase,
     blob: &'b Blob,
-    rule: Arc<Rule>,
+    rule: &Arc<Rule>,
     re: &Regex,
     start: usize,
     end: usize,
@@ -263,22 +259,20 @@ pub(crate) fn filter_match<'b>(
     previous_matches: &mut FxHashMap<usize, MatchSpans>,
     rule_id: usize,
     seen_matches: &mut FxHashSet<u64>,
-    _origin: &OriginSet,
+    source_keyword_match: &mut Option<bool>,
     ts_match: Option<&[u8]>,
     is_base64: bool,
     _redact: bool,
     filename: &str,
     source_attributes: Option<&BTreeMap<String, String>>,
     profiler: Option<&Arc<ConcurrentRuleProfiler>>,
-    respect_ignore_if_contains: bool,
-    inline_ignore_config: &InlineIgnoreConfig,
+    filters: &MatchFilters,
     inline_ignore_index: &std::sync::OnceLock<InlineIgnoreIndex>,
     bounded_confirmation: bool,
     candidate_index: Option<&kingfisher_scanner::primitives::CandidateMatchIndex>,
     filter_line_cache: &mut BetterleaksFilterLineCache,
 ) -> bool {
     if rule.syntax().betterleaks_path_only
-        || !rule.matches_path(filename)
         || (!rule.is_runtime_dependency_helper()
             && !rule.confidence().is_at_least(&rule.runtime_minimum_confidence()))
     {
@@ -341,27 +335,33 @@ pub(crate) fn filter_match<'b>(
         let min_entropy = rule.min_entropy();
         let entropy_bytes = matching_input_for_entropy.as_bytes();
         let full_bytes = full_capture.as_bytes();
+        // A capture can end inside a UTF-8 character. Its lossy keyword match may
+        // succeed even when the whole buffer fails, so always retain the local check.
         if !rule.matches_keywords(full_bytes)
-            && !rule.matches_keywords(ts_match.unwrap_or(blob_bytes))
+            && !*source_keyword_match
+                .get_or_insert_with(|| rule.matches_keywords(ts_match.unwrap_or(blob_bytes)))
         {
             continue;
         }
 
         // Check entropy and safe-listing
-        let calculated_entropy =
-            match check_entropy_and_safelist(entropy_bytes, full_bytes, min_entropy) {
-                Some(e) => e,
-                None => continue,
-            };
+        let Some(calculated_entropy) = check_entropy_and_safelist(
+            entropy_bytes,
+            full_bytes,
+            min_entropy,
+            filters.use_builtin_safe_list,
+        ) else {
+            continue;
+        };
 
         // Check pattern requirements
         if !check_pattern_requirements(
-            &rule,
+            rule,
             re,
             &captures,
             full_bytes,
             entropy_bytes,
-            respect_ignore_if_contains,
+            filters.respect_ignore_if_contains,
         ) {
             continue;
         }
@@ -454,7 +454,7 @@ pub(crate) fn filter_match<'b>(
         );
 
         // Check inline ignore directives
-        if inline_ignore_config.should_ignore_cached(
+        if filters.inline_ignores.should_ignore_cached(
             blob_bytes,
             &matching_input_offset_span,
             inline_ignore_index,
@@ -464,7 +464,7 @@ pub(crate) fn filter_match<'b>(
         }
 
         // Check URI validation (MongoDB, Postgres, MySQL, and dynamic credential URIs)
-        if !check_uri_validation(&rule, re, &captures, matching_input.as_bytes()) {
+        if !check_uri_validation(rule, re, &captures, matching_input.as_bytes()) {
             continue;
         }
 
@@ -493,7 +493,7 @@ pub(crate) fn filter_match<'b>(
         );
 
         matches.push(BlobMatch {
-            rule: Arc::clone(&rule),
+            rule: Arc::clone(rule),
             blob_id: blob.id_ref(),
             matching_input: only_matching_input,
             matching_input_offset_span,
@@ -519,6 +519,9 @@ pub(crate) fn filter_match<'b>(
     }
     confirmed
 }
+
+#[cfg(test)]
+mod keyword_fallback_contract_tests;
 
 #[cfg(test)]
 mod tests {

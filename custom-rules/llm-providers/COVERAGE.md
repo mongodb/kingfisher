@@ -34,16 +34,17 @@ for the catalog additions.
 
 | Catalog | Named providers with detector evidence | Evidence for validation |
 | --- | ---: | --- |
-| Betterleaks v2.0.0-rc.17, also Kingfisher's pin | 18 | Explicit `validate` fields. Greptile, Deepgram, AssemblyAI, PlanetScale OAuth and Linear client secret have upstream detection and lack validation for the exact targeted credentials. |
-| Betterleaks v1.10.1, latest stable | 14 | Rule-level validation metadata. Daytona is the only named provider added between this stable release and the pinned candidate. |
+| Betterleaks v2.0.3, also Kingfisher's pin | 18 | Explicit `validate` fields. Greptile, PlanetScale OAuth and Linear client secret have upstream detection and lack validation for the exact targeted credentials; Deepgram and AssemblyAI gained upstream validation in v2.0.3. |
+| Betterleaks v1.10.1, latest stable | 14 | Rule-level validation metadata. Daytona is the only named provider added between this stable release and the pinned release before rc.17. |
 | Titus public Git tree | 15 | Separate validator filenames or fixtures for eight named providers, including Exa, Cerebras, DeepSeek and Alchemy. These paths cannot establish the exact credential family or behavior. |
 | GitHub public supported provider patterns | 7 | The public flag indicates validity checks for the DeepSeek key and Sentry personal token. PlanetScale OAuth is listed without validity checks. Linear's listed OAuth access token is a different credential from its client secret. |
 
-- Betterleaks compared at v2.0.0-rc.17 `768c4b6a5c6fd9a85bff89435fa4750dd2d814fa` and
+- Betterleaks compared at v2.0.3 `bc75d2b1c15aa90276023ec7fd4c61ef5853af76` and
   v1.10.1 `39d5bdcf34db54e944facac5cf6e8b03db5e2b99`. The prepared Kingfisher catalog
   supplies detector IDs for all eighteen scoped Betterleaks families, with current local
-  operational overlays assessed separately. rc.17 adds Composio, E2B, and Firecrawl for
-  the scoped providers. [Betterleaks releases](https://github.com/betterleaks/betterleaks/releases), [pinned catalog](https://github.com/betterleaks/betterleaks/blob/768c4b6a5c6fd9a85bff89435fa4750dd2d814fa/config/betterleaks.toml).
+  operational overlays assessed separately. rc.17 added Composio, E2B, and Firecrawl for
+  the scoped providers, and v2.0.3 added upstream validation for AssemblyAI and Deepgram
+  (including Deepgram identity and scope analysis). [Betterleaks releases](https://github.com/betterleaks/betterleaks/releases), [pinned catalog](https://github.com/betterleaks/betterleaks/blob/bc75d2b1c15aa90276023ec7fd4c61ef5853af76/config/betterleaks.toml).
 - Titus was compared at `2e90f245f5c0fad57462d496107d3202ed52a9c2` using names and public
   path metadata. Provider-level overlap includes Baseten, Vast.ai, Firecrawl, and Exa.
   A name match leaves credential format, authorship, and operational parity
@@ -105,8 +106,8 @@ python3 custom-rules/llm-providers/coverage_audit.py --catalog Comparator=public
 
 - The bundled first-party provider rule set ships **78 built-in rules** across **38 provider files**
   (**63 visible detectors**, **15 hidden components**, **46 live validators**, and **3 direct
-  revocations**). The prepared bundle also retains nine updated validator bindings on existing
-  Betterleaks detector IDs.
+  revocations**). The prepared bundle also retains seven updated validator bindings on existing
+  Betterleaks detector IDs (AssemblyAI and Deepgram retired to upstream Betterleaks v2.0.3).
 - The first-party provider pack adds focused detection for providers with corroborated first-party
   formats. Existing bundled Daytona, Cerebras, DeepSeek, MiniMax, Moonshot (Kimi), Mem0,
   Neon, and Temporal Cloud API keys stay on their source detector IDs. Existing Fireworks,
@@ -124,7 +125,8 @@ python3 custom-rules/llm-providers/coverage_audit.py --catalog Comparator=public
   Temporal mTLS private keys are covered by the generic private-key detector. The audit found no
   Temporal-specific certificate and key pairing path for live validation.
 - The prepared bundle now checks provider-specific authentication results for Daytona, the
-  three Sentry families, ElevenLabs, Deepgram, AssemblyAI, Greptile, and PlanetScale OAuth.
+  three Sentry families, ElevenLabs, Greptile, and PlanetScale OAuth via capability overlays,
+  while AssemblyAI and Deepgram use Betterleaks v2.0.3's upstream validators.
   Greptile requires explicit `GREPTILE_API_BASE_URL=https://api.greptile.com` to distinguish
   cloud from self-hosted credentials. Linear's bundled client-secret detector continues to
   report matching credentials. The vendor's documented exchange needs a client identity
@@ -153,7 +155,8 @@ python3 custom-rules/llm-providers/coverage_audit.py --catalog Comparator=public
 
 ## Validation of existing Betterleaks detectors
 
-The pinned catalog already detects all seven credential families. The changes below keep its
+The pinned catalog already detects all five remaining credential families below (AssemblyAI and
+Deepgram moved to upstream Betterleaks v2.0.3 validation). The changes below keep its
 patterns, IDs, filters, and confidence settings. The independent sources establish request and
 response contracts. The [overlay provenance](../../crates/kingfisher-rules/data/imported-rules-capabilities.md#provider-validation-provenance)
 links to the exact vendor code and source licenses. The bindings can be retired once a pinned
@@ -163,8 +166,6 @@ Betterleaks release provides equivalent request routing and outcome classificati
 | --- | --- |
 | Sentry (`sentry-access-token`, `sentry-org-token`, `sentry-user-token`) | Keep the current `GET /api/0/`, scoped authentication evidence, identity analysis, and explicitly supplied `SENTRY_BASE_URL` behavior. Require API version `0` plus string scopes on HTTP 200. An anonymous request returned a public HTTP 200 with `auth: null`. A synthetic legacy or personal token returned HTTP 401 `Invalid token` and a synthetic organization token returned HTTP 401 `Invalid org token`. Only vendor-defined authentication failures are inactive. Generic HTTP 401, permissions, and other unexpected replies are inconclusive. The US and DE regional cloud hosts both returned HTTP 404 for this control endpoint, so the normal destination remains the global Sentry API. [Current credentials](https://docs.sentry.io/api/users/retrieve-the-current-credentials/), [CLI request](https://github.com/getsentry/sentry-cli/blob/5e91aca685e6f680e13aa4b311007c1d94f51cef/src/api.rs#L563-L567), [CLI response](https://github.com/getsentry/sentry-cli/blob/5e91aca685e6f680e13aa4b311007c1d94f51cef/src/api.rs#L2295-L2313), [BSD-3-Clause](https://github.com/getsentry/sentry-cli/blob/5e91aca685e6f680e13aa4b311007c1d94f51cef/LICENSE). |
 | ElevenLabs (`elevenlabs-api-key`) | Preserve `GET /v1/user`, `xi-api-key` and the existing user/workspace identity analysis. The pinned program recognized only HTTP 401 `invalid_api_key`, but the live endpoint returned HTTP 400 with `detail.code` and `detail.status` both `invalid_api_key` for a well-shaped synthetic key. Accept those exact signals on either 400 or 401. The anonymous HTTP 401 `needs_authorization`, permission errors, and IP restrictions remain inconclusive. [Get user](https://elevenlabs.io/docs/api-reference/user/get), [provider authentication errors](https://elevenlabs.io/docs/help-center/technical/api-error-code-400-or-401), [API key restrictions](https://elevenlabs.io/docs/api-reference/authentication). |
-| AssemblyAI (`assemblyai-api-key`) | Sends the key in `Authorization` to `GET https://api.assemblyai.com/v2/transcript?limit=1`. HTTP 200 requires a transcript array and page result count. The explicit missing-or-invalid-token 401 and disabled-or-deleted-key 409 mean inactive. Other 409 responses remain inconclusive. The US endpoint returns at most one metadata entry. Delete the exact key in the dashboard. [List transcripts](https://www.assemblyai.com/docs/pre-recorded-audio/api-reference/transcripts/list), [deleted-key error](https://www.assemblyai.com/changelog#deleted-api-key-error-fix), [key management](https://www.assemblyai.com/docs/account-management#api-keys). |
-| Deepgram (`deepgram-api-key`) | `GET https://api.deepgram.com/v1/projects` with `Authorization: Token …` and require HTTP 200 and the project list shape. Live anonymous and synthetic-key probes returned HTTP 401 with `category: UNAUTHORIZED` and `message: Authentication failed.`. `GET /v1/models` returned HTTP 200 even with no key, so it cannot establish authentication. Project permission failures remain inconclusive. The first-party Deepgram cloud destination is fixed. [List projects](https://developers.deepgram.com/reference/manage/projects/list), [self-hosted licensing keys](https://developers.deepgram.com/docs/self-hosted-self-service-tutorial). |
 | Greptile (`greptile-api-key`) | `GET https://api.greptile.com/v1/me` with a bearer key, from the official CLI's key validation flow. Accept HTTP 200 only with subject, email, and memberships matching the CLI schema. A live synthetic key returned HTTP 401 `Invalid API key`. The anonymous request returned a JSON-RPC error and the legacy `GET /v2/repositories` returned HTTP 404. As the same credential type is used for self-hosted deployments, explicit `--var GREPTILE_API_BASE_URL=https://api.greptile.com` selects cloud validation. By default scans retain the detection without an outbound request. Workspace or account data is not included in output. [Greptile CLI auth and whoami](https://www.greptile.com/docs/code-review/greptile-cli#sign-in), [vendor CLI 3.8.0 source revision](https://github.com/greptileai/cli/tree/7ecf571512567faf3cf496775ee131468a45c03a), [published source artifact (MIT)](https://registry.npmjs.org/greptile/-/greptile-3.8.0.tgz) (`package/dist/greptile.js`, npm integrity `sha512-niUbKwmBFzxdrBevOqf/0g+Tgg3DFwy38DnjranVCCv01bTKTIuSopeO5L8bpl0ycNegIa7lZsQYBHMFBGYFBg==`). |
 | PlanetScale (`planetscale-oauth-token`) | Use the bearer OAuth token at `GET https://api.planetscale.com/v1/user`. The spec requires `read_user` scope and documents string `id` and `display_name`. A synthetic OAuth token returned HTTP 401 `invalid_token` and `state: unauthorized`. The anonymous response had a different shape. Insufficient scopes remain inconclusive. [API authentication](https://planetscale.com/docs/api/reference/getting-started-with-planetscale-api), [official OpenAPI spec](https://api.planetscale.com/v1/openapi-spec). |
 | Linear (`linear-client-secret`) | Keep detection. The documented OAuth exchanges require the corresponding client ID and a grant, and successful client-credentials exchange issues a 30-day workspace access token. The client secret is not a GraphQL API key. There is no documented read-only secret verification in the reviewed developer API. [Linear OAuth documentation](https://linear.app/developers/oauth-2-0-authentication#client-credentials-tokens). |

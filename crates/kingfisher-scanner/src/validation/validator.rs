@@ -10,8 +10,7 @@ use std::{
 use anyhow::{Result, ensure};
 use futures::{StreamExt, stream};
 use kingfisher_rules::Validation;
-use liquid::{Object, model::Value};
-use liquid_core::ValueView;
+use liquid::{Object, ValueView, model::Value};
 use reqwest::Client;
 use tokio::sync::Semaphore;
 

@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use super::*;
 use crate::blob::BlobIdMap;
 use crate::matcher::{Matcher, ScanResult};
-use crate::origin::Origin;
+use crate::origin::{Origin, OriginSet};
 use crate::rules::rule::RuleSyntax;
 use crate::scanner_pool::ScannerPool;
 
@@ -67,12 +67,11 @@ fn filtered(
     bounded: bool,
 ) -> (bool, Vec<Finding>) {
     let blob = Blob::from_bytes(input.to_vec());
-    let origin = OriginSet::from(Origin::from_file(PathBuf::from("keyword-fixture.txt")));
     let mut matches = Vec::new();
     let confirmed = filter_match(
         database,
         &blob,
-        Arc::clone(&database.rules()[0]),
+        &database.rules()[0],
         &database.anchored_regexes()[0],
         start,
         end,
@@ -81,15 +80,14 @@ fn filtered(
         &mut FxHashMap::default(),
         0,
         &mut FxHashSet::default(),
-        &origin,
+        &mut None,
         None,
         false,
         false,
         "keyword-fixture.txt",
         None,
         None,
-        true,
-        &InlineIgnoreConfig::disabled(),
+        &MatchFilters::new(InlineIgnoreConfig::disabled(), true),
         &std::sync::OnceLock::new(),
         bounded,
         None,
@@ -99,8 +97,17 @@ fn filtered(
 }
 
 fn scanned(database: &RulesDatabase, input: &[u8], no_base64: bool) -> Vec<Finding> {
+    scanned_path(database, input, no_base64, "keyword-fixture.txt")
+}
+
+fn scanned_path(
+    database: &RulesDatabase,
+    input: &[u8],
+    no_base64: bool,
+    path: &str,
+) -> Vec<Finding> {
     let blob = Blob::from_bytes(input.to_vec());
-    let origin = OriginSet::from(Origin::from_file(PathBuf::from("keyword-fixture.txt")));
+    let origin = OriginSet::from(Origin::from_file(PathBuf::from(path)));
     let seen = BlobIdMap::new();
     let pool = Arc::new(ScannerPool::new(Arc::new(database.vectorscan_db().clone())));
     let mut matcher =
@@ -183,6 +190,48 @@ fn whole_buffer_keyword_decisions_do_not_leak_between_same_length_calls() {
         assert!(confirmed);
         assert_eq!(findings.len(), expected);
     }
+}
+
+#[test]
+fn reused_matcher_keeps_keyword_decisions_local_to_each_rule_and_blob() {
+    let rules = [("acme.first", KEYWORD), ("acme.second", "ALTERNATE2")].map(|(id, keyword)| {
+        let mut syntax = RuleSyntax::new(id, id, PATTERN);
+        syntax.keywords.push(keyword.to_owned());
+        Rule::new(syntax)
+    });
+    let database = RulesDatabase::from_rules(rules.into()).unwrap();
+    let seen = BlobIdMap::new();
+    let pool = Arc::new(ScannerPool::new(Arc::new(database.vectorscan_db().clone())));
+    let mut matcher =
+        Matcher::new(&database, pool, &seen, None, false, None, &[], false, true).unwrap();
+    let origin = OriginSet::from(Origin::from_file(PathBuf::from("keyword-fixture.txt")));
+    for (keyword, expected) in [(KEYWORD, "acme.first"), ("ALTERNATE2", "acme.second")] {
+        let input = format!("{FIRST} {SECOND} {} {keyword}", "padding ".repeat(1024));
+        let blob = Blob::from_bytes(input.into_bytes());
+        let ScanResult::New(findings) =
+            matcher.scan_blob(&blob, &origin, None, false, true, true).unwrap()
+        else {
+            panic!("deduplication is disabled");
+        };
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|finding| finding.rule.id() == expected));
+    }
+}
+
+#[test]
+fn decoded_candidates_obey_path_restrictions_while_examples_skip_them() {
+    let mut syntax = RuleSyntax::new("acme.path", "Path keyword", PATTERN);
+    syntax.keywords.push(KEYWORD.to_owned());
+    syntax.path = Some(r"\.env$".to_owned());
+    syntax.betterleaks_secret_group = Some(1);
+    let database = RulesDatabase::from_rules(vec![Rule::new(syntax)]).unwrap();
+    let decoded = format!("{FIRST} {SECOND} decoded context {KEYWORD}");
+    assert!(rule_matches_example(&database, 0, decoded.as_bytes()));
+    let input = format!("prefix {} suffix", STANDARD.encode(decoded));
+    assert!(scanned(&database, input.as_bytes(), false).is_empty());
+    let matches = scanned_path(&database, input.as_bytes(), false, "keyword-fixture.env");
+    assert_tokens(&matches, &[FIRST, SECOND]);
+    assert!(matches.iter().all(|finding| finding.is_base64));
 }
 
 #[test]

@@ -1,36 +1,38 @@
 # Secret Revocation
 
-Finding an active credential is not containment. Deleting it from the current branch does not
-invalidate copies in Git history, logs, forks, caches, or an attacker's hands.
+Removing a secret from a file leaves copies in history, logs, forks, and
+caches. To disable the credential, use an authorized provider action. Review
+the exact target and dependent workloads first. Some actions require a separate
+management credential or key ID. Others only report a leak for the provider
+to process.
 
-Kingfisher lets defenders revoke supported leaked credentials directly from the CLI. For
-self-revocable credentials and other provider flows that can safely identify the exact key, this
-removes a common incident-response dependency: locating the employee who created or leaked the
-credential. The responder can contain the risk even when ownership is unclear, the credential
-predates the current team, or the original owner has left the company.
+Kingfisher ships **47 direct revocation bindings** across **609 built-in rules**.
+The [capability overlay](../crates/kingfisher-rules/data/imported-rules-capabilities.yml)
+maps imported detector IDs to reviewed actions. These take precedence over
+imported `revoke` expressions. The [bundled provider rules](../custom-rules/llm-providers/)
+define three actions directly, for Amp legacy access tokens, Convex CLI access
+tokens, and Turso platform API tokens. The [built-in catalog](../docs-site/docs/rules/builtin-rules.md)
+lists support by exact rule ID.
 
-Revocation is provider- and credential-specific, not a universal promise. Some APIs require extra
-captured values or permissions, and some credential formats cannot safely identify the exact key to
-disable. Kingfisher exposes a revoke action only when it has a bounded provider workflow. Always
-review the target and operational impact before running it; revocation can interrupt workloads that
-still depend on the credential.
+An action may cover only some formats matched by a rule. Scanning and validation
+never trigger revocation. See [custom rules](#custom-rules) to define your own
+action.
 
-Kingfisher supports direct revocation for selected built-in detectors and custom rules in
-the Kingfisher YAML or Betterleaks TOML formats. The built-in catalog ships **47 direct revocation
-bindings** across **607 built-in rules** (44 on imported rules plus 3 on bundled first-party
-provider rules). A binding does not imply support for every credential format matched by that detector.
+**Check the selector before revoking.** `--rule` can match both an ID and
+related IDs that extend it with a dot or hyphen. A primary-only command can
+attempt multiple matching actions. AWS and `--fallbacks` reject ambiguous
+selectors. Check that the selector identifies just the intended action. For
+example, the following offline command lists three GitLab PAT rules.
 
-Reviewed operational actions live in the
-[capability overlay](../crates/kingfisher-rules/data/imported-rules-capabilities.yml), the authoritative
-exact-ID list. It contains no candidate detector regexes; entries join the pinned catalog by upstream
-ID during bundle generation. Overlay actions take precedence over imported `revoke` expressions.
-Custom Betterleaks TOML `revoke` expressions are also supported; see [custom rules](#custom-rules).
+```sh
+kingfisher rules list --rule betterleaks.gitlab-pat --format json --no-update-check
+```
 
 ## Provider coverage and limits
 
 The [provider contracts](../crates/kingfisher-rules/data/revocation-sources.md#inputs-and-limits) detail
 required inputs and response checks, with [first-party API and pinned SDK sources](../crates/kingfisher-rules/data/revocation-sources.md#first-party-provenance).
-Coverage is credential-specific:
+The table highlights provider-specific requirements.
 
 | Provider | Supported action and inputs | Limits / confirmation |
 | --- | --- | --- |
@@ -46,10 +48,10 @@ Coverage is credential-specific:
 | GCP | API key: separate `GCP_ACCESS_TOKEN`, exact full-key lookup, delete returned resource, at most one operation GET. Service-account key: existing detected-JSON-key IAM deletion. | API-key deletion needs lookup/delete IAM permissions and cloud-platform scope; requires completed, error-free operation for the exact key resource. Pending/error/unrecognized operations are unknown: inspect before retrying. Soft deletion is recoverable for 30 days. Service-account-key deletion does not delete the account or invalidate already issued short-lived credentials. |
 | Anthropic | Ordinary API key: separate `ANTHROPIC_ADMIN_KEY`, `ANTHROPIC_API_KEY_ID`, `ANTHROPIC_API_KEY_VALUE`; set inactive. | Requires 200, `type: api_key`, exact ID, `status: inactive`. No documented raw-key-to-ID lookup. Admin-key revocation is unsupported and requires manual owner action. |
 | OpenAI | Project / service-account-owned key: separate `OPENAI_ADMIN_KEY`, `OPENAI_PROJECT_ID`, `OPENAI_API_KEY_ID`, `OPENAI_API_KEY_VALUE`. Admin key (`sk-admin-`): same inputs except project ID; separate admin-key endpoint. | Deletes only the attested key, never the service account. Requires 200, exact ID, boolean `deleted: true`, and the project/admin deletion object type. Legacy organization keys without a known project mapping need owner intervention. |
+| PostHog | The imported expression reports a personal API key to the US endpoint. It tries the EU endpoint only after a definitive no-match response from the US endpoint. | Requires HTTP 200, `found: true` and `type: personal_api_key`. An unconfirmed response yields `unknown`. |
 
-Other existing actions include AWS access keys, GitLab PAT formats, Buildkite, Cloudflare, crates.io,
-DigitalOcean, Doppler, Heroku, npm, and Twitch credentials. Consult the overlay for exact detector IDs;
-Kingfisher must never guess which credential to disable.
+Other actions include AWS access keys, GitLab PAT formats, Buildkite, Cloudflare,
+crates.io, DigitalOcean, Doppler, Heroku, npm, and Twitch credentials.
 
 ### Owner-ID attestation and runtime variables
 
@@ -60,31 +62,31 @@ attestation, not a provider-verified lookup: obtain the full-secret-to-key-ID as
 creation records. Never infer it from names, masked prefixes/suffixes, timestamps, list order, or a
 neighboring user/service-account ID. Missing inputs or malformed IDs fail closed before mutation.
 
-Expression `env.get` reads supplied runtime variables, not the process environment. **Exporting a
-variable alone is insufficient:** pass each input explicitly with `--var NAME=value`, or through the
-SDK variables map. For example:
+Expression `env.get` reads the runtime variables you supply. Pass each input
+explicitly with `--var NAME=value` or through the SDK variables map. An
+exported environment variable alone has no effect.
+
+Use `-` to read the target secret from standard input in a protected terminal.
+This avoids putting that secret in command arguments. Values supplied through
+`--var` can still be visible in the process list. The following commands are
+independent examples. Each submits a real action.
 
 ```bash
 kingfisher revoke --rule gcp-api-key \
   --var "GCP_ACCESS_TOKEN=$GCP_ACCESS_TOKEN" \
-  "$LEAKED_GCP_API_KEY"
+  -
 ```
-
-The existing GitHub/Hugging Face 202-only primary matchers and success flags are preserved; they mean
-report acceptance, not verified completion. The new GitHub App action deliberately reports 202 as
-`revocation_status: unknown`. All new mutation flows make one attempt: transport failures or
-unconfirmed results must not trigger automatic retries or alternate mutation endpoints. GCP's one
-read-only operation check is bounded, not a polling loop. Scanning and validation never revoke.
-
-Examples:
 
 ```bash
-kingfisher revoke --rule github-pat "ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-
-kingfisher revoke --rule aws-access-token \
-  --var AKID=AKIAIOSFODNN7EXAMPLE \
-  "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+kingfisher revoke --rule github-pat -
 ```
+
+```bash
+kingfisher revoke --rule aws-access-token --var AKID=AKIAIOSFODNN7EXAMPLE -
+```
+
+A GitHub or Hugging Face 202 response confirms report acceptance only. Check
+the provider's state before retrying an unconfirmed action.
 
 ### AWS access keys
 
@@ -104,7 +106,7 @@ kingfisher revoke --rule aws-access-token \
   --aws-profile incident-response \
   --aws-user-name srv-example \
   --aws-action deactivate \
-  "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+  -
 ```
 
 Use `--aws-use-default-credentials` instead of `--aws-profile` to opt in to the AWS SDK default
@@ -114,9 +116,11 @@ ambient AWS credentials implicitly. `--aws-action deactivate` is the default and
 
 The responder configuration's resolved region is preserved. Use `--aws-region` to select a different
 region explicitly; this is required for self-revocation in AWS GovCloud or China partitions. The
-CLI timeout applies to each AWS request, while `--retries` applies only to HTTP 429 responses on
-read-only lookup steps in configurable HTTP revocation. Custom HTTP mutations are never retried;
-a 429 after submission is an unknown outcome because the mutation may already have been applied.
+CLI timeout applies to each AWS request. In configurable HTTP revocation,
+`--retries` applies to read-only lookups that return HTTP 429 and to the
+validation phase with `--fallbacks`. Custom HTTP mutations are never retried.
+A 429 after submission leaves the outcome unknown because the provider may
+already have applied the mutation.
 HTTP failure messages expose safe error categories without rendered URLs or credentials.
 STS identity lookups have bounded read retries. IAM mutations retry only definitive
 throttling responses, with at most three attempts; ambiguous failures are not retried.
@@ -134,13 +138,13 @@ those sessions can remain usable until they expire or are revoked separately.
 Kingfisher YAML custom rules may define these `revocation:` types:
 
 - `Http` for a single provider API request
-- `HttpMultiStep` for lookup-then-delete workflows (up to two steps)
+- `HttpMultiStep` for [lookup-then-revoke workflows](MULTI_STEP_REVOCATION.md) (up to two steps)
 - `AWS` for IAM access-key revocation
 - `GCP` for service-account key revocation
 - `Betterleaks` for an explicit expression program (`content.expression`)
 
 Custom Betterleaks TOML rules support `revoke` expressions and load through the same `--rules-path`
-option; their IDs receive the `custom.` namespace. See [expression programs](RULES.md#betterleaks-v2-programs).
+option. Their IDs receive the `custom.` namespace. See [expression programs](RULES.md#betterleaks-v2-programs).
 Revocation runs only through the explicit revoke command/API, never during scanning or validation.
 Existing Kingfisher YAML and Betterleaks TOML rules continue to work without edits; legacy primary
 validation and revocation defaults are unchanged.
@@ -158,7 +162,7 @@ Invoke a Kingfisher YAML custom revocation rule with:
 kingfisher revoke \
   --rules-path ./custom-rules.yml \
   --rule custom.provider.token \
-  "secret"
+  -
 ```
 
 See [USAGE.md](USAGE.md#direct-secret-revocation-with-kingfisher-revoke) for the command and

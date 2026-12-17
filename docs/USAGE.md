@@ -1,11 +1,25 @@
 # Usage Guide
 
-This guide covers all scan targets and usage patterns for Kingfisher.
+Start with a local scan of the working tree. These flags disable live validation
+and update checks, redact captured values and format results for an agent.
+
+```bash
+kingfisher scan . --git-history none --no-validate --no-update-check --redact --format toon
+```
+
+By default, Kingfisher includes Git history and validates supported credentials.
+Use live validation only for accounts you are authorized to check. To test a
+new detector in isolation, see [Custom Rules](RULES.md).
 
 ## Table of Contents
 
 - [Basic Examples](#basic-examples)
   - [Preview a scan](#preview-a-scan)
+  - [Filter by validation outcome](#display-only-secrets-confirmed-active-by-third-party-apis)
+  - [Compare reports](#compare-reports)
+  - [Validate a known credential](#direct-secret-validation-with-kingfisher-validate)
+  - [Revoke a known credential](#direct-secret-revocation-with-kingfisher-revoke)
+  - [Scan changes in CI](#scan-changes-in-ci-pipelines)
 - [Scanning Platform-Specific Targets](#scanning-platform-specific-targets)
   - [AWS S3](#aws-s3)
   - [Google Cloud Storage](#google-cloud-storage)
@@ -21,7 +35,9 @@ This guide covers all scan targets and usage patterns for Kingfisher.
   - [Confluence](#confluence)
   - [Slack](#slack)
   - [Microsoft Teams](#microsoft-teams)
+  - [Postman](#postman)
 - [TLS Certificate Validation](#tls-certificate-validation)
+- [SSRF Protection](#ssrf-protection)
 - [Understanding the Scan Summary](#understanding-the-scan-summary)
 - [Environment Variables](#environment-variables)
 - [Exit Codes](#exit-codes)
@@ -44,7 +60,7 @@ CLI options and project config.
 
 ```bash
 kingfisher scan ./repo --config ./kingfisher.yaml --preview
-kingfisher scan github --org example-org --preview
+kingfisher scan github --organization example-org --preview
 ```
 
 The preview lists the requested local paths or remote scopes, including applicable Git history
@@ -76,21 +92,17 @@ emit the live progress line.
 
 ### Scan with secret validation
 
+The target can be a file, directory or Git repository. Add `--git-history none`
+to limit a local checkout to its working tree.
+
 ```bash
 kingfisher scan /path/to/code
-## NOTE: This path can refer to:
-# 1. a local git repo
-# 2. a directory with many git repos
-# 3. or just a folder with files and subdirectories
-
-## To explicitly prevent scanning git commit history add:
-#   `--git-history=none`
 ```
 
 ### Scan a directory containing multiple Git repositories
 
 ```bash
-kingfisher scan /projects/mono‑repo‑dir
+kingfisher scan /projects/repositories
 ```
 
 ### Scan a Git repository without validation
@@ -98,6 +110,9 @@ kingfisher scan /projects/mono‑repo‑dir
 ```bash
 kingfisher scan ~/src/myrepo --no-validate
 ```
+
+To [review likely placeholders](ADVANCED.md#review-likely-placeholders) as well,
+add `--no-safe-list`. Your `--skip-word` and `--skip-regex` filters still apply.
 
 ### Scan a remote repository over HTTPS or SSH
 
@@ -118,28 +133,19 @@ SSH keys. Neither transport requires a local Git executable.
 kingfisher scan /path/to/repo --only-valid
 ```
 
-`--only-valid` is a compatibility alias for `--validation-filter active`. To retain active
-credentials and high-confidence secrets marked assumed valid, use:
+`--only-valid` is an alias for `--validation-filter active`. Use only one
+of these flags per scan. The `actionable` filter also includes assumed-valid
+and locally derived findings.
 
 ```bash
 kingfisher scan /path/to/repo --validation-filter actionable
 ```
-
-The available filters are:
 
 | Filter | Included outcomes |
 |---|---|
 | `all` | Every finding (default) |
 | `active` | `verified_active` only |
 | `actionable` | `verified_active`, `assumed`, and `locally_derived` |
-
-`--only-valid` is a compatibility alias for `--validation-filter active`. The two options are
-mutually exclusive; select `actionable` when both active and assumed-valid findings are required.
-Use `all` to retain inconclusive, skipped, inactive, and not-attempted findings.
-
-Each JSON, JSONL, BSON, TOON, and SARIF finding exposes a machine-readable validation outcome.
-Human-readable reports distinguish verified-active credentials, high-confidence static secrets,
-inactive credentials, inconclusive validation, skipped validation, and findings not live-validated.
 
 In JSON and JSONL, use `finding.validation.outcome` for automation instead of parsing the display
 label or inferring state from an HTTP response:
@@ -157,14 +163,20 @@ label or inferring state from an HTTP response:
 ```
 
 TOON emits the same value as `validation_outcome`; SARIF stores it in each result location's
-`properties.validation_outcome`. The stable values are the six outcomes listed under
-[Finding Validation Statuses](#finding-validation-statuses).
+`properties.validation_outcome`. See [Finding Validation Statuses](#finding-validation-statuses)
+for all outcome values.
 
 ### Output JSON and capture to a file
 
 ```bash
-kingfisher scan . --format json | tee kingfisher.json
+kingfisher scan ./repo --format json --output kingfisher.json --redact
 ```
+
+JSON, SARIF, HTML and TOON each produce one complete document on stdout, including
+parallel multi-repository scans. Read the JSON summary at `metadata.summary`. Use
+`--format jsonl` for streaming records. With structured formats, `--rule-stats`
+writes its diagnostics to stderr. When `--output` saves a report to disk, the CLI
+can still print a separate summary to stdout unless you pass `--quiet`.
 
 Remote repository scans include the provider-issued ID as
 `finding.git_metadata.repository_id` when available, alongside `repository_url`.
@@ -194,16 +206,18 @@ URL for self-hosted targets. Hugging Face explicit resource selectors also use a
 best-effort lookup when discovery did not supply `_id`.
 
 If metadata is unavailable, the field is omitted and scanning continues. Local
-checkout scans remain offline and omit the ID, as do gists, snippets, and generic
+checkout scans omit the ID without querying provider metadata, as do gists, snippets, and generic
 Git servers without a supported repository metadata API.
 
 ### Output TOON for LLM and agent workflows
 
 ```bash
-kingfisher scan . --format toon
+kingfisher scan . --format toon --redact --no-validate --no-update-check
 ```
 
-Use `--format toon` when Kingfisher is being called by an LLM or agent runtime. The TOON report is optimized for token efficiency, keeps the scan summary up front, and flattens each finding into an easier-to-reason-about row.
+TOON puts the scan summary first and flattens each finding into a row.
+Keep `--redact` when passing results to an agent. Paths and metadata may
+still be sensitive.
 
 ### Output SARIF directly to disk
 
@@ -229,7 +243,7 @@ table headers repeat across pages, and command details expand. Active filters ar
 
 ### Record repository coverage and lifecycle events
 
-Every report produced by a repository scan includes an audit manifest with eligible repositories, fetch and scan
+Structured repository reports include an audit manifest with eligible repositories, fetch and scan
 outcomes, lifecycle timing, resolved tip SHA, Git scan scope/boundary, and per-repository scan
 volume. Add `--audit-log` to incrementally flush the same lifecycle transitions as JSON Lines:
 
@@ -248,22 +262,21 @@ shows the tip, an optional older diff boundary, and the scope of files/history t
 
 ### Blast Radius (aka Access Map) outputs and viewer
 
-**Stop Guessing, Start Mapping: Understand Your True Blast Radius**
+Add `--blast-radius` (alias `--access-map`) to inspect a supported credential’s
+identity, permissions and resources. This makes additional network requests.
+Use it only when authorized to inspect the account. Results are best effort
+and can include conditional permissions and gaps in coverage.
 
-Finding a leaked credential is only the first step. The critical question isn't just "Is this a secret?"—it's "What can an attacker do with it?"
+```bash
+kingfisher scan ./repo --blast-radius --redact --format json --output kingfisher.json
+kingfisher view kingfisher.json
+```
 
-Kingfisher's blast-radius feature maps a supported credential to its identity, permissions, and
-visible resources. Mapping is read-only and best effort; policies and candidate role paths provide
-context without proving every possible access.
-
-* Instant Identity Resolution: Immediately identify who the key belongs to—whether it's a specific IAM user, an assumed role, or a service account.
-* Visualize the Blast Radius: See exactly which resources (S3 buckets, EC2 instances, projects, storage containers) are exposed and at risk.
- 
-
-Add `--blast-radius` (alias `--access-map`) to enrich TOON, JSON, JSONL, BSON, pretty, and SARIF reports with blast-radius data in the `access_map` field, including the resources and permissions the key can access (grouped when identical). AWS and GCP entries can also include policy provenance, hierarchy context, principal attributes, potential identity paths, and bounded read-only probe outcomes under `provider_metadata.authorization_evidence`. AWS entries additionally report assumable roles and their policy-scoped resources; GCP service-account entries report impersonatable service accounts and inherited hierarchy roles, while Google API-key entries report exact read methods accepted by a four-service allowlist without invoking write or billable-workload methods. Blast-radius mapping is included by default in the open-source release.
-- If you validated cloud credentials without `--blast-radius`, Kingfisher will remind you on stderr to rerun with the flag so blast-radius results appear in the output.
-- Run `kingfisher view ./kingfisher.json` to explore a report locally in a local web UI (opens your browser automatically when a report is provided).
-- Or use `kingfisher scan --view-report ...` to generate a JSON report, start the viewer at `http://127.0.0.1:7890`, and open it in your browser.
+The JSON report stores mappings in the top-level `access_map` array. Match
+an entry’s `finding_fingerprints` to `findings[].finding.fingerprint`.
+AWS and GCP entries can include policy evidence and probe outcomes in
+`provider_metadata.authorization_evidence`. See [Blast Radius](BLAST_RADIUS.md)
+for provider coverage and limits.
 
 For a single known credential, `kingfisher blast-radius` can open the same interactive viewer directly:
 
@@ -281,8 +294,6 @@ kingfisher blast-radius github ./github.token --view-report
 
 Use `--format html` when you want a standalone static HTML document instead of the local interactive viewer.
 
-> **Use blast-radius mapping only when you are authorized to inspect the target account, as Kingfisher will issue additional network requests to determine what access the secret grants**
-
 ### View blast-radius reports locally
 
 ```bash
@@ -291,7 +302,10 @@ kingfisher view kingfisher.json
 
 The `view` subcommand starts a server (default port `7890`, bind address `127.0.0.1`) that bundles the HTML, CSS, and JavaScript for the blast-radius viewer directly into the Kingfisher binary. Provide a JSON, JSONL, or SARIF report to load it automatically and Kingfisher will open your browser, or open the page and upload a report in the browser. Native reports expose repository audit data in the dedicated Coverage workspace. If port 7890 is already in use, re-run with `--port <PORT>`. To allow access from Docker or other hosts, use `--address 0.0.0.0`.
 
-You can pass multiple files or a directory to combine reports. Findings are deduplicated by fingerprint. Non-matching files in a directory are silently skipped (no recursion).
+You can pass multiple files or a directory to combine reports. The viewer reads only
+the top level of a directory and skips unsupported files. For ordinary scan reports,
+it deduplicates findings by fingerprint within each source tool. For `kingfisher diff`
+reports, it keeps separate rows for distinct comparison IDs.
 
 ```bash
 # Combine multiple report files
@@ -301,13 +315,20 @@ kingfisher view report1.json report2.jsonl
 kingfisher view ./reports/
 ```
 
-The browser-based viewer also supports loading multiple files via drag-and-drop or the file picker, with the same fingerprint-based deduplication.
+The browser-based viewer applies the same deduplication when loading multiple files via drag-and-drop or the file picker.
 
 #### Report viewer (local and hosted)
 
-The viewer starts in an investigation workspace with an overview queue, findings, repository
-coverage, and Blast Radius. Open reports from the header or drop files into the compact import bar.
-The overview connects credential validity to mapped identities and collection gaps.
+The overview shows up to five credentials, putting active credentials first and then
+ranking by access risk. A CLI report without blast-radius data opens directly in **Findings**.
+Use **Merge reports** or drop files on the import bar to add them to the current snapshot.
+**Replace report** starts over with the selected files.
+
+In **Findings**, select a validation state to narrow the list. The counts reflect your
+other filters. Press `/` to focus search. On a phone, tap **Search and filter**.
+Open a finding and use `←` or `→` to review the filtered results in table order,
+including repeated occurrences and subsequent pages. Press `Esc` to return to the
+current row. Expanding a group shows ten occurrences at a time.
 
 ![HTML triager resource map with a synthetic AWS identity and recorded resources](assets/screenshots/blast-radius-map.jpg)
 
@@ -319,40 +340,19 @@ and coverage gaps using the same provider results, without extra API calls. The 
 for priorities, labels, filters, and counts while the report's original severity and scan alert
 behavior stay unchanged. Older reports remain supported.
 
-![Blast-radius investigation with policy and capability evidence](assets/screenshots/blast-radius-investigation.jpg)
+![AWS capability assessment showing observed access and a conditional role path](assets/screenshots/blast-radius-investigation.jpg)
 
 These screenshots use the [synthetic investigation report](viewer/investigation-demo.json), which
 contains no usable credentials. See [risk explanations and collection limits](BLAST_RADIUS.md#risk-and-coverage).
 
-The same viewer that powers `kingfisher view` and `--view-report` also accepts **SARIF 2.1.0**, **Gitleaks JSON**, and **TruffleHog JSON/JSONL** as imported report formats, and is published in two forms:
+The [hosted viewer](https://mongodb.github.io/kingfisher/viewer/) runs in your
+browser and processes selected files locally. Both the CLI and hosted viewer
+accept Kingfisher JSON and JSONL, SARIF 2.1.0, Gitleaks JSON and TruffleHog
+JSON or JSONL.
 
-1. **Local CLI viewer** — bundled into every Kingfisher binary. No external services, no install step beyond Kingfisher itself.
-
-   ```bash
-   # Open a Kingfisher scan
-   kingfisher view kingfisher.json
-
-   # Open Kingfisher SARIF output
-   kingfisher view kingfisher.sarif
-
-   # Open a Gitleaks report
-   kingfisher view gitleaks-report.json
-
-   # Open a TruffleHog report
-   kingfisher view trufflehog-report.jsonl
-
-   # Merge multiple reports (deduplicated by fingerprint / secret identity)
-   kingfisher view kingfisher.json kingfisher.sarif gitleaks.json trufflehog.jsonl
-
-   # Or drop a directory of reports in and the viewer will ingest JSON/JSONL/SARIF files
-   kingfisher view ./reports/
-   ```
-
-   `kingfisher view` starts a tiny local web server (default `127.0.0.1:7890`) and opens the report automatically in your browser. Use `--address 0.0.0.0` to expose the viewer from a container or remote host, and `--port <PORT>` if `7890` is busy.
-
-2. **Hosted viewer** — [https://mongodb.github.io/kingfisher/viewer/](https://mongodb.github.io/kingfisher/viewer/)
-
-   A static, upload-based copy of the same UI published on GitHub Pages. Drag a Kingfisher, SARIF, Gitleaks, or TruffleHog report into the page and triage it in your browser. Everything runs client-side — no reports leave your machine. Useful when you want to share a link rather than a binary, or triage a report on a machine that doesn't have Kingfisher installed.
+```bash
+kingfisher view kingfisher.json kingfisher.sarif gitleaks.json trufflehog.jsonl
+```
 
 In the findings table, select one finding, several findings, or a secret group and choose
 **Copy revalidation commands** or **Copy revocation commands**. The viewer copies commands already supplied by supported reports,
@@ -365,22 +365,67 @@ Search also matches rule IDs and recorded commit authors. Finding details show c
 authors, keep technical identifiers expandable, and explain the revoke-then-verify workflow.
 Commit dates are source evidence, not proof of when a repository became public.
 
-#### Why use a visual viewer / triager for Gitleaks, TruffleHog, and Kingfisher output?
-
-Raw JSON and SARIF output from Kingfisher, Gitleaks, and TruffleHog are excellent input for CI, ticketing systems, and SIEMs, but they're not how a human makes rotation and risk decisions. The viewer gives security engineers:
-
-- **A skimmable overview** — findings are grouped by detector, rule, file, and repository, with counts and validation state, instead of one JSON object per line.
-- **Cross-tool triage in one UI** — import a Gitleaks scan, a TruffleHog scan, and a Kingfisher scan of the same codebase into the same session and look at them side-by-side with deduplication, instead of reconciling three different schemas.
-- **Clear "this is live" signals** — validated Kingfisher findings and TruffleHog-verified findings are surfaced as `Active Credential` so you rotate proven-live keys first; high-confidence static findings are explicitly marked `Assumed Valid (Not Live-Validated)`, while other findings without a live result are marked `Not Attempted`.
-- **Fingerprint-aware deduplication** — the same secret appearing across multiple reports, directories, or scan runs collapses to one entry.
-- **Blast-radius context** — when a Kingfisher report was produced with `--blast-radius`, the viewer starts with investigation details for identities, policies, and role grants. Switch to the interactive map to trace recorded resources and permissions without digging through nested JSON.
-- **A shareable, offline-friendly workbench** — runs locally via `kingfisher view` or via the hosted static page; nothing about the report is exfiltrated.
-
-Gitleaks and TruffleHog are great at surfacing candidate matches. Kingfisher's viewer turns their candidates (and its own) into a triageable workflow without changing the scanner you already use.
-
 #### Caveats for imported reports
 
 Imported Gitleaks, TruffleHog, and generic SARIF reports are display-oriented. Kingfisher-produced SARIF can restore compatible validation status, command, fingerprint, and `access_map` properties when present, but generic SARIF does not carry Kingfisher-native `access_map` data and cannot be driven by `kingfisher validate` / `revoke`. Imported fingerprints use the report's native fingerprint when available, otherwise the viewer synthesizes one from rule, location, and snippet data. TruffleHog findings marked as verified are shown as verified-active credentials; all other imported findings are treated as not attempted rather than inactive. For full validation context and blast-radius mapping, re-scan with Kingfisher and add `--blast-radius` when appropriate.
+
+### Compare reports
+
+Save two native Kingfisher scans of the same target at different times. Keep the
+reports outside the scanned directory. For example, run this before a change and
+repeat it afterward with `--output after.json`.
+
+```bash
+kingfisher scan ./repo --git-history none --no-validate --redact --no-dedup \
+  --format json --output before.json
+```
+
+`kingfisher diff` compares saved JSON and JSONL scans offline. It never runs
+commands from a report. Successful comparisons exit 0 even when there are changes.
+
+```bash
+kingfisher diff before.json after.json
+kingfisher diff before.json after.json --format json --output changes.json
+kingfisher view changes.json
+```
+
+In **Findings**, use the change filter to focus on **New** or **Reintroduced**
+findings. Each distinct `findings[].comparison.id` gets its own row, even when
+two occurrences share a fingerprint.
+
+Use a saved JSON comparison as the first argument to carry the history forward.
+For example, after saving a third scan as `next.json`, compare it with `changes.json`.
+Kingfisher keeps resolved findings in the history so it can recognize them if
+they reappear.
+
+```bash
+kingfisher diff changes.json next.json --format json --output next-changes.json
+```
+
+#### Reading a comparison
+
+| Change | Meaning |
+| --- | --- |
+| New | First observed in this comparison history. `new_rule` flags findings from a rule absent from the previous selected rule list. |
+| Known | Seen previously and present again. `newly_active` flags a transition to verified active from a different recorded outcome. |
+| Resolved | Absent in a comparable scan with completed coverage. The summary counts newly resolved findings. |
+| Reintroduced | Seen again after a comparison recorded its absence. |
+| Unconfirmed | Missing, but coverage, filters or rule selection do not establish removal. |
+
+Check `comparison.summary` for counts and `findings[].comparison.change` for each
+finding’s change. Per-finding dates refer to report observations.
+`resolved_at` retains the last recorded resolution even after reintroduction.
+Missing timestamps stay unknown. Absence from a scan does not prove
+revocation. Partial or missing repository coverage, changed scan filters, excluded
+rules and baseline- or validation-filtered results can all prevent a resolution.
+Keep the same checkout paths and scan options. Older reports lack some scope and
+rule metadata, and a rule change under an existing ID cannot be inferred.
+
+The comparison ID hashes the source tool, reported repository URL and provider
+ID, rule ID, path and [fingerprint](FINGERPRINT.md). Moving a finding or changing
+its byte offsets can create a new occurrence. Use `--no-dedup` in both scans when
+reviewing every location. Comparisons omit captured values, commands and provider
+responses. Treat paths and repository names as sensitive.
 
 ### Pipe any text directly into Kingfisher by passing `-`
 
@@ -397,18 +442,15 @@ Kingfisher stages and scans the stdin content once while preserving every other 
 
 ### Direct secret validation with `kingfisher validate`
 
-When you already know a secret's type and have the raw value, use `kingfisher validate` to check if it's still active—without needing the surrounding context that detection rules require.
-
-This is useful for:
-- Re-validating a known secret from a previous scan
-- Checking if a credential is still active before rotation
-- Validating secrets from external sources (password managers, ticketing systems, etc.)
+`kingfisher validate` checks a known value directly, bypassing detection.
+Use `-` to read the credential from standard input and keep it out of the
+command line. Review the rule and its destinations before sending a value.
 
 > **Note:** Betterleaks built-in rules use the `betterleaks.` namespace and selected Veles rules use
 > `veles.`. The prefix is optional for short selectors: `--rule github-pat` is equivalent to
 > `--rule betterleaks.github-pat`.
 
-To reduce API pressure during validation, you can limit request rate:
+The following options control requests during validation.
 
 - `--validation-rps <RPS>` applies a global rate limit to network validators.
 - `--validation-rps-rule <RULE_SELECTOR=RPS>` applies a rule-scoped override and can be repeated.
@@ -457,7 +499,7 @@ kingfisher validate --rule mongodb-connection-string \
   "mongodb+srv://user:password@cluster.mongodb.net/db"
 
 # PostgreSQL connection
-kingfisher validate --rule postgres \
+kingfisher validate --rule generic-credential-uri \
   "postgres://admin:password@db.example.com:5432/mydb"
 
 # JWT token
@@ -467,7 +509,9 @@ kingfisher validate --rule jwt \
 
 **Supported validators:** Betterleaks validation expressions are imported by default, including HTTP and supported cloud helpers. Kingfisher also uses `CredentialUri` to validate imported HTTPS credential URIs with Basic Auth after an explicit unauthenticated challenge, and to route PostgreSQL, MySQL/MariaDB, MongoDB, and supported JDBC inputs to database validators. Kingfisher custom rules can use HTTP, Grpc, AWS, GCP, MongoDB, MySQL, Postgres, JDBC, CredentialUri, JWT, Azure Storage, Coinbase, raw validators, and local Ethereum validation.
 
-**Exit codes:** Returns `0` if any matching rule validates the secret as valid, `1` if all are invalid or an error occurred.
+Direct validation exits `0` for an actionable outcome (`verified_active`,
+`assumed` or `locally_derived`). Other outcomes and runtime errors return `1`.
+Check the outcome before treating a credential as active.
 
 **Passing additional values (`--arg` and `--var`):**
 
@@ -584,18 +628,9 @@ taking precedence for mapped detector IDs. HTTP actions use the same Liquid temp
 and response matchers as Kingfisher YAML `validation`. Provider inputs and credential-family
 limits are listed in the [revocation guide](REVOCATION_PROVIDERS.md).
 
-For supported provider flows, this lets an authorized defender contain the credential without first
-finding the employee who created or leaked it. That matters when ownership is unclear or the person
-has changed teams or left the company. The boundary is deliberately conservative: Kingfisher does
-not offer a revoke command when it cannot safely identify the exact credential or bind the values a
-provider requires. Review the target first, because revoking a credential can interrupt workloads
-that still use it.
-
-This is useful for:
-- Responding to a leaked credential quickly
-- Revoking tokens discovered during incident response
-- Containing credentials whose original owner is unavailable
-- Automating cleanup after rotation
+Review the target and coordinate with the workload owner before revoking.
+A successful [GitHub credentials report](REVOCATION_PROVIDERS.md) can mean
+the provider accepted the request. Verify that the old credential stops working.
 
 HTTP revocation defaults to `--retries 0`; an explicit retry count applies only to HTTP 429
 responses. Timeouts, transport errors and server failures may follow an applied mutation,
@@ -604,34 +639,17 @@ throttling responses, with at most three attempts. A failing HTTP rule retains t
 of earlier rules and processing continues for the remaining selected rules.
 
 ```bash
-# Revoke a mapped Betterleaks GitHub PAT
-kingfisher revoke --rule github-pat "ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+# Read one GitHub PAT from standard input
+kingfisher revoke --rule github-pat -
 
-# AWS expects the secret access key positionally and the access-key ID as AKID
-kingfisher revoke --rule aws-access-token \
-  --var AKID=AKIAIOSFODNN7EXAMPLE \
-  "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-
-# Revoke with a custom rule that defines `revocation:`
-kingfisher revoke \
-  --rules-path ./custom-rules.yml \
-  --rule custom.provider.token \
-  "secret"
-
-# JSON output for scripting
-kingfisher revoke \
-  --rules-path ./custom-rules.yml \
-  --rule custom.provider.token \
-  "secret" \
-  --format json
-
-# TOON output for LLMs and agent tooling
-kingfisher revoke \
-  --rules-path ./custom-rules.yml \
-  --rule custom.provider.token \
-  "secret" \
-  --format toon
+# A custom rule with a revocation action
+kingfisher revoke --rules-path ./custom-rules.yml \
+  --rule custom.provider.token --format json -
 ```
+
+For AWS, supply the secret access key on standard input and the access key
+ID with `--var AKID=...`. See the [AWS instructions](REVOCATION_PROVIDERS.md#aws-access-keys)
+for the responder credentials and region.
 
 **Exit codes:** Returns `0` if any matching rule reports a successful revocation, `1` if all are failures or an error occurred.
 
@@ -732,65 +750,26 @@ kingfisher scan ./my-project \
 
 ### Project configuration file (`kingfisher.yaml`)
 
-Most `kingfisher scan` flags can be set as project defaults via a
-`kingfisher.yaml` file. CLI flags always win; config values fill in
-defaults. Lists are concatenated.
-
-The config file is **never auto-discovered** — pass `--config FILE`
-explicitly or it is not loaded.
-
-**Step 1 — generate the config from your existing CLI command** (don't
-write the YAML by hand):
+Generate scan settings once, inspect the effective selection and then scan.
+`--out` writes the config file. `--output` specifies the future report.
 
 ```bash
-kingfisher config init \
-  --confidence high \
-  --redact \
-  --exclude vendor/ \
-  --exclude '**/node_modules/**' \
-  --format sarif \
-  --output ./kingfisher.sarif \
-  --alert-webhook https://hooks.slack.com/services/T0/B0/AAA \
-  > kingfisher.yaml
-```
-
-The resulting `kingfisher.yaml`:
-
-```yaml
-# kingfisher.yaml — generated by `kingfisher config init`.
-scan:
-  confidence: high
-  redact: true
-output:
-  format: sarif
-  path: ./kingfisher.sarif
-filters:
-  exclude:
-    - vendor/
-    - "**/node_modules/**"
-alerts:
-  webhooks:
-    - url: https://hooks.slack.com/services/T0/B0/AAA
-```
-
-**Step 2 — run the scan, passing the config explicitly:**
-
-```bash
+kingfisher config init --confidence high --redact --exclude vendor/ \
+  --exclude '**/node_modules/**' --format sarif --output ./kingfisher.sarif \
+  --out kingfisher.yaml
+kingfisher scan . --config ./kingfisher.yaml --preview
 kingfisher scan . --config ./kingfisher.yaml
 ```
 
-You can override any config value on the CLI for a single run:
-
-```bash
-kingfisher scan . --config ./kingfisher.yaml --confidence low
-# scan.confidence: high in YAML → CLI flag wins, runs at low confidence
-```
-
-See [`docs/CONFIG.md`](CONFIG.md) for the full schema and precedence rules.
+Pass `--config` explicitly. Command-line scalar flags override config values,
+while lists are combined. See [project configuration](CONFIG.md) for supported fields.
 
 ### Scan changes in CI pipelines
 
-### Changes in the last N hours
+Choose a time window for a scheduled scan or a commit range for a pull request.
+See [exit codes](#exit-codes) when deciding whether to fail a job.
+
+#### Changes in the last N hours
 
 Use `--since-hours <HOURS>` to scan recent Git changes without choosing a baseline commit. `HOURS` must be a positive whole number. With no `--branch`, Kingfisher walks all locally available refs (local branches, remote-tracking branches, and tags) plus HEAD:
 
@@ -833,7 +812,7 @@ Time-window semantics:
 
 Audit output identifies this scope as `commit_time_range` and records the inclusive window in `since_timestamp` and `until_timestamp` (Unix seconds). All-ref scans use `(all refs and HEAD)` as `tip_ref`; an explicit branch records its resolved tip.
 
-### Commit ranges
+#### Commit ranges
 
 With the default `--git-history full`, `--since-commit <baseline>` scans changes in every commit reachable from all locally available refs (including local branches, remote-tracking branches, and tags) plus `HEAD`, excluding the baseline ref and all its ancestors. Add `--branch <ref>` to restrict the walk to one tip (`baseline..tip`); explicit `--branch HEAD` retains HEAD-only scanning. This includes merged history and secrets added and removed before a tip. With `--git-history none`, Kingfisher instead scans the net tree diff from the baseline to `--branch` (default `HEAD`).
 
@@ -937,300 +916,55 @@ kingfisher scan ./my-project \
 
 ## Scanning Platform-Specific Targets
 
-> **Deprecated**
-> Older documentation may refer to legacy provider flags such as
-> `--github-user`, `--gitlab-group`, `--bitbucket-workspace`,
-> `--slack-query`, `--jira-url`, `--confluence-url`, `--s3-bucket`,
-> `--gcs-bucket`, and `--docker-image`. Use the
-> `kingfisher scan <provider>` subcommands below instead.
-
----
+Use `kingfisher scan <provider>`. The [integration guide](INTEGRATIONS.md) covers
+authentication and provider options. The following storage examples disable live
+credential validation. Kingfisher still contacts the selected storage service.
 
 ## AWS S3
 
-You can scan S3 objects directly:
-
-```bash
-kingfisher scan s3 bucket-name [--prefix path/]
-```
-
 ### Focus a scan and reuse downloaded objects
 
-Repeat the four object filters to select multiple prefixes and extensions:
+Scan files ending in `.env` under `configs/` and save progress for the next run.
 
 ```bash
-kingfisher scan s3 shared-bucket \
-  --path-prefix configs/ --path-prefix deployments/ \
-  --skip-path-prefix configs/generated/ \
-  --file-extension json --file-extension yaml --file-extension env \
-  --skip-file-extension bak --format json
+kingfisher scan s3 shared-bucket --profile security \
+  --path-prefix configs/ --file-extension env --object-cache-dir ./s3-state \
+  --no-validate --redact --format toon
 ```
 
-Prefix comparisons are literal and case sensitive: `configs` also matches
-`configs2/`. Use a trailing slash (`configs/`) to select a directory. Extensions
-match the final filename suffix, ignore case, and accept a leading dot; `env` includes `.env`.
-Exclusions take precedence. Folder-marker objects are skipped. Filters are
-applied before `GetObject`, so excluded objects are never downloaded.
-`--prefix` keeps its existing single-scope meaning. When combined with
-`--path-prefix`, the scan uses their intersection and never expands that scope.
-
-Included prefixes are pushed into `ListObjectsV2` requests. Duplicate and nested
-prefixes collapse into disjoint listing scopes, and each scope paginates
-independently. An identity restricted by an IAM `s3:prefix` condition can scan
-its permitted scopes without listing the bucket root. Grant `s3:ListBucket` for
-those prefixes and `s3:GetObject` for the selected objects. The scoped listing
-itself checks access; no unscoped bucket-list probe is required.
-
-Add `--object-cache-dir ./s3-state` to save page checkpoints and downloaded content:
-
-```bash
-kingfisher scan s3 shared-bucket --path-prefix configs/ \
-  --object-cache-dir ./s3-state --profile security --format json
-```
-
-Repeat the command after interruption to resume each scoped listing from its
-last completed page. Completed pages are replayed from local content, so the
-new report includes those findings too. After a completed run, the next run
-lists afresh and downloads only new or changed objects, comparing ETag,
-last-modified time and size. Cached objects are scanned again under the current
-rules and deleted objects disappear from the report. Objects without an ETag
-are always downloaded. The cache root stores each source in a separate hashed
-subdirectory. S3, GCS, Azure Blob containers and Hugging Face buckets can share a
-root. Each source entry is bound to its exact selection policy; use a different
-root when changing that policy. Concurrent use of the same source entry is rejected. Page checkpoints
-append only that page’s metadata; a successful scan compacts the full manifest once,
-avoiding repeated rewrites of all earlier objects. An interrupted final append is
-discarded on resume, and its unfinished page is listed again.
-
-The state directory contains source object content, which may include secrets;
-store it with the same access controls as the source. Object keys are hashed
-into local filenames, and cached content is checked against saved digests. Keep
-the complete directory to resume; deleting it starts
-a fresh scan. Resumption covers the interrupted listing, rather than an atomic
-snapshot of a bucket changing during the scan. If S3 expires a saved listing
-token, use a fresh state directory to list again.
-
-Credential resolution happens in this order:
-
-1. `KF_AWS_KEY` and `KF_AWS_SECRET` environment variables (optionally `KF_AWS_SESSION_TOKEN` for temporary credentials)
-2. `--profile` pointing to a profile in `~/.aws/config` (works with AWS SSO)
-3. anonymous access for public buckets
-
-If `--role-arn` is supplied, the credentials from steps 1–2 are used to assume that role.
-
-**Examples:**
-
-```bash
-# using explicit keys
-export KF_AWS_KEY=AKIA...
-export KF_AWS_SECRET=g5nYW...
-kingfisher scan s3 some-example-bucket
-
-# Above can also be run as:
-KF_AWS_KEY=AKIA... KF_AWS_SECRET=g5nYW... kingfisher scan s3 some-example-bucket
-
-# using a local profile (e.g., SSO) that exists in your AWS profile (~/.aws/config)
-kingfisher scan s3 some-example-bucket --profile default
-
-# anonymous scan of a bucket, while providing an object prefix to only scan subset of the s3 bucket
-kingfisher scan s3 awsglue-datasets \
-  --prefix examples/us-legislators/all
-
-# assuming a role when scanning
-kingfisher scan s3 some-example-bucket \
-  --role-arn arn:aws:iam::123456789012:role/MyRole
-
-# anonymous scan of a public bucket
-kingfisher scan s3 some-example-bucket
-```
-
-**Docker example:**
-
-```bash
-docker run --rm \
-  -e KF_AWS_KEY=AKIA... \
-  -e KF_AWS_SECRET=g5nYW... \
-  ghcr.io/mongodb/kingfisher:latest \
-    scan s3 bucket-name
-```
-
----
+The cache contains downloaded data. Protect it like the source bucket. See
+[S3 credentials, filtering and cache behavior](INTEGRATIONS.md#aws-s3) before
+changing the selection or reusing the cache.
 
 ## Google Cloud Storage
 
-Use the `gcs` scan subcommand to stream objects directly from Google Cloud Storage. Authentication uses Application Default Credentials, so you can provide a service-account JSON file via the `GOOGLE_APPLICATION_CREDENTIALS` environment variable or by passing `--service-account`. Public buckets work without credentials.
+Scan a prefix using Application Default Credentials or anonymous access for a
+public bucket. See [Google Cloud Storage](INTEGRATIONS.md#google-cloud-storage)
+for service accounts and caching.
 
 ```bash
-kingfisher scan gcs bucket-name
-
-# scan a sub-tree inside the bucket
-kingfisher scan gcs bucket-name --prefix path/to/data/
-
-# supply a service-account key explicitly
-kingfisher scan gcs bucket-name --service-account /path/to/key.json
+kingfisher scan gcs bucket-name --prefix configs/ --no-validate --redact --format toon
 ```
-
-**Functional example:**
-
-```bash
-kingfisher scan gcs cloud-samples-data --prefix "storage/"
-```
-
----
-
-GCS supports the same shared path and extension selection as S3, with prefixes
-sent directly to the object-list API. Repeat the flags to choose multiple scopes:
-
-```bash
-kingfisher scan gcs bucket-name \
-  --path-prefix configs/ --path-prefix deployments/ \
-  --skip-path-prefix configs/generated/ --file-extension env \
-  --object-cache-dir ./object-cache --format json
-```
-
-`--prefix` intersects with `--path-prefix`. Exclusions are checked before object
-downloads. Cache checkpoints resume each scope independently; completed pages
-are replayed into the new report. Fresh runs list again and use object generation,
-modification time and size to reuse unchanged content. Downloads request the
-listed generation. If that generation disappears, Kingfisher refreshes the object
-metadata and retries once with the current generation. Deleted or repeatedly changing
-objects are skipped with a warning and reconsidered on the next scan; permission
-errors still fail the scan. Cached content always retains the generation actually
-downloaded. Objects without a generation or ETag are downloaded again.
 
 ## Azure Blob Storage
 
-Scan the current blobs in one container by passing its HTTPS URL. Use a URL without
-credentials or query parameters; keep SAS tokens in the environment. Sovereign-cloud
-and custom Blob endpoints work with the same syntax. For Azure DevOps repositories,
-use [Azure Repos](#azure-repos).
+Pass a container URL without a query string. For a private container, set
+[Azure Blob credentials](INTEGRATIONS.md#azure-blob-storage) in the environment.
 
 ```bash
-# Container-level SAS with read (r) and list (l) permissions
-KF_AZURE_STORAGE_SAS="sv=...&sp=rl&sig=..." kingfisher scan azure-blob \
-  https://myaccount.blob.core.windows.net/my-container --format json
-
-# Apply shared selection before downloading and save resumable checkpoints/content
-KF_AZURE_STORAGE_SAS="sv=...&sp=rl&sig=..." kingfisher scan azure-blob \
-  https://myaccount.blob.core.windows.net/my-container \
-  --path-prefix configs/ --path-prefix deploy/ --skip-path-prefix configs/generated/ \
-  --file-extension env --file-extension json --skip-file-extension bak \
-  --object-cache-dir ./object-cache --format json
-
-# Account key; signing account is inferred from standard *.blob.core.* endpoints
-KF_AZURE_STORAGE_KEY="..." kingfisher scan azure-blob \
-  https://myaccount.blob.core.windows.net/my-container --format json
-
-# Existing Microsoft Entra token for the Storage resource
-KF_AZURE_STORAGE_TOKEN="..." kingfisher scan azure-blob \
-  https://myaccount.blob.core.windows.net/my-container --format json
-
-# Public container with anonymous list/read access: omit all storage credentials
-kingfisher scan azure-blob https://myaccount.blob.core.windows.net/public --format json
-
-# Azurite or a custom endpoint: specify the signing account explicitly
-KF_AZURE_STORAGE_ACCOUNT="devstoreaccount1" KF_AZURE_STORAGE_KEY="..." \
-  kingfisher scan azure-blob http://127.0.0.1:10000/devstoreaccount1/my-container --format json
+kingfisher scan azure-blob https://myaccount.blob.core.windows.net/my-container \
+  --path-prefix configs/ --no-validate --redact --format toon
 ```
-
-Set exactly one authentication variable: `KF_AZURE_STORAGE_SAS`,
-`KF_AZURE_STORAGE_KEY` (base64 account key), or `KF_AZURE_STORAGE_TOKEN`
-(bearer access token). Set `KF_AZURE_STORAGE_ACCOUNT` with a key when using a custom
-hostname or emulator. These variables are separate from Azure Repos PATs.
-Entra tokens need Storage data-plane access, such as the **Storage Blob Data Reader**
-role; acquire a token for `https://storage.azure.com/` that stays valid for the scan.
-Kingfisher uses the supplied token directly and does not acquire or refresh it.
-Anonymous scans require container-level public listing as well as blob reading.
-
-Prefixes are container-relative and literal; repeat `--path-prefix` to scan several
-scopes. Nested scopes are collapsed, skip selectors win, and extensions are matched
-case-insensitively. Listing follows continuation markers even through empty pages
-and rejects cycles. Downloads first use the listed ETag as an `If-Match` condition.
-If a concurrent replacement returns HTTP 412, Kingfisher fetches the current blob
-once and caches it with its response ETag, never the stale listing identity. A blob
-deleted after listing is skipped with a warning and reconsidered on the next scan.
-Other download errors still fail the scan.
-`--max-file-size` is applied before downloads where sizes are available and while
-reading response bodies. Requests have a 30-second deadline unless `--no-timeouts`
-is set; throttling and service-unavailable responses have bounded retries.
-
-`--object-cache-dir` shares the [object cache behavior](#focus-a-scan-and-reuse-downloaded-objects)
-used by the other storage sources: resume completed pages after interruption,
-rescan cached content for complete reports, and download only changed blobs on a
-subsequent completed run. Protect the directory as sensitive scan input. The cache
-identity includes the endpoint and container, excludes credentials, and binds the
-selection and size policy. Start a different cache directory after changing that
-policy. Listings cover current blobs, excluding snapshots and deleted versions;
-archive-tier blobs must already be readable. HTTP is accepted only for loopback
-emulators, and redirects are rejected.
 
 ## Docker Images
 
-Kingfisher first tries to export a locally available image through the Docker Engine API using
-Bollard. If the API fails, it tries the Docker CLI when available. Registry pulls via OCI
-are used when the image is absent locally or Docker is not installed. Inspection and export
-errors are surfaced instead of substituting a registry image with the same tag. Archive scans
-do not require Docker.
-Local image lookup honors `DOCKER_HOST`, `DOCKER_CONTEXT`, and the active Docker context.
-A non-empty `DOCKER_HOST` takes precedence over `DOCKER_CONTEXT`, matching the Docker CLI.
-Contexts requiring TLS certificate material or SSH use the Docker CLI fallback.
-TLS environment settings (`DOCKER_TLS`, `DOCKER_TLS_VERIFY`, and `DOCKER_CERT_PATH`)
-also use the Docker CLI fallback, which applies Docker's certificate and verification settings.
-This requires the Docker CLI, including when `DOCKER_TLS_VERIFY` is present but empty.
-Local images require daemon access; registry credentials apply only to pulls.
-A non-empty `DOCKER_API_VERSION` uses the Docker CLI fallback to honor the pinned API version.
-
-Docker API negotiation and inspection wait up to 10 seconds for response headers; export
-requests wait up to 600 seconds for response headers. Export streaming, extraction, and
-Docker CLI operations have no overall timeout. An API failure may cause the CLI to repeat
-the full export.
-Docker API export downloads are capped at 4 GiB before writing an excess chunk to disk.
-Exceeding this limit fails the export without retrying through the CLI. `--unlimited` disables
-the byte limit.
-
-To use Podman, point `DOCKER_HOST` at its running Docker-compatible API socket
-(for rootless Linux, `unix://$XDG_RUNTIME_DIR/podman/podman.sock`).
-Podman socket discovery and a `podman` CLI fallback are not enabled.
-
-To skip local image lookup, registry access, and `docker save`, scan a Docker or OCI image archive
-directly with `--archive`. Archive inputs include files produced by `docker save`. Supported archive
-formats are `.tar`, `.tar.gz`, `.tar.gzip`, `.tgz`, `.tar.bz2`, `.tar.bzip2`, and `.tar.xz`.
-
-Registry authentication happens *in this order*:
-
-1. **`KF_DOCKER_TOKEN`** env var  
-   - If it contains `user:pass`, it's used as Basic auth
-   - Otherwise it's sent as a Bearer token
-2. **Docker registry credentials**
-   - Checks `credHelpers` (per-registry) and `credsStore` in `~/.docker/config.json`
-     or `DOCKER_CONFIG/config.json`.
-   - Falls back to the legacy `auths` → `auth` (base64) entries.  
-3. **Anonymous** (no credentials)
+To scan an archive created by `docker save` without contacting a daemon or
+registry, pass `--archive`. See [Docker](INTEGRATIONS.md#docker) for image
+references, registry credentials, Podman and export limits.
 
 ```bash
-# 1) Scan public or already-pulled image
-kingfisher scan docker ghcr.io/owasp/wrongsecrets/wrongsecrets-master:latest-master
-
-# 2) For private registries, explicitly set KF_DOCKER_TOKEN:
-#    - Basic auth:     "user:pass"
-#    - Bearer only:    "TOKEN"
-export KF_DOCKER_TOKEN="AWS:$(aws ecr get-login-password --region us-east-1)"
-kingfisher scan docker \
-  some-private-registry.dkr.ecr.us-east-1.amazonaws.com/base/amazonlinux2023:latest
-
-# 3) Or rely on your Docker CLI login/keychain:
-#    (e.g. aws ecr get-login-password … | docker login …)
-kingfisher scan docker private.registry.example.com/my-image:tag
-
-# 4) Scan a Docker image archive created by docker save:
-docker pull ghcr.io/owasp/wrongsecrets/wrongsecrets-master:latest-master
-docker save ghcr.io/owasp/wrongsecrets/wrongsecrets-master:latest-master -o image.tar
-kingfisher scan docker --archive image.tar
-gzip -k image.tar
-kingfisher scan docker --archive image.tar.gz
+kingfisher scan docker --archive image.tar --no-validate --no-update-check --redact --format toon
 ```
-
----
 
 ## GitHub
 
@@ -1263,7 +997,12 @@ Kingfisher cannot renew them.
 
 ### Scan a GitHub organization
 
+By default `scan github` selects source repositories. Add `--repo-type all`
+to include forks. Put Git options such as `--git-history`, `--git-clone-dir`
+and `--repo-artifacts` before the provider name.
+
 ```bash
+kingfisher scan --git-history none github --organization my-org --repo-type all --preview
 kingfisher scan github --organization my-org
 kingfisher scan github --organization my-org --repo-clone-limit 500
 ```
@@ -1353,22 +1092,22 @@ KF_GITHUB_TOKEN="ghp_…" kingfisher scan github --public-events \
   --user-file github-users.txt \
   --event-lookback-hours 24 \
   --repo-clone-limit 200 \
-  --github-exclude alice/*-archive
+  --github-exclude 'alice/*-archive'
 ```
 
 ### Include a GitHub user's gists
 
-Pass `--include-gists` with one or more `--user` values to clone and scan their
-public gists with full Git history. Gists also appear in `--list-only` output and
-count toward `--repo-clone-limit`.
+Use `--user` or `--user-file` with `--include-gists` to scan public gists with
+full Git history by default. Gists also appear in `--list-only` output and count
+toward `--repo-clone-limit`.
 
 ```bash
 kingfisher scan github --user alice --include-gists --format json
 kingfisher scan github --user alice --include-gists --list-only
 ```
 
-The option requires `--user` and cannot be combined with `--public-events`.
-Repository type and exclusion filters apply to repositories, not gists.
+`--include-gists` conflicts with `--public-events`. Repository type and exclusion
+filters leave gists unchanged.
 
 ### Skip specific GitHub repositories during enumeration
 
@@ -1377,26 +1116,26 @@ Repeat `--github-exclude` for every repository you want to ignore when scanning 
 ```bash
 kingfisher scan github --organization my-org \
   --github-exclude my-org/huge-repo \
-  --github-exclude my-org/*-archive
+  --github-exclude 'my-org/*-archive'
 ```
 
 ### Scan remote GitHub repository
 
-Pass a repository URL as a positional scan target to clone and scan its files and history. (The legacy `--git-url` flag still works but is deprecated.) When the URL targets GitHub and you pass `--include-contributors`, Kingfisher enumerates repository contributors and attempts to clone the public repos owned by those contributors—a common offensive and blue-team pivot when developers leak secrets in personal or side projects. By default Kingfisher excludes forks; pass `--github-repo-type all` to include them or `--github-repo-type fork` for forks only. Use `--repo-clone-limit` to cap how many repositories are cloned during this enumeration.
+Pass a repository URL as a positional target. HTTPS clones default to
+`--git-clone bare`. Remote scans have no local working tree, so they cannot
+see uncommitted changes. To compare the same committed snapshot locally and
+remotely, pass `--git-history none --branch <commit>` with the same commit ID.
 
-**NOTE**: This may cause you to be temporarily rate-limited by GitHub. Providing a token (`KF_GITHUB_TOKEN`) will provide a higher rate limit.
-
-To inspect related server-side data, supply `--repo-artifacts`. This flag pulls down the repository's issues (including pull requests), wiki, and any public gists owned by the repository owner and scans them for secrets. Fetching these extras counts against API rate limits and private artifacts require a `KF_GITHUB_TOKEN`.
-
-Use `--git-clone-dir` to choose where cloned repositories land and `--keep-clones` to preserve them for follow-on analysis.
-
-> **Why can scanning a remote URL report fewer findings than scanning a local checkout?**. 
-> 
-> Remote clones default to `--mirror`/bare mode so Kingfisher only reads the Git history. When you point Kingfisher at an existing working tree (for example `kingfisher scan ./repo`), it enumerates both the filesystem contents *and* the Git history. Any secrets that are present in the checked-out files therefore appear twice: once from the working tree path and once from the commit where the secret entered the history. To replicate the remote behavior locally, either scan a bare clone or disable history scanning with `--git-history none` when targeting a working tree.
+- `--include-contributors` expands the scope to contributors’ public repositories.
+  Use only when authorized. Forks are excluded by default. Limit the number
+  of clones with `--repo-clone-limit`.
+- `--repo-artifacts` also fetches issues, pull requests, wikis and public owner
+  gists. These API requests count against rate limits.
+- `--git-clone-dir` sets the directory for clones and `--keep-clones` retains them.
 
 ```bash
 # Scan the repository only
-kingfisher scan github.com/org/repo
+kingfisher scan https://github.com/org/repo.git
 
 # Scan the repository plus contributor repos, but cap the crawl
 kingfisher scan https://github.com/org/repo.git \
@@ -1420,7 +1159,7 @@ KF_GITHUB_TOKEN="ghp_…" kingfisher scan https://github.com/org/private_repo.gi
 For GitHub Enterprise Server (GHES) or any self-hosted GitHub install, you
 need two flags:
 
-- `--github-api-url <URL>` — points the **enumeration / clone** flow at the
+- `--api-url <URL>` on `scan github` points the **enumeration / clone** flow at the
   custom API root (typically `https://ghe.example.com/api/v3/`).
 - `--endpoint github=<URL>` — points the **token validation / revocation**
   flow at the same instance, so any GitHub PATs Kingfisher discovers in the
@@ -1430,26 +1169,25 @@ need two flags:
 # 1. Scan every org repo on GHE and validate discovered tokens against the same instance
 KF_GITHUB_TOKEN="ghp_…" kingfisher scan github \
   --organization my-org \
-  --github-api-url https://ghe.corp.example.com/api/v3/ \
+  --api-url https://ghe.corp.example.com/api/v3/ \
   --endpoint github=https://ghe.corp.example.com
 
 # 2. Scan a single GHE repo by URL (positional target)
 KF_GITHUB_TOKEN="ghp_…" kingfisher scan https://ghe.corp.example.com/org/repo.git \
   --endpoint github=https://ghe.corp.example.com
 
-# 3. Scan ALL orgs on a GHE instance (requires non-default --github-api-url)
+# 3. Scan ALL orgs on a GHE instance (requires non-default --api-url)
 KF_GITHUB_TOKEN="ghp_…" kingfisher scan github \
-  --all-orgs \
-  --github-api-url https://ghe.corp.example.com/api/v3/ \
+  --all-organizations \
+  --api-url https://ghe.corp.example.com/api/v3/ \
   --endpoint github=https://ghe.corp.example.com
 
-# 4. GHE on a private network — add --allow-internal-ips so the validator
-#    can reach RFC1918 / loopback hosts (SSRF guard is on by default).
+# 4. Allow internal destinations only for GitHub rules
 KF_GITHUB_TOKEN="ghp_…" kingfisher scan github \
   --organization my-org \
-  --github-api-url https://ghe.internal/api/v3/ \
+  --api-url https://ghe.internal/api/v3/ \
   --endpoint github=https://ghe.internal \
-  --allow-internal-ips
+  --enable-internal-ips-for 'betterleaks.github-*'
 
 # 5. Validate a single PAT against GHE without scanning anything
 kingfisher validate --rule github-pat \
@@ -1462,7 +1200,7 @@ kingfisher revoke --rules-path ./custom-rules.yml --rule custom.github.pat \
   "ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 ```
 
-> **Why two URLs?** `--github-api-url` is the GHE *cloning* root that
+> **Why two URLs?** `--api-url` is the GHE *cloning* root that
 > Kingfisher walks to enumerate orgs, repos, and contributors.
 > `--endpoint github=…` is the *validator* root used to live-check
 > discovered tokens. They are usually the same host, but they're separate
@@ -1535,7 +1273,7 @@ Repeat `--gitlab-exclude` for every project path you want to ignore when scannin
 ```bash
 kingfisher scan gitlab --group my-group \
   --gitlab-exclude my-group/huge-project \
-  --gitlab-exclude my-group/**/archive-*
+  --gitlab-exclude 'my-group/**/archive-*'
 ```
 
 ### Scan remote GitLab repository by URL
@@ -1550,7 +1288,7 @@ Use `--git-clone-dir` to choose where cloned projects land and `--keep-clones` t
 
 ```bash
 # Scan the repository only
-kingfisher scan gitlab.com/group/project.git
+kingfisher scan https://gitlab.com/group/project.git
 
 # Scan the repository plus contributor projects, but cap the crawl
 kingfisher scan https://gitlab.com/group/project.git \
@@ -1576,7 +1314,7 @@ KF_GITLAB_TOKEN="glpat-…" \
 For GitLab self-hosted (Omnibus, Helm, or Cloud Native), pair the
 enumeration flag with a matching validation endpoint, just like with GHE:
 
-- `--gitlab-api-url <URL>` — points the **enumeration / clone** flow at
+- `--api-url <URL>` on `scan gitlab` points the **enumeration / clone** flow at
   the custom GitLab root (typically `https://gitlab.example.com/`).
 - `--endpoint gitlab=<URL>` — points the **token validation / revocation**
   flow at the same instance, so any GitLab PATs found in the scanned
@@ -1588,26 +1326,25 @@ enumeration flag with a matching validation endpoint, just like with GHE:
 KF_GITLAB_TOKEN="glpat-…" kingfisher scan gitlab \
   --group my-group \
   --include-subgroups \
-  --gitlab-api-url https://gitlab.corp.example.com/ \
+  --api-url https://gitlab.corp.example.com/ \
   --endpoint gitlab=https://gitlab.corp.example.com
 
 # 2. Scan a single self-hosted GitLab project by URL
 KF_GITLAB_TOKEN="glpat-…" kingfisher scan https://gitlab.corp.example.com/group/project.git \
   --endpoint gitlab=https://gitlab.corp.example.com
 
-# 3. Scan ALL groups on a self-hosted GitLab (requires non-default --gitlab-api-url)
+# 3. Scan ALL groups on a self-hosted GitLab (requires non-default --api-url)
 KF_GITLAB_TOKEN="glpat-…" kingfisher scan gitlab \
   --all-groups \
-  --gitlab-api-url https://gitlab.corp.example.com/ \
+  --api-url https://gitlab.corp.example.com/ \
   --endpoint gitlab=https://gitlab.corp.example.com
 
-# 4. Self-hosted GitLab on a private network — add --allow-internal-ips so
-#    the validator can reach RFC1918 / loopback hosts.
+# 4. Allow internal destinations only for GitLab rules
 KF_GITLAB_TOKEN="glpat-…" kingfisher scan gitlab \
   --group my-group \
-  --gitlab-api-url https://gitlab.internal/ \
+  --api-url https://gitlab.internal/ \
   --endpoint gitlab=https://gitlab.internal \
-  --allow-internal-ips
+  --enable-internal-ips-for 'betterleaks.gitlab-*'
 
 # 5. Validate a single PAT against self-hosted GitLab without scanning anything
 kingfisher validate --rule gitlab-pat \
@@ -1640,7 +1377,7 @@ endpoints:
 ```bash
 KF_GITHUB_TOKEN="ghp_…" KF_GITLAB_TOKEN="glpat-…" kingfisher scan github \
   --organization my-org \
-  --github-api-url https://ghe.corp.example.com/api/v3/ \
+  --api-url https://ghe.corp.example.com/api/v3/ \
   --endpoint-config ./kingfisher-endpoints.yml \
   --allow-internal-ips
 ```
@@ -1671,7 +1408,7 @@ kingfisher scan gitlab --group my-group --list-only
 # include repositories from all nested subgroups
 kingfisher scan gitlab --group my-group --include-subgroups --list-only
 # skip specific projects when listing or scanning (supports glob patterns)
-kingfisher scan gitlab --group my-group --gitlab-exclude my-group/**/legacy-* --list-only
+kingfisher scan gitlab --group my-group --gitlab-exclude 'my-group/**/legacy-*' --list-only
 ```
 
 ---
@@ -1720,7 +1457,7 @@ Repeat `--azure-exclude` to ignore repositories when scanning organizations or p
 ```bash
 kingfisher scan azure --azure-organization my-org \
   --azure-exclude my-org/payments/legacy-service \
-  --azure-exclude my-org/**/archive-*
+  --azure-exclude 'my-org/**/archive-*'
 ```
 
 ### List Azure repositories
@@ -1732,7 +1469,7 @@ kingfisher scan azure --azure-project my-org/app --azure-project my-org/api --li
 # skip specific repositories while listing (supports glob patterns)
 kingfisher scan azure \
   --azure-organization my-org \
-  --azure-exclude my-org/**/experimental-* \
+  --azure-exclude 'my-org/**/experimental-*' \
   --list-only
 ```
 
@@ -1764,7 +1501,7 @@ Repeat `--gitea-exclude` for each repository you want to ignore when scanning us
 ```bash
 kingfisher scan gitea --organization my-org \
   --gitea-exclude my-org/legacy-repo \
-  --gitea-exclude my-org/**/archive-*
+  --gitea-exclude 'my-org/**/archive-*'
 ```
 
 ### Scan remote Gitea repository by URL
@@ -1835,7 +1572,7 @@ Use `--bitbucket-exclude` to ignore repositories while scanning users, workspace
 ```bash
 kingfisher scan bitbucket --workspace my-team \
   --bitbucket-exclude my-team/legacy-repo \
-  --bitbucket-exclude my-team/**/archive-*
+  --bitbucket-exclude 'my-team/**/archive-*'
 ```
 
 ### Scan remote Bitbucket repository by URL
@@ -1861,40 +1598,20 @@ KF_BITBUCKET_TOKEN="$BITBUCKET_TOKEN" \
 # filter out repositories using glob patterns
 kingfisher scan bitbucket \
   --workspace my-team \
-  --bitbucket-exclude my-team/**/experimental-* \
+  --bitbucket-exclude 'my-team/**/experimental-*' \
   --list-only
 ```
 
 ### Authenticate to Bitbucket
 
-Kingfisher supports Bitbucket Cloud and Bitbucket Server credentials:
-
-- **Workspace API token (Cloud)** – set `KF_BITBUCKET_TOKEN`. Kingfisher automatically uses the token for Bitbucket REST APIs and authenticates git operations as `x-token-auth`.
-- **Bitbucket Server token** – set `KF_BITBUCKET_USERNAME` and either `KF_BITBUCKET_TOKEN` or `KF_BITBUCKET_PASSWORD`.
-- **Legacy app password (Cloud)** – set `KF_BITBUCKET_USERNAME` and `KF_BITBUCKET_APP_PASSWORD`.
-- **OAuth/PAT token** – set `KF_BITBUCKET_OAUTH_TOKEN`.
-
-These credentials match the options described in the [ghorg setup guide](https://github.com/gabrie30/ghorg/blob/master/README.md#bitbucket-setup).
-
-Bitbucket no longer supports App Tokens as of September 9, 2025: https://support.atlassian.com/bitbucket-cloud/docs/api-tokens/
-
-> As of September 9, 2025, app passwords can no longer be created. Use API tokens with scopes instead. All existing app passwords will be disabled on June 9, 2026. Migrate any integrations before then to avoid disruptions.
+Choose one [Bitbucket credential set](INTEGRATIONS.md#authenticate-to-bitbucket)
+for API discovery and HTTPS cloning. Clear any legacy `KF_BITBUCKET_APP_PASSWORD`
+before switching tokens.
 
 ### Self-hosted Bitbucket Server
 
-Use `--api-url` to point Kingfisher at your server's REST endpoint, for example `https://bitbucket.example.com/rest/api/1.0/`. Provide credentials with `KF_BITBUCKET_USERNAME` plus either `KF_BITBUCKET_TOKEN` or `KF_BITBUCKET_PASSWORD`, and pass `--tls-mode=off` (or the legacy `--ignore-certs`) when connecting to HTTP or otherwise insecure instances.
-
-```bash
-KF_BITBUCKET_USERNAME="scanner" KF_BITBUCKET_TOKEN="$BITBUCKET_TOKEN" \
-  kingfisher scan bitbucket --project SEC \
-  --api-url https://bitbucket.example.com/rest/api/1.0/
-```
-
-Kingfisher prefers the HTTP/HTTPS clone link returned by the Server API, including links labeled
-`http` whose URL uses HTTPS. This allows token- or password-authenticated HTTPS cloning without
-requiring an SSH key when the API also returns an SSH clone link.
-
----
+Pass the REST endpoint with `--api-url`. See the [server example](INTEGRATIONS.md#self-hosted-bitbucket-server)
+for project selection, credentials and clone URL selection.
 
 ## Hugging Face
 
@@ -2017,18 +1734,38 @@ KF_JIRA_TOKEN="token" kingfisher scan jira --url https://jira.company.com \
     --include-changelog
 ```
 
-`--include-comments` writes and scans per-issue `comments.json` artifacts.  
-`--include-changelog` writes and scans per-issue `changelog.json` artifacts.  
-`--include-attachments` downloads the files attached to each issue into a per-issue `attachments/` folder and scans their content, including archives, Office documents and PDFs that Kingfisher unpacks. Files larger than `--max-file-size` are skipped, and so are files whose extension is skipped (`--skip-file-extension`, or `filters.skip_file_extensions` in a config file), which are not downloaded at all. Jira Cloud serves attachments through a redirect to its media service; Kingfisher requests the file directly, so your credentials stay with Jira. An attachment that cannot be downloaded, such as a restricted one, is skipped with a warning, and the 30-second timeout applies to each read rather than to the whole file.  
-`--include-project-properties` also scans the properties that apps store on the project of each matching issue (`/project/{key}/properties`), where some keep their configuration and credentials. They are written to `<PROJECT>/project-properties.json`, and findings link to the project. It costs one request per project plus one per property, with a few in flight at a time; a project whose properties cannot be read is skipped with a warning.
+- `--include-comments` scans `comments.json` and preserves text from embedded
+  comment properties, even when Jira returns a separate page of comments.
+- `--include-changelog` scans the issue history in `changelog.json`.
+- `--include-attachments` downloads each issue's files into `attachments/` for
+  scanning, including archives, Office documents and PDFs. Kingfisher skips
+  excluded extensions and files larger than `--max-file-size`. It requests
+  attachments directly from Jira Cloud so credentials stay with Jira. An
+  unreadable attachment produces a warning and the scan continues.
+- `--include-project-properties` scans app configuration from
+  `/project/{key}/properties` and writes `<PROJECT>/project-properties.json`.
+  Findings link to the project. This costs one request per project and one
+  per property. Kingfisher warns and skips projects it cannot read.
 
-Rich-text fields (description, comments, environment, worklog comments and custom fields) are flattened to plain text, so a secret split across formatted runs is matched. The attributes that flattening drops, such as the URLs of links, cards and mentions, are written to `<ISSUE>/rich-text-attributes.json` and scanned too; the file only exists for issues that have some.
+Kingfisher flattens rich text in descriptions, comments, worklogs and custom
+fields to catch secrets split across formatted text. Links and other attributes
+go into `<ISSUE>/rich-text-attributes.json` when present. Plain-text copies
+preserve quotes, backslashes and line breaks that JSON escapes.
 
-In the JSON report the `path` of a Jira or Confluence finding is the link to the issue or page. When the match is in a downloaded file, `finding.source_file` also gives that file's path inside the download folder, for example `jira_issues/ABC-1/attachments/12-logs.zip!inner.zip!dir/app.log`; a `!` separates each archive level. The field is absent for other sources.
+Jira and Confluence requests allow up to three retries in total for rate limits,
+gateway errors (502–504), timeouts and interrupted reads. Attachment timeouts
+apply per read. Transport errors omit request URLs.
+
+With `--git-clone-dir`, each scan retains downloads under `atlassian-<random>/`
+and skips earlier runs. In JSON, `finding.path` links to the issue or page.
+`finding.source_file` is relative to the run directory, with `!` between archive
+levels, as in `jira_issues/ABC-1/attachments/12-logs.zip!dir/app.log`.
 
 ### Scan archived Jira projects
 
-A JQL search returns nothing for an archived project, but its issues can still be read by key. `--walk-project KEY` (repeatable) reads `KEY-1`, `KEY-2`, and so on, and scans each issue like a search result, with all the `--include-*` options. `--jql` becomes optional; when both are given, the searched and the walked issues are scanned once each.
+Use `--walk-project KEY` to scan archived projects by issue key (`KEY-1`,
+`KEY-2`, …). Repeat it for multiple projects. You can omit `--jql` or combine
+both methods. Kingfisher scans each matching issue once.
 
 ```bash
 KF_JIRA_USER="you@example.com" KF_JIRA_TOKEN="token" kingfisher scan jira \
@@ -2036,7 +1773,11 @@ KF_JIRA_USER="you@example.com" KF_JIRA_TOKEN="token" kingfisher scan jira \
   --walk-project OLDPROJ --max-issue-number 5000 --include-comments
 ```
 
-Keys that do not exist, or that the account cannot see (HTTP 404 or 403), are skipped. Without `--max-issue-number` the walk stops after 300 missing keys in a row; set it when you know roughly how many issues the project has, since some projects start at a high number or have long gaps. An issue that was moved out of the project is left to its new project. `--max-results` (or `--all`) still limits the issues collected per project, and `--skip-project` skips a walk project too. Eight keys are requested at a time.
+Kingfisher checks eight keys at a time, skipping missing or forbidden keys
+(404 or 403) and issues moved to other projects. By default, the walk stops
+after 300 consecutive misses. Set `--max-issue-number` to specify the last key
+and search past long gaps. `--max-results` applies per project, `--all` lifts
+that limit, and `--skip-project` excludes projects.
 
 ### Scan the last 1,000 Jira issues
 
@@ -2102,17 +1843,29 @@ Generate a personal access token and set it in the `KF_CONFLUENCE_TOKEN` environ
 
 To use basic authentication instead, also set `KF_CONFLUENCE_USER` to your Confluence email address; Kingfisher will then send the username and `KF_CONFLUENCE_TOKEN` as a Basic auth header. If the server responds with a redirect to a login page, the credentials are invalid or lack the required permissions.
 
-Add `--include-versions` to also scan the earlier versions of each matching page or blog post, since a secret removed from a page stays in its history. The current version is scanned as before and its body is not repeated, but the note the editor left with it is scanned. Comments returned by the query (`type = comment`) have their earlier versions scanned too, since an edited comment can still hold a removed secret; attachments and other results are left alone. Kingfisher reads the versions from the Confluence Cloud v2 API (`/wiki/api/v2/pages/{id}/versions`, or `footer-comments` and `inline-comments` for comments), at least one extra request per page or comment, with a few in flight at a time; findings link to the exact `pageVersion`, or to the comment for a comment version. The option is off by default and is not available for Confluence Server or Data Center, where the scan stops with an error.
+### Select Confluence content
 
-A CQL query only returns current pages. Add `--status archived`, `--status trashed` and/or `--status draft` (repeatable) to also scan pages and blog posts in those states; drafts are unpublished content. They are listed through the content listing API (`/rest/api/content`) instead of searched, so `--cql` becomes optional, and `--space KEY` (repeatable) limits the listing to the chosen spaces; without it every space on the site is listed. `--max-results` applies to the CQL results and to the status listing separately. Reading archived or trashed pages requires the matching permission on the space.
+Kingfisher scans page markup and a plain-text copy with HTML entities decoded.
+Use `--cql "type = comment"` to include comments in a search.
 
-A CQL search relies on Confluence's search index, which can miss a whole space: a scan of such a space reports 0 blobs although it has pages and files (compare with the space's page count in the browser). `--status current` lists the current pages and blog posts of the chosen spaces (`--space KEY`, or every space) through the Confluence Cloud v2 pages API instead (so it does not work on Server or Data Center), which does not use the index, and with `--include-attachments` also lists and downloads their attachments. A page the query already returned is not scanned twice. Comments and databases are still found only through the query.
-
-A search that returns attachments (`--cql "type = attachment and space = DOCS"`) normally scans only their metadata. Add `--include-attachments` to also download each attachment and scan its content, including archives, Office documents and PDFs that Kingfisher unpacks. Files larger than `--max-file-size` are skipped, and so are files whose extension is skipped (`--skip-file-extension`, or `filters.skip_file_extensions` in a config file), which are not downloaded at all. On Confluence Cloud the download is redirected to Atlassian's media service; the redirect is followed without sending your credentials to it. An attachment that cannot be downloaded, such as a restricted one, is skipped with a warning, and the 30-second timeout applies to each read rather than to the whole file, so large attachments can finish. The text entered when a file was uploaded is exported with it and scanned too. To scan the comments of a space, search for them with `type = comment`; no extra option is needed.
-
-A search that returns databases (`--cql "type = database"`) only gets their metadata, because the cells are not part of a search result. Add `--include-databases` to also fetch the fields and rows of each database and scan its text cells, once as JSON and once as plain `field: text` lines. Kingfisher reads them from the Confluence Cloud v2 API (`/wiki/api/v2/databases/{id}/fields` and `/entries`), which Atlassian marks as experimental and may change. A database that cannot be read, such as one Confluence rejects as too large, is skipped with a warning. The option is off by default.
-
-Each page body is scanned twice: as exported (JSON that keeps the Confluence markup) and as a plain-text copy with the tags removed and entities such as `&amp;` decoded, so a secret containing `&`, `<`, quotes or backslashes is matched as it was typed. The same finding is reported once.
+- `--include-versions` scans earlier versions of matching pages, blog posts and
+  comments on Confluence Cloud. It includes the latest edit note without
+  repeating the current body. Findings link to the page version or comment.
+- Use `--status archived`, `--status trashed` or `--status draft` to list pages
+  and blog posts outside current CQL results. Repeat `--status` or
+  `--space KEY` to combine selections. With a status, `--cql` is optional.
+  `--max-results` applies separately to the search and the combined status list.
+- `--status current` lists current pages and blog posts directly through the
+  Cloud API when the search index misses content. Add `--include-attachments`
+  to fetch their files. Pages also found by CQL are scanned once.
+- `--include-attachments` downloads files returned by an attachment query such
+  as `--cql "type = attachment and space = DOCS"`. Upload comments are scanned
+  even without file downloads. Kingfisher honors `--max-file-size` and
+  `--skip-file-extension`, skips unreadable files with a warning and keeps
+  credentials off cross-origin download redirects.
+- `--include-databases` scans text cells in databases returned by
+  `--cql "type = database"`. This uses an experimental Confluence Cloud API.
+  Kingfisher warns and skips databases it cannot read.
 
 ```bash
 KF_CONFLUENCE_USER="user@example.com" KF_CONFLUENCE_TOKEN="token" \
@@ -2153,20 +1906,24 @@ KF_TEAMS_TOKEN="eyJ0..." kingfisher scan teams "akia" \
     --max-results 1000
 ```
 
-The token must be a Microsoft Graph API access token with `ChannelMessage.Read.All` (application) or `Chat.Read` (delegated) permissions. You can obtain one via Azure AD app registration or the Azure CLI:
+Supply `KF_TEAMS_TOKEN` with permission to search Teams messages in the
+authorized Microsoft 365 work or school account. Kingfisher calls Microsoft
+Graph’s `/v1.0/search/query` endpoint with the `chatMessage` entity type.
+Search results depend on the account’s access. Check that a known message
+is visible before relying on a clean scan.
+
+---
+
+## Postman
+
+Set `KF_POSTMAN_TOKEN` or `POSTMAN_API_KEY` and select a workspace, collection
+or environment. The default cap is 100 resources across the scan, including
+workspace records. See [Postman integration](INTEGRATIONS.md#postman) for
+additional selectors and limits.
 
 ```bash
-az login
-KF_TEAMS_TOKEN=$(
-  az account get-access-token \
-    --resource https://graph.microsoft.com \
-    --query accessToken \
-    -o tsv
-)
-kingfisher scan teams "secret OR password"
+kingfisher scan postman --workspace "$WORKSPACE_ID" --redact --format json
 ```
-
-**Note:** Microsoft Graph does not support personal Microsoft accounts for Teams chat operations. Teams scanning requires a **Microsoft 365 work or school account**; free/personal Teams accounts are not supported by the Graph API.
 
 ---
 
@@ -2181,18 +1938,15 @@ Kingfisher validates TLS certificates when connecting to endpoints during secret
 | Mode | Description |
 | ---- | ----------- |
 | `strict` | **Default.** Full WebPKI certificate validation: trusted CA chain, hostname match, certificate not expired. |
-| `lax` | Accept self-signed or unknown CA certificates for rules that opt into it. Still enforces TLS 1.2+. Useful for database connections using self-signed certs or private CAs (e.g., Amazon RDS). |
+| `lax` | During a scan, permit certificate-verification bypass for rules with `tls_mode: lax`. Direct `validate` applies lax mode globally. |
 | `off` | Disable all certificate validation. Use with extreme caution. |
 
 ### When to use `--tls-mode=lax`
 
-The `lax` mode is designed for environments where:
-
-- **Database connections** use self-signed certificates (common for PostgreSQL, MySQL, MongoDB)
-- **Private CAs** are used (e.g., Amazon RDS uses an Amazon-issued CA that may not be in your system trust store)
-- **Internal services** have certificates not signed by public CAs
-
-Rules must opt into lax TLS by declaring `tls_mode: lax` in their definition. When you pass `--tls-mode=lax`, only rules with this declaration will use relaxed certificate validation. SaaS API validators (GitHub, Slack, AWS, etc.) always use strict validation regardless of this flag.
+Prefer `strict`. If a validator must connect to a private service with an
+untrusted certificate, check its TLS behavior before enabling `lax`. Hostname
+and expiration checks are not guaranteed. The scan-time rule opt-in does not
+limit direct `kingfisher validate --tls-mode lax`.
 
 HTTPS credential URIs also always use strict certificate validation because Kingfisher sends the
 embedded username and password after the endpoint issues a Basic Auth challenge. The `lax` and
@@ -2204,7 +1958,7 @@ embedded username and password after the endpoint issues a Basic Auth challenge.
 # Default: strict TLS everywhere
 kingfisher scan ./repo
 
-# Lax TLS for database connection rules (Postgres, MySQL, MongoDB, JDBC, JWT)
+# Lax TLS for opted-in rules such as betterleaks.mongodb-connection-string
 kingfisher scan --tls-mode=lax ./repo
 
 # Disable all TLS validation (not recommended)
@@ -2291,7 +2045,7 @@ kingfisher validate --allow-internal-ips \
 
 ## Understanding the Scan Summary
 
-After each scan, Kingfisher displays a summary with validation statistics:
+The interactive summary includes validation counters. Structured JSON reports expose them in `metadata.summary`.
 
 ```
 ==========================================
@@ -2313,7 +2067,7 @@ Scan Summary:
 | Counter | Description |
 | ------- | ----------- |
 | **Successful Validations** | Findings classified as `Active Credential`. With `--validation-filter actionable`, assumed-valid and locally-derived findings are also counted here so the total matches the actionable set. |
-| **Failed Validations** | Findings classified as `Inactive Credential`: the provider authoritatively rejected the credential. |
+| **Failed Validations** | `Inactive Credential` (provider rejection) or `Invalid Cryptographic Material` (local rejection). |
 | **Skipped Validations** | Findings classified as `Validation Skipped` or `Canary Token (Skipped)`, plus assumed-valid and locally-derived findings unless `--validation-filter actionable` is used. |
 
 These summary counters do not cover every validation status. In particular,
@@ -2322,11 +2076,11 @@ have separate summary counters.
 
 ### Finding Validation Statuses
 
- The ` |Validation......: ` line on a finding describes the semantic validation result:
+Read the validation label or its machine-readable outcome for each finding.
 
 | Finding status | Machine-readable outcome | Meaning |
 | -------------- | ------------------------ | ------- |
-| **Active Credential** | `verified_active` | A live or cryptographic validator proved that the credential is usable. |
+| **Active Credential** | `verified_active` | A validator verified the credential as active. |
 | **Assumed Valid (Not Live-Validated)** | `assumed` | The rule identified secret material with high confidence without proving that the credential is currently usable. It is included by `actionable`, but not by `active`/`--only-valid`. |
 | **Locally Derived** | `locally_derived` | Network-free cryptographic validation accepted key material and derived public metadata. This proves structure, not current activity or ownership. It is included by `actionable`, but not by `active`/`--only-valid`. |
 | **Invalid Cryptographic Material** | `invalid_material` | Network-free parsing or curve validation rejected the captured material. |
@@ -2363,75 +2117,13 @@ When a validation is skipped, the finding will show:
   |__Response......: Validation skipped - missing dependent rules: helper-rule-id
 ```
 
-This distinction helps you understand validation coverage: **Failed Validations** represent
-authoritative provider rejections, while **Skipped Validations** indicate that validation could
-not be attempted and may need additional context.
-
 ---
 
 ## Environment Variables
 
-| Variable          | Purpose                      |
-| ----------------- | ---------------------------- |
-| `KF_GITHUB_TOKEN` | GitHub personal access token or pre-minted App installation token |
-| `KF_GITHUB_MAX_RETRY_WAIT_SECS` | Total retry waiting per GitHub discovery/artifact API read, in seconds (default: `120`; `0` disables positive-delay waits) |
-| `KF_GITHUB_APP_ID` | GitHub App ID used to mint installation tokens |
-| `KF_GITHUB_APP_INSTALLATION_ID` | GitHub App installation ID |
-| `KF_GITHUB_APP_PRIVATE_KEY` | GitHub App RSA private key as PEM content |
-| `KF_GITHUB_APP_PRIVATE_KEY_PATH` | Expandable path to a GitHub App RSA private key PEM file (alternative to `KF_GITHUB_APP_PRIVATE_KEY`) |
-| `KF_GITLAB_TOKEN` | GitLab Personal Access Token |
-| `KF_GITEA_TOKEN` | Gitea Personal Access Token |
-| `KF_GITEA_USERNAME` | Username for private Gitea clones (used with `KF_GITEA_TOKEN`) |
-| `KF_AZURE_TOKEN` / `KF_AZURE_PAT` | Azure Repos Personal Access Token |
-| `KF_AZURE_USERNAME` | Username to use with Azure Repos PATs (defaults to `pat` when unset) |
-| `KF_AZURE_STORAGE_SAS` | Azure Blob SAS query string with read/list permission |
-| `KF_AZURE_STORAGE_KEY` | Azure Storage base64 account key |
-| `KF_AZURE_STORAGE_ACCOUNT` | Signing account for Blob account keys on custom endpoints or emulators |
-| `KF_AZURE_STORAGE_TOKEN` | Microsoft Entra bearer access token for the Storage resource |
-| `KF_BITBUCKET_TOKEN` | Bitbucket Cloud workspace API token or Bitbucket Server PAT |
-| `KF_BITBUCKET_USERNAME` | Optional Bitbucket username for legacy app passwords or server tokens |
-| `KF_BITBUCKET_APP_PASSWORD` | Legacy Bitbucket app password (deprecated September 9, 2025; disabled June 9, 2026) |
-| `KF_BITBUCKET_OAUTH_TOKEN` | Bitbucket OAuth or PAT token |
-| `KF_HUGGINGFACE_TOKEN` | Hugging Face access token for API enumeration and git cloning |
-| `KF_HUGGINGFACE_USERNAME` | Optional username for Hugging Face git operations (defaults to `hf_user`) |
-| `KF_JIRA_TOKEN`   | Jira API token               |
-| `KF_JIRA_USER`    | Jira account email; required with `KF_JIRA_TOKEN` for Jira Cloud API tokens |
-| `KF_CONFLUENCE_TOKEN` | Confluence API token      |
-| `KF_CONFLUENCE_USER` | Confluence account email; required with `KF_CONFLUENCE_TOKEN` for Confluence Cloud API tokens |
-| `KF_SLACK_TOKEN`  | Slack API token              |
-| `KF_TEAMS_TOKEN`  | Microsoft Graph API token for Teams message search |
-| `KF_DOCKER_TOKEN` | Docker registry token (`user:pass` or bearer token). If unset, credentials from the Docker keychain are used |
-| `KF_AWS_KEY`, `KF_AWS_SECRET`, and `KF_AWS_SESSION_TOKEN` | AWS credentials for S3 bucket scanning. Session token is optional, for temporary credentials |
-
-Set them temporarily per command:
-
-```bash
-KF_GITLAB_TOKEN="glpat-…" kingfisher scan gitlab --group my-group
-```
-
-Or export for the session:
-
-```bash
-export KF_GITLAB_TOKEN="glpat-…"
-```
-
-To authenticate Jira requests:
-
-```bash
-export KF_JIRA_TOKEN="token"
-# Jira Cloud API tokens also require the account email.
-export KF_JIRA_USER="user@example.com"
-```
-
-To authenticate Confluence requests:
-
-```bash
-export KF_CONFLUENCE_TOKEN="token"
-# Confluence Cloud API tokens also require the account email.
-export KF_CONFLUENCE_USER="user@example.com"
-```
-
-_If no token is provided Kingfisher still works for public repositories._
+The [integration variables](INTEGRATIONS.md#environment-variables) table lists
+credentials and settings for each provider. Set them in your shell or CI secret
+store. Keep credentials out of clone URLs, scan reports and committed config files.
 
 ---
 
@@ -2446,7 +2138,10 @@ _If no token is provided Kingfisher still works for public repositories._
 | 200  | Visible findings discovered    |
 | 205  | Visible validated findings discovered |
 
-Finding exit codes (`0`, `200`, `205`) reflect visible matches. Best-effort
+Finding exit codes (`0`, `200`, `205`) reflect visible matches after
+`--only-valid` or `--validation-filter`. An empty filtered result exits 0.
+An actionable result with only assumed or locally derived findings exits 200.
+A verified active result takes precedence and exits 205. Best-effort
 scanning can continue after a repository enumeration or read error and return one
 of these codes with partial coverage. Automated workflows should also inspect
 `audit.summary.scan_partial`, `audit.summary.scan_failed`, and repository statuses

@@ -1219,18 +1219,14 @@ pub async fn fetch_jira_issues(
         return Ok(Vec::new());
     }
     let max_results = args.input_specifier_args.max_results;
-    let output_dir = {
-        let ds = datastore.lock().unwrap();
-        ds.clone_root()
-    };
-    let output_dir = output_dir.join("jira_issues");
-    let _paths = jira::download_issues_to_dir(
+    let output_dir = datastore.lock().unwrap().atlassian_root().join("jira_issues");
+    jira::download_issues_to_dir_with_options(
         &jira_url,
         jql,
         max_results,
         global_args.ignore_certs,
         &output_dir,
-        jira::DownloadIssueArtifactsOptions {
+        jira::JiraFetchOptions {
             include_comments: args.input_specifier_args.jira_include_comments,
             include_changelog: args.input_specifier_args.jira_include_changelog,
             include_attachments: args.input_specifier_args.jira_include_attachments,
@@ -1264,12 +1260,8 @@ pub async fn fetch_confluence_pages(
         return Ok(Vec::new());
     }
     let max_results = args.input_specifier_args.max_results;
-    let output_root = {
-        let ds = datastore.lock().unwrap();
-        ds.clone_root()
-    };
-    let output_dir = output_root.join("confluence_pages");
-    let paths = confluence::download_pages_to_dir(
+    let output_dir = datastore.lock().unwrap().atlassian_root().join("confluence_pages");
+    let paths = confluence::download_pages_to_dir_with_options(
         confluence_url,
         cql,
         max_results,
@@ -1525,6 +1517,7 @@ pub async fn fetch_s3_objects(
         args.no_inline_ignore,
         !args.no_ignore_if_contains,
     )?
+    .with_builtin_safe_list(!args.no_safe_list)
     .with_resource_limits(args.content_filtering_args.resource_limits());
     let mut processor = BlobProcessor { matcher };
     let _scanning_progress = crate::scan_progress::scanning();
@@ -1604,6 +1597,7 @@ pub async fn fetch_huggingface_objects(
         args.no_inline_ignore,
         !args.no_ignore_if_contains,
     )?
+    .with_builtin_safe_list(!args.no_safe_list)
     .with_resource_limits(args.content_filtering_args.resource_limits());
     let mut processor = BlobProcessor { matcher };
     let _scanning_progress = crate::scan_progress::scanning();
@@ -1687,6 +1681,7 @@ pub async fn fetch_gcs_objects(
         args.no_inline_ignore,
         !args.no_ignore_if_contains,
     )?
+    .with_builtin_safe_list(!args.no_safe_list)
     .with_resource_limits(args.content_filtering_args.resource_limits());
     let mut processor = BlobProcessor { matcher };
     let _scanning_progress = crate::scan_progress::scanning();
@@ -1765,6 +1760,7 @@ pub async fn fetch_azure_blobs(
         args.no_inline_ignore,
         !args.no_ignore_if_contains,
     )?
+    .with_builtin_safe_list(!args.no_safe_list)
     .with_resource_limits(args.content_filtering_args.resource_limits());
     let mut processor = BlobProcessor { matcher };
     let _scanning_progress = crate::scan_progress::scanning();

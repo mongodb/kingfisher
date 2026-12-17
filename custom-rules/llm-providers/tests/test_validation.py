@@ -136,7 +136,7 @@ class RuleDetectionTests(unittest.TestCase):
         }
         self.assertEqual(len(pack_ids), 78)
         self.assertEqual(pack_ids - builtin_ids, set())
-        self.assertEqual(len(builtin_ids), 607)
+        self.assertEqual(len(builtin_ids), 609)
         with tempfile.TemporaryDirectory() as directory:
             sample = Path(directory) / "sample.env"
             sample.write_text(
@@ -660,16 +660,82 @@ class RuleValidationTests(unittest.TestCase):
 
     def test_assemblyai_synthetic_tokens(self):
         rule = built_in_rule("betterleaks.assemblyai-api-key")
-        for invalid in (
-            (401, {"error": "Authentication error, API token missing/invalid"}),
-            (409, {"error": "This API key has been disabled or deleted. Contact support for details."}),
-        ):
-            self.assert_probe(
-                rule["id"], json.dumps({"rules": [rule]}), "https://api.assemblyai.com",
-                "GET", "/v2/transcript?limit=1", "Authorization", OPAQUE_KEY, OPAQUE_KEY,
-                {"transcripts": [], "page_details": {"result_count": 0}}, invalid,
-                inconclusive=(409, {"error": "Project conflict"}),
+        source = json.dumps({"rules": [rule]})
+        expected_path = "/v2/transcript/00000000-0000-0000-0000-000000000000"
+        with tempfile.TemporaryDirectory() as directory, loopback() as (server, local):
+            fixture = Path(directory) / "rules.yml"
+            fixture.write_text(
+                user_rule(source, "https://api.assemblyai.com", local),
+                encoding="utf-8",
             )
+            cases = [
+                (400, {"error": "transcript id not found"}, "verified_active"),
+                (401, {"error": "Authentication error, API token missing/invalid"}, "verified_inactive"),
+                (409, {"error": "This API key has been disabled or deleted. Contact support for details."}, "verified_inactive"),
+                (409, {"error": "Project conflict"}, "unavailable"),
+                (400, {"error": "unrelated validation error"}, "unavailable"),
+                (200, {"unexpected": True}, "unavailable"),
+                (403, {"error": "forbidden"}, "unavailable"),
+                (429, {"error": "rate limited"}, "unavailable"),
+                (302, {}, "unavailable"),
+            ]
+            for status, payload, outcome in cases:
+                with self.subTest(status=status, payload=payload, outcome=outcome):
+                    server.response_status = status
+                    server.response_body = payload
+                    server.requests.clear()
+                    result = validate_file(fixture, rule["id"], OPAQUE_KEY)
+                    self.assertEqual(result["validation_outcome"], outcome)
+                    [(method, path, headers, _)] = server.requests
+                    self.assertEqual((method, path), ("GET", expected_path))
+                    auth_headers = {key.lower(): value for key, value in headers.items()}
+                    self.assertEqual(auth_headers["authorization"], OPAQUE_KEY)
+
+    def test_deepgram_upstream_validation(self):
+        rule = built_in_rule("betterleaks.deepgram-api-key")
+        source = json.dumps({"rules": [rule]})
+        key = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+        with tempfile.TemporaryDirectory() as directory, loopback() as (server, local):
+            fixture = Path(directory) / "rules.yml"
+            fixture.write_text(
+                user_rule(source, "https://api.deepgram.com", local),
+                encoding="utf-8",
+            )
+            cases = [
+                (200, {"subject": "user-1", "first_name": "Ada", "email": "ada@example.test", "scopes": ["usage:read"]}, "verified_active"),
+                (401, {"err_code": "INVALID_AUTH"}, "verified_inactive"),
+                (403, {"error": "forbidden"}, "unavailable"),
+                (429, {"error": "rate limited"}, "unavailable"),
+                (302, {}, "unavailable"),
+            ]
+            for status, payload, outcome in cases:
+                with self.subTest(status=status, outcome=outcome):
+                    server.response_status = status
+                    server.response_body = payload
+                    server.requests.clear()
+                    result = validate_file(fixture, rule["id"], key)
+                    self.assertEqual(result["validation_outcome"], outcome)
+                    [(method, path, headers, _)] = server.requests
+                    self.assertEqual((method, path), ("GET", "/v1/auth/token"))
+                    auth_headers = {key_.lower(): value for key_, value in headers.items()}
+                    self.assertEqual(auth_headers["authorization"], f"Token {key}")
+
+            server.response_status = 200
+            server.response_body = {
+                "subject": "user-1",
+                "first_name": "Ada",
+                "email": "ada@example.test",
+                "scopes": ["usage:read"],
+            }
+            server.requests.clear()
+            [analysis] = execute([
+                "blast-radius", "--no-builtins", "--allow-internal-ips", "--rules-path",
+                str(fixture), "--rule", rule["id"], key,
+            ])
+            self.assertEqual(analysis["result"]["identity"]["id"], "user-1")
+            bl_analysis = analysis["result"]["provider_metadata"]["betterleaks_analysis"]
+            self.assertEqual(bl_analysis["identity"]["email"], "ada@example.test")
+            self.assertEqual(bl_analysis["metadata"]["scopes"], ["usage:read"])
 
     def test_elevenlabs_invalid_key_in_http_400(self):
         rule = built_in_rule("betterleaks.elevenlabs-api-key")

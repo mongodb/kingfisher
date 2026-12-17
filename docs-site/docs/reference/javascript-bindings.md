@@ -1,11 +1,11 @@
 ---
 title: "JavaScript and TypeScript SDK"
-description: "Explore Kingfisher's stable Node SDK (1.1.2) with native Node-API detection, validation, revocation, and VS Code workspace extensions."
+description: "Explore Kingfisher's stable Node SDK (1.1.3) with native Node-API detection, validation, revocation, and VS Code workspace extensions."
 ---
 
 # Kingfisher for JavaScript and TypeScript
 
-This guide covers the prepared stable release **1.1.2** of the
+This guide covers the prepared stable release **1.1.3** of the
 `kingfisher-secret-scanner` npm SDK.
 It exposes Kingfisher's Rust components in-process through napi-rs and Node-API.
 Install with npm and import/require `kingfisher-secret-scanner` in JavaScript. No
@@ -55,7 +55,7 @@ credential disclosure, revocation, package publication, or release tags from a r
 | Use TypeScript in an application | [TypeScript recipe](#typescript-application), [typed source](https://github.com/mongodb/kingfisher/blob/main/javascript/examples/typed-scan.mts) | Local detection |
 | Configure/release on npm | [npm publishing setup](https://github.com/mongodb/kingfisher/blob/main/docs/PUBLISHING.md#npm-publishing-with-github-actions) | Explicit account changes, registry writes and release tags |
 
-### Run the safe teaching examples before publication
+### Run the examples from a checkout
 
 First [build and test the checkout](#build-and-test-from-a-checkout) with a
 [supported Node runtime](#nodejs-and-vs-code-support). Then run these commands from
@@ -77,8 +77,8 @@ its inputs, output fields, success/failure signals, side effects and production 
 The quickstart reports three phases with one **synthetic, redacted** finding in each.
 The mock's default summary has one validation request and **zero revocations**.
 These are demonstrations, not extra built-in detectors or production credentials.
-The project recipe uses its teaching rule only with no arguments; supplying local
-paths selects the full built-in catalog for a realistic scan.
+With no arguments the project recipe uses a synthetic fixture and one teaching
+rule. Supplying local paths selects the default medium- and high-confidence built-ins.
 
 ### Adapt an example to an installed package
 
@@ -86,7 +86,7 @@ After publication, create an application directory and run:
 
 ```sh
 npm init -y
-npm install kingfisher-secret-scanner@1.1.2 --ignore-scripts
+npm install kingfisher-secret-scanner@1.1.3 --ignore-scripts
 ```
 
 Use `import { Scanner } from 'kingfisher-secret-scanner'` in a `.mjs` file,
@@ -178,8 +178,8 @@ npm exec -- tsc -p tsconfig.json
 node dist/scan.mjs
 ```
 
-Expected: one JSON object containing `input` and `findings`; the sample normally
-has `findings: []`. Replace the data with authorized input, not your compiler flags.
+Expect one JSON object containing `input` and `findings`. The sample normally
+has `findings: []`.
 Native packages must remain external in bundlers and be shipped for the actual
 runtime OS/CPU; do not bundle the `.node` file into a browser or edge isolate.
 
@@ -238,7 +238,7 @@ All subpaths share one native addon and the same classes:
 | Import | API |
 | --- | --- |
 | `kingfisher-secret-scanner` | All public exports, including the SDK `version` string |
-| `kingfisher-secret-scanner/core` | `Finding`, `shannonEntropy`, `version`, errors |
+| `kingfisher-secret-scanner/core` | `Finding`, `shannonEntropy`, `KingfisherError`, `AbortError`, `TimeoutError` |
 | `kingfisher-secret-scanner/rules` | `Rules` |
 | `kingfisher-secret-scanner/scanner` | `Scanner`, `DetectionScanner`, `DetectionPolicy`, `CancellationToken`, `ScanResult` |
 | `kingfisher-secret-scanner/inputs` | `ScanInput`, `filesystem`, `expandArchives`, `expandContent`, `gitHistory` |
@@ -250,11 +250,23 @@ CommonJS `require()` and ESM named/default imports are supported at the root and
 all listed subpaths, with TypeScript declarations. For example,
 `import sdk from 'kingfisher-secret-scanner'` exposes `sdk.Scanner`, the same class
 as a named ESM import or CommonJS `require()`.
-`Rules.load({ paths: ["company.yml", "team.toml"], builtins: false })` loads custom
-Kingfisher YAML or Betterleaks TOML using the shared Rust loader. Directories may
-contain both formats. Custom TOML IDs gain the `custom.` prefix. `metadata()`,
-`detail(exactId)` and `resolve(selector)` are offline. Selection supports exact
-IDs, unambiguous display names and ID families, never fuzzy execution.
+
+### Load and test custom rules
+
+Run `node examples/custom-rules.mjs` in a built `javascript/` checkout.
+The [example](https://github.com/mongodb/kingfisher/blob/main/javascript/examples/custom-rules.mjs) loads two synthetic
+rules with built-ins disabled and checks both IDs against one in-memory input.
+The [YAML rule](https://github.com/mongodb/kingfisher/blob/main/javascript/examples/fixtures/acme-token.yml) keeps its ID
+`acme.example-token`. The [TOML rule](https://github.com/mongodb/kingfisher/blob/main/javascript/examples/fixtures/acme-token.toml)
+loads as `custom.acme-example-toml`.
+
+To use your [own rules](../rules/overview.md), pass files or mixed-format directories to
+`await Rules.load({ paths: ["company.yml", "team.toml"], builtins: false })`.
+Omit `builtins: false` to include the bundled catalog. Use `metadata()` to
+check loaded IDs, `detail(exactId)` to inspect definitions, and `resolve(selector)`
+for exact IDs, unambiguous display names or ID families. Inspection is offline.
+It masks OAuth2 usernames, passwords and client secrets, but other literals in
+custom rules can still be sensitive.
 
 The shared catalog includes `betterleaks.generic-api-key` at static low confidence, retaining all
 rejection filters but no confidence-upgrade branch. The default `Rules.load()` uses medium
@@ -475,10 +487,10 @@ or use a 200 status/`revocationSupported` boolean as proof of activity.
 
 Validation may send credentials to provider URLs defined by trusted rules. It
 never runs revocation or analysis automatically. `maxResponseBytes` defaults to
-1 MiB per response; **`0` disables the response-size cap**, rather than blocking
-responses. Keep a finite cap for untrusted or large responses. Use structured outcomes:
-unexpected success bodies, rate limits and transport failures are not inactive
-credentials. `validator.analyze(result)` explicitly uses the rule's analysis
+1 MiB. Positive overrides apply to YAML HTTP. Zero disables body-size limits
+for YAML HTTP, Betterleaks and gRPC. Keep a finite cap for untrusted responses.
+Unexpected success bodies, rate limits and transport failures leave credential
+status inconclusive. `validator.analyze(result)` explicitly uses the rule's analysis
 program and original private evidence; provider bodies/evidence are never in
 ordinary validation reports. Analysis may make additional authorized provider
 requests; it is not an automatic part of validation.
