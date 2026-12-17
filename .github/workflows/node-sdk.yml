@@ -142,9 +142,12 @@ jobs:
           foreach ($line in $variables) {
             if ($line -match '^([^=]+)=(.*)$') { $line | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
           }
+      # Retain CMake for AWS-LC; Vectorscan uses a prebuilt archive.
       - name: macOS native prerequisites
         if: runner.os == 'macOS'
-        run: brew install cmake boost
+        run: |
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          brew list pkg-config >/dev/null 2>&1 || brew install pkg-config
       - run: npm ci --ignore-scripts
       - uses: ./.github/actions/vectorscan-prebuilt
         with:
