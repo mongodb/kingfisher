@@ -199,6 +199,8 @@ impl Default for Validation {
 struct Finding {
     fingerprint: String,
     path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_file: Option<String>,
     #[serde(default)]
     line: u32,
     #[serde(default)]
@@ -272,6 +274,9 @@ impl Row {
         if row.rule.name.is_empty() {
             row.rule.name.clone_from(&row.rule.id);
         }
+        if finding.source_file.as_deref().is_some_and(str::is_empty) {
+            finding.source_file = None;
+        }
         let validation = &mut finding.validation;
         if legacy {
             // Older reports only included the display label.
@@ -300,9 +305,18 @@ impl Row {
             );
         } else {
             // Keep this tuple stable across comparisons. Fingerprints alone
-            // omit the repository, path and rule.
-            let identity =
-                ["kingfisher", repo, &repo_id, &row.rule.id, &finding.path, &finding.fingerprint];
+            // omit the repository, path, downloaded source file, and rule.
+            let mut identity = vec![
+                "kingfisher",
+                repo,
+                &repo_id,
+                &row.rule.id,
+                &finding.path,
+                &finding.fingerprint,
+            ];
+            if let Some(source_file) = finding.source_file.as_deref() {
+                identity.push(source_file);
+            }
             row.comparison = History {
                 id: hex::encode(Sha256::digest(serde_json::to_vec(&identity)?)),
                 last_outcome: validation.outcome,
@@ -564,13 +578,11 @@ impl Diff {
             if let Some(repo) = &row.finding.git_metadata {
                 write!(out, "{}  ", safe(&repo.repository_url))?;
             }
-            write!(
-                out,
-                "{}:{}  [{}]",
-                safe(&row.finding.path),
-                row.finding.line,
-                safe(&row.finding.fingerprint)
-            )?;
+            write!(out, "{}:{}", safe(&row.finding.path), row.finding.line)?;
+            if let Some(source_file) = &row.finding.source_file {
+                write!(out, " ({})", safe(source_file))?;
+            }
+            write!(out, "  [{}]", safe(&row.finding.fingerprint))?;
             for (enabled, label) in
                 [(state.newly_active, "newly active"), (state.new_rule, "new rule")]
             {

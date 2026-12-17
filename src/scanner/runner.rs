@@ -675,6 +675,7 @@ fn deduplicate_new_matches(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_scan_audit_context(
     args: &scan::ScanArgs,
     rules_db: &RulesDatabase,
@@ -683,6 +684,7 @@ fn build_scan_audit_context(
     start_time: Instant,
     scan_started_at: chrono::DateTime<chrono::Local>,
     update_status: &crate::update::UpdateStatus,
+    pre_commit_files: bool,
 ) -> crate::reporter::ScanAuditContext {
     let totals = compute_scan_totals(datastore, args, matcher_stats.as_ref());
     crate::reporter::ScanAuditContext {
@@ -697,6 +699,7 @@ fn build_scan_audit_context(
         running_version: Some(update_status.running_version.clone()),
         latest_version: update_status.latest_version.clone(),
         update_check_status: Some(update_status.check_status.as_str().to_string()),
+        pre_commit_files,
     }
 }
 
@@ -1067,6 +1070,7 @@ async fn run_sequential_scan(
         start_time,
         scan_started_at,
         update_status,
+        pre_commit_files.is_some(),
     );
     crate::scan_progress::phase("Writing report", 0, crate::scan_progress::PhaseKind::Other);
     crate::scan_progress::finish_terminal();
@@ -1572,6 +1576,7 @@ async fn run_parallel_scan(
             start_time,
             scan_started_at,
             update_status,
+            false,
         );
         crate::scan_progress::phase("Writing report", 0, crate::scan_progress::PhaseKind::Other);
         crate::scan_progress::finish_terminal();
@@ -1625,6 +1630,7 @@ async fn run_parallel_scan(
             start_time,
             scan_started_at,
             update_status,
+            false,
         );
         crate::scan_progress::phase("Writing report", 0, crate::scan_progress::PhaseKind::Other);
         crate::scan_progress::finish_terminal();

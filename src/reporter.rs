@@ -385,6 +385,7 @@ pub struct ScanAuditContext {
     pub running_version: Option<String>,
     pub latest_version: Option<String>,
     pub update_check_status: Option<String>,
+    pub pre_commit_files: bool,
 }
 
 impl DetailsReporter {

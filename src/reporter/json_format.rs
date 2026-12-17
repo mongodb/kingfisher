@@ -62,11 +62,13 @@ impl DetailsReporter {
         let rules = self.datastore.lock().unwrap().get_rules()?;
         let mut rule_ids: Vec<_> = rules.iter().map(|rule| rule.id()).collect();
         rule_ids.sort_unstable();
-        // Changes to baseline contents or validation availability can make an
-        // unchanged finding disappear even when the flags are identical.
+        // Changes to baseline contents, validation availability, or pre-commit
+        // file selection can make an unchanged finding disappear even when the
+        // flags and repository audit look identical.
         let filtered_results = args.manage_baseline
             || args.baseline_file.is_some()
-            || args.effective_validation_filter() != cli::commands::scan::ValidationFilter::All;
+            || args.effective_validation_filter() != cli::commands::scan::ValidationFilter::All
+            || self.audit_context.as_ref().is_some_and(|ctx| ctx.pre_commit_files);
         let snapshot =
             Snapshot { report, rule_ids, scan_scope: scan_scope(args)?, filtered_results };
         serde_json::to_writer(writer, &snapshot)?;

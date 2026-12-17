@@ -997,6 +997,7 @@ async fn async_main(
                                 update_check_status: Some(
                                     update_status.check_status.as_str().to_string(),
                                 ),
+                                pre_commit_files: pre_commit_files.is_some(),
                             };
                             let reporter = DetailsReporter {
                                 datastore: Arc::clone(&datastore),

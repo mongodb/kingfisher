@@ -247,3 +247,142 @@ fn refuses_malformed_inputs_without_replacing_existing_files() -> Result<()> {
     assert_eq!(fs::read_to_string(root.join("valid"))?, report);
     Ok(())
 }
+
+#[test]
+fn pre_commit_file_scans_cannot_resolve_omitted_files() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    let rules = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("legacy_custom_revocation.yml");
+    fs::write(root.join("first.txt"), "ghp_zSRy4fRFcO1twT3f\n")?;
+    fs::write(root.join("second.txt"), "glpat-L3g5Dp2Km7Sb3C0q\n")?;
+
+    for (output, format, file) in [
+        ("hook-first.json", "json", "first.txt"),
+        ("hook-second.json", "json", "second.txt"),
+        ("hook-second.jsonl", "jsonl", "second.txt"),
+    ] {
+        cli(root, "scan")
+            .args([
+                "--pre-commit-files",
+                "--no-update-check",
+                "--no-validate",
+                "--load-builtins=false",
+                "--no-rule-cache",
+                "--rules-path",
+            ])
+            .arg(&rules)
+            .args(["--format", format, "-o", output, "", file])
+            .assert()
+            .code(200);
+    }
+
+    for second in ["hook-second.json", "hook-second.jsonl"] {
+        let report = output_json(&mut diff(root, "hook-first.json", second))?;
+        let summary = &report["comparison"]["summary"];
+        assert_eq!(summary["new"], 1);
+        assert_eq!(summary["resolved"], 0);
+        assert_eq!(summary["unconfirmed"], 1);
+        assert_eq!(row(&report, "first.txt")["comparison"]["change"], "unconfirmed");
+        assert_eq!(row(&report, "second.txt")["comparison"]["change"], "new");
+    }
+
+    let hook_first: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("hook-first.json"))?)?;
+    let hook_second: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("hook-second.json"))?)?;
+    assert_eq!(hook_first["filtered_results"], true);
+    assert_eq!(hook_second["filtered_results"], true);
+    assert_eq!(hook_first["scan_scope"], hook_second["scan_scope"]);
+    let audited_root = hook_first["audit"]["repositories"][0]["repository"]
+        .as_str()
+        .expect("audited pre-commit repository root");
+
+    // A full scan followed by a hook scan must not resolve omitted files either.
+    cli(root, "scan")
+        .arg(audited_root)
+        .args([
+            "--git-history=none",
+            "--no-update-check",
+            "--no-validate",
+            "--load-builtins=false",
+            "--no-rule-cache",
+            "--rules-path",
+        ])
+        .arg(&rules)
+        .args(["--format", "json", "-o", "full-before.json"])
+        .assert()
+        .code(200);
+    let full_to_hook = output_json(&mut diff(root, "full-before.json", "hook-second.json"))?;
+    assert_eq!(full_to_hook["comparison"]["summary"]["resolved"], 0);
+    assert_eq!(full_to_hook["comparison"]["summary"]["unconfirmed"], 2);
+    Ok(())
+}
+
+#[test]
+fn distinguishes_findings_by_source_file_on_same_url() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    let issue_url = "https://example.atlassian.net/browse/PROJ-1";
+    let attachment = |source_file: &str| {
+        let mut entry = finding(issue_url, "11", "not_attempted");
+        entry["finding"]["source_file"] = json!(source_file);
+        entry
+    };
+    let first_att = attachment("jira_issues/PROJ-1-att-a.txt");
+    let second_att = attachment("jira_issues/PROJ-1-att-b.txt");
+
+    fs::write(
+        root.join("before.json"),
+        snapshot(FIRST, &[first_att.clone(), second_att.clone()]).to_string(),
+    )?;
+    fs::write(
+        root.join("after.json"),
+        snapshot(SECOND, std::slice::from_ref(&first_att)).to_string(),
+    )?;
+
+    diff(root, "before.json", "after.json").args(["-o", "history.json"]).assert().success();
+    let report: Value = serde_json::from_str(&fs::read_to_string(root.join("history.json"))?)?;
+    let summary = &report["comparison"]["summary"];
+    assert_eq!(summary["known"], 1);
+    assert_eq!(summary["resolved"], 1);
+
+    let rows = report["findings"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let kept = rows
+        .iter()
+        .find(|r| r["finding"]["source_file"] == "jira_issues/PROJ-1-att-a.txt")
+        .unwrap();
+    let removed = rows
+        .iter()
+        .find(|r| r["finding"]["source_file"] == "jira_issues/PROJ-1-att-b.txt")
+        .unwrap();
+    assert_ne!(kept["comparison"]["id"], removed["comparison"]["id"]);
+    assert_eq!(kept["comparison"]["change"], "known");
+    assert_eq!(removed["comparison"]["change"], "resolved");
+
+    // Re-adding the second attachment across a saved diff tracks it as reintroduced.
+    fs::write(root.join("readded.json"), snapshot(THIRD, &[first_att, second_att]).to_string())?;
+    let next = output_json(&mut diff(root, "history.json", "readded.json"))?;
+    assert_eq!(next["comparison"]["summary"]["known"], 1);
+    assert_eq!(next["comparison"]["summary"]["reintroduced"], 1);
+    let back = next["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["finding"]["source_file"] == "jira_issues/PROJ-1-att-b.txt")
+        .unwrap();
+    assert_eq!(back["comparison"]["id"], removed["comparison"]["id"]);
+    assert_eq!(back["comparison"]["change"], "reintroduced");
+
+    let pretty = cli(root, "diff")
+        .args(["before.json", "after.json", "--format", "pretty"])
+        .assert()
+        .success();
+    let pretty_text = std::str::from_utf8(&pretty.get_output().stdout)?;
+    assert!(pretty_text.contains("jira_issues/PROJ-1-att-a.txt"));
+    assert!(pretty_text.contains("jira_issues/PROJ-1-att-b.txt"));
+    Ok(())
+}
