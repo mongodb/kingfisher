@@ -26,9 +26,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-// Betterleaks v2.0.0-rc.17.
-const BETTERLEAKS_REVISION: &str = "768c4b6a5c6fd9a85bff89435fa4750dd2d814fa";
-const BETTERLEAKS_SHA256: &str = "abde07fa130370a889e5425aadaa986f08e4df26c51d096c8113a0016d648d77";
+// Betterleaks v2.0.3.
+const BETTERLEAKS_REVISION: &str = "bc75d2b1c15aa90276023ec7fd4c61ef5853af76";
+const BETTERLEAKS_SHA256: &str = "6c675adc3afd513c5a2b613d3ad6a20784a823809a2c0bc750d2c05d03c3d6de";
 const BETTERLEAKS_WORDS_SHA256: &str =
     "d4dd5530d98f4ff343864ed71cfc0064abeae34e4f078edc0b46590c2da8fb47";
 const RULES: &str = "crates/kingfisher-rules";
@@ -205,6 +205,7 @@ fn generate(root: &Path, mode: Option<&str>) -> Result<()> {
     ])?;
     let docs = builtin_docs::generate_builtin_rules_page(&[&yaml, &veles_yaml, &kingfisher_yaml])?;
     let mut artifacts = BTreeMap::from([
+        (format!("{RULES}/data/betterleaks.toml.gz"), gzip(contents.as_bytes())?),
         (format!("{RULES}/data/betterleaks-words.txt.gz"), words),
         (format!("{RULES}/data/wordfreq-NOTICE.md"), wordfreq_notice.into_bytes()),
         (format!("{RULES}/data/wordfreq-LICENSE.txt"), wordfreq_license.into_bytes()),

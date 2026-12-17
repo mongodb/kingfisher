@@ -176,6 +176,20 @@ mod test {
     }
 
     #[test]
+    fn brave_search_api_key_requires_explicit_low_confidence_selection() {
+        let id = "betterleaks.brave-search-api-key";
+        let low = get_builtin_rules(Some(Confidence::Low)).unwrap();
+        assert_eq!(low.rules[id].confidence, Confidence::Low);
+        for minimum in [None, Some(Confidence::Medium), Some(Confidence::High)] {
+            let selected = get_builtin_rules(minimum).unwrap();
+            assert!(
+                !selected.rules.contains_key(id),
+                "Brave Search API key selected at {minimum:?}"
+            );
+        }
+    }
+
+    #[test]
     fn builtin_filters_have_no_confidence_changing_calls_or_unused_uri_bindings() {
         let rules = get_builtin_rules(Some(Confidence::Low)).unwrap();
         for rule in rules.rules.values() {
@@ -513,12 +527,12 @@ mod test {
     #[test]
     fn builtin_catalog_tracks_betterleaks_release() {
         let rules = get_builtin_rules(Some(Confidence::Low)).unwrap();
-        assert_eq!(rules.num_rules(), 607);
-        assert_eq!(get_builtin_rules(None).unwrap().num_rules(), 606);
+        assert_eq!(rules.num_rules(), 609);
+        assert_eq!(get_builtin_rules(None).unwrap().num_rules(), 607);
         let provenance: serde_json::Value = serde_json::from_str(BUILTIN_RULE_PROVENANCE).unwrap();
         assert_eq!(
             provenance["betterleaks"]["revision"],
-            "768c4b6a5c6fd9a85bff89435fa4750dd2d814fa"
+            "bc75d2b1c15aa90276023ec7fd4c61ef5853af76"
         );
         assert_eq!(
             rules.rules.values().filter(|rule| rule.id.starts_with("veles.")).count(),
@@ -568,6 +582,132 @@ mod test {
             "betterleaks.firecrawl-api-key",
         ] {
             assert!(matches!(rules.rules[id].validation, Some(Validation::Betterleaks(_))));
+        }
+    }
+
+    #[test]
+    fn betterleaks_v2_0_3_detectors_detect_and_compile() {
+        let rules = get_builtin_rules(Some(Confidence::Low)).unwrap();
+
+        for removed in ["betterleaks.adobe-client-id", "betterleaks.bittrex-secret-key"] {
+            assert!(!rules.rules.contains_key(removed), "{removed} should be removed in v2.0.3");
+        }
+
+        let mut selected = Rules::new();
+        for id in [
+            "betterleaks.adafruit-api-key",
+            "betterleaks.adobe-client-secret",
+            "betterleaks.adobe-client-secret-identifier",
+            "betterleaks.assemblyai-api-key",
+            "betterleaks.beamer-api-token",
+            "betterleaks.bittrex-access-key",
+            "betterleaks.contentful-delivery-api-token",
+            "betterleaks.contentful-delivery-api-token-identifier",
+            "betterleaks.curl-auth-header",
+            "betterleaks.deepgram-api-key",
+            "betterleaks.defined-networking-api-token",
+            "betterleaks.doppler-api-token",
+            "betterleaks.dropbox-api-token",
+            "betterleaks.dropbox-api-token-identifier",
+            "betterleaks.dropbox-short-lived-api-token",
+            "betterleaks.dropbox-short-lived-api-token.2",
+        ] {
+            selected.rules.insert(id.to_string(), rules.rules[id].clone());
+        }
+
+        // Hidden companion helpers added for Adobe, Contentful, and Dropbox validation.
+        for (parent, helper) in [
+            ("betterleaks.adobe-client-secret", "betterleaks.adobe-client-secret-identifier"),
+            (
+                "betterleaks.contentful-delivery-api-token",
+                "betterleaks.contentful-delivery-api-token-identifier",
+            ),
+            ("betterleaks.dropbox-api-token", "betterleaks.dropbox-api-token-identifier"),
+        ] {
+            assert!(!rules.rules[helper].visible, "{helper} should be a hidden helper");
+            assert!(
+                rules.rules[parent]
+                    .depends_on_rule
+                    .iter()
+                    .flatten()
+                    .any(|dep| dep.rule_id == helper && dep.optional),
+                "{parent} should optionally depend on {helper}"
+            );
+        }
+
+        // Dropbox v2 short-lived token detector (sl.u.A + 999..1999 chars).
+        let dropbox_v2 = &rules.rules["betterleaks.dropbox-short-lived-api-token.2"];
+        assert!(dropbox_v2.visible);
+        assert!(matches!(dropbox_v2.validation, Some(Validation::Betterleaks(_))));
+        let dropbox_re = dropbox_v2.as_regex().unwrap();
+        let valid_sl = format!("sl.u.A{}", "aB3_dE6-gH9jK2mN5pQ8rS1tU4vW7xY0z".repeat(31));
+        assert!(valid_sl.len() >= 1005);
+        assert_eq!(
+            dropbox_re
+                .captures(format!("DROPBOX_TOKEN=\"{valid_sl}\"").as_bytes())
+                .unwrap()
+                .get(1)
+                .unwrap()
+                .as_bytes(),
+            valid_sl.as_bytes()
+        );
+        assert!(!dropbox_re.is_match(b"sl.u.Ashorttoken123456"));
+
+        // AssemblyAI and Deepgram now use upstream Betterleaks v2.0.3 validation.
+        let Some(Validation::Betterleaks(assemblyai_val)) =
+            &rules.rules["betterleaks.assemblyai-api-key"].validation
+        else {
+            panic!("assemblyai-api-key should retain Betterleaks validation");
+        };
+        assert!(
+            assemblyai_val.source.contains("/v2/transcript/00000000-0000-0000-0000-000000000000")
+        );
+        let Some(Validation::Betterleaks(deepgram_val)) =
+            &rules.rules["betterleaks.deepgram-api-key"].validation
+        else {
+            panic!("deepgram-api-key should retain Betterleaks validation");
+        };
+        assert!(deepgram_val.source.contains("/v1/auth/token"));
+        assert!(deepgram_val.analyze.is_some());
+
+        // Doppler gains upstream validation while keeping its Kingfisher revocation binding.
+        assert!(matches!(
+            rules.rules["betterleaks.doppler-api-token"].validation,
+            Some(Validation::Betterleaks(_))
+        ));
+        assert!(rules.rules["betterleaks.doppler-api-token"].revocation.is_some());
+
+        // Bittrex access key now covers merged secret assignments and multiline YAML structure.
+        let bittrex_re = rules.rules["betterleaks.bittrex-access-key"].as_regex().unwrap();
+        let bittrex_secret = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        for input in [
+            format!("bittrex_secret_key = \"{bittrex_secret}\""),
+            format!("bittrex:\n  api_secret: \"{bittrex_secret}\""),
+        ] {
+            assert_eq!(
+                bittrex_re.captures(input.as_bytes()).unwrap().get(1).unwrap().as_bytes(),
+                bittrex_secret.as_bytes()
+            );
+        }
+
+        // curl-auth-header matches unquoted headers and filters AWS4/SCRAM auth schemes.
+        let curl = &rules.rules["betterleaks.curl-auth-header"];
+        let curl_re = curl.as_regex().unwrap();
+        let unquoted = "curl -H X-Api-Key:tok_9f8e7d6c5b4a3210 https://api.example";
+        let caps = curl_re.captures(unquoted.as_bytes()).unwrap();
+        let captured = (1..caps.len()).find_map(|i| caps.get(i)).unwrap().as_bytes();
+        assert_eq!(captured, b"tok_9f8e7d6c5b4a3210");
+        let aws4 = "curl -H \"Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE\" https://s3.amazonaws.com";
+        assert!(filter_discards(curl, "fixture.sh", "AWS4-HMAC-SHA256", aws4, &[]));
+
+        let db = crate::RulesDatabase::from_rule_collection(selected).unwrap();
+        for index in 0..db.num_rules() {
+            let rule = db.get_rule(index).unwrap();
+            assert!(
+                !db.uses_vectorscan_prefilter(index),
+                "{} unexpectedly fell back to Vectorscan prefilter",
+                rule.id()
+            );
         }
     }
 

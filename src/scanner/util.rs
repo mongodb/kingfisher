@@ -12,7 +12,7 @@ pub fn is_compressed_file(path: &Path) -> bool {
     // without allocating in the common ASCII case.
     let folded = (!ext.is_ascii()).then(|| ext.to_lowercase());
     let ext = folded.as_deref().unwrap_or(ext);
-    ["gz", "gzip", "tgz", "bz2", "bzip2", "xz", "tar", "zlib", "asar", "hwp", "egg"]
+    ["gz", "gzip", "tgz", "bz2", "bzip2", "xz", "tar", "zlib", "asar", "hwp", "msg", "egg"]
         .into_iter()
         .chain(ZIP_BASED_FORMATS.iter().copied())
         .any(|supported| ext.eq_ignore_ascii_case(supported))
@@ -27,45 +27,37 @@ pub fn is_compressed_content(path: &Path, data: &[u8]) -> bool {
     is_compressed_file(path) || looks_like_zip(data)
 }
 
-const SQLITE_EXTENSIONS: &[&str] = &["db", "sqlite", "sqlite3", "db3", "s3db", "sl3"];
-/// SQLite file header magic bytes. Useful for detecting extensionless SQLite
-/// files (e.g. Chrome `Cookies`, `History`, `Web Data`).
-#[allow(dead_code)]
-pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().is_some_and(|ext| extensions.iter().any(|s| ext.eq_ignore_ascii_case(s)))
+}
 
 pub fn is_pyc_file(path: &Path) -> bool {
-    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-        let ext_lower = ext.to_lowercase();
-        ext_lower == "pyc" || ext_lower == "pyo"
-    } else {
-        false
-    }
+    has_extension(path, &["pyc", "pyo"])
 }
 
 pub fn is_sqlite_file(path: &Path) -> bool {
-    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-        let ext_lower = ext.to_lowercase();
-        if SQLITE_EXTENSIONS.iter().any(|e| *e == ext_lower) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Check the first 16 bytes of `data` for the SQLite magic header.
-#[allow(dead_code)]
-pub fn has_sqlite_magic(data: &[u8]) -> bool {
-    data.len() >= SQLITE_MAGIC.len() && data[..SQLITE_MAGIC.len()] == *SQLITE_MAGIC
+    has_extension(path, &["db", "sqlite", "sqlite3", "db3", "s3db", "sl3"])
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::{is_compressed_content, is_compressed_file};
+    use super::{is_compressed_content, is_compressed_file, is_pyc_file, is_sqlite_file};
 
     /// Minimal but valid local-file-header ZIP signature.
     const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
+
+    #[test]
+    fn recognizes_only_final_sqlite_and_bytecode_extensions() {
+        for name in ["data.DB", "a.sqlite", "b.Sqlite3", "c.db3", "d.s3db", "e.sl3"] {
+            assert!(is_sqlite_file(Path::new(name)));
+        }
+        assert!(is_pyc_file(Path::new("module.cpython-312.PyC")));
+        assert!(is_pyc_file(Path::new("module.pyo")));
+        assert!(!is_pyc_file(Path::new("module.pyc.txt")));
+        assert!(!is_sqlite_file(Path::new(".db")));
+    }
 
     #[test]
     fn recognizes_tar_wrapped_long_compression_extensions() {

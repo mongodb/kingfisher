@@ -460,7 +460,7 @@ kingfisher scan . --staged --quiet --no-update-check
 ## Cargo
 
 The crates.io package is named `kingfisher-bin`, matching PyPI; the installed command is
-`kingfisher`. Once the release is published to crates.io:
+`kingfisher`. Install the latest published CLI with Cargo.
 
 ```sh
 cargo install --locked kingfisher-bin
@@ -473,7 +473,7 @@ Betterleaks or Veles sources.
 
 ## Compile from Source
 
-Source builds embed the prepared 607-rule catalog. Cargo dependencies and native build
+Source builds embed the prepared 609-rule catalog. Cargo dependencies and native build
 prerequisites must be available.
 The repository preserves license texts, source headers, and provenance under
 `crates/kingfisher-rules/generated/`; the source archive includes those files.
@@ -519,7 +519,7 @@ environment when building Kingfisher from source.
 # Build all targets
 make linux-all # builds both x64 and arm64
 make darwin-all # builds both x64 and arm64
-make all # builds for every OS and architecture supported
+make all # linux-all and darwin-all on macOS with Docker
 ```
 
 ## Run Kingfisher in Docker
@@ -552,11 +552,9 @@ docker run --rm \
   ghcr.io/mongodb/kingfisher:latest scan /src --prune-rule-cache
 
 
-# Scan while providing a GitHub token
-# Mounts your working dir at /proj and passes in the token:
+# Scan a remote repository using an exported GitHub token
 docker run --rm \
-  -e KF_GITHUB_TOKEN=ghp_… \
-  -v "$PWD":/proj \
+  -e KF_GITHUB_TOKEN \
   ghcr.io/mongodb/kingfisher:latest \
     scan https://github.com/org/private_repo.git
 
@@ -595,13 +593,13 @@ docker run --rm \
     --format json \
     --output /out/findings.json
 
-# Scan and view the HTML report in your browser (Docker)
+# Open the interactive report viewer on the Docker host
 # Use --view-report-address 0.0.0.0 and -p to expose the report server to the host
 docker run --rm \
   -v "$PWD":/src \
-  -p 7890:7890 \
+  -p 127.0.0.1:7890:7890 \
   ghcr.io/mongodb/kingfisher:latest \
-  scan /src --blast-radius --view-report --view-report-address 0.0.0.0
+  scan /src --redact --no-validate --view-report --view-report-address 0.0.0.0
 # Then open http://localhost:7890 in your browser
 ```
 
@@ -623,7 +621,7 @@ kingfisher --help
 Or run it without installation using `uvx`:
 
 ```bash
-uvx kingfisher-bin --help
+uvx --from kingfisher-bin kingfisher --help
 ```
 
 For in-process Python embedding, install `kingfisher-secret-scanner` and import

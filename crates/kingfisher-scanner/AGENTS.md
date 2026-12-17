@@ -2,14 +2,9 @@
 
 Guidance for working in `crates/kingfisher-scanner/`.
 
-## Scope
-
-- Applies to `crates/kingfisher-scanner/` and all files under it.
-- This file overrides broader repository guidance for this subtree.
-
-## Purpose
-
-- Preserve `kingfisher-scanner` as a focused, embeddable Rust API for secret scanning.
+Follow the [repository guidance](../../AGENTS.md). Changes to this shared engine
+can affect the CLI, [Python SDK](../../python/AGENTS.md) and
+[Node SDK](../../javascript/AGENTS.md). Check each affected interface.
 
 ## Design Expectations
 
@@ -20,9 +15,13 @@ Guidance for working in `crates/kingfisher-scanner/`.
 
 ## Feature Flags
 
-- Validation code must remain feature-gated.
-- Validation is all-or-nothing: gate every validator and revoker behind `validation`. Provider-specific feature names are compatibility aliases only.
-- Do not make optional validation dependencies unconditional unless there is a strong compatibility reason.
+- Keep default detection offline with no optional features enabled.
+- Gate validators and revokers behind `validation`. Legacy provider feature
+  names enable the entire feature. Preserve explicit provider operations.
+- Use `context` for CLI detection policies, `git` for local Git enumeration,
+  `archives` for archive expansion and `extraction` for SQLite, bytecode and PDF
+  support. The latter also enables `archives`. Keep `__cli-internals` private
+  to CLI integration. Check [Cargo.toml](Cargo.toml) for feature dependencies.
 
 ## API Stability
 
@@ -35,9 +34,12 @@ Guidance for working in `crates/kingfisher-scanner/`.
   CLI fallback revocation validates first; do not add implicit revalidation to SDK result-based
   revocation or change legacy direct-primary CLI behavior.
 
-- Treat changes to exported structs, methods, and re-exports as user-facing changes.
-- Update `docs/LIBRARY.md` and crate-level docs when the public API or recommended usage changes.
-- Keep examples in the crate README and `docs/LIBRARY.md` consistent with the current API.
+- Keep findings grouped with their own input and `ScanContext`. Preserve hidden
+  component helpers until validation finishes. Redact credentials for reporting.
+- Follow the [rule guide](../../docs/RULES.md) for rule and validator changes.
+  Check the [public API contract](../../docs/LIBRARY.md#api-stability) before
+  changing exports, defaults, serialization or features. Keep the
+  [crate README](README.md), examples and library guide aligned.
 
 ## Performance
 
@@ -48,4 +50,7 @@ Guidance for working in `crates/kingfisher-scanner/`.
 ## Validation
 
 - Run the narrowest relevant tests first for scanner changes.
+- The README doubles as crate-level rustdoc. Run
+  `cargo test --locked -p kingfisher-scanner --doc` and add
+  `--features context,validation` for the optional examples.
 - If public API behavior changes, prefer adding or updating focused tests in this crate or the external-consumer integration coverage.

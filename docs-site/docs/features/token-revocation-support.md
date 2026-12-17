@@ -5,22 +5,19 @@ description: "Understand the relationship between Betterleaks detectors and King
 
 # Token Revocation Support
 
-The former Kingfisher-owned detection-rule matrix was removed with the previous built-in YAML
-catalog. Kingfisher now joins selected imported detector
-IDs to safe operational actions in `crates/kingfisher-rules/data/imported-rules-capabilities.yml`.
-That overlay contains no candidate detector regexes, but may add narrow operational filters and
-capability metadata; it is validated against the pinned catalog during bundle generation.
+Check the **Revocation** column in the [built-in catalog](../rules/builtin-rules.md)
+for an exact rule ID, then review the [provider limits and required inputs](../features/revocation.md).
+An accepted leak report may still need follow-up with the provider.
 
-Revocation is supported for mapped Betterleaks credentials and custom YAML/TOML rules through
-`Betterleaks`, `Http`, `HttpMultiStep`, `AWS`, and `GCP` configurations. See
-[REVOCATION_PROVIDERS.md](../features/revocation.md) for credential-family limits, required inputs,
-and the distinction between accepted reports and confirmed revocation; see [RULES.md](../rules/overview.md)
-for custom-rule authoring details.
+- Imported detector IDs can have actions in the
+  [capability overlay](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-rules/data/imported-rules-capabilities.yml).
+  Reviewed actions take precedence over imported Betterleaks `revoke` expressions.
+- Some [bundled first-party rules](https://github.com/mongodb/kingfisher/tree/main/custom-rules/llm-providers/) define their
+  own actions.
+- Custom YAML supports `Http`, `HttpMultiStep`, `Betterleaks`, `AWS`, and `GCP`.
+  Custom Betterleaks TOML supports `revoke` expressions. See the
+  [rule authoring guide](../rules/overview.md#revocation).
 
-Betterleaks 2.x defines [explicit `revoke` expressions](https://github.com/betterleaks/betterleaks/blob/8f376ff9c31ed5309ac448fe601c5dd21b376155/docs/config.md#explicit-credential-revocation).
-Kingfisher imports these expressions, with reviewed overlay actions taking precedence for mapped
-detector IDs. Expressions execute only through explicit revocation, never scanning or validation.
-Existing YAML/TOML rules and legacy primary actions remain compatible without edits.
-Contribute generally applicable detector and provider improvements upstream; maintain reviewed
-operational bindings in the capability overlay. Do not restore detection behavior or provider
-dispatch by hardcoding removed `kingfisher.*` rule IDs.
+Only an explicit CLI or SDK revocation request runs these actions. Scanning
+and validation never revoke credentials. Existing YAML and TOML rules keep
+their primary actions without edits.

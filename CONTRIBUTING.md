@@ -78,7 +78,7 @@ For repository layout and project-specific guidance, see:
 
 ### JavaScript/TypeScript SDK Development
 
-This checkout prepares the stable **1.1.2** release of the
+This checkout prepares the stable **1.1.3** release of the
 `kingfisher-secret-scanner` npm SDK.
 Its version is independent of the CLI, Python SDK, and Rust crates. Use the
 checkout instructions below for SDK development.
@@ -162,28 +162,24 @@ Use clearly fake placeholders or provider-documented example values only.
 
 ### Rule contributions
 
-If you are adding or updating a generally useful rule, contribute it to Betterleaks first. For
-custom rules, both the Kingfisher rule format (`.yml`/`.yaml`) and Betterleaks TOML (`.toml`)
-are fully supported through `--rules-path`. Custom rules may be shared or private.
+Contribute generally useful detectors and validation improvements to
+[Betterleaks](https://github.com/betterleaks/betterleaks) first. For built-in
+updates, follow the [catalog checklist](AGENTS.md#updating-the-bundled-catalog).
 
-For Kingfisher custom rules:
-
-- Follow the schema and authoring guidance in [docs/RULES.md](docs/RULES.md).
-- Prefer YAML-defined validation and revocation when the provider API supports
-  it.
-- Keep patterns specific and efficient.
-- Add realistic examples and relevant tests.
-- Choose a static rule confidence appropriate to the detector; filters cannot upgrade or
-  downgrade findings. See the [configured-confidence policy](docs/RULES.md#configured-confidence).
-
-Useful validation commands:
+For a shared or private rule, choose [Kingfisher YAML](docs/RULES.md#write-and-test-a-detection-rule)
+or [Betterleaks TOML](docs/RULES.md#betterleaks-toml). The [agent prompt](docs/RULES.md#ask-an-agent-to-add-a-rule)
+lists the inputs and expected tests. Use an organization-specific ID, cite your
+format sources and set [confidence](docs/RULES.md#configured-confidence) on the rule.
+Keep synthetic fixtures separate from the rules directory.
 
 ```bash
-cargo test -p kingfisher-rules
-cargo test --workspace --all-targets
-kingfisher scan ./testdata --rule <rule-family-or-id> --rule-stats
-kingfisher validate --rule <rule-id> <token-or-secret>
+kingfisher rules check --rules-path ./my-rules --load-builtins=false --no-update-check
+kingfisher scan ./fixtures --rules-path ./my-rules --load-builtins=false \
+  --no-validate --format toon --no-update-check
 ```
+
+Verify both the reported value and the near misses. Finding exit code `200` is
+expected for a positive fixture. Test any validator separately against a local mock.
 
 ## Testing Expectations
 
@@ -204,12 +200,13 @@ explain why.
 
 ## Documentation Changes
 
-- Keep examples consistent with current CLI behavior.
-- Update related docs when flags, outputs, or workflows change.
-- After changing `docs-site/` sources, rebuild the site when practical:
+Follow [docs/AGENTS.md](docs/AGENTS.md) for source locations and checks. Edit
+the source guide, regenerate its site copy and review both diffs. From the
+repository root, run the same preparation and strict build as CI.
 
 ```bash
-uv run docs-site/scripts/mkdocs.py build
+uv run docs-site/scripts/prepare-docs.py
+uv run docs-site/scripts/mkdocs.py build --strict
 ```
 
 ## Pull Request Checklist

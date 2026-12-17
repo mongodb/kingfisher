@@ -184,7 +184,7 @@ impl DetailsReporter {
         _no_dedup: bool,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
-        let envelope = self.build_report_envelope(args)?;
+        let envelope = self.build_report_records(args)?;
         let finding_rule_ids: HashSet<_> =
             envelope.findings.iter().map(|r| r.rule.id.clone()).collect();
         let rules: Vec<Value> = get_builtin_rules(None)?
@@ -286,6 +286,7 @@ mod tests {
                 column_end: 5,
                 path: "src/lib.rs".to_string(),
                 encoding: None,
+                source_file: None,
                 git_metadata: None,
                 validate_command: None,
                 revoke_command: None,

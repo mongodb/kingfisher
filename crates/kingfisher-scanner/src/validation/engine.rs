@@ -6,8 +6,7 @@ use crate::ValidationOutcome;
 use kingfisher_rules::{
     HttpValidation, ResponseMatcher, Rule, Validation, liquid_filters::TemplateWorkBudget,
 };
-use liquid::Object;
-use liquid_core::ValueView;
+use liquid::{Object, ValueView};
 use reqwest::{Client, StatusCode, Url};
 use std::sync::Arc;
 use std::time::Duration;

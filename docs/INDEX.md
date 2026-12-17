@@ -2,8 +2,7 @@
 
 [← Back to README](../README.md)
 
-This page routes users, operators, LLM agents, rule authors, and library developers to the
-authoritative Kingfisher documentation for each task.
+Choose a task below or jump to the [automation guidance](#guidance-for-llms-and-automation).
 
 ## Start by Goal
 
@@ -26,9 +25,11 @@ authoritative Kingfisher documentation for each task.
 | Deploy in CI, pre-commit, or a central service | [Deployment](DEPLOYMENT.md) |
 | Tune performance, validation, filtering, or CI behavior | [Advanced configuration](ADVANCED.md) |
 | Track accepted findings without hiding new ones | [Baseline management](BASELINE.md) |
+| Track changes across saved scans | [Report comparison](USAGE.md#compare-reports) |
 | Preserve repository coverage evidence | [Repository audit log](AUDIT_LOG.md) |
 | Check built-in rule coverage | [Built-in rules](../docs-site/docs/rules/builtin-rules.md) |
-| Write, import, or verify detection rules | [Rule authoring](RULES.md) |
+| Write, import, or verify detection rules | [YAML walkthrough](RULES.md#write-and-test-a-detection-rule), [Betterleaks TOML](RULES.md#betterleaks-toml), [troubleshooting](RULES.md#load-and-troubleshoot-a-rule-pack) |
+| Ask a coding agent to add a detector | [Copyable prompt and acceptance checks](RULES.md#ask-an-agent-to-add-a-rule) |
 | Embed scanning and validation in Rust | [Library API and integration recipes](LIBRARY.md#integration-recipes-for-rust-projects-and-llm-agents) |
 | Embed the Python SDK or maintain PyPI distributions | [Python/PyPI](PYPI.md) |
 | Embed the JavaScript/TypeScript SDK in Node.js or VS Code | [Node SDK](JAVASCRIPT.md) |
@@ -85,13 +86,14 @@ authoritative Kingfisher documentation for each task.
 ## Guidance for LLMs and Automation
 
 1. Read the repository [AGENTS.md](../AGENTS.md) before changing code or documentation.
-2. Use `kingfisher scan --format toon` for token-efficient scan output. Add
-   `--no-update-check` in reproducible automation.
+2. Start with `kingfisher scan . --git-history none --no-validate --redact --format toon --no-update-check`
+   for a local working tree. Review [exit codes and coverage](USAGE.md#exit-codes).
 3. Use structured `validation.outcome` values and finding fingerprints; do not infer state by
    parsing human-readable labels.
 4. Treat [USAGE.md](USAGE.md), [CONFIG.md](CONFIG.md), and command `--help` as authoritative for
    CLI behavior. Use [ARCHITECTURE.md](ARCHITECTURE.md) for source routing.
-5. Read [RULES.md](RULES.md) before non-trivial detector or schema changes. Generally useful rules
-   belong upstream in Betterleaks; custom rules can use either the Kingfisher rule format (YAML) or Betterleaks TOML.
+5. For detector work, read the [rule guide](RULES.md) and
+   [authoring instructions](../crates/kingfisher-rules/AGENTS.md). Test custom packs offline.
+   Generally useful detectors belong upstream in Betterleaks.
 6. Live validation, blast-radius mapping, alerts, and revocation can make network requests or cause
    external effects. Follow the authorization and safety guidance in the relevant document.

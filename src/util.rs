@@ -283,6 +283,167 @@ pub fn is_base64(input: &str) -> bool {
             .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'='))
 }
 
+/// Shortens a file name to at most `max_bytes` bytes, keeping its start and its end (where the
+/// extension is) and cutting only between characters.
+pub fn shorten_file_name(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_owned();
+    }
+    let tail_budget = max_bytes / 5;
+    let head_budget = max_bytes.saturating_sub(tail_budget + 1);
+    let mut head_end = head_budget.min(name.len());
+    while !name.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = name.len().saturating_sub(tail_budget);
+    while !name.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!("{}_{}", &name[..head_end], &name[tail_start..])
+}
+
+/// Trims the edges of a downloaded file name: spaces and trailing dots, which Windows drops, and
+/// leading dots, except the single one of a dotfile such as `.env` that extension filters need.
+pub fn trim_file_name_edges(name: &str) -> &str {
+    let name = name.trim_start_matches(' ');
+    let name = match name.strip_prefix('.') {
+        Some(rest) if !rest.starts_with('.') => name,
+        _ => name.trim_start_matches('.'),
+    };
+    name.trim_end_matches([' ', '.'])
+}
+
+/// True when JSON would escape part of `text`: quotes, backslashes and line breaks.
+pub fn json_escapes(text: &str) -> bool {
+    text.chars().any(|c| c == '"' || c == '\\' || c.is_control())
+}
+
+/// A dropped connection, a timeout or a body cut short: another attempt may succeed.
+pub fn is_transient_reqwest_error(error: &reqwest::Error) -> bool {
+    error.is_connect()
+        || error.is_timeout()
+        || error.is_request()
+        || error.is_body()
+        || error.is_decode()
+}
+
+/// Like [`is_transient_reqwest_error`], for an error that wraps one.
+pub fn is_transient_transport_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(is_transient_reqwest_error))
+}
+
+/// How long to wait before retry number `attempt` (counted from 0): 1, 2, 4 seconds.
+pub fn retry_delay(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(1 << attempt.min(4))
+}
+
+/// One retry allowance for a logical GET, including the response body and any
+/// redirect hops. Retrying the entire download around a separate request retry
+/// loop would multiply the number of attempts on a persistent failure.
+#[derive(Default)]
+pub(crate) struct AtlassianRetries {
+    retries: u32,
+}
+
+impl AtlassianRetries {
+    pub(crate) async fn get<T, F: Future<Output = anyhow::Result<T>>>(
+        &mut self,
+        request: impl Fn() -> reqwest::RequestBuilder,
+        context: &'static str,
+        read: impl Fn(reqwest::Response) -> F,
+    ) -> anyhow::Result<T> {
+        use std::time::Duration;
+
+        const MAX_RETRIES: u32 = 3;
+        loop {
+            let result = match request().send().await {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    if self.retries < MAX_RETRIES && matches!(status, 429 | 502..=504) {
+                        let delay = if status == 429 {
+                            response
+                                .headers()
+                                .get(reqwest::header::RETRY_AFTER)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .map(|secs| Duration::from_secs(secs.min(30)))
+                                .unwrap_or_else(|| Duration::from_millis(250 << self.retries))
+                        } else {
+                            retry_delay(self.retries)
+                        };
+                        drop(response);
+                        self.retries += 1;
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    read(response).await
+                }
+                // Query strings can include search text or signed download parameters.
+                Err(error) => Err(anyhow::Error::new(error.without_url()).context(context)),
+            };
+            match result {
+                Err(error)
+                    if self.retries < MAX_RETRIES && is_transient_transport_error(&error) =>
+                {
+                    tracing::debug!("Retrying an Atlassian GET after: {error:#}");
+                    let delay = retry_delay(self.retries);
+                    self.retries += 1;
+                    tokio::time::sleep(delay).await;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+/// Stream an attachment into a fresh file on every attempt. Discard a partial
+/// file before retrying or skipping an oversized download.
+pub(crate) async fn save_atlassian_attachment(
+    mut response: reqwest::Response,
+    dest: &Path,
+    limit: Option<u64>,
+) -> anyhow::Result<bool> {
+    use anyhow::Context;
+    use tokio::io::AsyncWriteExt;
+
+    if let (Some(limit), Some(length)) = (limit, response.content_length())
+        && length > limit
+    {
+        return Ok(false);
+    }
+
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .with_context(|| format!("Failed to create {}", dest.display()))?;
+    let mut written = 0u64;
+    let result = async {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Failed while downloading an attachment")?
+        {
+            written = written.saturating_add(chunk.len() as u64);
+            if limit.is_some_and(|limit| written > limit) {
+                return Ok(false);
+            }
+            file.write_all(&chunk)
+                .await
+                .with_context(|| format!("Failed to write {}", dest.display()))?;
+        }
+        file.flush().await.with_context(|| format!("Failed to write {}", dest.display()))?;
+        Ok(true)
+    }
+    .await;
+    drop(file);
+    if !matches!(result, Ok(true)) {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    result
+}
+
 /// Heuristic check whether a path points to test files or directories.
 ///
 /// Looks for common substrings like "test", "tests", "spec", "fixture", or
@@ -314,6 +475,21 @@ mod tests {
     };
 
     use super::{is_test_like_path, *};
+
+    #[test]
+    fn long_file_names_are_cut_by_bytes_between_characters() {
+        assert_eq!(shorten_file_name("report.txt", 100), "report.txt");
+
+        let emoji = format!("{}.txt", "\u{1F600}".repeat(76));
+        assert!(emoji.chars().count() <= 80 && emoji.len() > 255);
+        let short = shorten_file_name(&emoji, 100);
+        assert!(short.len() <= 100, "{} bytes", short.len());
+        assert!(short.starts_with('\u{1F600}') && short.ends_with(".txt"));
+
+        let ascii = format!("{}.tar.gz", "a".repeat(300));
+        let short = shorten_file_name(&ascii, 100);
+        assert!(short.len() <= 100 && short.ends_with(".tar.gz"));
+    }
 
     #[test]
     fn cli_utility_path_normalization_does_not_require_existing_components() {

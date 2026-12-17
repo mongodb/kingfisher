@@ -38,19 +38,18 @@ a single CLI flag or a project-local `kingfisher.yaml`.
 - **Five chat targets**: Slack (Block Kit), Microsoft Teams (MessageCard),
   Discord (color-coded embeds), Mattermost (Slack-compatible attachments),
   and Google Chat (cardsV2). Plus a generic JSON envelope for SIEM ingestion.
-- **Auto-detail mode**: when a scan finds more than 25 secrets, the chat
+- **Auto-detail mode**: when a webhook has more than 25 filtered findings, the chat
   payload automatically drops the per-finding block and points the operator
   at the full report instead.
 - **Report URL pivot**: every payload can carry a "Full report →" link to
   the canonical artifact (CI run, S3 object, SARIF in Code Scanning).
 - **Fingerprints in every finding**: stable per-finding IDs round-trip into
   chat payloads so SIEM/SOAR tooling can dedupe across runs.
-- **Secret redaction by default**: snippets are replaced with `<redacted>`
-  unless you explicitly opt in. Chat retention is uneven and screenshots are
-  forever — secrets do not belong in a chat audit trail.
-- **YAML configuration**: declare your webhooks once in `kingfisher.yaml`
-  and check it into the repo. Per-webhook overrides for format, severity
-  filter, detail mode, and report URL.
+- **Redaction**. Use `--redact` when sending or previewing alerts. Generic
+  JSON detail can include credentials in generated commands even when the
+  snippet is hidden.
+- **YAML configuration**. Set per-webhook overrides in a protected config
+  file. Keep webhook URLs out of version control.
 
 ## The 30-second quick start
 
@@ -59,13 +58,12 @@ If your webhook URL points at a recognizable host (`hooks.slack.com`,
 to specify a format — Kingfisher infers it:
 
 ```bash
-kingfisher scan ./repo \
+kingfisher scan ./repo --redact \
   --alert-webhook "$SLACK_SECURITY_WEBHOOK"
 ```
 
 That's it. Run a scan, get a card in `#security-alerts` with the count, the
-top rules, the first ten findings, and the Kingfisher version. URLs are
-treated as secrets — they're redacted in any log line Kingfisher emits.
+top rules, the first ten findings, and the Kingfisher version. Webhook logs retain the host while redacting the path and query string.
 
 ## Mix and match destinations in one run
 
@@ -74,19 +72,18 @@ format. A common pattern is a quiet SOC channel paired with a SIEM ingest
 endpoint:
 
 ```bash
-kingfisher scan ./repo \
+kingfisher scan ./repo --redact \
   --alert-webhook "$SLACK_SOC_WEBHOOK" \
   --alert-webhook "$TEAMS_AUDIT_WEBHOOK" \
-  --alert-webhook "https://siem.example.com/ingest" \
-  --alert-format generic   # only applies to the third one; first two are inferred
+  --alert-webhook "https://siem.example.com/ingest"
 ```
 
-Mattermost is the one exception to auto-inference: because it's always
-self-hosted, there is no canonical hostname to detect. Pass the format
-explicitly:
+Omit `--alert-format` to infer each format separately. The flag applies to
+all CLI destinations. Mattermost requires an explicit format. Use per-webhook
+YAML if only one destination requires an override.
 
 ```bash
-kingfisher scan ./repo \
+kingfisher scan ./repo --redact \
   --alert-webhook "https://mattermost.example.com/hooks/abc123" \
   --alert-format mattermost
 ```
@@ -99,7 +96,7 @@ is worse than useless — the operator has no idea what they're missing.
 
 `--alert-detail auto` (the default) handles this gracefully:
 
-- 0–25 filtered findings → render the per-finding block inline.
+- 0–25 filtered findings → show up to 10 details in chat.
 - 26+ findings → drop the per-finding block, surface the count, and point
   the operator at the full report.
 
@@ -107,13 +104,13 @@ You can force the mode if you want consistent behavior:
 
 ```bash
 # SOC-style summary card every time, regardless of count
-kingfisher scan ./repo \
+kingfisher scan ./repo --redact \
   --alert-webhook "$SLACK_SOC_WEBHOOK" \
   --alert-detail summary \
   --alert-report-url "$GITHUB_RUN_URL"
 
 # Bug-bounty-style raw detail, even on big runs
-kingfisher scan ./repo \
+kingfisher scan ./repo --redact \
   --alert-webhook "$DISCORD_RECON_WEBHOOK" \
   --alert-detail detail
 ```
@@ -126,20 +123,21 @@ chat alert becomes a one-click triage handoff. In GitHub Actions:
 ```yaml
 - name: Run Kingfisher
   env:
+    SLACK_SECURITY_WEBHOOK: ${{ secrets.SLACK_SECURITY_WEBHOOK }}
     KINGFISHER_ALERT_REPORT_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
   run: |
-    kingfisher scan ./ \
-      --alert-webhook "${{ secrets.SLACK_SECURITY_WEBHOOK }}" \
+    kingfisher scan ./ --redact \
+      --alert-webhook "$SLACK_SECURITY_WEBHOOK" \
       --format sarif --output kingfisher.sarif
 
 - uses: github/codeql-action/upload-sarif@v3
+  if: always() && hashFiles('kingfisher.sarif') != ''
   with:
     sarif_file: kingfisher.sarif
 ```
 
-Now your Slack alert reads "**16 secrets found in repo X — Full report →**"
-and one click drops the responder into the SARIF view in GitHub Code
-Scanning, scoped to that exact run.
+This URL opens the workflow run. The upload step still runs if Kingfisher
+returns a finding exit code and the SARIF file exists.
 
 `KINGFISHER_ALERT_REPORT_URL` works as an env-var fallback if the flag isn't
 passed, which is convenient for orchestrators that already export run URLs
@@ -155,14 +153,9 @@ its baseline file and SARIF report. Concretely:
 • betterleaks.aws-access-token at src/foo.rs:42 — <redacted> (validation: Active Credential) — fp:1635470773610661884
 ```
 
-That ID is deterministic across runs. Hook it up to your dedupe layer of
-choice:
-
-- A SOAR playbook can suppress repeats during the lifetime of an open ticket.
-- A SIEM rule can correlate the chat alert with the matching record in the
-  scheduled SARIF ingest.
-- A Slack workflow can thread alerts by fingerprint so a single offending
-  secret gets one thread, not 50 separate pings.
+[Fingerprints](../../features/fingerprints.md) depend on the detected value,
+origin and byte offsets. Include repository and path when grouping alerts by
+location.
 
 ## Declarative setup with `kingfisher.yaml`
 
@@ -176,7 +169,8 @@ alerts:
     - url: https://hooks.slack.com/services/T0/B0/AAA
       format: slack
       on: findings
-      min_confidence: high
+      finding_filter: only-active
+      prevent_empty: true
       detail: detail
     - url: https://outlook.office.com/webhook/XXX
       format: teams
@@ -196,35 +190,10 @@ filters:
 
 CLI flags and config-file webhooks are concatenated, and per-webhook
 overrides let you split delivery: a *detail* card to the on-call channel for
-high-confidence findings, a *summary* card to a broader channel that pages
-on every run, and a generic JSON feed to your SIEM with no confidence floor
-at all.
-
-## Why this matters
-
-Three audiences win here, and they want different things from the same tool.
-
-**Blue teams** want a low-noise notification — "something fired, look at the
-report" — with enough metadata to triage without leaving chat. Auto-summary
-mode plus a report-URL pivot is exactly that workflow.
-
-**SOC and detection-engineering teams** want machine-readable events keyed
-by fingerprint so their SIEM can dedupe across runs and correlate with
-existing incident tickets. The Generic JSON envelope plus stable
-fingerprints handles that without you needing a separate exporter.
-
-**Bug bounty researchers and red teamers** want raw per-finding output in
-real time, often into a personal Discord channel. Default `auto` mode plus
-explicit `--alert-detail detail` covers that with the same flag surface.
-
-The combined result is that **Kingfisher's output now reaches the human who
-needs to see it, in the format they expect, on the platform they already
-live in** — without you having to write a single line of glue code or stand
-up a notification microservice.
-
-And because URLs are redacted in every log line and secrets are redacted in
-every payload by default, you get all of that without making your chat the
-next leak vector.
+verified-active findings, a *summary* card to a broader channel that pages
+on every run, and a generic JSON feed for all reported findings.
+See the [alert filter limitations](../../usage/alerts.md#finding-filters)
+before setting a high per-webhook confidence threshold.
 
 ## Get started
 
@@ -233,7 +202,7 @@ next leak vector.
 brew install kingfisher
 
 # Scan and alert
-kingfisher scan ./repo \
+kingfisher scan ./repo --redact \
   --alert-webhook "$SLACK_SECURITY_WEBHOOK" \
   --alert-report-url "$GITHUB_RUN_URL"
 ```

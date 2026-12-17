@@ -8,11 +8,13 @@ python3 scripts/benchmarks/release_binary.py /path/to/baseline /path/to/candidat
   --results target/release-benchmarks/comparison.json
 ```
 
-The comparison alternates build order over nine pairs and checks finding fingerprints
-and scan coverage for offline synthetic inputs. It records wall and CPU time, peak RSS
+The harness measures nine pairs by default (`--repeats`), alternating which
+binary runs first. It checks finding fingerprints and scan coverage on
+offline synthetic inputs. It records wall and CPU time, peak RSS
 (peak working set on Windows), and macOS footprint when the OS reports it. It exercises
 cold built-in rule compilation, dense findings, files with custom and built-in rules, TAR,
-PDF text extraction, SQLite, and packed Git history.
+PDF text extraction, SQLite, packed Git history, source keyword checks, markup filtering,
+and standalone HTML generation.
 Linux benchmark hosts need GNU time in `PATH` for per-process peak RSS.
 Binaries must report the same version unless `--allow-version-mismatch` is passed to
 compare releases; findings and coverage must still match.
@@ -20,6 +22,13 @@ Pass `--max-slowdown-percent 2` to reject a candidate whose paired median wall t
 increases by more than 2% in any workload. Use `--max-memory-increase-percent 5` to cap
 the paired median peak RSS increase and, on macOS, the peak footprint increase. The JSON
 report is saved before the check exits.
+
+To isolate report generation and context checks, pass
+`--case html --case keyword-miss --case markup`. The HTML workload uses the same
+36,000 findings as `dense`. The harness verifies findings and coverage in JSON
+before timing the HTML output. The keyword workload has 16,384 candidates in a
+file missing the required keyword. The markup workload has one matching HTML
+attribute and 32,768 candidates in a comment. Only the attribute should survive.
 
 `make darwin-arm64 DARWIN_RELEASE_PGO=1` runs local PGO training and enforces a limit of
 30,000,000 bytes. Use the standard `make darwin-arm64` for the speed baseline. To
@@ -83,9 +92,9 @@ validate credentials.
 Measurements recorded on October 5, 2026, on macOS 26.7.1 arm64 with Rust 1.99.0
 and Python 3.11. Before: installed SDK 1.1.0, CLI 2.10.0, scanner crate 1.2.0.
 After: SDK 1.1.1 (`python-release`), CLI 2.11.0 and scanner crate 1.2.1 (`release`).
-These are the version labels recorded for that run; the SDK and scanner manifests
-now use 1.3.0. Finding counts alone do not verify secret, offset, or fingerprint parity;
-those contracts are covered by the scanner regression tests.
+These versions identify the measured builds. Scanner regression tests separately
+check secrets, offsets, and fingerprints because finding counts alone cannot
+establish parity.
 Times are medians of three runs in seconds; fixtures and finding counts match
 between versions. SDK timings exclude rule compilation and input generation;
 CLI timings include process startup, file I/O, and TOON reporting.
@@ -298,9 +307,9 @@ once per indexed match, so confirmation does not repeatedly search earlier lines
 
 The SDK fixture uses all built-in rules with rule compilation outside the timer.
 These are three-run medians on macOS arm64. The before extension was the existing
-editable SDK 1.3.0 build; the after extension was rebuilt from this worktree and
-also reports 1.3.0. The 400 KB before SDK cases were omitted because the 200 KB
-baseline already took 39 seconds for Auth0 and 8 seconds for eBay per scan.
+editable SDK 1.3.0 build. The rebuilt extension also reported 1.3.0. The
+400 KB baseline cases were omitted because at 200 KB a single scan already
+took 39 seconds for Auth0 and 8 seconds for eBay.
 
 | Fixture | Bytes | Findings (both) | SDK before (s) | SDK after (s) |
 | --- | ---: | ---: | ---: | ---: |

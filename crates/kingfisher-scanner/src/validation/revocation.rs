@@ -9,8 +9,7 @@ use kingfisher_rules::{
     HttpMultiStepRevocation, HttpRequest, HttpValidation, ResponseExtractor, RevocationStep,
     liquid_filters::{TemplateWorkBudget, template_uses_crypto_filters},
 };
-use liquid::{Object, model::Value};
-use liquid_core::ValueView;
+use liquid::{Object, ValueView, model::Value};
 use regex::Regex;
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use serde::Serialize;

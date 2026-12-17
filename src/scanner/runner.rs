@@ -10,7 +10,6 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use crossbeam_channel;
-use crossbeam_skiplist::SkipMap;
 use indicatif::ProgressBar;
 use tokio::runtime::Handle;
 use tokio::time::{Duration, Instant};
@@ -18,7 +17,10 @@ use tracing::{debug, error, info, trace};
 
 use crate::{
     access_map,
-    cli::{commands::scan, global},
+    cli::{
+        commands::{output::ReportOutputFormat, scan},
+        global,
+    },
     findings_store,
     findings_store::{FindingsStore, FindingsStoreMessage},
     github,
@@ -41,7 +43,7 @@ use crate::{
         summary::{compute_scan_totals, print_scan_summary},
     },
     util::set_redaction_enabled,
-    validation::{CachedResponse, internal_ip_policy::RuleInternalIpPolicy},
+    validation::internal_ip_policy::RuleInternalIpPolicy,
     validation_rate_limit::ValidationRateLimiter,
 };
 
@@ -54,11 +56,10 @@ use super::{
 };
 
 /// Shared validation dependencies:
-/// (liquid parser, HTTP clients, validation cache, rate limiter, provider endpoint overrides).
+/// (liquid parser, HTTP clients, rate limiter, provider endpoint overrides).
 type ValidationDeps = Arc<(
     liquid::Parser,
     crate::validation::ValidationClients,
-    Arc<SkipMap<String, CachedResponse>>,
     Option<Arc<ValidationRateLimiter>>,
     Arc<ProviderEndpointOverrides>,
 )>;
@@ -235,6 +236,12 @@ async fn run_async_scan_inner(
 
     // ── Phase 1: Input validation and environment setup ──────────────────
     validate_input_paths(args, false)?;
+    let inputs = &args.input_specifier_args;
+    if inputs.git_clone_dir.is_some()
+        && (inputs.jira_url.is_some() || inputs.confluence_url.is_some())
+    {
+        datastore.lock().unwrap().isolate_atlassian_downloads()?;
+    }
     if args.disk_offload {
         datastore.lock().unwrap().enable_spilling()?;
     }
@@ -414,7 +421,6 @@ async fn run_async_scan_inner(
             .with_unlimited_results(args.content_filtering_args.no_limits)
             .with_rule_internal_ip_policy(rule_internal_ip_policy)
             .with_http_fallbacks(global_args.http_fallbacks),
-            Arc::new(SkipMap::new()),
             validation_rate_limiter.clone(),
             Arc::clone(&provider_endpoints),
         )))
@@ -669,6 +675,7 @@ fn deduplicate_new_matches(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_scan_audit_context(
     args: &scan::ScanArgs,
     rules_db: &RulesDatabase,
@@ -677,6 +684,7 @@ fn build_scan_audit_context(
     start_time: Instant,
     scan_started_at: chrono::DateTime<chrono::Local>,
     update_status: &crate::update::UpdateStatus,
+    pre_commit_files: bool,
 ) -> crate::reporter::ScanAuditContext {
     let totals = compute_scan_totals(datastore, args, matcher_stats.as_ref());
     crate::reporter::ScanAuditContext {
@@ -691,6 +699,7 @@ fn build_scan_audit_context(
         running_version: Some(update_status.running_version.clone()),
         latest_version: update_status.latest_version.clone(),
         update_check_status: Some(update_status.check_status.as_str().to_string()),
+        pre_commit_files,
     }
 }
 
@@ -776,13 +785,11 @@ async fn run_validation_phase(
     access_map_collector: Option<AccessMapCollector>,
 ) -> Result<()> {
     if let Some(validation) = validation_deps {
-        let (parser, clients, cache, rate_limiter, provider_endpoints) =
-            (&validation.0, &validation.1, &validation.2, &validation.3, &validation.4);
+        let (parser, clients, rate_limiter, provider_endpoints) = validation.as_ref();
         run_secret_validation(
             Arc::clone(datastore),
             parser,
             clients,
-            cache,
             args.num_jobs,
             match_range,
             access_map_collector,
@@ -1063,6 +1070,7 @@ async fn run_sequential_scan(
         start_time,
         scan_started_at,
         update_status,
+        pre_commit_files.is_some(),
     );
     crate::scan_progress::phase("Writing report", 0, crate::scan_progress::PhaseKind::Other);
     crate::scan_progress::finish_terminal();
@@ -1120,15 +1128,13 @@ async fn run_parallel_scan(
 
     // Validate initial (non-repo) matches
     if let Some(validation) = validation_deps {
-        let (parser, clients, cache, rate_limiter, provider_endpoints) =
-            (&validation.0, &validation.1, &validation.2, &validation.3, &validation.4);
+        let (parser, clients, rate_limiter, provider_endpoints) = validation.as_ref();
         let initial_match_count = { datastore.lock().unwrap().get_matches().len() };
         if initial_match_count > 0 {
             run_secret_validation(
                 Arc::clone(datastore),
                 parser,
                 clients,
-                cache,
                 args.num_jobs,
                 Some(0..initial_match_count),
                 access_map_collector.clone(),
@@ -1152,7 +1158,15 @@ async fn run_parallel_scan(
     let ran_repo_scan = Arc::new(AtomicBool::new(false));
     let repo_errors: Arc<Mutex<Vec<anyhow::Error>>> = Arc::new(Mutex::new(Vec::new()));
     let successful_roots: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
-    let output_to_file = args.output_args.output.is_some();
+    // A JSON, SARIF, HTML or TOON report is one document even when the number
+    // of repositories crosses the threshold for parallel scanning.
+    let stream_repositories = !args.output_args.has_output()
+        && matches!(
+            args.output_args.format,
+            ReportOutputFormat::Jsonl | ReportOutputFormat::Bson | ReportOutputFormat::Pretty
+        );
+    let stream_repository_audit = stream_repositories
+        && (args.output_args.format != ReportOutputFormat::Pretty || args.audit_log.is_some());
 
     // Bound concurrent in-flight repo scans. The bounded `repo_rx` only caps
     // repos sitting on the channel; without an in-flight permit here the loop
@@ -1387,14 +1401,9 @@ async fn run_parallel_scan(
                                 )?;
                             }
 
-                            if let Some(validation) = validation_deps.clone() {
-                                let (parser, clients, cache, rate_limiter, provider_endpoints) = (
-                                    &validation.0,
-                                    &validation.1,
-                                    &validation.2,
-                                    &validation.3,
-                                    &validation.4,
-                                );
+                            if let Some(validation) = &validation_deps {
+                                let (parser, clients, rate_limiter, provider_endpoints) =
+                                    validation.as_ref();
                                 let match_count =
                                     { repo_datastore.lock().unwrap().get_matches().len() };
                                 if match_count > 0 {
@@ -1402,7 +1411,6 @@ async fn run_parallel_scan(
                                         Arc::clone(&repo_datastore),
                                         parser,
                                         clients,
-                                        cache,
                                         args.num_jobs,
                                         Some(0..match_count),
                                         access_map.clone(),
@@ -1438,11 +1446,13 @@ async fn run_parallel_scan(
                                 } else {
                                     audit.scan_completed(key, stats);
                                 }
-                                let manifest = audit.snapshot().for_repository(key);
-                                repo_datastore.lock().unwrap().set_scan_audit(manifest);
+                                if stream_repository_audit {
+                                    let manifest = audit.repository_snapshot(key);
+                                    repo_datastore.lock().unwrap().set_scan_audit(manifest);
+                                }
                             }
 
-                            if !output_to_file {
+                            if stream_repositories {
                                 // Per-repo emit goes to stdout from many rayon
                                 // threads in parallel. Render the report into
                                 // an in-memory buffer first (CPU work, no
@@ -1557,7 +1567,7 @@ async fn run_parallel_scan(
     // Every target needs terminal coverage, including non-Git and empty sources.
     datastore.lock().unwrap().set_scan_audit(repository_audit.clone());
 
-    if output_to_file && ran_repo_scan.load(Ordering::Relaxed) {
+    if !stream_repositories && ran_repo_scan.load(Ordering::Relaxed) {
         let audit_context = build_scan_audit_context(
             args,
             rules_db,
@@ -1566,6 +1576,7 @@ async fn run_parallel_scan(
             start_time,
             scan_started_at,
             update_status,
+            false,
         );
         crate::scan_progress::phase("Writing report", 0, crate::scan_progress::PhaseKind::Other);
         crate::scan_progress::finish_terminal();
@@ -1573,9 +1584,12 @@ async fn run_parallel_scan(
             .context("Failed to run report command")?;
     } else if ran_repo_scan.load(Ordering::Relaxed) {
         crate::scan_progress::finish_terminal();
-        let audit_only =
-            Arc::new(Mutex::new(FindingsStore::new(datastore.lock().unwrap().clone_root())));
-        audit_only.lock().unwrap().set_scan_audit(repository_audit);
+        let mut audit_only = FindingsStore::new(datastore.lock().unwrap().clone_root());
+        if args.output_args.format == ReportOutputFormat::Jsonl {
+            audit_only.record_rules(&repo_rules);
+        }
+        audit_only.set_scan_audit(repository_audit);
+        let audit_only = Arc::new(Mutex::new(audit_only));
         let mut buf = Vec::with_capacity(8 * 1024);
         crate::reporter::run_with_writer(global_args, audit_only, args, None, &mut buf)
             .context("Failed to render final repository audit")?;
@@ -1616,6 +1630,7 @@ async fn run_parallel_scan(
             start_time,
             scan_started_at,
             update_status,
+            false,
         );
         crate::scan_progress::phase("Writing report", 0, crate::scan_progress::PhaseKind::Other);
         crate::scan_progress::finish_terminal();

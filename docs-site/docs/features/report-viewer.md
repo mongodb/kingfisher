@@ -5,32 +5,32 @@ description: "Triage Kingfisher, SARIF, Gitleaks, and TruffleHog findings in one
 
 # Report Viewer & Triager
 
-Kingfisher ships a browser-based **report viewer and triager** for four report families:
+Open an existing report with `kingfisher view ./report.json` or choose a file
+in the [hosted viewer](../viewer/index.html). Both render reports in your
+browser. The hosted viewer reads selected files locally. The CLI serves its
+input reports from a local HTTP server.
 
-- **Kingfisher** JSON / JSONL / SARIF — with full `access_map` blast-radius data when available
-- **SARIF** 2.1.0 — normalized into the same triage workflow
-- **Gitleaks** JSON
-- **TruffleHog** JSON / JSONL — verified findings are surfaced as active credentials
+| Input | What the viewer can show |
+| --- | --- |
+| Kingfisher JSON or JSONL | Findings, validation outcomes, and available `access_map` evidence. |
+| Kingfisher `diff` JSON | Changes between saved scans, including new and reintroduced findings. |
+| SARIF 2.1.0 | Normalized locations and rules. Kingfisher SARIF can also preserve validation, commands, fingerprints, and blast-radius data. |
+| Gitleaks JSON | Imported matches and locations. |
+| TruffleHog JSON or JSONL | Imported findings, with verified matches marked active. |
 
-The same UI is available two ways:
+## Triage a report
 
-- **Locally**, bundled into every Kingfisher binary: `kingfisher view ./report.json`
-- **Hosted**, as a static upload-based copy on GitHub Pages: **[Open the hosted report viewer](../viewer/index.html)** ([https://mongodb.github.io/kingfisher/viewer/](https://mongodb.github.io/kingfisher/viewer/))
-
-Both render reports entirely client-side. Nothing about the uploaded report leaves the browser.
-
-## Why a visual viewer/triager matters
-
-The viewer brings detection, validation and available blast-radius evidence from supported reports into one triage workflow:
-
-- **Skim at a glance** — findings are grouped by detector, rule, file, and repository with counts and validation state, instead of one JSON object per line in a terminal.
-- **Cross-tool triage in one place** — import a Gitleaks scan, a TruffleHog scan, and a Kingfisher scan of the same codebase and look at them side-by-side with deduplication, rather than reconciling three different schemas by hand.
-- **Rotate real secrets first** — validated Kingfisher findings and TruffleHog-verified findings are surfaced as active credentials; unverified/static matches are marked as not attempted.
-- **Dedup automatically** — the same secret appearing across multiple reports, directories, or scan runs collapses to one entry by fingerprint / secret identity.
-- **See blast radius** — when a Kingfisher report was generated with `--blast-radius`, the viewer starts with investigation details for identities, policies, and role grants. Switch to the interactive map and side inspector to trace recorded resources and permissions without digging through nested JSON.
-- **Share and archive** — export filtered subsets for tickets, rotation runbooks, or audit reviewers.
-
-Kingfisher's viewer works with reports from all supported tools, preserving available validation evidence.
+- In **Findings**, filter by rule, repository, file, or validation state. Imported
+  unverified matches have no confirmed validation result.
+- By default, repeated fingerprints collapse within each source tool. Disable
+  deduplication to inspect each occurrence in the input. Distinct
+  [comparison IDs](../usage/basic-scanning.md#compare-reports) keep separate rows.
+- In **Blast Radius**, inspect available identity and policy evidence, then
+  switch to the map to trace recorded resources. This requires a report with
+  mapping data.
+- Export filtered findings for review. JSON includes linked evidence in a
+  `blast_radius` array, and CSV uses a quoted `blast_radius` column. Check
+  exports for sensitive values and metadata before sharing them.
 
 ## Synthetic investigation walkthrough
 
@@ -40,10 +40,10 @@ not a live scan or proof of access to real accounts.
 
 ![Kingfisher viewer walkthrough: inspect authorization evidence and trace identities to resources](../assets/screenshots/investigation-walkthrough.gif)
 
-Static alternatives: [policy investigation](../assets/screenshots/blast-radius-investigation.jpg) and
-[resource map](../assets/screenshots/blast-radius-map.jpg).
+For still images, see the [AWS capability assessment](../assets/screenshots/blast-radius-investigation.jpg)
+and [resource map](../assets/screenshots/blast-radius-map.jpg).
 
-Try the same data locally:
+From the repository root, open the same data locally.
 
 ```bash
 kingfisher view docs/viewer/investigation-demo.json
@@ -54,86 +54,55 @@ Or [open the hosted viewer](../viewer/index.html) and load the
 
 ## Using the local viewer via the `kingfisher` CLI
 
-The local viewer is bundled in the `kingfisher` binary. Its browser fetches the report
-from the local server; report rendering does not contact external services.
+With report paths, the CLI starts a server at `127.0.0.1:7890` and opens the
+browser automatically. With no paths, open the printed URL and choose files
+in the browser. Stop the server with Ctrl+C.
 
 ```bash
-# Open a Kingfisher scan report
+# Open a saved scan
 kingfisher view kingfisher.json
 
-# Open Kingfisher SARIF output
-kingfisher view kingfisher.sarif
-
-# Import a Gitleaks JSON report
-kingfisher view gitleaks-report.json
-
-# Import a TruffleHog JSON or JSONL report
-kingfisher view trufflehog-report.jsonl
-
-# Combine multiple reports — deduplicated by fingerprint / secret identity
+# Merge compatible files from multiple tools
 kingfisher view kingfisher.json kingfisher.sarif gitleaks.json trufflehog.jsonl
 
-# Or load every JSON/JSONL/SARIF report in a directory (non-recursive)
-kingfisher view ./reports/
+# Load .json, .jsonl and .sarif files in a directory, without recursion
+kingfisher view ./reports/ --port 7891
+
+# Scan local content and view the results without live credential checks
+kingfisher scan ./repo --no-validate --redact --view-report
 ```
 
-`kingfisher view` starts a tiny local web server on `127.0.0.1:7890` and opens the browser automatically. Use `--port` to pick another port and `--address 0.0.0.0` to expose the viewer from a container or remote host.
+Keep the default loopback address for private reports. Binding to all
+interfaces with `--address 0.0.0.0` or `scan --view-report-address 0.0.0.0`
+can expose the report to anyone who can reach the server. The server has no
+authentication.
 
-You can open a direct blast-radius mapping in the same interactive viewer without first writing a
-report file:
+For an authorized [blast-radius investigation](blast-radius.md), add
+`--view-report` to inspect the result without saving a report file. Both of
+these examples contact the provider.
 
 ```bash
-printf '%s' 'ghp_example0000000000000000000000000000' \
-  | kingfisher blast-radius \
-      --rule betterleaks.github-pat \
-      - \
-      --view-report
+# Supply the secret through standard input
+kingfisher blast-radius --rule betterleaks.github-pat - --view-report
 
-printf '%s' 'ghp_example0000000000000000000000000000' > ./github.token
+# Read an existing credential file
 kingfisher blast-radius github ./github.token --view-report
-```
-
-The viewer's finding exports include the linked blast-radius entry. JSON keeps it as a
-`blast_radius` array on each exported finding, and CSV includes the same data in a quoted
-`blast_radius` column.
-
-You can also chain scanning and viewing in a single step:
-
-```bash
-# Scan and open the report in the browser when it finishes
-kingfisher scan /path/to/code --view-report
-
-# Same, but bind to all interfaces and a specific port (useful in Docker)
-kingfisher scan /path/to/code \
-  --view-report \
-  --view-report-address 0.0.0.0 \
-  --view-report-port 7891
 ```
 
 ## Using the hosted viewer
 
-The docs site publishes a static, upload-based copy of the viewer at:
-
-**[https://mongodb.github.io/kingfisher/viewer/](https://mongodb.github.io/kingfisher/viewer/)**
-
-Drag a Kingfisher, SARIF, Gitleaks, or TruffleHog report into the page (or use the file picker) to triage it in your browser. You can also merge multiple reports in one session by uploading them one after another — duplicates collapse automatically. It's useful when you want to:
-
-- Triage a report on a machine that doesn't have Kingfisher installed
-- Show a finding with its blast-radius context without shipping the raw JSON around
-
-## Sample data
-
-You can test the hosted page with a bundled sample report:
-
-- [Open sample report JSON](../viewer/sample-report.json)
-- [Download the synthetic investigation report](../viewer/investigation-demo.json)
+Drag reports into the [hosted viewer](../viewer/index.html) or use the file
+picker. You can add reports to an existing session. Try the
+[sample scan](../viewer/sample-report.json) or
+[synthetic investigation](../viewer/investigation-demo.json) first.
 
 ## Caveats for imported SARIF / Gitleaks / TruffleHog reports
 
-- Generic imported reports are display-oriented. They do not carry Kingfisher-native `access_map` data or drive `kingfisher validate` / `kingfisher revoke`.
-- Kingfisher-produced SARIF can restore compatible validation status, command, fingerprint, and `access_map` properties when present.
-- Fingerprints on imported findings use the report's native fingerprint when available; otherwise the viewer synthesizes one from rule, location, and snippet data.
-- TruffleHog findings marked as verified are shown as active credentials; all other imported findings are treated as not attempted rather than inactive.
-- For full validation and blast-radius mapping, re-scan the source with Kingfisher and (when authorized) add `--blast-radius`.
+Generic imports lack the native evidence needed for command shortcuts and
+blast-radius links. The viewer uses native fingerprints when present and
+otherwise derives them from available rule, location, and snippet data.
+To collect additional evidence, scan the original source with Kingfisher and
+enable `--blast-radius` only if authorized.
 
-Gitleaks and TruffleHog are both widely used open-source secret scanners with their own strengths; Kingfisher's viewer reads their standard JSON output plus SARIF so teams that already run other tooling can pull those findings into the same triage workflow. Kingfisher is not affiliated with or endorsed by the Gitleaks or TruffleHog projects; TruffleHog and Gitleaks are trademarks of their respective owners.
+Kingfisher is independent of the Gitleaks and TruffleHog projects. Their
+trademarks belong to their respective owners.

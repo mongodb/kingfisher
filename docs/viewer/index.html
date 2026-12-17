@@ -17,20 +17,20 @@
       --brand-soft: #023430;
       --brand-soft-strong: var(--brand-soft);
       --bg: #001e2b;
-      --surface: #112733;
-      --surface-muted: #1c2d38;
-      --surface-strong: #1c2d38;
+      --surface: #102733;
+      --surface-muted: #15303e;
+      --surface-strong: #203d4b;
       --text-main: var(--text);
       --text-muted: var(--muted);
-      --border: #3d4f58;
-      --border-strong: #5c6c75;
+      --border: #29434f;
+      --border-strong: #526772;
       --shadow-sm: 0 10px 30px rgba(0, 0, 0, 0.14);
       --shadow-md: 0 18px 48px rgba(0, 0, 0, 0.2);
       --shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.28);
       --critical: var(--danger);
       --success: #00ed64;
       --radius: 16px;
-      --hover: #1c2d38;
+      --hover: #193642;
       --table-header: var(--surface-muted);
       --code-bg: var(--surface-muted);
       --code-border: var(--border);
@@ -41,10 +41,10 @@
       --link-strong-hover: var(--info);
       --link-underline: rgba(143, 255, 208, 0.32);
       --text: #e8edeb;
-      --muted: #c1c7c6;
+      --muted: #adc0c5;
       --danger: #ff6960;
       --warning: #ffc010;
-      --info: #0498ec;
+      --info: #79bfff;
       --purple: #f1d4fd;
       --danger-soft: #5b0000;
       --warning-soft: #4c2100;
@@ -55,17 +55,17 @@
     :root[data-theme="light"] {
       color-scheme: light;
       --brand: #00684a;
-      --brand-dark: #00684a;
-      --brand-soft: #e3fcf7;
+      --brand-dark: #00543c;
+      --brand-soft: #e8f4ed;
       --brand-soft-strong: var(--brand-soft);
-      --bg: #f9fbfa;
+      --bg: #f1f5f3;
       --surface: #ffffff;
       --surface-strong: #e8edeb;
-      --surface-muted: #f9fbfa;
+      --surface-muted: #f6f8f7;
       --text-main: var(--text);
       --text-muted: var(--muted);
-      --border: #c1c7c6;
-      --border-strong: #889397;
+      --border: #d9e2de;
+      --border-strong: #9eada8;
       --shadow-sm: 0 8px 24px rgba(15, 23, 42, 0.06);
       --shadow-md: 0 14px 34px rgba(15, 23, 42, 0.1);
       --shadow-lg: 0 24px 60px rgba(15, 23, 42, 0.12);
@@ -1587,27 +1587,62 @@
       box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.02);
     }
 
-    #fd-validation-box {
-      margin-top: 16px;
+    .finding-validation {
+      margin-bottom: 16px;
       padding: 14px 16px;
-      background: #ecfdf5;
-      border: 1px solid #bbf7d0;
-      border-radius: 6px;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: 8px;
     }
 
-    #fd-validation-box .detail-section-label {
-      font-size: 13px;
-      font-weight: 600;
-      color: #166534;
-      display: block;
-      margin-bottom: 4px;
+    .finding-validation__header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
     }
 
-    #fd-validation-res {
-      white-space: pre-wrap;
+    .finding-validation__header h4 {
+      margin: 0;
+      font-size: 14px;
+    }
+
+    .validation-evidence {
+      margin-top: 12px;
+    }
+
+    .validation-evidence__fields {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
+      gap: 12px 16px;
+      margin: 0 0 8px;
+    }
+
+    .validation-evidence__fields dt,
+    .validation-evidence summary {
+      color: var(--text-muted);
       font-size: 12px;
-      color: #166534;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    }
+
+    .validation-evidence__fields dd,
+    .validation-evidence__raw {
+      margin: 0;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font-size: 12px;
+      color: var(--text-main);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    .validation-evidence summary {
+      cursor: pointer;
+      min-height: 24px;
+      padding-block: 4px;
+      touch-action: manipulation;
+    }
+
+    @media (max-width: 720px) {
+      .validation-evidence summary { min-height: 44px; padding-block: 13px; }
     }
 
     /* Validate command box - blue theme */
@@ -1721,14 +1756,7 @@
       text-transform: uppercase;
       letter-spacing: 0.06em;
     }
-    #fd-kf-validation-res {
-      white-space: pre-wrap;
-      font-size: 12px;
-      color: var(--brand-dark);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-      background: rgba(255, 255, 255, 0.55);
-      padding: 8px 12px;
-      border-radius: 4px;
+    #fd-kf-validation-response {
       margin-bottom: 10px;
     }
     #fd-kf-validate-wrap .detail-section-label,
@@ -2016,31 +2044,6 @@
     .btn:disabled {
       opacity: 0.5;
       cursor: not-allowed;
-    }
-
-    #theme-toggle {
-      background: var(--surface-muted);
-      color: var(--text-main);
-      border-color: var(--border);
-      font-weight: 700;
-      box-shadow: var(--shadow-sm);
-    }
-
-    #theme-toggle:hover {
-      background: var(--hover);
-      border-color: var(--border-strong);
-      color: var(--text-main);
-    }
-
-    :root[data-theme="light"] #theme-toggle {
-      background: #ffffff;
-      color: var(--brand-dark);
-      border-color: var(--border-strong);
-    }
-
-    :root[data-theme="light"] #theme-toggle:hover {
-      background: var(--surface-strong);
-      border-color: var(--brand-soft-strong);
     }
 
     #reset-btn {
@@ -2641,23 +2644,8 @@
       font-size: 12px;
     }
     .btn:hover { box-shadow: none; transform: none; }
-    #theme-toggle { background: var(--console-muted); color: var(--console-text); }
     #reset-btn { background: var(--console-accent); color: #04210f; box-shadow: none; }
-    :root[data-theme="dark"] #reset-btn { color: var(--console-ink); }
 
-    #view-findings > .panel:first-child > .panel__header {
-      display: block;
-      padding-bottom: 12px;
-    }
-    #view-findings > .panel:first-child > .panel__header > div:last-child {
-      display: flex !important;
-      align-items: center;
-      gap: 6px !important;
-      margin-top: 12px;
-      padding-top: 10px;
-      border-top: 1px solid var(--console-border);
-    }
-    #view-findings .search-input { flex: 1 1 220px; min-width: 160px; }
     #view-findings .table-container { background: var(--console-surface); }
     #view-findings .table { font-size: 12px; }
     #view-findings .table th { padding: 10px 12px; background: var(--console-muted); }
@@ -2710,11 +2698,6 @@
       .workspace-overview__header { flex-direction: column; }
       .upload-text { font-size: 20px; }
       .chart-grid { grid-template-columns: 1fr; }
-      #view-findings > .panel:first-child > .panel__header > div:last-child {
-        align-items: stretch;
-        flex-wrap: wrap;
-      }
-      #view-findings .search-input { flex-basis: 100%; }
       .panel__header { align-items: flex-start; flex-direction: column; gap: 10px; }
     }
 
@@ -2732,10 +2715,8 @@
     .findings-pagination .pager-btn { flex: 0 0 auto; }
 
     .findings-pagination--top {
-      justify-content: space-between;
-      padding: 0 16px 10px;
-      border-top: 0;
-      border-bottom: 1px solid var(--console-border);
+      flex-wrap: wrap;
+      padding: 8px 16px;
     }
     .findings-pagination__summary { margin-right: auto; color: var(--console-text-muted); }
 
@@ -2744,30 +2725,34 @@
       inset: 0;
       z-index: 90;
       display: grid;
-      place-items: center;
-      padding: 24px;
+      grid-template-columns: minmax(0, 1fr);
+      justify-items: end;
     }
     .finding-modal__backdrop {
       position: absolute;
       inset: 0;
-      background: rgba(15, 23, 42, 0.42);
-      backdrop-filter: blur(3px);
+      background: rgba(0, 30, 43, 0.38);
     }
     :root[data-theme="dark"] .finding-modal__backdrop { background: rgba(0, 0, 0, 0.62); }
     .finding-modal__dialog {
       position: relative;
       z-index: 1;
-      width: min(980px, 100%);
-      max-height: min(900px, calc(100vh - 48px));
+      width: min(800px, 100%);
+      height: 100dvh;
       overflow: auto;
-      border-radius: 9px;
-      box-shadow: 0 24px 70px rgba(15, 23, 42, 0.24);
+      overscroll-behavior: contain;
+      border-width: 0 0 0 1px;
+      border-radius: 0;
+      box-shadow: -12px 0 48px rgba(0, 30, 43, 0.18);
     }
     :root[data-theme="dark"] .finding-modal__dialog { box-shadow: 0 24px 70px rgba(0, 0, 0, 0.48); }
     .finding-modal__dialog > .panel__header {
       position: sticky;
       top: 0;
       z-index: 2;
+      flex-direction: row;
+      align-items: center;
+      background: var(--surface);
     }
     .finding-modal__dialog > div:last-child { padding: 20px 22px 22px !important; }
     .modal-close {
@@ -2776,13 +2761,7 @@
     }
     body.modal-open { overflow: hidden; }
 
-    @media (prefers-reduced-motion: reduce) {
-      .finding-modal__backdrop { backdrop-filter: none; }
-    }
-
     @media (max-width: 720px) {
-      .finding-modal { padding: 10px; }
-      .finding-modal__dialog { max-height: calc(100vh - 20px); }
       .finding-modal__dialog > div:last-child { padding: 16px !important; }
     }
 
@@ -2946,8 +2925,6 @@
     .hero { border-top: 4px solid var(--brand); min-height: 72px; }
     .workspace-brand { min-width: 0; }
     .workspace-brand .hero__title { margin: 0; font-size: 17px; }
-    .workspace-mode { color: var(--info); font-size: 10px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
-    :root[data-theme="light"] .workspace-mode { color: var(--info); }
     .workspace-context { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; padding: 12px 24px; border-bottom: 1px solid var(--console-border); background: var(--console-muted); color: var(--console-text-muted); font-size: 12px; }
     .workspace-context strong { color: var(--console-text); }
     .workspace-context details { margin-left: auto; max-width: 580px; }
@@ -2996,8 +2973,6 @@
     /* Investigation workspace. All evidence stays inside the loaded snapshot. */
     .hero__title { font-size: 18px; letter-spacing: -.025em; }
     .hero { border-top: 0; min-height: 70px; }
-    .local-indicator { display: inline-flex; align-items: center; gap: 7px; color: var(--text-muted); font-size: 11px; }
-    .local-indicator > span { width: 6px; height: 6px; border-radius: 50%; background: var(--brand); }
     .btn-open-report { background: var(--brand); border-color: var(--brand); color: var(--bg); font-weight: 750; gap: 20px; }
     .btn-open-report:hover { background: var(--brand-dark); color: var(--bg); }
     #reset-btn { background: transparent; color: var(--text-muted); border-color: var(--border); }
@@ -3009,7 +2984,6 @@
     .workspace-drop__icon { color: var(--brand); font-size: 23px; font-family: ui-monospace, monospace; }
     .workspace-drop strong { font-weight: 650; }
     #upload-instructions { color: var(--text-muted); }
-    .workspace-drop__format { margin-left: auto; white-space: nowrap; color: var(--text-muted); font-size: 11px; }
     .intake-options { margin-right: 16px; position: relative; font-size: 11px; flex: 0 0 auto; }
     .intake-options summary { cursor: pointer; padding: 9px 0; color: var(--text-muted); }
     .intake-options[open] { max-width: 320px; padding: 12px; }
@@ -3099,7 +3073,6 @@
     .investigation-grid *, .investigation-intro > *, .evidence-filter-bar > * { min-width: 0; }
     @media (max-width: 1100px) { .layout { grid-template-columns: minmax(0, 1fr); } .sidebar { display: none; } .investigation-grid { grid-template-columns: minmax(0, 1.5fr) minmax(230px, .8fr); } }
     @media (max-width: 720px) {
-      .local-indicator, .workspace-drop__format { display: none; }
       #reset-btn { font-size: 11px; padding: 7px; } #reset-btn::after { content: none; }
       .hero { padding: 12px 16px; } .hero__title { font-size: 16px; }
       .page { padding: 0 16px; } .workspace-context { margin: 0 16px; }
@@ -3131,8 +3104,11 @@
     body:not(.workspace-empty) .workspace-drop { padding: 5px 12px; min-height: 32px; font-size: 11px; }
     body:not(.workspace-empty) .workspace-drop__icon { font-size: 17px; }
     body:not(.workspace-empty) .intake-options summary { padding: 5px 0; }
-    body:not(.workspace-empty) .workspace-drop__format { display: none; }
-    .investigation-intro { padding: 8px 0; }
+    .investigation-intro { align-items: center; padding: 8px 0; }
+    @media (min-width: 960px) {
+      .investigation-snapshot { grid-template-columns: repeat(4, minmax(100px, 1fr)); gap: 4px; min-width: 456px; }
+      .investigation-stat { padding: 8px 12px; }
+    }
     .investigation-intro h2 { font-size: clamp(25px, 2.3vw, 30px); }
     .investigation-eyebrow { margin-bottom: 8px; }
     .report-metrics { display: none; }
@@ -3153,6 +3129,192 @@
       .workspace-export-menu { max-width: calc(100vw - 32px); }
       .intake-options summary { min-height: 44px; }
     }
+
+    .hero { min-height: 62px; }
+    .hero__icon { background: var(--brand-soft); border-color: var(--border); border-radius: 9px; box-shadow: none; }
+    .workspace-brand .hero__subtitle { margin: 0; padding: 0; border: 0; font-size: 11px; }
+    .hero-actions, .findings-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+    .hero .btn, .findings-actions .btn { min-height: 32px; }
+    .btn-open-report { color: white; }
+    .btn-open-report:hover { color: white; }
+    :root[data-theme="dark"] .btn-open-report,
+    :root[data-theme="dark"] .btn-open-report:hover { color: var(--bg); }
+    .theme-picker { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); }
+    .theme-picker .btn { min-height: 26px; min-width: 30px; padding: 4px; border-color: transparent; background: transparent; color: var(--text-muted); }
+    .theme-picker .btn[aria-pressed="true"] { border-color: var(--border); background: var(--surface-strong); color: var(--text-main); }
+    .theme-picker .btn:hover { color: var(--text-main); }
+    .theme-picker svg, .findings-search svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+    body.workspace-empty #upload-section.workspace-intake { border: 1px dashed var(--border-strong); }
+    body.workspace-empty .workspace-drop { padding: 24px; }
+    body.workspace-empty .workspace-drop strong { display: block; font-size: 16px; margin-bottom: 3px; }
+    body.workspace-empty .workspace-drop__icon { width: 28px; height: 28px; }
+    .workspace-drop__icon { flex-shrink: 0; }
+    .workspace-drop:focus-visible, #validation-filter button:focus-visible, #findings-body tr:focus-visible {
+      outline: 2px solid var(--brand); outline-offset: -2px;
+    }
+    .workspace-context { max-width: 1600px; margin: auto; }
+    .page { margin-top: 4px; }
+    .investigation-queue .panel__header { flex-wrap: wrap; align-items: center; }
+    #queue-review[hidden], #fd-review[hidden] { display: none; }
+    #queue-review { color: var(--brand); background: var(--brand-soft); border-color: transparent; }
+    #queue-review:hover { border-color: var(--brand); }
+    .findings-panel { border-radius: 10px; }
+    #validation-filter {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; margin-bottom: 12px;
+    }
+    #validation-filter button {
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+      padding: 5px 9px; min-height: 32px; font: inherit; font-weight: 550; font-size: 12px;
+      cursor: pointer; color: var(--text-muted); background: transparent;
+      border: 1px solid var(--border); border-radius: 6px;
+    }
+    #validation-filter button:hover { border-color: var(--border-strong); color: var(--text-main); }
+    #validation-filter button[aria-pressed="true"] {
+      color: var(--brand); border-color: var(--brand); background: var(--brand-soft);
+    }
+    #validation-filter span {
+      font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.6;
+      min-width: 20px; padding: 0 5px; border-radius: 5px; background: var(--surface-strong);
+    }
+    #validation-filter [data-status="active"] span { color: var(--danger); background: var(--danger-soft); }
+    #validation-filter [aria-pressed="true"] span { color: var(--surface); background: var(--brand); }
+    #findings-body tr, .findings-panel .table-container { scroll-margin-block: 80px 12px; }
+    #findings-body td { overflow-wrap: anywhere; }
+    #view-findings .table .occurrence-pager td { padding-block: 5px; background: var(--surface-muted); }
+    .occurrence-pager td > div { display: flex; gap: 6px; align-items: center; justify-content: end; }
+    #view-findings .findings-empty td { padding: 28px 12px; text-align: center; color: var(--text-muted); }
+    #view-findings .findings-empty td, #view-findings .occurrence-pager td { cursor: default; }
+    .finding-modal__dialog { scroll-padding-block: 74px 16px; }
+    .finding-modal__dialog .panel__title { min-width: 0; overflow-wrap: anywhere; }
+    .finding-detail-actions, #fd-review { display: flex; align-items: center; gap: 8px; }
+    #fd-review { color: var(--text-muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .finding-modal__dialog .detail-location, #fd-git-url-wrapper { grid-column: 1 / -1; }
+    .finding-modal__dialog .detail-grid { gap: 12px; margin-bottom: 16px; }
+    .finding-modal__dialog .detail-field__label { font-size: 11px; font-weight: 600; }
+    .finding-modal__dialog .detail-field div { overflow-wrap: anywhere; word-break: normal; }
+    .finding-modal__dialog .snippet-box { box-shadow: none; overflow-wrap: anywhere; }
+    #fd-path { width: 100%; background: var(--surface-muted); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+    #fd-line { color: var(--brand); }
+    .findings-pagination, .occurrence-pager { font-variant-numeric: tabular-nums; }
+    .findings-panel > .panel__header { background: transparent; gap: 12px; }
+    .findings-panel h2 { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -.025em; }
+    .findings-actions { margin-left: auto; }
+    .findings-filters { padding: 10px 16px; }
+    #toggle-finding-filters { display: none; }
+    .findings-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .findings-toolbar .rows-select, .findings-toolbar .btn, .findings-search .search-input { min-height: 34px; }
+    .findings-toolbar .rows-select { max-width: min(230px, 100%); }
+    .findings-search { position: relative; flex: 1 1 240px; min-width: 0; }
+    .findings-search .search-input { width: 100%; padding: 6px 10px 6px 34px; }
+    .findings-search svg { position: absolute; inset: 50% auto auto 11px; transform: translateY(-50%); pointer-events: none; color: var(--text-muted); }
+    .findings-more { margin-top: 6px; }
+    .findings-more > summary { width: fit-content; padding: 5px 2px; color: var(--brand); cursor: pointer; font-weight: 600; }
+    .findings-more[open] .finding-filter-builder { margin: 6px 0 0; padding: 12px; border-radius: 7px; background: var(--surface-muted); }
+    .finding-filter-chips button { background: var(--brand-soft); }
+    .findings-pagination--top .group-secret-toggle { min-height: 30px; }
+    .findings-pagination--top .rows-select { padding-block: 4px; min-height: 30px; }
+    .findings-pagination__options { display: flex; align-items: center; gap: 8px; }
+    #view-findings .table { min-width: 690px; border-top: 1px solid var(--border); }
+    #view-findings .table th { font-size: 11.5px; font-weight: 650; letter-spacing: 0; text-transform: none; }
+    #view-findings .table th:first-child, #view-findings .table td:first-child { width: 1%; }
+    .findings-panel .table-container:focus-visible, .findings-more > summary:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+    .comparison-counts, .comparison-tags { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+    .comparison-counts {
+      padding: 10px 16px; background: var(--surface-muted); border-bottom: 1px solid var(--border);
+      color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; gap: 4px 12px; line-height: 1.7;
+    }
+    .comparison-counts strong { color: var(--text-main); font-weight: 600; }
+    .comparison-tags { margin-top: 5px; }
+    .comparison-tags span {
+      color: var(--brand); background: var(--brand-soft); padding: 3px 6px;
+      border-radius: 5px; font-size: 11px; font-weight: 600; overflow-wrap: anywhere;
+    }
+    #comparison-detail:not(:empty) {
+      padding: 10px; margin-bottom: 12px; border-left: 3px solid var(--brand); background: var(--brand-soft);
+      color: var(--text-main); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere;
+    }
+
+    @media (max-width: 720px) {
+      .comparison-counts { padding: 10px; }
+      .hero { position: static; align-items: center; }
+      .hero .btn, .theme-picker .btn, .findings-actions .btn, .findings-more > summary,
+      .findings-toolbar .btn, .findings-toolbar .rows-select, .findings-search .search-input,
+      .findings-pagination .pager-btn, .findings-pagination--top .rows-select,
+      .findings-pagination--top .group-secret-toggle, .modal-close { min-height: 44px; }
+      .theme-picker .btn, .findings-pagination .pager-btn { min-width: 44px; }
+      .findings-search .search-input, .findings-toolbar .rows-select, .findings-pagination--top .rows-select { font-size: 16px; }
+      .findings-panel > .panel__header { flex-direction: row; align-items: center; flex-wrap: wrap; }
+      .findings-actions { margin-left: 0; }
+      .findings-panel > .panel__header { padding: 9px 10px; justify-content: space-between; }
+      .findings-actions .btn { padding-inline: 7px; }
+      .finding-modal__dialog .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .finding-modal__dialog .detail-field div { font-size: 13px; }
+      .findings-search { flex-basis: 100%; }
+      .findings-toolbar .rows-select { flex: 1 1 38%; min-width: 0; }
+      #validation-filter { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+      #validation-filter button { justify-content: space-between; padding: 4px 7px; gap: 3px; }
+      #validation-filter button, .finding-detail-actions button, .occurrence-pager button,
+      .finding-filter-form :is(button, input, select), .finding-filter-chips button,
+      .viewer-selection button, #queue-review, .table-sort-button { min-height: 44px; min-width: 44px; }
+      .finding-filter-form :is(input, select), #fd-path { font-size: 16px; }
+      .findings-pagination__options { flex-wrap: wrap; }
+      .workspace-context { margin: 0; padding-inline: 16px; gap: 2px 10px; }
+      .findings-filters { padding: 10px; }
+      #toggle-finding-filters { display: flex; gap: 7px; margin: 8px 10px; color: var(--brand); }
+      #toggle-finding-filters::before { content: "▸"; }
+      #toggle-finding-filters[aria-expanded="true"]::before { content: "▾"; }
+      #toggle-finding-filters[aria-expanded="false"] + .findings-filters { display: none; }
+      /* Stack each finding so validation and location stay visible together on phones. */
+      #view-findings .table, #view-findings thead, #findings-body { display: block; min-width: 0; }
+      #view-findings thead tr { display: grid; grid-template-columns: 44px repeat(3, minmax(0, 1fr)); align-items: center; background: var(--surface-muted); }
+      #view-findings .table th { padding: 0 3px; position: static; width: auto; border: 0; }
+      #view-findings .table th:first-child { grid-row: span 2; width: auto; padding: 0; }
+      #view-findings .viewer-select-target { min-width: 44px; min-height: 44px; }
+      #findings-body .finding-subrow td:first-child::before { left: 3px; }
+      #view-findings .table-sort-button { gap: 0; }
+      #view-findings .sort-indicator:empty { display: none; }
+      #findings-body tr {
+        display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 5px;
+        padding: 12px 10px 12px 0; border-top: 1px solid var(--border);
+      }
+      #view-findings #findings-body td { border: none; padding: 0; min-width: 0; width: auto; }
+      #findings-body td:first-child { grid-area: 1 / 1 / 3 / 2; }
+      #findings-body td:nth-child(2) { grid-area: 1 / 2 / 2 / -1; }
+      #findings-body td:nth-child(3) { grid-area: 3 / 2; }
+      #findings-body td:nth-child(4) { grid-area: 2 / 2 / 3 / -1; }
+      #findings-body td:nth-child(5) { grid-area: 4 / 2 / 5 / -1; }
+      #findings-body td:nth-child(6) { grid-area: 3 / 3; align-self: center; }
+      #findings-body td:nth-child(6):not(:empty)::before { content: "Confidence "; color: var(--text-muted); }
+      #findings-body td:nth-child(7) { grid-area: 5 / 2 / 6 / -1; text-align: left !important; }
+      #findings-body tr:not(.finding-group-row) td:nth-child(7):not(:empty)::before { content: "Line "; }
+      #findings-body td[colspan] { grid-area: 1 / 1 / 2 / -1; }
+      #findings-body .group-count-chip { white-space: normal; }
+      #view-findings #findings-body tr:is(:hover, :focus-visible) td { background: transparent; }
+      #findings-body tr:is(:hover, :focus-visible) { background: var(--surface-muted); }
+      #findings-body tr.viewer-row-selected { background: var(--brand-soft); }
+      #view-findings #findings-body .findings-empty td { text-align: center; padding: 12px; }
+      .findings-more > summary { align-content: center; }
+      .findings-pagination--top { padding: 5px 10px; gap: 4px; }
+      .findings-pagination__options { gap: 6px; }
+      .findings-pagination--top .group-secret-toggle { padding: 0; }
+      .findings-pagination--top .rows-label { position: absolute; clip-path: inset(50%); }
+      .findings-pagination--top .rows-select { padding: 4px; }
+      .workspace-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); overflow: visible; padding-inline: 4px; }
+      .workspace-tab { height: 44px; min-width: 0; padding: 0 4px; font-size: 11px; }
+      .workspace-tab span[aria-hidden] { display: none; }
+      body:not(.workspace-empty) #upload-section.workspace-intake { align-items: center; flex-direction: row; flex-wrap: wrap; }
+      body:not(.workspace-empty) .workspace-drop { flex: 1 1 170px; }
+      body:not(.workspace-empty) .intake-options[open] { flex: 1 0 calc(100% - 24px); }
+    }
+    @media (max-width: 480px) {
+      .findings-pagination--top .pager { display: none; }
+      .finding-modal__dialog > .panel__header { flex-wrap: wrap; gap: 6px; }
+      .finding-detail-actions { flex: 1 0 auto; justify-content: space-between; }
+      .finding-modal__dialog { scroll-padding-top: 130px; }
+      .workspace-actions > summary span, body:not(.workspace-empty) #upload-instructions { display: none; }
+      .validation-evidence__fields { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body class="workspace-empty">
@@ -3171,32 +3333,39 @@
 
   <header class="hero">
     <div class="hero__brand">
-      <div class="hero__icon" aria-hidden="true"><img src="kingfisher_logo.png" alt=""></div>
+      <div class="hero__icon" aria-hidden="true"><img src="kingfisher_logo.png" alt="" width="42" height="42"></div>
       <div class="workspace-brand">
-        <div class="workspace-mode">Kingfisher · Local reports</div>
-        <h1 class="hero__title" translate="no">Exposure investigation</h1>
+        <h1 class="hero__title" translate="no">Kingfisher</h1>
+        <div class="hero__subtitle">Report triager</div>
       </div>
     </div>
-    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
-      <span class="local-indicator"><span aria-hidden="true"></span> Local workspace</span>
-      <button class="btn btn-open-report" id="open-report" type="button">Open report <span aria-hidden="true">↗</span></button>
-      <button class="btn" id="theme-toggle" type="button">Light Mode</button>
-      <button class="btn" id="reset-btn" type="button" disabled>Clear workspace</button>
+    <div class="hero-actions">
+      <div class="theme-picker" role="group" aria-label="Color theme">
+        <button class="btn" type="button" data-set-theme="light" aria-label="Light mode" aria-pressed="false" title="Light mode">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"></path></svg>
+        </button>
+        <button class="btn" type="button" data-set-theme="dark" aria-label="Dark mode" aria-pressed="true" title="Dark mode">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.6 14.1A9 9 0 0 1 9.9 3.4 9 9 0 1 0 20.6 14.1Z"></path></svg>
+        </button>
+      </div>
+      <button class="btn btn-open-report" id="open-report" type="button">Open report</button>
+      <button class="btn" id="reset-btn" type="button" disabled>Clear report</button>
     </div>
   </header>
 
   <div class="workspace-context" aria-label="Current workspace">
-    <strong id="workspace-state">Ready to investigate</strong>
-    <span id="workspace-state-note">Credential exposure, identity context, and the evidence behind access. Files stay in this browser.</span>
+    <strong id="workspace-state">No report loaded</strong>
+    <span id="workspace-state-note">Reports are processed in this browser.</span>
   </div>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <main id="main-content" class="page">
     <section id="upload-section" class="workspace-intake" aria-label="Report files">
       <div id="drop-zone" class="workspace-drop" role="button" tabindex="0" aria-controls="file-input" aria-describedby="upload-instructions">
-        <span class="workspace-drop__icon" aria-hidden="true">↳</span>
-        <span><strong id="intake-label">Your investigation starts with a report.</strong> <span id="upload-instructions">Drop reports from Kingfisher, Gitleaks, or TruffleHog here, or choose a file (JSON, JSONL, or SARIF).</span></span>
-        <span class="workspace-drop__format">Processed locally</span>
+        <svg class="workspace-drop__icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 16V3m-5 5 5-5 5 5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"></path>
+        </svg>
+        <span><strong id="intake-label">Drop reports here or choose files</strong> <span id="upload-instructions">Supports Kingfisher, Gitleaks, and TruffleHog reports in JSON, JSONL, or SARIF.</span></span>
       </div>
       <input type="file" id="file-input" name="reports" hidden accept=".json,.jsonl,.sarif" multiple aria-label="Choose report files">
       <details class="intake-options">
@@ -3354,16 +3523,16 @@
 
            <section id="view-dashboard" class="view" role="tabpanel" aria-labelledby="workspace-tab-dashboard" tabindex="0">
             <section class="investigation-intro" aria-labelledby="investigation-title">
-              <div><div class="investigation-eyebrow">Credential response</div><h2 id="investigation-title">Investigation overview</h2><p id="investigation-subtitle">A focused workspace for the questions that matter: is the credential active, whose identity is it, and what access is actually supported?</p></div>
+              <div><div class="investigation-eyebrow">Credential response</div><h2 id="investigation-title">Investigation overview</h2><p id="investigation-subtitle">Open a report to review validation results, trace access, and plan your response.</p></div>
               <div class="investigation-snapshot" id="investigation-snapshot" aria-label="Investigation summary"></div>
             </section>
             <div class="investigation-grid">
               <section class="panel investigation-queue" aria-labelledby="investigation-queue-title">
-                <div class="panel__header"><div class="panel__title"><h2 id="investigation-queue-title">Investigation queue</h2><p id="investigation-queue-caption">The next useful step, with its supporting context.</p></div><span class="evidence-badge evidence-badge--unknown" id="investigation-report-state">No report open</span></div>
+                <div class="panel__header"><div class="panel__title"><h2 id="investigation-queue-title">Investigation queue</h2><p id="investigation-queue-caption">Active credentials first, then highest access risk.</p></div><button type="button" class="btn" id="queue-review" hidden>Review active findings</button></div>
                 <div id="investigation-queue"></div>
               </section>
               <aside class="panel investigation-guide" aria-labelledby="investigation-guide-title">
-                <div class="panel__header"><div class="panel__title"><h2 id="investigation-guide-title">A defensible decision</h2><p>From detection to response</p></div></div>
+                <div class="panel__header"><div class="panel__title"><h2 id="investigation-guide-title">Response checklist</h2><p>From detection to response</p></div></div>
                 <ol><li><span>01</span><div><strong>Establish identity</strong><p>Separate an active credential from an inferred permission.</p></div></li><li><span>02</span><div><strong>Trace access</strong><p>Follow the policy, role, and resource. Keep conditions and unknowns visible.</p></div></li><li><span>03</span><div><strong>Act with context</strong><p>Review dependencies, rotate or revoke, then verify and rescan.</p></div></li></ol>
                 <details><summary>Generate an investigation snapshot</summary><code>kingfisher scan ./repo --blast-radius --format json --output report.json</code><p>Open the result here. Read-only checks may return partial evidence when the credential cannot enumerate its own access.</p></details>
               </aside>
@@ -3573,16 +3742,33 @@
           </section>
 
            <section id="view-findings" class="view hidden" role="tabpanel" aria-labelledby="workspace-tab-findings" tabindex="0">
-            <section class="panel">
+            <section class="panel findings-panel" aria-labelledby="findings-title">
               <div class="panel__header">
-                <div class="panel__title">
-                  <h2>Findings</h2>
-                  <p>Detailed list of detected secrets</p>
-                </div>
-                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-                  <button class="btn" id="download-json" type="button">Download JSON</button>
+                <h2 id="findings-title">Findings</h2>
+                <div class="findings-actions">
+                  <button class="btn" id="download-json" type="button">Export JSON</button>
                   <button class="btn" id="download-csv" type="button">Export CSV</button>
-                  <input type="search" id="search-input" name="finding-search" class="search-input" autocomplete="off" spellcheck="false" placeholder="Search rule ID, author, path, or snippet…" aria-label="Search findings">
+                </div>
+              </div>
+              <div id="comparison-counts" class="comparison-counts hidden" role="region" aria-label="Report comparison"></div>
+              <button type="button" id="toggle-finding-filters" aria-expanded="false" aria-controls="finding-filters" class="btn">Search and filter</button>
+              <div class="findings-filters" id="finding-filters">
+                <div id="validation-filter" role="group" aria-label="Validation states within the other filters">
+                  <button type="button" data-status="all">All <span></span></button>
+                  <button type="button" data-status="active">Active <span></span></button>
+                  <button type="button" data-status="assumed">Assumed valid <span></span></button>
+                  <button type="button" data-status="inconclusive">Inconclusive <span></span></button>
+                  <button type="button" data-status="not_attempted">Not attempted <span></span></button>
+                  <button type="button" data-status="inactive">Inactive <span></span></button>
+                </div>
+                <div class="findings-toolbar" role="group" aria-label="Quick finding filters">
+                  <div class="findings-search">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"></circle><path d="m16 16 4 4"></path></svg>
+                    <input type="search" id="search-input" name="finding-search" class="search-input" autocomplete="off" spellcheck="false" placeholder="Search rules, paths, or commits…" aria-label="Search findings" aria-keyshortcuts="/" title="Focus search (/)">
+                  </div>
+                  <select id="rule-filter" name="rule-filter" aria-label="Filter findings by rule" class="rows-select">
+                    <option value="" selected>All rules</option>
+                  </select>
                   <select id="source-filter" name="source-filter" aria-label="Filter findings by source" class="rows-select">
                     <option value="all" selected>All sources</option>
                     <option value="kingfisher">Kingfisher</option>
@@ -3590,32 +3776,42 @@
                     <option value="gitleaks">Gitleaks</option>
                     <option value="trufflehog">TruffleHog</option>
                   </select>
-                  <select id="validation-filter" name="validation-filter" aria-label="Filter findings by validation" class="rows-select">
-                    <option value="all" selected>All validation states</option>
-                    <option value="active">Active Credential</option>
-                    <option value="assumed">Assumed Valid (Not Live-Validated)</option>
-                    <option value="inactive">Inactive Credential</option>
-                    <option value="not_attempted">Not Attempted</option>
-                    <option value="inconclusive">Inconclusive Validation</option>
+                  <select id="change-filter" name="change-filter" aria-label="Filter findings by change" class="rows-select hidden">
+                    <option value="all">All changes</option>
+                    <option value="new">New</option>
+                    <option value="known">Known</option>
+                    <option value="reintroduced">Reintroduced</option>
+                    <option value="resolved">No longer found</option>
+                    <option value="unconfirmed">Unconfirmed</option>
+                    <option value="newly_active">Newly active</option>
+                    <option value="new_rule">New rule</option>
                   </select>
+                  <button class="btn hidden" id="clear-finding-filters" type="button">Clear filters</button>
+                </div>
+                <details class="findings-more" id="more-finding-filters">
+                  <summary id="more-finding-filters-label">More filters</summary>
+                  <div id="finding-filter-builder" class="finding-filter-builder" role="group" aria-label="Additional finding filters"></div>
+                </details>
+              </div>
+              <div class="findings-pagination findings-pagination--top" aria-label="Findings pagination">
+                <span class="findings-pagination__summary" id="findings-result-count" role="status"></span>
+                <div class="findings-pagination__options">
                   <label class="group-secret-toggle" for="group-secret-toggle">
                     <input type="checkbox" id="group-secret-toggle" name="group-secret" checked>
                     <span>Group by secret</span>
                   </label>
-                  <span class="rows-label">Rows</span>
+                  <label class="rows-label" for="rows-select">Rows</label>
                   <select id="rows-select" name="rows-per-page" aria-label="Findings per page" class="rows-select">
                     <option value="10" selected>10</option>
                     <option value="25">25</option>
                     <option value="50">50</option>
                   </select>
                 </div>
-              </div>
-              <section id="finding-filter-builder" class="finding-filter-builder" aria-label="Finding filters"></section>
-              <div class="findings-pagination findings-pagination--top" aria-label="Findings pagination">
-                <span class="findings-pagination__summary">Browse findings</span>
-                <button id="page-prev" class="pager-btn" type="button" aria-label="Previous page">&lsaquo;</button>
-                <span id="page-info">0 of 0</span>
-                <button id="page-next" class="pager-btn" type="button" aria-label="Next page">&rsaquo;</button>
+                <div class="pager">
+                  <button id="page-prev" class="pager-btn" type="button" aria-label="Previous page">&lsaquo;</button>
+                  <span id="page-info">0 of 0</span>
+                  <button id="page-next" class="pager-btn" type="button" aria-label="Next page">&rsaquo;</button>
+                </div>
               </div>
               <div class="viewer-selection hidden" id="viewer-selection" role="region" aria-label="Selected findings">
                 <strong id="viewer-selection-count" role="status"></strong>
@@ -3626,8 +3822,8 @@
                 <textarea id="viewer-validation-commands" class="hidden" readonly aria-label="Selected revalidation commands" rows="4" spellcheck="false"></textarea>
                 <p>Run copied commands in your terminal, then load a fresh report to see updated results. This offline viewer does not execute checks or revocations.</p>
               </div>
-              <div class="table-container">
-                <table class="table">
+              <div class="table-container" tabindex="0" role="region" aria-label="Findings table">
+                <table class="table" aria-labelledby="findings-title">
                   <thead>
                     <tr>
                       <th><label class="viewer-select-target"><input id="viewer-select-all" type="checkbox" aria-label="Select all filtered findings"></label></th>
@@ -3668,19 +3864,29 @@
               <section class="finding-modal__dialog panel">
               <div class="panel__header">
                 <div class="panel__title">
-                  <h3 id="finding-detail-title">Finding Details</h3>
+                  <h3 id="finding-detail-title" aria-live="polite">Finding details</h3>
                 </div>
-                <button class="btn modal-close" id="finding-detail-close" type="button">Close</button>
+                <div class="finding-detail-actions">
+                  <div id="fd-review" role="group" aria-label="Review filtered findings" hidden>
+                    <button class="pager-btn" id="fd-prev" type="button" title="Previous finding (←)" aria-label="Previous finding" aria-keyshortcuts="ArrowLeft">‹</button>
+                    <span id="fd-position" role="status"></span>
+                    <button class="pager-btn" id="fd-next" type="button" title="Next finding (→)" aria-label="Next finding" aria-keyshortcuts="ArrowRight">›</button>
+                  </div>
+                  <button class="btn modal-close" id="finding-detail-close" type="button" title="Close (Esc)">Close</button>
+                </div>
               </div>
               <div style="padding:20px 22px 22px;">
+                <section class="finding-validation" aria-labelledby="fd-validation-title">
+                  <div class="finding-validation__header">
+                    <h4 id="fd-validation-title">Validation</h4>
+                    <div id="fd-validation-status"></div>
+                  </div>
+                  <div id="fd-validation-response" class="validation-evidence hidden"></div>
+                </section>
                 <div class="detail-grid">
                   <div class="detail-field">
                     <div class="detail-field__label">Rule ID</div>
                     <div id="fd-rule-id"></div>
-                  </div>
-                  <div class="detail-field">
-                    <div class="detail-field__label">Validation Status</div>
-                    <div id="fd-validation-status"></div>
                   </div>
                   <div class="detail-field">
                     <div class="detail-field__label">Report Source</div>
@@ -3694,9 +3900,9 @@
                      <div class="detail-field__label">Committer Email</div>
                     <div id="fd-committer-email"></div>
                   </div>
-                  <div class="detail-field">
-                     <div class="detail-field__label">File Path</div>
-                    <textarea id="fd-path" class="path-area" readonly></textarea>
+                  <div class="detail-field detail-location">
+                    <label for="fd-path" class="detail-field__label">File path <span id="fd-line"></span></label>
+                    <textarea id="fd-path" class="path-area" readonly rows="1" spellcheck="false"></textarea>
                   </div>
                   <div class="detail-field" id="fd-git-url-wrapper">
                      <div class="detail-field__label">Git URL</div>
@@ -3705,6 +3911,7 @@
                 </div>
 
                 <div id="fd-exposure-dates" class="detail-grid"></div>
+                <div id="comparison-detail"></div>
                 <p class="viewer-triage-note">Commit dates describe source history, not when a repository became public. Validation reflects the loaded report; removing a secret from a file does not revoke it.</p>
                 <details class="viewer-technical"><summary>Technical identifiers</summary><div class="detail-grid">
                   <div class="detail-field">
@@ -3732,7 +3939,7 @@
                     <div class="detail-section-label">Kingfisher Validation</div>
                     <span id="fd-kf-validation"></span>
                   </div>
-                  <pre id="fd-kf-validation-res" class="hidden"></pre>
+                  <div id="fd-kf-validation-response" class="validation-evidence hidden"></div>
                   <div id="fd-kf-validate-wrap" class="hidden">
                      <div class="detail-section-label">Validate with Kingfisher</div>
                     <div class="cmd-container">
@@ -3762,11 +3969,6 @@
                   <div class="kf-enrichment-footnote">
                     Matched on <span id="fd-kf-match-key"></span> &middot; Kingfisher rule <span id="fd-kf-rule"></span>
                   </div>
-                </div>
-
-                <div id="fd-validation-box" class="hidden">
-                   <div class="detail-section-label">Recorded Validation Response</div>
-                  <pre id="fd-validation-res"></pre>
                 </div>
 
                 <div id="fd-validate-box" class="hidden">
@@ -3836,12 +4038,21 @@
     let currentFilter = "";
     let validationFilter = "all";
     let sourceFilter = "all";
+    let ruleFilter = "";
+    let changeFilter = "all";
+    let hasComparison = false;
+    let defaultReportView = "view-dashboard";
     let pageSize = 10;
     let currentPage = 1;
     let sortField = "rule";
     let sortDirection = "asc";
     let groupBySecret = true;
-    let expandedSecretGroups = new Set();
+    // Expanded groups store the offset of their visible occurrences.
+    const expandedSecretGroups = new Map();
+    const occurrencePageSize = 10;
+    let reviewPage = { units: [], start: 0, total: 0 };
+    let currentReview = null;
+    let filteredSelectionCount = 0;
     let detectorBreakdownSortField = "count";
     let detectorBreakdownSortDirection = "desc";
     let detectorBreakdownActiveOnly = false;
@@ -3880,7 +4091,17 @@
 
     const searchInput = document.getElementById("search-input");
     const sourceSelect = document.getElementById("source-filter");
-    const validationSelect = document.getElementById("validation-filter");
+    const changeSelect = document.getElementById("change-filter");
+    const toggleFindingFilters = document.getElementById("toggle-finding-filters");
+    toggleFindingFilters.addEventListener("click", () => {
+      const open = toggleFindingFilters.getAttribute("aria-expanded") === "true";
+      toggleFindingFilters.setAttribute("aria-expanded", String(!open));
+    });
+    const validationButtons = document.querySelectorAll("#validation-filter button");
+    const ruleSelect = document.getElementById("rule-filter");
+    const clearFindingFilters = document.getElementById("clear-finding-filters");
+    const moreFindingFiltersLabel = document.getElementById("more-finding-filters-label");
+    const findingsResultCount = document.getElementById("findings-result-count");
     const groupSecretToggle = document.getElementById("group-secret-toggle");
     const rowsSelect = document.getElementById("rows-select");
     const pagePrev = document.getElementById("page-prev");
@@ -3903,7 +4124,7 @@
     const amViewDetails = document.getElementById("am-view-details");
     const copyAccessMapButton = document.getElementById("copy-access-map");
     const amEmptyNotice = document.getElementById("am-empty-notice");
-    const themeToggle = document.getElementById("theme-toggle");
+    const themeButtons = document.querySelectorAll("[data-set-theme]");
     const fdPathInput = document.getElementById("fd-path");
     const navButtons = document.querySelectorAll("[data-view-target]");
     const statusChartCanvas = document.getElementById("status-chart");
@@ -3925,6 +4146,52 @@
 function createFindingFilters(container, fields, onChange, onClear) {
   const operators = { equals: "is", contains: "contains", not_equals: "is not", not_contains: "does not contain", missing: "is empty", present: "is not empty" };
   let filters = [];
+  let groups = [];
+
+  // Keep the original spelling and order for chips and URLs. Only rebuild the
+  // case-insensitive tests when the filters change, never for each finding.
+  function compileFilters() {
+    const byField = new Map();
+    for (const { field, op, value } of filters) {
+      let group = byField.get(field);
+      if (!group) {
+        group = { field: fields[field], include: [], exclude: [], missing: false, present: false };
+        byField.set(field, group);
+      }
+      if (op === "missing" || op === "present") {
+        group[op] = true;
+      } else {
+        const tests = op.startsWith("not_") ? group.exclude : group.include;
+        tests.push({ exact: op.endsWith("equals"), text: value.toLowerCase() });
+      }
+    }
+    return [...byField.values()];
+  }
+
+  function matchesAny(tests, value) {
+    for (const test of tests) {
+      if (test.exact ? value === test.text : value.includes(test.text)) return true;
+    }
+    return false;
+  }
+
+  function matchesGroup(group, record) {
+    // "Missing" is an alternative inclusion. "Present" is a requirement.
+    let included = !group.missing && !group.include.length;
+    let present = false;
+    for (const raw of group.field.values(record)) {
+      if (raw == null) continue;
+      const value = String(raw).toLowerCase();
+      if (!value) continue;
+      present = true;
+      // An exclusion can veto a match on another value of this field.
+      if (matchesAny(group.exclude, value)) return false;
+      included ||= matchesAny(group.include, value);
+      if (included && !group.exclude.length) return true;
+    }
+    return present ? included : !group.present && (group.missing || included);
+  }
+
   const form = document.createElement("form");
   form.className = "finding-filter-form";
   const control = (label, tag) => {
@@ -3955,7 +4222,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
   clear.textContent = "Clear all filters";
   form.append(add, clear, suggestions);
   const help = document.createElement("p");
-  help.textContent = "Include values in the same field match ANY; different fields and exclusions must ALL match. Filters also combine with the search and dropdowns above. Matching ignores case.";
+  help.textContent = "Any included value can match within a field. All other fields, exclusions, and search terms must match. Matching ignores case.";
   const chips = document.createElement("div");
   chips.className = "finding-filter-chips";
   chips.setAttribute("aria-label", "Applied finding filters");
@@ -3963,6 +4230,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
   status.setAttribute("role", "status");
   container.append(form, help, chips, status);
   function render() {
+    groups = compileFilters();
     chips.replaceChildren();
     filters.forEach((filter, index) => {
       const chip = document.createElement("button");
@@ -4007,32 +4275,23 @@ function createFindingFilters(container, fields, onChange, onClear) {
   clear.addEventListener("click", () => { filters = []; render(); onClear(); onChange(); });
   render();
   return {
+    get size() { return filters.length; },
     serialize: () => JSON.stringify(filters),
     restore(raw) {
       try {
         const parsed = JSON.parse(raw || "[]");
-        filters = Array.isArray(parsed) ? parsed.filter((f) => f && Object.hasOwn(fields, f.field) && Object.hasOwn(operators, f.op) && typeof f.value === "string" && (["missing", "present"].includes(f.op) || f.value.trim())) : [];
+        filters = Array.isArray(parsed) ? parsed.filter((f) =>
+          f && Object.hasOwn(fields, f.field) && typeof f.op === "string" &&
+          Object.hasOwn(operators, f.op) && typeof f.value === "string" &&
+          (["missing", "present"].includes(f.op) || f.value.trim())) : [];
       } catch (_) { filters = []; }
       render();
     },
     matches(record) {
-      const groups = new Map();
-      for (const filter of filters) {
-        if (!groups.has(filter.field)) groups.set(filter.field, []);
-        groups.get(filter.field).push(filter);
+      for (let i = 0; i < groups.length; i++) {
+        if (!matchesGroup(groups[i], record)) return false;
       }
-      return [...groups].every(([key, group]) => {
-        const values = fields[key].values(record).filter((v) => v != null && String(v) !== "").map((v) => String(v).toLowerCase());
-        const matches = (f) => {
-          if (f.op === "missing") return values.length === 0;
-          if (f.op === "present") return values.length > 0;
-          const match = values.some((v) => f.op.endsWith("equals") ? v === f.value.toLowerCase() : v.includes(f.value.toLowerCase()));
-          return f.op.startsWith("not_") ? !match : match;
-        };
-        const includes = group.filter((f) => !f.op.startsWith("not_") && f.op !== "present");
-        const excludes = group.filter((f) => f.op.startsWith("not_") || f.op === "present");
-        return (!includes.length || includes.some(matches)) && excludes.every(matches);
-      });
+      return true;
     },
   };
 }
@@ -4055,21 +4314,27 @@ function createFindingFilters(container, fields, onChange, onClear) {
       currentPage = 1;
       renderFindingsTable();
       syncUrlState();
-    }, () => {
-      currentFilter = searchInput.value = "";
-      validationFilter = validationSelect.value = "all";
-      sourceFilter = sourceSelect.value = "all";
-    });
+    }, resetFindingSearch);
 
-    function readUrlState() {
+    function resetFindingSearch() {
+      currentFilter = searchInput.value = "";
+      validationFilter = "all";
+      sourceFilter = sourceSelect.value = "all";
+      ruleFilter = ruleSelect.value = "";
+      changeFilter = changeSelect.value = "all";
+    }
+
+    function readUrlState(defaultView = "view-dashboard") {
       const params = new URLSearchParams(window.location.search);
       const view = params.get("view");
-      const allowedViews = Object.prototype.hasOwnProperty.call(viewRegistry, view) ? view : "view-dashboard";
+      const selectedView = Object.hasOwn(viewRegistry, view) ? view : defaultView;
       const requestedRows = Number(params.get("rows"));
       const allowedRows = [10, 25, 50];
       return {
-        view: allowedViews,
+        view: selectedView,
         filter: params.get("q") || "",
+        rule: params.get("rule") || "",
+        change: comparisonName(params.get("change")) ? params.get("change") : "all",
         source: ["all", "kingfisher", "sarif", "gitleaks", "trufflehog"].includes(params.get("source"))
           ? params.get("source")
           : "all",
@@ -4097,9 +4362,11 @@ function createFindingFilters(container, fields, onChange, onClear) {
     function syncUrlState({ replace = true } = {}) {
       const params = new URLSearchParams();
       const view = Object.entries(viewRegistry).find(([, element]) => element && !element.classList.contains("hidden"));
-      if (view && view[0] !== "view-dashboard") params.set("view", view[0]);
-      if (viewerFindingFilters.serialize() !== "[]") params.set("finding-filters", viewerFindingFilters.serialize());
+      if (view && view[0] !== defaultReportView) params.set("view", view[0]);
+      if (viewerFindingFilters.size) params.set("finding-filters", viewerFindingFilters.serialize());
       if (currentFilter) params.set("q", currentFilter);
+      if (ruleFilter) params.set("rule", ruleFilter);
+      if (changeFilter !== "all") params.set("change", changeFilter);
       if (sourceFilter !== "all") params.set("source", sourceFilter);
       if (validationFilter !== "all") params.set("validation", validationFilter);
       if (currentPage > 1) params.set("page", String(currentPage));
@@ -4107,6 +4374,13 @@ function createFindingFilters(container, fields, onChange, onClear) {
       if (sortField !== "rule") params.set("sort", sortField);
       if (sortDirection !== "asc") params.set("sort-dir", sortDirection);
       if (!groupBySecret) params.set("group", "0");
+      const openGroups = [];
+      reviewPage.units.forEach((group, index) => {
+        if (group.items.length > 1 && expandedSecretGroups.has(group.key)) {
+          openGroups.push(index + ":" + expandedSecretGroups.get(group.key) / occurrencePageSize);
+        }
+      });
+      if (openGroups.length) params.set("groups-open", openGroups.join(","));
       if (treeSearch && treeSearch.value) params.set("access-q", treeSearch.value);
       if (accessMapViewMode !== "details") params.set("access-view", accessMapViewMode);
       const provider = document.getElementById("am-provider-filter");
@@ -4116,8 +4390,8 @@ function createFindingFilters(container, fields, onChange, onClear) {
       if (isCriticalOnly()) params.set("critical", "1");
       if (expandedAccessKeys.size) params.set("access-open", [...expandedAccessKeys].join(","));
       if (accessRenderLimit > 50) params.set("access-limit", String(accessRenderLimit));
-      if (currentDetailFinding && currentDetailFinding.finding && currentDetailFinding.finding.fingerprint) {
-        params.set("finding", currentDetailFinding.finding.fingerprint);
+      if (currentDetailFinding && findingLinkId(currentDetailFinding)) {
+        params.set("finding", findingLinkId(currentDetailFinding));
       }
       const query = params.toString();
       const url = window.location.pathname + (query ? "?" + query : "") + window.location.hash;
@@ -4131,10 +4405,14 @@ function createFindingFilters(container, fields, onChange, onClear) {
     }
 
     function applyUrlState({ focusFinding = false } = {}) {
-      const state = readUrlState();
+      const state = readUrlState(defaultReportView);
       viewerFindingFilters.restore(new URLSearchParams(window.location.search).get("finding-filters"));
       currentFilter = state.filter;
+      ruleSelect.value = state.rule;
+      ruleFilter = ruleSelect.value || "";
+      ruleSelect.value = ruleFilter;
       sourceFilter = state.source;
+      changeFilter = changeSelect.value = hasComparison ? state.change : "all";
       validationFilter = state.validation;
       pageSize = state.rows;
       currentPage = state.page;
@@ -4146,7 +4424,6 @@ function createFindingFilters(container, fields, onChange, onClear) {
       accessRenderLimit = state.accessLimit;
       searchInput.value = currentFilter;
       sourceSelect.value = sourceFilter;
-      validationSelect.value = validationFilter;
       rowsSelect.value = String(pageSize);
       treeSearch.value = state.accessFilter;
       accessMapViewMode = state.accessView;
@@ -4157,9 +4434,14 @@ function createFindingFilters(container, fields, onChange, onClear) {
       setCriticalOnly(state.critical);
       if (criticalCheckbox) criticalCheckbox.checked = state.critical;
       setActiveView(state.view);
+      renderFindingsTable(new URLSearchParams(window.location.search).get("groups-open") || "");
       if (focusFinding && state.finding) {
-        const match = findings.find((entry) => entry && entry.finding && entry.finding.fingerprint === state.finding);
-        if (match) showFindingDetail(match, { restoreUrl: false });
+        const match = findings.find((entry) => findingLinkId(entry) === state.finding);
+        if (match) {
+          const control = state.view === "view-findings" && viewerSelectionControls.find(
+            ({ entries }) => entries.length === 1 && entries[0] === match);
+          showFindingDetail(match, { restoreUrl: false, review: control ? reviewIndexOf(match) : null, row: control?.row });
+        }
       }
     }
 
@@ -4247,10 +4529,8 @@ function createFindingFilters(container, fields, onChange, onClear) {
       const normalized = theme === "light" ? "light" : "dark";
       document.documentElement.setAttribute("data-theme", normalized);
       const themeColor = document.querySelector('meta[name="theme-color"]');
-      if (themeColor) themeColor.content = normalized === "light" ? "#f9fbfa" : "#001e2b";
-      if (themeToggle) {
-        themeToggle.textContent = normalized === "dark" ? "Light Mode" : "Dark Mode";
-      }
+      if (themeColor) themeColor.content = normalized === "light" ? "#f1f5f3" : "#001e2b";
+      themeButtons.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setTheme === normalized)));
       return normalized;
     }
 
@@ -4299,21 +4579,22 @@ function createFindingFilters(container, fields, onChange, onClear) {
       return findings.length > 0 || accessMap.length > 0 || rawData !== null;
     }
 
-    function openReplaceFilePicker() {
+    function openFilePicker(append = false) {
       fileInput.value = "";
+      fileInput.dataset.mode = append ? "merge" : "open";
       fileInput.click();
     }
 
-    document.getElementById("open-report").addEventListener("click", openReplaceFilePicker);
-    dropZone.addEventListener("click", () => openReplaceFilePicker());
+    document.getElementById("open-report").addEventListener("click", () => openFilePicker());
+    dropZone.addEventListener("click", () => openFilePicker(hasLoadedReportData()));
     dropZone.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
-      openReplaceFilePicker();
+      openFilePicker(hasLoadedReportData());
     });
     fileInput.addEventListener("change", (e) => {
       if (e.target.files.length) {
-        processFiles(Array.from(e.target.files), { append: false });
+        processFiles(Array.from(e.target.files), { append: fileInput.dataset.mode === "merge" });
       }
     });
     dropZone.addEventListener("dragover", (e) => {
@@ -4389,18 +4670,42 @@ function createFindingFilters(container, fields, onChange, onClear) {
       syncUrlState();
     });
 
-    validationSelect.addEventListener("change", (e) => {
-      validationFilter = e.target.value || "all";
+    validationButtons.forEach((button) => button.addEventListener("click", () => {
+      validationFilter = button.dataset.status;
       currentPage = 1;
       renderFindingsTable();
       syncUrlState();
-    });
+    }));
 
     sourceSelect.addEventListener("change", (e) => {
       sourceFilter = e.target.value || "all";
       currentPage = 1;
       renderFindingsTable();
       syncUrlState();
+    });
+
+    changeSelect.addEventListener("change", () => {
+      changeFilter = changeSelect.value;
+      currentPage = 1;
+      renderFindingsTable();
+      syncUrlState();
+    });
+
+    ruleSelect.addEventListener("change", () => {
+      ruleFilter = ruleSelect.value;
+      currentPage = 1;
+      renderFindingsTable();
+      syncUrlState();
+    });
+
+    clearFindingFilters.addEventListener("click", () => {
+      resetFindingSearch();
+      viewerFindingFilters.restore();
+      currentPage = 1;
+      renderFindingsTable();
+      syncUrlState();
+      toggleFindingFilters.setAttribute("aria-expanded", "true");
+      searchInput.focus();
     });
 
     if (detectorBreakdownActiveOnlyToggle) {
@@ -4443,52 +4748,23 @@ function createFindingFilters(container, fields, onChange, onClear) {
       });
     }
 
-    function findingsUnitCount() {
-      const all = getFilteredSortedFindings();
-      if (!groupBySecret) return all.length;
-      return groupFindingsBySecret(all).length;
+    for (const [prev, next] of [[pagePrev, pageNext], [pagePrevBottom, pageNextBottom]]) {
+      for (const button of [prev, next]) {
+        button.addEventListener("click", () => {
+          // Disabled buttons guard the boundaries. Rendering clamps stale pages.
+          currentPage += button === next ? 1 : -1;
+          renderFindingsTable();
+          syncUrlState();
+          if (prev === pagePrevBottom) document.querySelector("#view-findings .table-container").focus();
+        });
+      }
     }
-
-    pagePrev.addEventListener("click", () => {
-      if (currentPage > 1) {
-        currentPage--;
-        renderFindingsTable();
-        syncUrlState();
-      }
-    });
-
-    pageNext.addEventListener("click", () => {
-      const total = findingsUnitCount();
-      const totalPages = total ? Math.ceil(total / pageSize) : 1;
-      if (currentPage < totalPages) {
-        currentPage++;
-        renderFindingsTable();
-        syncUrlState();
-      }
-    });
-
-    pagePrevBottom.addEventListener("click", () => {
-      if (currentPage > 1) {
-        currentPage--;
-        renderFindingsTable();
-        syncUrlState();
-      }
-    });
-
-    pageNextBottom.addEventListener("click", () => {
-      const total = getFilteredSortedFindings().length;
-      const totalPages = total ? Math.ceil(total / pageSize) : 1;
-      if (currentPage < totalPages) {
-        currentPage++;
-        renderFindingsTable();
-        syncUrlState();
-      }
-    });
 
     function closeFindingDetail({ restoreUrl = true } = {}) {
       const modal = document.getElementById("finding-detail");
       if (!modal) return;
       currentDetailFinding = null;
+      currentReview = null;
       modal.classList.add("hidden");
       modal.setAttribute("aria-hidden", "true");
       document.body.classList.remove("modal-open");
@@ -4506,7 +4782,6 @@ function createFindingFilters(container, fields, onChange, onClear) {
       closeFindingDetail({ restoreUrl: false });
       applyUrlState({ focusFinding: true });
       renderAccessMapTree(treeSearch.value || "");
-      renderFindingsTable();
       window.requestAnimationFrame(() => window.scrollTo(0, window.history.state && window.history.state.scrollY || 0));
     });
 
@@ -4518,9 +4793,23 @@ function createFindingFilters(container, fields, onChange, onClear) {
         closeFindingDetail();
         return;
       }
+      if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.isComposing &&
+          !event.target.closest("input, textarea, select, [contenteditable]")) {
+        if (currentReview !== null && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
+          event.preventDefault();
+          moveReview(event.key === "ArrowRight" ? 1 : -1);
+          return;
+        }
+        if (event.key === "/" && !currentDetailFinding && !viewRegistry["view-findings"].classList.contains("hidden")) {
+          event.preventDefault();
+          toggleFindingFilters.setAttribute("aria-expanded", "true");
+          searchInput.focus();
+          return;
+        }
+      }
       if (event.key !== "Tab" || !modal || modal.classList.contains("hidden")) return;
-      const focusable = [...modal.querySelectorAll("button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex=\"-1\"])")]
-        .filter((element) => !element.closest(".hidden"));
+      const focusable = [...modal.querySelectorAll("button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex=\"-1\"])")]
+        .filter((element) => element.getClientRects().length);
       if (!focusable.length) return;
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
@@ -4617,15 +4906,14 @@ function createFindingFilters(container, fields, onChange, onClear) {
         }
       });
     }
-    if (themeToggle) {
-      themeToggle.addEventListener("click", () => {
-        const current = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
-        const next = current === "dark" ? "light" : "dark";
+    themeButtons.forEach((button) => {
+      button.addEventListener("click", () => {
+        const next = button.dataset.setTheme;
         localStorage.setItem(THEME_KEY, next);
         setTheme(next);
         rerenderThemeSensitiveViews();
       });
-    }
+    });
 
     // GitHub Pages serves this file statically; only the bundled local viewer
     // has the CLI's /report endpoint.
@@ -4666,10 +4954,13 @@ function createFindingFilters(container, fields, onChange, onClear) {
       });
 
       navButtons.forEach((btn) => {
-        btn.classList.toggle("active", btn.dataset.viewTarget === viewId);
+        const active = btn.dataset.viewTarget === viewId;
+        btn.classList.toggle("active", active);
         if (btn.classList.contains("workspace-tab")) {
-          btn.setAttribute("aria-selected", btn.dataset.viewTarget === viewId ? "true" : "false");
-          btn.tabIndex = btn.dataset.viewTarget === viewId ? 0 : -1;
+          btn.setAttribute("aria-selected", String(active));
+          btn.tabIndex = active ? 0 : -1;
+        } else {
+          btn.setAttribute("aria-current", active ? "page" : "false");
         }
       });
       document.title = scanMetadata.reportSource
@@ -4720,15 +5011,24 @@ function createFindingFilters(container, fields, onChange, onClear) {
         .replace(/'/g, "&#039;");
     }
 
+    function parseReportJson(text) {
+      // Some older reports encoded u64 identifiers as JSON numbers. A rounded
+      // fingerprint could merge distinct occurrences into a single row.
+      if (!/"(?:fingerprint|repository_id)"\s*:\s*\d{16}/.test(text)) return JSON.parse(text);
+      return JSON.parse(text, (key, value, context) =>
+        (key === "fingerprint" || key === "repository_id") && typeof value === "number"
+          && !Number.isSafeInteger(value) && context?.source ? context.source : value);
+    }
+
     function parsePossiblyMultiJson(text) {
       try {
-        return JSON.parse(text);
+        return parseReportJson(text);
       } catch (e) {
         const trimmed = text.trim();
         const parts = trimmed.split(/\r?\n(?=\s*[{\[])/g).filter(Boolean);
         if (parts.length > 1) {
           try {
-            return JSON.parse("[" + parts.join(",") + "]");
+            return parseReportJson("[" + parts.join(",") + "]");
           } catch (e2) {}
         }
       }
@@ -4800,11 +5100,11 @@ function createFindingFilters(container, fields, onChange, onClear) {
         }
 
         if (Array.isArray(item.findings)) {
-          findings.push(...item.findings);
+          for (const record of item.findings) findings.push(record);
         }
 
         if (Array.isArray(item.access_map)) {
-          accessMap.push(...item.access_map);
+          for (const record of item.access_map) accessMap.push(record);
         }
 
         if (item.rule && item.finding) {
@@ -5343,7 +5643,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
           if (!version) version = String(firstNonEmpty(driver.semanticVersion, driver.version, "") || "");
           const runProps = run.properties && typeof run.properties === "object" ? run.properties : {};
           const runAccessMap = firstNonEmpty(runProps.access_map, runProps.accessMap);
-          if (Array.isArray(runAccessMap)) accessMap.push(...runAccessMap);
+          if (Array.isArray(runAccessMap)) for (const record of runAccessMap) accessMap.push(record);
           repositoryAudit = mergeRepositoryAudits(
             repositoryAudit,
             firstNonEmpty(runProps.repository_audit, runProps.repositoryAudit)
@@ -5637,8 +5937,8 @@ function createFindingFilters(container, fields, onChange, onClear) {
             partial = normalizeKingfisherPayload(entry);
           }
           if (!partial) continue;
-          if (Array.isArray(partial.f)) combined.f.push(...partial.f);
-          if (Array.isArray(partial.am)) combined.am.push(...partial.am);
+          if (Array.isArray(partial.f)) for (const record of partial.f) combined.f.push(record);
+          if (Array.isArray(partial.am)) for (const record of partial.am) combined.am.push(record);
           combined.rd = mergeRawReportData(combined.rd, partial.rd);
         }
         return combined;
@@ -5772,7 +6072,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
         }
 
         const text = await response.text();
-        parseAndRender(text);
+        parseAndRender(text, { fromCli: true });
       } catch (err) {
         loader.classList.add("hidden");
         loader.setAttribute("aria-busy", "false");
@@ -5791,15 +6091,16 @@ function createFindingFilters(container, fields, onChange, onClear) {
       coveragePage = 1;
       filteredAccessMapView = [];
       rawData = null;
+      renderComparison();
+      currentReview = null;
       currentDetailFinding = null;
       modalReturnFocus = null;
       scanMetadata = {};
       selectedAccessMapNode = null;
       duplicatesRemoved = { kingfisher: 0, sarif: 0, trufflehog: 0, gitleaks: 0, total: 0 };
 
-      currentFilter = "";
-      validationFilter = "all";
-      sourceFilter = "all";
+      resetFindingSearch();
+      defaultReportView = "view-dashboard";
       pageSize = 10;
       currentPage = 1;
       sortField = "rule";
@@ -5809,9 +6110,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
       detectorBreakdownActiveOnly = false;
       detectorBreakdownPage = 1;
 
-      searchInput.value = "";
-      validationSelect.value = "all";
-      sourceSelect.value = "all";
+      populateFindingRuleOptions();
       rowsSelect.value = "10";
       if (groupSecretToggle) groupSecretToggle.checked = true;
       treeSearch.value = "";
@@ -5866,12 +6165,12 @@ function createFindingFilters(container, fields, onChange, onClear) {
       window.history.replaceState(null, "", window.location.pathname + window.location.hash);
 
       if (promptFilePicker) {
-        openReplaceFilePicker();
+        openFilePicker();
       }
     }
 
     function parseAndRenderMultiple(texts, { append = false } = {}) {
-      const t0 = performance.now();
+      const replacing = !append && hasLoadedReportData();
       const nextFindings = append ? findings.slice() : [];
       const nextAccessMap = append ? accessMap.slice() : [];
       let nextRawData = append ? rawData : null;
@@ -5880,8 +6179,9 @@ function createFindingFilters(container, fields, onChange, onClear) {
         const text = texts[i];
         if (!text) continue;
         const { f, am, rd } = parseSingleText(text);
-        nextFindings.push(...f);
-        nextAccessMap.push(...am);
+        // Large reports can exceed the engine's argument limit for push(...items).
+        for (const record of f) nextFindings.push(record);
+        for (const entry of am) nextAccessMap.push(entry);
         nextRawData = mergeRawReportData(nextRawData, rd);
       }
 
@@ -5889,9 +6189,18 @@ function createFindingFilters(container, fields, onChange, onClear) {
       const dedupDisabledMulti = isDedupDisabled();
       let dedupResultMulti;
       if (dedupDisabledMulti) {
-        dedupResultMulti = { findings: nextFindings.slice(), dropped: { kingfisher: 0, sarif: 0, trufflehog: 0, gitleaks: 0, total: 0 } };
+        dedupResultMulti = { findings: nextFindings, dropped: { kingfisher: 0, sarif: 0, trufflehog: 0, gitleaks: 0, total: 0 } };
       } else {
         dedupResultMulti = deduplicateFindings(nextFindings);
+      }
+      // Do not apply the previous report's search, filters or page to its replacement.
+      // Keep initial deep links intact and wait until parsing succeeds before resetting.
+      if (replacing) {
+        window.history.replaceState(null, "", window.location.pathname + window.location.hash);
+        defaultReportView = "view-dashboard";
+        coveragePage = 1;
+        coverageSearch.value = "";
+        toggleFindingFilters.setAttribute("aria-expanded", "false");
       }
       selectedViewerFindings.clear();
       findings = dedupResultMulti.findings;
@@ -5901,12 +6210,12 @@ function createFindingFilters(container, fields, onChange, onClear) {
       // Deduplicate access map entries by fingerprint
       setAccessMap(nextAccessMap);
       rawData = nextRawData;
-
-      finalizeRender(t0);
+      renderComparison();
+      if (hasComparison) defaultReportView = "view-findings";
+      finalizeRender();
     }
 
-    function parseAndRender(text) {
-      const t0 = performance.now();
+    function parseAndRender(text, { fromCli = false } = {}) {
       selectedViewerFindings.clear();
       findings = [];
       setAccessMap([]);
@@ -5925,8 +6234,10 @@ function createFindingFilters(container, fields, onChange, onClear) {
       findings = enrichImportedFindings(findings);
       setAccessMap(am);
       rawData = rd;
+      renderComparison();
+      defaultReportView = hasComparison || (fromCli && hasLoadedReportData() && !accessMap.length) ? "view-findings" : "view-dashboard";
 
-      finalizeRender(t0);
+      finalizeRender();
     }
 
     function parseSingleText(text) {
@@ -5940,7 +6251,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
           const line = lines[i].trim();
           if (!line || (line[0] !== "{" && line[0] !== "[")) continue;
           try {
-            const obj = JSON.parse(line);
+            const obj = parseReportJson(line);
             entries.push(obj);
           } catch (errLine) {
             console.warn("Skipping invalid JSON line", i);
@@ -5972,9 +6283,9 @@ function createFindingFilters(container, fields, onChange, onClear) {
       const result = [];
       const dropped = { kingfisher: 0, sarif: 0, trufflehog: 0, gitleaks: 0, total: 0 };
       for (const f of list) {
-        const fp = f.finding && f.finding.fingerprint ? f.finding.fingerprint : "";
+        const fp = findingLinkId(f);
         const tool = getFindingSourceTool(f.finding || {});
-        const key = findingFingerprintKey(f.finding || {});
+        const key = comparisonId(f) || findingFingerprintKey(f.finding || {});
         if (fp && seen.has(key)) {
           dropped[tool] = (dropped[tool] || 0) + 1;
           dropped.total += 1;
@@ -6238,25 +6549,19 @@ function createFindingFilters(container, fields, onChange, onClear) {
       return merged;
     }
 
-    function finalizeRender(t0) {
+    function finalizeRender() {
       currentPage = 1;
-      currentFilter = "";
-      validationFilter = "all";
-      sourceFilter = "all";
-      searchInput.value = "";
-      validationSelect.value = "all";
-      sourceSelect.value = "all";
+      expandedSecretGroups.clear();
+      resetFindingSearch();
+      populateFindingRuleOptions();
 
       extractScanMetadata();
       repositoryAudit = rawData && rawData.audit && typeof rawData.audit === "object"
         ? rawData.audit
         : null;
-      setActiveView("view-dashboard");
       updateMetrics();
       renderScanMetadata();
       renderRepositoryCoverage();
-      renderAccessMapTree();
-      renderFindingsTable();
 
       uploadSection.classList.remove("hidden");
       dashboard.classList.remove("hidden");
@@ -6265,13 +6570,10 @@ function createFindingFilters(container, fields, onChange, onClear) {
 
       applyUrlState({ focusFinding: true });
       renderAccessMapTree(treeSearch.value || "");
-      renderFindingsTable();
       syncUrlState();
 
-      const elapsed = performance.now() - t0;
-      loaderText.textContent = "Done in " + elapsed.toFixed(1) + " ms";
       loader.setAttribute("aria-busy", "false");
-      setTimeout(() => loader.classList.add("hidden"), 250);
+      loader.classList.add("hidden");
     }
 
     function formatViewerImportSource(viewerImport) {
@@ -6454,7 +6756,6 @@ function createFindingFilters(container, fields, onChange, onClear) {
         }
       }
 
-      updateSidebarSummary();
       document.title = scanMetadata.reportSource
         ? `${scanMetadata.reportSource} | Kingfisher Report Viewer`
         : "Kingfisher Report Viewer";
@@ -6532,7 +6833,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
       if (coverageNext) coverageNext.disabled = coveragePage >= pages;
     }
 
-    function updateSidebarSummary() {
+    function updateSidebarSummary(validationCounts) {
       const sourceEl = document.getElementById("sidebar-summary-source");
       const targetEl = document.getElementById("sidebar-summary-target");
       const totalEl = document.getElementById("sidebar-summary-total");
@@ -6543,7 +6844,6 @@ function createFindingFilters(container, fields, onChange, onClear) {
       if (!sourceEl || !targetEl || !totalEl || !activeEl || !identitiesEl || !accessEl) return;
 
       const totalFindings = findings.length;
-      const validationCounts = calculateValidationCounts();
       const totalIdentities = (accessMap || []).length;
       const sourceText = scanMetadata.reportSource || (totalFindings ? "Kingfisher" : "No report loaded");
       const targetText = scanMetadata.target ||
@@ -6608,7 +6908,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
       renderSourceChart(calculateSourceCounts());
       renderSourceDetectorCharts();
       renderDetectorBreakdown();
-      updateSidebarSummary();
+      updateSidebarSummary(validationCounts);
     }
 
     function getFindingSourceTool(finding) {
@@ -6627,53 +6927,45 @@ function createFindingFilters(container, fields, onChange, onClear) {
       return "kingfisher";
     }
 
-    function getFilteredSortedFindings() {
-      const filterLower = currentFilter.toLowerCase();
-      const validation = validationFilter;
-      const source = sourceFilter;
+    function populateFindingRuleOptions() {
+      const rules = new Map();
+      for (const { rule } of findings) {
+        if (rule?.id) rules.set(rule.id, rule.name || rule.id);
+      }
+      const options = [...rules].sort(([, a], [, b]) => a.localeCompare(b));
+      ruleSelect.replaceChildren(new Option("All rules", ""), ...options.map(([id, name]) => new Option(name, id)));
+    }
 
-      let arr = findings.filter((f) => {
-        if (!viewerFindingFilters.matches(f)) return false;
-        const rule = f.rule || {};
-        const finding = f.finding || {};
-        const ruleName = [rule.name, rule.id].filter(Boolean).join(" ").toLowerCase();
-        const commit = finding.git_metadata?.commit || {};
-        const authorSearch = [commit.author?.name, commit.author?.email, commit.committer?.name, commit.committer?.email].filter(Boolean).join(" ").toLowerCase();
-        const path = (finding.path || "").toLowerCase();
-        const snippet = (finding.snippet || "").toLowerCase();
-        const fingerprint = (finding.fingerprint || "").toLowerCase();
-        const sourceTool = getFindingSourceTool(finding);
-          const status = finding.validation && finding.validation.status
-            ? validationStatusLabel(finding.validation.status).toLowerCase()
-            : "not attempted";
-
-        if (filterLower) {
-          if (!ruleName.includes(filterLower) && !path.includes(filterLower) && !snippet.includes(filterLower) && !fingerprint.includes(filterLower) && !authorSearch.includes(filterLower)) {
-            return false;
-          }
+    function getFilteredFindings(counts = null) {
+      const query = currentFilter.trim().toLowerCase();
+      const contains = (value) => String(value || "").toLowerCase().includes(query);
+      return findings.filter((entry) => {
+        const rule = entry.rule || {};
+        const finding = entry.finding || {};
+        if (ruleFilter && rule.id !== ruleFilter) return false;
+        if (sourceFilter !== "all" && getFindingSourceTool(finding) !== sourceFilter) return false;
+        if (changeFilter !== "all" && !comparisonKeys(entry.comparison).includes(changeFilter)) return false;
+        if (viewerFindingFilters.size && !viewerFindingFilters.matches(entry)) return false;
+        if (query) {
+          const commit = finding.git_metadata?.commit;
+          if (!contains(finding.path) && !contains([rule.name, rule.id].filter(Boolean).join(" ")) &&
+              !contains(finding.fingerprint) && !contains(finding.snippet) &&
+              !(commit && contains([commit.id, commit.author?.name, commit.author?.email,
+                commit.committer?.name, commit.committer?.email].filter(Boolean).join(" ")))) return false;
         }
 
-        const normalizedStatus = normalizeValidationStatus(status);
-
-        if (source !== "all" && sourceTool !== source) {
-          return false;
+        // Count each state before applying the state filter so the other buttons stay useful.
+        const status = normalizeValidationStatus(finding.validation?.status);
+        if (counts) {
+          counts.all++;
+          counts[status]++;
         }
-
-        if (validation === "active") {
-          return normalizedStatus === "active";
-        } else if (validation === "assumed") {
-          return normalizedStatus === "assumed";
-        } else if (validation === "inactive") {
-          return normalizedStatus === "inactive";
-        } else if (validation === "inconclusive") {
-          return normalizedStatus === "inconclusive";
-        } else if (validation === "not_attempted") {
-          return normalizedStatus === "not_attempted";
-        }
-
-        return true;
+        return validationFilter === "all" || validationFilter === status;
       });
+    }
 
+    function getFilteredSortedFindings(counts) {
+      const arr = getFilteredFindings(counts);
       const dirFactor = sortDirection === "asc" ? 1 : -1;
 
       arr.sort((a, b) => {
@@ -6714,15 +7006,9 @@ function createFindingFilters(container, fields, onChange, onClear) {
             return 0;
         }
 
-        if (typeof va === "number" && typeof vb === "number") {
-          if (va < vb) return -1 * dirFactor;
-          if (va > vb) return 1 * dirFactor;
-          return 0;
-        } else {
-          if (va < vb) return -1 * dirFactor;
-          if (va > vb) return 1 * dirFactor;
-          return 0;
-        }
+        if (va < vb) return -dirFactor;
+        if (va > vb) return dirFactor;
+        return 0;
       });
 
       return arr;
@@ -6854,11 +7140,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
         not_attempted: 0,
       };
       (list || []).forEach((f) => {
-        const status =
-          f.finding && f.finding.validation && f.finding.validation.status
-            ? validationStatusLabel(f.finding.validation.status)
-            : "Not Attempted";
-        const key = normalizeValidationStatus(status);
+        const key = normalizeValidationStatus(f.finding?.validation?.status);
         counts[key] = (counts[key] || 0) + 1;
       });
       return counts;
@@ -7280,6 +7562,91 @@ function createFindingFilters(container, fields, onChange, onClear) {
       });
     }
 
+    // Diff rows can share a legacy fingerprint across repositories, paths or rules.
+    // Keep their CLI IDs for links, deduplication and grouping.
+    function comparisonId(entry) {
+      const id = entry?.comparison?.id;
+      return typeof id === "string" && /^[a-f0-9]{64}$/.test(id) ? id : "";
+    }
+
+    function findingLinkId(entry) {
+      return comparisonId(entry) || String(entry?.finding?.fingerprint ?? "");
+    }
+
+    function comparisonName(key) {
+      switch (key) {
+        case "new": return "New";
+        case "known": return "Known";
+        case "reintroduced": return "Reintroduced";
+        case "resolved": return "No longer found";
+        case "unconfirmed": return "Unconfirmed";
+        case "newly_active": return "Newly active";
+        case "new_rule": return "New rule";
+        default: return "";
+      }
+    }
+
+    function comparisonKeys(comparison) {
+      if (!comparison || !comparisonName(comparison.change)) return [];
+      return [comparison.change, ...["newly_active", "new_rule"].filter(key => comparison[key] === true)];
+    }
+
+    function comparisonTags(entry) {
+      const keys = comparisonKeys(entry.comparison);
+      if (!keys.length) return "";
+      const tags = keys.map(key => '<span>' + comparisonName(key) + '</span>');
+      return '<div class="comparison-tags">' + tags.join("") + '</div>';
+    }
+
+    function renderComparison() {
+      const panel = document.getElementById("comparison-counts");
+      const counts = new Map();
+      for (const entry of findings) {
+        if (!entry.comparison) continue;
+        for (const key of comparisonKeys(entry.comparison)) counts.set(key, (counts.get(key) || 0) + 1);
+      }
+      hasComparison = Boolean(counts.size || rawData?.comparison?.summary);
+      panel.classList.toggle("hidden", !hasComparison);
+      changeSelect.classList.toggle("hidden", !hasComparison);
+      if (!hasComparison) return;
+      const snapshot = rawData?.comparison;
+      const context = [];
+      if (snapshot && rawData.findings?.length === findings.length) {
+        const current = snapshot.current;
+        if (snapshot.previous_at && current?.scan_timestamp) {
+          context.push(formatDateTime(snapshot.previous_at) + " → " + formatDateTime(current.scan_timestamp));
+        }
+        if (current?.coverage) {
+          context.push(formatNumber(current.coverage.scan_succeeded) + " of " + formatNumber(current.coverage.discovered) + " repositories completed");
+        }
+        // Chained comparisons also retain rows resolved in an earlier interval.
+        if (Number.isInteger(snapshot.summary?.resolved)) {
+          context.push(formatNumber(snapshot.summary.resolved) + " newly resolved");
+        }
+      }
+      const keys = ["new", "known", "reintroduced", "resolved", "unconfirmed", "newly_active", "new_rule"];
+      panel.innerHTML = '<strong>Report comparison</strong>' + keys
+        .filter(key => counts.has(key) || ["new", "known", "resolved"].includes(key))
+        .map(key => '<span>' + comparisonName(key) + ' <strong>' + formatNumber(counts.get(key) || 0) + '</strong></span>').join("");
+      if (context.length) {
+        const note = document.createElement("span");
+        note.textContent = context.join(" · ");
+        panel.append(note);
+      }
+    }
+
+    function showComparisonDetail(comparison) {
+      const details = comparisonKeys(comparison).map(comparisonName);
+      for (const [key, label] of [["first_seen_at", "First seen"], ["last_seen_at", "Last seen"], ["resolved_at", "Last resolved"]]) {
+        if (comparison?.[key]) details.push(label + " " + formatDateTime(comparison[key]));
+      }
+      if (["resolved", "unconfirmed"].includes(comparison?.change)) {
+        details.push("Absent from the current snapshot. This does not establish revocation.");
+        if (comparison.last_outcome) details.push("Previous outcome " + comparison.last_outcome);
+      }
+      document.getElementById("comparison-detail").textContent = details.join(" · ");
+    }
+
     function triggerDownload(filename, content, type) {
       const blob = new Blob([content], { type });
       const url = URL.createObjectURL(blob);
@@ -7301,10 +7668,18 @@ function createFindingFilters(container, fields, onChange, onClear) {
 
       const enriched = filtered.map((entry) => {
         const blastRadius = findingAccessMapForExport(entry.finding && entry.finding.fingerprint);
-        return Object.assign({}, entry, {
+        const row = Object.assign({}, entry, {
           blast_radius: blastRadius,
           access_map: blastRadius,
         });
+        // Keep private review notes from older comparisons out of new exports.
+        if (entry.comparison) {
+          delete row.triage;
+          row.comparison = { ...entry.comparison };
+          delete row.comparison.effective_status;
+          delete row.comparison.expired;
+        }
+        return row;
       });
       const json = JSON.stringify(enriched, null, 2);
       triggerDownload("kingfisher-findings.json", json, "application/json");
@@ -7375,9 +7750,14 @@ function createFindingFilters(container, fields, onChange, onClear) {
     }
 
     function secretGroupKey(entry) {
+      if (comparisonId(entry)) return "comparison:" + entry.comparison.id;
       const finding = entry && entry.finding ? entry.finding : {};
       const content = finding.matched_content ?? finding.snippet;
-      if (content) return "content:" + stableHash53(content);
+      if (content && getFindingSourceTool(finding) === "kingfisher" && !String(content).startsWith("[REDACTED:")) {
+        const dependencies = Object.entries(finding.dependent_captures || {}).sort(([a], [b]) => a.localeCompare(b));
+        return "credential:" + stableHash53(JSON.stringify([entry.rule?.id || "", content, dependencies]));
+      }
+      if (content && getFindingSourceTool(finding) !== "kingfisher") return "content:" + stableHash53(content);
       if (finding.fingerprint) return "fingerprint:" + findingFingerprintKey(finding);
       return "location:" + stableHash53(JSON.stringify([finding.path || "", finding.line || ""]));
     }
@@ -7985,14 +8365,24 @@ function createFindingFilters(container, fields, onChange, onClear) {
       return "";
     }
 
+    function selectFilteredEntries(entries, checked) {
+      for (const entry of entries) {
+        if (checked === selectedViewerFindings.has(entry)) continue;
+        if (checked) selectedViewerFindings.add(entry);
+        else selectedViewerFindings.delete(entry);
+        filteredSelectionCount += checked ? 1 : -1;
+      }
+      updateViewerSelection();
+    }
+
     function updateViewerSelection() {
-      const all = getFilteredSortedFindings();
-      const count = all.filter((entry) => selectedViewerFindings.has(entry)).length;
+      const count = filteredSelectionCount;
       const header = document.getElementById("viewer-select-all");
-      header.checked = all.length > 0 && count === all.length;
-      header.indeterminate = count > 0 && count < all.length;
+      header.disabled = !reviewPage.total;
+      header.checked = count > 0 && count === reviewPage.total;
+      header.indeterminate = count > 0 && count < reviewPage.total;
       for (const { input, entries, row } of viewerSelectionControls) {
-        const selected = entries.filter((entry) => selectedViewerFindings.has(entry)).length;
+        const selected = count ? entries.reduce((sum, entry) => sum + selectedViewerFindings.has(entry), 0) : 0;
         input.checked = selected === entries.length;
         input.indeterminate = selected > 0 && selected < entries.length;
         row.classList.toggle("viewer-row-selected", selected > 0);
@@ -8011,26 +8401,18 @@ function createFindingFilters(container, fields, onChange, onClear) {
       const input = document.createElement("input");
       input.type = "checkbox";
       input.setAttribute("aria-label", `Select ${entries.length > 1 ? entries.length + " occurrences of " : ""}${entries[0].rule?.name || entries[0].rule?.id || "finding"}`);
-      input.addEventListener("change", () => {
-        for (const entry of entries) {
-          if (input.checked) selectedViewerFindings.add(entry);
-          else selectedViewerFindings.delete(entry);
-        }
-        updateViewerSelection();
-      });
+      input.addEventListener("change", () => selectFilteredEntries(entries, input.checked));
       label.append(input); cell.append(label); row.prepend(cell);
       viewerSelectionControls.push({ input, entries, row });
     }
 
     document.getElementById("viewer-select-all").addEventListener("change", (event) => {
-      for (const entry of getFilteredSortedFindings()) {
-        if (event.target.checked) selectedViewerFindings.add(entry);
-        else selectedViewerFindings.delete(entry);
-      }
-      updateViewerSelection();
+      selectFilteredEntries(getFilteredFindings(), event.target.checked);
     });
     document.getElementById("viewer-clear-selection").addEventListener("click", () => {
-      selectedViewerFindings.clear(); updateViewerSelection();
+      selectedViewerFindings.clear();
+      filteredSelectionCount = 0;
+      updateViewerSelection();
       document.getElementById("viewer-select-all").focus();
     });
     async function copyViewerActionCommands(kind) {
@@ -8093,6 +8475,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
           ${occurrenceTag}
           <div style="font-weight:600">${escapeHtml(ruleName)}${enrichedChip}</div>
           <div style="font-size:11px; color:var(--text-muted)">${escapeHtml(rule.id || "")}</div>
+          ${comparisonTags(f)}
         </td>
         <td>${sourceBadge}</td>
         <td style="font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace; font-size:12px; color:var(--text-muted);" title="${escapeHtml(path)}">
@@ -8103,21 +8486,19 @@ function createFindingFilters(container, fields, onChange, onClear) {
           <span class="status-badge ${badgeClass}">${escapeHtml(status)}</span>
         </td>
         <td>${escapeHtml(finding.confidence || "")}</td>
-        <td style="font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;">
-          ${finding.line != null ? escapeHtml(finding.line) : ""}
-        </td>
+        <td style="font-family:ui-monospace, monospace;">${finding.line != null ? escapeHtml(finding.line) : ""}</td>
       `;
       tr.tabIndex = 0;
       tr.setAttribute("role", "button");
       tr.setAttribute("aria-label", `Open details for ${occurrenceAria}${ruleName}, ${path || "unknown location"}`);
       tr.addEventListener("click", (event) => {
         if (event.target.closest("a, button, input, label")) return;
-        showFindingDetail(f);
+        showFindingDetail(f, { review: reviewIndexOf(f), row: tr });
       });
       tr.addEventListener("keydown", (event) => {
         if (event.target !== tr || (event.key !== "Enter" && event.key !== " ")) return;
         event.preventDefault();
-        showFindingDetail(f);
+        showFindingDetail(f, { review: reviewIndexOf(f), row: tr });
       });
       addViewerSelection(tr, [f]);
       return tr;
@@ -8129,8 +8510,10 @@ function createFindingFilters(container, fields, onChange, onClear) {
       const finding = primary.finding || {};
       const ruleName = rule.name || rule.id || "(unknown rule)";
       const path = finding.path || "";
-      const statuses = new Set(group.items.map((entry) =>
-        normalizeValidationStatus(entry.finding?.validation?.status)));
+      const statuses = new Set();
+      for (const entry of group.items) {
+        statuses.add(normalizeValidationStatus(entry.finding?.validation?.status));
+      }
       const statusBadges = ["active", "assumed", "inconclusive", "not_attempted", "inactive"]
         .filter((status) => statuses.has(status))
         .map((status) => `<span class="status-badge ${validationBadgeClass(status)}">${escapeHtml(validationStatusLabel(status))}</span>`)
@@ -8142,10 +8525,12 @@ function createFindingFilters(container, fields, onChange, onClear) {
 
       const tr = document.createElement("tr");
       tr.className = "finding-group-row" + (expanded ? " finding-group-row--open" : "");
+      tr.setAttribute("data-group-key", group.key);
       tr.innerHTML = `
         <td>
           <div style="font-weight:600"><span class="group-chevron${expanded ? " group-chevron--open" : ""}" aria-hidden="true">▸</span>${escapeHtml(ruleName)}</div>
           <div style="font-size:11px; color:var(--text-muted)">${escapeHtml(rule.id || "")}</div>
+          ${comparisonTags(primary)}
         </td>
         <td>${sourceBadge}</td>
         <td style="font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace; font-size:12px; color:var(--text-muted);" title="${escapeHtml(path)}">
@@ -8157,7 +8542,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
         </td>
         <td>${escapeHtml(finding.confidence || "")}</td>
         <td style="text-align:right; white-space:nowrap;">
-          <span class="group-count-chip" title="The same secret content was detected ${count} times; expand to inspect every occurrence">${count} occurrences</span>
+          <span class="group-count-chip" title="Expand to inspect each occurrence">${count} occurrences</span>
         </td>
       `;
       tr.tabIndex = 0;
@@ -8180,89 +8565,236 @@ function createFindingFilters(container, fields, onChange, onClear) {
 
     function toggleSecretGroup(key) {
       if (expandedSecretGroups.has(key)) expandedSecretGroups.delete(key);
-      else expandedSecretGroups.add(key);
-      renderFindingsTable();
+      else expandedSecretGroups.set(key, 0);
+      renderFindingRows();
+      syncUrlState();
+      findingsBody.querySelectorAll(".finding-group-row").forEach((row) => {
+        if (row.dataset.groupKey === key) row.focus({ preventScroll: true });
+      });
     }
 
-    function renderFindingsTable() {
-      viewerSelectionControls = [];
-      const all = getFilteredSortedFindings();
-      const grouped = groupBySecret;
-      const groups = grouped ? groupFindingsBySecret(all) : [];
-      // In flat mode every finding is its own "group" so pagination logic is shared.
-      const units = grouped
-        ? groups
-        : all.map((f) => ({ key: "flat", items: [f] }));
-      const total = units.length;
-
-      const totalPages = total ? Math.ceil(total / pageSize) : 1;
-      if (currentPage > totalPages) currentPage = totalPages;
-
-      const startIndex = total ? (currentPage - 1) * pageSize : 0;
-      const endIndex = total ? Math.min(startIndex + pageSize, total) : 0;
-      const pageUnits = total ? units.slice(startIndex, endIndex) : [];
-
-      findingsBody.innerHTML = "";
-      const frag = document.createDocumentFragment();
-
-      if (pageUnits.length === 0) {
-        findingsBody.innerHTML =
-          '<tr><td colspan="7" style="text-align:center; padding:24px; color:var(--text-muted);">No findings match your filters.</td></tr>';
-      } else {
-        for (let i = 0; i < pageUnits.length; i++) {
-          const unit = pageUnits[i];
-          if (grouped) {
-            // A single finding grouped by itself is the finding: render it as a
-            // plain row that opens the detail modal instead of expanding into a
-            // duplicate of itself.
-            if (unit.items.length === 1) {
-              frag.appendChild(buildFindingRow(unit.items[0]));
-              continue;
-            }
-            frag.appendChild(buildGroupRow(unit));
-            if (expandedSecretGroups.has(unit.key)) {
-              unit.items.forEach((f, index) => {
-                frag.appendChild(buildFindingRow(f, "finding-subrow", {
-                  index: index + 1,
-                  total: unit.items.length,
-                }));
-              });
-            }
-          } else {
-            frag.appendChild(buildFindingRow(unit.items[0]));
-          }
+    function renderOccurrences(fragment, group) {
+      const count = group.items.length;
+      const offset = Math.min(expandedSecretGroups.get(group.key), Math.floor((count - 1) / occurrencePageSize) * occurrencePageSize);
+      expandedSecretGroups.set(group.key, offset);
+      const end = Math.min(count, offset + occurrencePageSize);
+      if (count > occurrencePageSize) {
+        const row = document.createElement("tr");
+        row.className = "occurrence-pager";
+        row.innerHTML = `<td colspan="7"><div>
+          <span role="status">Occurrences ${formatNumber(offset + 1)}–${formatNumber(end)} of ${formatNumber(count)}</span>
+          <button type="button" class="pager-btn" aria-label="Previous occurrences">‹</button>
+          <button type="button" class="pager-btn" aria-label="Next occurrences">›</button>
+        </div></td>`;
+        const [prev, next] = row.querySelectorAll("button");
+        prev.disabled = offset === 0;
+        next.disabled = end === count;
+        for (const button of [prev, next]) {
+          button.addEventListener("click", () => {
+            expandedSecretGroups.set(group.key, button === next ? end : offset - occurrencePageSize);
+            renderFindingRows();
+            syncUrlState();
+            const header = [...findingsBody.querySelectorAll(".finding-group-row")].find((tr) => tr.dataset.groupKey === group.key);
+            const buttons = header.nextElementSibling.querySelectorAll("button");
+            const target = buttons[button === next ? 1 : 0];
+            (target.disabled ? buttons[button === next ? 0 : 1] : target).focus();
+          });
         }
-        findingsBody.appendChild(frag);
+        fragment.appendChild(row);
       }
-
-      if (total === 0) {
-        pageInfo.textContent = "0 of 0";
-        pagePrev.disabled = true;
-        pageNext.disabled = true;
-        pageInfoBottom.textContent = "0 of 0";
-        pagePrevBottom.disabled = true;
-        pageNextBottom.disabled = true;
-      } else {
-        const pageLabel = (startIndex + 1) + "–" + endIndex + " of " + total;
-        pageInfo.textContent = pageLabel;
-        pagePrev.disabled = currentPage <= 1;
-        pageNext.disabled = currentPage >= totalPages;
-        pageInfoBottom.textContent = pageLabel;
-        pagePrevBottom.disabled = currentPage <= 1;
-        pageNextBottom.disabled = currentPage >= totalPages;
+      for (let index = offset; index < end; index++) {
+        fragment.appendChild(buildFindingRow(group.items[index], "finding-subrow", { index: index + 1, total: count }));
       }
+    }
 
+    function renderFindingsTable(openGroups = null) {
+      const counts = { all: 0, active: 0, assumed: 0, inactive: 0, inconclusive: 0, not_attempted: 0 };
+      const all = getFilteredSortedFindings(counts);
+      for (const button of validationButtons) {
+        const status = button.dataset.status;
+        button.setAttribute("aria-pressed", String(status === validationFilter));
+        button.querySelector("span").textContent = formatNumber(counts[status]);
+      }
+      const groups = groupBySecret ? groupFindingsBySecret(all) : null;
+      const total = groups ? groups.length : all.length;
+      const advancedCount = viewerFindingFilters.size;
+      const applied = advancedCount + [currentFilter, ruleFilter, sourceFilter !== "all", validationFilter !== "all",
+        changeFilter !== "all"].filter(Boolean).length;
+      clearFindingFilters.classList.toggle("hidden", !applied);
+      toggleFindingFilters.textContent = applied ? "Search and filter (" + formatNumber(applied) + " applied)" : "Search and filter";
+      moreFindingFiltersLabel.textContent = advancedCount ? `More filters (${formatNumber(advancedCount)} applied)` : "More filters";
+      const matchLabel = `${formatNumber(all.length)} finding${all.length === 1 ? "" : "s"}`;
+      findingsResultCount.textContent = groups && total !== all.length
+        ? `${formatNumber(total)} credential group${total === 1 ? "" : "s"} · ${matchLabel}`
+        : matchLabel;
+
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      currentPage = Math.max(1, Math.min(currentPage, totalPages));
+      const start = (currentPage - 1) * pageSize;
+      const end = Math.min(start + pageSize, total);
+      // Keep only this page, including for flat reports with millions of rows.
+      const units = groups ? groups.slice(start, end) : all.slice(start, end).map((entry) => ({ items: [entry] }));
+      let preceding = start;
+      if (groups) {
+        for (let i = 0; i < start; i++) preceding += groups[i].items.length - 1;
+      }
+      reviewPage = { units, start: preceding, total: all.length };
+
+      if (openGroups !== null) {
+        expandedSecretGroups.clear();
+        // Use page-relative positions in links. Never put a credential or its group key in the URL.
+        for (const token of openGroups.split(",")) {
+          if (!/^\d+:\d+$/.test(token)) continue;
+          const [index, page] = token.split(":").map(Number);
+          const unit = units[index];
+          const offset = page * occurrencePageSize;
+          if (unit?.key && unit.items.length > 1 && offset < unit.items.length) expandedSecretGroups.set(unit.key, offset);
+        }
+      }
+      const label = total ? `${formatNumber(start + 1)}–${formatNumber(end)} of ${formatNumber(total)}` : "0 of 0";
+      pageInfo.textContent = pageInfoBottom.textContent = label;
+      pagePrev.disabled = pagePrevBottom.disabled = currentPage === 1;
+      pageNext.disabled = pageNextBottom.disabled = currentPage === totalPages;
+      filteredSelectionCount = selectedViewerFindings.size
+        ? all.reduce((sum, entry) => sum + selectedViewerFindings.has(entry), 0) : 0;
       updateSortIndicators();
+      renderFindingRows(applied > 0);
+    }
+
+    function renderFindingRows(hasFilters = false) {
+      viewerSelectionControls = [];
+      const { units, total } = reviewPage;
+      const frag = document.createDocumentFragment();
+      if (!total) {
+        const row = document.createElement("tr");
+        row.className = "findings-empty";
+        row.innerHTML = hasFilters
+          ? '<td colspan="7">No findings match these filters. <button class="btn" type="button">Clear filters</button></td>'
+          : '<td colspan="7">No findings in this report. Check repository coverage or open another report.</td>';
+        row.querySelector("button")?.addEventListener("click", () => clearFindingFilters.click());
+        frag.appendChild(row);
+      }
+      for (const unit of units) {
+        if (unit.items.length === 1) {
+          frag.appendChild(buildFindingRow(unit.items[0]));
+        } else {
+          frag.appendChild(buildGroupRow(unit));
+          if (expandedSecretGroups.has(unit.key)) renderOccurrences(frag, unit);
+        }
+      }
+      findingsBody.replaceChildren(frag);
+
       updateViewerSelection();
     }
 
-    function showFindingDetail(f, { restoreUrl = true } = {}) {
+    function renderValidationResponse(container, response) {
+      const text = typeof response === "string" ? response : JSON.stringify(response ?? "");
+      const hasResponse = response != null && text.trim() !== "";
+      container.replaceChildren();
+      container.classList.toggle("hidden", !hasResponse);
+      if (!hasResponse) return;
+
+      const raw = document.createElement("pre");
+      raw.className = "validation-evidence__raw";
+      raw.textContent = text;
+      let fields = [];
+      try {
+        const body = JSON.parse(text);
+        const metadata = body?.metadata;
+        if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
+          fields = Object.entries(metadata).filter(([, value]) =>
+            value != null && (typeof value !== "string" || value.trim() !== ""));
+        }
+      } catch {
+        // Plain-text responses and truncated JSON are displayed as recorded.
+      }
+
+      if (!fields.length) {
+        container.append(raw);
+        return;
+      }
+
+      const list = document.createElement("dl");
+      list.className = "validation-evidence__fields";
+      for (const [name, value] of fields) {
+        const label = document.createElement("dt");
+        label.textContent = name === "userid" ? "User ID" : name
+          .replace(/([a-z\d])([A-Z])/g, "$1 $2")
+          .replace(/[_-]+/g, " ")
+          .replace(/\b(id|arn|url|ip)\b/gi, (part) => part.toUpperCase())
+          .replace(/^./, (part) => part.toUpperCase());
+        const detail = document.createElement("dd");
+        detail.textContent = typeof value === "string" ? value : JSON.stringify(value);
+        const field = document.createElement("div");
+        field.append(label, detail);
+        list.append(field);
+      }
+
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "Raw response";
+      details.append(summary, raw);
+      container.append(list, details);
+    }
+
+    // Walk groups in table order, including occurrences beyond the visible window.
+    function reviewIndexOf(entry) {
+      let position = reviewPage.start;
+      for (const group of reviewPage.units) {
+        const index = group.items.indexOf(entry);
+        if (index !== -1) return position + index;
+        position += group.items.length;
+      }
+      return null;
+    }
+
+    function reviewItem(position) {
+      let index = position - reviewPage.start;
+      if (index < 0) return null;
+      for (const group of reviewPage.units) {
+        if (index < group.items.length) return { group, index };
+        index -= group.items.length;
+      }
+      return null;
+    }
+
+    function moveReview(delta) {
+      if (currentReview === null) return;
+      const position = currentReview + delta;
+      if (position < 0 || position >= reviewPage.total) return;
+      let item = reviewItem(position);
+      if (!item) {
+        currentPage += delta;
+        renderFindingsTable();
+        item = reviewItem(position);
+      }
+      const { group, index } = item;
+      const offset = Math.floor(index / occurrencePageSize) * occurrencePageSize;
+      if (group.items.length > 1 && expandedSecretGroups.get(group.key) !== offset) {
+        expandedSecretGroups.set(group.key, offset);
+        renderFindingRows();
+      }
+      const entry = group.items[index];
+      const control = viewerSelectionControls.find(({ entries }) => entries.length === 1 && entries[0] === entry);
+      showFindingDetail(entry, { restoreUrl: false, review: position, row: control.row });
+      // Keep a single browser history entry while stepping through details.
+      syncUrlState();
+      const button = document.getElementById(delta > 0 ? "fd-next" : "fd-prev");
+      (button.disabled ? document.getElementById(delta > 0 ? "fd-prev" : "fd-next") : button).focus();
+    }
+
+    document.getElementById("fd-prev").addEventListener("click", () => moveReview(-1));
+    document.getElementById("fd-next").addEventListener("click", () => moveReview(1));
+
+    function showFindingDetail(f, { restoreUrl = true, review = null, row = null } = {}) {
       const rule = f.rule || {};
       const finding = f.finding || {};
       const importInfo = finding.viewer_import && typeof finding.viewer_import === "object" ? finding.viewer_import : null;
 
       const panel = document.getElementById("finding-detail");
-      if (restoreUrl || !modalReturnFocus) {
+      if (row) {
+        modalReturnFocus = row;
+      } else if (restoreUrl || !modalReturnFocus) {
         modalReturnFocus = document.activeElement === document.body
           ? document.getElementById("main-content")
           : document.activeElement;
@@ -8270,6 +8802,15 @@ function createFindingFilters(container, fields, onChange, onClear) {
       panel.classList.remove("hidden");
       panel.setAttribute("aria-hidden", "false");
       document.body.classList.add("modal-open");
+      const dialog = panel.querySelector(".finding-modal__dialog");
+      if (dialog) dialog.scrollTop = 0;
+      currentReview = review;
+      document.getElementById("fd-review").hidden = review === null || reviewPage.total < 2;
+      if (review !== null) {
+        document.getElementById("fd-position").textContent = formatNumber(review + 1) + " of " + formatNumber(reviewPage.total);
+        document.getElementById("fd-prev").disabled = review === 0;
+        document.getElementById("fd-next").disabled = review === reviewPage.total - 1;
+      }
       document.getElementById("finding-detail-close").focus();
 
       document.getElementById("finding-detail-title").textContent = rule.name || rule.id || "Finding details";
@@ -8343,6 +8884,8 @@ function createFindingFilters(container, fields, onChange, onClear) {
       if (statusEl) {
         statusEl.innerHTML = `<span class="status-badge ${badgeClass}">${escapeHtml(statusRaw)}</span>`;
       }
+      renderValidationResponse(
+        document.getElementById("fd-validation-response"), finding.validation?.response);
 
       const sourceEl = document.getElementById("fd-source");
       if (sourceEl) {
@@ -8350,6 +8893,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
       }
 
       const path = finding.path || "";
+      document.getElementById("fd-line").textContent = finding.line != null ? " · Line " + finding.line : "";
       if (fdPathInput) {
         fdPathInput.value = path || "—";
         fdPathInput.style.height = "auto";
@@ -8372,7 +8916,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
         gitUrlWrapper.style.display = "none";
       }
 
-      document.getElementById("fd-snippet").textContent = finding.snippet || "";
+      document.getElementById("fd-snippet").textContent = finding.snippet || (f.comparison ? "Comparison reports omit matched values." : "");
 
       const importNoteEl = document.getElementById("fd-import-note");
       if (importNoteEl) {
@@ -8390,16 +8934,6 @@ function createFindingFilters(container, fields, onChange, onClear) {
       }
 
       renderKingfisherEnrichment(finding);
-
-      const valBox = document.getElementById("fd-validation-box");
-      if (finding.validation && finding.validation.response) {
-        valBox.classList.remove("hidden");
-        document.getElementById("fd-validation-res").textContent =
-          finding.validation.response;
-      } else {
-        valBox.classList.add("hidden");
-        document.getElementById("fd-validation-res").textContent = "";
-      }
 
       // Validate command section
       const validateBox = document.getElementById("fd-validate-box");
@@ -8459,6 +8993,7 @@ function createFindingFilters(container, fields, onChange, onClear) {
 
       // Blast radius
       currentDetailFinding = f;
+      showComparisonDetail(f.comparison);
       renderBlastRadius(f);
       if (restoreUrl) syncUrlState({ replace: false });
     }
@@ -8538,16 +9073,8 @@ function createFindingFilters(container, fields, onChange, onClear) {
         validationEl.innerHTML = `<span class="status-badge ${badgeClass}">${escapeHtml(statusRaw)}</span>`;
       }
 
-      const resEl = document.getElementById("fd-kf-validation-res");
-      if (resEl) {
-        if (enr.validation && enr.validation.response) {
-          resEl.classList.remove("hidden");
-          resEl.textContent = enr.validation.response;
-        } else {
-          resEl.classList.add("hidden");
-          resEl.textContent = "";
-        }
-      }
+      renderValidationResponse(
+        document.getElementById("fd-kf-validation-response"), enr.validation?.response);
 
       wireKfEnrichmentCopyButton("fd-kf-validate-wrap", "fd-kf-validate-cmd", "fd-kf-validate-copy", viewerActionCommand({ finding }, "validation"));
       wireKfEnrichmentCopyButton("fd-kf-revoke-wrap", "fd-kf-revoke-cmd", "fd-kf-revoke-copy", viewerActionCommand({ finding }, "revocation"));
@@ -8716,27 +9243,78 @@ function createFindingFilters(container, fields, onChange, onClear) {
       return profile.kinds.map((kind) => investigationBadge(kind, labels[kind])).join("");
     }
 
+    function investigationQueue() {
+      const rank = { critical: 0, high: 1, medium: 2, unknown: 3, low: 4 };
+      const candidates = new Map();
+      let activeCount = 0;
+      // Keep the highest-priority occurrence per credential. Ties follow report order.
+      for (let order = 0; order < findings.length; order++) {
+        const record = findings[order];
+        const key = secretGroupKey(record);
+        const previous = candidates.get(key);
+        const active = normalizeValidationStatus(record.finding?.validation?.status) === "active";
+        if (active && !previous?.active) activeCount++;
+        const entries = getAccessMapForFingerprint(record.finding?.fingerprint || "");
+        let risk = null;
+        for (const entry of entries) {
+          const level = investigationRisk(entry);
+          if (!risk || rank[level] < rank[risk]) risk = level;
+        }
+        risk ||= "unknown";
+        const priority = (active ? 0 : 5) + rank[risk];
+        if (previous && previous.priority <= priority) {
+          previous.occurrences++;
+        } else {
+          const occurrences = (previous?.occurrences || 0) + 1;
+          candidates.set(key, { record, active, risk, order, priority, occurrences });
+        }
+      }
+      // The overview displays only five rows. Avoid sorting a second report-sized array.
+      const top = [];
+      const compare = (a, b) => a.priority - b.priority || a.order - b.order;
+      for (const candidate of candidates.values()) {
+        if (top.length === 5 && compare(candidate, top[4]) >= 0) continue;
+        top.push(candidate);
+        top.sort(compare);
+        if (top.length > 5) top.pop();
+      }
+      return { top, activeCount };
+    }
+
     function renderInvestigationWorkspace() {
       const loaded = hasLoadedReportData();
       document.body.classList.toggle("workspace-empty", !loaded);
       const setText = (id, value) => { const element = document.getElementById(id); if (element) element.textContent = value; };
-      setText("workspace-state", loaded ? "Snapshot open" : "Ready to investigate");
-      setText("workspace-state-note", loaded ? "Read-only investigation · Evidence describes the collection time, not current effective access." : "Credential exposure, identity context, and the evidence behind access. Files stay in this browser.");
-      setText("intake-label", loaded ? "Add context to this investigation." : "Your investigation starts with a report.");
-      setText("upload-instructions", loaded ? "Drop Kingfisher, Gitleaks, or TruffleHog reports here to merge, or use Open report to replace." : "Drop reports from Kingfisher, Gitleaks, or TruffleHog here, or choose a file (JSON, JSONL, or SARIF).");
+      setText("workspace-state", loaded ? "Report snapshot" : "No report loaded");
+      setText("workspace-state-note", loaded ? "Evidence reflects the time of collection." : "Reports are processed in this browser.");
+      setText("intake-label", loaded ? "Merge reports" : "Drop reports here or choose files");
+      setText("open-report", loaded ? "Replace report" : "Open report");
+      setText("upload-instructions", loaded ? "Drop Kingfisher, Gitleaks, or TruffleHog reports here to merge." : "Supports Kingfisher, Gitleaks, and TruffleHog reports in JSON, JSONL, or SARIF.");
       const clearButton = document.getElementById("reset-btn");
       if (clearButton) clearButton.disabled = !loaded;
-      const active = findings.filter((record) => normalizeValidationStatus(record.finding?.validation?.status || "") === "active").length;
+      const { top, activeCount: active } = investigationQueue();
+      const review = document.getElementById("queue-review");
+      if (review) {
+        review.hidden = !findings.length;
+        review.textContent = active ? "Review active findings" : "View all findings";
+        review.onclick = () => {
+          resetFindingSearch();
+          viewerFindingFilters.restore();
+          validationFilter = active ? "active" : "all";
+          currentPage = 1;
+          renderFindingsTable();
+          setActiveView("view-findings", { history: true });
+          (toggleFindingFilters.offsetWidth ? toggleFindingFilters : searchInput).focus();
+        };
+      }
       const gaps = accessMap.filter((entry) => {
         const profile = investigationEvidence(entry);
         return profile.kinds.includes("unknown") || ["partial", "unknown"].includes(profile.assessment.coverage) || profile.limitations.length > 0;
       }).length;
       const snapshot = document.getElementById("investigation-snapshot");
       if (snapshot) snapshot.innerHTML = [[findings.length, "Findings"], [active, "Active credentials"], [accessMap.length, "Mapped identities"], [gaps, "Coverage gaps"]].map(([value, label]) => `<div class="investigation-stat"><strong>${loaded ? formatNumber(value) : "—"}</strong><span>${label}</span></div>`).join("");
-      const state = document.getElementById("investigation-report-state");
-      if (state) { state.className = "evidence-badge evidence-badge--" + (loaded ? "policy" : "unknown"); state.textContent = loaded ? "Loaded snapshot" : "No report open"; }
       setText("investigation-title", loaded && active ? `${formatNumber(active)} active credential${active === 1 ? "" : "s"} to investigate` : "Investigation overview");
-      setText("investigation-subtitle", loaded ? "Start with active credentials and sensitive capabilities, then examine the evidence and coverage before deciding on a response." : "A focused workspace for the questions that matter: is the credential active, whose identity is it, and what access is actually supported?");
+      setText("investigation-subtitle", loaded ? "The queue shows up to five credentials. Repeated occurrences are grouped together." : "Open a report to review validation results, trace access, and plan your response.");
       const queue = document.getElementById("investigation-queue");
       if (!queue) return;
       queue.innerHTML = "";
@@ -8750,24 +9328,19 @@ function createFindingFilters(container, fields, onChange, onClear) {
         });
         return;
       }
-      const rank = { critical: 0, high: 1, medium: 2, unknown: 3, low: 4 };
-      const candidates = findings.map((record) => {
-        const entries = getAccessMapForFingerprint(record.finding?.fingerprint || "");
-        const active = normalizeValidationStatus(record.finding?.validation?.status || "") === "active";
-        const risk = entries.map(investigationRisk).sort((a, b) => rank[a] - rank[b])[0] || "unknown";
-        return { record, entries, active, risk };
-      }).sort((a, b) => Number(b.active) - Number(a.active) || rank[a.risk] - rank[b.risk]).slice(0, 5);
-      if (!candidates.length && accessMap.length) {
+      if (!top.length && accessMap.length) {
         const row = document.createElement("div");
         row.className = "investigation-row";
         row.innerHTML = `<span class="investigation-row__number">01</span><div class="investigation-row__body"><strong>${formatNumber(accessMap.length)} mapped identities to inspect</strong><p>Review recorded policy grants, candidate identity paths, and coverage limitations.</p></div>`;
         const action = document.createElement("button"); action.className = "btn"; action.type = "button"; action.textContent = "Inspect access"; action.addEventListener("click", () => setActiveView("view-access", { history: true })); row.appendChild(action); queue.appendChild(row);
       }
-      candidates.forEach(({ record, entries, active, risk }, index) => {
+      top.forEach(({ record, active, risk, occurrences }, index) => {
+        const entries = getAccessMapForFingerprint(record.finding?.fingerprint || "");
         const row = document.createElement("div"); row.className = "investigation-row";
         const name = record.rule?.name || record.rule?.id || "Credential finding";
         const note = entries.length ? `${countResources(entries)} recorded resources · ${risk === "unknown" ? "capability risk unknown" : risk + " capability risk"}` : "Blast radius not recorded · access scope unknown";
-        row.innerHTML = `<span class="investigation-row__number">${String(index + 1).padStart(2, "0")}</span><div class="investigation-row__body"><strong>${escapeHtml(name)}</strong><p>${escapeHtml(record.finding?.path || "Location not recorded")}</p><p>${investigationBadge(active ? "observed" : "unknown", validationStatusLabel(record.finding?.validation?.status || "Not Attempted"))} ${escapeHtml(note)}</p></div>`;
+        const occurrenceNote = occurrences > 1 ? ` · ${formatNumber(occurrences)} occurrences` : "";
+        row.innerHTML = `<span class="investigation-row__number">${String(index + 1).padStart(2, "0")}</span><div class="investigation-row__body"><strong>${escapeHtml(name)}</strong><p>${escapeHtml(record.finding?.path || "Location not recorded")}${occurrenceNote}</p><p>${investigationBadge(active ? "observed" : "unknown", validationStatusLabel(record.finding?.validation?.status || "Not Attempted"))} ${escapeHtml(note)}</p></div>`;
         const button = document.createElement("button"); button.type = "button"; button.className = "btn"; button.textContent = "Investigate"; button.addEventListener("click", () => showFindingDetail(record)); row.appendChild(button); queue.appendChild(row);
       });
       if (!queue.children.length) queue.innerHTML = '<div class="investigation-row"><div class="investigation-row__body"><strong>No findings in this snapshot</strong><p>Check Repository Coverage to confirm what was scanned and inspect any failures or exclusions.</p></div></div>';
@@ -10348,11 +10921,14 @@ function createFindingFilters(container, fields, onChange, onClear) {
           e.stopPropagation();
           const si = document.getElementById("search-input");
           if (si) {
-            setActiveView("view-findings");
-            si.value = fingerprint;
-            currentFilter = fingerprint;
+            resetFindingSearch();
+            viewerFindingFilters.restore();
+            si.value = currentFilter = fingerprint;
             currentPage = 1;
             renderFindingsTable();
+            setActiveView("view-findings", { history: true });
+            toggleFindingFilters.setAttribute("aria-expanded", "true");
+            si.focus();
           }
         };
         footer.appendChild(goBtn);

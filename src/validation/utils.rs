@@ -5,7 +5,9 @@ use tl::{HTMLTag, Node, Parser, ParserOptions};
 use crate::validation::SerializableCaptures;
 
 // Re-export from the scanner crate so the rest of this module can use it.
-pub use kingfisher_scanner::validation::{check_url_resolvable, is_ssrf_safe_ip};
+pub use kingfisher_scanner::validation::{
+    check_url_resolvable, find_closest_variable, is_ssrf_safe_ip,
+};
 
 static HTML_PARSER_OPTIONS: LazyLock<ParserOptions> = LazyLock::new(ParserOptions::default);
 
@@ -105,26 +107,21 @@ fn strip_html_markup(input: &str) -> String {
         .unwrap_or_else(|| collapse_whitespace(&decode_common_html_entities(input)))
 }
 
-fn truncate_to_char_boundary(input: &str, max_len: usize) -> String {
-    if max_len == 0 || input.len() <= max_len {
-        return input.to_string();
-    }
-
-    let mut end = max_len.min(input.len());
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-
-    input[..end].to_string()
-}
-
 /// Formats validation response text for report output.
 ///
 /// When `strip_html` is true, HTML markup is stripped and common entities are decoded before
 /// optional truncation.
 pub fn format_response_body_for_display(body: &str, max_len: usize, strip_html: bool) -> String {
-    let rendered = if strip_html { strip_html_markup(body) } else { body.to_string() };
-    truncate_to_char_boundary(&rendered, max_len)
+    // A zero limit requests the entire body. For plain text, only copy the
+    // displayed prefix, even if the original response is large.
+    let end =
+        |text: &str| if max_len == 0 { text.len() } else { text.floor_char_boundary(max_len) };
+    if !strip_html {
+        return body[..end(body)].to_owned();
+    }
+    let mut rendered = strip_html_markup(body);
+    rendered.truncate(end(&rendered));
+    rendered
 }
 
 /// Return (NAME, value, start, end) for the captures we care about.
@@ -161,85 +158,6 @@ pub fn process_captures(captures: &SerializableCaptures) -> Vec<(String, String,
             }
         })
         .collect()
-}
-
-pub fn find_closest_variable(
-    captures: &[(String, String, usize, usize)],
-    target_value: &str,
-    target_variable_name: &str,
-    search_variable_name: &str,
-) -> Option<String> {
-    // Collect the positions of the target variable for the provided value so we can
-    // compare relative offsets with candidate variables.
-    let mut target_positions = Vec::new();
-    for (name, value, start, end) in captures {
-        if name == target_variable_name && value.as_str() == target_value {
-            target_positions.push((*start, *end));
-        }
-    }
-
-    if target_positions.is_empty() {
-        return None;
-    }
-
-    // Prefer candidates that appear before the target value (same logical block), but
-    // fall back to overlapping values and then to those that appear after the target
-    // value when no better match exists. This avoids pairing with the next block when
-    // multiple credentials are close together in the same file.
-    let mut best_before: Option<(usize, String)> = None;
-    let mut best_overlap: Option<(usize, String)> = None;
-    let mut best_after: Option<(usize, String)> = None;
-
-    for (target_start, target_end) in target_positions.iter().copied() {
-        for (name, value, start, end) in captures {
-            if name != search_variable_name {
-                continue;
-            }
-
-            if *end <= target_start {
-                // Candidate is before the target; choose the one closest to the target start.
-                let distance = target_start - *end;
-                match &mut best_before {
-                    Some((best_distance, best_value)) if distance < *best_distance => {
-                        *best_distance = distance;
-                        *best_value = value.clone();
-                    }
-                    None => {
-                        best_before = Some((distance, value.clone()));
-                    }
-                    _ => {}
-                }
-            } else if *start >= target_end {
-                // Candidate is after the target; choose the one closest to the target end.
-                let distance = *start - target_end;
-                match &mut best_after {
-                    Some((best_distance, best_value)) if distance < *best_distance => {
-                        *best_distance = distance;
-                        *best_value = value.clone();
-                    }
-                    None => {
-                        best_after = Some((distance, value.clone()));
-                    }
-                    _ => {}
-                }
-            } else {
-                // Candidate overlaps the target – treat as an exact match.
-                let distance = 0usize;
-                match &mut best_overlap {
-                    Some((best_distance, best_value)) if distance < *best_distance => {
-                        *best_distance = distance;
-                        *best_value = value.clone();
-                    }
-                    None => {
-                        best_overlap = Some((distance, value.clone()));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    best_before.or(best_overlap).or(best_after).map(|(_, value)| value)
 }
 
 // -----------------------------------------------------------------------------

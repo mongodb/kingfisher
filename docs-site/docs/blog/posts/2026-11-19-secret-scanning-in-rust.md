@@ -105,9 +105,9 @@ error: target/dist/app.env:3:13: betterleaks.github-pat
 
 A few details make this safe to run on every build:
 
-- **The secret never reaches your logs.** `redact_secrets: true` removes the
-  credential value from each finding. The gate reports only the rule, path, and
-  position.
+- **The gate omits matched values.** `redact_secrets: true` replaces the
+  secret and captures. The gate reports only the rule, path and position.
+  Restrict access to logs if filenames contain sensitive information.
 - **Discovery errors fail the build.** The gate needs at least one regular
   file and stops on any directory traversal, read, or scan error. It passes
   each filename directly to the scanner, including names with spaces or
@@ -122,7 +122,7 @@ the logical filename too, use `scan_blob_at_path`.
 
 ## Why it's fast enough to run on every build
 
-Kingfisher compiles its whole rule catalog into a single
+Kingfisher compiles the selected rules (medium and high confidence by default) into a
 [Vectorscan](https://github.com/VectorCamp/vectorscan) database. Vectorscan
 uses SIMD instructions to match every pattern in one pass over the bytes. It
 doesn't run a separate regex per rule. Only the candidates it finds go to the
@@ -135,7 +135,7 @@ concurrency. See the [Tokio example](https://github.com/mongodb/kingfisher/blob/
 For a JSON Lines report instead of a pass/fail gate, see the
 [file batch example](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-scanner/examples/scan_files.rs).
 
-## When a leak gets past the gate, find where it started
+## Trace a finding through Git history
 
 The gate checks what you're about to ship. It can't tell you whether that key
 was also committed six months ago and is still sitting in history. For that,
@@ -143,8 +143,9 @@ enable the `git` feature and use `GitInputs` to enumerate content from a local
 repository. By default it walks commits reachable from `HEAD`, including merge
 parents. It reads Git objects in-process, with no `git` subprocess, and yields
 bytes, a repository-relative path, and provenance for each input. Send them
-through the same `Scanner` you built for the gate. Keep that provenance in
-your report and you can see which commits carried the credential.
+through the same `Scanner` you built for the gate. Retain the input's
+`origins` to see selected change occurrences. A single reported commit does
+not establish when a credential first appeared.
 
 The example sets commit, input, and blob size limits and reports skipped blobs
 so you can see gaps in coverage. Its source is in
@@ -156,16 +157,15 @@ cargo run -p kingfisher-scanner --features git --example git_inputs -- path/to/r
 
 ## Triage: is the leaked key still live?
 
-The gate runs entirely offline and blocks on any finding, which is the right
-default for a build. When a leak does get out, the next question is how urgent
-it is. Enable the `validation` feature and pass the findings to
-`Validator::validate_findings`. Kingfisher asks each provider whether the
-credential still authenticates. That call contacts the network, so keep it in
-a triage worker, not the build.
+The gate runs offline and blocks on visible findings. Its redacted results
+cannot be validated. In a separate authorized triage process, enable the
+`validation` feature and rescan the input with the default `Scanner`
+configuration. Pass the original findings to `Validator::validate_findings`.
+This can send credentials to providers.
 
-A verified active result means the key works right now, so send it to whoever
-can rotate it. A connection failure or rate limit can leave the result
-unavailable. Keep those for follow-up and don't treat them as safe.
+Route verified active findings to the credential owner for rotation without
+sharing the key. A connection failure or rate limit can leave the result
+unavailable. Keep those findings for follow-up.
 
 Pass the full findings list to the validator so rules can use supporting
 matches, such as the key ID that pairs with an AWS secret. Redact before you

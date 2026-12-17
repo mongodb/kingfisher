@@ -1,9 +1,3 @@
-
----
-
-#### `.github/ISSUE_TEMPLATE/feature_request.md`
-
-```md
 ---
 name: "🚀 Feature request"
 about: "Suggest an idea or improvement"
@@ -14,9 +8,7 @@ assignees: ''
 
 ### 🌟  Is your feature request related to a problem?
 
-_A short statement of *why* this feature matters. Example: “Cross-compiling on
-macOS requires Homebrew’s outdated musl gcc; integrating Zig would remove that
-dependency.”_
+_What are you trying to do? Which current behavior gets in the way?_
 
 ### 📝  Describe the solution you’d like
 
@@ -30,5 +22,6 @@ changes, flags, or user-visible behavior._
 
 ### 📚  Additional context
 
-_Anything else—diagrams, links, prior art, screenshots—that helps explain the
-request._
+_For a rule request, include the provider's format documentation, a synthetic
+match, a near miss and the exact substring you expect to report. Remove real
+credentials and private data from all examples and screenshots._

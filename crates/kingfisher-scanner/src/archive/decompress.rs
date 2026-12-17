@@ -1,7 +1,7 @@
 use crate::{ScanControl, archive::limits::ResourceLimits};
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{BufReader, Read, Write},
     path::{Component, Path, PathBuf},
@@ -792,6 +792,209 @@ fn handle_hwp_archive_in_memory(
     Ok(CompressedContent::Archive(out))
 }
 
+/// Split a MAPI property stream name (`__substg1.0_<id><type>`) into its
+/// upper-cased property id and type, e.g. `("1000", "001F")` for the body.
+fn msg_property(name: &str) -> Option<(String, String)> {
+    let rest = name.strip_prefix("__substg1.0_")?;
+    let (head, index) = match rest.split_once('-') {
+        Some((head, index)) => (head, Some(index)),
+        None => (rest, None),
+    };
+    if head.len() != 8 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if index.is_some_and(|i| i.is_empty() || !i.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return None;
+    }
+    let (id, ty) = head.split_at(4);
+    let mut ty = ty.to_ascii_uppercase();
+    // Each value of a multi-valued property sits in its own `-<index>` stream.
+    if index.is_some() && ty.starts_with('1') {
+        ty.replace_range(0..1, "0");
+    }
+    Some((id.to_ascii_uppercase(), ty))
+}
+
+/// Decode an Outlook string property to UTF-8: type `001F` is UTF-16LE (which a
+/// raw byte scan cannot match), type `001E` is an 8-bit string kept as is.
+fn decode_msg_text(mut raw: Vec<u8>, unicode: bool, remaining: u64) -> Result<Vec<u8>> {
+    if !unicode {
+        while raw.last() == Some(&0) {
+            raw.pop();
+        }
+        return Ok(raw);
+    }
+    // UTF-8 can expand beyond the byte cap used to read the source stream.
+    // Decode incrementally so the oversized output is never allocated.
+    let mut units = raw.as_chunks::<2>().0;
+    while let Some(rest) = units.strip_suffix(&[[0, 0]]) {
+        units = rest;
+    }
+    let mut text = String::with_capacity(units.len());
+    for ch in char::decode_utf16(units.iter().copied().map(u16::from_le_bytes)) {
+        let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if (text.len() + ch.len_utf8()) as u64 > remaining {
+            return Err(ArchiveByteLimitExceeded.into());
+        }
+        text.push(ch);
+    }
+    Ok(text.into_bytes())
+}
+
+fn msg_attachment_entry_name(name: Option<&str>, index: usize) -> String {
+    let base = name
+        .map(|name| name.rsplit(['/', '\\']).next().unwrap_or(name))
+        .map(|name| name.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty() && name != "." && name != "..");
+    format!("attachments/{}", base.unwrap_or_else(|| format!("attachment-{index}")))
+}
+
+/// Extract text and attachments from an Outlook message (`.msg`).
+///
+/// A `.msg` is a Microsoft Compound File whose MAPI properties live in
+/// `__substg1.0_<id><type>` streams. Strings are normally stored as UTF-16LE,
+/// so a raw scan misses credentials in them. All string properties (subject,
+/// body, headers, recipients, embedded messages) are decoded into one
+/// `message.txt` entry, and each attachment's data is returned as
+/// `attachments/<file name>` so that archives and documents inside are
+/// expanded in turn. Other binary properties (HTML body, compressed RTF) and
+/// streams that are not MAPI properties are returned together as
+/// `properties.bin`, so nothing a raw scan sees is lost. Files that are not
+/// valid compound files return an error so the caller scans the raw bytes.
+fn handle_msg_archive_in_memory(
+    path: &Path,
+    archive_path: &Path,
+    resources: ResourceLimits,
+    budget: Option<&ArchiveBudget<'_>>,
+) -> Result<CompressedContent> {
+    // Defensive per-stream caps, in the same spirit as the HWP handler.
+    const MAX_MSG_STREAM_BYTES: u64 = 128 * 1024 * 1024;
+    const MAX_MSG_NAME_BYTES: u64 = 64 * 1024;
+
+    let file = safe_open_for_read(path)?;
+    let mut cf = CompoundFile::open(file)?;
+    let mut streams = Vec::new();
+    for entry in cf.walk().filter(|e| e.is_stream()) {
+        if let Some(budget) = budget {
+            budget.check_entry(streams.len())?;
+        }
+        streams.push(entry.path().to_path_buf());
+    }
+
+    let mut read_stream = |sp: &Path, remaining: u64| -> Result<Option<Vec<u8>>> {
+        let stream = match cf.open_stream(sp) {
+            Ok(stream) => stream,
+            Err(e) if budget.is_some() => return Err(e.into()),
+            Err(e) => {
+                tracing::debug!("failed to open msg stream {}: {}", sp.display(), e);
+                return Ok(None);
+            }
+        };
+        if let Some(budget) = budget {
+            return budget.read(stream, MAX_MSG_STREAM_BYTES.min(remaining)).map(Some);
+        }
+        let mut raw = Vec::new();
+        match resources.reader(stream, MAX_MSG_STREAM_BYTES).read_to_end(&mut raw) {
+            Ok(_) => Ok(Some(raw)),
+            Err(e) => {
+                tracing::debug!("failed to read msg stream {}: {}", sp.display(), e);
+                Ok(None)
+            }
+        }
+    };
+    let stream_name = |sp: &Path| sp.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+    let in_attachment = |sp: &Path| {
+        sp.parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("__attach_version1.0_"))
+    };
+
+    // Attachment data can precede its name. Collect both in the same pass so
+    // filename properties are read and decoded under the same aggregate budget.
+    let mut attachment_names: BTreeMap<&Path, (usize, String)> = BTreeMap::new();
+    let mut attachments = Vec::new();
+    let mut message = Vec::new();
+    let mut properties = Vec::new();
+    let mut remaining = budget.map_or(u64::MAX, |b| b.bytes);
+    for (index, sp) in streams.iter().enumerate() {
+        if let Some(budget) = budget {
+            budget.control.check()?;
+        }
+        // Streams that are not MAPI properties (property tables, embedded OLE objects) go to
+        // `properties.bin` as they are.
+        let (id, ty) = stream_name(sp)
+            .as_deref()
+            .and_then(msg_property)
+            .unwrap_or_else(|| (String::new(), "0102".to_owned()));
+        let is_attachment_data = id == "3701" && ty == "0102" && in_attachment(sp);
+        let is_text = ty == "001F" || ty == "001E";
+        if !is_attachment_data && !is_text && ty != "0102" {
+            continue;
+        }
+        let Some(raw) = read_stream(sp, remaining)? else { continue };
+        if raw.is_empty() {
+            continue;
+        }
+        if is_attachment_data {
+            remaining -= raw.len() as u64;
+            attachments.push((index, sp, raw));
+            continue;
+        }
+        let (destination, data) = if is_text {
+            let text = decode_msg_text(raw, ty == "001F", remaining)?;
+            if text.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            // Prefer the long filename, then the short name, then the display name.
+            if in_attachment(sp)
+                && let Some(storage) = sp.parent()
+                && let Some(rank) = ["3707", "3704", "3001"].into_iter().position(|key| key == id)
+                && !resources.exceeds(text.len() as u64, MAX_MSG_NAME_BYTES)
+                && attachment_names.get(storage).is_none_or(|(current, _)| rank < *current)
+            {
+                let name = String::from_utf8_lossy(&text);
+                if !name.trim().is_empty() {
+                    attachment_names.insert(storage, (rank, name.into_owned()));
+                }
+            }
+            (&mut message, text)
+        } else {
+            (&mut properties, raw)
+        };
+        const SEPARATOR: &[u8] = b"\n\n";
+        remaining = remaining
+            .checked_sub((data.len() + SEPARATOR.len()) as u64)
+            .ok_or(ArchiveByteLimitExceeded)?;
+        destination.extend_from_slice(&data);
+        destination.extend_from_slice(SEPARATOR);
+    }
+
+    let mut out = Vec::new();
+    let mut used_names = HashSet::new();
+    for (index, sp, raw) in attachments {
+        let archive = archive_path.display();
+        let name = sp
+            .parent()
+            .and_then(|storage| attachment_names.get(storage))
+            .map(|(_, name)| name.as_str());
+        let mut entry = msg_attachment_entry_name(name, index);
+        if !used_names.insert(entry.clone()) {
+            entry = format!("attachments/{index}-{}", &entry["attachments/".len()..]);
+            used_names.insert(entry.clone());
+        }
+        out.push((format!("{archive}!{entry}"), raw));
+    }
+    if !properties.is_empty() {
+        out.insert(0, (format!("{}!properties.bin", archive_path.display()), properties));
+    }
+    if !message.is_empty() {
+        out.insert(0, (format!("{}!message.txt", archive_path.display()), message));
+    }
+    Ok(CompressedContent::Archive(out))
+}
+
 fn handle_asar_archive_in_memory(
     buffer: &[u8],
     archive_path: &Path,
@@ -1101,6 +1304,9 @@ fn decompress_once_with_single_stream_cap(
             "hwp" => {
                 return handle_hwp_archive_in_memory(path, path, resources, budget);
             }
+            "msg" => {
+                return handle_msg_archive_in_memory(path, path, resources, budget);
+            }
             "egg" => {
                 // EGG extraction is not implemented here; retain the raw bytes
                 // so any plaintext content is still scanned.
@@ -1323,7 +1529,7 @@ pub struct ArchiveExpansion {
     /// Fully decoded entries or a stream within the caller-provided directory.
     pub content: CompressedContent,
     /// Entries inspected. TAR/ZIP count directories too; ASAR counts indexed files
-    /// and HWP counts streams. Unsafe TAR/ZIP/ASAR file paths fail strict extraction.
+    /// and HWP/MSG count streams. Unsafe TAR/ZIP/ASAR file paths fail strict extraction.
     pub inspected_entries: usize,
 }
 
@@ -1435,7 +1641,12 @@ pub fn decompress_file_to_temp_with_limits(
                 }
             }
         }
-        materialize_in_memory_archive_entries(files, temp_dir.path())?;
+        // MSG members already carry their contents in memory. Keep arbitrary
+        // attachment names as logical paths only, including names that are too
+        // long or otherwise invalid on the host filesystem.
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("msg")) {
+            materialize_in_memory_archive_entries(files, temp_dir.path())?;
+        }
     } else if let CompressedContent::ArchiveFiles(ref mut entries) = content
         && let Some(prefix) = &prefix_for_replace
     {
@@ -3365,6 +3576,162 @@ mod tests {
             panic!("expected Archive for hwp, got {:?}", content);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn decompress_msg_decodes_utf16_text_and_attachments() -> anyhow::Result<()> {
+        use cfb::CompoundFile;
+
+        fn utf16(text: &str) -> Vec<u8> {
+            text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        }
+
+        let dir = tempdir()?;
+        let msg_path = dir.path().join("mail.msg");
+        let body_secret = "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"; // this is not a real secret
+        let subject_secret = "subject-secret-1234567890"; // this is not a real secret
+        let attachment_secret = "attachment-secret-0987654321"; // this is not a real secret
+
+        {
+            let file = File::create(&msg_path)?;
+            let mut cf = CompoundFile::create(file)?;
+            let mut body = cf.create_stream("/__substg1.0_1000001F")?;
+            body.write_all(&utf16(&format!("Hi, my token is {body_secret}\u{e9}\u{0}")))?;
+            drop(body);
+            let mut subject = cf.create_stream("/__substg1.0_0037001E")?;
+            subject.write_all(format!("pw {subject_secret}\0").as_bytes())?;
+            drop(subject);
+            let mut rtf = cf.create_stream("/__substg1.0_10090102")?;
+            rtf.write_all(format!("{{\\rtf1 rtf-secret-5555555555 {body_secret}}}").as_bytes())?;
+            drop(rtf);
+            let mut keywords = cf.create_stream("/__substg1.0_8005101F-00000000")?;
+            keywords.write_all(&utf16("keyword-secret-4444444444"))?;
+            drop(keywords);
+            let mut lengths = cf.create_stream("/__substg1.0_8005101F")?;
+            lengths.write_all(&utf16("ZQ"))?;
+            drop(lengths);
+            let mut other = cf.create_stream("/Workbook")?;
+            other.write_all(b"ole-secret-3333333333")?;
+            drop(other);
+            cf.create_storage("/__attach_version1.0_#00000000")?;
+            let mut name =
+                cf.create_stream("/__attach_version1.0_#00000000/__substg1.0_3707001F")?;
+            name.write_all(&utf16("..\\notes.txt"))?;
+            drop(name);
+            let mut data =
+                cf.create_stream("/__attach_version1.0_#00000000/__substg1.0_37010102")?;
+            data.write_all(format!("password={attachment_secret}").as_bytes())?;
+            drop(data);
+            cf.flush()?;
+        }
+
+        let CompressedContent::Archive(entries) = decompress_once(&msg_path, None)? else {
+            panic!("expected Archive for msg");
+        };
+        let find = |suffix: &str| {
+            entries
+                .iter()
+                .find(|(logical, _)| logical.ends_with(suffix))
+                .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
+        };
+        let message = find("!message.txt").expect("message.txt entry");
+        assert!(message.contains(body_secret), "UTF-16 body not decoded: {message:?}");
+        assert!(message.contains(subject_secret), "8-bit subject missing: {message:?}");
+        let attachment = find("!attachments/notes.txt").expect("attachment named after its file");
+        assert_eq!(attachment, format!("password={attachment_secret}"));
+        let rtf = find("!properties.bin").expect("binary properties kept as is");
+        assert!(rtf.contains("rtf-secret-5555555555"));
+        assert!(rtf.contains("ole-secret-3333333333"), "non-property stream kept");
+        assert!(message.contains("keyword-secret-4444444444"), "multi-valued string missing");
+        assert!(!message.contains("ZQ"), "multi-valued length array must not be decoded as text");
+        Ok(())
+    }
+
+    #[test]
+    fn strict_msg_budget_counts_decoded_bytes_separators_and_attachments() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("mail.msg");
+        let expand = |limit| {
+            super::decompress_file_with_budget(&path, dir.path(), limit, 4, &Default::default())
+        };
+        for (stream, raw, expected) in [
+            ("1000001F", "文文文文".encode_utf16().flat_map(u16::to_le_bytes).collect(), 14),
+            ("0037001E", vec![b'A'], 3),
+            ("10090102", vec![0xFF], 3),
+        ] {
+            {
+                let mut cf = cfb::CompoundFile::create(File::create(&path)?)?;
+                cf.create_stream(format!("/__substg1.0_{stream}"))?.write_all(&raw)?;
+                cf.flush()?;
+            }
+            for limit in [raw.len() as u64, expected - 1] {
+                assert!(expand(limit).unwrap_err().is::<super::ArchiveByteLimitExceeded>());
+            }
+            let expanded = expand(expected)?;
+            assert_eq!(expanded.inspected_entries, 1);
+            let CompressedContent::Archive(entries) = expanded.content else {
+                panic!("expected in-memory MSG");
+            };
+            assert_eq!(entries[0].1.len() as u64, expected);
+        }
+
+        {
+            let mut cf = cfb::CompoundFile::create(File::create(&path)?)?;
+            cf.create_stream("/__substg1.0_0037001E")?.write_all(b"A")?;
+            cf.create_stream("/__substg1.0_10090102")?.write_all(b"B")?;
+            cf.create_storage("/__attach_version1.0_#00000000")?;
+            cf.create_stream("/__attach_version1.0_#00000000/__substg1.0_37010102")?
+                .write_all(b"file")?;
+            cf.flush()?;
+        }
+        assert!(expand(9).unwrap_err().is::<super::ArchiveByteLimitExceeded>());
+        let expanded = expand(10)?;
+        assert_eq!(expanded.inspected_entries, 3);
+        let CompressedContent::Archive(entries) = expanded.content else {
+            panic!("expected in-memory MSG");
+        };
+        assert_eq!(entries.iter().map(|(_, bytes)| bytes.len()).sum::<usize>(), 10);
+        Ok(())
+    }
+
+    #[test]
+    fn msg_long_attachment_names_do_not_prevent_body_extraction() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("mail.MSG");
+        let name = format!("{}.txt", "x".repeat(260));
+        {
+            let mut cf = cfb::CompoundFile::create(File::create(&path)?)?;
+            let body: Vec<_> = "message body".encode_utf16().flat_map(u16::to_le_bytes).collect();
+            cf.create_stream("/__substg1.0_1000001F")?.write_all(&body)?;
+            cf.create_storage("/__attach_version1.0_#00000000")?;
+            cf.create_stream("/__attach_version1.0_#00000000/__substg1.0_3707001E")?
+                .write_all(name.as_bytes())?;
+            cf.create_stream("/__attach_version1.0_#00000000/__substg1.0_37010102")?
+                .write_all(b"file")?;
+            cf.flush()?;
+        }
+        let (CompressedContent::Archive(entries), staging) = decompress_file_to_temp(&path)? else {
+            panic!("expected in-memory MSG");
+        };
+        assert!(entries.iter().any(|(logical, bytes)| {
+            logical.ends_with("!message.txt")
+                && String::from_utf8_lossy(bytes).contains("message body")
+        }));
+        let suffix = format!("!attachments/{name}");
+        assert!(
+            entries.iter().any(|(logical, bytes)| logical.ends_with(&suffix) && bytes == b"file")
+        );
+        assert!(fs::read_dir(staging.path())?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn decompress_msg_rejects_non_compound_file() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("plain.msg");
+        std::fs::write(&path, "just text, token=abc")?;
+        assert!(decompress_once(&path, None).is_err());
         Ok(())
     }
 

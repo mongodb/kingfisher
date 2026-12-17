@@ -22,10 +22,10 @@ leaves the question your on-call engineer actually cares about: does it work?
 A dead test token and a live production key look the same to a regex. Only
 one of them justifies paging someone.
 
-The `kingfisher-secret-scanner` package gives any Python service both answers.
+The `kingfisher-secret-scanner` package separates detection from live checks.
 It finds credentials in files, byte buffers, or Git history using the same
-Rust engine as the Kingfisher CLI. Then it asks each credential's provider
-whether the key still authenticates. You can run it in a Celery task, a FastAPI
+Rust engine as the Kingfisher CLI. You can then request live validation for
+supported credentials. You can run it in a Celery task, a FastAPI
 upload handler, a Lambda that watches a bucket, or a script on your laptop. It
 runs in-process with no CLI to shell out to. Get it on [PyPI](https://pypi.org/project/kingfisher-secret-scanner/).
 
@@ -54,10 +54,11 @@ holds the content, such as an upload or a message off a queue, call
 `scanner.scan(data)` and skip the temporary file. When the logical filename
 matters, wrap the bytes as `ScanInput(path="application.conf", data=data)` and
 pass them to `scan_input()`. `to_dict()` redacts the secret and captures by
-default, so findings are safe to log.
+default. Paths, fingerprints and other metadata can still be sensitive.
+Limit who can read the reports.
 
 Create one `Scanner` and keep it for the life of the process. Kingfisher
-compiles every built-in rule into a single
+compiles the selected rules (medium and high confidence by default) into a
 [Vectorscan](https://github.com/VectorCamp/vectorscan) database. Vectorscan
 uses SIMD to match them all in one pass over the bytes, then hands candidates
 to Rust for capture confirmation. Scans release the GIL, so a thread pool can
@@ -66,10 +67,10 @@ on-disk cache and skip recompiling. See [how the compiled rule cache works](../.
 
 ## Prove which keys still work
 
-Detection runs offline. A `Validator` goes one step further and asks each
-provider whether a credential still authenticates. That might be the GitHub
-API for a personal access token or AWS STS for an access key pair. Here's a
-handler you can call from a queue consumer, a web route, or a Lambda:
+Detection runs offline. Calling `Validator.validate()` can send credentials
+to providers such as GitHub or AWS. Use the following handler only for credentials
+you are authorized to check. You can call it from a queue consumer, a web route,
+or a Lambda function.
 
 ```python
 from kingfisher_sdk import ScanInput, Scanner, Validator
@@ -90,13 +91,11 @@ def check_upload(filename: str, data: bytes) -> list[dict]:
     return live
 ```
 
-Each result has an `outcome`. Only `verified_active` proves the key works right
-now. Rotate it, or page someone. `verified_inactive` means the provider
-rejected it. It's still worth cleaning up, but it's no longer an incident.
-`unavailable` means the check couldn't finish, perhaps after a timeout or rate
-limit. Queue those for a retry and don't treat them as safe. Some findings come
-back `skipped` on purpose. For example, Kingfisher won't call AWS for keys that
-belong to known canary-token accounts, so the check doesn't trip the canary.
+The handler reports only `verified_active` results. An empty list can also
+mean that a check was skipped or inconclusive. Retain other outcomes for
+triage. For example, `verified_inactive` indicates rejection by the provider
+and `unavailable` indicates an inconclusive check such as a timeout or rate
+limit. Review past exposure even if a credential no longer works.
 
 Three details keep this fast and correct inside a service:
 
@@ -117,28 +116,29 @@ for every outcome, custom variables, and response limits.
 ## Look through Git history with the same scanner
 
 Deleting a key from the latest commit doesn't remove it from the repository.
-Feed the current files and every historical file version into `scan_inputs()`
-using ordinary Python iterators:
+To scan both working-tree files and local history, chain the two input
+iterators. This example stays offline. If authorized, pass each group's
+complete findings to the validator separately.
 
 ```python
 from itertools import chain
 
-from kingfisher_sdk import Scanner, Validator, filesystem, git_history
+from kingfisher_sdk import Scanner, filesystem, git_history
 
 scanner = Scanner()
-validator = Validator(timeout=5, concurrency=4)
 sources = chain(filesystem(["./repo"]), git_history("./repo", refs=["HEAD"]))
 
 for group in scanner.scan_inputs(sources):
-    for result in validator.validate(group.findings):
-        if result.finding.visible and result.outcome == "verified_active":
-            print(group.input.path, group.input.commit, result.to_dict())
+    for finding in group.findings:
+        if finding.visible:
+            print(group.input.path, group.input.commit, finding.to_dict())
 ```
 
-That loop finds every credential in the repository's history that still works.
-It reports the file path and the commit where it appeared. Kingfisher reads
-commits reachable from `HEAD` in the local repository and loads file contents
-as needed. Wrap the iterator in `expand_archives(sources)` to scan inside zips
+`git_history` visits local commits reachable from `HEAD`. It emits each
+path and blob pair once, and loads the contents as needed. The reported
+commit identifies one occurrence. It may be later than the first exposure.
+Working-tree inputs have no commit.
+Wrap the iterator in `expand_archives(sources)` to scan inside zips
 and tarballs, or yield `ScanInput` objects from your own storage adapter. The
 reporting loop stays the same. See the [Git history example](https://github.com/mongodb/kingfisher/blob/main/python/examples/git_history.py)
 and the [input pipeline example](https://github.com/mongodb/kingfisher/blob/main/python/examples/inputs.py).

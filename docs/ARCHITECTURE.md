@@ -1,12 +1,8 @@
 # Kingfisher Architecture
 
-This document focuses on the runtime architecture of Kingfisher as implemented in this repository today.
-
-It shows:
-
-- a high-level component map of the main crates, modules, command paths, and outputs
-- the execution flow for `kingfisher scan`
-- shared detection, Rust/Python/Node embedding, and optional detection settings
+The CLI discovers inputs and coordinates scanning, validation, and reporting.
+Rust, Python, and Node.js applications can use the same detection primitives and
+validators directly. The diagram shows how each entry point reaches them.
 
 ## Component Map
 
@@ -21,6 +17,9 @@ flowchart LR
         AccessMapCmd[blast-radius]
         ViewCmd[view]
         RulesCmd[rules]
+        DiffCmd[diff]
+        ConfigCmd[config]
+        UpdateCmd[update]
     end
 
     Main --> ScanCmd
@@ -29,6 +28,9 @@ flowchart LR
     Main --> AccessMapCmd
     Main --> ViewCmd
     Main --> RulesCmd
+    Main --> DiffCmd
+    Main --> ConfigCmd
+    Main --> UpdateCmd
 
     subgraph Inputs[Inputs]
         FS[Files and dirs]
@@ -110,12 +112,17 @@ flowchart LR
     RevokeCmd --> APIs
     AccessMapCmd --> APIs
     ViewCmd --> Viewer
+    DiffCmd --> Output
+    RulesCmd --> Rules
 ```
 
 ## What Lives Where
 
 - `src/main.rs`: top-level command dispatch, Tokio runtime setup, allocator selection (mimalloc/jemalloc/system), update checks, and command routing.
-- `src/scanner/runner.rs`: the orchestration hub for `scan`, including repo enumeration, clone streaming, artifact fetching, validation setup, sequential or parallel scan execution (threshold: >10 git repos triggers parallel mode), reporting, and summary generation.
+- `src/scanner/runner.rs` coordinates scan phases. Outside pre-commit mode, it
+  selects parallel repository scanning for more than ten Git repositories or
+  GitHub event roots, provider repository discovery, or contributor expansion.
+  `src/scanner/preview.rs` handles `scan --preview` separately.
 - `src/scanner/*`: input enumeration (`enumerate.rs`), repository handling and artifact fetching (`repos.rs`), blob processing (`processing.rs`), validation coordination (`validation.rs`), scan summaries (`summary.rs`), Docker image scanning (`docker.rs`), and utilities (`util.rs`).
 - `src/matcher/*`: CLI detection orchestration (`mod.rs`), Vectorscan callbacks, capture conversion, filtering (`filter.rs`), and component association. Base64 discovery, fingerprints, confirmation indexes, and postprocessing reuse the scanner crate.
 - `src/parser.rs` and `src/inline_ignore.rs`: compatibility re-exports of the shared parser and inline-ignore implementations in `crates/kingfisher-scanner/src/context/`.
@@ -126,14 +133,24 @@ flowchart LR
 - `python/kingfisher_sdk/`: Python argument checks and composition, including `ScanInput` enumeration, explicit content transforms, `Scanner`/`DetectionScanner`, and separate validation, revocation, and reporting interfaces.
 - `crates/kingfisher-node/src/`: napi-rs/Node-API conversion and ownership bridge, async execution controls, and bindings to the same core, rules, scanner, input/Git, extraction, validation, and revocation capabilities.
 - `javascript/`: CJS/ESM facade and TypeScript declarations, composable `ScanInput`/async-iterator pipelines, explicit transforms and provider operations, tests, runnable examples, and native npm packaging. See the [Node SDK guide](JAVASCRIPT.md).
-- `src/reporter.rs` and `src/reporter/*`: report rendering for pretty, JSON, BSON, TOON, SARIF, and HTML outputs, plus the data model used by the viewer.
-- `src/direct_validate.rs`: direct validation of a known secret without going through pattern matching. Supports HTTP, gRPC, plus schema-level typed validators such as AWS, AzureStorage, CredentialUri, GCP, JDBC, MongoDB, MySQL, PostgreSQL, JWT, and Coinbase, and delegates ad-hoc `Raw` validators to `crates/kingfisher-scanner/src/validation/raw.rs`.
-- `src/direct_revoke.rs`: direct revocation of a known secret without going through the scan pipeline. Uses Liquid templates for revocation configurations and supports multi-step HTTP revocation flows.
-- `src/access_map.rs` and `src/access_map/*`: standalone blast-radius mapping with 43 provider implementations including AWS, Azure, GCP, GitHub, GitLab, Slack, Bitbucket, Gitea, Hugging Face, Buildkite, Anthropic, OpenAI, and more.
+- `src/reporter.rs` and `src/reporter/*` render pretty, JSON, JSONL, BSON, TOON,
+  SARIF, and HTML output. `src/app/diff.rs` compares saved reports offline.
+  `src/cli/commands/view.rs` serves the embedded `docs/viewer/index.html`.
+- `src/direct_validate.rs` and `src/direct_revoke.rs` operate on a known secret.
+  They skip detection and use the selected rule's validator or explicit action.
+  See the [validation types](RULES.md#validation-types) and
+  [revocation options](RULES.md#revocation).
+- `src/access_map.rs` and `src/access_map/` map credential identity and access.
+  The CLI supports 43 standalone provider names. `src/direct_access_map.rs`
+  handles `blast-radius --rule` and shares request collection with scan-time
+  mapping in `src/scanner/validation.rs`.
 - `tools/rule-bundle/` and `crates/kingfisher-rules/build_support/{betterleaks,veles}.rs`:
   the maintainer tool archives pinned upstream sources and translates them into the prepared
-  compressed catalog in `crates/kingfisher-rules/generated/`. Normal compilation embeds this
-  bundle without fetching rule sources. The manifest records input and output hashes.
+  compressed catalog in `crates/kingfisher-rules/generated/`. The same generator
+  incorporates reviewed first-party sources from
+  `crates/kingfisher-rules/data/kingfisher-rules.yml` and
+  `custom-rules/llm-providers/`. Normal compilation embeds the bundle without
+  fetching rule sources. The manifest records input and output hashes.
 - `crates/kingfisher-rules/data/imported-rules-capabilities.yml`: Kingfisher-only operational bindings
   and selected safe revocation actions keyed by upstream detector ID. It contains no candidate
   detector regexes, but may add narrow operational filters and capability metadata; the generator rejects
@@ -151,7 +168,7 @@ continues to own its source discovery, scan-wide storage, provider coordination,
 and report rendering.
 
 The JavaScript/TypeScript SDK is versioned independently of the CLI, Python SDK,
-and Rust crates. The prepared stable release is **1.1.2**. See the
+and Rust crates. The prepared stable release is **1.1.3**. See the
 [Node SDK guide](JAVASCRIPT.md) for its supported APIs and runtime platforms and
 the [Rust library guide](LIBRARY.md) for shared capabilities.
 
@@ -167,8 +184,8 @@ flowchart LR
 ```
 
 Enumeration selects inputs and retains source provenance. Archive expansion and
-SQLite/bytecode extraction are explicit transforms; their findings refer to the
-extracted content. Detection scans supplied content offline. Validation and
+SQLite, bytecode, and PDF text extraction are explicit transforms. Their
+findings refer to the extracted content. Detection scans supplied content offline. Validation and
 revocation remain separate operations. Python and Node keep findings grouped with
 their logical input path and provenance; invisible component helpers remain
 available until dependent operations finish. Original findings and validation
@@ -285,7 +302,7 @@ before resetting for a new batch. Node's `resetDedup()` rejects while scans are 
 ## Notes And Boundaries
 
 - `src/main.rs` owns process setup and command dispatch. Private binary modules in
-  `src/app/` handle project configuration, configuration generation, and rule commands.
+  `src/app/` handle project configuration, rule commands, and report comparison.
   `src/lib.rs` is the application library façade; filesystem enumeration and Git
   opening are implemented in the private `src/input.rs` module and re-exported
   through their existing public paths.
@@ -302,8 +319,6 @@ before resetting for a new batch. Node's `resetDedup()` rejects while scans are 
 - Pull-request CI checks Clippy and API documentation with warnings denied using Rust 1.99,
   the workspace minimum and pinned build compiler. It checks the scanning-only
   feature configuration independently of workspace feature unification.
-- The main CLI scan path is implemented primarily in the application modules under `src/`, not in `kingfisher-scanner`.
-- `kingfisher-scanner` is still important: it provides the embeddable scanner API plus shared validation and primitive functionality reused by the application.
 - The shared validation layer in `crates/kingfisher-scanner/src/validation/` contains the embeddable
   `ValidationEngine`, Betterleaks expression runtime, gRPC transport, typed validator families,
   and `Raw` exception-path validators. The engine dispatches and classifies validation for all
@@ -313,7 +328,10 @@ before resetting for a new batch. Node's `resetDedup()` rejects while scans are 
   [library integration guide](LIBRARY.md#use-the-validation-builder).
 - Direct `validate`, `revoke`, and standalone `blast-radius` are sibling command paths. They are not downstream stages of `FindingsStore`.
 - Reporting is downstream from the datastore, which lets Kingfisher emit multiple output formats and drive the local viewer from the same finding set.
-- Every rule uses Vectorscan's high-throughput SIMD-accelerated database for candidate detection. The exact Rust regex then confirms captures before imported-rule filters, Base64 handling, and parser-based context verification improve accuracy and reduce false positives. No rule performs an unconditional whole-blob regex scan.
+- Vectorscan selects content candidates in raw and decoded input. Rust regexes
+  confirm captures before filters and eligible parser checks run. The built-in
+  catalog excludes filename-only rules. Explicit custom path-only rules match
+  the logical source path separately.
 - Betterleaks' top-level source prefilter is compiled once into a separate Vectorscan database and
   evaluated per source path before content matching. Keyword hints are not imported because
   Vectorscan already supplies content-candidate selection. Only the global finding filter and

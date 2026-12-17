@@ -32,10 +32,10 @@ enumeration affect coverage. [Benchmark commands and methodology](https://github
 | mongodb | 17.45 | 223.09 | 161.34 |
 | linux | 86.92 | 626.05 | 588.86 |
 | typescript | 20.07 | 145.31 | 177.60 |
-| **Sum of medians** | **246** | 2,042 | 1,798 |
+| **Sum of medians** | **246.62** | 2,042.32 | 1,798.76 |
 
-Kingfisher had the lowest median on **all nine repositories**. Across the summed
-per-repository medians, it used **86% less time than Gitleaks** and **88% less time
+Totals use unrounded medians. Kingfisher had the lowest median on **all nine
+repositories**. Across the summed per-repository medians, it used **86% less time than Gitleaks** and **88% less time
 than TruffleHog OSS**. These figures measure detection-only runtime for this workload.
 
 A replacement trial after disk space was restored supplies the fifth usable
@@ -69,12 +69,14 @@ detector; the key is a public read-only search key used by the GraphQL Ruby docs
 
 ### Network Requests Comparison
 
-On November 20, 2026, Kingfisher 2.20 and TruffleHog 3.100.0 each scanned
-each repository once with validation enabled and update checks disabled.
+In a separate November 20, 2026 run, Kingfisher 2.20.0 and TruffleHog 3.100.0
+each scanned every repository once with validation enabled and update checks
+disabled. The proxy **blocked outbound requests** with HTTP 403. The counts
+below are HTTPS CONNECT attempts, including retries. No requests reached
+providers through the proxy. This run cannot measure successful validations
+or predict request counts with normal connectivity.
 
-Counts include retries that reached the proxy.
-
-| Repository | Kingfisher Network Requests | TruffleHog Network Requests |
+| Repository | Kingfisher attempts | TruffleHog attempts |
 |---|---:|---:|
 | croc | 0 | 241 |
 | rails | 0 | 18 |
@@ -87,12 +89,11 @@ Counts include retries that reached the proxy.
 | typescript | 0 | 13 |
 | **Total** | **1** | **17,847** |
 
-The proxy recorded 16,369 HTTP requests and HTTPS CONNECT tunnels for TruffleHog and 22 for Kingfisher in that run.
-
 ## Benchmark Environment
 
 Apple M4 Max, macOS 27.2 (arm64), 16 logical CPUs, 48 GiB RAM.
 
+## Capabilities
 
 All three tools detect secrets. Kingfisher also includes separate, explicit
 credential revocation for supported providers.

@@ -211,6 +211,9 @@ pub(crate) fn build_config_yaml(
     if user_set(sub_matches, "no_ignore_if_contains") {
         filters.no_ignore_if_contains = Some(scan_args.no_ignore_if_contains);
     }
+    if user_set(sub_matches, "no_safe_list") {
+        filters.no_safe_list = Some(scan_args.no_safe_list);
+    }
     if !scan_args.extra_ignore_comments.is_empty() {
         filters.extra_ignore_comments = scan_args.extra_ignore_comments.clone();
     }

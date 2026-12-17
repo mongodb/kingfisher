@@ -81,6 +81,26 @@ struct RawMatch {
     end_idx: u64,
 }
 
+/// Checks shared by all endpoints for a rule in one raw blob, including overlapping chunks.
+struct RuleSourceChecks {
+    path_matches: bool,
+    keyword_match: Option<bool>,
+}
+
+/// Scan-local settings shared by raw and decoded matches.
+#[derive(Clone)]
+struct MatchFilters {
+    inline_ignores: InlineIgnoreConfig,
+    respect_ignore_if_contains: bool,
+    use_builtin_safe_list: bool,
+}
+
+impl MatchFilters {
+    fn new(inline_ignores: InlineIgnoreConfig, respect_ignore_if_contains: bool) -> Self {
+        Self { inline_ignores, respect_ignore_if_contains, use_builtin_safe_list: true }
+    }
+}
+
 // -------------------------------------------------------------------------------------------------
 // BlobMatch
 // -------------------------------------------------------------------------------------------------
@@ -152,11 +172,8 @@ pub struct Matcher<'a> {
     /// Rule profiler for measuring performance of individual rules
     profiler: Option<Arc<ConcurrentRuleProfiler>>,
 
-    /// Configuration that controls inline ignore directives
-    inline_ignore_config: InlineIgnoreConfig,
+    filters: MatchFilters,
 
-    /// Whether matches should honour `ignore_if_contains` requirements.
-    respect_ignore_if_contains: bool,
     /// Metadata acquisition is driven by the loaded expressions, computed once per worker.
     source_attribute_keys: std::collections::BTreeSet<String>,
     /// True when loaded expressions reference at most the implicit `path` attribute,
@@ -198,6 +215,11 @@ impl<'a> Matcher<'a> {
         self
     }
 
+    pub(crate) fn with_builtin_safe_list(mut self, enabled: bool) -> Self {
+        self.filters.use_builtin_safe_list = enabled;
+        self
+    }
+
     /// Create a new `Matcher` from the given `RulesDatabase`.
     ///
     /// If `global_stats` is provided, it will be updated with the local stats
@@ -219,6 +241,11 @@ impl<'a> Matcher<'a> {
         });
         let source_attribute_keys = rules_db.source_attribute_keys();
         let path_only_source_attributes = source_attribute_keys.iter().all(|key| key == "path");
+        let inline_ignores = if disable_inline_ignores {
+            InlineIgnoreConfig::disabled()
+        } else {
+            InlineIgnoreConfig::new(extra_ignore_directives)
+        };
         Ok(Matcher {
             resources: crate::limits::ResourceLimits::default(),
             scanner_pool,
@@ -228,12 +255,7 @@ impl<'a> Matcher<'a> {
             seen_blobs,
             raw_matches_scratch: Vec::new(),
             profiler,
-            inline_ignore_config: if disable_inline_ignores {
-                InlineIgnoreConfig::disabled()
-            } else {
-                InlineIgnoreConfig::new(extra_ignore_directives)
-            },
-            respect_ignore_if_contains,
+            filters: MatchFilters::new(inline_ignores, respect_ignore_if_contains),
             source_attribute_keys,
             path_only_source_attributes,
         })
@@ -301,13 +323,10 @@ impl<'a> Matcher<'a> {
     fn scan_and_process_raw_matches<'b>(
         &mut self,
         blob: &'b Blob,
-        origin: &OriginSet,
         filename: &str,
         source_attributes: Option<&std::collections::BTreeMap<String, String>>,
         redact: bool,
         matches: &mut Vec<BlobMatch<'b>>,
-        previous_matches: &mut FxHashMap<usize, MatchSpans>,
-        seen_matches: &mut FxHashSet<u64>,
         match_rule_indices: &mut Vec<usize>,
         betterleaks_path_prefiltered: bool,
         inline_ignore_index: &std::sync::OnceLock<InlineIgnoreIndex>,
@@ -319,6 +338,10 @@ impl<'a> Matcher<'a> {
         if input.is_empty() {
             return Ok(());
         }
+        // Deduplicate across overlapping segments, then release the indexes
+        // before decoding Base64 or verifying markup.
+        let mut previous_matches = FxHashMap::default();
+        let mut seen_matches = FxHashSet::default();
         let segmented = input.len() > MAX_CHUNK_SIZE;
         if !segmented {
             self.raw_matches_scratch.clear();
@@ -327,25 +350,24 @@ impl<'a> Matcher<'a> {
                 return Ok(());
             }
             let mut seen_raw_match_ends: FxHashSet<(usize, usize)> = FxHashSet::default();
-            let mut seen_prefilter_rules: FxHashSet<usize> = FxHashSet::default();
+            let mut source_checks = FxHashMap::default();
             let mut previous_full_matches: FxHashMap<usize, MatchSpans> = FxHashMap::default();
             let mut filter_line_cache =
                 kingfisher_rules::betterleaks_filter::BetterleaksFilterLineCache::default();
             let mut candidate_indexes = FxHashMap::default();
             self.process_raw_matches(
                 blob,
-                origin,
                 filename,
                 source_attributes,
                 redact,
                 matches,
-                previous_matches,
-                seen_matches,
+                &mut previous_matches,
+                &mut seen_matches,
                 match_rule_indices,
                 betterleaks_path_prefiltered,
                 inline_ignore_index,
                 &mut seen_raw_match_ends,
-                &mut seen_prefilter_rules,
+                &mut source_checks,
                 &mut previous_full_matches,
                 &mut candidate_indexes,
                 0..input.len(),
@@ -355,7 +377,7 @@ impl<'a> Matcher<'a> {
         }
 
         let mut seen_raw_match_ends: FxHashSet<(usize, usize)> = FxHashSet::default();
-        let mut seen_prefilter_rules: FxHashSet<usize> = FxHashSet::default();
+        let mut source_checks = FxHashMap::default();
         let mut previous_full_matches: FxHashMap<usize, MatchSpans> = FxHashMap::default();
         let mut filter_line_cache =
             kingfisher_rules::betterleaks_filter::BetterleaksFilterLineCache::default();
@@ -374,18 +396,17 @@ impl<'a> Matcher<'a> {
             let mut candidate_indexes = FxHashMap::default();
             self.process_raw_matches(
                 blob,
-                origin,
                 filename,
                 source_attributes,
                 redact,
                 matches,
-                previous_matches,
-                seen_matches,
+                &mut previous_matches,
+                &mut seen_matches,
                 match_rule_indices,
                 betterleaks_path_prefiltered,
                 inline_ignore_index,
                 &mut seen_raw_match_ends,
-                &mut seen_prefilter_rules,
+                &mut source_checks,
                 &mut previous_full_matches,
                 &mut candidate_indexes,
                 index_range,
@@ -400,7 +421,6 @@ impl<'a> Matcher<'a> {
     fn process_raw_matches<'b>(
         &self,
         blob: &'b Blob,
-        origin: &OriginSet,
         filename: &str,
         source_attributes: Option<&std::collections::BTreeMap<String, String>>,
         redact: bool,
@@ -411,7 +431,7 @@ impl<'a> Matcher<'a> {
         betterleaks_path_prefiltered: bool,
         inline_ignore_index: &std::sync::OnceLock<InlineIgnoreIndex>,
         seen_raw_match_ends: &mut FxHashSet<(usize, usize)>,
-        seen_prefilter_rules: &mut FxHashSet<usize>,
+        source_checks: &mut FxHashMap<usize, RuleSourceChecks>,
         previous_full_matches: &mut FxHashMap<usize, MatchSpans>,
         candidate_indexes: &mut FxHashMap<
             usize,
@@ -423,22 +443,16 @@ impl<'a> Matcher<'a> {
         'a: 'b,
     {
         let rules_db = self.rules_db;
-        // A source path does not change between candidate hits in this segment.
-        // In particular, rejected rules must not recheck it for every endpoint.
-        let mut matching_paths = FxHashMap::default();
         for &RawMatch { rule_id, end_idx } in self.raw_matches_scratch.iter().rev() {
             let rule_id_usize: usize = rule_id as usize;
             if betterleaks_path_prefiltered && rules_db.is_betterleaks_rule(rule_id_usize) {
                 continue;
             }
-            let rule = Arc::clone(&rules_db.rules()[rule_id_usize]);
+            let rule = &rules_db.rules()[rule_id_usize];
             let re = &rules_db.anchored_regexes()[rule_id_usize];
             let end_idx_usize = end_idx as usize;
             let bounded_confirmation = !rules_db.uses_vectorscan_prefilter(rule_id_usize);
             let (mut scan_start, scan_end) = if !bounded_confirmation {
-                if !seen_prefilter_rules.insert(rule_id_usize) {
-                    continue;
-                }
                 // Vectorscan PREFILTER guarantees candidate coverage but not exact end offsets.
                 // Confirm the rule once against the complete blob after its first candidate.
                 (0, blob.len())
@@ -454,8 +468,15 @@ impl<'a> Matcher<'a> {
                 }
                 (end_idx_usize.saturating_sub(RAW_MATCH_LOOKBACK), end_idx_usize)
             };
-            if !*matching_paths.entry(rule_id_usize).or_insert_with(|| rule.matches_path(filename))
-            {
+            let checks = match source_checks.entry(rule_id_usize) {
+                // Prefilter rules replay the complete blob on the first hit only.
+                std::collections::hash_map::Entry::Occupied(_) if !bounded_confirmation => continue,
+                entry => entry.or_insert_with(|| RuleSourceChecks {
+                    path_matches: rule.matches_path(filename),
+                    keyword_match: None,
+                }),
+            };
+            if !checks.path_matches {
                 continue;
             }
             let before_len = matches.len();
@@ -480,7 +501,7 @@ impl<'a> Matcher<'a> {
                 let confirmed = filter_match(
                     rules_db,
                     blob,
-                    Arc::clone(&rule),
+                    rule,
                     re,
                     scan_start,
                     scan_end,
@@ -490,15 +511,14 @@ impl<'a> Matcher<'a> {
                     previous_matches,
                     rule_id_usize,
                     seen_matches,
-                    origin,
+                    &mut checks.keyword_match,
                     None,
                     false,
                     redact,
                     filename,
                     source_attributes,
                     self.profiler.as_ref(),
-                    self.respect_ignore_if_contains,
-                    &self.inline_ignore_config,
+                    &self.filters,
                     inline_ignore_index,
                     bounded_confirmation,
                     candidate_index,
@@ -631,8 +651,6 @@ impl<'a> Matcher<'a> {
         self.local_stats.blobs_scanned += 1;
         self.local_stats.bytes_scanned += blob.bytes().len() as u64;
         crate::scan_progress::scanned(blob.bytes().len() as u64);
-        let mut seen_matches = FxHashSet::default();
-        let mut previous_matches: FxHashMap<usize, MatchSpans> = FxHashMap::default();
         let mut match_rule_indices: Vec<usize> = Vec::new();
 
         let mut matches = Vec::new();
@@ -673,13 +691,10 @@ impl<'a> Matcher<'a> {
         if matches!(native_scan, NativeScan::Required) {
             self.scan_and_process_raw_matches(
                 blob,
-                origin,
                 &filename,
                 source_attributes.as_ref(),
                 redact,
                 &mut matches,
-                &mut previous_matches,
-                &mut seen_matches,
                 &mut match_rule_indices,
                 betterleaks_path_prefiltered,
                 &inline_ignore_index,
@@ -688,7 +703,7 @@ impl<'a> Matcher<'a> {
 
         // Collect decoded buffers only after raw confirmation and filtering finish.
         // The raw stage's local caches have been dropped when that call returns.
-        let mut b64_items = if no_base64 || self.resources.exceeds(blob.len(), BASE64_SCAN_LIMIT) {
+        let b64_items = if no_base64 || self.resources.exceeds(blob.len(), BASE64_SCAN_LIMIT) {
             Vec::new()
         } else {
             get_b64_strings(blob.bytes())
@@ -702,7 +717,7 @@ impl<'a> Matcher<'a> {
             // If the blob contains standalone Base64 blobs, decode and scan them as well
             const MAX_B64_DEPTH: usize = 2; // decode at most two levels deep
             let mut b64_stack: Vec<(DecodedData, usize)> =
-                b64_items.drain(..).map(|d| (d, 0)).collect();
+                b64_items.into_iter().map(|d| (d, 0)).collect();
             while let Some((item, depth)) = b64_stack.pop() {
                 // Synthetic decoded offsets are local to this buffer, including
                 // siblings that share one outer encoded source span.
@@ -726,6 +741,9 @@ impl<'a> Matcher<'a> {
                         continue;
                     }
                     let rule = &rules_db.rules()[rule_id_usize];
+                    if !rule.matches_path(&filename) {
+                        continue;
+                    }
                     let re = &rules_db.anchored_regexes()[rule_id_usize];
                     let before_len = matches.len();
                     // Association offsets use decoded positions relative to the
@@ -735,7 +753,7 @@ impl<'a> Matcher<'a> {
                     filter_match(
                         rules_db,
                         blob,
-                        rule.clone(),
+                        rule,
                         re,
                         item.pos_start,
                         item.pos_end,
@@ -744,15 +762,15 @@ impl<'a> Matcher<'a> {
                         &mut previous_matches,
                         rule_id_usize,
                         &mut seen_matches,
-                        origin,
+                        // Decoded siblings have independent keyword contexts.
+                        &mut None,
                         Some(item.decoded.as_slice()),
                         true,
                         redact,
                         &filename,
                         source_attributes.as_ref(),
                         self.profiler.as_ref(),
-                        self.respect_ignore_if_contains,
-                        &self.inline_ignore_config,
+                        &self.filters,
                         &inline_ignore_index,
                         false,
                         None,
@@ -783,9 +801,11 @@ impl<'a> Matcher<'a> {
             &mut matches,
             &match_rule_indices,
         );
+        drop(match_rule_indices);
         associate_betterleaks_components(blob.bytes(), &mut matches, self.resources);
         suppress_credential_uri_fallbacks(&mut matches);
-        if matches.iter().any(|finding| finding.rule.syntax().specificity != 0) {
+        if matches.len() > 1 && matches.iter().any(|finding| finding.rule.syntax().specificity != 0)
+        {
             let lines = kingfisher_scanner::__cli_internals::LineIndex::new(blob.bytes());
             // Most specificity comparisons, including the generic fallback, have no component
             // window. Do not retain a whole-blob line table unless a dependency actually needs it.
@@ -867,6 +887,17 @@ impl<'a> Matcher<'a> {
 }
 
 fn suppress_credential_uri_fallbacks(matches: &mut Vec<BlobMatch<'_>>) {
+    // Avoid materializing the shared overlap check's spans and secrets for unrelated rules.
+    if matches.len() < 2
+        || !matches.iter().any(|finding| {
+            matches!(
+                finding.rule.syntax().validation,
+                Some(crate::rules::Validation::CredentialUri)
+            )
+        })
+    {
+        return;
+    }
     let keep = kingfisher_scanner::__cli_internals::credential_uri_keep(
         matches.iter().map(|finding| {
             let secret = if finding.is_base64 {
@@ -892,6 +923,14 @@ fn suppress_credential_uri_fallbacks(matches: &mut Vec<BlobMatch<'_>>) {
 }
 
 fn deduplicate_imported_catalog_matches(matches: &mut Vec<BlobMatch<'_>>) {
+    // Only visible, cross-catalog pairs can compete. Most blobs have no Veles hits,
+    // so skip building an index and rank queues for every Betterleaks span.
+    let has_catalog = |prefix: &str| {
+        matches.iter().any(|entry| entry.rule.visible() && entry.rule.id().starts_with(prefix))
+    };
+    if matches.len() < 2 || !has_catalog("veles.") || !has_catalog("betterleaks.") {
+        return;
+    }
     let keep = kingfisher_scanner::__cli_internals::catalog_keep(
         matches.iter().map(|finding| (finding.rule.as_ref(), finding.matching_input_offset_span)),
         &kingfisher_scanner::ScanControl::default(),
@@ -1273,38 +1312,23 @@ fn maybe_apply_markup_context_gate<'a, 'hint>(
         _ => return,
     };
 
-    let candidate_indices: Vec<usize> = matches
-        .iter()
-        .enumerate()
-        .filter(|(idx, m)| {
-            // Markup parsers normalize invalid UTF-8 and cannot verify these bytes.
-            if m.is_base64 || std::str::from_utf8(m.matching_input).is_err() {
-                return false;
-            }
-            match match_rule_indices.get(*idx) {
-                Some(rule_idx) => !rules_db.is_rule_self_identifying(*rule_idx),
-                None => false,
-            }
-        })
-        .map(|(idx, _)| idx)
-        .collect();
-
-    if candidate_indices.is_empty() {
+    // Each (rule, value) needs a single confirmation, regardless of how often it
+    // occurs. Borrow the input bytes instead of allocating a list of occurrence
+    // indices for every distinct value.
+    let mut remaining: FxHashMap<usize, FxHashSet<&[u8]>> = FxHashMap::default();
+    for (item, &rule_idx) in matches.iter().zip(match_rule_indices) {
+        // Markup parsers normalize invalid UTF-8 and cannot verify these bytes.
+        if !item.is_base64
+            && !rules_db.is_rule_self_identifying(rule_idx)
+            && std::str::from_utf8(item.matching_input).is_ok()
+        {
+            remaining.entry(rule_idx).or_default().insert(item.matching_input);
+        }
+    }
+    if remaining.is_empty() {
         return;
     }
 
-    // Confirm a rule once per parser candidate, sharing the result across equal
-    // secrets and their occurrences. Per-finding regex searches are quadratic
-    // when one HTML/CSS value contains many distinct findings.
-    let mut remaining: FxHashMap<usize, FxHashMap<&[u8], Vec<usize>>> = FxHashMap::default();
-    for idx in candidate_indices {
-        remaining
-            .entry(match_rule_indices[idx])
-            .or_default()
-            .entry(matches[idx].matching_input)
-            .or_default()
-            .push(idx);
-    }
     let verification = parser::stream_context_candidates(blob.bytes(), &language, |text| {
         remaining.retain(|rule_idx, secrets| {
             let Some(rule) = rules_db.get_rule(*rule_idx) else {
@@ -1333,17 +1357,18 @@ fn maybe_apply_markup_context_gate<'a, 'hint>(
         return;
     }
 
-    let mut keep = vec![true; matches.len()];
-    for idx in remaining.into_values().flat_map(|secrets| secrets.into_values().flatten()) {
-        keep[idx] = false;
+    let mut rules = match_rule_indices.iter();
+    matches.retain(|item| {
+        // Advance even for decoded matches, which can share a value with an
+        // unconfirmed raw match but must always bypass markup verification.
+        let unconfirmed = rules.next().and_then(|index| remaining.get(index));
+        item.is_base64 || !unconfirmed.is_some_and(|values| values.contains(item.matching_input))
+    });
+    // A large comment block can leave just a few findings. Avoid carrying
+    // the entire candidate allocation through the rest of the scan.
+    if matches.capacity() >= 1024 && matches.len() < matches.capacity() / 4 {
+        matches.shrink_to_fit();
     }
-    let mut filtered = Vec::with_capacity(matches.len());
-    for (idx, item) in std::mem::take(matches).into_iter().enumerate() {
-        if keep[idx] {
-            filtered.push(item);
-        }
-    }
-    *matches = filtered;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1545,6 +1570,33 @@ mod test {
             vectorscan_compatible: true,
             fallbacks: Vec::new(),
         })
+    }
+
+    #[test]
+    fn only_visible_cross_catalog_matches_compete_at_a_shared_span() -> Result<()> {
+        let rule = |id, visible| {
+            compatibility_rule(id, r"(demo_[a-z0-9]{16})", Confidence::High, None, vec![], visible)
+        };
+        let ids = |rules| -> Result<Vec<String>> {
+            let mut ids: Vec<_> = scan_test_rules(rules, b"demo_abcd1234efgh5678")?
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect();
+            ids.sort_unstable();
+            Ok(ids)
+        };
+        let first = rule("betterleaks.first", true);
+        let second = rule("betterleaks.second", true);
+        let hidden = rule("veles.hidden", false);
+        let mut other = rule("veles.other", true);
+        assert_eq!(
+            ids(vec![first.clone(), second, hidden])?,
+            ["betterleaks.first", "betterleaks.second", "veles.hidden"]
+        );
+        assert_eq!(ids(vec![first.clone(), other.clone()])?, ["betterleaks.first"]);
+        other.syntax.validation = Some(Validation::Assumed);
+        assert_eq!(ids(vec![first, other])?, ["veles.other"]);
+        Ok(())
     }
 
     #[test]
@@ -3002,7 +3054,6 @@ yaml_Q7mZ2pL9xR4vN8kT\nveles_Q7mZ2pL9xR4vN8kT"
         let mut previous_full_matches = FxHashMap::default();
         matcher.process_raw_matches(
             &blob,
-            &origin,
             "prefilter-chunks.txt",
             None,
             false,
@@ -3013,7 +3064,7 @@ yaml_Q7mZ2pL9xR4vN8kT\nveles_Q7mZ2pL9xR4vN8kT"
             false,
             &std::sync::OnceLock::new(),
             &mut FxHashSet::default(),
-            &mut FxHashSet::default(),
+            &mut FxHashMap::default(),
             &mut previous_full_matches,
             &mut FxHashMap::default(),
             0..blob.len(),
@@ -3920,6 +3971,8 @@ line2
 
     #[test]
     fn markup_gate_handles_dense_distinct_values_and_duplicate_occurrences() -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
         let rule = compatibility_rule(
             "acme.context",
             r"(?:password|secret)=(demo_[a-z0-9]{16})",
@@ -3934,6 +3987,7 @@ line2
         let values = secrets.iter().map(|secret| format!("password={secret}")).collect::<Vec<_>>();
         let values = format!("{} password={}", values.join(" "), secrets[0]);
         let excluded = "demo_q8r2m6v4c9x7z3k5";
+        let encoded = STANDARD.encode(format!("password={excluded}"));
 
         for (language, body) in [
             ("html", format!(r#"<input data-config="{values}"><!-- password={excluded} -->"#)),
@@ -3944,15 +3998,16 @@ line2
                 Arc::new(ScannerPool::new(Arc::new(rules_db.vectorscan_db().clone())));
             let mut matcher =
                 Matcher::new(&rules_db, scanner_pool, &seen, None, false, None, &[], false, true)?;
-            let blob = Blob::from_bytes(body.into_bytes());
+            // A decoded copy of the rejected comment value must survive independently.
+            let blob = Blob::from_bytes(format!("{body}\n{encoded}\n").into_bytes());
             let origin =
                 OriginSet::from(Origin::from_file(PathBuf::from(format!("dense.{language}"))));
             let ScanResult::New(found) =
-                matcher.scan_blob(&blob, &origin, Some(language.into()), false, true, true)?
+                matcher.scan_blob(&blob, &origin, Some(language.into()), false, true, false)?
             else {
                 panic!("deduplication is disabled");
             };
-            assert_eq!(found.len(), secrets.len() + 1, "{language}");
+            assert_eq!(found.len(), secrets.len() + 2, "{language}");
             assert_eq!(
                 found
                     .iter()
@@ -3961,7 +4016,11 @@ line2
                 2,
                 "{language}"
             );
-            assert!(!found.iter().any(|finding| finding.matching_input == excluded.as_bytes()));
+            let mut copies = found.iter().filter(|item| {
+                item.captures.captures.first().is_some_and(|token| token.raw_value() == excluded)
+            });
+            assert!(copies.next().is_some_and(|item| item.is_base64), "{language}");
+            assert!(copies.next().is_none(), "{language}");
         }
         Ok(())
     }

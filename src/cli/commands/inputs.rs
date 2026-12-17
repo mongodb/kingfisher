@@ -28,6 +28,11 @@ const DEFAULT_POSTMAN_API_URL: &str = "https://api.getpostman.com/";
 // Inputs
 // -----------------------------------------------------------------------------
 #[derive(Args, Debug, Clone)]
+#[command(group(
+    clap::ArgGroup::new("jira_selection")
+        .args(["jql", "jira_walk_projects"])
+        .multiple(true)
+))]
 pub struct InputSpecifierArgs {
     /// Scan a file, directory, local Git repository, or HTTP(S)/SSH repository URL
     #[arg(num_args = 0.., value_hint = ValueHint::AnyPath)]
@@ -282,7 +287,7 @@ pub struct InputSpecifierArgs {
     pub azure_repo_type: AzureRepoType,
 
     /// Jira base URL (e.g. <https://jira.example.com>)
-    #[arg(long, value_hint = ValueHint::Url, requires = "jql", hide = true)]
+    #[arg(long, value_hint = ValueHint::Url, requires = "jira_selection", hide = true)]
     pub jira_url: Option<Url>,
 
     /// JQL query to select Jira issues
@@ -297,6 +302,22 @@ pub struct InputSpecifierArgs {
     #[arg(long = "jira-include-changelog", requires = "jira_url", hide = true)]
     pub jira_include_changelog: bool,
 
+    /// Download Jira issue attachments and include their content in the scan
+    #[arg(long = "jira-include-attachments", requires = "jira_url", hide = true)]
+    pub jira_include_attachments: bool,
+
+    /// Export Jira project properties (app configuration) and include them in the scan
+    #[arg(long = "jira-include-project-properties", requires = "jira_url", hide = true)]
+    pub jira_include_project_properties: bool,
+
+    /// Read the issues of this project key by key instead of searching (archived projects)
+    #[arg(long = "jira-walk-project", requires = "jira_url", hide = true)]
+    pub jira_walk_projects: Vec<String>,
+
+    /// Last issue number to read for --jira-walk-project
+    #[arg(long = "jira-max-issue-number", requires = "jira_walk_projects", hide = true)]
+    pub jira_max_issue_number: Option<u64>,
+
     /// Confluence base URL (e.g. <https://confluence.example.com>)
     #[arg(long, value_hint = ValueHint::Url, requires = "cql", hide = true)]
     pub confluence_url: Option<Url>,
@@ -304,6 +325,10 @@ pub struct InputSpecifierArgs {
     /// CQL query to select Confluence pages
     #[arg(long, requires = "confluence_url", hide = true)]
     pub cql: Option<String>,
+
+    /// Extra Confluence content to fetch for each page; set by `scan confluence`.
+    #[arg(skip)]
+    pub confluence_options: crate::confluence::ConfluenceFetchOptions,
 
     /// Slack search query to apply to messages and files
     #[arg(long, hide = true)]
@@ -647,7 +672,7 @@ impl InputSpecifierArgs {
             );
         }
 
-        if self.jira_url.is_some() || self.jql.is_some() {
+        if self.jira_url.is_some() || self.jql.is_some() || !self.jira_walk_projects.is_empty() {
             warn_deprecated_provider(
                 "Jira",
                 "Use `kingfisher scan jira …` instead of the legacy `--jira-*` flags.",

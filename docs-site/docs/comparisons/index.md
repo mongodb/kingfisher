@@ -5,11 +5,7 @@ description: "Compare Kingfisher, Gitleaks, and TruffleHog OSS on scan speed, de
 
 # Choose a secret scanner
 
-**TLDR**
-
-**Choose Kingfisher for faster scans and built-in credential response.**
-
-Kingfisher used **86% less scan time than Gitleaks** and **88% less than
+Kingfisher 2.20.0 used **86% less scan time than Gitleaks** and **88% less than
 TruffleHog OSS** in the [nine-repository detection benchmark](../reference/comparison.md#runtime-comparison-seconds).
 
 | Built-in capability | Kingfisher | Gitleaks | TruffleHog OSS |
@@ -40,7 +36,7 @@ performs. [Per-repository timings and test setup](../reference/comparison.md#run
 Yes. The CLI validates detected credentials by default when the selected rule supports
 it. Validation makes requests to provider services. Use `--no-validate` for detection
 without those checks. An unavailable or inconclusive check is not proof that a credential
-is inactive. See [validation outcomes](../usage/basic-scanning.md#display-only-secrets-confirmed-active-by-third-party-apis).
+is inactive. See [validation outcomes](../usage/basic-scanning.md#finding-validation-statuses).
 
 For a first scan of local files without live credential checks, run the
 following after [installing Kingfisher](../getting-started/installation.md).

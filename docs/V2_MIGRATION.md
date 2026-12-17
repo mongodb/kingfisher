@@ -1,53 +1,39 @@
 # Moving to Kingfisher v2.0.x
 
-Kingfisher v2.0.x makes Betterleaks the primary source of its candidate detector catalog, with
-selected Veles detectors filling gaps. We chose Betterleaks because its rule format is well
-designed and gives the broader secret-scanning community a strong path toward one shared,
-interoperable format. Kingfisher-specific validation, filtering, access-map, and revocation
-capabilities remain operational behavior layered onto those upstream candidates.
+Version 2 moved most built-in detectors from Kingfisher’s 1.x catalog to
+[Betterleaks](https://github.com/betterleaks/betterleaks) and selected Veles detectors.
+Review saved selectors and compare coverage before switching a CI job to v2.
 
 ## What changes
 
-- Candidate detectors are fetched from Betterleaks and selected Veles source files and parsed
-  during the Kingfisher build. They are no longer maintained as a second, vendored Kingfisher
-  catalog.
-- Built-in rule IDs use the `betterleaks.` and `veles.` namespaces. Update scripts and rule selectors that refer to former built-in `kingfisher.*` IDs; see [Migrating rule selectors](#migrating-rule-selectors) for the compatibility shim.
-- Both the Kingfisher rule format (`.yml`/`.yaml`) and Betterleaks TOML (`.toml`) are fully supported for custom rules loaded with `--rules-path`. Use Betterleaks TOML for new generally useful built-in detectors.
-- Betterleaks rules continue to participate in Kingfisher validation, blast-radius/access-map analysis, and supported credential revocation through Kingfisher's capability mappings.
+- Current builds embed a prepared rule bundle. Ordinary builds and scans need no
+  rule downloads. Maintainers refresh the bundle from pinned upstream sources.
+- Look for built-in IDs under `betterleaks.` and `veles.`. A few first-party
+  exceptions still use `kingfisher.`.
+- Keep loading custom Kingfisher YAML and Betterleaks TOML with `--rules-path`.
+  Custom TOML IDs receive a `custom.` prefix. Existing rule files need no edits.
 
 ## Migrating rule selectors
 
-Built-in rule IDs changed namespace. `--rule`, `--exclude-rule`, and `rules.disabled` entries that
-reference 1.x `kingfisher.*` IDs still resolve: Kingfisher maps the 1.x rule *family* to its 2.x
-replacements and logs a deprecation warning naming the selector to migrate to.
+Check the selected rules without scanning files or contacting providers.
 
-```console
-$ kingfisher scan ./repo --rule kingfisher.aws.1
-WARN Rule selector `kingfisher.aws.1` is a Kingfisher 1.x ID. Kingfisher 2.0 renamed the
-     built-in catalog; resolving it as `betterleaks.aws` for now. Update your configuration -
-     this fallback will be removed in a future release.
+```bash
+kingfisher scan . --rule kingfisher.aws.1 --preview
+kingfisher scan . --rule betterleaks.aws --preview
+kingfisher rules list --rule betterleaks.aws --no-update-check
 ```
 
-Notes:
+For `--rule`, `--exclude-rule`, `rules.enabled` and `rules.disabled`, Kingfisher
+tries loaded IDs first. If no rule matches a known legacy selector, the CLI warns
+and resolves it to the replacement family. For example, `kingfisher.aws.1`
+selects the `betterleaks.aws` family. To select one detector, use its exact
+current ID, such as `betterleaks.aws-access-token`.
 
-- The alias resolves to the whole provider family, not the single 1.x rule. `kingfisher.aws.1`
-  selects every `betterleaks.aws-*` rule, because 1.x ordinals have no 2.x equivalent.
-- If you load the 1.x catalog yourself with `--rules-path`, exact `kingfisher.*` IDs match
-  directly and the alias fallback does not apply.
-- A `kingfisher.*` selector with no known replacement is still an error, so typos are not
-  silently ignored.
+Review the [alias table](../crates/kingfisher-rules/data/legacy-rule-aliases.yml)
+when migrating. A test checks that its targets resolve. Replacement families can
+differ from the original detector in coverage, validation and revocation support.
+If there is no known replacement, the scan fails unless you load the original
+rules with `--rules-path`.
 
-The mapping covers migrated families with known 2.x replacements and lives in
-[`crates/kingfisher-rules/data/legacy-rule-aliases.yml`](../crates/kingfisher-rules/data/legacy-rule-aliases.yml).
-It doubles as a coverage guard: every entry must resolve against the built-in catalog, so an
-upstream release that drops a replacement fails the build instead of quietly breaking that
-compatibility path. Families without a 2.x replacement still require the 1.x catalog through
-`--rules-path` if their original detector is needed.
-
-Run `kingfisher rules list` to see the current catalog.
-
-## Why this is a positive change
-
-This move lets MongoDB concentrate on improving the Kingfisher engine: fast scanning, repository and artifact coverage, validation workflows, reporting, blast-radius analysis, revocation, and integrations. Rule development can be abstracted into a community-maintained upstream catalog, so improvements can be shared across tools instead of being reimplemented in separate formats.
-
-If you want a new generally useful Kingfisher rule, please support this direction by creating or improving it in the [Betterleaks repository](https://github.com/betterleaks/betterleaks). Custom rules can use either the Kingfisher rule format (YAML) or Betterleaks TOML; see [Custom Rules](RULES.md).
+To add a shared built-in detector, contribute to Betterleaks. For a project-specific
+detector, see [Custom Rules](RULES.md).

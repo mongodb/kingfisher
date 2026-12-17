@@ -51,7 +51,7 @@ The fixture setup uses Git to create the example commits. From the
 demo. [Native SDK build requirements](../../reference/javascript-bindings.md#build-and-test-from-a-checkout)
 
 ```sh
-npm ci
+npm ci --ignore-scripts
 npm run build:debug
 node examples/kingfisher-workbench/scripts/checkout.mjs demo
 ```
@@ -78,83 +78,68 @@ opt-in, the original validated result in the running process, and browser
 confirmation for each action. Saved HTML reports remain read-only.
 [Workbench architecture and scan options](https://github.com/mongodb/kingfisher/tree/main/javascript/examples/kingfisher-workbench)
 
-## A pull request bot in under 30 lines
+## Scan pull requests offline
 
-Install the SDK in a project that runs one of the supported Node.js versions.
+Install the SDK in your project and commit the updated manifest and lockfile.
 
 ```sh
-npm install kingfisher-secret-scanner@latest
+npm install kingfisher-secret-scanner --ignore-scripts
 ```
 
-Save this as `pr-secret-bot.mjs`. It scans only the file versions the branch
-added or changed since a base ref. It checks whether each credential still
-works, then prints [GitHub Actions annotations](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#setting-an-error-message)
-that show up inline on the pull request diff.
+Save this as `pr-secret-bot.mjs`. It checks whole file versions added or
+changed between a base commit and `HEAD`. It prints a redacted JSON line
+for each visible finding and sets a nonzero exit status on findings.
+Errors also fail the job. Detection stays offline.
 
 ```javascript
-import { Scanner, Validator, gitInputs } from 'kingfisher-secret-scanner'
+import { Scanner, gitInputs } from 'kingfisher-secret-scanner'
 
 const base = process.argv[2] ?? 'origin/main'
 const scanner = await Scanner.create()
-const validator = new Validator({ timeoutMs: 5000, concurrency: 4 })
-let blocking = 0
-
 try {
-  // Only the blobs this branch adds or changes since `base`.
   const changes = gitInputs('.', { mode: 'diff', refs: ['HEAD'], sinceCommit: base })
   for await (const { input, findings } of scanner.scanInputs(changes)) {
-    const candidates = findings.filter(finding => finding.visible)
-    if (candidates.length === 0) continue
-
-    // Pass every finding so paired values resolve; check only the visible ones.
-    for (const { finding, outcome } of await validator.validate(findings, { candidates })) {
+    for (const finding of findings) {
+      if (!finding.visible) continue
       const { line, column } = finding.location
-      const level = outcome === 'verified_inactive' ? 'warning' : 'error'
-      console.log(`::${level} file=${input.path},line=${line},col=${column}::${finding.ruleId} (${outcome})`)
-      if (level === 'error') blocking += 1
+      console.log(JSON.stringify({ path: input.path, line, column, rule: finding.ruleId }))
+      process.exitCode = 1
     }
   }
 } finally {
-  await Promise.all([scanner.close(), validator.close()])
+  await scanner.close()
 }
-process.exitCode = blocking > 0 ? 1 : 0
 ```
 
-In GitHub Actions, set `fetch-depth: 0` so the job has the base branch for the
-diff.
+In GitHub Actions, fetch the base commit and pass its ID explicitly.
 
 ```yaml
 on: pull_request
+permissions:
+  contents: read
 jobs:
   secrets:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
+        with: { fetch-depth: 0, persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - run: npm install kingfisher-secret-scanner@latest
-      - run: node pr-secret-bot.mjs origin/${{ github.base_ref }}
+      - run: npm ci --ignore-scripts
+      - run: node pr-secret-bot.mjs "$BASE_SHA"
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
 ```
 
-The policy is yours to set. This one is strict. A key the provider confirms is
-dead gets a warning. Anything else blocks the merge, including a live key, an
-unreachable provider, or a rule with no live check. You could just as easily
-post a PR comment, open a ticket for `verified_active` findings only, or send
-them to Slack.
+The net diff can include unchanged lines in a changed file. To also catch
+a key added and then removed within the branch, use `mode: 'history'` with
+the same `sinceCommit`. For a pre-commit hook, use `mode: 'staged'` and omit
+`sinceCommit`.
 
-- **It scans changed files.** `mode: 'diff'` yields only the
-  files whose content at `HEAD` differs from `sinceCommit`, so the check stays
-  fast on large repositories. To also catch a key that was added and then
-  removed within the branch, switch to `mode: 'history'` with the same
-  `sinceCommit`. That scans every commit the branch adds. For a pre-commit
-  hook, use `'staged'`.
-- **Paired credentials resolve.** Some keys only work as a pair, such as an AWS
-  key ID and its secret. Passing the full `findings` batch lets the validator
-  find the other half. `candidates` limits which findings get a live check.
-- **Secrets stay out of the log.** The annotations carry only the rule ID and
-  position. When you need a structured report, `toJSON()` redacts the secret
-  and captures by default.
+For [separately authorized validation](../../reference/javascript-bindings.md#validate-and-revoke-explicitly),
+keep each input's original findings together. Invisible helpers can supply
+part of a credential. Use the `candidates` option to limit which findings
+receive checks. Avoid live checks on untrusted submissions.
 
 ## Find what's still in history
 
@@ -195,7 +180,7 @@ tarballs. See the [JavaScript and TypeScript SDK guide](../../reference/javascri
 
 ## Why it's fast enough for every push
 
-`Scanner.create()` compiles the built-in rules into a single
+`Scanner.create()` loads or compiles the selected rules (medium and high confidence by default) into a
 [Vectorscan](https://github.com/VectorCamp/vectorscan) database. Vectorscan
 uses SIMD instructions to match every rule in one pass over the bytes. It
 doesn't run a separate regex per rule. Only the candidates it finds go to Rust

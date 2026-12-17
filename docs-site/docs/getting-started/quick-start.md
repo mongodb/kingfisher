@@ -24,7 +24,8 @@ Install Kingfisher, scan a target, and inspect the results.
 === "Docker"
 
     ```bash
-    docker run --rm -v "$PWD":/src ghcr.io/mongodb/kingfisher:latest scan /src
+    docker run --rm -v "$PWD":/src:ro ghcr.io/mongodb/kingfisher:latest \
+      scan /src --git-history none --no-validate --no-update-check --redact --format toon
     ```
 
 === "Script (Linux/macOS)"
@@ -48,16 +49,24 @@ For all installation options, see the [Installation Guide](installation.md).
 
 ## 2. Scan a Directory
 
+Run this from your project directory. The Docker example above performs
+the same scan without installing a local binary.
+
 ```bash
-kingfisher scan /path/to/code
+kingfisher scan . --git-history none --no-validate --no-update-check --redact --format toon
 ```
 
-Kingfisher automatically detects whether the path is a Git repo or plain directory.
+This checks the working tree without sending credentials to providers or
+checking for updates. Omit `--git-history none` to include Git history.
+
+Kingfisher exits `0` for no visible findings, `200` for findings and `205`
+when a verified-active credential is present. See [exit codes](../usage/basic-scanning.md#exit-codes)
+for errors and incomplete scans.
 
 ## 3. View Results in Your Browser
 
 ```bash
-kingfisher scan /path/to/code --view-report
+kingfisher scan . --git-history none --no-validate --no-update-check --redact --view-report
 ```
 
 You can also open existing Kingfisher, Gitleaks, or TruffleHog JSON reports with `kingfisher view <report.json>`.
@@ -66,17 +75,19 @@ If you want a shareable upload-based version, the docs site also hosts the [repo
 
 ## 4. Show Only Live Secrets
 
-Filter to only secrets confirmed active by provider APIs:
+By default Kingfisher checks supported credentials against providers. Use
+these examples only with authorization for the target accounts. The following
+scan shows verified-active credentials.
 
 ```bash
-kingfisher scan /path/to/code --only-valid
+kingfisher scan . --only-valid --redact
 ```
 
 To include live credentials plus high-signal findings such as private keys that require manual
 review, use:
 
 ```bash
-kingfisher scan /path/to/code --validation-filter actionable
+kingfisher scan . --validation-filter actionable --redact
 ```
 
 ## 5. Map the Blast Radius (aka Access Map)
@@ -84,36 +95,39 @@ kingfisher scan /path/to/code --validation-filter actionable
 Inspect the identities, permissions, and resources visible to a supported credential:
 
 ```bash
-kingfisher scan /path/to/code --blast-radius --view-report
+kingfisher scan . --blast-radius --redact --view-report
 ```
 
 ## 6. Revoke a Compromised Secret
 
-Use a finding’s generated revoke command for supported credentials:
+Review the [provider’s revocation behavior](../features/revocation.md) and
+coordinate rotation with the workload owner. For a GitHub PAT, pass the value
+on standard input. Verify the result separately because GitHub can accept a
+report before revocation completes.
 
 ```bash
-kingfisher revoke --rule github-pat "ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+kingfisher revoke --rule github-pat -
 ```
-
-Kingfisher custom YAML rules may also define `revocation:`.
 
 ## 7. Scan a GitHub Organization
 
+Set `KF_GITHUB_TOKEN` for private repositories. Include forks with `--repo-type all`.
+
 ```bash
-KF_GITHUB_TOKEN="ghp_..." kingfisher scan github --organization my-org
+kingfisher scan github --organization my-org --repo-type all --redact
 ```
 
 ## 8. Output JSON for CI/CD
 
 ```bash
-kingfisher scan /path/to/code --format json --output findings.json
+kingfisher scan ./repo --redact --format json --output findings.json
 ```
 
 ## What's Next?
 
 - [Basic Scanning](../usage/basic-scanning.md) — full scanning guide with all options
 - [Platform Integrations](../usage/integrations.md) — GitHub, GitLab, S3, Docker, Slack, and more
-- [Rules Catalog](../rules/builtin-rules.md) — browse all 607 built-in rules (540 visible detectors, 67 helpers), including 346 with validation and 47 with direct revocation
+- [Rules Catalog](../rules/builtin-rules.md) — browse all 609 built-in rules (539 visible detectors, 70 helpers), including 355 with validation and 47 with direct revocation
 - [Custom Rules](../rules/overview.md) — load Kingfisher YAML or Betterleaks TOML and create custom detections
 - [Blast Radius](../features/blast-radius.md) — blast radius mapping for 43 providers
 - [Report Viewer & Triager](../features/report-viewer.md) — local and hosted viewer for Kingfisher, Gitleaks, and TruffleHog JSON reports

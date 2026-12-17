@@ -1213,27 +1213,34 @@ pub async fn fetch_jira_issues(
     let Some(jira_url) = args.input_specifier_args.jira_url.clone() else {
         return Ok(Vec::new());
     };
-    let Some(jql) = args.input_specifier_args.jql.as_deref() else {
+    let jql = args.input_specifier_args.jql.as_deref();
+    let walk_projects = args.input_specifier_args.jira_walk_projects.clone();
+    if jql.is_none() && walk_projects.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     let max_results = args.input_specifier_args.max_results;
-    let output_dir = {
-        let ds = datastore.lock().unwrap();
-        ds.clone_root()
-    };
-    let output_dir = output_dir.join("jira_issues");
-    let _paths = jira::download_issues_to_dir(
+    let output_dir = datastore.lock().unwrap().atlassian_root().join("jira_issues");
+    jira::download_issues_to_dir_with_options(
         &jira_url,
         jql,
         max_results,
         global_args.ignore_certs,
         &output_dir,
-        jira::DownloadIssueArtifactsOptions {
+        jira::JiraFetchOptions {
             include_comments: args.input_specifier_args.jira_include_comments,
             include_changelog: args.input_specifier_args.jira_include_changelog,
+            include_attachments: args.input_specifier_args.jira_include_attachments,
+            include_project_properties: args.input_specifier_args.jira_include_project_properties,
+            max_attachment_bytes: args.content_filtering_args.max_file_size_bytes(),
+            path_selection: args.content_filtering_args.path_selection.clone(),
+            walk_projects,
+            walk_max_number: args.input_specifier_args.jira_max_issue_number,
         },
     )
     .await?;
+    if let Some(site) = jira::browser_site_url(&jira_url, global_args.ignore_certs).await {
+        datastore.lock().unwrap().set_jira_site_url(site);
+    }
     Ok(vec![output_dir])
 }
 
@@ -1245,21 +1252,22 @@ pub async fn fetch_confluence_pages(
     let Some(confluence_url) = args.input_specifier_args.confluence_url.clone() else {
         return Ok(Vec::new());
     };
-    let Some(cql) = args.input_specifier_args.cql.as_deref() else {
+    let cql = args.input_specifier_args.cql.as_deref();
+    let mut options = args.input_specifier_args.confluence_options.clone();
+    options.max_attachment_bytes = args.content_filtering_args.max_file_size_bytes();
+    options.path_selection = args.content_filtering_args.path_selection.clone();
+    if cql.is_none() && options.statuses.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     let max_results = args.input_specifier_args.max_results;
-    let output_root = {
-        let ds = datastore.lock().unwrap();
-        ds.clone_root()
-    };
-    let output_dir = output_root.join("confluence_pages");
-    let paths = confluence::download_pages_to_dir(
+    let output_dir = datastore.lock().unwrap().atlassian_root().join("confluence_pages");
+    let paths = confluence::download_pages_to_dir_with_options(
         confluence_url,
         cql,
         max_results,
         global_args.ignore_certs,
         &output_dir,
+        options,
     )
     .await?;
     {
@@ -1509,6 +1517,7 @@ pub async fn fetch_s3_objects(
         args.no_inline_ignore,
         !args.no_ignore_if_contains,
     )?
+    .with_builtin_safe_list(!args.no_safe_list)
     .with_resource_limits(args.content_filtering_args.resource_limits());
     let mut processor = BlobProcessor { matcher };
     let _scanning_progress = crate::scan_progress::scanning();
@@ -1588,6 +1597,7 @@ pub async fn fetch_huggingface_objects(
         args.no_inline_ignore,
         !args.no_ignore_if_contains,
     )?
+    .with_builtin_safe_list(!args.no_safe_list)
     .with_resource_limits(args.content_filtering_args.resource_limits());
     let mut processor = BlobProcessor { matcher };
     let _scanning_progress = crate::scan_progress::scanning();
@@ -1671,6 +1681,7 @@ pub async fn fetch_gcs_objects(
         args.no_inline_ignore,
         !args.no_ignore_if_contains,
     )?
+    .with_builtin_safe_list(!args.no_safe_list)
     .with_resource_limits(args.content_filtering_args.resource_limits());
     let mut processor = BlobProcessor { matcher };
     let _scanning_progress = crate::scan_progress::scanning();
@@ -1749,6 +1760,7 @@ pub async fn fetch_azure_blobs(
         args.no_inline_ignore,
         !args.no_ignore_if_contains,
     )?
+    .with_builtin_safe_list(!args.no_safe_list)
     .with_resource_limits(args.content_filtering_args.resource_limits());
     let mut processor = BlobProcessor { matcher };
     let _scanning_progress = crate::scan_progress::scanning();

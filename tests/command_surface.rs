@@ -2,8 +2,8 @@
 use std::process::Command;
 
 #[test]
-fn removed_native_commands_are_rejected() {
-    for name in ["wizard", "gui"] {
+fn removed_commands_are_rejected() {
+    for name in ["wizard", "gui", "triage"] {
         for extra in [vec![], vec!["--help"], vec!["--report", "report.json"]] {
             let output = Command::new(env!("CARGO_BIN_EXE_kingfisher"))
                 .arg(name)
@@ -21,7 +21,7 @@ fn removed_native_commands_are_rejected() {
 }
 
 #[test]
-fn top_level_help_does_not_advertise_removed_native_commands() {
+fn top_level_help_does_not_advertise_removed_commands() {
     let output = Command::new(env!("CARGO_BIN_EXE_kingfisher")).arg("--help").output().unwrap();
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
@@ -30,14 +30,24 @@ fn top_level_help_does_not_advertise_removed_native_commands() {
         .filter(|line| line.starts_with("  "))
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    for removed in ["wizard", "gui"] {
+    for removed in ["wizard", "gui", "triage"] {
         assert!(!advertised.contains(&removed), "{help}");
     }
     for command in
-        ["scan", "rules", "validate", "revoke", "blast-radius", "view", "config", "update"]
+        ["scan", "rules", "validate", "revoke", "blast-radius", "view", "diff", "config", "update"]
     {
         assert!(advertised.contains(&command), "missing {command}: {help}");
     }
+}
+
+#[test]
+fn diff_rejects_the_removed_triage_file_option() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kingfisher"))
+        .args(["diff", "before.json", "after.json", "--triage-file", "decisions.json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--triage-file"));
 }
 
 #[test]

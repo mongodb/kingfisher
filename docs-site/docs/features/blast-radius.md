@@ -5,57 +5,45 @@ description: "Map identity, permissions, and resources across 43 open-source pro
 
 # Blast Radius: supported tokens & credential formats
 
-Kingfisher’s **blast-radius mapping** determines the *effective identity* and
-*blast radius* of a credential by authenticating to the target provider and enumerating accessible
-resources and permissions. It turns “we found a key” into the questions defenders need answered:
-*Who or what is this credential? What can it reach? Which permissions make it urgent?*
+Blast-radius mapping helps you identify a credential's owner, visible resources,
+and potentially risky permissions. Coverage depends on provider responses and
+the credential's privileges. A missing resource may simply be outside the
+collected evidence.
 
-All 43 provider implementations are included by default in the Apache-2.0 open-source release.
-That includes AWS and GCP alongside major providers such as Azure, Alibaba Cloud, GitHub, GitLab,
-Bitbucket, Slack, Salesforce, DigitalOcean, Terraform Cloud, MongoDB, PostgreSQL, MySQL, OpenAI,
-and Anthropic.
+> Most mappings make authenticated network requests. Inspect only accounts and
+> workspaces you are authorized to assess. Keep credential files and reports
+> private. The examples use placeholders.
 
-AWS mapping resolves the principal, policies and group inheritance, visible resources, and potential
-role-assumption paths. GCP mapping resolves the service account, visible project/folder/organization
-IAM context, role bindings and permissions, authorization paths, and resources across major Google
-Cloud services. Both report explicit limitations when permissions or safety caps prevent a complete
-view.
+| Starting point | Command | Output |
+| --- | --- | --- |
+| Files or a repository | `kingfisher scan . --blast-radius --format toon` | Adds mappings to supported findings. Requires validation. |
+| A known secret and an exact rule ID | `kingfisher blast-radius --rule betterleaks.github-pat -` | Reads the secret from standard input. Supports JSON, HTML, text and TOON. |
+| A provider credential file | `kingfisher blast-radius github ./github.token` | Uses one of 43 standalone providers. Supports JSON and HTML. |
 
-There are two ways to produce blast-radius results:
+Both `blast-radius` forms default to JSON. Use `--output <PATH>` to write a file
+or `--view-report` to open the interactive viewer at `127.0.0.1:7890`. These
+options are mutually exclusive. Use `--format html` for a self-contained
+static report.
 
-- **During scanning**: `kingfisher scan ... --blast-radius`
-  Kingfisher validates detected secrets and automatically generates blast-radius entries for supported credential types.
-- **Standalone**: `kingfisher blast-radius <provider> [credential_file]`  
-  This reads a credential artifact from disk and maps it directly.
-  The standalone command defaults to JSON output. The examples below use
-  `--format json` explicitly so the output type stays unambiguous when
-  redirecting to a file. Use `--format html` for a standalone HTML report,
-  and `--output <PATH>` if you prefer writing directly instead of using shell
-  redirection.
+Direct rule mapping skips pattern matching. Supply any required components
+with `--var NAME=value` or `--arg VALUE`. A rule selector can match multiple
+rules, so use the exact ID when mapping one credential. For custom rules,
+use `--rules-path` and optionally `--no-builtins`. In provider mode, pass the
+credential file as a separate argument and omit `--rule`. For AWS, omitting
+the file selects the SDK's default credential chain.
 
-Add `--view-report` to open the result in the interactive local viewer instead of printing the
-standalone result. The viewer starts on `127.0.0.1:7890` and opens the browser automatically.
-This works with both direct rule mappings and provider credential files. `--format html` remains
-available when a self-contained static HTML file is preferred.
+The scan flag `--access-map` remains an alias for `--blast-radius`. The command
+aliases are `access-map`, `access_map`, and `blast_radius`.
 
-For backward compatibility, `--access-map` remains an alias for `--blast-radius`.
-The standalone `kingfisher access-map` and `kingfisher blast_radius` spellings also remain aliases
-for `kingfisher blast-radius`.
-
-The HTML blast-radius viewer is built for triage: its investigation view groups identities by
-provider and connects recorded permissions with policy, path, and resource evidence. A separate
-resource map and detailed inspector are available. That makes it easier
-to compare two credentials at a glance, prioritize administrator or production access, and decide
-what to revoke first without reading nested JSON by hand.
+The interactive viewer groups identities by provider. Inspect recorded policies,
+permissions, and role paths, then switch to the resource map for details.
 
 ![Resource map and inspector using synthetic AWS resources](../assets/screenshots/blast-radius-map.jpg)
 
 *The resource map shows recorded scope; its edges do not prove effective access. This example
 uses [synthetic data](../viewer/investigation-demo.json).*
 
-> Blast-radius mapping runs additional network requests. Only use it when you are authorized to inspect the target account/workspace.
-
-### Credential activity coverage
+## Credential activity coverage
 
 HTML reports show **Last used** and its source beside the credential identity. **Unavailable**
 means the report has no usable history. Kingfisher reports activity that predates the start of
@@ -94,7 +82,9 @@ flowchart LR
     Args --> Dispatch[Provider dispatch]
     Dispatch --> Provider[Provider mapper]
     Provider --> APIs[Provider APIs]
-    APIs --> Result[AccessMapResult]
+    Provider --> Passive[Passive analysis]
+    Passive --> Result[AccessMapResult]
+    APIs --> Result
     Result --> Output[JSON or HTML output]
 ```
 
@@ -106,7 +96,7 @@ flowchart LR
     Detect --> Validate[Validate supported credentials]
     Validate --> Collect[AccessMapCollector]
     Collect --> Requests[AccessMapRequest values]
-    Requests --> Map[access_map::map_requests]
+    Requests --> Map[Map collected requests]
     Map --> Results[AccessMapResult values]
     Results --> Report[Report and viewer output]
 ```
@@ -132,7 +122,10 @@ flowchart TD
 
 ## What “supported tokens” means
 
-Blast-radius mapping only runs for credential types Kingfisher knows how to authenticate with and enumerate. In the codebase, these map to `AccessMapRequest` variants recorded from validated findings (see `src/scanner/validation.rs`).
+Standalone provider support does not guarantee automatic mapping during a scan.
+The scan collector in `src/scanner/validation.rs` builds `AccessMapRequest`
+values from eligible findings. Some providers need additional fields, such as
+an account ID or a trusted instance URL.
 
 ### Authorization evidence output
 
@@ -156,7 +149,7 @@ Findings, Coverage, and Blast Radius views. Open a report from the header or dro
 compact import bar. The Blast Radius investigation view shows policy provenance, candidate paths,
 conditions, exclusions, and observed API methods; the resource map remains available separately.
 
-![Blast-radius investigation with synthetic AWS policy and capability evidence](../assets/screenshots/blast-radius-investigation.jpg)
+![Synthetic AWS identity with observed API access and a conditional role path](../assets/screenshots/blast-radius-investigation.jpg)
 
 The [synthetic investigation report](../viewer/investigation-demo.json) illustrates AWS, GCP, Azure,
 Hugging Face, and GitHub evidence without usable credentials. Open it with `kingfisher view` or the
@@ -236,12 +229,31 @@ hard CI wall-clock bound, configure a job/process timeout; no overall cancellati
 currently propagated across the mapping phase.
 
 Azure returns direct/group-inherited ARM role bindings with action exclusions and condition-presence
-evidence. Source-host mapping retains the validated enterprise instance and does not forward tokens
-through redirects. Resource visibility is not promoted to write capability. Per-resource assessments
+evidence. GitHub, GitLab and Gitea mapping retains the validated enterprise instance and
+blocks redirects. Resource visibility is not promoted to write capability. Per-resource assessments
 remain scoped to the owning organization. Webhook analysis is passive and exports the origin instead
 of a credential-bearing URL; it does not establish webhook liveness.
 
 ## Providers and supported credential formats
+
+### Standalone credential file reference
+
+Use `kingfisher blast-radius <provider> <file>` with the following provider
+names. For JSON files, use string values for each listed field. Verify the
+destination before using any instance URL or domain from a credential file.
+The sections below the table cover the remaining providers in more detail.
+
+| Provider | Credential file contents |
+| --- | --- |
+| `airtable`, `circleci`, `digitalocean`, `fastly`, `hubspot`, `ibmcloud`, `sendgrid`, `sendinblue` (also `brevo`), `square`, `stripe`, `terraform` | One plain-text token or API key for the named provider. |
+| `mysql` | A MySQL connection URI, e.g. `mysql://user:password@db.example.invalid:3306/app`. |
+| `algolia` | JSON with `app_id` and `api_key`. |
+| `auth0` | JSON with `client_id`, `client_secret`, and `domain`. |
+| `paypal` | JSON with `client_id` and `client_secret`. |
+| `plaid` | JSON with `client_id` and `secret`. |
+| `shopify`, `zendesk` | JSON with `token` and `subdomain`. Supply just the store or tenant name. |
+| `jira` | JSON with `token` and `base_url`. See [activity lookup](#credential-activity-coverage) for optional audit fields. |
+| `artifactory`, `xray` | JSON with `token` and optional `base_url`. Omitting the URL limits mapping to a shared JFrog cloud ping. |
 
 ### GitHub (`github`)
 
@@ -261,7 +273,9 @@ kingfisher blast-radius github ./github.token --format json > github.blast-radiu
 
 #### Notes (GitHub)
 
-- Blast-radius mapping currently uses `https://api.github.com` as the API base.
+- A plain token uses `https://api.github.com`. For GitHub Enterprise Server,
+  supply a JSON file with `token` and `api_endpoint`, such as
+  `https://github.example.invalid/api/v3`.
 
 ### GitLab (`gitlab`)
 
@@ -277,7 +291,9 @@ kingfisher blast-radius gitlab ./gitlab.token --format json > gitlab.blast-radiu
 
 #### Notes (GitLab)
 
-- Blast-radius mapping currently uses `https://gitlab.com/api/v4/` as the API base.
+- A plain token uses `https://gitlab.com/api/v4/`. For GitLab Self-Managed,
+  supply a JSON file with `token` and `api_endpoint`, such as
+  `https://gitlab.example.invalid/api/v4`.
 - Implementation provenance: identity and membership enumeration follow GitLab's vendor REST API
   documentation for [the current user](https://docs.gitlab.com/api/users/#retrieve-the-current-user)
   and [project listing](https://docs.gitlab.com/api/projects/#list-all-projects). Requests and
@@ -298,7 +314,9 @@ kingfisher blast-radius slack ./slack.token --format json > slack.blast-radius.j
 
 ### AWS (`aws`)
 
-- **Credential**: AWS access key credentials.
+- **Credential**: AWS access key credentials. Supply a file to select a specific
+  identity. Running `kingfisher blast-radius aws` without a file maps the
+  identity resolved by the AWS SDK's default credential chain.
 - **Supported formats for `kingfisher blast-radius aws <FILE>`**:
   - **JSON object** with case-insensitive support for the following keys:
     - `access_key_id` / `accessKeyId` / `aws_access_key_id` / `AccessKeyId`
@@ -338,15 +356,12 @@ Kingfisher performs read-only enumeration for the IAM principal and, when allowe
 
 #### Amazon Bedrock discovery
 
-Both `scan --blast-radius` and `blast-radius aws` inspect Bedrock in the region selected at runtime
-by the AWS SDK on the machine/container running Kingfisher. The SDK checks `AWS_REGION`, then
-`AWS_DEFAULT_REGION`, then the selected AWS profile's `region` (normally in `~/.aws/config`, with
-`AWS_PROFILE` selecting a profile), then EC2 instance metadata. The Bedrock region is not compiled
-into Kingfisher or inferred from a discovered access key; the credential file supplies credentials,
-not a region. Set `AWS_REGION` explicitly for reproducible results:
+By default, both `scan --blast-radius` and `blast-radius aws` inspect Bedrock in the
+AWS SDK's selected region. To choose the scope explicitly, repeat `--aws-region`
+for each region to inspect.
 
 ```bash
-AWS_REGION=us-west-2 kingfisher blast-radius aws ./aws.json --format json
+kingfisher blast-radius aws ./aws.json --aws-region us-west-2 --format json
 ```
 
 Kingfisher uses the AWS credential being mapped and SigV4 signing; an ambient
@@ -365,11 +380,10 @@ policy reads are unavailable.
   `region_availability` in `provider_metadata.authorization_evidence.probes[].attributes`.
 
 Each Bedrock request has a five-second deadline and one attempt, with at most 11 requests per
-mapping. Reports include the region and target model ARN on probes, list any coverage limits, and
+region. Reports include the region and target model ARN on probes, list any coverage limits, and
 preserve useful results when a request is denied, throttled, or times out. The standalone HTML graph
 uses model IDs as probe labels and keeps the full ARN in the details. Cross-region profiles do
-not cause discovery requests in their destination regions. To inspect another region, configure
-that region and run the mapping again.
+not cause discovery requests in their destination regions.
 
 An `accepted` probe means the specific read-only API call succeeded. A catalog entry, an `ACTIVE`
 profile, or an `AUTHORIZED` availability status does **not** prove the credential can invoke the
@@ -484,6 +498,8 @@ currently provides validation metadata without an automatic blast-radius mapper.
 Vertex AI uses GCP identities and IAM; visible policy permissions may supply context through the
 service-account mapper, but there is no dedicated Vertex inference or billing assessment.
 
+#### Service-account permissions and limits
+
 Kingfisher resolves the service account and reads visible project, folder, and organization IAM policies. When the credential exposes `iam.serviceAccounts.getIamPolicy`, it also uses bounded, read-only policy checks on visible target service accounts to find direct impersonation grants. Authorization evidence records the scope that contributed each role binding, expands roles into permissions, and records both inbound and outbound authorization-capability paths involving visible service accounts. Relationships distinguish access-token creation, OpenID-token creation, `actAs`, signing, and delegation permissions. For target service accounts reachable through access-token or signing capabilities, `role_impacts` matches the target to its visible project/folder/organization role bindings, expands those roles, and pairs their permissions with the hierarchy scopes they affect. `actAs`, OpenID-token, and delegation-only relationships remain path evidence without inheriting the target's Google API roles. Propagated roles are included in the effective severity and their scopes appear as `impersonated_service_account_scope` resources. The mapper also enumerates visible resources in the key's project across services including Cloud Storage, BigQuery, Secret Manager, Compute Engine, Cloud SQL, Pub/Sub, Cloud Run, Artifact Registry, GKE, Cloud KMS, Cloud Functions, Firestore, and Spanner.
 
 GCP analysis is best effort and passive: Kingfisher does not mint an access token for a discovered target service account or repeat resource enumeration as that target. Conditional bindings and deny policies are not fully evaluated, Google group membership is not resolved, inventory is capped at eight pages per service, and direct target-policy checks are capped at 128 visible service accounts. Live resource enumeration uses the home project and any explicitly selected `--gcp-project` scopes; inherited folder or organization roles can also apply to uninspected descendants. Target role impact is limited to bindings visible in the hierarchy policies the original credential can read. Earlier pages and independent service results are retained after failures. These limits are included in `provider_metadata.authorization_evidence.limitations`.
@@ -536,9 +552,9 @@ EOF
 kingfisher blast-radius azure ./azure-entra.json --format json > azure.blast-radius.json
 ```
 
-For Entra client credentials, Kingfisher requests separate read-only access
-tokens for Microsoft Graph and Azure Resource Manager using each resource's
-`/.default` scope. It then performs best-effort mapping of:
+For Entra client credentials, Kingfisher requests separate access tokens for
+Microsoft Graph and Azure Resource Manager using each resource's `/.default`
+scope. It uses these tokens for read-only mapping of the following information.
 
 - the Entra user or service principal and tenant;
 - Graph application permissions or delegated scopes carried by the token;
@@ -577,13 +593,16 @@ Credential documents may set `authority_host`, `graph_base_url`, and
 endpoints. Keep all three values aligned with the target cloud. Kingfisher sends
 the optional `graph_activity_access_token` to the configured Graph endpoint.
 
-During scanning, validated Entra client secrets detected with their tenant and
-client IDs, plus Azure-context OAuth2 JWTs, can automatically feed
-`scan --blast-radius`.
+During scanning, validated Entra client secrets with their tenant and client
+IDs can feed `scan --blast-radius`. For existing Microsoft OAuth2 tokens, use
+the standalone credential file above.
 
 ### Azure DevOps (scan `--blast-radius` only)
 
-Azure DevOps blast-radius mapping is supported when a **validated Azure DevOps PAT** is discovered during scanning (the `access_map` record includes both the PAT and the organization). At the moment, there is **no standalone** `kingfisher blast-radius azure-devops ...` provider flag.
+The legacy `kingfisher.azure.devops.*` YAML rules loaded through `--rules-path`
+can supply a validated PAT and organization to the scan collector. The current
+bundle has no matching Azure DevOps mapping, and `azure-devops` is unavailable
+as a standalone provider.
 
 ### PostgreSQL (`postgres`)
 
@@ -619,24 +638,6 @@ printf '%s' \
   'mongodb+srv://user:pass@cluster.example.net/?retryWrites=true&w=majority' \
   > ./mongodb.uri
 kingfisher blast-radius mongodb ./mongodb.uri --format json > mongodb.blast-radius.json
-```
-
-To inspect a direct rule mapping in the interactive viewer without saving the credential-bearing
-result to a report file:
-
-```bash
-printf '%s' 'ghp_example0000000000000000000000000000' \
-  | kingfisher blast-radius \
-      --rule betterleaks.github-pat \
-      - \
-      --view-report
-```
-
-For a GitHub PAT file, use the same option:
-
-```bash
-printf '%s' 'ghp_example0000000000000000000000000000' > ./github.token
-kingfisher blast-radius github ./github.token --view-report
 ```
 
 ### Hugging Face (`huggingface` / `hf`)
@@ -695,13 +696,15 @@ kingfisher blast-radius gitea ./gitea.token --format json > gitea.blast-radius.j
 
 #### Notes (Gitea)
 
-- Blast-radius mapping currently uses `https://gitea.com/api/v1/` as the default API base.
+- A plain token uses `https://gitea.com/api/v1/`. For a self-hosted instance,
+  supply a JSON file with `token` and `api_endpoint`, such as
+  `https://gitea.example.invalid/api/v1`.
 - If the token belongs to a site administrator, severity is classified as Critical.
 
 ### Bitbucket (`bitbucket`)
 
 - **Credential**: a single Bitbucket token string (read from a file for `kingfisher blast-radius bitbucket <FILE>`).
-- **Token types supported**: tokens accepted by Bitbucket Cloud's `Authorization: Bearer <TOKEN>` header (OAuth access tokens, app passwords, repository access tokens).
+- Supply a bearer token accepted by Bitbucket Cloud’s `/2.0/user` endpoint. The mapper does not use Basic authentication.
 
 Kingfisher queries `/2.0/user` for identity, enumerates workspace memberships and permissions via `/2.0/user/permissions/workspaces`, and lists accessible repositories via `/2.0/repositories?role=member`. Workspace ownership and private repository access are used to classify risk.
 
@@ -891,25 +894,21 @@ kingfisher blast-radius weightsandbiases ./wandb.token --format json > wandb.bla
 
 ### Microsoft Teams (`microsoftteams` / `msteams`)
 
-- **Credential**: a Microsoft Teams Incoming Webhook URL (read from a file for `kingfisher blast-radius microsoftteams <FILE>`).
-- **Webhook types supported**:
-  - Legacy Incoming Webhooks (`*.office.com/webhook/...`)
-  - Workflow-based webhooks (`*.webhook.office.com/webhookb2/...`)
+Supply a single HTTPS Incoming Webhook URL in a text file. The mapper recognizes
+legacy `outlook.office.com/webhook/…` URLs and workflow-style
+`<tenant>.webhook.office.com/webhookb2/…` URLs.
 
-Kingfisher parses the webhook URL to extract the tenant ID and webhook identity, then sends a benign probe (`{"text":""}`) to determine whether the webhook is still active. Active webhooks can post messages to the configured Teams channel.
+Mapping is **passive**. Kingfisher parses the tenant and webhook identifiers,
+records the origin in `token_details.url`, and assigns Medium severity for
+potential message posting. It sends no probe and cannot confirm that a webhook
+is active or that posting would succeed.
 
 #### Standalone example (Microsoft Teams)
 
 ```bash
-printf '%s' 'https://contoso.webhook.office.com/webhookb2/...' > ./teams.webhook
-kingfisher blast-radius microsoftteams ./teams.webhook --format json > teams.blast-radius.json
+printf '%s' 'https://contoso.webhook.office.com/webhookb2/demo@tenant/IncomingWebhook/example/channel' > ./teams.webhook
+kingfisher blast-radius microsoftteams ./teams.webhook --format json --no-update-check
 ```
-
-#### Notes (Microsoft Teams)
-
-- The webhook URL is the credential — it contains the tenant ID and grants write access to a single Teams channel.
-- Blast-radius severity is Medium for active webhooks (write-only to one channel) and Low for inactive/removed webhooks.
-- The probe request does not post any visible message; Teams responds with HTTP 400 "Text is required" for valid endpoints.
 
 ### monday.com (`monday`)
 
@@ -979,7 +978,7 @@ Kingfisher performs read-only enumeration against `https://api.pinecone.io` (`X-
 - `GET /indexes` for index inventory, dimension, metric, status, deletion-protection state, and serverless cloud/region or pod environment/type
 - `GET /collections` for collection inventory in pod-based projects (gracefully skipped on serverless-only projects)
 
-Severity is High when the token reaches more than 10 indexes, Medium when it reaches one or more indexes (especially with deletion protection disabled) or any collections, and Low for empty projects or validation failures.
+Severity is High for more than 10 visible indexes, Medium for any other nonempty inventory, and Low for an empty inventory. A failed index listing stops the mapping.
 
 #### Standalone example (Pinecone)
 
@@ -990,8 +989,8 @@ kingfisher blast-radius pinecone ./pinecone.key --format json > pinecone.blast-r
 
 #### Notes (Pinecone)
 
-- Pinecone API keys do not carry granular scopes; access follows the API key's project-level permissions, which include read and write (upsert/delete) against any index in the project.
-- Indexes with `deletion_protection: enabled` are flagged in the resource record but still accessible for read/write.
+- Upsert and delete permissions are inferred from the API-key role. The mapper
+  lists resources and records deletion protection. It never tests write access.
 - Recorded during `scan --blast-radius` for validated
   `betterleaks.pinecone-api-key.1` and `betterleaks.pinecone-api-key.2` findings.
 
@@ -1001,9 +1000,9 @@ kingfisher blast-radius pinecone ./pinecone.key --format json > pinecone.blast-r
   a reachable 2xx result when that provider's validator cannot classify it more precisely (the
   current GitLab mappings use this behavior).
 - Some providers require extra context that Kingfisher infers from the finding context or validation response (for example, Azure DevOps organization name).
-- Automatic collection is driven by successfully validated imported credential shapes with an
-  explicit Kingfisher blast-radius handler. Standalone providers remain usable even when Betterleaks
-  has no compatible validation rule.
-- Imported-detector ID-to-handler and component bindings live in
-  `crates/kingfisher-rules/data/imported-rules-capabilities.yml`. The build verifies those bindings
-  against the downloaded imported-detector catalog; blast-radius Rust code does not match rule IDs.
+- Betterleaks rules use the native handler and component bindings in
+  `crates/kingfisher-rules/data/imported-rules-capabilities.yml` when present.
+  Without a native handler, a rule may supply its own `analyze` program.
+- Typed validators, selected Veles detectors, and compatible legacy YAML rules
+  have separate collection paths. A provider can support standalone mapping
+  even when no bundled detector triggers it.

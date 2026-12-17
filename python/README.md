@@ -15,24 +15,16 @@ uv add kingfisher-secret-scanner
 
 The **PyPI distribution** is `kingfisher-secret-scanner`; the **Python import** is
 `kingfisher_sdk`. It coexists with the separately distributed `kingfisher-bin` CLI.
-The prepared SDK version is **1.7.2**, with third-party notices scoped to the Python SDK.
+The prepared SDK version is **1.7.3**, with third-party notices scoped to the Python SDK.
 The SDK version is independent of the CLI and Rust library versions.
 
-SDK/runtime changes need a new PyPI version. The release workflow checks this
-before native builds, while default manual runs remain test-only. Maintainers
-can check the prepared version without building or publishing:
-
-```bash
-python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.2
-```
-
-Explicit publication requires upstream `main`, `publish=true`, and matching
-`expected_sha` / `expected_version` safety inputs on the existing workflow. See
-the [publishing guide](../docs/PYPI.md#github-actions-and-pypi-publishing) for the
-exact dispatch command, six-wheel/sdist test gates and failed-upload recovery.
+Maintainers release SDK versions through the shared `release.yml` workflow.
+The [publishing guide](https://github.com/mongodb/kingfisher/blob/main/docs/PYPI.md#github-actions-and-pypi-publishing)
+covers automatic publication from upstream `main`, manual dispatch, testing
+and recovery. Standalone `python-sdk.yml` runs only build and test.
 
 CLI and low-level Rust validation responses can include
-[allowlisted identity metadata](../docs/RULES.md#validation-response-identity-metadata)
+[allowlisted identity metadata](https://github.com/mongodb/kingfisher/blob/main/docs/RULES.md#validation-response-identity-metadata)
 without extra provider requests. Python `ValidationResult` representations and
 serialization still omit provider responses and private validation evidence;
 use the explicit analysis API when you need identity or permission details.
@@ -50,27 +42,10 @@ for finding in scanner.scan_file("application.conf"):
 
 ## Inspect rules, regexes and configured actions
 
-Custom YAML HTTP verification services can use
-[OAuth2 authentication](../docs/RULES.md#oauth2-authentication-for-http-verification-services).
-Reuse a `Validator` for token reuse, expiry refresh and failure cooldowns; set
-credential environment variables through the rule's `*_env` fields.
-
-HTTP validation uses only the primary endpoint by default. To explicitly permit up
-to two rule-defined fallback environments, use `Validator(http_fallbacks=True)`.
-`reuse_primary_validation_logic` defaults to false; true reuses primary HTTP validation
-logic with its URL explicitly replaced. `reuse_primary_revocation_logic` separately opts in to primary
-revocation reuse with replacement URL(s); false/omitted requires an independent
-action or leaves revocation unavailable. The CLI flag is `--fallbacks` for both
-capabilities; revocation never fails over mutation targets. Existing rules
-need no edits. See the [rule guide](../docs/RULES.md#ordered-http-fallback-endpoints)
-and [runnable example](examples/http_fallbacks.py).
-Neither switch inherits primary URL(s).
-
-CLI `revoke --fallbacks` validates to select a target automatically. Python
-result-based revocation keeps its existing contract: reuse the retained snapshot
-with `Revoker.revoke(result, confirm=True)`, without another validation request.
-Exact-ID revocation uses only the primary action and rejects reserved `VALIDATION_*`
-endpoint-selection variables; pass a validated result to revoke a fallback credential.
+Load a custom file or directory with `Rules(["company.yml"], builtins=False)`.
+YAML IDs stay unchanged. Betterleaks TOML IDs gain a `custom.` prefix. Omit
+`builtins=False` to add your rules to the bundled catalog. See the
+[offline example](https://github.com/mongodb/kingfisher/blob/main/docs/PYPI.md#custom-rule-requirements-and-component-validation).
 
 ```python
 import json
@@ -122,23 +97,15 @@ cache. Use `Rules(cache_dir="rule-cache")` to choose a directory, or set
 `KF_RULE_CACHE_DIR`; an explicit directory wins. Otherwise the OS cache directory
 is used. `Rules(cache=False)` disables all cache reads and writes.
 
-Prewarm at image build time with the same rules and confidence used at startup.
-Build as the runtime account, or transfer both the cache directory and its files
-to that account with `COPY --chown`; ownership is checked on the receiving files,
-not tied to the builder's identity. The commented
-[container example](examples/rule_cache.Dockerfile) demonstrates root image-build
-prewarming followed by a non-root runtime, including read-only cache hits.
-Reuse entries with the same wheel/engine build and compatible CPU architecture; native CPU/version rejection or corrupt entries trigger automatic
-recompilation. Cache writes are best effort. Older cache formats recompile once.
-Rule loading and confirmation/path/filter initialization still run per `Rules()`;
-reuse a scanner within each process. The cache stores rules, not scan results. Cache directories must be trusted.
-Unix directories are private; unsafe ownership/permissions disable caching, and
-no default falls back to shared temporary storage. Windows cache directories/files
-must belong to the caller; DACLs also permit Administrators/SYSTEM, with
-TrustedInstaller permitted for protected ancestors only. Payload SHA-256 detects
-corruption before native deserialization, rather than authenticating cache writers.
-See the commented [cache example](examples/rule_cache.py) and
-[cache guide](../docs/PYPI.md#reuse-the-compiled-rule-cache).
+Reuse a scanner in each process. The cache stores compiled rules only. Use
+a private directory owned by the runtime account. For container builds,
+prewarm with the same rules, confidence, engine build and compatible CPU,
+then transfer ownership of the directory and files with `COPY --chown`.
+Corrupt or incompatible entries trigger recompilation. See the
+[container example](https://github.com/mongodb/kingfisher/blob/main/python/examples/rule_cache.Dockerfile),
+[cache example](https://github.com/mongodb/kingfisher/blob/main/python/examples/rule_cache.py) and
+[cache guide](https://github.com/mongodb/kingfisher/blob/main/docs/PYPI.md#reuse-the-compiled-rule-cache) for permissions
+and troubleshooting.
 
 Use `Rules(confidence="high")` to load only high-confidence rules, or
 `Rules(["company.yml"], builtins=False)` for a custom-only YAML/TOML catalog.
@@ -150,14 +117,15 @@ at their defaults unless you intend to override every rule's threshold.
 `Scanner` and `DetectionScanner` enforce custom YAML `pattern_requirements`
 (character minimums, ignored substrings and Liquid checksums) for raw and Base64
 matches. The `luhn_valid` and `iban_valid` boolean filters simplify offline
-structured-data checksums. Run the commented [example](examples/pattern_requirements.py)
+structured-data checksums. Run the commented [example](https://github.com/mongodb/kingfisher/blob/main/python/examples/pattern_requirements.py)
 with `uv run --no-sync python python/examples/pattern_requirements.py`; output stays redacted.
-See the [rule guide](../docs/RULES.md#character-requirements) for capture semantics and filter limits.
+See the [rule guide](https://github.com/mongodb/kingfisher/blob/main/docs/RULES.md#character-requirements) for capture semantics and filter limits.
 
 Findings retain compact full-match component context automatically. Validation
 honors `within` and explicitly supported `verify_candidates` opt-ins with the
-CLI's ranking and bounded search. Identical rule/resolved inputs share one request
-per validation batch; different rules and components remain independent.
+CLI's ranking and bounded search. Identical rules and resolved inputs share
+completed checks within a batch. A deadline failure can be retried once with a
+larger remaining budget. Separate batches check again.
 Scanning stays offline and revocation requires explicit confirmation.
 
 Built-in PEM detectors share bounded offline structure checks with the CLI.
@@ -200,7 +168,6 @@ scans of identical content at the same path.
 ```bash
 uv run --no-sync python python/examples/scan.py ~/example-repo --timeout 5 --unique --exclude '*.min.js'
 uv run --no-sync python python/examples/scan.py application.conf --rule 'betterleaks.*' --min-entropy 3.5
-uv run --no-sync python python/examples/validate.py application.conf --outcome verified_active --concurrency 4
 ```
 
 The directory example skips `.git`, `.venv`, `node_modules` and symlink entries;
@@ -223,13 +190,12 @@ for result in Scanner(policy=DetectionPolicy()).scan_inputs(sources):
             print(result.input.path, [origin.id for origin in result.input.origins], finding.to_dict())
 ```
 
-`Scanner(policy=DetectionPolicy(...))` adds CLI matching, bounded nested Base64,
-inline-ignore and HTML/CSS checks. The frozen policy is reusable; the existing
-`DetectionScanner` convenience API constructs that same policy. Default `Scanner`
-behavior is unchanged. It defaults to full-match
-component windows, URI fallback/secret containment suppression, two Base64 layers,
-and a 64 MiB original-input cap for the Base64 pass. Raw scanning still runs above
-the cap; nested findings keep the outer encoded region's offsets.
+`DetectionScanner()` and `Scanner(policy=DetectionPolicy())` both enable
+CLI matching, inline ignores, HTML/CSS checks, full-match component windows
+and suppression of overlapping fallback matches. The policy defaults to two
+Base64 layers and a 64 MiB input cap for decoding. Raw scanning still runs
+above that cap. Nested findings point to the outer encoded region.
+Plain `Scanner()` keeps the original one-layer, uncapped Base64 behavior.
 Containment checks are separate for raw input and each decoded buffer, preserving
 separately encoded sibling secrets even when they share those outer offsets.
 Set `cli_match_semantics=False`, `base64_max_depth=1`, and
@@ -338,9 +304,30 @@ Betterleaks source filters can inspect explicit metadata with
 `scanner.scan_with_attributes(content, {"path": "config.env", "git.author_name": "alice"})`.
 This additive method preserves the scanner's detection policy, component context,
 timeout/cancellation controls and source-aware deduplication. It performs no source
-acquisition. See the [detection example](examples/detection.py).
+acquisition. See the [detection example](https://github.com/mongodb/kingfisher/blob/main/python/examples/detection.py).
 
 ## Validate explicitly
+
+Validation can send detected credentials to providers. Use trusted rules and
+authorized inputs. For an offline test, use the [local workflow](https://github.com/mongodb/kingfisher/blob/main/python/examples/local_workflow.py)
+with its loopback mock.
+
+Custom YAML HTTP verification services can use
+[OAuth2 authentication](https://github.com/mongodb/kingfisher/blob/main/docs/RULES.md#oauth2-authentication-for-http-verification-services).
+Use `*_env` fields to keep credentials outside rules. Reuse a `Validator` for token
+refresh and failure cooldowns.
+
+HTTP validation uses only the primary endpoint by default.
+`Validator(http_fallbacks=True)` enables up to two configured fallback environments.
+`reuse_primary_validation_logic` and `reuse_primary_revocation_logic` default to
+false. Each requires its own replacement URL or URLs when enabled. Existing
+rules need no edits. See [fallback configuration](https://github.com/mongodb/kingfisher/blob/main/docs/RULES.md#ordered-http-fallback-endpoints)
+and the [example](https://github.com/mongodb/kingfisher/blob/main/python/examples/http_fallbacks.py).
+
+CLI `revoke --fallbacks` validates to select its target. Python result-based
+revocation reuses the validated snapshot without another request or mutation
+failover. Exact-ID revocation uses the primary action and rejects reserved
+`VALIDATION_*` endpoint-selection variables.
 
 SMTP URIs use the shared validator. For separate SMTP fields, the
 [SMTP example](https://github.com/mongodb/kingfisher/blob/main/python/examples/validate_smtp.py)
@@ -355,12 +342,13 @@ finish promptly after an authentication result is established.
 from kingfisher_sdk import Scanner, Validator
 
 findings = Scanner().scan_file("application.conf")
-for result in Validator(timeout=10, concurrency=4).validate(findings, timeout=30):
+validator = Validator(timeout=10, concurrency=4)
+results = validator.validate(findings, timeout=30)
+for result in results:
     if result.finding.visible:
         print(result.to_dict())
 ```
 
-Scanning is offline. Validation may contact providers using detected credentials.
 Keep the complete scan result, including invisible supporting findings, until
 validation finishes. Report redacted results; do not log `finding.secret`.
 
@@ -370,48 +358,45 @@ reuses that result's original captures, components and private validation eviden
 it may make additional provider requests. Ordinary validation never runs analysis.
 The returned identity, capabilities and metadata can contain sensitive information.
 Private handoff evidence is omitted from `ValidationResult.to_dict()` and `repr`.
-See the [runnable analysis example](examples/analyze.py).
+See the [runnable analysis example](https://github.com/mongodb/kingfisher/blob/main/python/examples/analyze.py).
 
-Pass a validated result directly to revoke using its original rule and resolved
-credential pair. No credential environment variables or manual AWS association are
-needed:
+For revocation, select an original verified result after separate approval.
 
 ```python
-from kingfisher_sdk import Rules, Scanner, Validator, Revoker
+from kingfisher_sdk import Revoker
 
-rules = Rules()
-findings = Scanner(rules).scan_file("application.conf")
-revoker = Revoker(rules)
-validated = [result for result in Validator().validate(findings) if result.finding.visible]
-for status in revoker.revoke_many(validated, confirm=True):
-    print(status.rule_id, status.outcome)
+# Keep the complete list returned by Validator.validate() for this input.
+ready = [r for r in results if r.finding.visible and r.revocation_ready]
+for index, result in enumerate(ready):
+    print(index, result.to_dict())
+
+# After review, this call can disable or delete a real credential.
+# revoked = Revoker().revoke(ready[approved_index], confirm=True)
 ```
 
-**This can disable or delete real credentials.** `confirm=True` remains mandatory;
-validation alone never revokes. Each validation result's `credential` exposes the selected supporting
+Each validation result's `credential` exposes the selected supporting
 findings, validation variables and resolved revocation inputs. Secrets are hidden
 in `repr` and redacted by default in `credential.to_dict()`. Missing or ambiguous
 components, inactive credentials and unsupported rules cannot be revoked through
 this result-based API. Keep each input's complete findings until validation finishes.
 The existing `revoke(rule_id, secret, variables=..., confirm=True)` API still works.
 
-Custom YAML `revocation:` actions work with the same APIs. Supply files or
-directories through `Rules`; omit `builtins=False` to also load the bundled catalog:
+Custom actions work with the same APIs. From a repository checkout, prepare a
+synthetic credential offline using the [demo rule](https://github.com/mongodb/kingfisher/blob/main/python/examples/demo.yml).
 
 ```python
-rules = Rules(["company-rules.yml"], builtins=False)
-revoker = Revoker(rules)
-plan = revoker.prepare_from_file("application.conf", provider="acme")
-# Optional live steps after inspecting the plan and selecting intended targets:
-# results = plan.validate(Validator())
-# statuses = revoker.revoke_many(results, confirm=True)
+from kingfisher_sdk import Rules, Revoker
+
+rules = Rules(["python/examples/demo.yml"], builtins=False)
+plan = Revoker(rules).prepare("demo_abcd1234efgh5678", provider="acme")
+print(plan.candidate_rule_ids)
 ```
 
 Single and batch result-based revocation retain the original custom action and
-resolved inputs. A rule needs a revocation definition; custom Betterleaks TOML
-alone does not supply one. The [custom-rule guide](../docs/PYPI.md#use-custom-revocation-rules)
-shows endpoint variables and YAML, and the [local lifecycle example](examples/local_workflow.py)
-runs [demo.yml](examples/demo.yml)'s action against a mock provider. The preparation
+resolved inputs. Define an explicit `revocation:` action in Kingfisher YAML
+or a `revoke` expression in Betterleaks v2 TOML. The [custom-rule guide](https://github.com/mongodb/kingfisher/blob/main/docs/PYPI.md#use-custom-revocation-rules)
+shows endpoint variables and YAML, and the [local lifecycle example](https://github.com/mongodb/kingfisher/blob/main/python/examples/local_workflow.py)
+runs [demo.yml](https://github.com/mongodb/kingfisher/blob/main/python/examples/demo.yml)'s action against a mock provider. The preparation
 and batch examples accept repeated `--rules-path` and `--no-builtins`.
 
 For a token obtained elsewhere, prepare candidates without knowing its rule ID:
@@ -446,9 +431,9 @@ matches missing required companions for actionable diagnostics; normal scanner
 behavior stays unchanged.
 All overlapping candidates are returned without choosing a winner. Supply source
 text when a bare token lacks context/companions, or use file preparation for path-aware
-rules. Omit `provider` to consider the loaded catalog. Empty candidates do not prove
-inactivity. See the [selector reference](../docs/PYPI.md#prepare-revocation-without-knowing-the-rule-id)
-and [commented preparation example](examples/prepare_revocation.py).
+rules. Omit `provider` to consider the loaded catalog. An empty `candidate_rule_ids`
+means no revocable match was found. The credential could still be active. See the [selector reference](https://github.com/mongodb/kingfisher/blob/main/docs/PYPI.md#prepare-revocation-without-knowing-the-rule-id)
+and [commented preparation example](https://github.com/mongodb/kingfisher/blob/main/python/examples/prepare_revocation.py).
 
 Source preparation and batch revocation compose with the same validated snapshots:
 
@@ -462,11 +447,10 @@ for candidate in plan.candidates:
     for issue in candidate.input_diagnostics:
         print(candidate.rule_id, issue.variable, issue.rule_id, issue.message)
 
-results = plan.validate(Validator(timeout=10, concurrency=4))
-# After inspecting/disambiguating all targets; this performs real revocations:
-statuses = revoker.revoke_many(results, confirm=True, timeout=60)
-for status in statuses:
-    print(status.index, status.rule_id, status.outcome, status.duplicate_of)
+# Explicit live checks require authorization.
+# results = plan.validate(Validator(timeout=10, concurrency=4))
+# After reviewing all targets and approving the batch separately:
+# statuses = revoker.revoke_many(results, confirm=True, timeout=60)
 ```
 
 Preparation stays offline and exposes capability flags and named missing,
@@ -492,8 +476,8 @@ failures return `not_confirmed`, without proving the mutation did not occur.
 Total deadline/cancellation/Ctrl-C stops pending actions and propagates an exception
 carrying `.completed` statuses and `.pending_indices`. Interrupted in-flight actions
 are unknown; inspect provider state before retrying. See the
-[batch reference](../docs/PYPI.md#revoke-a-batch-explicitly) and the
-[commented batch example](examples/batch_revoke.py), which stays offline by default.
+[batch reference](https://github.com/mongodb/kingfisher/blob/main/docs/PYPI.md#revoke-a-batch-explicitly) and the
+[commented batch example](https://github.com/mongodb/kingfisher/blob/main/python/examples/batch_revoke.py), which stays offline by default.
 
 The [six-provider example](https://github.com/mongodb/kingfisher/blob/main/python/examples/scan_validate_revoke.py)
 scans, validates and optionally revokes AWS, GCP, Hugging Face, GitLab, Slack and

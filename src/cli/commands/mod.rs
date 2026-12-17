@@ -3,6 +3,7 @@ pub mod azure;
 pub mod bitbucket;
 pub mod blast_radius;
 pub mod config_command;
+pub mod diff;
 pub mod gitea;
 pub mod github;
 pub mod gitlab;

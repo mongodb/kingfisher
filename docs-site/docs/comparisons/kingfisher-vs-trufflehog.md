@@ -5,11 +5,7 @@ description: "Kingfisher used 88% less detection time than TruffleHog OSS in the
 
 # Kingfisher vs TruffleHog OSS
 
-**TLDR**
-
-**Choose Kingfisher for faster scans, browser triage, and built-in revocation.**
-
-Kingfisher used **88% less scan time** in the
+Kingfisher 2.20.0 used **88% less scan time** than TruffleHog OSS 3.100.0 in the
 [nine-repository detection benchmark](../reference/comparison.md#runtime-comparison-seconds).
 
 | Built-in capability | Kingfisher | TruffleHog OSS |
@@ -30,10 +26,7 @@ The sum of nine per-repository medians was **246.62 seconds for Kingfisher** and
 **2,042.32 seconds for TruffleHog**. TruffleHog took **8.3 times as long**.
 Each row shows the median of five detection-only trials on the same machine.
 
-![Paired bars for Kingfisher and TruffleHog OSS on all nine benchmark repositories, with exact median scan times and percentage savings for Kingfisher](../assets/images/runtime-kingfisher-vs-trufflehog.png)
-
-Both tools use the same seconds scale. The time columns show the exact medians
-for each repository.
+![Paired bars for Kingfisher and TruffleHog OSS on all nine benchmark repositories, with median scan times and percentage savings for Kingfisher](../assets/images/runtime-kingfisher-vs-trufflehog.png)
 
 [Full timings and methodology](../reference/comparison.md#runtime-comparison-seconds)
 

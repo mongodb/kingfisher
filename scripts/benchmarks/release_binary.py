@@ -37,6 +37,25 @@ RULES = r"""rules:
     examples:
       - 'release_fixture_9f3d21bdd1ae4d5dd441a95b95d229af'
 """
+CONTEXT_RULES = r"""rules:
+  - id: release-benchmark.keyword
+    name: Synthetic source keyword
+    pattern: '(acme_[A-Z0-9]{8})'
+    confidence: medium
+    keywords: [AUTHSOURCE]
+    examples:
+      - 'AUTHSOURCE acme_Q7M2V8L4'
+    negative_examples:
+      - 'acme_Q7M2V8L4'
+  - id: release-benchmark.markup
+    name: Synthetic markup context
+    pattern: '(?:password|secret)=(demo_[a-z0-9]{16})'
+    confidence: high
+    examples:
+      - 'password=demo_a9c3f8a23b89f7d2'
+    negative_examples:
+      - 'password=demo_a9c3f8a23b89'
+"""
 BENIGN = b"Ordinary text used to measure scan throughput. " * 17
 
 
@@ -46,6 +65,7 @@ class Workload:
     arguments: tuple[str, ...]
     findings: int
     expected_blobs: int | None = None
+    output_format: str = "json"
 
 
 def token(index):
@@ -60,6 +80,18 @@ def fixture_corpus(root, environment):
     cold.write_bytes(BENIGN)
     dense = root / "dense.txt"
     dense.write_bytes("".join(f"token = {token(index)}\n" for index in range(36_000)).encode())
+
+    context_rules = root / "context.yml"
+    context_rules.write_text(CONTEXT_RULES, encoding="utf-8")
+    context = ("--load-builtins=false", "--rules-path", str(context_rules), "--no-base64")
+    # Every candidate misses its local keyword, forcing a source-wide fallback.
+    absent = root / "absent.txt"
+    absent.write_bytes("".join(f"acme_A9{i:06X}\n" for i in range(16_384)).encode())
+    # Only the attribute should survive verification. Keep the input below 2 MiB.
+    markup = root / "dense.html"
+    comments = "".join(f"password=demo_a9c3{i:08x}f7d2\n" for i in range(32_768))
+    markup.write_bytes(('<html><body><input data-config="password=demo_q8r2m6v4c9x7z3k5"><!--\n'
+                        + comments + '--></body></html>').encode())
 
     clean = root / "files"
     clean.mkdir()
@@ -113,6 +145,9 @@ def fixture_corpus(root, environment):
         "cold-builtins": Workload(cold, ("--no-rule-cache",), 0),
         "dense": Workload(dense, custom, 36_000),
         "dense-all": Workload(dense, (*custom, "--no-dedup"), 36_000),
+        "html": Workload(dense, custom, 36_000, output_format="html"),
+        "keyword-miss": Workload(absent, context, 0, expected_blobs=1),
+        "markup": Workload(markup, context, 1, expected_blobs=1),
         "archive": Workload(archive, custom, 0, expected_blobs=5_000),
         "files": Workload(clean, custom, 0, expected_blobs=5_000),
         # All built-in rules over the same files, after the compiled-rule cache is warm.
@@ -155,8 +190,10 @@ def windows_metrics(process):
 
 
 def scan(binary, workload, environment, report=None):
+    # Verify finding identities and coverage in JSON before timing the requested reporter.
+    output_format = "json" if report is not None else workload.output_format
     command = [binary, "scan", workload.target, "--no-validate", "--no-update-check", "--quiet",
-               "--redact", "--jobs", "2", "--format", "json", *workload.arguments]
+               "--redact", "--jobs", "2", "--format", output_format, *workload.arguments]
     if report is not None:
         command.extend(("--output", report))
     return measured_run(command, environment)
@@ -266,7 +303,8 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--repeats", type=int, default=9)
     parser.add_argument("--case", action="append",
-                        choices=("cold-builtins", "dense", "dense-all", "archive", "files",
+                        choices=("cold-builtins", "dense", "dense-all", "html", "keyword-miss",
+                                 "markup", "archive", "files",
                                  "files-builtins", "pdf", "sqlite", "git"))
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--allow-version-mismatch", action="store_true",

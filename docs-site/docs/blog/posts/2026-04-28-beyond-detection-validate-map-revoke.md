@@ -30,24 +30,17 @@ Kingfisher answers the three questions that actually matter:
 
 <!-- more -->
 
-## 1. Live validation, not just pattern matching
+## 1. Live validation
 
-Kingfisher can drastically reduce false positives by identifying
-secrets that are still active and valid.
+Scans validate supported findings by default. Only `verified_active` means
+the validator confirmed an active credential. Network errors and missing
+context can leave results [inconclusive or skipped](../../usage/basic-scanning.md#finding-validation-statuses).
 
-When a provider exposes a safe check call, Kingfisher uses that
-provider's own API to report each credential as `Active`, `Inactive`, or
-`NotAttempted`.
-
-That changes the output from "thousands of regex matches" to a much shorter
-list of findings that actually authenticate today.
-
-Validation runs automatically when you run a scan:
+Run validation only for accounts you are authorized to check. To disable it,
+add `--no-validate`.
 
 ```bash
-kingfisher scan github --organization my-org --view-report
-
-kingfisher scan https://github.com/leaktk/fake-leaks.git --view-report
+kingfisher scan github --organization my-org --redact --view-report
 ```
 
 Or you can run it standalone when you've already pulled a suspicious value
@@ -66,34 +59,26 @@ kingfisher validate --rule aws-access-token \
 kingfisher validate --rule gcp-service-account "$(cat service-account.json)"
 
 # A Postgres connection URI — does it actually authenticate?
-kingfisher validate --rule postgres "$POSTGRES_URI"
+kingfisher validate --rule generic-credential-uri "$POSTGRES_URI"
 ```
 
-Most validation logic lives in the rule YAML rather than bespoke compiled
-code. That makes it practical to grow coverage rule-by-rule instead of
-treating validation as a separate engineering project.
+Many built-ins use Betterleaks validation expressions. Custom rules can also
+define HTTP, gRPC or typed validators in [Kingfisher YAML](../../rules/overview.md).
 
 ## 2. Blast radius mapping — what does this token actually reach?
 
-A leaked AWS key bound to a single read-only S3 bucket and a leaked AWS key
-bound to organization-wide `AdministratorAccess` are not the same incident.
-The first is a ticket. The second is a war room.
-
-Add `--blast-radius` (alias `--access-map`) to a scan and Kingfisher authenticates each live
-credential, enumerates what it can do, and writes the result alongside
-the finding:
+Use `--blast-radius` (alias `--access-map`) with authorization to collect
+additional evidence about supported credentials. Mapping can reveal identities,
+permissions and resources. Review [coverage limits](../../features/blast-radius.md#risk-and-coverage)
+alongside the results.
 
 ```bash
 kingfisher scan github --organization my-org \
-  --blast-radius \
-  --format json \
-  --output findings.json
+  --blast-radius --redact --format json --output findings.json
 ```
 
-Each supported finding gets an `access_map` block with the identity,
-permissions, and concrete resources reachable. Today that includes
-**AWS, GCP, Azure Storage, Azure DevOps, GitHub, GitLab, Slack, and
-Microsoft Teams**.
+JSON stores mappings in the top-level `access_map` array. Its
+`finding_fingerprints` lists link identities to findings.
 
 You can also run it standalone — useful when triaging a single credential
 you've fished out of a paste or a customer report:
@@ -109,82 +94,38 @@ kingfisher blast-radius github ./github.token --format json > github.blast-radiu
 kingfisher blast-radius gcp ./service-account.json --format json > gcp.blast-radius.json
 ```
 
-The blast-radius HTML report renders the blast radius as an interactive
-graph with a details panel: identities are grouped by provider, resources
-are easy to click through, and the permissions stay visible in context.
-It is a much faster way to explain severity to an incident commander or
-manager than pasting IAM JSON into chat.
+Open the scan report with `kingfisher view findings.json` to explore the
+interactive map. Use `--format html` for a standalone audit document.
 
 ## 3. Revocation — revoke the token from where you found it
 
-Validation tells you a credential is live. Blast radius tells you why it's
-urgent. Revocation closes the loop.
+Supported built-in rules can use imported Betterleaks `revoke` expressions
+or reviewed Kingfisher actions. The reviewed action takes precedence when
+both exist. Custom YAML rules can also define [revocation](../../features/revocation.md).
 
-Kingfisher binds selected imported detectors to reviewed provider actions through
-its capability overlay; the importer does not execute Betterleaks 2.x `revoke` expressions. The Kingfisher
-rule format (YAML) also supports HTTP, multi-step HTTP, AWS, and GCP revocation:
+Confirm the affected workload and obtain authorization first. This example
+reads one GitHub PAT from standard input.
 
 ```bash
-kingfisher revoke --rule github-pat "$LEAKED_TOKEN"
-
-kingfisher revoke \
-  --rules-path ./custom-rules.yml \
-  --no-builtins \
-  --rule custom.provider.token \
-  "$LEAKED_TOKEN"
+kingfisher revoke --rule github-pat -
 ```
 
-Liquid templating powers these custom revocation flows, including multi-step operations for
-providers that require a lookup before disabling the credential. See
-[`docs/RULES.md`](https://github.com/mongodb/kingfisher/blob/main/docs/RULES.md#multi-step-revocation)
-for the schema.
-
-This matters in two scenarios:
-
-- **Mass revocation after a leak.** A laptop or a CI runner gets popped and
-  you have a list of live credentials. `kingfisher revoke` walks that list
-  without forcing a human to pivot between provider consoles.
-- **Automated response.** Wire `kingfisher revoke` into the same job that
-  scanned and validated, gated by an allow-list of rule IDs you've decided
-  are safe to auto-revoke (typically: short-lived CI tokens, dev-environment
-  secrets). The credential is dead before the on-call gets paged.
+GitHub can accept a report before revocation is complete. Verify the outcome
+with the provider. A scan or validation never invokes revocation automatically.
 
 ## The combined workflow
 
-In practice, these three capabilities collapse into one response workflow:
+Use `jq` to select verified-active findings with a recorded mapping, then
+inspect the original report. A mapping alone does not establish high risk.
 
 ```bash
-# 1. Scan + validate + map blast radius in one call
-kingfisher scan github --organization my-org \
-  --blast-radius \
-  --format json \
-  --output findings.json
-
-# 2. Pull just the live, high-blast-radius findings
-jq '.findings
-    | map(select(.validation.status == "Active"))
-    | map(select(.access_map != null))' \
-   findings.json > urgent.json
-
-# 3. Triage in the HTML viewer (or revoke programmatically)
+jq '[.access_map[]?.finding_fingerprints[]?] as $mapped
+    | [.findings[]
+       | select(.finding.validation.outcome == "verified_active")
+       | select(.finding.fingerprint as $id | $mapped | index($id) != null)
+       | {rule: .rule.id, path: .finding.path, line: .finding.line}]' findings.json
 kingfisher view findings.json
 ```
 
-That is the full incident loop in three steps: find, prioritize, revoke.
-
-## Why this is the right shape
-
-Most scanners stop at step one because going further is expensive: every
-provider has its own auth flow, its own permission model, its own
-revocation API. Kingfisher gets to a high-coverage version of all three by
-keeping the logic in YAML rule files (the same place the detection regex
-lives), reusing typed validators for the common families (AWS, GCP, JWT,
-Postgres, MongoDB, MySQL, JDBC, Azure Storage, Coinbase), and letting rule
-authors drop down to a `Raw` validator only for genuinely odd providers.
-
-The practical result is that new rules can ship with detection plus
-post-detection response logic, instead of detection today and validation or
-revocation on some later roadmap.
-
-If there is a provider you want validation or revocation support for, open
-an issue at [mongodb/kingfisher](https://github.com/mongodb/kingfisher/issues).
+Follow the [defender workflow](../../usage/defender-workflow.md) for containment,
+cleanup and verification.

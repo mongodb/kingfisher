@@ -37,6 +37,22 @@ otherSarif.finding.viewer_import.source_tool = "Another scanner";
 const originalSarif = sarif("a.txt");
 originalSarif.finding.fingerprint = otherSarif.finding.fingerprint = "shared";
 assert.equal(ctx.deduplicateFindings([originalSarif, otherSarif]).findings.length, 2);
+
+// Two reported Git locations of the same multipart credential belong together.
+// Different dependency values can correspond to different credentials for one principal.
+const aws = (line, captures) => ({ rule: { id: "betterleaks.aws-access-token" }, finding: {
+  snippet: "synthetic-secret", dependent_captures: captures,
+  fingerprint: String(line), path: "example.txt", line,
+  validation: { status: "Active Credential", response: '{"metadata":{"account":"example"}}' },
+} });
+const first = aws(1, { AKID: "test-id", SESSION: "test-session" });
+const repeated = aws(2, { SESSION: "test-session", AKID: "test-id" });
+const otherSession = aws(3, { AKID: "test-id", SESSION: "another-session" });
+const groups = ctx.groupFindingsBySecret([first, repeated, otherSession]);
+assert.equal(groups.length, 2);
+assert.equal(groups[0].items[0], first);
+assert.equal(groups[0].items[1], repeated);
+assert.equal(groups[1].items[0], otherSession);
 console.log("Viewer script syntax and import grouping regressions passed.");
 
 // Render a collapsed group: every distinct status must remain visible regardless of order.
@@ -82,7 +98,9 @@ for (const kind of ["validation", "revocation"]) {
   assert.equal(imported.finding.kingfisher_enrichment.match_strength, "commit");
   assert.equal(ctx.viewerActionCommand(imported, kind), "");
   const copied = [];
-  ctx.document = { getElementById: () => ({ classList: { add() {}, remove() {} } }) };
+  ctx.document = {
+    getElementById: () => ({ replaceChildren() {}, classList: { add() {}, remove() {}, toggle() {} } }),
+  };
   ctx.wireKfEnrichmentCopyButton = (...args) => copied.push(args[3]);
   ctx.renderKingfisherEnrichment(imported.finding);
   assert.deepEqual(copied, ["", ""]);

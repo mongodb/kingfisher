@@ -3,7 +3,7 @@
 These examples teach **in-process Node.js scanning**, not the Kingfisher CLI.
 They use the public SDK API and work from the checkout before npm publication.
 The distribution is `kingfisher-secret-scanner`. These examples target the
-prepared stable release **1.1.2**.
+prepared stable release **1.1.3**.
 
 ## Showcase: Kingfisher Workbench
 
@@ -53,8 +53,8 @@ node examples/quickstart.mjs
 See the [platform guide](https://github.com/mongodb/kingfisher/blob/main/docs/JAVASCRIPT.md#nodejs-and-vs-code-support)
 for the exact engines/CI matrix, Linux runtime and Windows VC++ Redistributable requirements.
 
-The build writes the host `.node` file and generated private loader/declarations.
-It does not publish anything. The examples' `../index.mjs` or `../index.cjs`
+The build copies the host `.node` file into `javascript/`. The loader and type
+declarations are checked in. The examples' `../index.mjs` or `../index.cjs`
 imports intentionally use this local SDK. The TypeScript example uses the package's
 public self-reference, which also resolves inside this checkout.
 
@@ -66,7 +66,7 @@ Consumers receive native binaries and do **not** need Rust or a local Kingfisher
 
 ```sh
 npm init -y
-npm install kingfisher-secret-scanner@1.1.2 --ignore-scripts
+npm install kingfisher-secret-scanner@1.1.3 --ignore-scripts
 ```
 
 Copy the chosen example **and its `fixtures/` dependencies**, preserving their
@@ -163,8 +163,8 @@ node examples/scan-project.mjs ../path-to-your-project
 ```
 
 Pipeline: **enumerate → expand archives → extract supported content → detect → report**.
-With paths supplied, the script loads the complete built-in catalog. With no
-arguments, it uses only the teaching rule and synthetic fixture project.
+With paths supplied, the script loads medium- and high-confidence built-ins.
+With no arguments, it uses only the teaching rule and synthetic fixture project.
 The script honors local ignores, skips symlinks and `.git`, and prints one redacted
 JSON object per input to **stdout**. Root input errors throw; recoverable nested
 walk/ignore errors invoke `onWarning`, which writes structured warnings to **stderr**
@@ -218,9 +218,9 @@ node examples/git-scopes.mjs ../my-repository staged
 For all-ref history, use `refs: null`; for a recent history window, add
 `sinceHours: 48` only to history mode. Time filters do not remove ancestry work.
 `maxCommits` / `maxInputs` fail rather than silently truncate coverage.
-Skipped oversized or missing blobs mean incomplete coverage: the script reports
-warnings and exits **2**. Other failures exit **1**. Success exits **0**.
-Missing blobs fail by default; the SDK never fetches them.
+Oversized blobs produce warnings and exit **2**. Missing blobs fail with exit **1**
+because the example sets `skipMissingBlobs: false`. The SDK never fetches them.
+Other failures exit **1**. Success exits **0**.
 
 Provenance is preserved through transforms. A selected `commit` is not proof of
 the first-ever introduction. Timestamps are decimal strings; emails/messages remain

@@ -1,99 +1,74 @@
 ---
 title: "LLM & Agent Integration"
-description: "Use Kingfisher with LLMs and AI agents. TOON output format for token-efficient scanning, prompt redaction, and structured output for automated workflows."
+description: "Use Kingfisher with LLMs and AI agents. Scan prompts and working trees offline, interpret results, and give an agent a custom-rule task."
 ---
 
 # LLM & Agent Integration
 
-For tool selection, start with the [scanner comparison guide](../comparisons/index.md).
-The [synthetic investigation tutorial](../blog/posts/2026-11-23-investigate-a-leaked-credential.md)
-demonstrates offline detection and separates it from live validation, access mapping,
-and explicit revocation.
-
-Kingfisher is designed to work seamlessly with LLMs and AI agent workflows. Whether you're building an automated security pipeline, using an AI coding assistant, or need to redact secrets from prompts before sending them to an LLM, Kingfisher has you covered.
-
-## TOON Output Format
-
-The **TOON** (Token-Optimized Output Notation) format is purpose-built for LLM consumption. It produces a flattened, token-efficient output that's easy for AI models to parse and reason about.
+To check a working tree before passing results to an agent, scan locally and
+redact captured values. Review paths and metadata before sharing the report.
 
 ```bash
-# Use TOON format for LLM-friendly output
-kingfisher scan /path/to/code --format toon
+kingfisher scan . --git-history none --no-validate --no-update-check --redact --format toon
 ```
 
-TOON is also available for `validate` and `revoke` subcommands:
+CLI scans normally include Git history and validate supported credentials with
+providers. The command above skips both and disables update checks. The
+[synthetic investigation tutorial](../blog/posts/2026-11-23-investigate-a-leaked-credential.md)
+walks through detection and triage without live credentials.
+
+## Ask an agent to add a rule
+
+Use the [copyable prompt](../rules/overview.md#ask-an-agent-to-add-a-rule)
+in a checkout of Kingfisher. Include the token format, where it appears and
+synthetic examples of values to accept and reject. Ask for a separate rule file,
+its loaded ID, an offline test and the scan command. Review the agent's results
+against the [YAML and TOML walkthrough](../rules/overview.md#write-and-test-a-detection-rule).
+
+## Inspect a prompt before forwarding it
 
 ```bash
-kingfisher validate --rule betterleaks.github-pat "ghp_xxx" --format toon
-kingfisher revoke --rule betterleaks.github-pat "ghp_xxx" --format toon
+kingfisher scan - --no-validate --no-update-check --redact --format toon < prompt.txt
 ```
 
-Betterleaks rules provide default validation where upstream defines it. Kingfisher supplies
-selected safe revocation actions through a bundle-validated capability overlay; Kingfisher custom YAML
-rules may also define a `revocation:` block.
+`--redact` changes the report only. Your application must block or sanitize
+the original prompt before sending it elsewhere. Treat a scan failure or
+timeout as an unchecked prompt. A clean scan means the enabled detectors
+found no reportable matches. It cannot guarantee the absence of secret data.
 
-!!! tip "When to use TOON"
-    Prefer `--format toon` when calling Kingfisher from an LLM or agent.
-    It uses fewer tokens than JSON while retaining all essential information,
-    and its flat row-based structure is easier for models to process than deeply nested JSON.
+## Choose an output format
 
-## JSON Output for Agents
+Use `--format toon` for compact rows, `--format json` to parse a complete
+report, or `--format jsonl` to process records line by line. Use
+`validation_outcome` in TOON or `finding.validation.outcome` in a JSON finding.
+A match with `not_attempted` has no validation result. The
+[output guide](../usage/basic-scanning.md#display-only-secrets-confirmed-active-by-third-party-apis)
+covers other outcomes and formats.
 
-For agents that need structured data for programmatic processing, JSON works well:
+## Scope a scan in CI
 
 ```bash
-# JSON output for structured processing
-kingfisher scan /path/to/code --format json --output findings.json
+# Staged changes only
+kingfisher scan . --staged --no-validate --no-update-check --redact --format toon
 
-# JSONL for streaming line-by-line processing
-kingfisher scan /path/to/code --format jsonl
+# Commits reachable from HEAD but not from origin/main
+kingfisher scan . --branch HEAD --since-commit origin/main \
+  --no-validate --no-update-check --redact --format json
+
+# Local files modified after TASK_START, an RFC 3339 timestamp or Unix seconds
+kingfisher scan ./worktree --git-history none --modified-after "$TASK_START" \
+  --no-validate --no-update-check --redact --format toon
 ```
 
-## Redacting Secrets from LLM Prompts
-
-A key use case is scanning text for secrets **before** sending it to an LLM. This prevents accidentally leaking credentials through AI prompts:
-
-```bash
-# Pipe text through Kingfisher to check for secrets before sending to an LLM
-cat prompt.txt | kingfisher scan - --format toon --no-validate
-```
-
-If Kingfisher finds secrets, your agent can redact them before forwarding the text.
-
-## CI/CD Integration with Agents
-
-Combine Kingfisher with your CI/CD pipeline and agent workflows:
-
-```bash
-# Scan only staged changes (pre-commit)
-kingfisher scan . --staged --quiet --no-update-check
-
-# Scan changes since a branch point (CI)
-kingfisher scan . --since-commit origin/main --format json
-
-# Scan only files modified in an agent worktree since task start (metadata-only skip for older files)
-kingfisher scan ./worktree --git-history none --modified-after "$TASK_START" --format toon
-
-# Exit codes for automated decision-making:
-# 0   = no findings
-# 200 = findings discovered
-# 205 = validated (live) findings discovered
-```
-
-## Available Output Formats
-
-| Format | Best For | Flag |
-|--------|----------|------|
-| **TOON** | LLM/agent consumption | `--format toon` |
-| **JSON** | Structured processing | `--format json` |
-| **JSONL** | Streaming/line processing | `--format jsonl` |
-| **SARIF** | IDE and GitHub integration | `--format sarif` |
-| **HTML** | Human review/audit reports | `--format html` |
-| **Pretty** | Terminal output (default) | `--format pretty` |
+Scan exit `0` means no visible findings after filtering, `200` means findings,
+and `205` means at least one visible verified-active credential. The examples
+above disable validation, so they should never return `205`. Check the
+[other exit codes](../usage/basic-scanning.md#exit-codes) and [coverage evidence](repository-audit.md)
+before marking a job successful.
 
 ## Embedding in Rust Applications
 
-For deep integration, use Kingfisher as a library in your Rust-based agent:
+Inside a function returning `anyhow::Result`, compile once and reuse the scanner.
 
 ```rust
 use std::sync::Arc;
@@ -111,7 +86,7 @@ let scanner = Scanner::with_config(database, ScannerConfig {
 let findings = scanner.scan_bytes(b"your supplied prompt")?;
 ```
 
-See [Rust Library Crates](../reference/library.md) for complete documentation.
+See the [Rust integration recipes](../reference/library.md#integration-recipes-for-rust-projects-and-llm-agents) for complete applications.
 
 ## Python Integration
 
@@ -138,3 +113,10 @@ Scan errors and timeouts propagate; handle them explicitly instead of forwarding
 an unchecked prompt. Input enumeration, extraction, live validation and revocation
 are separate operations. See the [Python SDK guide](../reference/python-bindings.md)
 and its commented examples for composition, limits and provenance.
+
+## Node.js and TypeScript
+
+The [Node SDK](../reference/javascript-bindings.md) runs the same engine in
+process. Start with the [custom-rule example](https://github.com/mongodb/kingfisher/blob/main/javascript/examples/custom-rules.mjs)
+or the [recipe guide](https://github.com/mongodb/kingfisher/blob/main/javascript/examples/README.md)
+for project and Git scans.

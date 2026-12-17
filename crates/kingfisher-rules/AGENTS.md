@@ -17,10 +17,11 @@ just to enable optional fallback behavior.
 
 ## Automating rule authoring
 
-1. Read the issue, [the custom-rule reference](../../docs/RULES.md), and the pinned catalog.
-   Check rule IDs and capabilities before adding coverage. Put requested custom rules in a
-   clearly named pack outside `data/`. Use the built-in catalog workflow below for upstream
-   changes. Record the detection and validation coverage needed to retire a temporary rule.
+1. Read the request and the [custom-rule walkthrough](../../docs/RULES.md#ask-an-agent-to-add-a-rule).
+   Compare the [catalog](../../docs-site/docs/rules/builtin-rules.md) with the requested
+   format. Put custom rules in a dedicated pack such as `custom-rules/<org>/`, outside
+   `data/`, `generated/` and `custom-rules/llm-providers/`. That last directory is a
+   generator input. Record the coverage needed to retire a temporary rule.
 2. Establish the credential format from provider documentation, versioned API specs, pinned
    official SDKs or service source, and authorized disposable keys. Write detection expressions
    and derive request logic from the provider contract. For coverage comparisons, use public
@@ -61,18 +62,22 @@ just to enable optional fallback behavior.
 
 ## Testing a custom rule pack
 
-Run these from the repository root using the current checkout's binary when available:
+From the repository root, set `RULES_PATH` to the pack and `FIXTURE_PATH` to a
+separate synthetic input. Use the checkout's CLI when available. For YAML with
+examples, add `--warnings-as-errors` to `rules check`. Custom TOML has no
+inline examples and the resulting missing-examples warning is expected.
 
 ```sh
-kingfisher rules check --rules-path "$RULES_PATH" --load-builtins=false \
-  --warnings-as-errors --no-update-check
+kingfisher rules check --rules-path "$RULES_PATH" --load-builtins=false --no-update-check
 kingfisher scan "$FIXTURE_PATH" --rules-path "$RULES_PATH" --load-builtins=false \
-  --no-validate --redact --format toon --no-update-check
+  --no-validate --format toon --no-update-check
 ```
 
 - `rules check` tests individual examples through the detection filters. Scan fixtures to
   check actual reported captures, dependency resolution, ambiguity, and co-loading with the
-  relevant built-ins. Scan exit codes `200` and `205` indicate findings and validated findings.
+  relevant built-ins. Check positives (exit `200`) and negatives (`0`) separately. Inspect
+  exact captures only on synthetic inputs. Add `--redact` for sensitive material. For a helper,
+  use `--include-hidden-findings` on a synthetic fixture to see its match.
 - Replay provider-shaped responses against a local stub with a temporary copy of the rules
   pointed at loopback and internal IP access allowed only for that test. Assert the request
   method, path, headers, target selection, and result. Exercise success, malformed success,
@@ -105,7 +110,8 @@ kingfisher scan "$FIXTURE_PATH" --rules-path "$RULES_PATH" --load-builtins=false
   [LLM provider rule notes](../../custom-rules/llm-providers/PROVENANCE.md). For each rule ID,
   including helpers, record the input format evidence, independently chosen constraints,
   validation and revocation contracts, source links, and review date. Include `references` in
-  every custom and first-party rule, including helpers. Prefer GitHub permalinks to the exact
+  every custom and first-party YAML rule, including helpers. Custom TOML rejects this key.
+  Record its sources in the adjacent provenance notes. Prefer GitHub permalinks to the exact
   vendor SDK, CLI, or service code. Use a full commit SHA and line ranges for the relevant
   key format, authentication, request, or response. Cite official API documentation when it
   supplies additional contract details. The bundle supplies pinned upstream detector references.
@@ -179,10 +185,9 @@ renaming a rule from `kingfisher.*` to `betterleaks.*` preserves existing baseli
      Verify that shared matches preserve `(secret_value, offset_start, offset_end, finding_fingerprint)`.
      Document formats the upstream rule misses and changes to its validation contract. These
      differences do not justify keeping a parallel first-party provider rule.
-   - If an upstream capture-span change is unavoidable, do not silently break baselines: explicitly
-     flag the span-changing migration in the alias table so baseline loading and `--manage-baseline`
-     can bridge/rewrite matching `(repository_id, path, line, old_rule_id)` entries safely without
-     broadly suppressing unrelated secrets.
+   - If a span change is unavoidable, document its baseline impact and test the migration.
+     Selector aliases alone cannot rewrite fingerprints. Do not suppress other findings
+     simply because they share a path and line.
 2. **CLI and config rule selectors (`--rule`, `--exclude-rule`, `rules.disabled`)**:
    - Map retired credential selectors with a replacement in `data/legacy-rule-aliases.yml`.
      Unqualified entries map `kingfisher.<family>` (including a legacy ordinal suffix) for scans.

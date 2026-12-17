@@ -60,7 +60,7 @@ reuses the retained snapshot without another validation request.
 Direct `Revoker::revoke` uses only the primary action and rejects reserved HTTP
 endpoint-selection variables; use `revoke_validated` for fallback environments.
 Existing YAML/TOML rules need no edits.
-Reuse shares logic, not the primary destination.
+Reuse requires explicit replacement URLs for each action.
 The selected environment stays in the private credential snapshot. See the
 [runnable fallback example](examples/http_fallbacks.rs). Source-aware
 custom filters can use `Scanner::scan_blob_with_attributes` with caller-supplied
@@ -119,6 +119,14 @@ Core uses the compatible 1.0.4 patch release; Python SDK 1.5.0 remains compatibl
 
 ## Custom rules and configuration
 
+To load rule files, add `kingfisher-rules = "4.0.0"` and use
+`Rules::from_paths` with `RulesDatabase::from_rule_collection` as in
+[scan_custom_rules.rs](examples/scan_custom_rules.rs). A directory may mix
+Kingfisher YAML and Betterleaks TOML. YAML IDs are preserved and TOML IDs gain
+the `custom.` prefix. This loader includes only the supplied rules.
+
+To define a rule in memory, use `RuleSyntax::new`.
+
 ```rust
 use std::sync::Arc;
 use kingfisher_scanner::{Rule, RuleSyntax, RulesDatabase, Scanner, ScannerConfig};
@@ -168,10 +176,12 @@ their historical finding-location association. See the
 
 With `validation`, typed credential URI syntax checks run offline during detection.
 Explicit `verify_candidates` opt-ins use shared fixed-origin eligibility and bounded
-credential pairing; unresolved searches never establish inactivity. Identical rules
-and resolved inputs reuse definitive active/inactive results within each validation
-batch, preserving all occurrences even when remaining attempt budgets differ. Inconclusive failures and
-cancellations are not memoized; later occurrences can retry and separate batches recheck.
+credential pairing. Unresolved searches cannot establish inactivity.
+
+Within one batch, identical rules and resolved inputs share completed checks,
+including inconclusive results. A later occurrence with a larger remaining time
+budget can retry a deadline failure once. Cancellation discards unfinished work.
+Each occurrence still gets its own result, and a new batch checks again.
 
 Use `scan_file(path)?`, `scan_blob(&blob)?`, or `scan_blob_at_path(&blob, source_path)?`
 when scanning files or applying path-aware rules. Errors propagate; an empty successful
@@ -217,7 +227,8 @@ scratch allocation or reentrant borrowing errors; prefer `try_with`.
 
 - Defaults: Base64 detection enabled (one decoding layer), redaction disabled,
   cross-call deduplication disabled, rule-defined entropy thresholds.
-- `enable_dedup` suppresses previously reported content at the same source path.
+- `enable_dedup` suppresses previously reported content at the same source path
+  with the same source attributes.
   Concurrent first scans may both return findings. This cache grows until
   `reset_dedup()` or scanner drop; leave it disabled for independent requests.
   In-flight scans may commit entries after a reset; finish them before resetting a batch.
@@ -324,8 +335,9 @@ let (index, rule) = database.rules().iter().enumerate()
     .ok_or_else(|| anyhow::anyhow!("rule not loaded"))?;
 println!("{}", rule.syntax().pattern);
 println!("{}", database.anchored_regexes()[index].as_str());
-println!("{}", serde_json::to_string_pretty(&rule.syntax().validation)?);
-println!("{}", serde_json::to_string_pretty(&rule.syntax().revocation)?);
+let inspected = rule.syntax().redacted_for_inspection();
+println!("{}", serde_json::to_string_pretty(&inspected.validation)?);
+println!("{}", serde_json::to_string_pretty(&inspected.revocation)?);
 # Ok::<(), anyhow::Error>(())
 ```
 
@@ -350,8 +362,9 @@ cargo run --locked -p kingfisher-scanner --example inspect_rules -- betterleaks.
 ```
 
 Use repeated `--rules-path PATH` to add custom YAML/TOML rules and `--no-builtins`
-to inspect only your custom catalog. Output contains rule configuration, including
-custom literals, rather than redacted findings. See `--help` for all options.
+to inspect only your custom catalog. `redacted_for_inspection()` masks literal
+OAuth2 usernames, passwords and client secrets. Other custom literals can
+still be sensitive. See `--help` for all options.
 
 ## Runnable examples
 
@@ -437,11 +450,8 @@ revocation-only variables prevent resolved action inputs even after active valid
 `same_revocation_target(&other)` compares original rule/action definitions and
 complete resolved action inputs for application-owned deduplication.
 
-The Python SDK builds text/file preparation and batch convenience methods on
-these shared primitives; see the [SDK guide](../../docs/PYPI.md).
-
-With `validation`, `Revoker` provides explicit rule-driven revocation without
-CLI dependencies:
+The [Python SDK](../../docs/PYPI.md) and [Node SDK](../../docs/JAVASCRIPT.md)
+use these primitives for text and file preparation and batch revocation.
 
 For scan/validate workflows, call `Revoker::revoke_validated(&result).await?` on a
 verified active `ValidatedFinding`. Its `credential: Option<ResolvedCredential>`
@@ -523,6 +533,11 @@ Budgeted TAR/ZIP/ASAR extraction rejects malformed or unsafe members and staging
 I/O errors for the whole root, without returning partial members. Legacy
 best-effort entry points still skip unsafe entries; these checks do not guarantee
 complete coverage of every archive format.
+
+Outlook `.msg` extraction returns in-memory members. Attachment names remain
+logical paths, so host filename limits do not prevent scanning the message.
+`decompress_file_with_budget` counts inspected streams and includes decoded
+UTF-8 text, field separators, binary properties and attachments in its byte limit.
 
 Owned directories from `decompress_file_to_temp` use Unix mode 0700; standalone
 decoded files created without an output directory use mode 0600 and require caller

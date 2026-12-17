@@ -12,7 +12,7 @@ import subprocess
 PACK = Path(__file__).resolve().parent
 WEIGHTS = {"blast": 30, "leak": 25, "growth": 20, "precision": 15, "validation": 10}
 COMPARATORS = {
-    "Betterleaks (pin)": "betterleaks_v2.0.0-rc.17",
+    "Betterleaks (pin)": "betterleaks_v2.0.3",
     "Titus": "titus",
     "GitHub": "github_secret_scanning",
 }

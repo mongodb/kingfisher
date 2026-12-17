@@ -181,6 +181,7 @@ pub struct FiltersConfig {
     pub extraction_depth: Option<usize>,
     pub no_inline_ignore: Option<bool>,
     pub no_ignore_if_contains: Option<bool>,
+    pub no_safe_list: Option<bool>,
     /// Additive — merged with `--ignore-comment`.
     #[serde(default)]
     pub extra_ignore_comments: Vec<String>,

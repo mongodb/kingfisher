@@ -43,6 +43,9 @@ fn decompress_viewer_bundle(data: &[u8]) -> Result<HashMap<String, Bytes>> {
         .read_to_end(&mut decoded)
         .context("failed to decompress embedded viewer asset bundle")?;
 
+    // The assets live for the rest of the process. Share a single allocation
+    // without retaining the spare capacity from read_to_end.
+    let decoded = Bytes::from(decoded.into_boxed_slice());
     let mut cursor = BundleCursor::new(&decoded);
     if cursor.take(VIEWER_BUNDLE_MAGIC.len())? != VIEWER_BUNDLE_MAGIC {
         anyhow::bail!("embedded viewer asset bundle has an invalid header");
@@ -60,7 +63,7 @@ fn decompress_viewer_bundle(data: &[u8]) -> Result<HashMap<String, Bytes>> {
         })?;
         let name = std::str::from_utf8(cursor.take(name_len)?)
             .context("embedded viewer asset bundle contains a non-UTF-8 path")?;
-        assets.insert(name.to_owned(), Bytes::copy_from_slice(cursor.take(contents_len)?));
+        assets.insert(name.to_owned(), decoded.slice_ref(cursor.take(contents_len)?));
     }
     if !cursor.remaining.is_empty() {
         anyhow::bail!("embedded viewer asset bundle has trailing data");
@@ -104,7 +107,8 @@ pub const DEFAULT_ADDRESS: &str = "127.0.0.1";
 #[derive(clap::Args, Debug)]
 pub struct ViewArgs {
     /// Paths to JSON/JSONL/SARIF reports or directories containing them.
-    /// Multiple files are merged and deduplicated by fingerprint.
+    /// The viewer merges scan findings by source tool and fingerprint.
+    /// Diff reports keep distinct comparison IDs separate.
     /// Directories are scanned (non-recursively) for .json/.jsonl/.sarif files.
     #[arg(value_name = "REPORT", value_hint = clap::ValueHint::AnyPath)]
     pub reports: Vec<PathBuf>,
@@ -483,8 +487,21 @@ mod tests {
 
     use super::{
         VIEWER_BUNDLE_MAGIC, decompress_viewer_bundle, ensure_port_available, expand_tilde,
-        is_report_extension, serve, viewer_url,
+        is_report_extension, serve, viewer_assets, viewer_url,
     };
+
+    #[test]
+    fn viewer_bundle_contains_only_public_assets() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs").join("viewer");
+        let expected =
+            ["index.html", "investigation-demo.json", "kingfisher_logo.png", "sample-report.json"];
+        let assets = viewer_assets();
+        assert_eq!(assets.len(), expected.len());
+        for name in expected {
+            let contents = std::fs::read(root.join(name)).unwrap();
+            assert!(assets[name].as_ref() == contents, "embedded asset differs from {name}");
+        }
+    }
 
     #[tokio::test]
     async fn viewer_http_routes_preserve_response_contract() {
@@ -524,7 +541,7 @@ mod tests {
         assert_eq!(get_report.headers()[header::CONTENT_TYPE], "application/json; charset=utf-8");
         assert_eq!(get_report.bytes().await.unwrap(), report);
 
-        for path in ["//report", "/%69ndex.html"] {
+        for path in ["//report", "/%69ndex.html", "/AGENTS.md", "/app.js"] {
             let missing = client.get(format!("{endpoint}{path}")).send().await.unwrap();
             assert_eq!(missing.status(), StatusCode::NOT_FOUND, "{path}");
             assert_eq!(missing.headers()[header::CACHE_CONTROL], "no-store");

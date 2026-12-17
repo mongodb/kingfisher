@@ -55,17 +55,17 @@ Run this command from the directory containing `kingfisher-practice`.
 
 ```bash
 kingfisher scan ./kingfisher-practice \
-    --no-validate \
+    --no-validate --no-update-check \
     --format json \
     --output practice-findings.json
 ```
 
-`--no-validate` disables credential checks. The report is written outside the
-scanned directory so later scans do not scan their own reports.
+`--no-validate` disables credential checks. `--no-update-check` also disables
+the CLI's release check. Saving the report outside the scanned directory
+keeps it out of later scans.
 
-With Kingfisher 2.20.0, this fixture produces one finding and exit code `200`.
-That exit code means a visible finding was detected. It is an expected result
-for this exercise, not a scanner failure.
+Expect one visible finding and exit code `200`. If your shell or CI job stops
+on nonzero exit codes, handle this expected result before continuing.
 
 Read a few fields from the report without printing the token.
 
@@ -124,7 +124,7 @@ Run the same scan with a new report path.
 
 ```bash
 kingfisher scan ./kingfisher-practice \
-    --no-validate \
+    --no-validate --no-update-check \
     --format json \
     --output practice-clean.json
 ```
@@ -212,9 +212,10 @@ not run this action automatically. If the credential type cannot be revoked
 through Kingfisher, use the provider's own rotation or revocation process.
 See [supported revocation](../../features/revocation.md).
 
-Check the provider result and validate again to confirm the old credential is
-rejected. Remove the value from current source and review retained copies in
-history, artifacts, logs, and forks. Revocation does not erase those copies.
+GitHub's HTTP 202 means it accepted the report. Confirm that the old
+credential is rejected before considering containment complete. Remove the
+value from current source and review retained copies in history, artifacts,
+logs, and forks. Revocation does not erase those copies.
 
 Rescan the affected scope and preserve the report with its coverage evidence.
 A revoked value may still be detected because detection and credential activity

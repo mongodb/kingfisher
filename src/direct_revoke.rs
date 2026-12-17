@@ -17,8 +17,7 @@ use aws_config::{
     provider_config::ProviderConfig,
 };
 use aws_types::region::Region;
-use liquid::Object;
-use liquid_core::{Value, ValueView};
+use liquid::{Object, ValueView, model::Value};
 use reqwest::Client;
 use tracing::debug;
 

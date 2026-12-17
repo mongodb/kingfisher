@@ -95,8 +95,7 @@ fn findings(command: &mut assert_cmd::Command, clones: &Path, format: &str) -> R
     command.args(["--format", format]);
     let report_path = clones.with_extension("toon");
     if format == "toon" {
-        // Stdout streams per-repository envelopes and a final scan summary.
-        // A report file is one combined envelope and exercises post-cleanup reporting.
+        // Exercise file output alongside JSON stdout after clone cleanup.
         command.arg("--output").arg(&report_path);
     }
     let assertion = command.assert().code(200);
@@ -105,17 +104,9 @@ fn findings(command: &mut assert_cmd::Command, clones: &Path, format: &str) -> R
         let report: Value = toon_format::decode_default(&fs::read_to_string(report_path)?)?;
         return Ok(report["findings"].as_array().unwrap().clone());
     }
-    let mut findings = Vec::new();
-    // JSON stdout also contains a separate scan summary.
-    for report in
-        serde_json::Deserializer::from_slice(&assertion.get_output().stdout).into_iter::<Value>()
-    {
-        let report = report?;
-        if let Some(records) = report["findings"].as_array() {
-            findings.extend(records.iter().map(|record| record["finding"].clone()));
-        }
-    }
-    Ok(findings)
+    let report: Value = serde_json::from_slice(&assertion.get_output().stdout)?;
+    let records = report["findings"].as_array().unwrap();
+    Ok(records.iter().map(|record| record["finding"].clone()).collect())
 }
 
 #[tokio::test(flavor = "multi_thread")]

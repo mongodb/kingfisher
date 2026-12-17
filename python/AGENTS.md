@@ -13,6 +13,9 @@ Guidance for extending and maintaining the Python SDK.
   be able to supply their own inputs and choose capabilities independently.
 - The distribution is `kingfisher-secret-scanner`; the public import is
   `kingfisher_sdk`. Treat `_native` as the implementation bridge.
+- Use [the binding manifest](../crates/kingfisher-python/Cargo.toml) for the SDK
+  version and [pyproject.toml](../pyproject.toml) for the Python minimum.
+  The separate `pypi/` project packages the CLI.
 
 ## Architecture and Ownership
 
@@ -63,6 +66,9 @@ explicit action; enumeration, detection, and validation must not invoke it.
 - Existing YAML/TOML rules must work without edits. HTTP fallback execution defaults
   to off, both primary-reuse booleans default to false, and revocation reuse requires its
   own explicit opt-in and replacement URL(s). Never fail over mutation targets.
+- Follow [the rule guide](../docs/RULES.md) for rule changes. Preserve YAML IDs,
+  TOML's `custom.` namespace and offline `Rules.detail()` inspection. Mask literal
+  OAuth2 credentials in inspection copies without altering executable rules.
 - Treat exports in `kingfisher_sdk.__all__`, result objects, iterator behavior,
   redaction, deduplication state, and reset behavior as user-facing APIs.
 - Define ordering, grouping, laziness, ownership, and lifetime guarantees. Preserve
@@ -139,12 +145,16 @@ explicit action; enumeration, detection, and validation must not invoke it.
   commands from the repository root include:
 
   ```bash
-  uv run maturin develop --locked --profile dev
+  uv sync --locked --no-install-project
+  uv run --no-sync maturin develop --locked --profile dev
   uv run --no-sync pytest python/tests
   cargo check --locked -p kingfisher-python
   cargo clippy --locked -p kingfisher-python --all-targets -- -D warnings
   ```
 
+- For a focused custom-rule check with an up-to-date extension, run
+  `uv run --no-sync pytest python/tests/test_pattern_requirements.py python/tests/test_betterleaks_v2.py python/tests/test_oauth2_inspection.py`.
+  These tests use local fixtures and loopback mocks.
 - Run affected shared Rust and CLI regressions when canonical behavior moves or
   changes. Check shared-crate default and relevant optional-feature builds.
 - Follow the repository's Windows verification policy for filesystem, Git, and

@@ -6,7 +6,8 @@ use super::*;
 struct ToonReportEnvelope {
     schema: &'static str,
     scan: ToonScanMetadata,
-    findings: Vec<ToonFindingRecord>,
+    #[serde(serialize_with = "serialize_findings")]
+    findings: Vec<FindingReporterRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     access_map: Option<Vec<AccessMapEntry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -24,66 +25,75 @@ struct ToonScanMetadata {
     summary: ScanReportSummary,
 }
 
+// Project each record as it is serialized. This avoids allocating a second
+// vector of findings and copying each snippet and its metadata.
+fn serialize_findings<S: serde::Serializer>(
+    records: &[FindingReporterRecord],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_seq(records.iter().map(ToonFindingRecord::from_record))
+}
+
 #[derive(Serialize)]
-struct ToonFindingRecord {
-    title: String,
-    rule_id: String,
-    rule_name: String,
-    description: String,
-    validation_status: String,
+struct ToonFindingRecord<'a> {
+    title: &'a str,
+    rule_id: &'a str,
+    rule_name: &'a str,
+    description: &'a str,
+    validation_status: &'a str,
     validation_outcome: kingfisher_core::ValidationOutcome,
-    path: String,
+    path: &'a str,
     line: u32,
     column_start: u32,
     column_end: u32,
-    confidence: String,
+    confidence: &'a str,
     entropy: f32,
-    language: String,
-    fingerprint: String,
-    snippet: String,
-    validation_response: Option<String>,
-    encoding: Option<String>,
-    validate_command: Option<String>,
-    revoke_command: Option<String>,
-    blast_radius_command: Option<String>,
+    language: &'a str,
+    fingerprint: &'a str,
+    snippet: &'a str,
+    validation_response: Option<&'a str>,
+    encoding: Option<&'a str>,
+    validate_command: Option<&'a str>,
+    revoke_command: Option<&'a str>,
+    blast_radius_command: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    git_repository_id: Option<serde_json::Value>,
-    git_repository_url: Option<String>,
-    git_commit_id: Option<String>,
-    git_commit_url: Option<String>,
-    git_author_name: Option<String>,
-    git_author_email: Option<String>,
-    git_committer_name: Option<String>,
-    git_committer_email: Option<String>,
-    git_file_url: Option<String>,
+    git_repository_id: Option<&'a serde_json::Value>,
+    git_repository_url: Option<&'a str>,
+    git_commit_id: Option<&'a str>,
+    git_commit_url: Option<&'a str>,
+    git_author_name: Option<&'a str>,
+    git_author_email: Option<&'a str>,
+    git_committer_name: Option<&'a str>,
+    git_committer_email: Option<&'a str>,
+    git_file_url: Option<&'a str>,
 }
 
-impl ToonFindingRecord {
-    fn from_record(record: &FindingReporterRecord) -> Self {
+impl<'a> ToonFindingRecord<'a> {
+    fn from_record(record: &'a FindingReporterRecord) -> Self {
         let git = record.finding.git_metadata.as_ref();
 
         Self {
-            title: record.rule.title.clone(),
-            rule_id: record.rule.id.clone(),
-            rule_name: record.rule.name.clone(),
-            description: record.rule.description.clone(),
-            validation_status: record.finding.validation.status.clone(),
+            title: &record.rule.title,
+            rule_id: &record.rule.id,
+            rule_name: &record.rule.name,
+            description: &record.rule.description,
+            validation_status: &record.finding.validation.status,
             validation_outcome: record.finding.validation.outcome,
-            path: record.finding.path.clone(),
+            path: &record.finding.path,
             line: record.finding.line,
             column_start: record.finding.column_start,
             column_end: record.finding.column_end,
-            confidence: record.finding.confidence.clone(),
+            confidence: &record.finding.confidence,
             entropy: record.finding.entropy.parse().unwrap_or_default(),
-            language: record.finding.language.clone(),
-            fingerprint: record.finding.fingerprint.clone(),
-            snippet: record.finding.snippet.clone(),
-            validation_response: non_empty(record.finding.validation.response.clone()),
-            encoding: record.finding.encoding.clone(),
-            validate_command: record.finding.validate_command.clone(),
-            revoke_command: record.finding.revoke_command.clone(),
-            blast_radius_command: record.finding.blast_radius_command.clone(),
-            git_repository_id: git.and_then(|git| git.get("repository_id")).cloned(),
+            language: &record.finding.language,
+            fingerprint: &record.finding.fingerprint,
+            snippet: &record.finding.snippet,
+            validation_response: non_empty(&record.finding.validation.response),
+            encoding: record.finding.encoding.as_deref(),
+            validate_command: record.finding.validate_command.as_deref(),
+            revoke_command: record.finding.revoke_command.as_deref(),
+            blast_radius_command: record.finding.blast_radius_command.as_deref(),
+            git_repository_id: git.and_then(|git| git.get("repository_id")),
             git_repository_url: json_string(git, &["repository_url"]),
             git_commit_id: json_string(git, &["commit", "id"]),
             git_commit_url: json_string(git, &["commit", "url"]),
@@ -96,17 +106,17 @@ impl ToonFindingRecord {
     }
 }
 
-fn json_string(value: Option<&serde_json::Value>, path: &[&str]) -> Option<String> {
+fn json_string<'a>(value: Option<&'a serde_json::Value>, path: &[&str]) -> Option<&'a str> {
     let mut current = value?;
     for segment in path {
         current = current.get(*segment)?;
     }
-    current.as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string)
+    current.as_str().and_then(non_empty)
 }
 
-fn non_empty(value: String) -> Option<String> {
+fn non_empty(value: &str) -> Option<&str> {
     let trimmed = value.trim();
-    if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 impl DetailsReporter {
@@ -115,57 +125,21 @@ impl DetailsReporter {
         mut writer: W,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
-        let envelope = self.build_report_envelope(args)?;
+        let envelope = self.build_report_records(args)?;
+        let metadata =
+            self.build_report_metadata(args, &envelope.findings, envelope.access_map.as_ref());
         let payload = ToonReportEnvelope {
             schema: "kingfisher.toon.v1",
             scan: ToonScanMetadata {
-                generated_at: envelope
-                    .metadata
-                    .as_ref()
-                    .map(|metadata| metadata.generated_at.clone())
-                    .unwrap_or_default(),
-                scan_timestamp: envelope
-                    .metadata
-                    .as_ref()
-                    .map(|metadata| metadata.scan_timestamp.clone())
-                    .unwrap_or_default(),
-                target: envelope.metadata.as_ref().and_then(|metadata| metadata.target.clone()),
-                kingfisher_version: envelope
-                    .metadata
-                    .as_ref()
-                    .map(|metadata| metadata.kingfisher_version.clone())
-                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
-                latest_version_available: envelope
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.latest_version_available.clone()),
-                update_check_status: envelope
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.update_check_status.clone()),
-                summary: envelope.metadata.map(|metadata| metadata.summary).unwrap_or(
-                    ScanReportSummary {
-                        findings: envelope.findings.len(),
-                        active_findings: 0,
-                        inactive_findings: 0,
-                        locally_derived_findings: 0,
-                        invalid_material_findings: 0,
-                        unknown_validation_findings: 0,
-                        access_map_identities: envelope.access_map.as_ref().map_or(0, Vec::len),
-                        rules_applied: None,
-                        confidence_level: args.confidence.to_string(),
-                        custom_rules_used: !args.rules.rules_path.is_empty()
-                            || !args.rules.load_builtins,
-                        successful_validations: None,
-                        failed_validations: None,
-                        skipped_validations: None,
-                        blobs_scanned: None,
-                        bytes_scanned: None,
-                        scan_duration_seconds: None,
-                    },
-                ),
+                generated_at: metadata.generated_at,
+                scan_timestamp: metadata.scan_timestamp,
+                target: metadata.target,
+                kingfisher_version: metadata.kingfisher_version,
+                latest_version_available: metadata.latest_version_available,
+                update_check_status: metadata.update_check_status,
+                summary: metadata.summary,
             },
-            findings: envelope.findings.iter().map(ToonFindingRecord::from_record).collect(),
+            findings: envelope.findings,
             access_map: envelope.access_map,
             audit: envelope.audit,
         };

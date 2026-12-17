@@ -4,7 +4,7 @@
   "frames": [
     {
       "path": "../assets/screenshots/blast-radius-investigation.jpg",
-      "caption": "Inspect policies, capability risk, and evidence",
+      "caption": "Compare observed API calls with conditional access",
       "seconds": 5
     },
     {

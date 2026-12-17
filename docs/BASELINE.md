@@ -54,7 +54,8 @@ automatically; no repository-to-file mapping is required on the command line.
 
 ```bash
 kingfisher scan /path/to/code \
-  --baseline-file /path/to/baseline-file.yml
+  --confidence low \
+  --baseline-file ./baseline-file.yml
 ```
 
 The `kingfisher-files`, `kingfisher-auto-files`, and `kingfisher-docker-files` pre-commit hooks
@@ -71,6 +72,7 @@ KF_BITBUCKET_USERNAME="scanner" KF_BITBUCKET_TOKEN="$BITBUCKET_TOKEN" \
   kingfisher scan bitbucket \
   --project SEC \
   --api-url https://bitbucket.example.com/rest/api/1.0/ \
+  --confidence low \
   --baseline-file ./sec-project-baseline.yml
 ```
 
@@ -131,8 +133,9 @@ scan scope with both options:
 
 ```bash
 kingfisher scan /path/to/code \
+  --confidence low \
   --manage-baseline \
-  --baseline-file /path/to/baseline-file.yml
+  --baseline-file ./baseline-file.yml
 ```
 
 During a multi-repository scan, workers only read the already-loaded baseline. After every

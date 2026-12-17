@@ -2,27 +2,52 @@
 
 [← Back to README](../README.md)
 
-Use the **Kingfisher rule format** (`.yml` or `.yaml`) or **Betterleaks TOML** (`.toml`)
-to add custom detectors. Both formats work with `--rules-path`, including directories
-containing both formats. Give YAML rules a unique, organization-specific ID; Kingfisher
-uses it as written. Custom TOML IDs automatically get the `custom.` prefix.
+To add a detector for your organization, write a rule file and pass it to
+`--rules-path`. No rebuild or catalog update is needed. Start with the
+[working example](#write-and-test-a-detection-rule) or [give an agent the task](#ask-an-agent-to-add-a-rule).
 
-This guide covers authoring. See the [built-in rules catalog](../docs-site/docs/rules/builtin-rules.md)
-for specific detectors and their capabilities, or run `kingfisher rules list --no-update-check`
-to inspect the rules in your installed binary. `rules list` supports `pretty` and `json`.
+| Goal | Where to start |
+| --- | --- |
+| Detect a custom format and test it in one file | [Kingfisher YAML](#write-and-test-a-detection-rule) with inline positive and negative examples |
+| Use an existing Betterleaks rule or prepare an upstream contribution | [Betterleaks TOML](#betterleaks-toml) with separate test fixtures |
+| Match a key and a nearby secret | [Components and dependencies](#components-and-dependencies) |
+| Reduce false positives | [Regex authoring](#regex-authoring), [character requirements](#character-requirements), [checksums](#checksum-intelligence) |
+| Extend a detector | [YAML fields](#rule-schema), [validation](#validation-types), [revocation](#revocation), [SDKs](#using-rules-from-the-sdks) |
+| Change the catalog shipped with Kingfisher | [Built-in rule contributions](#built-in-rule-contributions) |
 
-Contribute generally useful detectors and validation improvements to
-[Betterleaks](https://github.com/betterleaks/betterleaks). If the pinned Betterleaks catalog
-covers a provider, do not ship a competing first-party detector, even if it has broader
-coverage or different validation. See the [first-party exception policy](../crates/kingfisher-rules/data/kingfisher-rules.md)
-and the [bundle and provenance reference](../crates/kingfisher-rules/README.md#readable-rule-catalogs).
-Veles inputs and the capability overlay are part of bundle maintenance, not custom rule formats.
+## Ask an agent to add a rule
+
+Point the agent at this repository and supply a format specification or a link to
+one, the places a token can appear, and examples of near misses. Use **synthetic
+values only**. Replace the fictional Acme details in this prompt with your own.
+
+```text
+Read AGENTS.md, crates/kingfisher-rules/AGENTS.md and docs/RULES.md.
+Check for existing coverage. Add a detection-only Kingfisher YAML rule in
+custom-rules/acme/build.yml with ID acme.build-token. The format is a line
+assigning ACME_BUILD_TOKEN to acme_bt_ followed by exactly 24 ASCII letters
+or digits, including at least one digit. Allow spaces or tabs around "=".
+Report only the token. Reject a different variable, a wrong length, and an
+all-letter suffix. Include synthetic examples and document the format source.
+
+Run rules check and scan positive and negative fixtures offline with built-ins
+disabled. Verify the selected value, rule ID, finding count and exit codes.
+Repeat the fixture scan with built-ins to check for overlap. Show the changed
+files, test results, limitations and the command to use the rule. Do not
+modify the bundled catalog, contact a provider or use real credentials.
+```
+
+For a real rule, distinguish documented constraints from heuristics. If the format
+is unknown, ask for a specification before inferring a pattern from a masked key.
+Keep private packs outside public source control. The existing
+[`custom-rules/llm-providers/`](../custom-rules/llm-providers/) directory feeds the
+built-in bundle. Put independent packs in their own directory.
 
 ## Write and test a detection rule
 
-Save this complete example as `company.yml`. It reports the token, not the assignment.
-The positive example is synthetic; the negative example that lacks digits tests a filter,
-not just a regex mismatch.
+Save this file as `company.yml` in a scratch directory. The assignment anchors the
+match, the parentheses select the secret, and `min_digits` rejects a plausible
+lookalike. A single-quoted YAML string preserves regex backslashes.
 
 ```yaml
 rules:
@@ -30,55 +55,156 @@ rules:
     name: Acme build token
     pattern: '(?m)^[ \t]*ACME_BUILD_TOKEN[ \t]*=[ \t]*(acme_bt_[A-Za-z0-9]{24})[ \t]*\r?$'
     confidence: medium
-    min_entropy: 3.5
     pattern_requirements:
       min_digits: 1
     examples:
       - 'ACME_BUILD_TOKEN=acme_bt_K2j9Wp4vNx7sLd5cRt8mQe3Y'
+      - 'ACME_BUILD_TOKEN = acme_bt_K2j9Wp4vNx7sLd5cRt8mQe3Y'
     negative_examples:
       - 'ACME_BUILD_TOKEN=acme_bt_KXjYWpvNNxSsLdFcRtdmQeAY'
+      - 'ACME_BUILD_TOKEN=acme_bt_K2j9Wp4vNx7sLd5cRt8mQe3Y9'
+      - 'ACME_BUILD_TOKEN=acme_bt_short'
       - 'OTHER_TOKEN=acme_bt_K2j9Wp4vNx7sLd5cRt8mQe3Y'
 ```
 
-Put the example assignment in `fixture.env`, then check the rule and scan the fixture:
+This rule accepts unquoted assignments on their own line. Add cases for quotes,
+comments, JSON, or other syntax only if the intended format allows them. In real
+YAML rules, include `references` linking to the format specification.
+
+Run these Bash commands from the directory containing the rule. Use the installed
+`kingfisher` or build the CLI with `cargo build --locked --bin kingfisher` at the
+repository root and use the executable in `target/debug/`.
 
 ```bash
 kingfisher rules check --rules-path ./company.yml --load-builtins=false \
   --warnings-as-errors --no-update-check
-kingfisher scan ./fixture.env --rules-path ./company.yml --load-builtins=false \
+
+printf '%s\n' 'ACME_BUILD_TOKEN=acme_bt_K2j9Wp4vNx7sLd5cRt8mQe3Y' > positive.env
+printf '%s\n' 'ACME_BUILD_TOKEN=acme_bt_KXjYWpvNNxSsLdFcRtdmQeAY' > negative.env
+
+kingfisher scan ./negative.env --rules-path ./company.yml --load-builtins=false \
+  --no-validate --format toon --no-update-check
+
+kingfisher scan ./positive.env --rules-path ./company.yml --load-builtins=false \
   --no-validate --format toon --no-update-check
 ```
 
-Custom rules load alongside built-ins by default. Use `--load-builtins=false` for
-`scan`, `rules list`, and `rules check`, and `--no-builtins` for direct `validate`,
-`revoke`, and `blast-radius`. Repeat `--rules-path` to load multiple files or directories.
+| Check | Expected result | Exit code |
+| --- | --- | --- |
+| `rules check` | All examples pass | `0` |
+| `negative.env` | No findings | `0` |
+| `positive.env` | One `acme.build-token` finding with snippet `acme_bt_K2j9Wp4vNx7sLd5cRt8mQe3Y` | `200` |
 
-`rules check` is offline: each `examples` entry must produce at least one candidate that
-survives content filters, and each `negative_examples` entry must produce none. The check
-includes capture selection, entropy, the safe-list, rule filters, and pattern requirements.
-A positive rejected only by `ignore_if_contains` produces a warning for compatibility;
-`--warnings-as-errors` makes that warning fail the check. Negative examples always apply
-the substring filter. Use a fixture scan with `--no-validate` to test file paths, source
-prefilters, inline ignores, or component association. Test request and response behavior
-separately against a controlled mock; a passing rule check does not verify it.
+The nonzero positive result is intentional. In a script with `set -e`, capture
+the status before asserting it, for example `status=0`, then
+`kingfisher scan … || status=$?`, then `test "$status" -eq 200`. Inspect the
+finding too. Use `--format json` to assert `findings[0].rule.id` and
+`findings[0].finding.snippet` programmatically. Inspect unredacted values only
+on synthetic data.
+
+### Betterleaks TOML
+
+Save this second, independent detector as `team.toml`. It accepts a bare token
+with a different prefix and length. The triple single quotes preserve `\b`.
+
+```toml
+[[rules]]
+id = "acme-token"
+description = "Acme token"
+regex = '''\b(acme_[A-Za-z0-9]{32})\b'''
+secretGroup = 1
+```
+
+```bash
+kingfisher rules check --rules-path ./team.toml --load-builtins=false --no-update-check
+printf '%s\n' 'acme_short' 'acme_k2T3j4M5p6B7v8L9x0Q1n2W3c4R5s6D7' > team.env
+kingfisher scan ./team.env --rules-path ./team.toml --load-builtins=false \
+  --rule custom.acme-token --no-validate --format toon --no-update-check
+```
+
+Expect a missing-examples warning and exit `0` from `rules check`, then one
+`custom.acme-token` finding on line 2 and exit `200` from the scan. TOML
+does not accept YAML's `examples`, `negative_examples`, or `references` keys.
+Keep evidence and test cases alongside the file. Omit `--warnings-as-errors`
+when checking TOML. See [Betterleaks v2 programs](#betterleaks-v2-programs)
+for optional validation, analysis and revocation.
+
+### Load and troubleshoot a rule pack
+
+Use either format for shared or private packs. Directories are searched
+recursively for `.yml`, `.yaml`, and Betterleaks `.toml` files. Keep unrelated
+YAML and test inputs outside the rules directory. Repeat `--rules-path` to
+combine files or directories.
+
+```bash
+# Inspect just the two custom rules.
+kingfisher rules list --rules-path ./company.yml --rules-path ./team.toml \
+  --load-builtins=false --format json --no-update-check
+
+# Check for overlap with the default catalog on a synthetic fixture.
+kingfisher scan ./positive.env --rules-path ./company.yml \
+  --no-validate --redact --format toon --no-update-check
+```
+
+The combined scan should still report one `acme.build-token` finding and exit
+`200`. To use the rule on your project, replace `./project` with the checkout
+path. This scans the working tree with the default catalog plus your rule and
+redacts the results.
+
+```bash
+kingfisher scan ./project --git-history none --rules-path ./company.yml \
+  --no-validate --no-update-check --redact --format toon
+```
+
+#### Troubleshooting
+
+- **Wrong rule or unknown ID** — YAML IDs are used as written. TOML IDs gain
+  `custom.` automatically. Use a unique ID because a custom YAML rule with a
+  built-in ID can replace that rule in the CLI. `rules list` supports `pretty`
+  and `json`. Direct `validate`, `revoke`, and `blast-radius` commands take
+  `--no-builtins` in place of `--load-builtins=false`.
+- **Example fails** — `rules check` compiles the rules and tests each example
+  against its own rule. At least one candidate must survive capture selection,
+  entropy, the built-in safe-list, rule filters and pattern requirements.
+  Negative examples must yield none. A positive rejected only by
+  `ignore_if_contains` warns for compatibility. `--warnings-as-errors` makes
+  that warning fail the check.
+- **Check passes but a scan misses** — verify [confidence](#configured-confidence),
+  path and keyword restrictions, source prefilters, inline ignores and required
+  [components](#components-and-dependencies). To diagnose placeholder filtering,
+  use [`scan --no-safe-list --no-validate`](ADVANCED.md#review-likely-placeholders)
+  on a synthetic fixture. The safe-list always applies to `rules check`.
+- **Unexpected extra findings** — scan the fixture file alone. Scanning a parent
+  directory can pick up examples inside the rules themselves. Compare isolated
+  and combined scans for [overlapping rules](#overlapping-rules-and-validation-deduplication).
+- **Validation untested** — neither `rules check` nor `scan --no-validate` verifies
+  a provider response. Test requests and response classification separately
+  with a [controlled mock](#test-the-rule).
+
+## Built-in rule contributions
+
+Inspect the [built-in catalog](../docs-site/docs/rules/builtin-rules.md) or run
+`kingfisher rules list --format json --no-update-check` for the installed binary.
+Contribute generally useful detectors and validation improvements to
+[Betterleaks](https://github.com/betterleaks/betterleaks). When the pinned catalog
+covers a provider, ship only its upstream detectors even if their coverage or
+validation differs. See the [first-party exception policy](../crates/kingfisher-rules/data/kingfisher-rules.md)
+and [bundle maintenance](../crates/kingfisher-rules/README.md#readable-rule-catalogs).
+Veles inputs and the capability overlay are reserved for bundle maintenance.
 
 ## Configured confidence
 
-Rules use their configured `confidence` (`low`, `medium`, or `high`) for selection and reporting.
-The CLI's `--confidence` and SDK confidence options select those static levels before native
-regex compilation. There are no dynamic confidence upgrades, demotions, or runtime confidence
-variants; filters cannot change individual findings' confidence. After `--exclude-rule`
-exclusions, an explicit `--rule` selector whose remaining matches are all below that minimum
-produces an error; lower `--confidence` instead of expecting the selector to override it.
-This also applies when combining an explicit selector with `--rule all`. Rule inspection
-via `rules list` and `rules check` defaults to low confidence (all levels) and accepts
-`--confidence` to narrow inspection.
-Selectors whose matches are all explicitly excluded are ignored.
+Confidence is fixed per rule. Scans default to `medium`, which includes `high`.
+Use `--confidence low` to include all levels. `rules list` and `rules check`
+default to `low`. A selected rule can pull in lower-confidence dependencies as
+hidden helpers.
 
-The scan default is `medium`. Use `--confidence low` to include low-confidence rules.
-Legacy one-string-argument `setConfidence(...)` and `filter.setConfidence(...)` calls return
-that string for expression compatibility without changing confidence. Rejection filters
-and association helpers still run.
+The CLI applies `--exclude-rule` before checking a selector's confidence. If all
+remaining matches fall below the threshold, an explicit `--rule` fails even
+alongside `--rule all`. Fully excluded selectors are ignored.
+
+Legacy `setConfidence(string)` and `filter.setConfidence(string)` calls return
+the string unchanged. Rejection filters and association helpers still run.
 
 ## Betterleaks v2 programs
 
@@ -87,8 +213,13 @@ expression supplies the result. Existing YAML/TOML rules need no edits. See the
 [cryptographic reference](#cryptographic-authentication) for Kingfisher's extended
 `crypto.*` functions, byte encodings and complete authentication examples.
 
-Custom TOML supports `validate`, `analyze`, and `revoke` Expr programs, optional
-`components`, `specificity`, `tags`, and `keywords`. `secretGroup` (also `valueGroup`)
+Custom TOML accepts `filter` (discard when true), `validate`, `analyze`, and
+`revoke` Expr programs, plus `specificity`, `confidence`, `tags` and `keywords`.
+Set `skipReport = true` on a helper and reference its original TOML ID in the
+primary rule, for example `components = [{ id = "client-id", within = "2L" }]`.
+Kingfisher adds the `custom.` prefix to both IDs during import.
+
+`secretGroup` (also `valueGroup`)
 selects a capture by index; omitting it or setting it to `0` uses the first non-empty
 capture, or the whole match if none is available. A custom rule can use `path` alongside
 `regex` to gate detection by source path, or `path` alone to report the path. Built-ins
@@ -103,14 +234,11 @@ with `useDefault = true`. Child rules replace inherited rules with the same ID;
 base and child global filters and prefilters combine with logical OR. `useDefault`
 reads archived Betterleaks source offline and imports it into the custom namespace.
 
-Save this complete example as `team.toml`. Betterleaks TOML does not take YAML-style
-`examples` fields; use `rules check` to check loading and a fixture scan to test detection.
+To extend the [TOML detector](#betterleaks-toml), append these fields to the
+same `[[rules]]` entry in `team.toml`. The reserved `.invalid` domain represents
+a fictional provider. Keep fixture scans offline with `--no-validate`.
 
 ```toml
-[[rules]]
-id = "acme-token"
-description = "Acme token"
-regex = '''\b(acme_[A-Za-z0-9]{32})\b'''
 validate = '''
 let r = http.get("https://api.example.invalid/v1/me", {"Authorization": "Bearer " + finding.secret});
 r.status == 200 && type(r.json?.id) == "string" && r.json.id != ""
@@ -124,12 +252,6 @@ let r = http.delete("https://api.example.invalid/v1/tokens/self", {"Authorizatio
 r.status == 204 ? {"result": "revoked"} : revoke.unknown(r)
 '''
 ```
-
-This rule loads as `custom.acme-token`. For an offline test, put
-`acme_k2T3j4M5p6B7v8L9x0Q1n2W3c4R5s6D7` in a fixture, then replace `company.yml`
-with `team.toml` in the [check and scan commands](#write-and-test-a-detection-rule).
-Omit `--warnings-as-errors` for the check: TOML content rules have no `examples` field.
-The `.invalid` origin is deliberate: the example describes a fictional API contract.
 
 Analysis is an explicit access-map operation or SDK call after verified activity.
 Private `validation.analysis` evidence is omitted from validation reports.
@@ -286,7 +408,7 @@ confirmed grants and leaves the validation outcome intact.
 Kingfisher derives access-map severity from confirmed grants. Severity is
 `unknown` with no grants, `medium` with `read` alone, and `high` with any other
 grant. CLI JSON access-map output includes the normalized fields at
-`provider_metadata.betterleaks_analysis`. [Upstream Expr reference](https://github.com/betterleaks/betterleaks/blob/768c4b6a5c6fd9a85bff89435fa4750dd2d814fa/docs/config.md#validation-and-credential-analysis).
+`provider_metadata.betterleaks_analysis`. [Upstream Expr reference](https://github.com/betterleaks/betterleaks/blob/bc75d2b1c15aa90276023ec7fd4c61ef5853af76/docs/config.md#validation-and-credential-analysis).
 
 #### Test the rule
 
@@ -346,22 +468,24 @@ entropy checks, `pattern_requirements`, and Liquid filters. Requirements
 run during detection for raw and decoded Base64 matches, before component resolution,
 redaction, or live validation. A parsed requirement is enforced, not just inspection metadata.
 
-| Rule behavior | Rust crates and Python SDK |
+| Rule behavior | Rust, Python and Node SDKs |
 | --- | --- |
 | YAML/TOML loading, confidence, path restrictions and Betterleaks expressions | Shared rule loader and compiled database; supply the logical path for path-aware scans |
 | Character minimums, custom special characters, ignored substrings and checksums | Enforced by default, including named-capture checksum context and missing-capture policy |
-| Required/optional components and `within` | Python retains full-match context automatically. Rust callers needing exact full-match windows use `Scanner::scan_blob_with_context` and `Validator::with_scan_context`; existing vector-only methods retain their historical location-based association |
+| Required/optional components and `within` | Python and Node retain full-match context automatically. Rust callers needing exact full-match windows use `Scanner::scan_blob_with_context` and `Validator::with_scan_context`; existing vector-only methods retain their historical location-based association |
 | `verify_candidates: true` | Shared fixed-origin eligibility, ranking, 16-combination budget, deadline and four-search concurrency limit; only explicit validation sends requests |
 | Validation types, HTTP/gRPC matchers, OAuth2, Liquid/Expr signing and encryption | Shared validation engine; enable Rust's `validation` feature and call `Validator` explicitly |
-| HTTP/AWS/GCP and multi-step revocation | Shared revocation engine; Python requires `confirm=True` |
+| HTTP/AWS/GCP and multi-step revocation | Shared revocation engine; Python requires `confirm=True`, Node requires `confirm: true` |
 | `visible: false` | Helpers remain in SDK results for association; filter `finding.visible` only when reporting |
 | Examples, negative examples and references | Rule metadata for inspection/checking; examples are not scan-time allowlists |
 
-Within each SDK validation batch, identical rules and resolved credential inputs
-reuse definitive active/inactive results even with different remaining attempt budgets. Inconclusive failures
-and cancellations are not memoized, so a later occurrence can retry. Different
-rules and component values remain independent; separate batches recheck.
-Scanning stays offline. CLI report switches, configuration files,
+Within one SDK validation batch, identical rules and resolved inputs share
+completed results, including inconclusive outcomes. A deadline failure can be
+retried once if another occurrence has more time remaining. Cancellation leaves
+no partial cache entry. Different component values and separate batches are
+checked independently.
+
+SDK detection stays offline. CLI report switches, configuration files,
 source enumeration, endpoint/TLS overrides and rate limits are application policy;
 configure embedding APIs explicitly as described in the [Rust guide](LIBRARY.md),
 [Python guide](PYPI.md), and [Node SDK guide](JAVASCRIPT.md).
@@ -717,7 +841,7 @@ kingfisher rules check \
 `username` and `password` may be configured directly instead of `username_env`
 and `password_env`; choose exactly one form for each. `client_secret` and
 `client_secret_env` are optional alternatives. Prefer environment references over
-stored literal credentials. CLI JSON inspection and Python `Rules.detail()` redact
+stored literal credentials. CLI JSON inspection, Python `Rules.detail()` and Node `rules.detail()` redact
 literal OAuth2 `username`, `password` and `client_secret` values as `[REDACTED]`,
 while retaining environment references. Direct Rust configuration serialization
 remains lossless and can expose literals; treat it as sensitive. Credentials are
@@ -835,8 +959,12 @@ for the built-in bindings.
 
 The success matcher should confirm completion. A response that merely accepts
 an asynchronous operation is not proof that the key is revoked. For a lookup,
-require an exact mapping from the full credential to its ID; do not select a
-mutation target by a masked prefix or a display name.
+require an exact mapping from the full credential to its ID. Masked prefixes
+and display names can identify multiple targets.
+
+Before running `revoke`, [check the selector](REVOCATION_PROVIDERS.md) with
+`rules list`. A rule ID can also select IDs that extend it with a dot or hyphen.
+A primary-only command can attempt more than one matching action.
 
 ### Multi-step revocation
 
@@ -1176,9 +1304,10 @@ value. Repeated occurrences of the same value count as one candidate. Use the
 variable in Liquid or map it to an expression component, as in the
 [complete Acme example](#betterleaks-validation-in-kingfisher-yaml).
 
-Set `visible: false` on helpers that are not standalone findings. The CLI does
-not report them as separate secrets, but the scanner still uses them for
-association. Keep hidden helpers in SDK results until validation is complete.
+Set `visible: false` on helpers that are not standalone findings. The CLI uses
+them for association and hides them from reports by default. To inspect helpers
+on synthetic fixtures, add `--include-hidden-findings` to the scan. Keep hidden
+helpers in SDK results until validation is complete.
 
 ### Dependency windows and ambiguous pairs
 
@@ -1337,16 +1466,9 @@ Hyperscan/Vectorscan supports POSIX character classes inside bracket expressions
 | `[:print:]`  | Printable characters            | `[\x20-\x7E]`             |
 | `[:cntrl:]`  | Control characters              | `[\x00-\x1F\x7F]`         |
 
-Notes:
-
-- `[:alnum:]` is the workhorse for token alphabets; it covers both letter cases **and** digits.
-- `[:lower:]` and `[:upper:]` match a single case by default. Under `(?i)` / `(?xi)` they become
-  case-insensitive, so `[:lower:]` will also match uppercase letters and vice versa.
-- `[:digit:]` matches only `0-9`; it does **not** include letters. For letters **and** digits use
-  `[:alnum:]`; for lowercase letters **and** digits combine them as `[[:lower:][:digit:]]`.
-- `[:xdigit:]` matches `0-9`, `a-f`, and `A-F` regardless of the `(?i)` flag.
-- Classes can be combined inside one bracket expression, for example `[[:alnum:]_=-]` adds
-  underscore, equals, and hyphen to the alphanumeric set.
+Combine classes inside one pair of brackets, for example `[[:lower:][:digit:]]`
+for lowercase ASCII letters and digits. With `(?i)`, both `[:lower:]` and
+`[:upper:]` match either case.
 
 ## Character Requirements
 

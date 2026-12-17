@@ -20,6 +20,7 @@ function element(tag) {
   const el = { tag, children: [], style: {}, dataset: {}, classList: { add() {}, remove() {}, toggle() {} },
     appendChild(child) { this.children.push(child); return child; },
     append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
     insertAdjacentHTML(position, markup) { assert.equal(position, 'beforeend'); this.children.push(markup); },
     setAttribute() {}, addEventListener() {}, querySelector() { return null; },
   };
@@ -27,6 +28,36 @@ function element(tag) {
   return el;
 }
 ctx.document = { createElement: element };
+const response = element('div');
+const responseClasses = new Set();
+response.classList.toggle = (name, enabled) => enabled ? responseClasses.add(name) : responseClasses.delete(name);
+const sample = JSON.parse(fs.readFileSync(path.join(__dirname, '../docs/viewer/sample-report.json'), 'utf8'));
+const awsResponse = sample.findings.find(({ rule }) => rule.id === 'betterleaks.aws-access-token').finding.validation.response;
+ctx.renderValidationResponse(response, awsResponse);
+const [fields, raw] = response.children;
+assert.equal(fields.tag, 'dl');
+assert.deepEqual(fields.children.map(field => field.children.map(part => part.textContent)), [
+  ['Account', '123456789012'],
+  ['ARN', 'arn:aws:iam::123456789012:user/deploy-bot'],
+  ['User ID', 'AIDAEXAMPLE'],
+]);
+assert.equal(raw.tag, 'details');
+assert.equal(raw.children[1].textContent, awsResponse);
+
+const untrusted = '<img src=x onerror=alert(1)>';
+ctx.renderValidationResponse(response, { metadata: { username: untrusted, missing: '  ' } });
+assert.equal(response.children[0].children.length, 1);
+assert.equal(response.children[0].children[0].children[1].textContent, untrusted);
+for (const body of [untrusted, '{"result":"valid","metadata":{"user…', '[REDACTED:example]']) {
+  ctx.renderValidationResponse(response, body);
+  assert.equal(response.children[0].tag, 'pre');
+  assert.equal(response.children[0].textContent, body);
+  assert.equal(responseClasses.has('hidden'), false);
+}
+ctx.renderValidationResponse(response, '  ');
+assert.equal(responseClasses.has('hidden'), true);
+assert.equal(response.children.length, 0);
+
 ctx.localStorage = { getItem: () => null };
 ctx.AM_CRITICAL_KEY = 'test-critical';
 ctx.expandedAccessKeys = new Set(['url-test']);

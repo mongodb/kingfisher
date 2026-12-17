@@ -393,6 +393,26 @@ mod tests {
     }
 
     #[test]
+    fn long_message_names_stay_in_the_tar_stream() -> anyhow::Result<()> {
+        let name = format!("mail/{}.msg", "x".repeat(260));
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        let payload = b"message";
+        header.set_size(payload.len() as u64);
+        archive.append_data(&mut header, &name, payload.as_slice())?;
+        let data = archive.into_inner()?;
+        let Some(ScanArchive::Members(mut members)) =
+            scan_tar_bytes(&data, Path::new("mail.tar"), Default::default())?
+        else {
+            panic!("expected streamed TAR members");
+        };
+        let member = members.next().expect("message");
+        assert_eq!(member.name, format!("mail.tar!{name}"));
+        assert!(matches!(member.data, ScanArchiveData::Bytes(bytes) if bytes == payload));
+        Ok(())
+    }
+
+    #[test]
     fn scans_repeated_tar_members_as_distinct_occurrences() -> anyhow::Result<()> {
         let archive = archive_bytes()?;
         let mut xz = Vec::new();

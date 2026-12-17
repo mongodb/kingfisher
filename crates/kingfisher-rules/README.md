@@ -25,7 +25,8 @@ assert!(database.num_rules() > 0);
 
 Preserve collection metadata with `from_rule_collection`; converting a loaded
 collection to a bare vector discards its database-level source prefilter.
-For custom files use `Rules::from_paths`, `Rules::from_toml_file`, or
+For [custom rules](../../docs/RULES.md#write-and-test-a-detection-rule), use
+`Rules::from_paths`, `Rules::from_toml_file`, or
 `Rules::from_yaml_file`. Programmatic private rules can start with
 `RuleSyntax::new(id, name, pattern)` and compile via `RulesDatabase::from_rules`.
 Construction and compilation do not run validation or contact providers.
@@ -95,7 +96,10 @@ This crate provides:
 - `RulesDatabase` compilation for scanning engines
 
 Normal builds embed `generated/builtin-rules.gz` without fetching rule sources or
-writing documentation. Pinned Betterleaks detectors replace first-party rules for a provider
+writing documentation. For custom TOML with `[extend]` and `useDefault = true`,
+`data/betterleaks.toml.gz` supplies the exact pinned defaults offline.
+The full source archive stays in the crate for provenance.
+Pinned Betterleaks detectors replace first-party rules for a provider
 even if the upstream coverage is narrower.
 The existing importers apply Kingfisher matching, filtering, validation, access-map, and
 revocation behavior to the upstream candidates.
@@ -105,12 +109,13 @@ load five medium-confidence, detection-only `kingfisher.connection-string.passwo
 by default. They restore connection-string and JDBC password coverage lost in 2.x. See the
 [exception rationale and coverage](data/kingfisher-rules.md).
 
-The complete bundled catalog contains 607 built-in rules (502 Betterleaks, 22 Veles, and 83
+The complete bundled catalog contains 609 built-in rules (504 Betterleaks, 22 Veles, and 83
 first-party `kingfisher.*` rules — including the 5 connection-string password rules and 78 AI and
 developer-infrastructure provider rules bundled by default). Betterleaks `generic-api-key` is bundled at
 static low confidence, with its rejection filters retained and confidence-only branch removed
-during import. Default minimum medium confidence excludes it before native compilation,
-selecting 606 built-ins. Opt in with `get_builtin_rules(Some(Confidence::Low))`, CLI
+during import, and `brave-search-api-key` is also lowered to static low confidence. Default minimum
+medium confidence excludes low-confidence rules before native compilation,
+selecting 607 built-ins. Opt in with `get_builtin_rules(Some(Confidence::Low))`, CLI
 `--confidence low`, Python `Rules(confidence="low")`, or Node
 `Rules.load({ confidence: 'low' })`. `generic-credential-uri` stays medium; `generic-password`
 and `generic-username` remain excluded from the catalog. Generic rules are not all low confidence.
@@ -125,8 +130,9 @@ and is always `None`.
 
 `generated/provenance.json` records upstream revisions, source hashes, generated rule IDs,
 generator input hashes, first-party rule origins, and artifact hashes.
-`generated/upstream-sources.json.gz` is a gzip-compressed JSON map from immutable source URLs to exact UTF-8 file contents (including licenses
-and source headers); null records an absent upstream NOTICE. `generated/NOTICES.txt` contains
+`generated/upstream-sources.json.gz` maps immutable URLs to source and license files
+in compressed JSON. Text uses UTF-8, binary files carry a `base64:` prefix, and
+`null` records an absent upstream NOTICE. `generated/NOTICES.txt` contains
 readable attribution and license text preserved in the repository.
 These records document what was imported; they do not establish upstream authorship.
 
@@ -206,13 +212,14 @@ and update dependency references consistently.
 Do not edit `generated/rules/`; regeneration replaces its contents and removes obsolete files.
 New imported rules automatically appear in the corresponding source's YAML file; no service
 assignment is required. Rule definitions come from pinned upstream inputs and Kingfisher
-importers and overlays, plus the reviewed [first-party source](data/kingfisher-rules.yml).
+importers and overlays, plus the [connection-string rules](data/kingfisher-rules.yml)
+and the [bundled provider pack](../../custom-rules/llm-providers/).
 `--check` verifies all three YAML files alongside the bundle and provenance.
 
 From the repository workspace, maintainers run:
 
 ```sh
-# Complete regenerate/check/test workflow (also rebuilds docs when MkDocs is installed).
+# Complete regenerate/check/test workflow (also rebuilds docs when uv is installed).
 python3 scripts/update-rule-bundle.py
 # Use --refresh for new pins/selections; --check verifies without rewriting artifacts.
 ```
@@ -230,11 +237,11 @@ cargo run --locked -p kingfisher-rule-bundle
 cargo run --locked -p kingfisher-rule-bundle -- --check
 ```
 
-A Betterleaks release is preferred. The current bundle pins v2.0.0-rc.17 at
-`768c4b6a5c6fd9a85bff89435fa4750dd2d814fa`. The 18 selected Veles plugins yield 22 bundled rules,
+A Betterleaks release is preferred. The current bundle pins v2.0.3 at
+`bc75d2b1c15aa90276023ec7fd4c61ef5853af76`. The 18 selected Veles plugins yield 22 bundled rules,
 including four helpers. Four other Veles plugins were retired in favor of Betterleaks live validation.
 The exact `config/betterleaks.toml` SHA-256 is
-`abde07fa130370a889e5425aadaa986f08e4df26c51d096c8113a0016d648d77`.
+`6c675adc3afd513c5a2b613d3ad6a20784a823809a2c0bc750d2c05d03c3d6de`.
 Its revision and expected digest live in `tools/rule-bundle/src/main.rs`;
 Veles selections and revision live in `data/veles-rules.yml`. Update the pins, run `--refresh`,
 review the provenance and license changes, and commit the generated artifacts together.

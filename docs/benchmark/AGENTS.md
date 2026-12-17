@@ -15,7 +15,9 @@ Applies to this directory, including [main.go](main.go), generated reports, and
 ## Separate Comparison Runs
 
 - Use a detection-only run of **Kingfisher, TruffleHog, and Gitleaks** for
-  **Runtime Comparison**. These are the only supported comparison tools.
+  **Runtime Comparison**. The harness runs only these three scanners.
+  The optional `-nosey-parker-chart` flag only reads a separately measured
+  series from a saved detection-only report. It never launches another scanner.
   Explicitly disable credential validation in Kingfisher and verification in
   TruffleHog. Gitleaks runs as a detection-only scanner. Generate the runtime
   chart from this run's data.
@@ -27,8 +29,10 @@ Applies to this directory, including [main.go](main.go), generated reports, and
   settings comparable, and document any differences that affect interpretation.
 - Preserve separate raw outputs and identify each report's validation mode and
   data source. Do not mix results between modes or relabel existing
-  validation-enabled timings as detection-only results; rerun the affected
-  comparisons when changing methodology.
+  validation-enabled timings as detection-only results. Rerun affected
+  comparisons when changing methodology. Identify whether the proxy forwarded
+  or rejected traffic. Keep blocked attempts separate from live verification
+  results and state whether the table shows medians or single trials.
 
 ## Chart Generation
 

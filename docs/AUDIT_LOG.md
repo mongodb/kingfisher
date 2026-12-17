@@ -8,7 +8,7 @@ operational questions for every eligible repository:
 - Which Git tip SHA was resolved when scanning began?
 - What history or diff scope was eligible for scanning?
 
-Repository audit data is included in every report produced by a repository scan. For long-running multi-repository scans,
+Structured repository reports include audit data. For long-running scans,
 `--audit-log` also writes each lifecycle transition immediately as JSON Lines so partial evidence
 survives interruption.
 
@@ -33,8 +33,9 @@ kingfisher scan github --organization acme \
 kingfisher view kingfisher.json
 ```
 
-Use different paths for `--audit-log` and `--output`. The former is an incremental operational
-event stream; the latter is the completed findings report.
+Keep `--audit-log` outside local scan roots and separate from `--output`,
+baseline, config and rule files. Each invocation starts a fresh event log,
+so use a new path per run if earlier events must be retained.
 
 ## What is recorded
 
@@ -113,10 +114,10 @@ Time-window scans additionally record `since_timestamp` and `until_timestamp` as
 - `repository_fetch_completed` or `repository_fetch_failed`
 - `repository_scan_started`
 - `repository_scan_completed`, `repository_scan_partial`, or `repository_scan_failed`
-- `run_completed`
+- `run_completed` or `run_failed`
 
 Every line is independent JSON and includes the schema, event name, run ID, event timestamp, and
-the current repository record when applicable. `run_completed` also includes the final summary.
+the current repository record when applicable. Both terminal run events include the final summary.
 If the process is interrupted, the file ends at the last flushed transition, making unfinished
 repositories visible as `pending` or `running`.
 
@@ -126,8 +127,13 @@ jq -c 'select(.event == "repository_fetch_failed") | .repository' \
   kingfisher-repository-events.jsonl
 
 # Repositories whose scan started but did not emit a terminal scan event
-jq -r 'select(.event == "repository_scan_started") | .repository.key' \
-  kingfisher-repository-events.jsonl
+jq -nr '
+  reduce inputs as $row ({};
+    if $row.event == "repository_scan_started" then .[$row.repository.key] = true
+    elif ($row.event | test("^repository_scan_(completed|partial|failed)$"))
+    then del(.[$row.repository.key])
+    else . end)
+  | keys[]' kingfisher-repository-events.jsonl
 ```
 
 Audit errors are whitespace-normalized, truncated to 2,048 characters, and redact HTTP URL
@@ -174,7 +180,8 @@ for timeouts, cancellation, worker failures, or access changes during a large or
 For an auditable CI run, archive both files with the same retention and access controls:
 
 ```bash
-kingfisher scan github --organization acme \
+mkdir -p artifacts
+kingfisher scan github --organization acme --redact \
   --audit-log artifacts/repository-events.jsonl \
   --format sarif --output artifacts/kingfisher.sarif
 ```

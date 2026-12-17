@@ -169,17 +169,17 @@ fn preflight<R: Read + Seek>(
     Ok(())
 }
 
+/// Streaming ZIP and TAR readers keep names as labels even when bytes spill
+/// to an anonymous file. A long component must not force extraction to disk
+/// under that same name, where it may exceed the filesystem's limit.
 pub(super) fn can_be_file_path(path: &Path) -> bool {
     let bytes = path.as_os_str().as_encoded_bytes();
     if path.file_name().is_none() || bytes.contains(&0) || bytes.ends_with(b"/.") {
         return false;
     }
+    #[cfg(windows)]
     for component in path.components() {
         let component = component.as_os_str().as_encoded_bytes();
-        if component.len() > 255 {
-            return false;
-        }
-        #[cfg(windows)]
         if component.ends_with(b".")
             || component.ends_with(b" ")
             || component.iter().any(|&b| b < 32 || b"<>:\"|?*".contains(&b))
@@ -256,6 +256,24 @@ mod tests {
                 ("sample.zip!after.txt".to_owned(), b"good after".to_vec()),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn long_message_names_stay_in_the_zip_stream() -> Result<()> {
+        let name = format!("mail/{}.msg", "x".repeat(260));
+        for (label, sniffed) in [("mail.zip", false), ("mail.bin", true)] {
+            let file = zip_with_entries(&[(&name, b"message")])?;
+            let size = file.metadata()?.len();
+            let ScanArchive::Members(mut members) =
+                scan_zip(file, Path::new(label), size, sniffed, ResourceLimits::default())?
+            else {
+                panic!("expected streamed ZIP members");
+            };
+            let member = members.next().expect("message");
+            assert_eq!(member.name, format!("{label}!{name}"));
+            assert!(matches!(member.data, ScanArchiveData::Bytes(bytes) if bytes == b"message"));
+        }
         Ok(())
     }
 

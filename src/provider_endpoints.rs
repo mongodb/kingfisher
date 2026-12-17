@@ -1,8 +1,7 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 use anyhow::{Context, Result, anyhow, bail};
-use liquid::Object;
-use liquid_core::{Value, ValueView};
+use liquid::{Object, ValueView, model::Value};
 use serde::Deserialize;
 use url::Url;
 

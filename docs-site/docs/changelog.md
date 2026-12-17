@@ -7,6 +7,61 @@ description: "Kingfisher release history: new features, rules, bug fixes, and im
 
 All notable changes to this project will be documented in this file.
 
+## [v2.23.0]
+
+### Added
+
+- Compare saved JSON and JSONL scans with `kingfisher diff`. Track new, known,
+  resolved, reintroduced and unconfirmed findings across successive comparisons.
+  Filter these changes in the report viewer.
+- Add `scan --no-safe-list` and `filters.no_safe_list` to review likely placeholders
+  while keeping `--skip-word`, `--skip-regex`, and other filters in effect. The built-in
+  safe-list remains enabled by default ([#594](https://github.com/mongodb/kingfisher/issues/594)).
+- Scan Jira attachments and project properties, and use `--walk-project` for
+  archived projects. Select Confluence content by status or space and include
+  attachments, version history and database rows. JSON findings now include
+  `finding.source_file` alongside the issue or page link.
+- Scan Outlook `.msg` text and attachments, including nested archives.
+  Thanks to [Nicolas](https://github.com/nclv) for these contributions
+  ([#595](https://github.com/mongodb/kingfisher/pull/595)).
+
+### Changed
+
+- Update the bundled Betterleaks catalog from `v2.0.0-rc.17` to `v2.0.3` (609
+  rules total, 607 at default `medium` confidence; 355 with validation). Adds
+  `betterleaks.dropbox-short-lived-api-token.2`, live validation for 9 providers
+  (retiring the temporary AssemblyAI and Deepgram validation overlays), and
+  expanded multiline YAML/TOML/object assignment matching; merges
+  `bittrex-secret-key` into `bittrex-access-key`, replaces `adobe-client-id`
+  with the hidden `adobe-client-secret-identifier` helper, and lowers
+  `betterleaks.brave-search-api-key` to `low` confidence to cut false positives.
+- Stream per-repository audits using a direct lookup and build the complete
+  audit once. JSON reports and the final JSONL audit now include the selected
+  rule IDs and a digest of scan filters.
+- Speed up HTML triage with one-click validation filters, keyboard navigation,
+  paginated occurrences, and a more compact mobile layout.
+- Avoid repeated keyword searches, reduce memory use when generating large HTML
+  reports, and shrink the CLI by bundling only public viewer assets.
+- Reduce duplicate allocations in TOON reports and scan bookkeeping. Embed only
+  the pinned Betterleaks TOML needed for offline `useDefault` imports and keep
+  the full source archive in the rules crate.
+- Process Jira issues in batches. Scan rich text, Jira comment properties and
+  Confluence edit notes and upload comments as plain text. Skip excluded
+  attachments before download.
+
+### Fixed
+
+- Emit a single JSON, SARIF, HTML or TOON document on stdout for parallel scans.
+  Read the JSON summary at `metadata.summary`. Structured formats send rule
+  statistics to stderr.
+- Honor `--only-valid` and `--validation-filter` when determining scan exit codes.
+- Preserve existing findings when selecting files through **Merge reports**.
+- Isolate Jira and Confluence downloads so reusing `--git-clone-dir` does not
+  rescan earlier results. Cap retries at three per request and omit request
+  URLs from transport errors.
+- Enforce strict byte limits on decoded Outlook messages. Long filenames no
+  longer prevent scanning attachments or messages inside ZIP and TAR files.
+
 ## [v2.22.0]
 
 ### Changed

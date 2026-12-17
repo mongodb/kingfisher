@@ -307,17 +307,12 @@ async fn scan_propagates_opt_in_and_generates_environment_bound_custom_rule_comm
         .unwrap();
         let status = output.status;
         let report = String::from_utf8(output.stdout).unwrap();
-        // Scan emits a report envelope followed by a separate JSON summary.
-        let envelope = serde_json::Deserializer::from_str(&report)
-            .into_iter::<Value>()
-            .next()
-            .expect("scan report envelope")
-            .unwrap_or_else(|_| {
-                panic!(
-                    "status={status}; stdout={report}; stderr={}",
-                    String::from_utf8_lossy(&output.stderr)
-                )
-            });
+        let envelope: Value = serde_json::from_str(&report).unwrap_or_else(|_| {
+            panic!(
+                "status={status}; stdout={report}; stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
         let finding = &envelope["findings"][0]["finding"];
         assert_eq!(server.received_requests().await.unwrap().len(), if enabled { 2 } else { 1 });
         assert_eq!(finding["validate_command"].as_str().unwrap().contains("--fallbacks"), enabled);

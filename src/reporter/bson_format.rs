@@ -8,7 +8,7 @@ impl DetailsReporter {
         mut writer: W,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
-        let envelope = self.build_report_envelope(args)?;
+        let envelope = self.build_report_records(args)?;
         for record in envelope.findings {
             let doc = bson::to_document(&record)?;
             doc.to_writer(&mut writer)?;

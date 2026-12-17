@@ -1,150 +1,259 @@
-import { chromium } from "playwright";
-import fs from "node:fs";
+// Called from make_demos.sh in the temporary directory containing the two VHS recordings.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const outDir = "pw-out";
-fs.mkdirSync(outDir, { recursive: true });
+const { chromium } = createRequire(import.meta.url)("playwright");
+const viewer = resolve(import.meta.dirname, "../viewer");
+const report = JSON.parse(readFileSync("report.json", "utf8"));
+const commit = execFileSync("git", ["-C", "demo", "rev-parse", "HEAD^"], { encoding: "utf8" }).trim();
+const blobUrl = `https://git.example/acme/demo/blob/${commit}`;
+const findings = report.findings.map(({ rule, finding }) => {
+  assert.equal(finding.git_metadata?.commit?.author?.email, "dev@example.org");
+  assert.equal(finding.git_metadata.file.url, `${blobUrl}/${finding.path}#L${finding.line}`);
+  return [finding.path, rule.id, finding.validation.outcome];
+});
+assert.deepEqual(findings.sort(), [
+  ["ci/publish.env", "betterleaks.github-pat", "verified_active"],
+  ["config/aws.env", "betterleaks.aws-amazon-bedrock-api-key-short-lived", "not_attempted"],
+  ["config/build.env", "betterleaks.github-fine-grained-pat", "verified_active"],
+  ["config/gcp.json", "betterleaks.gcp-service-account", "verified_inactive"],
+  ["config/vault.env", "betterleaks.1password-secret-key", "not_attempted"],
+]);
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-const cursorOverlayScript = `
-(() => {
-  const style = document.createElement('style');
-  style.textContent = \`
-    #__pw_cursor {
-      position: fixed;
-      top: 0; left: 0;
-      width: 18px; height: 18px;
-      transform: translate(-100px, -100px);
-      z-index: 2147483647;
-      pointer-events: none;
-    }
-    #__pw_cursor svg { width: 18px; height: 18px; }
-    #__pw_cursor .dot {
-      fill: rgba(255,255,255,0.9);
-      stroke: rgba(0,0,0,0.85);
-      stroke-width: 2;
-    }
-    #__pw_click {
-      position: fixed;
-      width: 8px; height: 8px;
-      border-radius: 50%;
-      transform: translate(-100px, -100px);
-      z-index: 2147483646;
-      pointer-events: none;
-      opacity: 0;
-      border: 2px solid rgba(0,0,0,0.6);
-    }
-  \`;
-  document.documentElement.appendChild(style);
-
-  const cursor = document.createElement('div');
-  cursor.id = '__pw_cursor';
-  cursor.innerHTML = \`
-    <svg viewBox="0 0 24 24" aria-hidden="true">
-      <circle class="dot" cx="12" cy="12" r="6"></circle>
-    </svg>
-  \`;
-  document.documentElement.appendChild(cursor);
-
-  const click = document.createElement('div');
-  click.id = '__pw_click';
-  document.documentElement.appendChild(click);
-
-  let x = -100, y = -100;
-  const move = (nx, ny) => {
-    x = nx; y = ny;
-    cursor.style.transform = \`translate(\${x}px, \${y}px)\`;
-    click.style.transform = \`translate(\${x}px, \${y}px)\`;
-  };
-
-  window.addEventListener('pointermove', (e) => move(e.clientX, e.clientY), { passive: true });
-  window.addEventListener('mousemove', (e) => move(e.clientX, e.clientY), { passive: true });
-
-  window.addEventListener('pointerdown', () => {
-    click.style.transition = 'none';
-    click.style.opacity = '0.9';
-    click.style.width = '8px';
-    click.style.height = '8px';
-    requestAnimationFrame(() => {
-      click.style.transition = 'all 250ms ease-out';
-      click.style.opacity = '0';
-      click.style.width = '28px';
-      click.style.height = '28px';
+// Supply the same local assets and /report endpoint as the CLI. No listener,
+// external requests or connection to a viewer already running on the machine.
+async function capture(browser, name, source, interact) {
+  const page = await browser.newPage({
+    viewport: { width: 1240, height: name === "usage" ? 920 : 800 }, colorScheme: "dark",
+    reducedMotion: "reduce", timezoneId: "UTC", locale: "en-US", offline: true,
+  });
+  page.setDefaultTimeout(5000);
+  const assets = new Map([
+    ["/", resolve(viewer, "index.html")],
+    ["/kingfisher_logo.png", resolve(viewer, "kingfisher_logo.png")],
+    ["/report", source],
+  ]);
+  await page.route("**/*", route => {
+    const path = assets.get(new URL(route.request().url()).pathname);
+    return path ? route.fulfill({ path }) : route.abort();
+  });
+  await page.goto("http://127.0.0.1:7890/");
+  await page.evaluate(() => document.fonts.ready);
+  // Headless screenshots omit the pointer. Show its position during clicks
+  // and leave the reading pauses unobstructed.
+  const pointer = await page.evaluateHandle(() => {
+    const dot = document.createElement("div");
+    dot.style.cssText = "position:fixed;z-index:99999;pointer-events:none;width:14px;height:14px;" +
+      "border-radius:50%;background:#00ed64;border:2px solid #fff;box-shadow:0 0 0 5px #00ed6444";
+    dot.hidden = true;
+    document.body.appendChild(dot);
+    document.addEventListener("mousemove", event => {
+      dot.style.left = (event.clientX - 7) + "px";
+      dot.style.top = (event.clientY - 7) + "px";
     });
-  }, { passive: true });
-})();
-`;
+    return dot;
+  });
+  const frames = [];
+  let duration = 0;
+  async function hold(seconds) {
+    duration += seconds;
+    const path = `${name}-${frames.length}.png`;
+    await page.screenshot({ path, animations: "disabled" });
+    frames.push(`file '${path}'\nduration ${seconds}`);
+  }
 
-// Converts native <select> dropdowns into in-page listboxes while focused/clicked,
-// so the “dropdown” actually appears in the recorded page surface.
-const selectListboxScript = `
-(() => {
-  const enhance = (sel) => {
-    if (sel.__pwEnhanced) return;
-    sel.__pwEnhanced = true;
+  let from = { x: 620, y: 400 };
+  async function click(target) {
+    await target.scrollIntoViewIfNeeded();
+    const box = await target.boundingBox();
+    const to = { x: box.x + Math.min(box.width / 2, 124), y: box.y + box.height / 2 };
+    await pointer.evaluate(dot => { dot.hidden = false; });
+    for (let i = 1; i <= 6; i++) {
+      const t = (1 - Math.cos(Math.PI * i / 6)) / 2;
+      await page.mouse.move(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+      await hold(name === "access" && i === 6 ? 0.3 : 0.1);
+    }
+    await pointer.evaluate(dot => { dot.hidden = true; });
+    await page.mouse.click(to.x, to.y);
+    from = to;
+  }
 
-    const originalSize = sel.getAttribute('size');
+  await interact(page, hold, click);
+  await page.close();
+  // A repeated last frame tells FFmpeg how long to hold the final screen.
+  frames.push(`file '${name}-${frames.length - 1}.png'\nduration 0.04`);
+  writeFileSync(`${name}.ffconcat`, frames.join("\n") + "\n");
+  encode(name === "usage" ? "scan" : "investigation", name, duration);
+}
 
-    const open = () => {
-      // Prevent the native popup and instead expand in-page
-      const n = Math.min(Math.max(sel.options.length, 2), 12);
-      sel.setAttribute('size', String(n));
-      sel.style.background = sel.style.background || 'white';
-    };
+async function showCommands(page, hold, click) {
+  // Leave room under both commands for the viewer's copy confirmation.
+  const dialog = page.locator(".finding-modal__dialog");
+  const revoke = page.locator("#fd-revoke-box");
+  const distance = await revoke.evaluate(el => el.getBoundingClientRect().bottom + 72 - innerHeight);
+  for (let i = 1; i <= 6; i++) {
+    const top = distance * (1 - Math.cos(Math.PI * i / 6)) / 2;
+    await dialog.evaluate((el, y) => { el.scrollTop = y; }, top);
+    await hold(0.1);
+  }
+  await hold(0.8);
 
-    const close = () => {
-      if (originalSize === null) sel.removeAttribute('size');
-      else sel.setAttribute('size', originalSize);
-    };
+  // Exercise the viewer's Copy buttons without touching the system clipboard
+  // or executing either command. Reset the viewer's feedback timer between clicks.
+  await page.clock.install();
+  const caption = await page.evaluateHandle(() => {
+    const clipboard = { writeText: async text => { clipboard.text = text; } };
+    Object.defineProperty(navigator, "clipboard", { value: clipboard });
+    const el = document.createElement("aside");
+    el.style.cssText = "position:fixed;left:30px;width:354px;z-index:9999;pointer-events:none;" +
+      "transform:translateY(-50%);padding:18px 22px;background:#001e2b;color:#fff;" +
+      "border-left:4px solid var(--accent);border-radius:0 10px 10px 0;box-shadow:0 6px 26px #0005";
+    document.body.appendChild(el);
+    return el;
+  });
+  for (const [action, step, accent, note] of [
+    ["revoke", 1, "#ffce70", "Report the exposed token to GitHub for revocation."],
+    ["validate", 2, "#92c8ff", "Check whether GitHub still accepts the old token."],
+  ]) {
+    const command = await page.locator(`#fd-${action}-cmd`).innerText();
+    assert.ok(command.startsWith(`kingfisher ${action} `));
+    const box = await page.locator(`#fd-${action}-box`).boundingBox();
+    await caption.evaluate((el, { action, step, accent, note, y }) => {
+      el.style.setProperty("--accent", accent);
+      el.style.top = y + "px";
+      el.innerHTML = `
+        <div style="color:var(--accent);font:700 14px system-ui;letter-spacing:2px">STEP ${step} OF 2</div>
+        <div style="font:700 24px Menlo,monospace;margin:8px 0">kingfisher ${action}</div>
+        <div style="color:#e4f1f5;font:18px/1.4 system-ui">${note}</div>`;
+    }, { action, step, accent, note, y: box.y + box.height / 2 });
+    const copy = page.locator(`#fd-${action}-copy`);
+    await click(copy);
+    await copy.getByText("Copied!").waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.text), command);
+    const toast = await page.locator("#toast").boundingBox();
+    const bottom = await revoke.evaluate(el => el.getBoundingClientRect().bottom);
+    assert.ok(bottom < toast.y, "The copy confirmation must leave both commands visible");
+    await hold(2.5);
+    await page.clock.fastForward(2700);
+  }
+}
 
-    sel.addEventListener('mousedown', (e) => {
-      // Stop native dropdown UI
-      e.preventDefault();
-      open();
-      sel.focus();
-    });
+// Capture the higher-resolution stills used in the guides and captioned GIF.
+async function captureScreenshots(browser) {
+  const page = await browser.newPage({
+    viewport: { width: 1512, height: 1006 },
+    deviceScaleFactor: 1.5,
+    colorScheme: "dark",
+    reducedMotion: "reduce",
+    timezoneId: "UTC",
+    locale: "en-US",
+    offline: true,
+  });
+  await page.goto(pathToFileURL(resolve(viewer, "index.html")).href);
+  await page.locator("#file-input").setInputFiles(resolve(viewer, "investigation-demo.json"));
 
-    sel.addEventListener('blur', () => close());
-    sel.addEventListener('change', () => close());
-    sel.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' || e.key === 'Enter') close();
-    });
-  };
+  async function screenshot(name, selector, scrollY, offset) {
+    let clip;
+    await page.mouse.move(4, 4);
+    await page.evaluate(() => document.fonts.ready);
+    if (selector) {
+      // Position the selected panel below the sticky header, then clip the
+      // evidence or graph. Check these bounds after changing the viewer UI.
+      await page.evaluate(y => window.scrollTo(0, y), scrollY);
+      const panel = await page.locator(selector).first().boundingBox();
+      clip = { x: 208, y: Math.round(panel.y) + offset, width: 1280, height: 700 };
+    }
+    const options = { clip, animations: "disabled" };
+    await page.screenshot({ ...options, quality: 89, path: name + ".jpg" });
+    if (name === "blast-radius-investigation") {
+      await page.screenshot({ ...options, path: "access-map.png" });
+    }
+  }
 
-  const scan = () => document.querySelectorAll('select').forEach(enhance);
+  await page.locator('[data-view-target="view-dashboard"]:visible').click();
+  await screenshot("triager-overview");
+  await page.locator('[data-view-target="view-access"]:visible').click();
+  await page.locator(".id-card__header").filter({ hasText: "example-demo-build" }).click();
+  await screenshot("blast-radius-investigation", ".evidence-workspace", 800, 269);
+  await page.locator("#am-view-map").click();
+  await screenshot("blast-radius-map", "#am-graph-canvas", 243, -148);
+  await page.close();
+}
 
-  // initial + dynamic pages
-  scan();
-  new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true });
-})();
-`;
+// Keep the time spent reading each screen independent of browser or CPU speed.
+function encode(intro, name, duration) {
+  // Absorb small VHS timing differences on the summary frame. Keep the CLI
+  // at 11 seconds independently of the length of the viewer walkthrough.
+  const summary = name === "usage"
+    ? ",tpad=stop_mode=clone:stop_duration=1,trim=duration=11"
+    : "";
+  execFileSync("ffmpeg", [
+    "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-filter_complex_threads", "1",
+    "-i", `${intro}.gif`, "-f", "concat", "-i", `${name}.ffconcat`,
+    "-filter_complex", [
+      `[0:v]fps=10${summary},setsar=1[tty]`,
+      `[1:v]fps=10,trim=duration=${duration.toFixed(1)},setsar=1[ui]`,
+      "[tty][ui]concat=n=2:v=1:a=0,split[screen][colors]",
+      "[colors]palettegen=stats_mode=diff[palette]",
+      "[screen][palette]paletteuse=dither=none:diff_mode=rectangle",
+    ].join(";"),
+    "-loop", "0", `${name}.gif`,
+  ]);
+}
 
-(async () => {
-  const browser = await chromium.launch({
-    headless: false,
-    // Optional: keeps it from throttling when not focused
-    args: ["--disable-renderer-backgrounding", "--disable-background-timer-throttling"],
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+try {
+  await captureScreenshots(browser);
+  await capture(browser, "usage", resolve("report.json"), async (page, hold, click) => {
+    const row = page.getByRole("button", { name: /Open details for .*ci\/publish\.env/ });
+    await row.waitFor();
+    const active = page.locator('#validation-filter [data-status="active"]');
+    await active.getByText("2", { exact: true }).waitFor();
+    await page.screenshot({ path: "findings.png" });
+    await hold(1.9);
+    await click(active);
+    await page.getByText("2 findings", { exact: true }).first().waitFor();
+    await hold(0.8);
+    const search = page.locator("#search-input");
+    await click(search);
+    for (const letter of "publish") {
+      await search.press(letter);
+      await hold(0.1);
+    }
+    await page.getByText("1 finding", { exact: true }).first().waitFor();
+    await hold(0.6);
+    await click(row);
+    await page.locator("#fd-validation-status").getByText("Active Credential").waitFor();
+    const permalink = page.locator("#fd-git-url a");
+    assert.equal(await permalink.getAttribute("href"), `${blobUrl}/ci/publish.env#L2`);
+    await permalink.hover();
+    await hold(2.6);
+    await showCommands(page, hold, click);
   });
 
-  const context = await browser.newContext({
-    viewport: { width: 1280, height: 1024 },
-    recordVideo: { dir: outDir, size: { width: 1280, height: 1024 } },
+  await capture(browser, "access", resolve(viewer, "investigation-demo.json"), async (page, hold, click) => {
+    await page.locator('[data-view-target="view-dashboard"]:visible').click();
+    await hold(3);
+    await click(page.locator('[data-view-target="view-access"]:visible'));
+    const aws = page.locator(".id-card__header").filter({ hasText: "example-demo-build" });
+    await hold(1.6);
+    await click(aws);
+    await page.locator(".evidence-workspace").first().evaluate(el =>
+      window.scrollBy(0, el.getBoundingClientRect().top + 190));
+    await hold(4);
+    await click(page.locator("#am-view-map"));
+    await page.locator("#am-graph-canvas").evaluate(el =>
+      window.scrollBy(0, el.getBoundingClientRect().top - 220));
+    await hold(4);
   });
-
-  // Make sure overlays exist before any page scripts run
-  await context.addInitScript(cursorOverlayScript);
-  await context.addInitScript(selectListboxScript);
-
-  const page = await context.newPage();
-
-  // networkidle is often a trap for SPAs; use domcontentloaded for recording
-  await page.goto("http://127.0.0.1:7890", { waitUntil: "domcontentloaded" });
-
-  // Give yourself time to interact manually
-  await sleep(45000);
-
-  await context.close(); // finalizes video
+} finally {
   await browser.close();
-
-  console.log("Done. Video saved under:", outDir);
-})();
+}
+execFileSync("ffmpeg", [
+  "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", "access.gif",
+  "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "access.mp4",
+]);

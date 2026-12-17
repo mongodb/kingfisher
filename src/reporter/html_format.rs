@@ -1,12 +1,30 @@
 use super::*;
 
-fn escape_html(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+fn escape_html(input: &str) -> Cow<'_, str> {
+    let mut escaped = String::new();
+    let mut start = 0;
+    for (index, byte) in input.bytes().enumerate() {
+        let entity = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        // Each replaced character is ASCII, so both slice boundaries are UTF-8 boundaries.
+        if start == 0 {
+            escaped.reserve(input.len() + entity.len());
+        }
+        escaped.push_str(&input[start..index]);
+        escaped.push_str(entity);
+        start = index + 1;
+    }
+    if start == 0 {
+        return Cow::Borrowed(input);
+    }
+    escaped.push_str(&input[start..]);
+    Cow::Owned(escaped)
 }
 
 fn format_timestamp(input: &str) -> String {
@@ -292,7 +310,7 @@ fn is_safe_http_url(raw: &str) -> bool {
     url::Url::parse(raw.trim()).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
 }
 
-fn finding_git_url(record: &FindingReporterRecord) -> Option<String> {
+fn finding_git_url(record: &FindingReporterRecord) -> Option<&str> {
     record
         .finding
         .git_metadata
@@ -302,7 +320,7 @@ fn finding_git_url(record: &FindingReporterRecord) -> Option<String> {
         })
         .and_then(|url| url.as_str())
         .filter(|url| is_safe_http_url(url))
-        .map(|url| url.trim().to_string())
+        .map(str::trim)
 }
 
 fn finding_git_identities_html(record: &FindingReporterRecord) -> String {
@@ -331,7 +349,7 @@ fn finding_git_identities_html(record: &FindingReporterRecord) -> String {
             (Some(name), Some(email)) => {
                 format!("{} &lt;{}&gt;", escape_html(name), escape_html(email))
             }
-            (Some(name), None) => escape_html(name),
+            (Some(name), None) => escape_html(name).into_owned(),
             (None, Some(email)) => format!("&lt;{}&gt;", escape_html(email)),
             (None, None) => continue,
         };
@@ -381,7 +399,7 @@ fn render_findings_table(
         ""
     };
 
-    let mut sorted = findings.to_vec();
+    let mut sorted: Vec<_> = findings.iter().collect();
     sorted.sort_by(|a, b| {
         validation_rank(&a.finding.validation.status)
             .cmp(&validation_rank(&b.finding.validation.status))
@@ -389,8 +407,32 @@ fn render_findings_table(
             .then_with(|| a.finding.line.cmp(&b.finding.line))
     });
 
-    let mut rows = String::new();
-    for record in &sorted {
+    let mut rows = format!(
+        "{usage_note}<div class=\"table-toolbar\" data-table-controls=\"detailed-findings-table\">
+          <label class=\"search-control\"><span>Filter findings</span><input type=\"search\" data-table-search=\"detailed-findings-table\" aria-controls=\"detailed-findings-table\" placeholder=\"Rule, path, repository, command…\"></label>
+          <label class=\"select-control\"><span>Validation</span><select data-table-column-filter=\"detailed-findings-table\" data-column=\"5\"><option value=\"\">All validation states</option><option value=\"active credential\">Active</option><option value=\"assumed valid (not live-validated)\">Assumed valid</option><option value=\"locally derived\">Locally derived</option><option value=\"invalid cryptographic material\">Invalid material</option><option value=\"inactive credential\">Inactive</option><option value=\"inconclusive validation\">Inconclusive</option><option value=\"validation skipped\">Skipped</option><option value=\"canary token (skipped)\">Canary (skipped)</option><option value=\"not attempted\">Not attempted</option></select></label>
+          <label class=\"select-control\"><span>Confidence</span><select data-table-column-filter=\"detailed-findings-table\" data-column=\"6\"><option value=\"\">All confidence levels</option><option value=\"high\">High</option><option value=\"medium\">Medium</option><option value=\"low\">Low</option></select></label>
+          <button type=\"button\" class=\"secondary-button\" data-table-reset=\"detailed-findings-table\">Clear</button>
+          <span class=\"table-count\" data-table-count=\"detailed-findings-table\" aria-live=\"polite\"></span>
+        </div>
+        <div class=\"table-scroll\"><table id=\"detailed-findings-table\" class=\"interactive-table findings-table\" data-table-label=\"findings\">
+          <colgroup><col><col><col><col><col><col><col><col><col></colgroup>
+          <thead>
+            <tr>
+              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Rule<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
+              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Rule ID<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
+              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Description<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
+              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Path<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
+              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Source<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
+              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Validation<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
+              <th data-sort-type=\"number\"><button type=\"button\" class=\"sort-button\">Confidence<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
+              <th data-sort-type=\"number\"><button type=\"button\" class=\"sort-button\">Line<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
+              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Commands<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
+            </tr>
+          </thead>
+          <tbody>"
+    );
+    for record in sorted {
         let status_class = validation_status_class(record.finding.validation.outcome);
         let validation_status = escape_html(&record.finding.validation.status);
         let last_used = last_used_by_fingerprint
@@ -399,10 +441,10 @@ fn render_findings_table(
             .unwrap_or_default();
         let git_url_html = finding_git_url(record)
             .map(|url| {
+                let url = escape_html(url);
                 format!(
                     "<a class=\"source-link\" href=\"{}\" title=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">View source <span aria-hidden=\"true\">↗</span></a>",
-                    escape_html(&url),
-                    escape_html(&url)
+                    url, url
                 )
             })
             .unwrap_or_default();
@@ -438,7 +480,8 @@ fn render_findings_table(
             _ => 0,
         };
 
-        rows.push_str(&format!(
+        write!(
+            rows,
             "<tr>\
                 <td>{}</td>\
                 <td>{}</td>\
@@ -460,35 +503,12 @@ fn render_findings_table(
             record.finding.line,
             record.finding.line,
             command_html
-        ));
+        ).expect("writing to a String cannot fail");
     }
 
-    format!(
-        "{usage_note}<div class=\"table-toolbar\" data-table-controls=\"detailed-findings-table\">
-          <label class=\"search-control\"><span>Filter findings</span><input type=\"search\" data-table-search=\"detailed-findings-table\" aria-controls=\"detailed-findings-table\" placeholder=\"Rule, path, repository, command…\"></label>
-          <label class=\"select-control\"><span>Validation</span><select data-table-column-filter=\"detailed-findings-table\" data-column=\"5\"><option value=\"\">All validation states</option><option value=\"active credential\">Active</option><option value=\"assumed valid (not live-validated)\">Assumed valid</option><option value=\"locally derived\">Locally derived</option><option value=\"invalid cryptographic material\">Invalid material</option><option value=\"inactive credential\">Inactive</option><option value=\"inconclusive validation\">Inconclusive</option><option value=\"validation skipped\">Skipped</option><option value=\"canary token (skipped)\">Canary (skipped)</option><option value=\"not attempted\">Not attempted</option></select></label>
-          <label class=\"select-control\"><span>Confidence</span><select data-table-column-filter=\"detailed-findings-table\" data-column=\"6\"><option value=\"\">All confidence levels</option><option value=\"high\">High</option><option value=\"medium\">Medium</option><option value=\"low\">Low</option></select></label>
-          <button type=\"button\" class=\"secondary-button\" data-table-reset=\"detailed-findings-table\">Clear</button>
-          <span class=\"table-count\" data-table-count=\"detailed-findings-table\" aria-live=\"polite\"></span>
-        </div>
-        <div class=\"table-scroll\"><table id=\"detailed-findings-table\" class=\"interactive-table findings-table\" data-table-label=\"findings\">
-          <colgroup><col><col><col><col><col><col><col><col><col></colgroup>
-          <thead>
-            <tr>
-              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Rule<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
-              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Rule ID<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
-              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Description<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
-              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Path<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
-              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Source<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
-              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Validation<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
-              <th data-sort-type=\"number\"><button type=\"button\" class=\"sort-button\">Confidence<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
-              <th data-sort-type=\"number\"><button type=\"button\" class=\"sort-button\">Line<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
-              <th data-sort-type=\"text\"><button type=\"button\" class=\"sort-button\">Commands<span class=\"sort-indicator\" aria-hidden=\"true\"></span></button></th>
-            </tr>
-          </thead>
-          <tbody>{rows}<tr class=\"empty-filter-row\" data-table-empty hidden><td colspan=\"9\">No findings match the current filters.</td></tr></tbody>
-        </table></div>"
-    )
+    rows.push_str("<tr class=\"empty-filter-row\" data-table-empty hidden><td colspan=\"9\">No findings match the current filters.</td></tr></tbody>
+        </table></div>");
+    rows
 }
 
 fn render_access_map(entries: &[AccessMapEntry]) -> String {
@@ -653,15 +673,15 @@ const INTERACTIVE_TABLE_SCRIPT: &str = r#"<script>
 
     rows.forEach((row, index) => {
       row.dataset.originalIndex = String(index);
-      row.dataset.searchValue = searchValueFor(row);
     });
 
     let advancedFilters;
+    let filterSummary;
     const refresh = () => {
       const query = (search?.value ?? "").trim().toLocaleLowerCase();
       let visible = 0;
       rows.forEach((row) => {
-        const matchesSearch = !query || row.dataset.searchValue.includes(query);
+        const matchesSearch = !query || (row.dataset.searchValue ??= searchValueFor(row)).includes(query);
         const matchesColumns = filters.every((filter) => {
           if (!filter.value) return true;
           const cell = row.cells[Number(filter.dataset.column)];
@@ -703,8 +723,13 @@ const INTERACTIVE_TABLE_SCRIPT: &str = r#"<script>
     });
 
     if (table.id === "detailed-findings-table") {
-      const container = document.createElement("section");
+      const container = document.createElement("details");
       container.className = "finding-filter-builder";
+      filterSummary = document.createElement("summary");
+      container.append(filterSummary);
+      const showFilterCount = () => {
+        filterSummary.textContent = advancedFilters.size ? "More filters (" + advancedFilters.size + " applied)" : "More filters";
+      };
       container.setAttribute("aria-label", "Finding filters");
       table.closest(".table-scroll").before(container);
       const fields = {};
@@ -715,8 +740,9 @@ const INTERACTIVE_TABLE_SCRIPT: &str = r#"<script>
       });
       const urlKey = "finding-filters";
       advancedFilters = createFindingFilters(container, fields, () => {
+        showFilterCount();
         const url = new URL(window.location.href);
-        if (advancedFilters.serialize() === "[]") url.searchParams.delete(urlKey);
+        if (!advancedFilters.size) url.searchParams.delete(urlKey);
         else url.searchParams.set(urlKey, advancedFilters.serialize());
         window.history.replaceState(window.history.state, "", url);
         refresh();
@@ -724,9 +750,14 @@ const INTERACTIVE_TABLE_SCRIPT: &str = r#"<script>
         if (search) search.value = "";
         filters.forEach((filter) => { filter.value = ""; });
       });
-      advancedFilters.restore(new URLSearchParams(window.location.search).get(urlKey));
-      window.addEventListener("popstate", () => {
+      const restoreFilters = () => {
         advancedFilters.restore(new URLSearchParams(window.location.search).get(urlKey));
+        showFilterCount();
+        container.open = advancedFilters.size > 0;
+      };
+      restoreFilters();
+      window.addEventListener("popstate", () => {
+        restoreFilters();
         refresh();
       });
     }
@@ -737,6 +768,7 @@ const INTERACTIVE_TABLE_SCRIPT: &str = r#"<script>
       filters.forEach((filter) => { filter.value = ""; });
       if (advancedFilters) {
         advancedFilters.restore();
+        filterSummary.textContent = "More filters";
         const url = new URL(window.location.href);
         url.searchParams.delete("finding-filters");
         window.history.replaceState(window.history.state, "", url);
@@ -762,14 +794,15 @@ const INTERACTIVE_TABLE_SCRIPT: &str = r#"<script>
 })();
 </script>"#;
 
-fn build_html(envelope: &ReportEnvelope) -> String {
+fn write_html(writer: &mut dyn std::io::Write, envelope: &ReportEnvelope) -> std::io::Result<()> {
     let metadata_html = envelope.metadata.as_ref().map(render_metadata).unwrap_or_default();
     let repository_audit_html = render_repository_audit(envelope.audit.as_ref());
     let access_map = envelope.access_map.as_deref().unwrap_or_default();
     let findings_html = render_findings_table(&envelope.findings, access_map);
     let access_map_html = render_access_map(access_map);
 
-    format!(
+    writeln!(
+        writer,
         "<!doctype html>
 <html lang=\"en\">
 <head>
@@ -781,16 +814,13 @@ fn build_html(envelope: &ReportEnvelope) -> String {
    Keep semantic colors aligned with the local viewer and standalone reports. */
     :root {{
       --brand: #00684a;
-      --brand-dark: #00684a;
       --bg: #f9fbfa;
-      --surface: #ffffff;
       --surface-muted: #f9fbfa;
       --surface-strong: #e8edeb;
       --text: #001e2b;
       --muted: #5c6c75;
       --border: #c1c7c6;
       --border-strong: #889397;
-      --hover: #e8edeb;
       --danger: #970606;
       --warning: #944f01;
       --info: #1254b7;
@@ -803,8 +833,7 @@ fn build_html(envelope: &ReportEnvelope) -> String {
       --purple-soft: #f9ebff;
     }}
     * {{ box-sizing: border-box; }}
-    body {{ font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; margin: 0; padding: 24px; color: var(--text); background: var(--bg); }}
-    body {{ color: var(--text); background: var(--bg); border-top: 4px solid var(--brand); }}
+    body {{ font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; margin: 0; padding: 24px; color: var(--text); background: var(--bg); border-top: 4px solid var(--brand); }}
     .report-shell {{ width: 100%; max-width: 1600px; margin: 0 auto; }}
     h1 {{ margin: 0 0 6px; color: var(--text); }}
     .workspace-mode {{ color: var(--info); font-size: 11px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }}
@@ -896,14 +925,11 @@ fn build_html(envelope: &ReportEnvelope) -> String {
     .commands code {{ display: block; padding: 7px; border-radius: 5px; background: #f1f5f9; white-space: pre-wrap; overflow-wrap: anywhere; }}
     .empty-filter-row td {{ padding: 28px; color: var(--muted); text-align: center; font-style: italic; }}
     .status {{ display: inline-block; max-width: 100%; padding: 3px 8px; border-radius: 999px; font-weight: 700; }}
-    .status-active {{ background: var(--danger-soft); color: var(--danger); }}
-    .status-assumed {{ background: var(--info-soft); color: var(--info); }}
-    .status-local {{ background: var(--info-soft); color: var(--info); }}
-    .status-invalid-material {{ background: var(--danger-soft); color: var(--danger); }}
+    .status-active, .status-invalid-material {{ background: var(--danger-soft); color: var(--danger); }}
+    .status-assumed, .status-local {{ background: var(--info-soft); color: var(--info); }}
     .status-inactive {{ background: var(--brand-soft); color: var(--success); }}
     .status-canary {{ background: var(--purple-soft); color: var(--purple); }}
-    .status-unavailable {{ background: var(--warning-soft); color: var(--warning); }}
-    .status-unknown {{ background: var(--warning-soft); color: var(--warning); }}
+    .status-unavailable, .status-unknown {{ background: var(--warning-soft); color: var(--warning); }}
     @media (max-width: 720px) {{
       body {{ padding: 12px; }}
       .panel {{ padding: 12px; }}
@@ -911,6 +937,8 @@ fn build_html(envelope: &ReportEnvelope) -> String {
     }}
 
 .finding-filter-builder {{ margin: 12px 0; padding: 16px; border: 1px solid var(--border-strong); border-radius: 12px; }}
+.finding-filter-builder summary {{ cursor: pointer; color: var(--brand); font-weight: 600; min-height: 24px; }}
+.finding-filter-builder[open] summary {{ margin-bottom: 12px; }}
 .finding-filter-form, .finding-filter-chips {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }}
 .finding-filter-form label {{ display: grid; gap: 6px; flex: 1 1 160px; min-width: 0; }}
 .finding-filter-form input, .finding-filter-form select, .finding-filter-builder button {{ min-height: 36px; max-width: 100%; padding: 8px 12px; border: 1px solid var(--border-strong); border-radius: 8px; background: #fff; color: var(--text); font: inherit; }}
@@ -935,17 +963,7 @@ fn build_html(envelope: &ReportEnvelope) -> String {
       .interactive-table .empty-filter-row {{ display: none !important; }}
       .interactive-table th, .interactive-table td {{ padding: 5px; font-size: 9px; }}
       .commands {{ display: block; }}
-      .access-identity {{ margin-top: 20px; overflow-wrap: anywhere; }}
-    .access-paths {{ list-style: none; padding: 0; display: grid; gap: 12px; }}
-    .access-path {{ display: grid; grid-template-columns: minmax(0, 1fr) 24px minmax(0, 1.2fr); gap: 12px; padding: 16px; border: 1px solid var(--border); border-radius: 8px; }}
-    .access-path h4 {{ margin: 0 0 10px; }}
-    .access-path > div {{ min-width: 0; }}
-    .access-path > span {{ align-self: center; }}
-    .access-path summary {{ cursor: pointer; min-height: 24px; }}
-    .access-path ul {{ padding-left: 18px; }}
-    .access-path li + li {{ margin-top: 8px; }}
-    @media (max-width: 600px) {{ .access-path {{ grid-template-columns: minmax(0, 1fr); }} .access-path > span {{ transform: rotate(90deg); justify-self: center; }} }}
-    .commands summary {{ display: none; }}
+      .commands summary {{ display: none; }}
       .commands code {{ font-size: 8px; }}
     }}
   </style>
@@ -978,8 +996,7 @@ impl DetailsReporter {
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
         let envelope = self.build_report_envelope(args)?;
-        write!(writer, "{}", build_html(&envelope))?;
-        writeln!(writer)?;
+        write_html(&mut writer, &envelope)?;
         Ok(())
     }
 }
@@ -987,6 +1004,13 @@ impl DetailsReporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escapes_html_once_and_borrows_plain_text() {
+        assert!(matches!(escape_html("plain/ファイル"), Cow::Borrowed(_)));
+        assert_eq!(escape_html("é<&>🎣\"' &amp;"), "é&lt;&amp;&gt;🎣&quot;&#39; &amp;amp;");
+        assert_eq!(escape_html("'<p>尾"), "&#39;&lt;p&gt;尾");
+    }
 
     fn sample_finding() -> FindingReporterRecord {
         FindingReporterRecord {
@@ -1014,6 +1038,7 @@ mod tests {
                 column_end: 6,
                 path: "src/example.rs".to_string(),
                 encoding: None,
+                source_file: None,
                 git_metadata: Some(serde_json::json!({
                     "file": {"url": "https://example.test/repo/blob/main/src/example.rs#L42"}
                 })),
@@ -1235,7 +1260,9 @@ mod tests {
             }),
         };
 
-        let html = build_html(&envelope);
+        let mut output = Vec::new();
+        write_html(&mut output, &envelope).unwrap();
+        let html = String::from_utf8(output).unwrap();
         assert!(html.contains("Kingfisher Audit Report"));
         assert!(html.contains("Sanitized command-line arguments"));
         assert!(html.contains("***REDACTED***"));

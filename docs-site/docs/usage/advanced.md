@@ -5,63 +5,43 @@ description: "Advanced Kingfisher features: confidence levels, validation tuning
 
 # Advanced Configuration
 
-This guide covers advanced Kingfisher features for power users.
-
 ## Table of Contents
 
-- [Advanced Configuration](#advanced-configuration)
-  - [Table of Contents](#table-of-contents)
-  - [Baseline Management](#baseline-management)
-  - [Understanding Confidence Levels](#understanding-confidence-levels)
-  - [Filtering and Suppression](#filtering-and-suppression)
-    - [Skip Known False Positives](#skip-known-false-positives)
-    - [Skip Canary Tokens (AWS)](#skip-canary-tokens-aws)
-      - [Common CLI flows](#common-cli-flows)
-    - [Inline Ignore Directives](#inline-ignore-directives)
-  - [Validation Tuning](#validation-tuning)
-  - [Scanning in CI Pipelines](#scanning-in-ci-pipelines)
-    - [Compiled Rule Cache](#compiled-rule-cache)
-  - [Custom Rules](#custom-rules)
-    - [Scan with only custom rules](#scan-with-only-custom-rules)
-    - [Add custom rules alongside built-ins](#add-custom-rules-alongside-built-ins)
-    - [Check custom rules](#check-custom-rules)
-    - [Scan using a rule family](#scan-using-a-rule-family)
-  - [Rule Performance Profiling](#rule-performance-profiling)
-  - [Disk Offload](#disk-offload)
-  - [Unlimited scans](#unlimited-scans)
-  - [Notable Scan Options](#notable-scan-options)
-    - [Exclude specific paths](#exclude-specific-paths)
-    - [Scan while ignoring likely test files](#scan-while-ignoring-likely-test-files)
-    - [Limit maximum file size scanned](#limit-maximum-file-size-scanned)
-    - [Scan only recently modified local files](#scan-only-recently-modified-local-files)
-    - [Customize the HTTP User-Agent](#customize-the-http-user-agent)
-  - [Finding Fingerprints](#finding-fingerprints)
-  - [Update Checks](#update-checks)
-  - [Exit Codes](#exit-codes)
+- [Baseline Management](#baseline-management)
+- [Understanding Confidence Levels](#understanding-confidence-levels)
+- [Filtering and Suppression](#filtering-and-suppression)
+  - [Select paths and filename extensions](#select-paths-and-filename-extensions)
+  - [Review likely placeholders](#review-likely-placeholders)
+  - [Skip Known False Positives](#skip-known-false-positives)
+  - [Skip Canary Tokens (AWS)](#skip-canary-tokens-aws)
+  - [Inline Ignore Directives](#inline-ignore-directives)
+- [Validation Tuning](#validation-tuning)
+- [Scanning in CI Pipelines](#scanning-in-ci-pipelines)
+- [Compiled Rule Cache](#compiled-rule-cache)
+- [Default Betterleaks Rules](#default-betterleaks-rules)
+- [Custom Rules](#custom-rules)
+- [Faster Git history scans](#faster-git-history-scans)
+- [Rule Performance Profiling](#rule-performance-profiling)
+- [Control Scan Concurrency](#control-scan-concurrency)
+- [Disk Offload](#disk-offload)
+- [Unlimited scans](#unlimited-scans)
+- [Notable Scan Options](#notable-scan-options)
+- [Finding Fingerprints](#finding-fingerprints)
+- [Update Checks](#update-checks)
+- [Exit Codes](#exit-codes)
 
 ## Baseline Management
 
-There are situations where a repository already contains checked‑in secrets, but you want to ensure no **new** secrets are introduced. A baseline file lets you document the known findings so future scans only report anything that is not already in that list.
-
-The easiest way to create a baseline is to run a normal scan with the `--manage-baseline` flag (typically at a low confidence level to capture all potential matches):
+Create a baseline from the full scan scope, then reuse it to report only new findings.
 
 ```bash
-kingfisher scan /path/to/code \
-  --confidence low \
-  --manage-baseline \
-  --baseline-file ./baseline-file.yml
+kingfisher scan ./repo --confidence low --manage-baseline --baseline-file ./baseline.yml
+kingfisher scan ./repo --confidence low --baseline-file ./baseline.yml
 ```
 
-`--manage-baseline` automatically enables `--no-dedup` so the baseline captures every individual occurrence.
-
-Use the same YAML file with the `--baseline-file` option on future scans to hide all recorded findings:
-
-```bash
-kingfisher scan /path/to/code \
-  --baseline-file /path/to/baseline-file.yaml
-```
-
-Running the scan again with `--manage-baseline` refreshes the baseline by adding new findings and pruning entries for secrets that no longer appear. See [BASELINE.md](../usage/baseline.md) for full detail.
+`--manage-baseline` enables `--no-dedup` automatically. Repeating a managed scan
+can prune entries, so use the same scope and filters when updating the file.
+See [Baseline management](../usage/baseline.md) for repository scoping and migration.
 
 ## Understanding Confidence Levels
 
@@ -118,6 +98,24 @@ Git cloning and container-image export still acquire the repository or image.
 These storage scans additionally accept `--object-cache-dir DIR` for resumable listings
 and incremental downloads. Cached content is scanned under the current rules so
 reports remain complete. See [platform examples and cache behavior](../usage/integrations.md#focus-a-scan-and-reuse-downloaded-objects).
+
+### Review likely placeholders
+
+By default, Kingfisher checks the selected secret against a built-in safe-list
+and skips likely placeholders, examples, and redactions. This applies to both
+built-in and custom rules, even when you load only custom rules.
+
+Use `--no-safe-list` to review these candidates in raw input and decoded Base64
+content. Add `--no-validate` to avoid live validation of the extra candidates.
+
+```bash
+kingfisher scan ./repo --no-safe-list --no-validate --format toon
+```
+
+Only the built-in safe-list is disabled. Kingfisher still applies `--skip-word`,
+`--skip-regex`, entropy thresholds, rule filters, inline ignores, and baselines.
+To save this setting, set `filters.no_safe_list` to `true` in your
+[project configuration](../usage/configuration.md).
 
 ### Skip Known False Positives
 
@@ -397,7 +395,7 @@ kingfisher scan ./my-project \
   -v
 ```
 
-### Compiled Rule Cache
+## Compiled Rule Cache
 
 Kingfisher persists the compiled Vectorscan rule database by default so repeated short runs, such as pre-commit hooks and CI jobs, do not pay the full database compilation cost every time.
 
@@ -540,7 +538,7 @@ kingfisher scan ./src --rule kingfisher.connection-string.password \
   --format toon --no-validate --no-update-check
 ```
 
-Kingfisher embeds 607 built-in rules from one prepared compressed bundle. Normal compilation
+Kingfisher embeds 609 built-in rules from one prepared compressed bundle. Normal compilation
 does not download rule sources. Exact upstream inputs, licenses, hashes, source revisions, and
 first-party rule provenance are recorded under `crates/kingfisher-rules/generated/`. Maintainers
 regenerate the bundle with `cargo run --locked -p kingfisher-rule-bundle`; `--refresh` fetches
@@ -558,8 +556,8 @@ candidate matching work. Production
 validation runs in Rust; Go and Betterleaks itself are not runtime dependencies. Provider endpoint
 overrides are exposed to Betterleaks validation environment variables.
 
-The pinned Betterleaks v2.0.0-rc.17 catalog uses namespaced and unqualified expression helpers
-including `strings.splitTrim`, `type`, `toJSON`, `filter`, `all`, `toPairs`, `fromPairs`, and `take`.
+The pinned Betterleaks v2.0.3 catalog uses namespaced and unqualified expression helpers
+including `strings.splitTrim`, `type`, `toJSON`, `filter`, `all`, `reduce`, `get`, `toPairs`, `fromPairs`, and `take`.
 Kingfisher evaluates the imported validation expressions and preserves their provider-result checks.
 Upstream `analyze` expressions run on explicit analysis requests. Reviewed access-map handlers take
 precedence where configured.
@@ -601,59 +599,42 @@ They feed the same generation and verification pipeline, without another catalog
 
 ## Custom Rules
 
-Both the Kingfisher rule format (`.yml`/`.yaml`) and Betterleaks TOML (`.toml`) are fully supported for custom rules loaded with `--rules-path`.
-
-First, review [RULES.md](../rules/overview.md) to learn how to create custom Kingfisher rules.
-
-### Scan with only custom rules
-
-To scan using **only** your own `my_rules.yaml`:
-
-```bash
-kingfisher scan \
-  --load-builtins=false \
-  --rules-path path/to/my_rules.yaml \
-  ./src/
-```
-
-### Add custom rules alongside built-ins
-
-To add your rules alongside the built‑ins:
-
-```bash
-kingfisher scan \
-  --rules-path ./custom-rules/ \
-  --rules-path my_rules.yml \
-  --rules-path team_rules.toml \
-  ~/path/to/project-dir/
-```
-
-### Scan a custom rules directory
-
-`--rules-path` accepts a directory containing Kingfisher `.yml`/`.yaml` and Betterleaks `.toml` rule files, not just a single file. Point it at any rules directory to load every rule file it contains.
-
-**Custom-only** (no built‑ins loaded):
-
-```bash
-kingfisher scan --load-builtins=false --rules-path path/to/rules/ <target>
-```
-
-**Additive** (your rules run alongside the Betterleaks built‑ins):
-
-```bash
-kingfisher scan --rules-path path/to/rules/ <target>
-```
-
-Note that a custom-only scan (`--load-builtins=false`) has no Betterleaks source prefilter, so paths that the built-in catalog would otherwise exclude are scanned by your rules. See [Default Betterleaks Rules](#default-betterleaks-rules) above.
+Start with the [rule authoring guide](../rules/overview.md) for a working detector and test fixtures.
+Use the same file for each step below.
 
 ### Check custom rules
 
 ```bash
-# Check custom rules - ensures all regexes compile and match rule examples
-kingfisher rules check --rules-path ./my_rules.yml
+kingfisher rules check --rules-path ./my_rules.yml --load-builtins=false --no-update-check
+```
 
-# List all built-in rules
-kingfisher rules list
+This checks positive and negative examples. A separate fixture scan tests the final
+report, including capture selection, file paths and the scan confidence threshold.
+`rules check` includes low-confidence rules by default. `scan` defaults to medium.
+
+### Scan with only custom rules
+
+```bash
+kingfisher scan ./fixtures --rules-path ./my_rules.yml --load-builtins=false \
+  --no-validate --no-update-check --format toon
+```
+
+### Add custom rules alongside built-ins
+
+```bash
+kingfisher scan ./src --rules-path ./my_rules.yml --rules-path ./team_rules.toml \
+  --no-validate --format toon
+```
+
+### Scan a custom rules directory
+
+`--rules-path` walks subdirectories for Kingfisher YAML (`.yml`, `.yaml`) and
+Betterleaks TOML (`.toml`). Keep unrelated YAML and TOML out of the rules directory.
+Custom TOML IDs receive a `custom.` prefix. Inspect loaded IDs with `rules list`.
+
+```bash
+kingfisher rules list --rules-path ./rules --load-builtins=false --no-update-check
+kingfisher scan ./src --rules-path ./rules --no-validate --format toon
 ```
 
 ### Scan using a rule family
@@ -690,7 +671,7 @@ kingfisher scan ./repo --no-validate --no-rule-cache --format toon
 
 Use `--rule-stats` to collect **confirmation/filter-stage** timing information. The **Rule Performance
 Stats** section counts matches accepted by this stage, including dependency helpers, before final
-association and report deduplication. Slowest/fastest times describe accepted invocations, which may
+association and report deduplication. The slowest time measures an accepted invocation, which may
 process multiple captures. The average is aggregate stage time (including rejections) divided by
 accepted matches, not per-candidate latency.
 
@@ -968,12 +949,12 @@ disable hostname or chain validation.
 - `--confidence <LEVEL>`: (low|medium|high)
 - `--min-entropy <VAL>`: Override default threshold
 - `--include-contributors`: When scanning GitHub or GitLab URLs, include contributor-owned repos in the scan
-- `--git-clone-dir <DIR>`: Choose the parent directory for cloned repos and scan artifacts (use with Git URL scans)
+- `--git-clone-dir <DIR>` retains clones and scan artifacts. Each Jira or Confluence scan uses a fresh `atlassian-<random>/` subdirectory.
 - `--keep-clones`: Preserve cloned repositories on disk after a scan completes
 - `--repo-clone-limit <N>`: Cap GitHub and GitLab clone targets when enumerating users, orgs/groups, or contributor repos; this includes opted-in GitHub gists and GitLab snippets. The first unique repositories discovered are selected, so provider ordering changes can change the selected subset across runs.
 - `--no-binary`: Skip binary files
-- `--no-extract-archives`: Disable archive, SQLite, Python bytecode, and PDF text extraction
-- `--extraction-depth <N>`: Specifies how deep nested archives should be extracted and scanned (default: 2; 0 = unlimited)
+- `--no-extract-archives` disables archive, Outlook message, SQLite, Python bytecode and PDF text extraction.
+- `--extraction-depth <N>` limits nested archive extraction to two levels by default. Use `0` for unlimited depth.
 - `--redact`: Replaces discovered secrets with a one-way hash for secure output
 - `--exclude <PATTERN>`: Skip any file or directory whose path matches this glob pattern (repeatable, uses gitignore-style syntax, case sensitive)
 - `--baseline-file <FILE>`: Ignore matches listed in a baseline YAML file
@@ -983,12 +964,20 @@ disable hostname or chain validation.
 - `--skip-aws-account <ACCOUNT_ID>`: Skip live AWS validation for findings tied to the specified AWS account number (repeatable, accepts comma-separated lists)
 - `--skip-aws-account-file <FILE>`: Load AWS account numbers to skip from a file (one account per line; `#` comments allowed)
 - `--ignore-comment <DIRECTIVE>`: Honor additional inline directives from other scanners (repeatable; e.g. `--ignore-comment "gitleaks:allow"`)
-- `--no-ignore`: Disable inline directives entirely so every match is reported
-- `--no-ignore-if-contains`: Ignore the `ignore_if_contains` filter in rules so placeholder words still produce findings
+- `--no-ignore` disables inline ignore directives.
+- `--no-ignore-if-contains` disables the rule-level `ignore_if_contains` filter.
+- `--no-safe-list` disables the built-in safe-list for likely placeholders, examples, and redactions.
 - `--validation-timeout SECONDS`: per-request and per-match timeout for validation (default: 10; 0 disables timeouts).
 - `--validation-retries N`: number of retry attempts for validation requests (default: 1, range: 0-5).
 - `--max-validation-response-length BYTES`: maximum bytes stored from validation response bodies (default: 2048; `0` disables truncation at storage time).
 - `--full-validation-response`: include complete validation response bodies end-to-end (bypasses storage and reporter truncation).
+
+### Outlook messages
+
+Kingfisher decodes Outlook `.msg` text and scans attachments by default. Findings
+use paths such as `mail.msg!message.txt` and `mail.msg!attachments/report.zip!notes.txt`.
+The message and ZIP each count as one extraction level. Streamed ZIP and TAR scans
+preserve long message names even when the host filesystem cannot store them.
 
 ### PDF text extraction
 
@@ -1130,7 +1119,7 @@ See [FINGERPRINT.md](../features/fingerprints.md) for complete details.
 
 Kingfisher automatically queries GitHub for a newer release when it starts and tells you whether an update is available. The check is informational only — the binary is not modified unless you explicitly opt in.
 
-- **Update and exit** – Run `kingfisher self-update` (alias `kingfisher update`) to download the latest release, replace the running binary in place, and exit. No scanning occurs. The command exits with status 1 if the release check fails or a newer release could not be installed, so scripts can detect a failed update.
+- **Update and exit** – Run `kingfisher update` (alias `kingfisher self-update`) to download the latest release, replace the running binary in place, and exit. No scanning occurs. The command exits with status 1 if the release check fails or a newer release could not be installed, so scripts can detect a failed update.
 
 - **Update then run with the new version** – Pass the global `--self-update` flag (alias `--update`) on any scan or other command. If a newer release exists, Kingfisher downloads it, replaces the on-disk binary, and **re-execs into the freshly installed binary** so the current invocation completes with the new code (including the latest detection rules). On Unix this is a true `exec()` (same PID); on Windows the new binary is spawned and the parent exits with its status code. If no update is available, the command runs normally with no extra steps.
 
@@ -1144,13 +1133,14 @@ Self-update supports all six release platforms: Linux x64/arm64, macOS x64/arm64
 
 | Code | Meaning                        |
 | ---- | ------------------------------ |
-| 0    | No findings                    |
+| 0    | No visible findings            |
 | 1    | Scan or runtime error          |
 | 2    | Invalid command-line arguments |
 | 3    | No inputs discovered to scan   |
-| 200  | Findings discovered            |
-| 205  | Validated findings discovered  |
+| 200  | Visible findings discovered    |
+| 205  | Visible verified-active findings discovered |
 
+See [scan exit codes](../usage/basic-scanning.md#exit-codes) for filtered results and partial coverage.
 Input discovery can return exit code `3` when, for example, a GitHub user has no
 matching repositories or all discovered repositories are excluded. Orchestrators
 can use this code without matching the `No inputs to scan` error message. This

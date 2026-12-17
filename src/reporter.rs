@@ -353,6 +353,25 @@ pub struct DetailsReporter {
     pub audit_context: Option<ScanAuditContext>,
 }
 
+/// Apply the same validation policy to report rows and the scan exit status.
+pub fn filtered_validation_outcome(
+    finding: &Match,
+    filter: cli::commands::scan::ValidationFilter,
+) -> Option<kingfisher_core::ValidationOutcome> {
+    use cli::commands::scan::ValidationFilter;
+
+    let outcome = if finding.rule.syntax().is_authoritative() {
+        finding.validation_outcome
+    } else {
+        kingfisher_core::ValidationOutcome::NotAttempted
+    };
+    match filter {
+        ValidationFilter::All => Some(outcome),
+        ValidationFilter::Active => outcome.is_verified_active().then_some(outcome),
+        ValidationFilter::Actionable => outcome.is_actionable().then_some(outcome),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ScanAuditContext {
     pub scan_timestamp: Option<String>,
@@ -366,6 +385,7 @@ pub struct ScanAuditContext {
     pub running_version: Option<String>,
     pub latest_version: Option<String>,
     pub update_check_status: Option<String>,
+    pub pre_commit_files: bool,
 }
 
 impl DetailsReporter {
@@ -446,6 +466,20 @@ impl DetailsReporter {
         }
     }
 
+    /// The path of a file downloaded by a Jira or Confluence scan, relative to the download
+    /// folder and with `/` separators; `None` for anything else.
+    fn path_within_download(&self, path: &std::path::Path) -> Option<String> {
+        let ds = self.datastore.lock().ok()?;
+        let relative = path.strip_prefix(ds.atlassian_root()).ok()?;
+        let first = relative.components().next()?.as_os_str();
+        if first != "jira_issues" && first != "confluence_pages" {
+            return None;
+        }
+        let parts: Vec<_> =
+            relative.components().map(|part| part.as_os_str().to_string_lossy()).collect();
+        Some(parts.join("/"))
+    }
+
     /// If the given file path corresponds to a Jira issue downloaded to disk,
     /// return the online Jira URL for that issue.
     fn jira_issue_url(
@@ -453,12 +487,19 @@ impl DetailsReporter {
         path: &std::path::Path,
         args: &cli::commands::scan::ScanArgs,
     ) -> Option<String> {
-        // drop any trailing slash so we don’t end up with “//browse/…”
-        let jira_url = args.input_specifier_args.jira_url.as_ref()?.as_str().trim_end_matches('/');
-
         let ds = self.datastore.lock().ok()?;
-        let root = ds.clone_root();
-        let jira_dir = root.join("jira_issues");
+        // Behind the Atlassian API gateway the site address was resolved while fetching.
+        let jira_url = match ds.jira_site_url() {
+            Some(site) => site.to_owned(),
+            None => args
+                .input_specifier_args
+                .jira_url
+                .as_ref()?
+                .as_str()
+                .trim_end_matches('/')
+                .to_owned(),
+        };
+        let jira_dir = ds.atlassian_root().join("jira_issues");
         if path.starts_with(&jira_dir) {
             let relative = path.strip_prefix(&jira_dir).ok()?;
             let mut components = relative.components();
@@ -524,7 +565,7 @@ impl DetailsReporter {
     /// return the URL for that page.
     fn confluence_page_url(&self, path: &std::path::Path) -> Option<String> {
         let ds = self.datastore.lock().ok()?;
-        ds.confluence_links().get(path).cloned()
+        link_for_path_or_archive(ds.confluence_links(), path).cloned()
     }
 
     /// If the given path corresponds to a Slack message or file downloaded to disk,
@@ -585,18 +626,8 @@ impl DetailsReporter {
             .get_matches()
             .iter()
             .filter(|msg| {
-                let (_origin, _blob_metadata, match_item) = &***msg;
-                let outcome = if !match_item.rule.syntax().is_authoritative() {
-                    kingfisher_core::ValidationOutcome::NotAttempted
-                } else {
-                    match_item.validation_outcome
-                };
-                let outcome_matches = match validation_filter {
-                    cli::commands::scan::ValidationFilter::All => true,
-                    cli::commands::scan::ValidationFilter::Active => outcome.is_verified_active(),
-                    cli::commands::scan::ValidationFilter::Actionable => outcome.is_actionable(),
-                };
-                outcome_matches && (!filter_visible || match_item.visible)
+                (!filter_visible || msg.2.visible)
+                    && filtered_validation_outcome(&msg.2, validation_filter).is_some()
             })
             .map(|msg| {
                 let (origin, blob_metadata, match_item) = &**msg;
@@ -827,6 +858,15 @@ impl DetailsReporter {
             .or_else(|| self.git_object_fallback_path(rm))
             .unwrap_or_else(|| format!("blob:{}", rm.blob_metadata.id.hex()));
 
+        let source_file = if file_path.starts_with("http") {
+            rm.origin.iter().find_map(|origin| match origin {
+                Origin::File(e) => self.path_within_download(&e.path),
+                _ => None,
+            })
+        } else {
+            None
+        };
+
         // Only a match read directly from a plain file can be mapped back to its source line;
         // decoded (base64), git-history, and extracted-archive content cannot.
         let local_file = if rm.m.is_base64 {
@@ -1002,6 +1042,7 @@ impl DetailsReporter {
                 column_start: source_span.start.column as u32,
                 column_end: source_span.end.column as u32,
                 path: file_path,
+                source_file,
                 encoding: if rm.m.is_base64 { Some("base64".to_string()) } else { None },
                 git_metadata: git_metadata_val,
                 validate_command,
@@ -1079,12 +1120,19 @@ impl DetailsReporter {
         &self,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<ReportEnvelope> {
+        let mut report = self.build_report_records(args)?;
+        report.metadata =
+            Some(self.build_report_metadata(args, &report.findings, report.access_map.as_ref()));
+        Ok(report)
+    }
+
+    // JSONL, BSON, SARIF and pretty output don't emit scan metadata. Avoid
+    // collecting command-line arguments and recounting findings for them.
+    fn build_report_records(&self, args: &cli::commands::scan::ScanArgs) -> Result<ReportEnvelope> {
         let findings = self.build_finding_records(args)?;
         let access_map = self.build_access_map_records(args);
         let audit = self.datastore.lock().unwrap().scan_audit().cloned();
-        let metadata = self.build_report_metadata(args, &findings, access_map.as_ref());
-
-        Ok(ReportEnvelope { findings, access_map, audit, metadata: Some(metadata) })
+        Ok(ReportEnvelope { findings, access_map, audit, metadata: None })
     }
 
     fn build_report_metadata(
@@ -1118,7 +1166,7 @@ impl DetailsReporter {
         let scan_timestamp = scan_timestamp.unwrap_or_else(|| generated_at.clone());
 
         ScanReportMetadata {
-            generated_at: generated_at.clone(),
+            generated_at,
             scan_timestamp,
             target: derive_scan_target(args),
             command_line_args: sanitized_command_line_args,
@@ -1246,17 +1294,8 @@ impl DetailsReporter {
         self.styles.style_finding_active_heading.apply_to(val)
     }
 
-    #[expect(dead_code)]
-    fn style_rule<D>(&self, val: D) -> StyledObject<D> {
-        self.styles.style_rule.apply_to(val)
-    }
-
     fn style_heading<D>(&self, val: D) -> StyledObject<D> {
         self.styles.style_heading.apply_to(val)
-    }
-
-    fn style_match<D>(&self, val: D) -> StyledObject<D> {
-        self.styles.style_match.apply_to(val)
     }
 
     fn style_metadata<D>(&self, val: D) -> StyledObject<D> {
@@ -1640,6 +1679,11 @@ pub struct FindingRecordData {
     pub column_start: u32,
     pub column_end: u32,
     pub path: String,
+    /// For downloaded sources (Jira, Confluence): where the match sits inside the item, relative
+    /// to the download folder; a file inside an archive is `<archive>!<member>`, nested archives
+    /// repeat the `!`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1703,6 +1747,26 @@ impl From<finding_data::FindingDataEntry> for ReportMatch {
     }
 }
 
+/// The link registered for `path`, or for the archive it was extracted from: a file inside an
+/// archive is reported as `<archive>!<member>`, and nested archives repeat the `!`.
+fn link_for_path_or_archive<'a, S: std::hash::BuildHasher>(
+    links: &'a std::collections::HashMap<std::path::PathBuf, String, S>,
+    path: &std::path::Path,
+) -> Option<&'a String> {
+    if let Some(link) = links.get(path) {
+        return Some(link);
+    }
+    let text = path.to_str()?;
+    let mut end = text.len();
+    while let Some(bang) = text[..end].rfind('!') {
+        end = bang;
+        if let Some(link) = links.get(std::path::Path::new(&text[..end])) {
+            return Some(link);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use crate::git_test_fixture as fixture;
@@ -1733,6 +1797,29 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
+
+    #[test]
+    fn a_file_inside_an_archive_gets_the_link_of_the_archive() {
+        let links = std::collections::HashMap::from([
+            (PathBuf::from("/t/pages/3-att1-app.zip"), "https://site/att1".to_string()),
+            (PathBuf::from("/t/pages/4-att2-a!b.zip"), "https://site/att2".to_string()),
+        ]);
+        let find = |path: &str| {
+            link_for_path_or_archive(&links, std::path::Path::new(path)).map(String::as_str)
+        };
+
+        assert_eq!(find("/t/pages/3-att1-app.zip"), Some("https://site/att1"));
+        assert_eq!(find("/t/pages/3-att1-app.zip!.env.sample"), Some("https://site/att1"));
+        assert_eq!(
+            find("/t/pages/3-att1-app.zip!inner.zip!deep/key.pem"),
+            Some("https://site/att1")
+        );
+        // A `!` in the file's own name still resolves, with or without a member.
+        assert_eq!(find("/t/pages/4-att2-a!b.zip"), Some("https://site/att2"));
+        assert_eq!(find("/t/pages/4-att2-a!b.zip!member"), Some("https://site/att2"));
+        assert_eq!(find("/t/pages/other.zip!member"), None);
+        assert_eq!(find("/t/pages"), None);
+    }
 
     fn sample_scan_args() -> ScanArgs {
         ScanArgs {
@@ -1795,8 +1882,13 @@ mod tests {
                 jql: None,
                 jira_include_comments: false,
                 jira_include_changelog: false,
+                jira_include_attachments: false,
+                jira_include_project_properties: false,
+                jira_walk_projects: Vec::new(),
+                jira_max_issue_number: None,
                 confluence_url: None,
                 cql: None,
+                confluence_options: Default::default(),
                 slack_query: None,
                 slack_api_url: Url::parse("https://slack.com/api/").unwrap(),
                 teams_query: None,
@@ -1870,6 +1962,7 @@ mod tests {
             skip_aws_account_file: None,
             no_inline_ignore: false,
             no_ignore_if_contains: false,
+            no_safe_list: false,
             view_report_port: 7890,
             view_report_address: "127.0.0.1".to_string(),
             validation_timeout: 10,
@@ -2288,6 +2381,60 @@ mod tests {
             .unwrap();
         assert_eq!(git_file_path, "path/in/history.txt");
         assert!(record.finding.git_metadata.as_ref().unwrap().get("repository_id").is_none());
+    }
+
+    #[test]
+    fn jira_and_confluence_findings_name_the_file_inside_the_download() {
+        let temp = tempdir().unwrap();
+        let datastore =
+            Arc::new(Mutex::new(findings_store::FindingsStore::new(temp.path().to_path_buf())));
+        {
+            let mut ds = datastore.lock().unwrap();
+            ds.register_confluence_page(
+                temp.path().join("confluence_pages").join("3-att-app.zip"),
+                "https://site.example/wiki/att".to_string(),
+            );
+            ds.register_slack_message(
+                temp.path().join("slack").join("c.json"),
+                "https://slack.example/c".to_string(),
+            );
+        }
+        let reporter = DetailsReporter {
+            datastore,
+            styles: Styles::new(false),
+            validation_filter: cli::commands::scan::ValidationFilter::All,
+            audit_context: None,
+        };
+        let mut args = sample_scan_args();
+        args.input_specifier_args.jira_url = Some(Url::parse("https://jira.example").unwrap());
+        let finding = |path: String| {
+            let (mut report_match, _) = sample_report_match("", StatusCode::OK.as_u16(), false);
+            report_match.origin = OriginSet::single(Origin::from_file(PathBuf::from(path)));
+            reporter.build_finding_record(&report_match, &args).finding
+        };
+        let root = temp.path().display().to_string();
+
+        let jira = finding(format!(
+            "{root}/jira_issues/ABC-1/attachments/1-logs.zip!inner.zip!dir/app.log"
+        ));
+        assert_eq!(jira.path, "https://jira.example/browse/ABC-1");
+        assert_eq!(
+            jira.source_file.as_deref(),
+            Some("jira_issues/ABC-1/attachments/1-logs.zip!inner.zip!dir/app.log")
+        );
+
+        let confluence = finding(format!("{root}/confluence_pages/3-att-app.zip!.env"));
+        assert_eq!(confluence.path, "https://site.example/wiki/att");
+        assert_eq!(confluence.source_file.as_deref(), Some("confluence_pages/3-att-app.zip!.env"));
+
+        // Other downloaded sources and local files keep their path and gain no field.
+        let slack = finding(format!("{root}/slack/c.json"));
+        assert_eq!(slack.path, "https://slack.example/c");
+        assert_eq!(slack.source_file, None);
+        let local = finding(format!("{root}/other/x.txt"));
+        assert_eq!(local.source_file, None);
+        let outside = finding("elsewhere/x.txt".to_string());
+        assert_eq!(outside.source_file, None);
     }
 
     #[test]

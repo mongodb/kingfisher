@@ -110,6 +110,7 @@ async fn preview_matches_scan_rule_selection_and_internal_ip_policy() -> Result<
             "filters": {
                 "skip_path_prefixes": ["configs/generated/"],
                 "file_extensions": ["env"],
+                "no_safe_list": true,
                 "skip_words": ["sensitive-skip-word-fixture"],
                 "skip_regex": ["sensitive-skip-regex-fixture"]
             },
@@ -161,6 +162,7 @@ async fn preview_matches_scan_rule_selection_and_internal_ip_policy() -> Result<
         "env",
         "Minimum confidence",
         "high",
+        "Built-in safe-list  no",
         "Skip words",
         "Skip regexes",
         "Selected rules (5)",

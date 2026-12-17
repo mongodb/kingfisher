@@ -1,21 +1,91 @@
 use super::*;
 
+/// Comparison metadata lives on JSON snapshots and the final JSONL audit.
+/// Include rules that returned zero hits to distinguish newly enabled rules.
+#[derive(Serialize)]
+struct Snapshot<'a, T> {
+    #[serde(flatten)]
+    report: T,
+    rule_ids: Vec<&'a str>,
+    scan_scope: String,
+    filtered_results: bool,
+}
+
+fn scan_scope(args: &cli::commands::scan::ScanArgs) -> Result<String> {
+    let files = &args.content_filtering_args;
+    // Record changes to the effective filters without copying user-provided
+    // regexes, exclusions or other potentially sensitive configuration.
+    let settings = serde_json::to_vec(&(
+        (
+            &files.path_selection,
+            &files.exclude,
+            files.max_file_size_bytes(),
+            files.no_binary,
+            files.no_extract_archives,
+            files.extraction_depth,
+            files.no_limits,
+            files.modified_after.map(|t| t.to_rfc3339()),
+        ),
+        (
+            args.confidence.to_string(),
+            args.min_entropy,
+            args.no_base64,
+            args.turbo,
+            args.include_hidden_findings,
+            args.no_dedup,
+            args.no_inline_ignore,
+            args.no_ignore_if_contains,
+            args.no_safe_list,
+            &args.extra_ignore_comments,
+            &args.skip_word,
+            &args.skip_regex,
+            &args.skip_aws_account,
+        ),
+        (
+            args.effective_validation_filter(),
+            args.baseline_file.as_ref().map(|p| p.to_string_lossy()),
+            args.input_specifier_args.git_history.to_string(),
+            args.input_specifier_args.staged,
+            args.input_specifier_args.scan_nested_repos,
+        ),
+    ))?;
+    Ok(blake3::hash(&settings).to_hex().to_string())
+}
+
 impl DetailsReporter {
+    fn write_snapshot<T: Serialize>(
+        &self,
+        writer: impl std::io::Write,
+        args: &cli::commands::scan::ScanArgs,
+        report: T,
+    ) -> Result<()> {
+        let rules = self.datastore.lock().unwrap().get_rules()?;
+        let mut rule_ids: Vec<_> = rules.iter().map(|rule| rule.id()).collect();
+        rule_ids.sort_unstable();
+        // Changes to baseline contents, validation availability, or pre-commit
+        // file selection can make an unchanged finding disappear even when the
+        // flags and repository audit look identical.
+        let filtered_results = args.manage_baseline
+            || args.baseline_file.is_some()
+            || args.effective_validation_filter() != cli::commands::scan::ValidationFilter::All
+            || self.audit_context.as_ref().is_some_and(|ctx| ctx.pre_commit_files);
+        let snapshot =
+            Snapshot { report, rule_ids, scan_scope: scan_scope(args)?, filtered_results };
+        serde_json::to_writer(writer, &snapshot)?;
+        Ok(())
+    }
+
     pub fn json_format<W: std::io::Write>(
         &self,
         mut writer: W,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
         let envelope = self.build_report_envelope(args)?;
-        // Compact one-envelope-per-line so streaming emits (parallel scan
-        // path: one envelope per repo) concatenate into valid JSONL that
-        // `kingfisher view` can parse. Pipe through `jq .` for
-        // human-readable pretty output. Emit the envelope even when it has
-        // no findings so `--output` never creates an empty JSON file.
+        // Emit one compact report, including when no findings were found.
+        // JSONL has a separate writer for streaming individual records.
         //
         // Serialize into a single buffer and emit via a single `write_all`
-        // so callers that need cross-thread atomicity (e.g. the parallel
-        // scan path emitting one envelope per repo to stdout) can synchronize
+        // so callers that need cross-thread atomicity can synchronize
         // at the call site by holding `std::io::stdout().lock()` around this
         // call. We intentionally do NOT acquire the stdout lock here because
         // this method is generic over any `Write` and is also called with file
@@ -23,7 +93,7 @@ impl DetailsReporter {
         // responsibility — flushing here would defeat upstream `BufWriter`
         // buffering and turn an otherwise-benign BrokenPipe into a hard error.
         let mut buf = Vec::with_capacity(8 * 1024);
-        serde_json::to_writer(&mut buf, &envelope)?;
+        self.write_snapshot(&mut buf, args, &envelope)?;
         buf.push(b'\n');
         writer.write_all(&buf)?;
         Ok(())
@@ -34,7 +104,7 @@ impl DetailsReporter {
         mut writer: W,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
-        let envelope = self.build_report_envelope(args)?;
+        let envelope = self.build_report_records(args)?;
         for record in envelope.findings {
             serde_json::to_writer(&mut writer, &record)?;
             writeln!(writer)?;
@@ -47,8 +117,16 @@ impl DetailsReporter {
         }
 
         if let Some(audit) = envelope.audit {
-            let payload = serde_json::json!({ "audit": audit });
-            serde_json::to_writer(&mut writer, &payload)?;
+            #[derive(Serialize)]
+            struct AuditRecord {
+                audit: crate::scan_audit::ScanAuditManifest,
+            }
+            let payload = AuditRecord { audit };
+            if payload.audit.completed_at.is_some() {
+                self.write_snapshot(&mut writer, args, &payload)?;
+            } else {
+                serde_json::to_writer(&mut writer, &payload)?;
+            }
             writeln!(writer)?;
         }
         Ok(())
@@ -170,9 +248,14 @@ mod tests {
                 jql: None,
                 jira_include_comments: false,
                 jira_include_changelog: false,
+                jira_include_attachments: false,
+                jira_include_project_properties: false,
+                jira_walk_projects: Vec::new(),
+                jira_max_issue_number: None,
                 // Confluence options
                 confluence_url: None,
                 cql: None,
+                confluence_options: Default::default(),
                 max_results: 100,
                 // Slack options
                 slack_query: None,
@@ -248,6 +331,7 @@ mod tests {
             turbo: false,
             no_inline_ignore: false,
             no_ignore_if_contains: false,
+            no_safe_list: false,
             view_report_port: 7890,
             view_report_address: "127.0.0.1".to_string(),
             validation_timeout: 10,

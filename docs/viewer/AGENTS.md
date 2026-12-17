@@ -9,10 +9,15 @@ Guidance for editing the local report viewer under `docs/viewer/`.
 
 ## Current Architecture
 
-- The shipped viewer is the single-file app in `index.html`.
-- Treat `index.html` as the authoritative implementation for the UI, parsing, and rendering logic.
-- `sample-report.json` is the canonical example payload for native Kingfisher viewer data.
-- `app.js`, `viewer.js`, and `viewer.css` may exist as older or non-authoritative assets. Do not assume changes there affect the shipped viewer unless you also update how the app is loaded.
+- Edit `index.html` for the UI, styles, report normalization, and rendering.
+  The shipped app uses inline JavaScript and CSS. It does not load `app.js`,
+  `viewer.js`, or `viewer.css`.
+- Root `build.rs` bundles only `index.html`, `kingfisher_logo.png`,
+  `sample-report.json`, and `investigation-demo.json`. Keep both fixtures
+  synthetic. Never include local or private reports in the asset list.
+- `src/cli/commands/view.rs` serves the bundle and the local `/report` path.
+  `docs-site/scripts/prepare-docs.py` copies the static viewer and removes
+  its CLI bootstrap. Keep the script's bootstrap marker in sync with the HTML.
 
 ## Editing Expectations
 
@@ -27,7 +32,10 @@ Guidance for editing the local report viewer under `docs/viewer/`.
 - Native viewer inputs should continue to normalize around the Kingfisher envelope shape: `findings`, optional `access_map`, and optional metadata.
 - When supporting imported formats, map them into the viewer envelope instead of building parallel rendering paths.
 - Keep fingerprint behavior stable and explicit. If imported reports need synthetic fingerprints, use a deterministic approach and document the fidelity limits in the UI or docs.
-- Preserve graceful handling of both JSON and JSONL inputs.
+- Test native JSON and JSONL, Kingfisher and generic SARIF, Gitleaks JSON,
+  and TruffleHog JSON/JSONL. Preserve compatible Kingfisher SARIF properties.
+- Ordinary reports deduplicate by source tool and fingerprint. For `kingfisher diff`
+  JSON, preserve distinct comparison IDs even if fingerprints match.
 
 ## UI Guidance
 
@@ -40,9 +48,17 @@ Guidance for editing the local report viewer under `docs/viewer/`.
 - After substantive edits to `index.html`, run a syntax check on the embedded JavaScript by extracting the `<script>` block and using `node --check`.
 - For doc or sample changes, make sure examples still match the current viewer behavior and accepted report formats.
 
+Run the viewer tests from the repository root. They use Node's standard library.
 
+```sh
+node tests/viewer_filters.cjs
+node tests/viewer_hardening.cjs
+node tests/viewer_import_grouping.cjs
+node tests/viewer_investigation.cjs
+```
 
-Concise rules for building accessible, fast, delightful UIs. Use MUST/SHOULD/NEVER to guide decisions.
+After changing the viewer, rebuild the CLI and run
+`uv run docs-site/scripts/mkdocs.py build` to check both delivery paths.
 
 ## Interactions
 
@@ -63,7 +79,7 @@ Concise rules for building accessible, fast, delightful UIs. Use MUST/SHOULD/NEV
 
 ### Forms
 
-- MUST: Hydration-safe inputs (no lost focus/value)
+- MUST: Preserve input focus and values across renders
 - NEVER: Block paste in `<input>`/`<textarea>`
 - MUST: Loading buttons show spinner and keep original label
 - MUST: Enter submits focused input; in `<textarea>`, ⌘/Ctrl+Enter submits
@@ -170,7 +186,6 @@ Concise rules for building accessible, fast, delightful UIs. Use MUST/SHOULD/NEV
 - MUST: Virtualize large lists (>50 items)
 - MUST: Preload above-fold images; lazy-load the rest
 - MUST: Prevent CLS (explicit image dimensions)
-- SHOULD: `<link rel="preconnect">` for CDN domains
 - SHOULD: Critical fonts: `<link rel="preload" as="font">` with `font-display: swap`
 - SHOULD: `<video autoplay muted loop playsinline>` over animated GIF; provide still/reduced-motion alternative
 - SHOULD: Short non-essential loops include a Safari H.264 MP4 `<picture>` source, `prefers-reduced-motion` media condition, and still fallback
@@ -180,11 +195,6 @@ Concise rules for building accessible, fast, delightful UIs. Use MUST/SHOULD/NEV
 - MUST: `color-scheme: dark` on `<html>` for dark themes
 - SHOULD: `<meta name="theme-color">` matches page background
 - MUST: Native `<select>`: explicit `background-color` and `color` (Windows fix)
-
-## Hydration
-
-- MUST: Inputs with `value` need `onChange` (or use `defaultValue`)
-- SHOULD: Guard date/time rendering against hydration mismatch
 
 ## Design
 
