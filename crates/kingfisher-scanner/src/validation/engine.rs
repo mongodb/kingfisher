@@ -148,6 +148,10 @@ impl<'a> ValidationEngine<'a> {
         {
             return ValidationResult::skipped(ValidationReason::MissingDependency);
         }
+        let deadline = self
+            .timeout
+            .filter(|timeout| !timeout.is_zero())
+            .map(|timeout| tokio::time::Instant::now() + timeout);
         super::limits::NetworkLimits {
             no_timeouts: self.timeout.is_none(),
             unlimited_response: self.max_response_bytes == 0,
@@ -156,7 +160,7 @@ impl<'a> ValidationEngine<'a> {
         .scope(async {
             super::limits::timeout(
                 self.timeout.unwrap_or_default(),
-                Box::pin(self.dispatch(rule, validation, globals)),
+                Box::pin(self.dispatch(rule, validation, globals, deadline)),
             )
             .await
             .unwrap_or_else(|_| ValidationResult::unavailable(ValidationReason::DeadlineExceeded))
@@ -168,11 +172,12 @@ impl<'a> ValidationEngine<'a> {
         rule: &Rule,
         validation: &Validation,
         globals: &Object,
+        deadline: Option<tokio::time::Instant>,
     ) -> ValidationResult {
         let _ = rule;
         match validation {
             Validation::Assumed => ValidationResult::outcome(ValidationOutcome::Assumed),
-            Validation::Http(_) => Box::pin(self.http(rule, globals)).await,
+            Validation::Http(_) => Box::pin(self.http(rule, globals, deadline)).await,
             Validation::Betterleaks(config) => {
                 let mut globals = globals.clone();
                 globals.insert(
@@ -356,7 +361,12 @@ impl<'a> ValidationEngine<'a> {
         Ok(url)
     }
 
-    async fn http(&self, rule: &Rule, globals: &Object) -> ValidationResult {
+    async fn http(
+        &self,
+        rule: &Rule,
+        globals: &Object,
+        deadline: Option<tokio::time::Instant>,
+    ) -> ValidationResult {
         let configurations = match rule.syntax().http_validations(self.http_fallbacks) {
             Ok(configurations) => configurations,
             Err(_) => return ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
@@ -364,6 +374,9 @@ impl<'a> ValidationEngine<'a> {
         let mut inactive = None;
         let mut inconclusive = None;
         for (index, (id, config)) in configurations.iter().enumerate() {
+            if remaining_budget(deadline).is_none() {
+                return ValidationResult::unavailable(ValidationReason::DeadlineExceeded);
+            }
             if index > 0 {
                 let values = globals
                     .iter()
@@ -398,7 +411,8 @@ impl<'a> ValidationEngine<'a> {
                     continue;
                 }
             }
-            let result = self.http_endpoint(config, &config.request.url, globals).await;
+            let (result, deadline_exhausted) =
+                self.http_endpoint(config, &config.request.url, globals, deadline).await;
             if result.outcome.is_verified_active() {
                 // Retain the exact rendered URL of the accepted request.
                 let mut result = result;
@@ -407,6 +421,9 @@ impl<'a> ValidationEngine<'a> {
                     *count = configurations.len();
                 }
                 result.accepted_http_fallback = id.map(str::to_owned);
+                return result;
+            }
+            if deadline_exhausted {
                 return result;
             }
             if result.outcome == ValidationOutcome::VerifiedInactive {
@@ -427,12 +444,20 @@ impl<'a> ValidationEngine<'a> {
         config: &HttpValidation,
         url_template: &str,
         globals: &Object,
-    ) -> ValidationResult {
+        deadline: Option<tokio::time::Instant>,
+    ) -> (ValidationResult, bool) {
         for attempt in 0..=self.retries {
+            let Some(request_timeout) = remaining_budget(deadline) else {
+                return (ValidationResult::unavailable(ValidationReason::DeadlineExceeded), true);
+            };
             // Rebuild multipart requests rather than cloning their non-cloneable stream.
-            let (result, fast_failed) = self.http_once(config, url_template, globals).await;
+            let (result, fast_failed, deadline_exhausted) =
+                self.http_once(config, url_template, globals, request_timeout, deadline).await;
+            if deadline_exhausted {
+                return (result, true);
+            }
             if fast_failed {
-                return result;
+                return (result, false);
             }
             let retryable = matches!(
                 result.reason,
@@ -440,9 +465,15 @@ impl<'a> ValidationEngine<'a> {
             ) && (result.http_status.is_none()
                 || matches!(result.http_status, Some(408 | 429 | 502 | 503 | 504)));
             if !retryable || attempt == self.retries {
-                return result;
+                return (result, false);
             }
-            tokio::time::sleep(Duration::from_millis(500 * (1u64 << attempt.min(2)))).await;
+            let backoff = Duration::from_millis(500 * (1u64 << attempt.min(2)));
+            if let Some(deadline) = deadline
+                && deadline.saturating_duration_since(tokio::time::Instant::now()) <= backoff
+            {
+                return (ValidationResult::unavailable(ValidationReason::DeadlineExceeded), true);
+            }
+            tokio::time::sleep(backoff).await;
         }
         unreachable!("the inclusive retry range always executes")
     }
@@ -452,28 +483,34 @@ impl<'a> ValidationEngine<'a> {
         config: &HttpValidation,
         url_template: &str,
         globals: &Object,
-    ) -> (ValidationResult, bool) {
+        request_timeout: Duration,
+        deadline: Option<tokio::time::Instant>,
+    ) -> (ValidationResult, bool, bool) {
         let request = &config.request;
         let matchers = request.response_matcher.as_deref().unwrap_or_default();
         if !has_evidence_matcher(matchers) {
-            return (ValidationResult::unavailable(ValidationReason::InvalidConfiguration), false);
+            return (
+                ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
+                false,
+                false,
+            );
         }
         // Reject finding-controlled origins before rendering or resolving their DNS.
         if config.auth.is_some()
             && let Err(reason) = super::oauth2::fixed_url(url_template, self.allow_internal_ips)
         {
-            return (ValidationResult::unavailable(reason), false);
+            return (ValidationResult::unavailable(reason), false, false);
         }
         let globals = with_request_template_globals(globals);
         let mut budget = TemplateWorkBudget::default();
         let url = match self.url(url_template, &globals, &mut budget).await {
             Ok(url) => url,
-            Err((check, fast_failed)) => return (*check, fast_failed),
+            Err((check, fast_failed)) => return (*check, fast_failed, false),
         };
         if let Some(scheduler) = &self.host_scheduler
             && !scheduler.check_host(&url)
         {
-            return (ValidationResult::unavailable(ValidationReason::RequestFailed), true);
+            return (ValidationResult::unavailable(ValidationReason::RequestFailed), true, false);
         }
         if let Some(auth) = &config.auth
             && request.headers.keys().any(|key| {
@@ -481,7 +518,11 @@ impl<'a> ValidationEngine<'a> {
                     || key.trim().eq_ignore_ascii_case("host")
             })
         {
-            return (ValidationResult::unavailable(ValidationReason::InvalidConfiguration), false);
+            return (
+                ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
+                false,
+                false,
+            );
         }
         let oauth2 = if let Some(auth) = &config.auth {
             match self
@@ -490,14 +531,20 @@ impl<'a> ValidationEngine<'a> {
                     &auth.oauth2,
                     url_template,
                     &url,
-                    self.timeout.unwrap_or_default(),
+                    request_timeout,
                     self.allow_internal_ips,
                     self.http_request_gate,
                 )
                 .await
             {
                 Ok(header) => Some(header),
-                Err(reason) => return (ValidationResult::unavailable(reason), false),
+                Err(reason) => {
+                    let exhausted = deadline.is_some()
+                        && (remaining_budget(deadline).is_none()
+                            || (reason == ValidationReason::DeadlineExceeded
+                                && request_timeout < Duration::from_secs(5)));
+                    return (ValidationResult::unavailable(reason), false, exhausted);
+                }
             }
         } else {
             None
@@ -508,7 +555,7 @@ impl<'a> ValidationEngine<'a> {
             &url,
             &request.headers,
             &request.body,
-            self.timeout.unwrap_or_default(),
+            request_timeout,
             self.parser,
             &globals,
             &mut budget,
@@ -517,6 +564,7 @@ impl<'a> ValidationEngine<'a> {
             Err(_) => {
                 return (
                     ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
+                    false,
                     false,
                 );
             }
@@ -537,6 +585,7 @@ impl<'a> ValidationEngine<'a> {
                         return (
                             ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
                             false,
+                            false,
                         );
                     }
                 };
@@ -548,6 +597,7 @@ impl<'a> ValidationEngine<'a> {
                         return (
                             ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
                             false,
+                            false,
                         );
                     }
                 };
@@ -556,6 +606,7 @@ impl<'a> ValidationEngine<'a> {
                 {
                     return (
                         ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
+                        false,
                         false,
                     );
                 }
@@ -576,7 +627,11 @@ impl<'a> ValidationEngine<'a> {
             Some(scheduler) => match scheduler.acquire_if_healthy(&url).await {
                 Ok(permit) => permit,
                 Err(_) => {
-                    return (ValidationResult::unavailable(ValidationReason::RequestFailed), true);
+                    return (
+                        ValidationResult::unavailable(ValidationReason::RequestFailed),
+                        true,
+                        false,
+                    );
                 }
             },
             None => None,
@@ -596,13 +651,17 @@ impl<'a> ValidationEngine<'a> {
                     false
                 };
                 let non_retryable = super::http_validation::is_non_retryable_reqwest_error(&error);
-                return (request_failure(&error), tripped || non_retryable);
+                let exhausted = deadline.is_some()
+                    && (remaining_budget(deadline).is_none()
+                        || (error.is_timeout() && !error.is_connect()));
+                return (request_failure(&error), tripped || non_retryable, exhausted);
             }
         };
         let status = response.status();
         if response.url() != &url {
             return (
                 ValidationResult::unavailable(ValidationReason::ResponseMismatch).status(status),
+                false,
                 false,
             );
         }
@@ -618,12 +677,17 @@ impl<'a> ValidationEngine<'a> {
                             ValidationResult::unavailable(ValidationReason::ResponseTooLarge)
                                 .status(status),
                             false,
+                            false,
                         );
                     }
                     body.extend_from_slice(&chunk);
                 }
                 Ok(None) => break,
-                Err(error) => return (request_failure(&error).status(status), false),
+                Err(error) => {
+                    let exhausted = deadline.is_some()
+                        && (remaining_budget(deadline).is_none() || error.is_timeout());
+                    return (request_failure(&error).status(status), false, exhausted);
+                }
             }
         }
         let mut body = String::from_utf8_lossy(&body).into_owned();
@@ -640,7 +704,7 @@ impl<'a> ValidationEngine<'a> {
         if result.outcome.is_verified_active() {
             result.accepted_http_endpoint = Some((0, 1 + request.fallback_urls.len(), url));
         }
-        (result, false)
+        (result, false, false)
     }
 
     async fn database(&self, validation: &Validation, uri: &str) -> ValidationResult {
@@ -834,6 +898,16 @@ impl<'a> ValidationEngine<'a> {
                 ValidationResult::unavailable(ValidationReason::RequestFailed)
                     .body("gRPC validation failed".into())
             }
+        }
+    }
+}
+
+fn remaining_budget(deadline: Option<tokio::time::Instant>) -> Option<Duration> {
+    match deadline {
+        None => Some(Duration::ZERO),
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            (!remaining.is_zero()).then_some(remaining)
         }
     }
 }
@@ -1153,6 +1227,82 @@ mod tests {
         let result = request_failure(&err);
         assert_eq!(result.outcome, ValidationOutcome::Skipped);
         assert_eq!(result.reason, Some(ValidationReason::TargetBlocked));
+    }
+
+    #[tokio::test]
+    async fn fallback_does_not_probe_secondary_after_primary_exhausts_shared_deadline() {
+        use axum::{Router, routing::get};
+        use std::{
+            net::Ipv4Addr,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let secondary_calls = Arc::new(AtomicUsize::new(0));
+        let primary_seen = Arc::clone(&primary_calls);
+        let secondary_seen = Arc::clone(&secondary_calls);
+        let app = Router::new()
+            .route(
+                "/primary",
+                get(move || {
+                    primary_seen.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/secondary",
+                get(move || {
+                    secondary_seen.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::OK }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let timeout = Duration::from_millis(60);
+        // Mirror direct_revoke's client setup where Client::timeout matches engine timeout.
+        let client = Client::builder().no_proxy().timeout(timeout).build().unwrap();
+        let parser =
+            kingfisher_rules::register_liquid_filters(liquid::ParserBuilder::with_stdlib())
+                .build()
+                .unwrap();
+        let mut rule =
+            kingfisher_rules::RuleSyntax::new("custom.deadline", "Deadline test", "(token)");
+        rule.validation = Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "Http",
+                "content": {
+                    "request": {
+                        "method": "GET",
+                        "url": format!("http://{addr}/primary"),
+                        "fallback_urls": [format!("http://{addr}/secondary")],
+                        "response_matcher": [{"type": "StatusMatch", "status": [200]}]
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let rule = Rule::new(rule);
+        let engine = ValidationEngine::new(&client, &parser)
+            .http_fallbacks(true)
+            .allow_internal_ips(true)
+            .timeout(timeout)
+            .retries(1);
+
+        for _ in 0..5 {
+            let result = engine.validate(&rule, &Object::new()).await;
+            assert_eq!(result.outcome, ValidationOutcome::Unavailable);
+            assert_eq!(result.reason, Some(ValidationReason::DeadlineExceeded));
+        }
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(secondary_calls.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 }
 
