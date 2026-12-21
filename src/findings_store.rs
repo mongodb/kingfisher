@@ -429,11 +429,14 @@ impl FindingsStore {
 
     pub fn clone_destination(&self, repo_url: &GitUrl) -> PathBuf {
         let raw = repo_url.as_str();
+        // Keep the directory name compact (<= 49 chars) so nested Git paths such as
+        // objects/pack/pack-<40-hex>.pack stay safely within Windows MAX_PATH (260).
         let hash = blake3::hash(raw.as_bytes()).to_hex();
-        let mut slug = String::with_capacity(48);
+        let short_hash = &hash.as_str()[..32];
+        let mut slug = String::with_capacity(16);
         let mut prev_underscore = false;
         for ch in raw.chars() {
-            if slug.len() >= 48 {
+            if slug.len() >= 16 {
                 break;
             }
             if ch.is_ascii_alphanumeric() || ch == '-' {
@@ -445,8 +448,11 @@ impl FindingsStore {
             }
         }
         let slug = slug.trim_matches(['_', '-']);
-        let dir_name =
-            if slug.is_empty() { format!("repo-{hash}") } else { format!("{slug}-{hash}") };
+        let dir_name = if slug.is_empty() {
+            format!("repo-{short_hash}")
+        } else {
+            format!("{slug}-{short_hash}")
+        };
         self.clone_dir.join(dir_name)
     }
 
@@ -754,6 +760,7 @@ mod tests {
             assert!(comps.next().is_none());
             let name = rel.to_str().unwrap();
             assert!(!name.contains(['/', '\\', ':']));
+            assert!(name.len() <= 49, "clone dir name too long for Windows MAX_PATH: {name}");
         }
     }
 

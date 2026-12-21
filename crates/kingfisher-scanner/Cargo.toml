@@ -100,7 +100,7 @@ validation-all = ["validation"]
 [dependencies]
 # Internal dependencies
 kingfisher-core = { version = "3.0.1", path = "../kingfisher-core" }
-kingfisher-rules = { version = "4.1.0", path = "../kingfisher-rules", features = ["__scanner-internals"] }
+kingfisher-rules = { version = "5.0.0", path = "../kingfisher-rules", features = ["__scanner-internals"] }
 
 # Error handling
 anyhow.workspace = true

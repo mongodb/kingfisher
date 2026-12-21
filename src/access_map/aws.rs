@@ -3463,18 +3463,24 @@ mod tests {
         }
     }
 
-    fn bedrock_test_client(server: &MockServer) -> BedrockClient {
-        use aws_credential_types::{Token, provider::token::SharedTokenProvider};
+    fn plain_http_test_client() -> aws_smithy_runtime_api::client::http::SharedHttpClient {
         use aws_smithy_runtime_api::client::http::{SharedHttpConnector, http_client_fn};
 
-        // Use a plain HTTP client without loading OS root certificates so local wiremock tests
-        // avoid macOS Security.framework/trustd contention under parallel test execution.
+        // Use a dedicated plain HTTP client without idle connection pooling or OS root
+        // certificates so parallel local wiremock tests do not contend on Security.framework,
+        // trustd, or a process-global pool spanning separate tokio test runtimes.
         let http = reqwest::Client::builder()
             .no_proxy()
+            .pool_max_idle_per_host(0)
             .tls_certs_only(std::iter::empty())
             .build()
             .expect("plain HTTP test client should build");
         let connector = SharedHttpConnector::new(PlainHttpTestConnector(http));
+        http_client_fn(move |_, _| connector.clone())
+    }
+
+    fn bedrock_test_client(server: &MockServer) -> BedrockClient {
+        use aws_credential_types::{Token, provider::token::SharedTokenProvider};
 
         let config = SdkConfig::builder()
             .behavior_version(BehaviorVersion::latest())
@@ -3487,7 +3493,7 @@ mod tests {
                 "test",
             )))
             .token_provider(SharedTokenProvider::new(Token::new("unrelated-token", None)))
-            .http_client(http_client_fn(move |_, _| connector.clone()))
+            .http_client(plain_http_test_client())
             .retry_config(RetryConfig::disabled())
             .endpoint_url(server.uri())
             .build();
@@ -3967,6 +3973,7 @@ mod tests {
                 None,
                 "test",
             )))
+            .http_client(plain_http_test_client())
             .endpoint_url(server.uri())
             .retry_config(RetryConfig::disabled())
             .build();
@@ -4050,6 +4057,7 @@ mod tests {
                 .behavior_version(BehaviorVersion::latest())
                 .region(Region::new("us-west-2"))
                 .credentials_provider(SharedCredentialsProvider::new(credentials))
+                .http_client(plain_http_test_client())
                 .endpoint_url(server.uri())
                 .retry_config(RetryConfig::disabled())
                 .build();
@@ -4104,6 +4112,7 @@ mod tests {
             .credentials_provider(aws_credential_types::provider::SharedCredentialsProvider::new(
                 Credentials::new("AKIAEXAMPLE", "test-secret", None, None, "test"),
             ))
+            .http_client(plain_http_test_client())
             .endpoint_url(server.uri())
             .retry_config(RetryConfig::disabled())
             .build();
@@ -4153,6 +4162,7 @@ mod tests {
             .credentials_provider(aws_credential_types::provider::SharedCredentialsProvider::new(
                 Credentials::new("AKIAEXAMPLE", "test-secret", None, None, "test"),
             ))
+            .http_client(plain_http_test_client())
             .endpoint_url(server.uri())
             .retry_config(RetryConfig::disabled())
             .build();
@@ -4275,6 +4285,7 @@ mod tests {
                         Credentials::new("AKIAEXAMPLE", "test-secret", None, None, "test"),
                     ),
                 )
+                .http_client(plain_http_test_client())
                 .endpoint_url(server.uri())
                 .retry_config(RetryConfig::disabled())
                 .build();
@@ -4348,6 +4359,7 @@ mod tests {
                     None,
                     "test",
                 )))
+                .http_client(plain_http_test_client())
                 .endpoint_url(server.uri())
                 .retry_config(RetryConfig::disabled())
                 .build();

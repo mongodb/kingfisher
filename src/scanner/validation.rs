@@ -2513,6 +2513,9 @@ fn record_betterleaks_access_map(
         BetterleaksAccessMapHandler::WeightsAndBiases => {
             collector.record_weightsandbiases(token, fp());
         }
+        other => {
+            tracing::debug!("Unhandled Betterleaks access-map handler: {other:?}");
+        }
     }
 }
 

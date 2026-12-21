@@ -3162,7 +3162,7 @@ dependencies = [
 
 [[package]]
 name = "kingfisher-rules"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "aho-corasick",
  "anyhow",

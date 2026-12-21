@@ -1006,7 +1006,7 @@ mod test {
         }
 
         let uri = &rules.rules["betterleaks.generic-credential-uri"];
-        for password in [
+        for (index, password) in [
             "password",
             "SECRET_TOKEN",
             "YOUR-PERSONAL-ACCESS-TOKEN",
@@ -1020,24 +1020,30 @@ mod test {
             "<64-char-hex>-<hex-ciphertext>",
             ".*",
             "token)}",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let url = format!("https://svc:{password}@service.internal/api");
             assert!(
                 filter_discards(uri, "fixture.env", password, &url, &[("uri", &url)]),
-                "generic-credential-uri should discard {password}"
+                "generic-credential-uri should discard fixture #{index}"
             );
         }
-        for password in [
+        for (index, password) in [
             "hunter2",
             "hunter2x",
             "fixture%3A%40password",
             "Ab3DeF9gHk2mNp6Qr8St0Vw1",
             "Ab3$x9K2)",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let url = format!("https://svc:{password}@service.internal/api");
             assert!(
                 !filter_discards(uri, "fixture.env", password, &url, &[("uri", &url)]),
-                "generic-credential-uri should keep {password}"
+                "generic-credential-uri should keep fixture #{index}"
             );
         }
 

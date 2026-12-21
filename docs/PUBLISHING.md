@@ -23,7 +23,7 @@ The manifests currently prepare these releases; a Git tag does not override Carg
 | Package | Version | Published targets |
 | ------- | ------- | ----------------- |
 | `kingfisher-core` | `3.0.1` | `kingfisher_core` library |
-| `kingfisher-rules` | `4.1.0` | `kingfisher_rules` library |
+| `kingfisher-rules` | `5.0.0` | `kingfisher_rules` library |
 | `kingfisher-scanner` | `6.0.0` | `kingfisher_scanner` library |
 | `kingfisher-bin` | `2.24.0` | `kingfisher` executable and library |
 
@@ -36,7 +36,8 @@ independent, but release triggers share the coordinated build gate below.
 The libraries follow semantic versioning and do not inherit the CLI version.
 Scanner 6.0.0 changes the public return types of the MySQL and PostgreSQL URL
 parsers under the `validation` feature. See the [migration guide](LIBRARY.md#dependency-modernization-migration).
-Rules 4.1.0 adds public helpers for dependency checks and candidate filtering.
+Rules 5.0.0 adds public helpers for dependency checks and candidate filtering and
+marks `BetterleaksAccessMapHandler` `#[non_exhaustive]` with new provider variants.
 Core 3.0.1 reduces the enabled Git features and remains compatible with 3.0.0.
 
 Core 3.0.0 and scanner 5.0.0 migrate public Git types (`gix::ObjectId`, `gix::date::Time`,

@@ -854,15 +854,19 @@ async fn send_sts_get_caller_identity(
 #[doc(hidden)]
 pub async fn get_caller_identity(config: &SdkConfig) -> Result<AwsCallerIdentity> {
     let region = config.region().map(|r| r.as_ref()).unwrap_or(AWS_DEFAULT_REGION);
-    for attempt in 1..=AWS_IDENTITY_MAX_ATTEMPTS {
+    let max_attempts = config
+        .retry_config()
+        .map(|retry| usize::try_from(retry.max_attempts()).unwrap_or(1).max(1))
+        .unwrap_or(AWS_IDENTITY_MAX_ATTEMPTS);
+    for attempt in 1..=max_attempts {
         match timeout(AWS_ATTEMPT_TIMEOUT, send_sts_get_caller_identity(config, region)).await {
             Ok(Ok(identity)) => return Ok(identity),
             Ok(Err(error)) => {
-                if !is_query_error_transient(&error) || attempt == AWS_IDENTITY_MAX_ATTEMPTS {
+                if !is_query_error_transient(&error) || attempt == max_attempts {
                     return Err(anyhow!("{error}"));
                 }
             }
-            Err(_) if attempt == AWS_IDENTITY_MAX_ATTEMPTS => {
+            Err(_) if attempt == max_attempts => {
                 return Err(anyhow!("AWS sts:GetCallerIdentity timed out"));
             }
             Err(_) => {}

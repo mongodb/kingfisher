@@ -295,6 +295,7 @@ pub struct BetterleaksAccessMap {
     pub reachable_2xx: bool,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum BetterleaksAccessMapHandler {

@@ -359,14 +359,12 @@ rules:
           let r = http.get("https://api.baseten.co/v1/api_keys?created_by_me=true",
             {"Authorization": "Bearer " + key, "Accept": "application/json"});
           r.status == 200 && type(r.json?.keys) == "array" ?
-            {"result": "valid", "analysis": {"key_count": len(r.json.keys),
-              "key_id": len(r.json.keys) > 0 && type(r.json.keys[0]?.id) == "string" ? r.json.keys[0].id : ""}} :
+            {"result": "valid", "analysis": {"key_count": len(r.json.keys)}} :
             r.status == 401 && r.json?.code == "UNAUTHENTICATED"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Baseten API key format"}
       analyze: |-
-        let a = validation.analysis; {"identity": {"id": a.key_id},
-          "metadata": {"created_key_count": a.key_count},
+        let a = validation.analysis; {"metadata": {"created_key_count": a.key_count},
           "capabilities": analysis.capabilities({"read": true})}
 - name: Baseten Legacy API Key Assignment
   id: kingfisher.baseten-legacy-api-key
@@ -518,14 +516,12 @@ rules:
           let r = http.get("https://api.baseten.co/v1/api_keys?created_by_me=true",
             {"Authorization": "Bearer " + key, "Accept": "application/json"});
           r.status == 200 && type(r.json?.keys) == "array" ?
-            {"result": "valid", "analysis": {"key_count": len(r.json.keys),
-              "key_id": len(r.json.keys) > 0 && type(r.json.keys[0]?.id) == "string" ? r.json.keys[0].id : ""}} :
+            {"result": "valid", "analysis": {"key_count": len(r.json.keys)}} :
             r.status == 401 && r.json?.code == "UNAUTHENTICATED"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Baseten legacy API key format"}
       analyze: |-
-        let a = validation.analysis; {"identity": {"id": a.key_id},
-          "metadata": {"created_key_count": a.key_count},
+        let a = validation.analysis; {"metadata": {"created_key_count": a.key_count},
           "capabilities": analysis.capabilities({"read": true})}
 - name: Blacksmith Organization API Key
   id: kingfisher.blacksmith-api-key
@@ -1738,13 +1734,11 @@ rules:
       expression: |-
         let r = http.get("https://app.hex.tech/api/v1/projects?limit=1", {"Authorization": "Bearer " + finding.secret}); r.status == 200 && type(r.json?.values) == "array" && type(r.json?.pagination) == "map"
           ? {"result": "valid", "analysis": {
-              "token_scope": finding.secret startsWith "hxtw_" ? "workspace" : "personal",
-              "project_id": len(r.json.values) > 0 && type(r.json.values[0]?.id) == "string" ? r.json.values[0].id : ""}}
+              "token_scope": finding.secret startsWith "hxtw_" ? "workspace" : "personal"}}
           : r.status == 401 && trim(r.body) == "Unauthorized"
             ? {"result": "invalid"} : validate.unknown(r)
       analyze: |-
-        let a = validation.analysis; {"identity": {"account": {"id": a.project_id}},
-          "metadata": {"token_scope": a.token_scope},
+        let a = validation.analysis; {"metadata": {"token_scope": a.token_scope},
           "capabilities": analysis.capabilities({"read": true})}
 - name: Higgsfield API Secret in Combined Credentials
   id: kingfisher.higgsfield.combined

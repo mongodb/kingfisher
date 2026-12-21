@@ -270,7 +270,8 @@ fn branch_clone_destination(root: &std::path::Path, repo_url: &GitUrl, branch: &
     hash.update(repo_url.as_str().as_bytes());
     hash.update(&[0]);
     hash.update(branch.as_bytes());
-    root.join(".branch-clones").join(hash.finalize().to_hex().as_str())
+    let hex = hash.finalize().to_hex();
+    root.join(".branch-clones").join(&hex.as_str()[..32])
 }
 
 pub(super) fn effective_clone_destination(

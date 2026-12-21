@@ -46,7 +46,8 @@ All notable changes to this project will be documented in this file.
 - Prepare `kingfisher-scanner` 6.0.0 with new public return types for
   `parse_mysql_url` and `parse_postgres_url` under the `validation` feature.
   See the [Rust migration guide](reference/library.md#dependency-modernization-migration).
-  `kingfisher-rules` 4.1.0 adds dependency and candidate filtering helpers.
+  `kingfisher-rules` 5.0.0 adds dependency and candidate filtering helpers and marks
+  `BetterleaksAccessMapHandler` `#[non_exhaustive]` with new provider variants.
   `kingfisher-core` 3.0.1 disables an unused Git dependency feature.
 - Speed up Git history scanning without reducing default coverage via a shared
   GreedyDual-Size pack delta-base cache with single-flight coalescing, top-down pack

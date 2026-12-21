@@ -183,6 +183,7 @@ impl HostScheduler {
     }
 
     /// Acquire a per-host concurrency permit for `url`.
+    #[cfg(test)]
     pub async fn acquire_host(
         &self,
         url: &Url,
@@ -194,6 +195,7 @@ impl HostScheduler {
     }
 
     /// Acquire a per-host concurrency permit for `(host, port)`.
+    #[cfg(test)]
     pub async fn acquire_host_port(
         &self,
         host: &str,

@@ -33,7 +33,7 @@ def restricted_path(stub_bin: Path, include_gh: bool) -> str:
     """Create a PATH containing stubbed curl (and optionally gh) plus system utilities without host gh."""
     shim_dir = stub_bin / "sys"
     shim_dir.mkdir(exist_ok=True)
-    for tool in ("awk", "bash", "cat", "chmod", "cp", "dirname", "env", "grep", "install",
+    for tool in ("awk", "bash", "cat", "chmod", "cp", "dirname", "env", "grep", "gunzip", "gzip", "install",
                  "mkdir", "mktemp", "mv", "openssl", "rm", "sha256sum", "shasum", "tar", "tr", "uname"):
         found = shutil.which(tool)
         if found:

@@ -277,10 +277,13 @@ impl DockerApiClient {
     async fn negotiate_version(mut self) -> Result<Self> {
         let resp = self.send_get("/version").await?;
         let status = resp.status();
-        let body = tokio::time::timeout(self.timeout, resp.into_body().collect())
-            .await
-            .map_err(|_| anyhow!("Docker Engine /version body timed out"))??
-            .to_bytes();
+        let body = read_bounded_hyper_body(
+            resp.into_body(),
+            MAX_DOCKER_VERSION_BYTES,
+            self.timeout,
+            "Docker Engine /version body",
+        )
+        .await?;
         if !status.is_success() {
             return Err(anyhow!("Docker Engine /version returned HTTP {status}"));
         }
@@ -490,10 +493,119 @@ fn url_host_is_loopback(url: &reqwest::Url) -> bool {
     bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+const MAX_DOCKER_VERSION_BYTES: usize = 1024 * 1024;
+
+async fn read_bounded_hyper_body(
+    mut body: hyper::body::Incoming,
+    max_bytes: usize,
+    timeout: Duration,
+    label: &str,
+) -> Result<Vec<u8>> {
+    tokio::time::timeout(timeout, async move {
+        let mut buf = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.with_context(|| format!("reading {label}"))?;
+            if let Some(chunk) = frame.data_ref() {
+                ensure!(
+                    buf.len().saturating_add(chunk.len()) <= max_bytes,
+                    "{label} exceeded maximum allowed size of {max_bytes} bytes"
+                );
+                buf.extend_from_slice(chunk);
+            }
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| anyhow!("{label} timed out"))?
+}
+
 fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
     a.scheme().eq_ignore_ascii_case(b.scheme())
         && a.host_str().zip(b.host_str()).is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
         && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Multi-tenant registry and common public suffixes that must not be treated as a
+/// shared organizational domain when deciding whether to forward credentials to
+/// an OCI `WWW-Authenticate` token realm.
+const UNSHARED_REALM_SUFFIXES: &[&str] = &[
+    "azurecr.io",
+    "amazonaws.com",
+    "pkg.dev",
+    "gcr.io",
+    "icr.io",
+    "ocir.io",
+    "aliyuncs.com",
+    "myhuaweicloud.com",
+    "digitalocean.com",
+    "heroku.com",
+    "github.io",
+    "gitlab.io",
+    "cloudfront.net",
+    "appspot.com",
+    "run.app",
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "gov.uk",
+    "com.au",
+    "net.au",
+    "org.au",
+    "co.jp",
+    "ne.jp",
+    "or.jp",
+    "com.br",
+    "com.cn",
+    "co.nz",
+    "co.in",
+    "com.sg",
+    "com.hk",
+    "co.za",
+    "co.kr",
+    "com.mx",
+    "com.tw",
+    "eu.org",
+];
+
+fn should_send_realm_auth(token_url: &reqwest::Url, registry_origin: &reqwest::Url) -> bool {
+    if same_origin(token_url, registry_origin) {
+        return true;
+    }
+    if !token_url.scheme().eq_ignore_ascii_case("https")
+        || !registry_origin.scheme().eq_ignore_ascii_case("https")
+    {
+        return false;
+    }
+    let (Some(reg_host), Some(tok_host)) = (registry_origin.host_str(), token_url.host_str())
+    else {
+        return false;
+    };
+    let reg_host = reg_host.trim_end_matches('.').to_ascii_lowercase();
+    let tok_host = tok_host.trim_end_matches('.').to_ascii_lowercase();
+    if reg_host.parse::<IpAddr>().is_ok() || tok_host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if matches!(
+        (reg_host.as_str(), tok_host.as_str()),
+        ("registry-1.docker.io" | "index.docker.io" | "docker.io", "auth.docker.io")
+            | ("nvcr.io", "authn.nvidia.com")
+            | (
+                "registry.redhat.io" | "registry.access.redhat.com" | "registry.connect.redhat.com",
+                "sso.redhat.com"
+            )
+    ) {
+        return true;
+    }
+
+    let reg_labels: Vec<&str> = reg_host.split('.').collect();
+    let tok_labels: Vec<&str> = tok_host.split('.').collect();
+    let common_len =
+        reg_labels.iter().rev().zip(tok_labels.iter().rev()).take_while(|(a, b)| a == b).count();
+    if common_len < 2 {
+        return false;
+    }
+    let shared_suffix = reg_labels[reg_labels.len() - common_len..].join(".");
+    !UNSHARED_REALM_SUFFIXES.contains(&shared_suffix.as_str())
 }
 
 fn validate_oci_url(
@@ -858,7 +970,7 @@ async fn oci_get_with_auth(
             pairs.append_pair("scope", &sc);
         }
     }
-    let send_realm_auth = token_url.scheme() == "https" || same_origin(&token_url, registry_origin);
+    let send_realm_auth = should_send_realm_auth(&token_url, registry_origin);
     let token_auth = if send_realm_auth { format_auth_for_send(None, auth) } else { None };
     let tok_resp = oci_send_with_redirects(
         http,
@@ -2897,6 +3009,93 @@ mod tests {
         assert!(
             format!("{err:#}").contains("exceeds maximum allowed size"),
             "unexpected budget error: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oci_realm_auth_is_scoped_to_trusted_origins_and_domains() -> Result<()> {
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+
+        // Same origin (including loopback HTTP in local tests) is allowed.
+        assert!(should_send_realm_auth(
+            &url("http://127.0.0.1:5000/token"),
+            &url("http://127.0.0.1:5000"),
+        ));
+        assert!(should_send_realm_auth(&url("https://ghcr.io/token"), &url("https://ghcr.io"),));
+
+        // Known cross-domain and shared organizational HTTPS pairs are allowed.
+        assert!(should_send_realm_auth(
+            &url("https://auth.docker.io/token"),
+            &url("https://registry-1.docker.io"),
+        ));
+        assert!(should_send_realm_auth(
+            &url("https://authn.nvidia.com/token"),
+            &url("https://nvcr.io"),
+        ));
+        assert!(should_send_realm_auth(
+            &url("https://sso.redhat.com/auth/realms/rhcc/protocol/redhat-docker-v2/auth"),
+            &url("https://registry.redhat.io"),
+        ));
+        assert!(should_send_realm_auth(
+            &url("https://gitlab.com/jwt/auth"),
+            &url("https://registry.gitlab.com"),
+        ));
+        assert!(should_send_realm_auth(
+            &url("https://auth.corp.example.com/token"),
+            &url("https://registry.corp.example.com"),
+        ));
+        assert!(should_send_realm_auth(
+            &url("https://auth.acme.co.uk/token"),
+            &url("https://registry.acme.co.uk"),
+        ));
+
+        // Arbitrary cross-origin, multi-tenant, public-suffix, IP, and insecure pairs are rejected.
+        assert!(!should_send_realm_auth(
+            &url("https://attacker.evil.com/token"),
+            &url("https://registry.example.com"),
+        ));
+        assert!(!should_send_realm_auth(
+            &url("https://attacker.azurecr.io/oauth2/token"),
+            &url("https://victim.azurecr.io"),
+        ));
+        assert!(!should_send_realm_auth(
+            &url("https://attacker.co.uk/token"),
+            &url("https://victim.co.uk"),
+        ));
+        assert!(!should_send_realm_auth(
+            &url("https://198.51.100.2/token"),
+            &url("https://198.51.100.1"),
+        ));
+        assert!(!should_send_realm_auth(
+            &url("https://auth.example.com/token"),
+            &url("http://registry.example.com"),
+        ));
+        assert!(!should_send_realm_auth(
+            &url("http://auth.example.com/token"),
+            &url("https://registry.example.com"),
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn docker_engine_version_response_is_size_bounded() -> Result<()> {
+        let server = MockServer::start().await;
+        let oversized = vec![b'x'; MAX_DOCKER_VERSION_BYTES + 1];
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path("/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(oversized))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = DockerApiClient::connect_with_host(&server.uri())?
+            .negotiate_version()
+            .await
+            .err()
+            .context("expected oversized /version response to be rejected")?;
+        assert!(
+            format!("{err:#}").contains("exceeded maximum allowed size"),
+            "unexpected /version error: {err:#}"
         );
         Ok(())
     }

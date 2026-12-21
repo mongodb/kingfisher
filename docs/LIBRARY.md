@@ -6,7 +6,7 @@ For native JavaScript/TypeScript and VS Code embedding, see the [Node SDK](JAVAS
 [← Back to README](../README.md)
 
 The prepared library releases are **kingfisher-core 3.0.1**,
-**kingfisher-rules 4.1.0**, and **kingfisher-scanner 6.0.0**.
+**kingfisher-rules 5.0.0**, and **kingfisher-scanner 6.0.0**.
 They require Rust **1.99** or newer and are versioned independently of the
 `kingfisher-bin` CLI (**2.24.0** in this checkout). See [publishing](PUBLISHING.md) and the
 [dependency modernization migration](#dependency-modernization-migration).
@@ -162,11 +162,11 @@ module is required. Choose dependencies from this table in addition to
 | `scan_content` | None |
 | `detection_policy` | Scanner feature `context` and `base64 = "0.23"` |
 | `pdf` | Scanner feature `extraction` |
-| `inspect_rules` | `serde_json = "1"`; `kingfisher-rules = "4.1.0"` for loading custom YAML/TOML |
+| `inspect_rules` | `serde_json = "1"`; `kingfisher-rules = "5.0.0"` for loading custom YAML/TOML |
 | `scan_files` | `serde_json = "1"` |
-| `scan_custom_rules` | `kingfisher-rules = "4.1.0"` |
+| `scan_custom_rules` | `kingfisher-rules = "5.0.0"` |
 | `scan_async` | `tokio = { version = "1.53", features = ["macros", "rt", "sync"] }` |
-| `local_validation` | Scanner feature `validation`; `kingfisher-rules = "4.1.0"` |
+| `local_validation` | Scanner feature `validation`; `kingfisher-rules = "5.0.0"` |
 | `http_validation` | Complete manifest below; also copy `fixtures/acme-http.yml` and `support/mod.rs` into `src/fixtures/` and `src/support/` |
 | `validate_file` | Scanner feature `validation`; `serde_json = "1"`; `tokio = { version = "1.53", features = ["macros", "rt"] }` |
 | `git_inputs` | Scanner feature `git` |
@@ -370,7 +370,7 @@ rust-version = "1.99"
 [dependencies]
 anyhow = "1"
 kingfisher-scanner = { version = "6.0.0", features = ["validation"] }
-kingfisher-rules = "4.1.0"
+kingfisher-rules = "5.0.0"
 serde_json = "1"
 tokio = { version = "1.53", features = ["macros", "rt", "net", "io-util", "time"] }
 ```
@@ -593,7 +593,7 @@ Compile once and share the database. Preserve catalog metadata with
 `RulesDatabase::from_rule_collection`; converting the loaded collection into a
 `Vec<Rule>` loses its database-level source prefilter.
 
-For custom files, add `kingfisher-rules = "4.1.0"` and use:
+For custom files, add `kingfisher-rules = "5.0.0"` and use:
 
 ```rust
 use kingfisher_rules::{Confidence, Rules, RulesDatabase};
@@ -654,7 +654,7 @@ services or when every file occurrence must be reported.
 
 ## Scanning Methods
 
-For reuse across processes, add `kingfisher-rules = "4.1.0"` to your dependencies and load the collection with
+For reuse across processes, add `kingfisher-rules = "5.0.0"` to your dependencies and load the collection with
 `kingfisher_rules::RulesDatabase::from_rule_collection_with_cache` and
 `kingfisher_rules::RuleCacheConfig::from_dir_or_env(None)` (or `RuleCacheConfig::new(path)`).
 This is the CLI/Python compiled content-database cache and honors `KF_RULE_CACHE_DIR`.
@@ -1010,7 +1010,11 @@ behavior; review and behavioral tests remain required.
 
 ### Dependency modernization migration
 
-Upgrade direct dependencies to core `3.0.1`, rules `4.1.0`, and scanner `6.0.0`.
+Upgrade direct dependencies to core `3.0.1`, rules `5.0.0`, and scanner `6.0.0`.
+
+Rules 5.0 marks `BetterleaksAccessMapHandler` `#[non_exhaustive]` and adds new
+provider variants (`Digitalocean`, `Terraform`); add a wildcard arm when matching
+on it from downstream crates.
 
 With the `validation` feature, scanner 6.0 replaces the database driver types in
 two public signatures. `validation::mysql::parse_mysql_url` returns `Result<MysqlUrl>`

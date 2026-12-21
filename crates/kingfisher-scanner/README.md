@@ -127,7 +127,7 @@ Core uses the compatible 1.0.4 patch release; Python SDK 1.5.0 remains compatibl
 
 ## Custom rules and configuration
 
-To load rule files, add `kingfisher-rules = "4.1.0"` and use
+To load rule files, add `kingfisher-rules = "5.0.0"` and use
 `Rules::from_paths` with `RulesDatabase::from_rule_collection` as in
 [scan_custom_rules.rs](examples/scan_custom_rules.rs). A directory may mix
 Kingfisher YAML and Betterleaks TOML. YAML IDs are preserved and TOML IDs gain
