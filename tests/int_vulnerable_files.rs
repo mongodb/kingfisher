@@ -168,6 +168,7 @@ impl TestContext {
                 no_binary: true,
                 no_extract_archives: false,
                 exclude: Vec::new(), // Exclude patterns
+                exclude_vendor: false,
                 modified_after: None,
             },
             confidence: ConfidenceLevel::Low,
@@ -361,6 +362,7 @@ impl TestContext {
                 no_binary: true,
                 no_extract_archives: false,
                 exclude: Vec::new(), // Exclude patterns
+                exclude_vendor: false,
                 modified_after: None,
             },
             confidence: ConfidenceLevel::Low,

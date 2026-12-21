@@ -280,10 +280,13 @@ async fn fetch_repositories_for_org(
     let response = request.send().await?;
     let status = response.status();
     let headers = response.headers().clone();
-    let body_bytes = response.bytes().await?;
 
     if !status.is_success() {
-        let body = String::from_utf8_lossy(&body_bytes).trim().to_string();
+        let body =
+            crate::util::read_response_text_prefix(response, crate::util::ERROR_BODY_MAX_BYTES)
+                .await
+                .trim()
+                .to_string();
         let auth_hint = if matches!(
             status,
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
@@ -315,12 +318,22 @@ async fn fetch_repositories_for_org(
         .unwrap_or(false);
 
     if !is_json {
-        let body = String::from_utf8_lossy(&body_bytes);
+        let body =
+            crate::util::read_response_text_prefix(response, crate::util::ERROR_BODY_MAX_BYTES)
+                .await;
         return Err(anyhow!(
             "Azure Repos API response for organization '{organization}' did not include JSON: {body}"
         ));
     }
 
+    let body_bytes = crate::util::read_response_bytes_limited(
+        response,
+        crate::util::DEFAULT_API_RESPONSE_MAX_BYTES,
+    )
+    .await
+    .with_context(|| {
+        format!("Azure Repos API response for organization '{organization}' exceeded size limit")
+    })?;
     let payload: AzureListResponse<AzureRepository> = serde_json::from_slice(&body_bytes)?;
     Ok(payload.value)
 }

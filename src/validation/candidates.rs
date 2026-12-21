@@ -60,12 +60,12 @@ where
     let values: Vec<_> = variables.iter().map(|key| m.dependency_candidates[key].clone()).collect();
     let structured_candidates =
         m.dependent_captures.get("__BETTERLEAKS_COMPONENT_CANDIDATES").map(|json| {
-            serde_json::from_str::<
+            serde_json::from_slice::<
                 std::collections::BTreeMap<
                     String,
                     std::collections::BTreeMap<String, BetterleaksComponentCandidate>,
                 >,
-            >(json)
+            >(json.as_bytes())
         });
     let structured_candidates = match structured_candidates {
         Some(Ok(candidates)) => candidates,
@@ -95,8 +95,10 @@ where
             .dependent_captures
             .get("__BETTERLEAKS_COMPONENTS")
             .and_then(|json| {
-                serde_json::from_str::<std::collections::BTreeMap<String, serde_json::Value>>(json)
-                    .ok()
+                serde_json::from_slice::<std::collections::BTreeMap<String, serde_json::Value>>(
+                    json.as_bytes(),
+                )
+                .ok()
             })
             .unwrap_or_default();
         for (dimension, variable) in variables.iter().enumerate() {

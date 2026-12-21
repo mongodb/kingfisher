@@ -333,11 +333,61 @@ fn build_client(ignore_certs: bool) -> Result<Client> {
     builder.build().context("Failed to build HTTP client")
 }
 
+struct ConfluenceRedirectDnsResolver {
+    allowed_origin_host: Option<String>,
+    allow_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for ConfluenceRedirectDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let is_configured_origin = self
+            .allowed_origin_host
+            .as_deref()
+            .is_some_and(|allowed| allowed.eq_ignore_ascii_case(&host));
+        let allow_loopback = self.allow_loopback;
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("Confluence download host '{host}' resolved to no addresses"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if !is_configured_origin {
+                for addr in &addrs {
+                    if !kingfisher_scanner::validation::http_validation::is_ssrf_safe_ip(&addr.ip())
+                        && !(allow_loopback && addr.ip().is_loopback())
+                    {
+                        return Err(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "Confluence attachment redirect targets blocked non-public IP address {}",
+                                addr.ip()
+                            ),
+                        ))
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                }
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 /// Like `build_client`, but a file may take as long as it keeps arriving: the timeout applies to
-/// each read, not to the whole download, which a large attachment would exceed.
-fn build_download_client(ignore_certs: bool) -> Result<Client> {
+/// each read, not to the whole download, which a large attachment would exceed. Cross-origin
+/// redirects resolve through an SSRF-checking DNS resolver to prevent DNS-rebinding TOCTOU.
+fn build_download_client(ignore_certs: bool, origin_url: &Url) -> Result<Client> {
+    let resolver = ConfluenceRedirectDnsResolver {
+        allowed_origin_host: origin_url.host_str().map(str::to_owned),
+        allow_loopback: origin_is_loopback(&origin_url.origin()),
+    };
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(resolver))
         .danger_accept_invalid_certs(ignore_certs);
     if !kingfisher_scanner::validation::limits::NetworkLimits::current().no_timeouts {
         builder =
@@ -348,11 +398,11 @@ fn build_download_client(ignore_certs: bool) -> Result<Client> {
 
 const CONFLUENCE_CONNECTION_ERROR: &str = "Failed to send Confluence request";
 
-async fn confluence_get<T: serde::de::DeserializeOwned>(
+async fn confluence_get_bytes(
     client: &Client,
     auth: &ConfluenceAuth,
     url: Url,
-) -> Result<T> {
+) -> Result<bytes::Bytes> {
     crate::util::AtlassianRetries::default()
         .get(
             || auth.apply(client.get(url.clone())),
@@ -367,15 +417,23 @@ async fn confluence_get<T: serde::de::DeserializeOwned>(
                 }
                 anyhow::ensure!(status.is_success(), "Confluence API request failed with status {status}");
                 // Retry an interrupted read, but never retry malformed JSON.
-                let bytes = response
+                response
                     .bytes()
                     .await
                     .map_err(reqwest::Error::without_url)
-                    .context("Failed to read Confluence response body")?;
-                serde_json::from_slice(&bytes).context("Failed to parse Confluence response")
+                    .context("Failed to read Confluence response body")
             },
         )
         .await
+}
+
+async fn confluence_get<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    auth: &ConfluenceAuth,
+    url: Url,
+) -> Result<T> {
+    let bytes = confluence_get_bytes(client, auth, url).await?;
+    serde_json::from_slice(&bytes).context("Failed to parse Confluence response")
 }
 
 pub async fn search_pages(
@@ -1082,6 +1140,65 @@ fn attachment_file_name(index: usize, id: &str, title: &str) -> String {
     format!("{index}-{}-{title}", sanitize_filename_component(id))
 }
 
+fn origin_is_loopback(origin: &url::Origin) -> bool {
+    match origin {
+        url::Origin::Tuple(_, url::Host::Ipv4(ip), _) => ip.is_loopback(),
+        url::Origin::Tuple(_, url::Host::Ipv6(ip), _) => ip.is_loopback(),
+        url::Origin::Tuple(_, url::Host::Domain(domain), _) => {
+            domain.eq_ignore_ascii_case("localhost")
+        }
+        url::Origin::Opaque(_) => false,
+    }
+}
+
+async fn validate_attachment_redirect_target(
+    origin: &url::Origin,
+    next: &Url,
+    https_only: bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        next.scheme() == "https" || (next.scheme() == "http" && !https_only),
+        "Confluence attachment redirect does not use HTTPS"
+    );
+    anyhow::ensure!(
+        next.username().is_empty() && next.password().is_none(),
+        "Confluence attachment redirect URL must not contain credentials"
+    );
+    if next.origin() == *origin {
+        return Ok(());
+    }
+    let host = next.host_str().context("Confluence attachment redirect URL has no host")?;
+    let port = next
+        .port_or_known_default()
+        .context("Confluence attachment redirect URL has no valid port")?;
+    let allow_loopback = origin_is_loopback(origin);
+    let check_ip = |ip: std::net::IpAddr| -> Result<()> {
+        if kingfisher_scanner::validation::http_validation::is_ssrf_safe_ip(&ip)
+            || (allow_loopback && ip.is_loopback())
+        {
+            return Ok(());
+        }
+        bail!("Confluence attachment redirect targets blocked non-public IP address {ip}")
+    };
+    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>() {
+        check_ip(ip)?;
+    } else {
+        let mut resolved = tokio::net::lookup_host((host, port))
+            .await
+            .with_context(|| format!("Failed to resolve Confluence redirect host {host:?}"))?;
+        let mut count = 0usize;
+        for addr in resolved.by_ref() {
+            count += 1;
+            check_ip(addr.ip())?;
+        }
+        anyhow::ensure!(
+            count > 0,
+            "Confluence attachment redirect host {host:?} resolved to no addresses"
+        );
+    }
+    Ok(())
+}
+
 /// Follow redirects with a single retry allowance for the whole download.
 async fn download_attachment_with_retry(
     client: &Client,
@@ -1118,10 +1235,6 @@ async fn download_attachment_with_retry(
                         .url()
                         .join(location)
                         .context("Confluence attachment redirect is not a valid URL")?;
-                    anyhow::ensure!(
-                        next.scheme() == "https" || (next.scheme() == "http" && !https_only),
-                        "Confluence attachment redirect does not use HTTPS"
-                    );
                     return Ok(Download::Redirect(next));
                 }
                 anyhow::ensure!(
@@ -1134,7 +1247,10 @@ async fn download_attachment_with_retry(
             })
             .await?;
         match result {
-            Download::Redirect(next) => url = next,
+            Download::Redirect(next) => {
+                validate_attachment_redirect_target(&origin, &next, https_only).await?;
+                url = next;
+            }
             Download::Complete(saved) => return Ok(saved),
         }
     }
@@ -1331,19 +1447,21 @@ pub async fn download_pages_to_dir_with_options(
 ) -> Result<Vec<(PathBuf, String)>> {
     tokio::fs::create_dir_all(output_dir).await?;
     let mut pages = match cql {
-        Some(cql) => search_content(confluence_url.clone(), cql, max_results, ignore_certs).await?,
+        Some(cql) => {
+            Box::pin(search_content(confluence_url.clone(), cql, max_results, ignore_certs)).await?
+        }
         None => Vec::new(),
     };
     if !options.statuses.is_empty() {
         pages.extend(
-            list_pages_by_status(
+            Box::pin(list_pages_by_status(
                 &confluence_url,
                 &options.statuses,
                 &options.spaces,
                 max_results,
                 ignore_certs,
                 options.include_attachments,
-            )
+            ))
             .await?,
         );
         // A page the query already returned is not scanned a second time.
@@ -1530,15 +1648,15 @@ pub async fn download_pages_to_dir_with_options(
             }
         }
         if !attachment_targets.is_empty() {
-            let download_client = build_download_client(ignore_certs)?;
-            download_attachments(
+            let download_client = build_download_client(ignore_certs, &site_url)?;
+            Box::pin(download_attachments(
                 attachment_targets,
                 &download_client,
                 &auth,
                 output_dir,
                 options.max_attachment_bytes,
                 &mut paths,
-            )
+            ))
             .await?;
         }
     }
@@ -3182,6 +3300,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validate_attachment_redirect_target_blocks_private_and_metadata_ips() {
+        let origin =
+            Url::parse("https://confluence.example.com/wiki/rest/api/content").unwrap().origin();
+        for blocked in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1:8080/internal",
+            "https://10.0.0.1/secret",
+            "https://[::1]/internal",
+            "https://user:pass@media.example.com/file",
+            "http://media.example.com/downgraded",
+        ] {
+            let target = Url::parse(blocked).unwrap();
+            assert!(
+                super::validate_attachment_redirect_target(&origin, &target, true).await.is_err(),
+                "expected {blocked} to be rejected"
+            );
+        }
+
+        // Metadata IP is also blocked even when the configured Confluence origin is loopback.
+        let loopback_origin = Url::parse("http://127.0.0.1:9000/wiki").unwrap().origin();
+        let metadata = Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
+        assert!(
+            super::validate_attachment_redirect_target(&loopback_origin, &metadata, false)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn attachments_over_the_size_limit_are_skipped_without_a_request() {
         let server = MockServer::start().await;
         mount_attachment_search(&server, DOWNLOAD, Some(10)).await;
@@ -3535,10 +3682,11 @@ mod tests {
         Mock::given(path("/media")).respond_with(limited).expect(2).mount(&server).await;
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("file");
+        let attachment_url = Url::parse(&format!("{}/attachment", server.uri())).unwrap();
         let error = super::download_attachment_with_retry(
-            &super::build_download_client(false).unwrap(),
+            &super::build_download_client(false, &attachment_url).unwrap(),
             &super::ConfluenceAuth { user: None, token: "test".into() },
-            &Url::parse(&format!("{}/attachment", server.uri())).unwrap(),
+            &attachment_url,
             &dest,
             None,
         )

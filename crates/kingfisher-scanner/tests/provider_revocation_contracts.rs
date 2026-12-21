@@ -15,8 +15,8 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use kingfisher_rules::{Confidence, Rule, Rules, get_builtin_rules};
-use kingfisher_scanner::validation::{Revoker, revocation::RevocationIndeterminate};
+use kingfisher_rules::{Confidence, Rule, Rules, Validation, get_builtin_rules};
+use kingfisher_scanner::validation::{Revoker, betterleaks, revocation::RevocationIndeterminate};
 use serde_json::{Value, json};
 
 type Vars = BTreeMap<String, String>;
@@ -29,10 +29,12 @@ struct Recorded {
     body: Vec<u8>,
 }
 
+type MockReply = (u16, Vec<(String, String)>, Value);
+
 #[derive(Default)]
 struct MockState {
     requests: Vec<Recorded>,
-    replies: VecDeque<(u16, Value)>,
+    replies: VecDeque<MockReply>,
 }
 
 struct Server {
@@ -49,6 +51,13 @@ impl Drop for Server {
 
 impl Server {
     async fn new(replies: Vec<(u16, Value)>) -> Self {
+        Self::with_headers(
+            replies.into_iter().map(|(status, body)| (status, Vec::new(), body)).collect(),
+        )
+        .await
+    }
+
+    async fn with_headers(replies: Vec<MockReply>) -> Self {
         async fn handle(State(state): State<Arc<Mutex<MockState>>>, req: Request) -> Response {
             let (parts, body) = req.into_parts();
             let body = to_bytes(body, 1024 * 1024).await.unwrap();
@@ -59,10 +68,15 @@ impl Server {
                 headers: parts.headers,
                 body: body.to_vec(),
             });
-            let (status, body) = state.replies.pop_front().unwrap_or((500, json!({})));
-            Response::builder()
+            let (status, headers, body) =
+                state.replies.pop_front().unwrap_or((500, Vec::new(), json!({})));
+            let mut builder = Response::builder()
                 .status(StatusCode::from_u16(status).unwrap())
-                .header("Content-Type", "application/json")
+                .header("Content-Type", "application/json");
+            for (name, value) in headers {
+                builder = builder.header(name, value);
+            }
+            builder
                 .body(if status == 204 { Body::empty() } else { Body::from(body.to_string()) })
                 .unwrap()
         }
@@ -83,40 +97,66 @@ fn vars(pairs: &[(&str, &str)]) -> Vars {
     pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
 }
 
-fn builtin(id: &str, server: &Server) -> Rule {
+fn localize_origins(value: &mut Value, url: &str) {
+    match value {
+        Value::String(text) => {
+            for origin in [
+                "https://api.notion.com",
+                "https://api.resend.com",
+                "https://iam.twilio.com",
+                "https://api.openai.com",
+                "https://api.anthropic.com",
+                "https://api.vercel.com",
+                "https://api.github.com",
+                "https://apikeys.googleapis.com",
+                "https://huggingface.co",
+                "https://slack.com",
+                "https://api.cloudflare.com",
+                "https://api.digitalocean.com",
+                "https://cloud.digitalocean.com",
+                "https://registry.npmjs.org",
+                "https://api.aiven.io",
+                "https://discord.com",
+                "https://api.dropboxapi.com",
+                "https://api.fastly.com",
+                "https://app.terraform.io",
+                "https://api.heroku.com",
+                "https://lichess.org",
+                "https://api.tailscale.com",
+                "https://ampcode.com",
+            ] {
+                *text = text.replace(origin, url);
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(|v| localize_origins(v, url)),
+        Value::Object(values) => values.values_mut().for_each(|v| localize_origins(v, url)),
+        _ => {}
+    }
+}
+
+fn builtin_full(full_id: &str, server: &Server) -> Rule {
     static RULES: OnceLock<Rules> = OnceLock::new();
     let rules = RULES.get_or_init(|| get_builtin_rules(Some(Confidence::Low)).unwrap());
-    let mut syntax = rules.rules[&format!("betterleaks.{id}")].clone();
+    let mut syntax = rules.rules[full_id].clone();
     // Retain the generated AST/action and all matchers; replace only literal vendor origins.
     // There is no production endpoint override or ambient environment dependency.
-    fn localize(value: &mut Value, url: &str) {
-        match value {
-            Value::String(text) => {
-                for origin in [
-                    "https://api.notion.com",
-                    "https://api.resend.com",
-                    "https://iam.twilio.com",
-                    "https://api.openai.com",
-                    "https://api.anthropic.com",
-                    "https://api.vercel.com",
-                    "https://api.github.com",
-                    "https://apikeys.googleapis.com",
-                    "https://huggingface.co",
-                    "https://slack.com",
-                ] {
-                    *text = text.replace(origin, url);
-                }
-            }
-            Value::Array(values) => values.iter_mut().for_each(|v| localize(v, url)),
-            Value::Object(values) => values.values_mut().for_each(|v| localize(v, url)),
-            _ => {}
-        }
+    if let Some(revocation) = syntax.revocation.as_ref() {
+        let mut action = serde_json::to_value(revocation).unwrap();
+        localize_origins(&mut action, &server.url);
+        syntax.revocation = Some(serde_json::from_value(action).unwrap());
     }
-    let mut action =
-        serde_json::to_value(syntax.revocation.as_ref().expect("built-in action")).unwrap();
-    localize(&mut action, &server.url);
-    syntax.revocation = Some(serde_json::from_value(action).unwrap());
+    if let Some(validation) = syntax.validation.as_ref() {
+        let mut val = serde_json::to_value(validation).unwrap();
+        localize_origins(&mut val, &server.url);
+        syntax.validation = Some(serde_json::from_value(val).unwrap());
+    }
     Rule::new(syntax)
+}
+
+fn builtin(id: &str, server: &Server) -> Rule {
+    let rule = builtin_full(&format!("betterleaks.{id}"), server);
+    assert!(rule.syntax().revocation.is_some(), "built-in action missing for {id}");
+    rule
 }
 
 fn revoker() -> Revoker {
@@ -622,4 +662,344 @@ async fn existing_huggingface_github_and_slack_primary_actions_keep_their_behavi
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].uri, path);
     }
+}
+
+#[tokio::test]
+async fn migrated_and_new_single_step_revocations_hit_expected_endpoints() {
+    let cases = [
+        (
+            "digitalocean-pat",
+            "dop_v1_fixture0123456789abcdef0123456789abcdef0123456789abcdef0123",
+            (200, json!({})),
+            "POST",
+            "/v1/oauth/revoke",
+        ),
+        (
+            "digitalocean-access-token",
+            "doo_v1_fixture0123456789abcdef0123456789abcdef0123456789abcdef0123",
+            (200, json!({})),
+            "POST",
+            "/v1/oauth/revoke",
+        ),
+        (
+            "aiven-auth-token",
+            "aiven+token/fixture==",
+            (200, json!({})),
+            "DELETE",
+            "/v1/access_token/aiven%2Btoken%2Ffixture%3D%3D",
+        ),
+        (
+            "dropbox-short-lived-api-token",
+            "sl.u.fixture_token_value",
+            (200, json!(null)),
+            "POST",
+            "/2/auth/token/revoke",
+        ),
+        (
+            "dropbox-long-lived-api-token",
+            "fixture_long_lived_token",
+            (200, json!(null)),
+            "POST",
+            "/2/auth/token/revoke",
+        ),
+        (
+            "fastly-api-token",
+            "fixtureFastlyTokenValue12345678",
+            (204, json!({})),
+            "DELETE",
+            "/tokens/self",
+        ),
+        (
+            "lichess-personal-access-token",
+            "lip_fixtureToken123456",
+            (204, json!({})),
+            "DELETE",
+            "/api/token",
+        ),
+        (
+            "slack-app-token",
+            "xapp-1-A0123456789-1234567890123-0123456789abcdef0123456789abcdef",
+            (200, json!({"ok": true, "revoked": true})),
+            "POST",
+            "/api/auth.revoke",
+        ),
+        (
+            "tailscale-api-key.1",
+            "tskey-api-kAbCdEf12345CNTRL-fixtureSecretValue0123456789",
+            (200, json!({})),
+            "DELETE",
+            "/api/v2/tailnet/-/keys/kAbCdEf12345CNTRL",
+        ),
+    ];
+
+    for (id, secret, reply, method, path) in cases {
+        let server = Server::new(vec![reply]).await;
+        let result = revoker().revoke(&builtin(id, &server), secret, &Vars::new()).await.unwrap();
+        assert!(result.revoked, "{id}: {:?}", result.message);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "{id}");
+        assert_eq!(requests[0].method, method, "{id}");
+        assert_eq!(requests[0].uri, path, "{id}");
+    }
+
+    // Tailscale rejects tokens that do not carry an exact control-plane key ID without hitting HTTP.
+    let server = Server::new(vec![]).await;
+    let rejected = revoker()
+        .revoke(
+            &builtin("tailscale-api-key.1", &server),
+            "tskey-auth-not-a-control-key",
+            &Vars::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!rejected.revoked);
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn cloudflare_discord_npm_terraform_and_heroku_revocations_enforce_their_contracts() {
+    // Cloudflare user token (`cfut_...` or legacy token): verify -> DELETE /user/tokens/<id>
+    let cf_user_server = Server::new(vec![
+        (200, json!({"success": true, "result": {"id": "cf_token_id_0123456789abcdef"}})),
+        (200, json!({"success": true, "result": null})),
+    ])
+    .await;
+    let cf_user = revoker()
+        .revoke(
+            &builtin("cloudflare-api-key.1", &cf_user_server),
+            "cfut_fixtureUserToken0123456789abcdef01234567",
+            &Vars::new(),
+        )
+        .await
+        .unwrap();
+    assert!(cf_user.revoked);
+    let cf_user_reqs = cf_user_server.requests();
+    assert_eq!(cf_user_reqs.len(), 2);
+    assert_eq!(cf_user_reqs[0].uri, "/client/v4/user/tokens/verify");
+    assert_eq!(cf_user_reqs[1].method, "DELETE");
+    assert_eq!(cf_user_reqs[1].uri, "/client/v4/user/tokens/cf_token_id_0123456789abcdef");
+
+    // Cloudflare account token (`cfat_...`): rejects without a 32-hex account ID, succeeds with one.
+    let cf_acct_missing = Server::new(vec![]).await;
+    let missing = revoker()
+        .revoke(
+            &builtin("cloudflare-api-key.2", &cf_acct_missing),
+            "cfat_fixtureAccountToken0123456789abcdef01234",
+            &Vars::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!missing.revoked);
+    assert!(cf_acct_missing.requests().is_empty());
+
+    let account_id = "0123456789abcdef0123456789abcdef";
+    let cf_acct_server = Server::new(vec![
+        (200, json!({"success": true, "result": {"id": "acct_token_id_0123456789abcdef"}})),
+        (200, json!({"success": true})),
+    ])
+    .await;
+    let cf_acct = revoker()
+        .revoke(
+            &builtin("cloudflare-api-key.2", &cf_acct_server),
+            "cfat_fixtureAccountToken0123456789abcdef01234",
+            &vars(&[("CLOUDFLARE_ACCOUNT_ID", account_id)]),
+        )
+        .await
+        .unwrap();
+    assert!(cf_acct.revoked);
+    let cf_acct_reqs = cf_acct_server.requests();
+    assert_eq!(cf_acct_reqs[0].uri, format!("/client/v4/accounts/{account_id}/tokens/verify"));
+    assert_eq!(
+        cf_acct_reqs[1].uri,
+        format!("/client/v4/accounts/{account_id}/tokens/acct_token_id_0123456789abcdef")
+    );
+
+    // Discord webhook: rejects without numeric DISCORD_WEBHOOK_ID, deletes exact webhook with it.
+    let webhook_token = "a".repeat(68);
+    let discord_missing = Server::new(vec![]).await;
+    let no_id = revoker()
+        .revoke(&builtin("discord-webhook-url", &discord_missing), &webhook_token, &Vars::new())
+        .await
+        .unwrap();
+    assert!(!no_id.revoked);
+    assert!(discord_missing.requests().is_empty());
+
+    let discord_server = Server::new(vec![(204, json!({}))]).await;
+    let discord_ok = revoker()
+        .revoke(
+            &builtin("discord-webhook-url", &discord_server),
+            &webhook_token,
+            &vars(&[("DISCORD_WEBHOOK_ID", "123456789012345678")]),
+        )
+        .await
+        .unwrap();
+    assert!(discord_ok.revoked);
+    let discord_reqs = discord_server.requests();
+    assert_eq!(discord_reqs.len(), 1);
+    assert_eq!(discord_reqs[0].method, "DELETE");
+    assert_eq!(discord_reqs[0].uri, format!("/api/webhooks/123456789012345678/{webhook_token}"));
+
+    // npm access token multi-step revocation: lookup by prefix(8)...suffix(4), then DELETE key.
+    let npm_token = "npm_1234567890abcdefghijklmnopqrstuvWXYZ";
+    let npm_server = Server::new(vec![
+        (200, json!({"objects": [{"key": "npm-key-42", "token": "npm_1234...WXYZ"}]})),
+        (204, json!({})),
+    ])
+    .await;
+    let npm_ok = revoker()
+        .revoke(&builtin("npm-access-token", &npm_server), npm_token, &Vars::new())
+        .await
+        .unwrap();
+    assert!(npm_ok.revoked);
+    let npm_reqs = npm_server.requests();
+    assert_eq!(npm_reqs.len(), 2);
+    assert_eq!(npm_reqs[0].uri, "/-/npm/v1/tokens");
+    assert_eq!(npm_reqs[1].method, "DELETE");
+    assert_eq!(npm_reqs[1].uri, "/-/npm/v1/tokens/token/npm-key-42");
+
+    // HCP Terraform multi-step self-revocation via data.links["auth-token"].
+    let tf_server = Server::new(vec![
+        (
+            200,
+            json!({"data": {"id": "user-123", "links": {"auth-token": "/api/v2/authentication-tokens/at-999ABC"}}}),
+        ),
+        (204, json!({})),
+    ])
+    .await;
+    let tf_ok = revoker()
+        .revoke(
+            &builtin("hashicorp-tf-api-token", &tf_server),
+            "fixture12345678.atlasv1.fixturetokenvalue0123456789",
+            &Vars::new(),
+        )
+        .await
+        .unwrap();
+    assert!(tf_ok.revoked);
+    let tf_reqs = tf_server.requests();
+    assert_eq!(tf_reqs.len(), 2);
+    assert_eq!(tf_reqs[0].uri, "/api/v2/account/details");
+    assert_eq!(tf_reqs[1].method, "DELETE");
+    assert_eq!(tf_reqs[1].uri, "/api/v2/authentication-tokens/at-999ABC");
+
+    // Heroku v2 multi-step revocation: GET /oauth/authorizations -> DELETE /oauth/tokens/<id>.
+    let heroku_token = "HRKU-AA12345678-1234-1234-1234-1234567890ab";
+    let heroku_server = Server::new(vec![
+        (200, json!([{"access_token": {"id": "oauth-tok-77", "token": heroku_token}}])),
+        (200, json!({"id": "oauth-tok-77"})),
+    ])
+    .await;
+    let heroku_ok = revoker()
+        .revoke(&builtin("heroku-api-key-v2", &heroku_server), heroku_token, &Vars::new())
+        .await
+        .unwrap();
+    assert!(heroku_ok.revoked);
+    let heroku_reqs = heroku_server.requests();
+    assert_eq!(heroku_reqs.len(), 2);
+    assert_eq!(heroku_reqs[0].uri, "/oauth/authorizations");
+    assert_eq!(heroku_reqs[1].method, "DELETE");
+    assert_eq!(heroku_reqs[1].uri, "/oauth/tokens/oauth-tok-77");
+}
+
+#[tokio::test]
+async fn new_betterleaks_v2_analyzers_produce_expected_identity_and_capabilities() {
+    let client = reqwest::Client::new();
+
+    // DigitalOcean PAT: validates account + x-oauth-scopes and derives read/write capabilities.
+    let do_server = Server::with_headers(vec![(
+        200,
+        vec![("x-oauth-scopes".into(), "droplet:read droplet:create".into())],
+        json!({
+            "account": {
+                "uuid": "do-user-1",
+                "email": "ops@example.com",
+                "status": "active",
+                "team": {"uuid": "team-9", "name": "Infra"}
+            }
+        }),
+    )])
+    .await;
+    let do_rule = builtin_full("betterleaks.digitalocean-pat", &do_server);
+    let Validation::Betterleaks(do_val) = do_rule.syntax().validation.as_ref().unwrap() else {
+        panic!("expected Betterleaks validation");
+    };
+    let do_captures = vec![("TOKEN".into(), "dop_v1_fixture".into(), 0, 14)];
+    let do_outcome =
+        betterleaks::validate(do_val, &do_captures, &liquid::Object::new(), &client, true).await;
+    assert!(do_outcome.valid);
+    let do_analysis = betterleaks::analyze(
+        do_val,
+        &do_captures,
+        &liquid::Object::new(),
+        &client,
+        true,
+        &do_outcome.analysis_data.unwrap_or(Value::Null),
+    )
+    .await
+    .unwrap();
+    assert_eq!(do_analysis["identity"]["id"], "do-user-1");
+    assert_eq!(do_analysis["identity"]["account"]["name"], "Infra");
+    assert_eq!(do_analysis["capabilities"], json!(["read", "write"]));
+    assert_eq!(do_server.requests().len(), 1, "zero extra HTTP calls for DigitalOcean analyze");
+
+    // Dropbox long-lived team token (400 business team response) still analyzes cleanly.
+    let dbx_server = Server::new(vec![(
+        400,
+        json!({"error_summary": "This endpoint is not available for entire Dropbox Business team tokens"}),
+    )])
+    .await;
+    let dbx_rule = builtin_full("betterleaks.dropbox-long-lived-api-token", &dbx_server);
+    let Validation::Betterleaks(dbx_val) = dbx_rule.syntax().validation.as_ref().unwrap() else {
+        panic!("expected Betterleaks validation");
+    };
+    let dbx_captures = vec![("TOKEN".into(), "dbx-team-token".into(), 0, 14)];
+    let dbx_outcome =
+        betterleaks::validate(dbx_val, &dbx_captures, &liquid::Object::new(), &client, true).await;
+    assert!(dbx_outcome.valid);
+    let dbx_analysis = betterleaks::analyze(
+        dbx_val,
+        &dbx_captures,
+        &liquid::Object::new(),
+        &client,
+        true,
+        &dbx_outcome.analysis_data.unwrap_or(Value::Null),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dbx_analysis["metadata"]["account_type"], "team");
+    assert_eq!(dbx_analysis["capabilities"], json!(["read"]));
+
+    // Bundled first-party LLM provider rule: zero-extra-call analyze on kingfisher.amp-access-token.
+    let amp_server = Server::new(vec![(
+        200,
+        json!({
+            "id": "user_01HX123456",
+            "username": "alice",
+            "name": "Alice Example",
+            "email": "alice@example.com"
+        }),
+    )])
+    .await;
+    let amp_rule = builtin_full("kingfisher.amp-access-token", &amp_server);
+    let Validation::Betterleaks(amp_val) = amp_rule.syntax().validation.as_ref().unwrap() else {
+        panic!("expected Betterleaks validation");
+    };
+    let amp_captures =
+        vec![("TOKEN".into(), "sgamp_FUk9w2BvHJ6xYq4dG7Nmse5rzAC3LtnQ".into(), 0, 38)];
+    let amp_outcome =
+        betterleaks::validate(amp_val, &amp_captures, &liquid::Object::new(), &client, true).await;
+    assert!(amp_outcome.valid);
+    let amp_analysis = betterleaks::analyze(
+        amp_val,
+        &amp_captures,
+        &liquid::Object::new(),
+        &client,
+        true,
+        &amp_outcome.analysis_data.unwrap_or(Value::Null),
+    )
+    .await
+    .unwrap();
+    assert_eq!(amp_analysis["identity"]["id"], "user_01HX123456");
+    assert_eq!(amp_analysis["identity"]["username"], "alice");
+    assert_eq!(amp_analysis["capabilities"], json!(["read"]));
+    assert_eq!(amp_server.requests().len(), 1, "zero extra HTTP calls for Amp analyze");
 }

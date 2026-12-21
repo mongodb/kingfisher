@@ -1,13 +1,11 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, SecondsFormat, Utc};
+use anyhow::{Result, anyhow};
+use jiff::Timestamp;
 use reqwest::{Client, Url, header};
-use serde::Deserialize;
 use tracing::{debug, warn};
 
 use crate::cli::commands::access_map::AccessMapArgs;
-use crate::validation::GLOBAL_USER_AGENT;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -16,62 +14,30 @@ use super::{
 
 // ─── API response types ─────────────────────────────────────────────────────
 
-#[derive(Deserialize)]
 struct JiraUser {
-    #[serde(rename = "accountId")]
     account_id: Option<String>,
-    #[serde(rename = "emailAddress")]
     email_address: Option<String>,
-    #[serde(rename = "displayName")]
     display_name: Option<String>,
-    #[serde(default)]
     active: bool,
-    #[serde(rename = "accountType")]
     account_type: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct JiraPermissionsResponse {
-    permissions: std::collections::HashMap<String, JiraPermissionEntry>,
-}
-
-#[derive(Deserialize)]
-struct JiraPermissionEntry {
-    #[serde(rename = "havePermission")]
-    have_permission: bool,
-}
-
-#[derive(Deserialize)]
 struct JiraProject {
-    #[expect(dead_code)]
-    id: Option<String>,
     key: String,
     name: String,
-    #[serde(rename = "projectTypeKey")]
     project_type_key: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct JiraCredentialFile {
-    #[serde(alias = "api_token", alias = "apiToken")]
     token: String,
-    #[serde(alias = "baseUrl", alias = "url", alias = "domain")]
     base_url: String,
     activity: Option<JiraActivityCredentials>,
 }
 
-#[derive(Deserialize)]
 struct JiraActivityCredentials {
     account_id: String,
     token_id: String,
     audit_token: String,
-}
-
-#[derive(Deserialize)]
-struct AtlassianTokenActivity {
-    id: String,
-    #[serde(rename = "lastAccess")]
-    last_access: Option<DateTime<Utc>>,
 }
 
 // ─── Permission classification ──────────────────────────────────────────────
@@ -82,46 +48,77 @@ const RISKY_PERMISSIONS: &[&str] =
 const READ_PERMISSIONS: &[&str] = &["BROWSE_PROJECTS"];
 
 const CHECKED_PERMISSIONS: &str = "BROWSE_PROJECTS,CREATE_ISSUES,EDIT_ISSUES,DELETE_ISSUES,MANAGE_WATCHERS,ADMINISTER_PROJECTS,SYSTEM_ADMIN";
+const JIRA_PROJECTS_PAGE_SIZE: usize = 50;
+const MAX_PROJECT_PAGES: usize = 50;
 
 // ─── Public entry points ────────────────────────────────────────────────────
 
 /// Entry point when invoked via `kingfisher access-map jira <CREDENTIAL>`.
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().ok_or_else(|| {
-        anyhow!("Jira access-map requires a credential file containing the token and base URL")
-    })?;
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read Jira credential from {}", path.display()))?;
+pub(super) async fn map_access_with_policy(
+    args: &AccessMapArgs,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let raw = super::read_credential_file(
+        args,
+        "Jira credential",
+        "Jira access-map requires a credential file containing the token and base URL",
+    )?;
 
     let credential = parse_jira_credentials(&raw)?;
+    let validated_url =
+        super::validate_https_instance_url("Jira", &credential.base_url, allow_internal_ips)
+            .await?;
+    let client = super::build_ssrf_http_client(
+        "Jira",
+        Some(20),
+        allow_internal_ips,
+        super::is_loopback_http(&validated_url),
+    )?;
     let activity = match credential.activity.as_ref() {
         Some(config) => {
             lookup_atlassian_activity(config).await.map(|date| (config.account_id.as_str(), date))
         }
         None => None,
     };
-    map_access_with_client(&jira_client()?, &credential.token, &credential.base_url, activity).await
+    map_access_with_client(&client, &credential.token, validated_url.as_str(), activity).await
 }
 
 /// Map access for a Jira token + base URL discovered during scanning.
-pub async fn map_access_from_token_and_url(token: &str, base_url: &str) -> Result<AccessMapResult> {
-    map_access_with_client(&jira_client()?, token, base_url, None).await
+pub(super) async fn map_access_from_token_and_url_with_policy(
+    token: &str,
+    base_url: &str,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let validated_url =
+        super::validate_https_instance_url("Jira", base_url, allow_internal_ips).await?;
+    let client = super::build_ssrf_http_client(
+        "Jira",
+        Some(20),
+        allow_internal_ips,
+        super::is_loopback_http(&validated_url),
+    )?;
+    map_access_with_client(&client, token, validated_url.as_str(), None).await
 }
 
 fn jira_client() -> Result<Client> {
-    Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()
-        .context("Failed to build Jira HTTP client")
+    super::build_http_client("Jira", Some(20))
 }
 
 async fn map_access_with_client(
     client: &Client,
     token: &str,
     base_url: &str,
-    activity: Option<(&str, DateTime<Utc>)>,
+    activity: Option<(&str, Timestamp)>,
+) -> Result<AccessMapResult> {
+    map_access_with_client_and_limit(client, token, base_url, activity, MAX_PROJECT_PAGES).await
+}
+
+async fn map_access_with_client_and_limit(
+    client: &Client,
+    token: &str,
+    base_url: &str,
+    activity: Option<(&str, Timestamp)>,
+    max_project_pages: usize,
 ) -> Result<AccessMapResult> {
     let base_url = base_url.trim_end_matches('/');
 
@@ -132,7 +129,7 @@ async fn map_access_with_client(
     let user = fetch_myself(client, token, base_url).await?;
     let last_used_at = activity
         .filter(|(account_id, _)| Some(*account_id) == user.account_id.as_deref())
-        .map(|(_, date)| date.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+        .map(|(_, date)| crate::util::format_rfc3339_auto_si(date));
     let provider_metadata = last_used_at.as_ref().map(|_| ProviderMetadata {
         credential_last_used_source: Some("Atlassian Cloud managed-account token activity".into()),
         ..ProviderMetadata::default()
@@ -166,11 +163,10 @@ async fn map_access_with_client(
     }
 
     // ── 3. Projects (resources) ─────────────────────────────────────────────
-    let projects = fetch_projects(client, token, base_url).await.unwrap_or_else(|err| {
-        warn!("Jira access-map: project enumeration failed: {err}");
-        risk_notes.push(format!("Project enumeration failed: {err}"));
-        Vec::new()
-    });
+    let (projects, project_note) = fetch_projects(client, token, base_url, max_project_pages).await;
+    if let Some(note) = project_note {
+        risk_notes.push(note);
+    }
 
     // ── Build roles ─────────────────────────────────────────────────────────
     let roles = vec![RoleBinding {
@@ -247,7 +243,7 @@ async fn map_access_with_client(
 
 // ─── API helpers ────────────────────────────────────────────────────────────
 
-async fn lookup_atlassian_activity(config: &JiraActivityCredentials) -> Option<DateTime<Utc>> {
+async fn lookup_atlassian_activity(config: &JiraActivityCredentials) -> Option<Timestamp> {
     let observer = jira_client().ok()?;
     let base = Url::parse("https://api.atlassian.com").expect("valid Atlassian Cloud API URL");
     fetch_last_use(&observer, base, config).await
@@ -257,124 +253,247 @@ async fn fetch_last_use(
     client: &Client,
     mut base: Url,
     activity: &JiraActivityCredentials,
-) -> Option<DateTime<Utc>> {
+) -> Option<Timestamp> {
     // Documentation: https://developer.atlassian.com/cloud/admin/user-management/rest/api-group-api-tokens/
     base.path_segments_mut().ok()?.extend(["users", &activity.account_id, "manage", "api-tokens"]);
-    let response = client
+    let req = client
         .get(base)
         .bearer_auth(&activity.audit_token)
         .header(header::ACCEPT, "application/json")
-        .timeout(Duration::from_secs(5))
-        .send()
+        .timeout(Duration::from_secs(5));
+    let (status, _, body) = super::send_for_bytes(req, "Atlassian Cloud token activity")
         .await
-        .inspect_err(
-            |err| debug!(status = ?err.status(), "Atlassian Cloud token activity lookup failed"),
-        )
+        .inspect_err(|_| debug!("Atlassian Cloud token activity lookup failed"))
         .ok()?;
-    if !response.status().is_success() {
-        debug!(status = %response.status(), "Atlassian Cloud token activity lookup failed");
+    if !status.is_success() {
+        debug!(status = %status, "Atlassian Cloud token activity lookup failed");
         return None;
     }
-    response
-        .json::<Vec<AtlassianTokenActivity>>()
-        .await
-        .ok()?
-        .into_iter()
-        .find(|record| record.id == activity.token_id)?
-        .last_access
+    let val: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    val.as_array()?
+        .iter()
+        .find(|record| super::json_str(record, "id") == Some(activity.token_id.as_str()))
+        .and_then(|record| super::json_str(record, "lastAccess"))
+        .and_then(crate::util::parse_rfc3339_timestamp)
 }
 
 async fn fetch_myself(client: &Client, token: &str, base_url: &str) -> Result<JiraUser> {
-    let resp = client
-        .get(format!("{base_url}/rest/api/3/myself"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Jira access-map: failed to query myself endpoint")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!("Jira access-map: myself endpoint returned HTTP {}", resp.status()));
-    }
-
-    resp.json::<JiraUser>().await.context("Jira access-map: invalid myself JSON response")
+    let v = super::bearer_get_json(
+        client,
+        &format!("{base_url}/rest/api/3/myself"),
+        token,
+        "Jira access-map: failed to query myself endpoint",
+        "Jira access-map: myself endpoint returned",
+        "Jira access-map: invalid myself JSON response",
+    )
+    .await?;
+    Ok(JiraUser {
+        account_id: super::json_string(&v, "accountId"),
+        email_address: super::json_string(&v, "emailAddress"),
+        display_name: super::json_string(&v, "displayName"),
+        active: super::json_bool(&v, "active").unwrap_or(false),
+        account_type: super::json_string(&v, "accountType"),
+    })
 }
 
 async fn fetch_permissions(client: &Client, token: &str, base_url: &str) -> Result<Vec<String>> {
     let url = format!("{base_url}/rest/api/3/mypermissions?permissions={CHECKED_PERMISSIONS}");
-    let resp = client
-        .get(&url)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Jira access-map: failed to query mypermissions endpoint")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Jira access-map: mypermissions endpoint returned HTTP {}",
-            resp.status()
-        ));
-    }
-
-    let body: JiraPermissionsResponse =
-        resp.json().await.context("Jira access-map: invalid mypermissions JSON response")?;
-
-    let granted: Vec<String> = body
-        .permissions
-        .into_iter()
-        .filter(|(_, entry)| entry.have_permission)
-        .map(|(name, _)| name)
+    let v = super::bearer_get_json(
+        client,
+        &url,
+        token,
+        "Jira access-map: failed to query mypermissions endpoint",
+        "Jira access-map: mypermissions endpoint returned",
+        "Jira access-map: invalid mypermissions JSON response",
+    )
+    .await?;
+    let perms = v
+        .get("permissions")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| anyhow!("Jira access-map: invalid mypermissions JSON response"))?;
+    let granted: Vec<String> = perms
+        .iter()
+        .filter(|(_, entry)| super::json_bool(entry, "havePermission").unwrap_or(false))
+        .map(|(name, _)| name.clone())
         .collect();
-
     Ok(granted)
 }
 
-async fn fetch_projects(client: &Client, token: &str, base_url: &str) -> Result<Vec<JiraProject>> {
-    let resp = client
-        .get(format!("{base_url}/rest/api/3/project?maxResults=50"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Jira access-map: failed to query project endpoint")?;
+async fn fetch_projects(
+    client: &Client,
+    token: &str,
+    base_url: &str,
+    max_pages: usize,
+) -> (Vec<JiraProject>, Option<String>) {
+    let mut projects = Vec::new();
+    let mut start_at = 0usize;
+    let max_pages = max_pages.max(1);
 
-    if !resp.status().is_success() {
-        return Err(anyhow!("Jira access-map: project endpoint returned HTTP {}", resp.status()));
+    for page in 1..=max_pages {
+        let mut url = match Url::parse(&format!("{base_url}/rest/api/3/project/search")) {
+            Ok(url) => url,
+            Err(err) => {
+                let note = format!("Project enumeration failed: invalid URL: {err}");
+                warn!("Jira access-map: {note}");
+                return (projects, Some(note));
+            }
+        };
+        url.query_pairs_mut()
+            .append_pair("startAt", &start_at.to_string())
+            .append_pair("maxResults", &JIRA_PROJECTS_PAGE_SIZE.to_string());
+
+        let v = match super::bearer_get_json(
+            client,
+            url.as_str(),
+            token,
+            "Jira access-map: failed to query project search endpoint",
+            "Jira access-map: project search endpoint returned",
+            "Jira access-map: invalid project search JSON response",
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                let note = if page == 1 {
+                    format!("Project enumeration failed: {err}")
+                } else {
+                    format!(
+                        "Project enumeration stopped on page {page} (startAt={start_at}): {err}; results are partial"
+                    )
+                };
+                warn!("Jira access-map: {note}");
+                return (projects, Some(note));
+            }
+        };
+
+        let Some(arr) = v.get("values").and_then(serde_json::Value::as_array) else {
+            let note = if page == 1 {
+                "Project enumeration failed: invalid project search JSON response".to_string()
+            } else {
+                format!(
+                    "Project enumeration stopped on page {page} (startAt={start_at}): invalid project search JSON response; results are partial"
+                )
+            };
+            warn!("Jira access-map: {note}");
+            return (projects, Some(note));
+        };
+
+        let mut page_projects = Vec::with_capacity(arr.len());
+        for item in arr {
+            let (Some(key), Some(name)) =
+                (super::json_string(item, "key"), super::json_string(item, "name"))
+            else {
+                let note = if page == 1 {
+                    "Project enumeration failed: invalid project entry in search response"
+                        .to_string()
+                } else {
+                    format!(
+                        "Project enumeration stopped on page {page} (startAt={start_at}): invalid project entry in search response; results are partial"
+                    )
+                };
+                warn!("Jira access-map: {note}");
+                return (projects, Some(note));
+            };
+            page_projects.push(JiraProject {
+                key,
+                name,
+                project_type_key: super::json_string(item, "projectTypeKey"),
+            });
+        }
+        let count = page_projects.len();
+        projects.extend(page_projects);
+
+        let response_start = super::json_u64(&v, "startAt").map(|n| n as usize).unwrap_or(start_at);
+        let is_last = super::json_bool(&v, "isLast");
+        let total = super::json_u64(&v, "total").map(|n| n as usize);
+        let next_start = response_start.saturating_add(count);
+
+        if is_last == Some(true)
+            || count == 0
+            || total.is_some_and(|total| next_start >= total)
+            || (is_last.is_none() && total.is_none() && count < JIRA_PROJECTS_PAGE_SIZE)
+        {
+            return (projects, None);
+        }
+
+        if next_start <= start_at {
+            let note = "Project enumeration stopped because pagination cursor did not advance; results may be partial".to_string();
+            warn!("Jira access-map: {note}");
+            return (projects, Some(note));
+        }
+
+        if page == max_pages {
+            let note = format!(
+                "Project enumeration stopped after {max_pages} pages; results may be partial"
+            );
+            warn!("Jira access-map: {note}");
+            return (projects, Some(note));
+        }
+
+        start_at = next_start;
     }
 
-    resp.json::<Vec<JiraProject>>().await.context("Jira access-map: invalid project JSON response")
+    (projects, None)
 }
 
 // ─── Credential parsing ─────────────────────────────────────────────────────
 
 fn parse_jira_credentials(raw: &str) -> Result<JiraCredentialFile> {
     if raw.trim_start().starts_with('{') {
-        let mut credential: JiraCredentialFile = serde_json::from_str(raw)
+        let v: serde_json::Value = serde_json::from_slice(raw.as_bytes())
             .map_err(|_| anyhow!("Invalid Jira credential JSON; expected token and base_url"))?;
-        credential.token = credential.token.trim().to_owned();
-        credential.base_url = credential.base_url.trim().to_owned();
-        if let Some(activity) = &mut credential.activity {
-            activity.account_id = activity.account_id.trim().to_owned();
-            activity.token_id = activity.token_id.trim().to_owned();
-            activity.audit_token = activity.audit_token.trim().to_owned();
-            if activity.account_id.is_empty()
-                || activity.account_id.len() > 128
-                || !activity
-                    .account_id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'-' | b'_'))
-                || activity.token_id.is_empty()
-                || activity.token_id.len() > 128
-                || activity.audit_token.is_empty()
-                || activity.audit_token == credential.token
-            {
-                return Err(anyhow!(
-                    "Jira activity requires account_id, token_id, and a separate audit_token"
-                ));
+        let token = super::json_string(&v, "token")
+            .or_else(|| super::json_string(&v, "api_token"))
+            .or_else(|| super::json_string(&v, "apiToken"))
+            .ok_or_else(|| anyhow!("Invalid Jira credential JSON; expected token and base_url"))?
+            .trim()
+            .to_owned();
+        let base_url = super::json_string(&v, "base_url")
+            .or_else(|| super::json_string(&v, "baseUrl"))
+            .or_else(|| super::json_string(&v, "url"))
+            .or_else(|| super::json_string(&v, "domain"))
+            .ok_or_else(|| anyhow!("Invalid Jira credential JSON; expected token and base_url"))?
+            .trim()
+            .to_owned();
+        let activity = match v.get("activity").filter(|a| !a.is_null()) {
+            Some(a) => {
+                let account_id = super::json_string(a, "account_id")
+                    .ok_or_else(|| {
+                        anyhow!("Invalid Jira credential JSON; expected token and base_url")
+                    })?
+                    .trim()
+                    .to_owned();
+                let token_id = super::json_string(a, "token_id")
+                    .ok_or_else(|| {
+                        anyhow!("Invalid Jira credential JSON; expected token and base_url")
+                    })?
+                    .trim()
+                    .to_owned();
+                let audit_token = super::json_string(a, "audit_token")
+                    .ok_or_else(|| {
+                        anyhow!("Invalid Jira credential JSON; expected token and base_url")
+                    })?
+                    .trim()
+                    .to_owned();
+                if account_id.is_empty()
+                    || account_id.len() > 128
+                    || !account_id.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'-' | b'_')
+                    })
+                    || token_id.is_empty()
+                    || token_id.len() > 128
+                    || audit_token.is_empty()
+                    || audit_token == token
+                {
+                    return Err(anyhow!(
+                        "Jira activity requires account_id, token_id, and a separate audit_token"
+                    ));
+                }
+                Some(JiraActivityCredentials { account_id, token_id, audit_token })
             }
-        }
-        return Ok(credential);
+            None => None,
+        };
+        return Ok(JiraCredentialFile { token, base_url, activity });
     }
 
     // Fall back to line-based: first line = token, second line = base_url
@@ -416,7 +535,7 @@ mod tests {
     use serde_json::json;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{header, method, path},
+        matchers::{header, method, path, query_param},
     };
 
     #[tokio::test]
@@ -443,7 +562,10 @@ mod tests {
         for (endpoint, body) in [
             ("/rest/api/3/myself", json!({"accountId": "account-1", "active": true})),
             ("/rest/api/3/mypermissions", json!({"permissions": {}})),
-            ("/rest/api/3/project", json!([])),
+            (
+                "/rest/api/3/project/search",
+                json!({"values": [], "startAt": 0, "maxResults": 50, "total": 0, "isLast": true}),
+            ),
         ] {
             Mock::given(method("GET"))
                 .and(path(endpoint))
@@ -453,7 +575,7 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let client = Client::new();
+        let client = jira_client().unwrap();
         let base = server.uri();
         let date = fetch_last_use(&client, base.parse().unwrap(), &activity).await.unwrap();
         for (account, expected) in
@@ -465,5 +587,180 @@ mod tests {
                     .unwrap();
             assert_eq!(mapped.token_details.unwrap().last_used_at.as_deref(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn paginates_projects_via_project_search_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": "acc-1", "emailAddress": "alice@example.test", "active": true
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "permissions": {"BROWSE_PROJECTS": {"havePermission": true}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0,
+                "maxResults": 50,
+                "total": 3,
+                "isLast": false,
+                "values": [
+                    {"key": "ENG", "name": "Engineering", "projectTypeKey": "software"},
+                    {"key": "SEC", "name": "Security", "projectTypeKey": "software"}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(query_param("startAt", "2"))
+            .and(query_param("maxResults", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 2,
+                "maxResults": 50,
+                "total": 3,
+                "isLast": true,
+                "values": [
+                    {"key": "OPS", "name": "Operations", "projectTypeKey": "service_desk"}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = jira_client().unwrap();
+        let result =
+            map_access_with_client_and_limit(&client, "jira-token", &server.uri(), None, 10)
+                .await
+                .unwrap();
+        let project_names: Vec<&str> = result
+            .resources
+            .iter()
+            .filter(|r| r.resource_type == "jira_project")
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(project_names, vec!["Engineering (ENG)", "Security (SEC)", "Operations (OPS)"]);
+        assert!(result.risk_notes.is_empty(), "unexpected risk_notes: {:?}", result.risk_notes);
+    }
+
+    #[tokio::test]
+    async fn records_partial_coverage_on_project_search_cap_and_mid_pagination_error() {
+        let client = jira_client().unwrap();
+
+        // Case 1: Page cap stops traversal and persists partial note.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": "acc-1", "active": true
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"permissions": {}})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0, "maxResults": 50, "total": 100, "isLast": false,
+                "values": [{"key": "P1", "name": "One"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(query_param("startAt", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 1, "maxResults": 50, "total": 100, "isLast": false,
+                "values": [{"key": "P2", "name": "Two"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let capped =
+            map_access_with_client_and_limit(&client, "jira-token", &server.uri(), None, 2)
+                .await
+                .unwrap();
+        assert_eq!(capped.resources.len(), 2);
+        assert!(capped.risk_notes.iter().any(|n| n.contains("stopped after 2 pages")));
+        assert_eq!(super::super::assessment::assess_for_test(&capped).coverage, "partial");
+
+        // Case 2: Page 2 error preserves page 1 projects and records a partial note.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": "acc-1", "active": true
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"permissions": {}})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0, "maxResults": 50, "total": 10, "isLast": false,
+                "values": [{"key": "KEPT", "name": "Kept Project"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(query_param("startAt", "1"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let partial =
+            map_access_with_client_and_limit(&client, "jira-token", &server.uri(), None, 5)
+                .await
+                .unwrap();
+        assert!(partial.resources.iter().any(|r| r.name == "Kept Project (KEPT)"));
+        assert!(partial.risk_notes.iter().any(|n| n.contains("stopped on page 2")));
+        assert_eq!(super::super::assessment::assess_for_test(&partial).coverage, "partial");
+    }
+
+    #[tokio::test]
+    async fn jira_rejects_non_https_and_private_ip_base_urls_by_default() {
+        let http_err =
+            map_access_from_token_and_url_with_policy("jira-token", "http://example.com", false)
+                .await
+                .unwrap_err();
+        assert!(http_err.to_string().contains("https://"), "{http_err}");
+
+        let ssrf_err = map_access_from_token_and_url_with_policy(
+            "jira-token",
+            "https://169.254.169.254",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            ssrf_err.to_string().contains("blocked") || ssrf_err.to_string().contains("internal"),
+            "{ssrf_err}"
+        );
     }
 }

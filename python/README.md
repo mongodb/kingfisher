@@ -15,7 +15,7 @@ uv add kingfisher-secret-scanner
 
 The **PyPI distribution** is `kingfisher-secret-scanner`; the **Python import** is
 `kingfisher_sdk`. It coexists with the separately distributed `kingfisher-bin` CLI.
-The prepared SDK version is **1.7.3**, with third-party notices scoped to the Python SDK.
+The prepared SDK version is **1.7.4**, with third-party notices scoped to the Python SDK.
 The SDK version is independent of the CLI and Rust library versions.
 
 Maintainers release SDK versions through the shared `release.yml` workflow.
@@ -201,7 +201,7 @@ separately encoded sibling secrets even when they share those outer offsets.
 Set `cli_match_semantics=False`, `base64_max_depth=1`, and
 `base64_max_input_bytes=None` to retain legacy SDK matching/decoding while choosing
 context filters. Each policy can be configured independently. `expand_content` extracts SQLite SQL and `.pyc` strings without
-executing bytecode. SQLite lock waits remain bounded independently of content limits.
+executing SQL or bytecode. The SQLite reader works on a staged snapshot without database locks.
 Use `expand_content(sources, pdf=True)` to explicitly extract PDF page text as
 `document.pdf!page-N.txt`, preserving provenance and assigning offsets within each
 page's UTF-8 text. Input, output, decompression and page-count limits apply; no
@@ -419,7 +419,7 @@ family (`github-...`, `github....` or `github/...`), while
 `betterleaks.github-pat` selects just that exact rule. Family matching checks full
 IDs and IDs without the supported catalog namespace; it excludes substrings like
 `githubish` and does not classify compact IDs such as Veles's
-`slackappconfigaccesstoken` under `slack`. `Rules.resolve()` exposes this offline
+`slackappconfigrefreshtoken` under `slack`. `Rules.resolve()` exposes this offline
 selection. Typos may get suggestions, but never select fuzzy matches; globs and
 CLI legacy aliases are not supported.
 

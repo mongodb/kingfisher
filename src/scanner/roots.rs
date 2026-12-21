@@ -398,10 +398,23 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        std::fs::create_dir_all(base.join("locked")).unwrap();
+        let locked = base.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
         std::fs::create_dir_all(base.join("open/repo/.git")).unwrap();
-        std::fs::set_permissions(base.join("locked"), std::fs::Permissions::from_mode(0o000))
-            .unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        struct RestorePerms(std::path::PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _guard = RestorePerms(locked.clone());
+
+        // Root / CAP_DAC_OVERRIDE bypasses mode 000 directory permissions (e.g., Docker builds).
+        if std::fs::read_dir(&locked).is_ok() {
+            return;
+        }
 
         // An unreadable descendant must not abort the pre-scan; the scanner's
         // own walker decides later whether to skip its contents, which the
@@ -409,8 +422,5 @@ mod tests {
         let (roots, _repos) = expand_repo_roots(&[base.to_path_buf()], None).unwrap();
         assert!(roots.contains(&base.join("open/repo")));
         assert!(roots.contains(&base.to_path_buf()));
-
-        std::fs::set_permissions(base.join("locked"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
     }
 }

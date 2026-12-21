@@ -177,7 +177,7 @@ async fn event_discovery_recovers_from_server_errors() {
             "type": "CreateEvent",
             "repo": {"name": "alice/repo"},
             "payload": {"ref_type": "repository"},
-            "created_at": chrono::Utc::now().to_rfc3339()
+            "created_at": jiff::Timestamp::now().to_string()
         }])))
         .expect(1)
         .with_priority(2)

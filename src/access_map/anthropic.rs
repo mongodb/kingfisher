@@ -1,16 +1,17 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use reqwest::{Client, header};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, json_array, json_str,
+    json_string, json_string_vec, json_u64, severity_to_str,
 };
 
 const ANTHROPIC_API: &str = "https://api.anthropic.com/v1";
@@ -23,38 +24,50 @@ const MAX_MODEL_RESOURCES: usize = 50;
 
 struct UsageBucket {
     width: &'static str,
-    duration: TimeDelta,
+    duration: SignedDuration,
     source: &'static str,
 }
 
 const HOURLY_USAGE: UsageBucket = UsageBucket {
     width: "1h",
-    duration: TimeDelta::hours(1),
+    duration: SignedDuration::from_hours(1),
     source: "Anthropic API usage (1-hour bucket start)",
 };
 const MINUTE_USAGE: UsageBucket = UsageBucket {
     width: "1m",
-    duration: TimeDelta::minutes(1),
+    duration: SignedDuration::from_mins(1),
     source: "Anthropic API usage (1-minute bucket start)",
 };
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AnthropicCredentialFile {
     token: String,
     key_id: Option<String>,
     audit_token: Option<String>,
 }
 
+impl AnthropicCredentialFile {
+    fn from_value(v: &Value) -> Result<Self> {
+        let obj = v.as_object().ok_or_else(|| anyhow!("expected JSON object"))?;
+        for k in obj.keys() {
+            if !matches!(k.as_str(), "token" | "key_id" | "audit_token") {
+                return Err(anyhow!("unknown field `{k}`"));
+            }
+        }
+        let token = json_string(v, "token").ok_or_else(|| anyhow!("missing token"))?;
+        let opt_str = |key: &str| -> Result<Option<String>> {
+            match obj.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.clone())),
+                _ => Err(anyhow!("invalid `{key}`")),
+            }
+        };
+        Ok(Self { token, key_id: opt_str("key_id")?, audit_token: opt_str("audit_token")? })
+    }
+}
+
 struct AnthropicKeyHistory<'a> {
     key_id: &'a str,
     audit_token: &'a str,
-}
-
-#[derive(Deserialize)]
-struct AnthropicAuditKey {
-    id: String,
-    partial_key_hint: Option<String>,
 }
 
 impl AnthropicCredentialFile {
@@ -95,59 +108,29 @@ impl AnthropicCredentialFile {
     }
 }
 
-#[derive(Deserialize)]
-struct AnthropicUsageResponse {
-    data: Vec<AnthropicUsageRow>,
-}
-
-#[derive(Deserialize)]
-struct AnthropicUsageRow {
-    starting_at: String,
-    ending_at: String,
-    group: AnthropicUsageGroup,
-    usage: AnthropicUsageMetrics,
-}
-
-#[derive(Deserialize)]
-struct AnthropicUsageGroup {
-    api_key_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct AnthropicUsageMetrics {
-    requests: Option<u64>,
-}
-
-#[derive(Debug, Deserialize, Default, Clone)]
-struct AnthropicModelsResponse {
-    #[serde(default)]
-    data: Vec<AnthropicModel>,
-}
-
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Default, Clone)]
 struct AnthropicModel {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     display_name: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Default, Clone)]
 struct AnthropicApiKey {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     created_at: Option<String>,
-    #[serde(default)]
     permissions: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
-struct AnthropicApiKeysResponse {
-    #[serde(default)]
-    data: Vec<AnthropicApiKey>,
+impl AnthropicApiKey {
+    fn from_value(v: &Value) -> Self {
+        Self {
+            id: json_string(v, "id"),
+            name: json_string(v, "name"),
+            created_at: json_string(v, "created_at"),
+            permissions: json_string_vec(v, "permissions"),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -172,9 +155,11 @@ async fn map_access_from_credential_at(raw: &str, api_base: &str) -> Result<Acce
     if !raw.starts_with('{') {
         return map_access_from_token_at(raw, None, api_base).await;
     }
-    let credential: AnthropicCredentialFile = serde_json::from_str(raw).map_err(|_| {
-        anyhow!("Invalid Anthropic credential JSON; expected a token and optional audit fields")
-    })?;
+    let credential = super::parse_json_value(raw.as_bytes(), "")
+        .and_then(|v| AnthropicCredentialFile::from_value(&v))
+        .map_err(|_| {
+            anyhow!("Invalid Anthropic credential JSON; expected a token and optional audit fields")
+        })?;
     map_access_from_token_at(credential.token.trim(), credential.key_history()?, api_base).await
 }
 
@@ -187,11 +172,7 @@ async fn map_access_from_token_at(
     key_history: Option<AnthropicKeyHistory<'_>>,
     api_base: &str,
 ) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("Failed to build Anthropic HTTP client")?;
+    let client = super::build_http_client("Anthropic", None)?;
 
     let usage = match &key_history {
         Some(history) => fetch_recent_key_usage(&client, api_base, token, history).await,
@@ -202,7 +183,7 @@ async fn map_access_from_token_at(
         (key_history, usage, &mut result.token_details)
         && details.user_id.as_deref().is_none_or(|id| id == history.key_id)
     {
-        details.last_used_at = Some(bucket_start.to_rfc3339_opts(SecondsFormat::Secs, true));
+        details.last_used_at = Some(crate::util::format_rfc3339_secs(bucket_start));
         result
             .provider_metadata
             .get_or_insert_with(ProviderMetadata::default)
@@ -216,17 +197,17 @@ async fn fetch_recent_key_usage(
     api_base: &str,
     token: &str,
     history: &AnthropicKeyHistory<'_>,
-) -> Option<(DateTime<Utc>, &'static str)> {
+) -> Option<(Timestamp, &'static str)> {
     let mut audit_token = header::HeaderValue::from_str(history.audit_token).ok()?;
     audit_token.set_sensitive(true);
     // Minute queries are limited to one day, and the analytics data can take up to
     // 24 hours to refresh. Locate the latest recorded hour first, then refine it.
-    let hour_seconds = HOURLY_USAGE.duration.num_seconds();
-    let ending_at = DateTime::from_timestamp(
-        Utc::now().timestamp().div_euclid(hour_seconds) * hour_seconds,
-        0,
-    )?;
-    let starting_at = ending_at - TimeDelta::days(30);
+    let hour_seconds = HOURLY_USAGE.duration.as_secs();
+    let ending_at = Timestamp::from_second(
+        Timestamp::now().as_second().div_euclid(hour_seconds) * hour_seconds,
+    )
+    .ok()?;
+    let starting_at = ending_at - SignedDuration::from_hours(30 * 24);
     // The caller supplies the key ID. Bind it to the target using the Admin API's
     // redacted hint before requesting usage, even if the target cannot identify itself.
     let response = client
@@ -237,9 +218,9 @@ async fn fetch_recent_key_usage(
         .send()
         .await
         .ok()?;
-    let key: AnthropicAuditKey = read_audit_response(response).await?;
-    let (prefix, suffix) = key.partial_key_hint.as_deref()?.split_once("...")?;
-    if key.id != history.key_id
+    let key = read_audit_json(response).await?;
+    let (prefix, suffix) = json_str(&key, "partial_key_hint")?.split_once("...")?;
+    if json_str(&key, "id") != Some(history.key_id)
         || prefix.is_empty()
         || suffix.is_empty()
         || prefix.len() + suffix.len() >= token.len()
@@ -277,10 +258,10 @@ async fn fetch_usage_bucket(
     api_base: &str,
     audit_token: &header::HeaderValue,
     key_id: &str,
-    starting_at: DateTime<Utc>,
-    ending_at: DateTime<Utc>,
+    starting_at: Timestamp,
+    ending_at: Timestamp,
     bucket: &UsageBucket,
-) -> Option<DateTime<Utc>> {
+) -> Option<Timestamp> {
     let response = client
         .get(format!("{api_base}/organizations/analytics/usage"))
         .header("x-api-key", audit_token.clone())
@@ -290,8 +271,8 @@ async fn fetch_usage_bucket(
         .query(&[
             ("api_key_ids[]", key_id),
             ("group_by[]", "api_key_id"),
-            ("starting_at", &starting_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
-            ("ending_at", &ending_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            ("starting_at", &crate::util::format_rfc3339_secs(starting_at)),
+            ("ending_at", &crate::util::format_rfc3339_secs(ending_at)),
             ("time_bucket_width", bucket.width),
             ("order_by", "time"),
             ("order", "desc"),
@@ -300,23 +281,27 @@ async fn fetch_usage_bucket(
         .send()
         .await
         .ok()?;
-    let report: AnthropicUsageResponse = read_audit_response(response).await?;
-    let [row] = report.data.as_slice() else { return None };
-    let bucket_start: DateTime<Utc> = row.starting_at.parse().ok()?;
-    let bucket_end: DateTime<Utc> = row.ending_at.parse().ok()?;
+    let report = read_audit_json(response).await?;
+    let [row] = report.get("data").and_then(Value::as_array)?.as_slice() else { return None };
+    let bucket_start: Timestamp = json_str(row, "starting_at")?.parse().ok()?;
+    let bucket_end: Timestamp = json_str(row, "ending_at")?.parse().ok()?;
     // The provider sorts across all matching buckets newest first. The one-row
     // response must still identify the requested key and a populated UTC bucket.
-    (row.group.api_key_id.as_deref() == Some(key_id)
-        && row.usage.requests.is_some_and(|requests| requests > 0)
+    (row.get("group").and_then(|g| json_str(g, "api_key_id")) == Some(key_id)
+        && row
+            .get("usage")
+            .and_then(|u| json_u64(u, "requests"))
+            .is_some_and(|requests| requests > 0)
         && bucket_start >= starting_at
         && bucket_end <= ending_at
-        && bucket_end - bucket_start == bucket.duration
-        && bucket_start.timestamp().rem_euclid(bucket.duration.num_seconds()) == 0
-        && bucket_start.timestamp_subsec_nanos() == 0)
+        && bucket_end.duration_since(bucket_start) == bucket.duration
+        && bucket_start.as_second().rem_euclid(bucket.duration.as_secs()) == 0
+        && bucket_start.subsec_nanosecond() == 0)
         .then_some(bucket_start)
 }
 
-async fn read_audit_response<T: DeserializeOwned>(mut response: reqwest::Response) -> Option<T> {
+#[inline(never)]
+async fn read_audit_json(mut response: reqwest::Response) -> Option<Value> {
     if !response.status().is_success() {
         return None;
     }
@@ -327,7 +312,7 @@ async fn read_audit_response<T: DeserializeOwned>(mut response: reqwest::Respons
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).ok()
+    super::parse_json_value(&body, "").ok()
 }
 
 async fn map_access_with_client(
@@ -486,26 +471,48 @@ async fn map_access_with_client(
     })
 }
 
-async fn list_models(client: &Client, token: &str, api_base: &str) -> Result<Vec<AnthropicModel>> {
-    let resp = client
-        .get(format!("{api_base}/models"))
-        .header("x-api-key", token)
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Anthropic access-map: failed to list models")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Anthropic access-map: model listing failed with HTTP {}",
-            resp.status()
-        ));
+#[inline(never)]
+async fn anthropic_get_optional_json(
+    client: &Client,
+    url: &str,
+    token: &str,
+    fetch_err: &str,
+    parse_err: &str,
+) -> Result<Option<Value>> {
+    let (status, _, body) = super::send_for_bytes(
+        client
+            .get(url)
+            .header("x-api-key", token)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header(header::ACCEPT, "application/json"),
+        fetch_err,
+    )
+    .await?;
+    if !status.is_success() {
+        return Ok(None);
     }
+    super::parse_json_value(&body, parse_err).map(Some)
+}
 
-    let body: AnthropicModelsResponse =
-        resp.json().await.context("Anthropic access-map: invalid model list JSON")?;
-    Ok(body.data)
+async fn list_models(client: &Client, token: &str, api_base: &str) -> Result<Vec<AnthropicModel>> {
+    let body = super::send_for_json(
+        client
+            .get(format!("{api_base}/models"))
+            .header("x-api-key", token)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header(header::ACCEPT, "application/json"),
+        "Anthropic access-map: failed to list models",
+        "Anthropic access-map: model listing failed with",
+        "Anthropic access-map: invalid model list JSON",
+    )
+    .await?;
+    Ok(json_array(&body, "data")
+        .iter()
+        .map(|item| AnthropicModel {
+            id: json_string(item, "id"),
+            display_name: json_string(item, "display_name"),
+        })
+        .collect())
 }
 
 fn detect_token_type(token: &str) -> &'static str {
@@ -561,24 +568,18 @@ async fn list_api_keys(
     token: &str,
     api_base: &str,
 ) -> Result<Vec<AnthropicApiKey>> {
-    let resp = client
-        .get(format!("{api_base}/organizations/api_keys"))
-        .header("x-api-key", token)
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Anthropic access-map: failed to list organization API keys")?;
-
-    if !resp.status().is_success() {
+    let Some(body) = anthropic_get_optional_json(
+        client,
+        &format!("{api_base}/organizations/api_keys"),
+        token,
+        "Anthropic access-map: failed to list organization API keys",
+        "Anthropic access-map: invalid organization API key list JSON",
+    )
+    .await?
+    else {
         return Ok(Vec::new());
-    }
-
-    let body: AnthropicApiKeysResponse = resp
-        .json()
-        .await
-        .context("Anthropic access-map: invalid organization API key list JSON")?;
-    Ok(body.data)
+    };
+    Ok(json_array(&body, "data").iter().map(AnthropicApiKey::from_value).collect())
 }
 
 async fn fetch_permissions_from_endpoint(
@@ -586,25 +587,15 @@ async fn fetch_permissions_from_endpoint(
     token: &str,
     url: &str,
 ) -> Result<Option<AnthropicApiKey>> {
-    let resp = client
-        .get(url)
-        .header("x-api-key", token)
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .with_context(|| format!("Anthropic access-map: failed to query {url}"))?;
-
-    if !resp.status().is_success() {
+    let fetch_err = format!("Anthropic access-map: failed to query {url}");
+    let parse_err = format!("Anthropic access-map: invalid API key JSON from {url}");
+    let Some(body) =
+        anthropic_get_optional_json(client, url, token, &fetch_err, &parse_err).await?
+    else {
         return Ok(None);
-    }
-
-    let body: AnthropicApiKey = resp
-        .json()
-        .await
-        .with_context(|| format!("Anthropic access-map: invalid API key JSON from {url}"))?;
-
-    if body.permissions.is_empty() { Ok(None) } else { Ok(Some(body)) }
+    };
+    let key = AnthropicApiKey::from_value(&body);
+    if key.permissions.is_empty() { Ok(None) } else { Ok(Some(key)) }
 }
 
 fn derive_severity(permissions: &PermissionSummary) -> Severity {
@@ -615,16 +606,6 @@ fn derive_severity(permissions: &PermissionSummary) -> Severity {
         return Severity::Medium;
     }
     Severity::Low
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }
 
 #[cfg(test)]
@@ -723,24 +704,24 @@ mod tests {
 
     fn usage_row(
         id: &str,
-        start: DateTime<Utc>,
+        start: Timestamp,
         bucket: &UsageBucket,
         requests: u64,
     ) -> serde_json::Value {
         json!({
             "data": [{
-                "starting_at": start.to_rfc3339_opts(SecondsFormat::Secs, true),
-                "ending_at": (start + bucket.duration).to_rfc3339_opts(SecondsFormat::Secs, true),
+                "starting_at": crate::util::format_rfc3339_secs(start),
+                "ending_at": crate::util::format_rfc3339_secs(start + bucket.duration),
                 "group": {"api_key_id": id},
                 "usage": {"requests": requests}
             }]
         })
     }
 
-    fn recent_hour() -> DateTime<Utc> {
-        let seconds = HOURLY_USAGE.duration.num_seconds();
-        DateTime::from_timestamp(Utc::now().timestamp().div_euclid(seconds) * seconds, 0).unwrap()
-            - TimeDelta::hours(10)
+    fn recent_hour() -> Timestamp {
+        let seconds = HOURLY_USAGE.duration.as_secs();
+        Timestamp::from_second(Timestamp::now().as_second().div_euclid(seconds) * seconds).unwrap()
+            - SignedDuration::from_hours(10)
     }
 
     #[tokio::test]
@@ -752,7 +733,7 @@ mod tests {
         .await;
         mount_audit_key(&server, matching_audit_key()).await;
         let hour = recent_hour();
-        let minute = hour + TimeDelta::minutes(43);
+        let minute = hour + SignedDuration::from_mins(43);
         mount_usage(
             &server,
             "1h",
@@ -780,7 +761,7 @@ mod tests {
         let result = map_access_from_credential_at(&raw.to_string(), &server.uri()).await.unwrap();
         assert_eq!(
             result.token_details.as_ref().unwrap().last_used_at.as_deref(),
-            Some(minute.to_rfc3339_opts(SecondsFormat::Secs, true).as_str())
+            Some(crate::util::format_rfc3339_secs(minute).as_str())
         );
         assert_eq!(
             result.provider_metadata.as_ref().unwrap().credential_last_used_source.as_deref(),
@@ -793,10 +774,10 @@ mod tests {
         }
         let minute_query =
             requests[2].url.query_pairs().collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(minute_query["starting_at"], hour.to_rfc3339_opts(SecondsFormat::Secs, true));
+        assert_eq!(minute_query["starting_at"], crate::util::format_rfc3339_secs(hour));
         assert_eq!(
             minute_query["ending_at"],
-            (hour + HOURLY_USAGE.duration).to_rfc3339_opts(SecondsFormat::Secs, true)
+            crate::util::format_rfc3339_secs(hour + HOURLY_USAGE.duration)
         );
         let report = serde_json::to_string(&result).unwrap();
         assert!(!report.contains("test-key"));

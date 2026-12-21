@@ -134,7 +134,50 @@ class WindowsBuildDependenciesTests(unittest.TestCase):
         self.assertFalse(profile["debug"])
         self.assertFalse(profile["incremental"])
         self.assertEqual(profile["lto"], "off")
-        self.assertEqual(manifest["profile"]["release"]["opt-level"], 3)
+        self.assertEqual(manifest["profile"]["release"]["opt-level"], "z")
+        hot_packages = manifest["profile"]["release"]["package"]
+        for crate in ("aho-corasick", "blake3", "flate2", "memchr", "regex-automata"):
+            self.assertEqual(hot_packages[crate]["opt-level"], 3)
+
+    def test_windows_release_recipes_enable_icf_and_remap_without_disabling_seh(self):
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("WINDOWS_RELEASE_LINKER_ICF :=", makefile)
+        self.assertIn("RELEASE_ICF_FLAGS := -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe", makefile)
+        for architecture in ("x64", "arm64"):
+            with self.subTest(architecture=architecture):
+                recipe = windows_recipe(architecture)
+                self.assertIn("$(WINDOWS_RELEASE_LINKER_ICF)", recipe)
+                self.assertIn("--bin $(PROJECT_NAME) -- $(RELEASE_ICF_FLAGS)", recipe)
+                self.assertIn("CARGO_ENCODED_RUSTFLAGS", recipe)
+                self.assertIn("--remap-path-prefix=", recipe)
+                # Windows x64/ARM64 ABI requires SEH unwind tables in both Rust and C objects.
+                self.assertNotIn("force-unwind-tables=no", recipe)
+                self.assertNotIn("-fno-asynchronous-unwind-tables", recipe)
+                self.assertNotIn("-fno-unwind-tables", recipe)
+                # Recipes run inside `bash -c '...'`; nested single quotes break quoting.
+                inner = recipe.split("-c '\\\n", 1)[1].rsplit("'", 1)[0]
+                self.assertNotIn("'", inner)
+
+    def test_windows_release_rustflags_keep_native_paths_and_virtual_remap_targets(self):
+        for architecture, prefix in (("x64", "mingw64"), ("arm64", "clangarm64")):
+            with self.subTest(architecture=architecture):
+                recipe = windows_recipe(architecture)
+                self.assertIn(f'append_rustflag "-Lnative=$$(cygpath -m /{prefix}/lib)"', recipe)
+                if architecture == "x64":
+                    self.assertIn('append_rustflag "-Lnative=$$(cygpath -m "$$libgcc_dir")"', recipe)
+                # Preserve any existing MSYS2 exclusions, including the all-variables wildcard.
+                self.assertIn('if [ "$${MSYS2_ENV_CONV_EXCL:-}" != "*" ]', recipe)
+                exclusion = ('export MSYS2_ENV_CONV_EXCL="'
+                             '$${MSYS2_ENV_CONV_EXCL:+$${MSYS2_ENV_CONV_EXCL};}CARGO_ENCODED_RUSTFLAGS"')
+                self.assertLess(recipe.index(exclusion), recipe.index('"$$CARGO_BIN" fetch'))
+                self.assertIn("=/cargo", recipe)
+                self.assertIn("=/rust", recipe)
+
+    def test_linux_docker_recipe_has_no_nested_single_quotes(self):
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        linux_block = makefile.split("linux-x64 linux-arm64:", 1)[1].split("$(MAKE) list-archives", 1)[0]
+        inner = linux_block.split("sh -eu -c '\\\n", 1)[1].rsplit("'", 1)[0]
+        self.assertNotIn("'", inner)
 
     def test_windows_tests_keep_static_linking_and_use_lld_only_for_x64_tests(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
@@ -146,7 +189,6 @@ class WindowsBuildDependenciesTests(unittest.TestCase):
         self.assertIn("command -v ld.lld", x64)
         self.assertIn("-C link-arg=-fuse-ld=lld", x64)
         self.assertNotIn("-fuse-ld=lld", arm64)
-        self.assertNotIn("-fuse-ld=lld", windows_recipe("x64"))
 
     def test_windows_workspace_tests_exclude_only_the_node_addon_tested_on_msvc(self):
         # napi-build needs libnode.dll on GNU Windows even with dyn-symbols.

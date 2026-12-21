@@ -121,6 +121,9 @@ pub(crate) async fn fetch_repository_id(
     git_host::repository_id_response(request, "id").await
 }
 
+const MAX_GITEA_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_GITEA_PAGES: u32 = 10_000;
+
 async fn fetch_paginated_repos(
     client: &reqwest::Client,
     token: Option<&str>,
@@ -132,7 +135,16 @@ async fn fetch_paginated_repos(
 ) -> Result<Vec<String>> {
     let mut page = 1u32;
     let mut repos = Vec::new();
+    let mut seen_page_hashes: HashSet<[u8; 32]> = HashSet::new();
+    let mut seen_repo_keys: HashSet<(Option<u64>, String)> = HashSet::new();
     loop {
+        if page > MAX_GITEA_PAGES {
+            return Err(anyhow!(
+                "Gitea pagination for {} exceeded maximum page limit ({})",
+                url,
+                MAX_GITEA_PAGES
+            ));
+        }
         url.query_pairs_mut()
             .clear()
             .append_pair("page", &page.to_string())
@@ -155,23 +167,69 @@ async fn fetch_paginated_repos(
                 return Err(anyhow!("Failed to fetch repositories from {} (status {status})", url));
             }
         }
-        let page_repos: Vec<GiteaRepository> = resp.json().await?;
+        let body = crate::util::read_response_bytes_limited(resp, MAX_GITEA_RESPONSE_BYTES).await?;
+        let page_repos: Vec<GiteaRepository> = serde_json::from_slice(&body)?;
         if page_repos.is_empty() {
             break;
         }
+        if !seen_page_hashes.insert(*blake3::hash(&body).as_bytes()) {
+            return Err(anyhow!(
+                "Gitea pagination for {} repeated a previous response at page {}",
+                url,
+                page
+            ));
+        }
+        let mut new_in_page = 0usize;
         for repo in page_repos {
+            if seen_repo_keys.insert((repo.id, repo.clone_url.clone())) {
+                new_in_page += 1;
+            }
             if !repo_filter.allows(repo.fork) {
                 continue;
             }
             if should_exclude_repo(&repo, excludes) {
                 continue;
             }
+            if !is_allowed_gitea_clone_url(&repo.clone_url, &url) {
+                warn!(
+                    "Skipping Gitea repository clone URL '{}' outside configured API origin '{}'",
+                    repo.clone_url, url
+                );
+                continue;
+            }
             on_repo(&repo.clone_url, repo.id)?;
             repos.push(repo.clone_url);
+        }
+        if new_in_page == 0 {
+            return Err(anyhow!(
+                "Gitea pagination for {} yielded no new repositories at page {}",
+                url,
+                page
+            ));
         }
         page += 1;
     }
     Ok(repos)
+}
+
+fn is_allowed_gitea_clone_url(clone_url: &str, api_url: &Url) -> bool {
+    if GitUrl::from_str(clone_url).is_err() {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(clone_url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return false;
+    }
+    if api_url.scheme() == "https" && parsed.scheme() != "https" {
+        return false;
+    }
+    let (Some(clone_host), Some(api_host)) = (parsed.host_str(), api_url.host_str()) else {
+        return false;
+    };
+    clone_host.eq_ignore_ascii_case(api_host)
+        && parsed.port_or_known_default() == api_url.port_or_known_default()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,7 +292,9 @@ async fn fetch_authenticated_orgs(
             ));
         }
     }
-    let orgs: Vec<GiteaOrganization> = resp.json().await?;
+    let orgs: Vec<GiteaOrganization> = serde_json::from_slice(
+        &crate::util::read_response_bytes_limited(resp, MAX_GITEA_RESPONSE_BYTES).await?,
+    )?;
     Ok(orgs.into_iter().map(|org| org.username).collect())
 }
 
@@ -437,5 +497,54 @@ mod tests {
             parse_excluded_repo("ssh://git@exmple.com:3000/Owner/Repo.git").as_deref(),
             Some("owner/repo")
         );
+    }
+
+    #[test]
+    fn gitea_clone_url_must_match_api_origin() {
+        let https_api = Url::parse("https://gitea.example.com/api/v1/").unwrap();
+        assert!(is_allowed_gitea_clone_url("https://gitea.example.com/org/repo.git", &https_api));
+        assert!(is_allowed_gitea_clone_url(
+            "https://GITEA.EXAMPLE.COM:443/org/repo.git",
+            &https_api
+        ));
+        assert!(!is_allowed_gitea_clone_url("http://gitea.example.com/org/repo.git", &https_api));
+        assert!(!is_allowed_gitea_clone_url(
+            "https://169.254.169.254/latest/meta-data",
+            &https_api
+        ));
+        assert!(!is_allowed_gitea_clone_url(
+            "https://gitea.example.com:8443/org/repo.git",
+            &https_api
+        ));
+        assert!(!is_allowed_gitea_clone_url("ssh://git@attacker.example/org/repo.git", &https_api));
+    }
+
+    #[tokio::test]
+    async fn fetch_paginated_repos_stops_on_repeated_page() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        let clone_url = format!("{}/org/repo.git", server.uri());
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": 1, "clone_url": clone_url, "fork": false, "full_name": "org/repo"}
+            ])))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let url = Url::parse(&format!("{}/api/v1/orgs/org/repos", server.uri())).unwrap();
+        let excludes = build_exclude_matcher(&[]);
+        let err = fetch_paginated_repos(
+            &client,
+            None,
+            url,
+            RepoType::All,
+            &excludes,
+            None,
+            &mut |_, _| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("repeated"), "{err}");
     }
 }

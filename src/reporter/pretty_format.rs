@@ -1,50 +1,69 @@
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
+use kingfisher_core::{sanitize_terminal_line, sanitize_terminal_multiline};
+
 use crate::formatting::prefixed;
 
 use super::*;
 
 const ACCESS_MAP_FIELD_COLON_COLUMN: usize = 18;
 
-fn write_access_map_field<W: std::io::Write, V: Display>(
-    writer: &mut W,
+fn write_access_map_field(
+    writer: &mut dyn std::io::Write,
     label: &str,
-    value: V,
+    value: impl Display,
+) -> Result<()> {
+    write_access_map_field_dyn(writer, label, &value)
+}
+
+fn write_access_map_field_dyn(
+    writer: &mut dyn std::io::Write,
+    label: &str,
+    value: &dyn Display,
 ) -> Result<()> {
     let dots = ACCESS_MAP_FIELD_COLON_COLUMN.saturating_sub(label.len());
-    writeln!(writer, "{label}{}: {value}", ".".repeat(dots))?;
+    let rendered = value.to_string();
+    writeln!(writer, "{label}{}: {}", ".".repeat(dots), sanitize_terminal_line(&rendered))?;
     Ok(())
 }
 
 impl DetailsReporter {
-    pub fn pretty_format<W: std::io::Write>(
+    pub(super) fn pretty_format_dyn(
         &self,
-        mut writer: W,
+        writer: &mut dyn std::io::Write,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
         let envelope = self.build_report_records(args)?;
         let num_findings = envelope.findings.len();
         for (index, record) in envelope.findings.iter().enumerate() {
-            self.write_finding_record(&mut writer, record)?;
+            self.write_finding_record(writer, record)?;
             if index + 1 != num_findings {
                 writeln!(writer)?;
             }
         }
 
         if let Some(access_map) = envelope.access_map {
-            self.write_access_map(&mut writer, &access_map)?;
+            self.write_access_map(writer, &access_map)?;
         }
         if args.audit_log.is_some()
             && let Some(audit) = envelope.audit
         {
-            self.write_repository_audit(&mut writer, &audit)?;
+            self.write_repository_audit(writer, &audit)?;
         }
         Ok(())
     }
 
-    fn write_repository_audit<W: std::io::Write>(
+    pub fn pretty_format<W: std::io::Write>(
         &self,
-        writer: &mut W,
+        mut writer: W,
+        args: &cli::commands::scan::ScanArgs,
+    ) -> Result<()> {
+        self.pretty_format_dyn(&mut writer, args)
+    }
+
+    fn write_repository_audit(
+        &self,
+        writer: &mut dyn std::io::Write,
         audit: &crate::scan_audit::ScanAuditManifest,
     ) -> Result<()> {
         writeln!(writer, " |{}", self.style_heading("REPOSITORY COVERAGE"))?;
@@ -54,7 +73,11 @@ impl DetailsReporter {
         writeln!(writer, " |__Failed........: {}", audit.summary.scan_failed)?;
         writeln!(writer, " |__Fetch Failed..: {}", audit.summary.fetch_failed)?;
         for repository in &audit.repositories {
-            writeln!(writer, " |Repo............: {}", repository.repository)?;
+            writeln!(
+                writer,
+                " |Repo............: {}",
+                sanitize_terminal_line(&repository.repository)
+            )?;
             let status = if repository.fetch.status == "failed" {
                 "fetch_failed"
             } else {
@@ -86,15 +109,15 @@ impl DetailsReporter {
             }
             if let Some(error) = repository.scan.error.as_ref().or(repository.fetch.error.as_ref())
             {
-                writeln!(writer, " |__Error.........: {error}")?;
+                writeln!(writer, " |__Error.........: {}", sanitize_terminal_line(error))?;
             }
         }
         Ok(())
     }
 
-    fn write_finding_record<W: std::io::Write>(
+    fn write_finding_record(
         &self,
-        writer: &mut W,
+        writer: &mut dyn std::io::Write,
         record: &FindingReporterRecord,
     ) -> Result<()> {
         use kingfisher_core::ValidationOutcome;
@@ -106,7 +129,8 @@ impl DetailsReporter {
             ValidationOutcome::LocallyDerived => "◇ ",
             _ => "",
         };
-        let formatted_heading = format_args!("{}{}", lock_icon, record.rule.title);
+        let formatted_heading =
+            format_args!("{}{}", lock_icon, sanitize_terminal_line(&record.rule.title));
         if validation_outcome.is_actionable() {
             writeln!(writer, "{}", self.style_finding_active_heading(formatted_heading))?;
         } else {
@@ -116,9 +140,9 @@ impl DetailsReporter {
         Ok(())
     }
 
-    fn write_access_map<W: std::io::Write>(
+    fn write_access_map(
         &self,
-        writer: &mut W,
+        writer: &mut dyn std::io::Write,
         entries: &[AccessMapEntry],
     ) -> Result<()> {
         if entries.is_empty() {
@@ -240,35 +264,69 @@ impl DetailsReporter {
             .and_then(|value| value.as_str())
             .filter(|url| !url.trim().is_empty())
         {
-            writeln!(f, " |Git Repo........: {}", self.style_metadata(repo_url))?;
+            writeln!(
+                f,
+                " |Git Repo........: {}",
+                self.style_metadata(sanitize_terminal_line(repo_url))
+            )?;
         }
         if let Some(commit) = git.get("commit") {
             if let Some(url) = commit.get("url").and_then(|v| v.as_str()) {
-                writeln!(f, " |__Commit........: {}", self.style_metadata(url))?;
+                writeln!(
+                    f,
+                    " |__Commit........: {}",
+                    self.style_metadata(sanitize_terminal_line(url))
+                )?;
             }
             if let Some(author) = commit.get("author").filter(|v| !v.is_null()) {
                 let name = author.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let email = author.get("email").and_then(|v| v.as_str()).unwrap_or("");
-                writeln!(prefixed(f, " |__"), "Author........: {} <{}>", name, email)?;
+                writeln!(
+                    prefixed(f, " |__"),
+                    "Author........: {} <{}>",
+                    sanitize_terminal_multiline(name),
+                    sanitize_terminal_multiline(email)
+                )?;
             }
             if let Some(committer) = commit.get("committer") {
                 let name = committer.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let email = committer.get("email").and_then(|v| v.as_str()).unwrap_or("");
-                writeln!(prefixed(f, " |__"), "Committer.....: {} <{}>", name, email)?;
+                writeln!(
+                    prefixed(f, " |__"),
+                    "Committer.....: {} <{}>",
+                    sanitize_terminal_multiline(name),
+                    sanitize_terminal_multiline(email)
+                )?;
             }
             if let Some(date) = commit.get("date").and_then(|v| v.as_str()) {
-                writeln!(prefixed(f, " |__"), "Date..........: {}", date)?;
+                writeln!(
+                    prefixed(f, " |__"),
+                    "Date..........: {}",
+                    sanitize_terminal_multiline(date)
+                )?;
             }
         }
         if let Some(file) = git.get("file") {
             if let Some(path) = file.get("path").and_then(|v| v.as_str()) {
-                writeln!(prefixed(f, " |__"), "Path..........: {}", path)?;
+                writeln!(
+                    prefixed(f, " |__"),
+                    "Path..........: {}",
+                    sanitize_terminal_multiline(path)
+                )?;
             }
             if let Some(url) = file.get("url").and_then(|v| v.as_str()) {
-                writeln!(prefixed(f, " |__"), "Git Link......: {}", self.style_metadata(url))?;
+                writeln!(
+                    prefixed(f, " |__"),
+                    "Git Link......: {}",
+                    self.style_metadata(sanitize_terminal_multiline(url))
+                )?;
             }
             if let Some(cmd) = file.get("git_command").and_then(|v| v.as_str()) {
-                writeln!(prefixed(f, " |__"), "Git Command...: {}", self.style_metadata(cmd))?;
+                writeln!(
+                    prefixed(f, " |__"),
+                    "Git Command...: {}",
+                    self.style_metadata(sanitize_terminal_multiline(cmd))
+                )?;
             }
         }
         Ok(())
@@ -288,38 +346,68 @@ impl<'a> Display for PrettyFindingRecord<'a> {
         } else {
             &reporter.styles.style_match
         };
-        writeln!(f, " |Finding.........: {}", style.apply_to(&finding.snippet))?;
-        writeln!(f, " |Description.....: {}", record.rule.description)?;
+        writeln!(
+            f,
+            " |Finding.........: {}",
+            style.apply_to(sanitize_terminal_multiline(&finding.snippet))
+        )?;
+        writeln!(f, " |Description.....: {}", sanitize_terminal_line(&record.rule.description))?;
         if let Some(enc) = &finding.encoding {
-            writeln!(f, " |Encoding........: {}", enc)?;
+            writeln!(f, " |Encoding........: {}", sanitize_terminal_line(enc))?;
         }
-        writeln!(f, " |Fingerprint.....: {}", finding.fingerprint)?;
-        writeln!(f, " |Confidence......: {}", finding.confidence)?;
-        writeln!(f, " |Entropy.........: {}", finding.entropy)?;
+        writeln!(f, " |Fingerprint.....: {}", sanitize_terminal_line(&finding.fingerprint))?;
+        writeln!(f, " |Confidence......: {}", sanitize_terminal_line(&finding.confidence))?;
+        writeln!(f, " |Entropy.........: {}", sanitize_terminal_line(&finding.entropy))?;
         if is_actionable {
             writeln!(
                 f,
                 " |Validation......: {}",
-                reporter.style_finding_active_heading(&finding.validation.status)
+                reporter.style_finding_active_heading(sanitize_terminal_line(
+                    &finding.validation.status
+                ))
             )?;
         } else {
-            writeln!(f, " |Validation......: {}", finding.validation.status)?;
+            writeln!(
+                f,
+                " |Validation......: {}",
+                sanitize_terminal_line(&finding.validation.status)
+            )?;
         }
         if !finding.validation.response.is_empty() {
-            writeln!(f, " |__Response......: {}", style.apply_to(&finding.validation.response))?;
+            writeln!(
+                f,
+                " |__Response......: {}",
+                style.apply_to(sanitize_terminal_line(&finding.validation.response))
+            )?;
         }
         if let Some(validate_cmd) = &finding.validate_command {
-            writeln!(f, " |Validate Cmd....: {}", reporter.style_metadata(validate_cmd))?;
+            writeln!(
+                f,
+                " |Validate Cmd....: {}",
+                reporter.style_metadata(sanitize_terminal_line(validate_cmd))
+            )?;
         }
         if let Some(revoke_cmd) = &finding.revoke_command {
-            writeln!(f, " |Revoke Cmd......: {}", reporter.style_active_creds(revoke_cmd))?;
+            writeln!(
+                f,
+                " |Revoke Cmd......: {}",
+                reporter.style_active_creds(sanitize_terminal_line(revoke_cmd))
+            )?;
         }
         if let Some(blast_radius_cmd) = &finding.blast_radius_command {
-            writeln!(f, " |Blast Radius Cmd: {}", reporter.style_metadata(blast_radius_cmd))?;
+            writeln!(
+                f,
+                " |Blast Radius Cmd: {}",
+                reporter.style_metadata(sanitize_terminal_line(blast_radius_cmd))
+            )?;
         }
-        writeln!(f, " |Language........: {}", finding.language)?;
+        writeln!(f, " |Language........: {}", sanitize_terminal_line(&finding.language))?;
         writeln!(f, " |Line Num........: {}", finding.line)?;
-        writeln!(f, " |Path............: {}", style.apply_to(&finding.path))?;
+        writeln!(
+            f,
+            " |Path............: {}",
+            style.apply_to(sanitize_terminal_line(&finding.path))
+        )?;
         if let Some(git) = &finding.git_metadata {
             reporter.write_git_metadata_value(f, git)?;
         }
@@ -490,5 +578,66 @@ mod tests {
         assert!(output.contains(&format!(" |Validation......: {expected_status}")));
         assert!(output.contains(" |Blast Radius Cmd:"));
         assert!(output.contains("kingfisher blast-radius --rule custom.example 'secret'"));
+    }
+
+    #[test]
+    fn pretty_output_escapes_terminal_and_bidi_controls_in_paths_git_and_responses() {
+        let reporter = DetailsReporter {
+            datastore: Arc::new(Mutex::new(findings_store::FindingsStore::new(
+                std::path::PathBuf::new(),
+            ))),
+            styles: Styles::new(false),
+            validation_filter: cli::commands::scan::ValidationFilter::All,
+            audit_context: None,
+        };
+        let record = FindingReporterRecord {
+            rule: RuleMetadata {
+                title: "Test".to_string(),
+                name: "test".to_string(),
+                id: "custom.test".to_string(),
+                description: "desc".to_string(),
+            },
+            finding: FindingRecordData {
+                dependent_captures: Default::default(),
+                ambiguous_dependencies: Default::default(),
+                snippet: "secret".to_string(),
+                fingerprint: "123".to_string(),
+                confidence: "high".to_string(),
+                entropy: "6.00".to_string(),
+                validation: ValidationInfo {
+                    outcome: kingfisher_core::ValidationOutcome::VerifiedInactive,
+                    status: "Inactive".to_string(),
+                    response: "\x1b]52;c;ZXY=\x07forged\nline".to_string(),
+                },
+                language: "Unknown".to_string(),
+                line: 1,
+                column_start: 1,
+                column_end: 7,
+                path: "dir/\x1b[31mevil\u{202E}txt\nfake".to_string(),
+                encoding: None,
+                source_file: None,
+                git_metadata: Some(serde_json::json!({
+                    "commit": {
+                        "author": {
+                            "name": "Alice\x1b[2J\u{202E}Bob",
+                            "email": "a\x1b]0;title\x07@example.com"
+                        }
+                    }
+                })),
+                validate_command: None,
+                revoke_command: None,
+                blast_radius_command: None,
+                source_region: Default::default(),
+            },
+        };
+
+        let mut output = Vec::new();
+        reporter.write_finding_record(&mut output, &record).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains('\x1b'), "output must not contain raw ESC: {output:?}");
+        assert!(!output.contains('\x07'), "output must not contain raw BEL: {output:?}");
+        assert!(!output.contains('\u{202E}'), "output must not contain raw bidi RLO: {output:?}");
+        assert!(output.contains("dir/evil\\u{202e}txt\\nfake"), "got: {output:?}");
+        assert!(output.contains("forged\\nline"), "got: {output:?}");
     }
 }

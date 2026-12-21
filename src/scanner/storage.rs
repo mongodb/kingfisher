@@ -23,6 +23,7 @@ pub(super) fn spawn_datastore_writer_thread(
     datastore: Arc<Mutex<FindingsStore>>,
     recv_ds: crossbeam_channel::Receiver<findings_store::FindingsStoreMessage>,
     dedup: bool,
+    streaming_validator: Option<super::validation::StreamingValidationSender>,
 ) -> Result<std::thread::JoinHandle<Result<(usize, usize)>>> {
     std::thread::Builder::new()
         .name("in-memory-storage".to_string())
@@ -41,6 +42,9 @@ pub(super) fn spawn_datastore_writer_thread(
                     match recv_ds.try_recv() {
                         Ok(message) => {
                             total_messages += 1;
+                            if let Some(ref sv) = streaming_validator {
+                                sv.try_submit_match(&message.2);
+                            }
                             batch.push(message);
                         }
                         Err(crossbeam_channel::TryRecvError::Empty) => {

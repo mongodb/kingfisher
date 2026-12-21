@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, anyhow};
 use reqwest::{Client, Url, header};
-use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
@@ -8,43 +7,36 @@ use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations, jfrog,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, jfrog, severity_to_str,
 };
 
 const MAX_REPO_RESOURCES: usize = 100;
 
-#[derive(Deserialize)]
 struct XrayRepo {
     name: Option<String>,
-    #[serde(rename = "type")]
     repo_type: Option<String>,
-    #[expect(dead_code)]
-    #[serde(rename = "pkg_type")]
-    package_type: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct XrayPolicy {
     name: Option<String>,
-    #[serde(rename = "type")]
     policy_type: Option<String>,
-    #[expect(dead_code)]
-    author: Option<String>,
 }
 
 /// Entry point when invoked via the CLI `access-map jfrog-xray` subcommand.
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().ok_or_else(|| {
-        anyhow!(
-            "JFrog Xray access-map requires a credential file with token (and optionally base_url)"
-        )
-    })?;
-    let raw = std::fs::read_to_string(path).with_context(|| {
-        format!("Failed to read JFrog Xray credential file from {}", path.display())
-    })?;
+pub(super) async fn map_access_with_policy(
+    args: &AccessMapArgs,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let raw = super::read_credential_file(
+        args,
+        "JFrog Xray credential file",
+        "JFrog Xray access-map requires a credential file with token (and optionally base_url)",
+    )?;
     let (token, base_url) = parse_xray_credentials(&raw)?;
     match base_url {
-        Some(url) => map_access_from_token_and_url(&token, &url).await,
+        Some(url) => {
+            map_access_from_token_and_url_with_policy(&token, &url, allow_internal_ips).await
+        }
         None => map_access_from_token(&token).await,
     }
 }
@@ -96,6 +88,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
 }
 
 /// Maps a JFrog Xray token with a known base URL to an access profile.
+#[cfg(test)]
 pub async fn map_access_from_token_and_url(token: &str, base_url: &str) -> Result<AccessMapResult> {
     map_access_from_token_and_url_with_policy(token, base_url, false).await
 }
@@ -164,12 +157,7 @@ pub(super) async fn map_access_from_token_and_url_with_policy(
         risk_notes.push("Repository scanning control access detected".to_string());
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     // Both capability hints yield High; either alone yields Medium.
     let severity = if can_manage_policies && can_scan_repos {
@@ -266,7 +254,7 @@ pub(super) async fn map_access_from_token_and_url_with_policy(
 }
 
 fn parse_xray_credentials(raw: &str) -> Result<(String, Option<String>)> {
-    if let Ok(json) = serde_json::from_str::<Value>(raw) {
+    if let Ok(json) = serde_json::from_slice::<Value>(raw.as_bytes()) {
         let token = json
             .get("token")
             .or_else(|| json.get("access_token"))
@@ -327,23 +315,25 @@ async fn fetch_repos(client: &Client, token: &str, base_url: &Url) -> Result<Vec
     }
 
     // The response may be a direct array or wrapped in an object
-    let body: Value =
-        resp.json().await.context("JFrog Xray access-map: invalid binMgr repos JSON")?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("JFrog Xray access-map: invalid binMgr repos JSON")?;
+    let body = super::parse_json_value(&bytes, "JFrog Xray access-map: invalid binMgr repos JSON")?;
 
-    if let Some(arr) = body.as_array() {
-        let repos: Vec<XrayRepo> =
-            arr.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
-        return Ok(repos);
-    }
-
-    // Try nested "repos" key
-    if let Some(arr) = body.get("repos").and_then(|v| v.as_array()) {
-        let repos: Vec<XrayRepo> =
-            arr.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
-        return Ok(repos);
-    }
-
-    Ok(Vec::new())
+    let items = body.as_array().or_else(|| body.get("repos").and_then(Value::as_array));
+    Ok(items
+        .map(|arr| {
+            arr.iter()
+                .filter(|v| v.is_object())
+                .map(|v| XrayRepo {
+                    name: super::json_string(v, "name"),
+                    repo_type: super::json_string(v, "type"),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 async fn fetch_policies(client: &Client, token: &str, base_url: &Url) -> Result<Vec<XrayPolicy>> {
@@ -364,29 +354,23 @@ async fn fetch_policies(client: &Client, token: &str, base_url: &Url) -> Result<
         ));
     }
 
-    let body: Value = resp.json().await.context("JFrog Xray access-map: invalid policies JSON")?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("JFrog Xray access-map: invalid policies JSON")?;
+    let body = super::parse_json_value(&bytes, "JFrog Xray access-map: invalid policies JSON")?;
 
-    if let Some(arr) = body.as_array() {
-        let policies: Vec<XrayPolicy> =
-            arr.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
-        return Ok(policies);
-    }
-
-    if let Some(arr) = body.get("policies").and_then(|v| v.as_array()) {
-        let policies: Vec<XrayPolicy> =
-            arr.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
-        return Ok(policies);
-    }
-
-    Ok(Vec::new())
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
+    let items = body.as_array().or_else(|| body.get("policies").and_then(Value::as_array));
+    Ok(items
+        .map(|arr| {
+            arr.iter()
+                .filter(|v| v.is_object())
+                .map(|v| XrayPolicy {
+                    name: super::json_string(v, "name"),
+                    policy_type: super::json_string(v, "type"),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
 }

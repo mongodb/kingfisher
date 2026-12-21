@@ -1,69 +1,41 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use reqwest::{Client, header};
-use serde::Deserialize;
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const HUBSPOT_API: &str = "https://api.hubapi.com";
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct HubSpotAccountInfo {
-    #[serde(default)]
     portal_id: Option<u64>,
-    #[serde(default)]
     account_type: Option<String>,
-    #[serde(default)]
     time_zone: Option<String>,
-    #[serde(default)]
-    #[expect(dead_code)]
-    company_currency: Option<String>,
-    #[serde(default)]
     ui_domain: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct HubSpotOwner {
-    #[serde(default)]
-    #[expect(dead_code)]
-    id: Option<String>,
-    #[serde(default)]
     email: Option<String>,
-    #[serde(rename = "firstName", default)]
     first_name: Option<String>,
-    #[serde(rename = "lastName", default)]
     last_name: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct HubSpotOwnersResponse {
-    #[serde(default)]
-    results: Vec<HubSpotOwner>,
-}
-
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read HubSpot token from {}", path.display()))?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!("HubSpot access-map requires a validated token from scan results"));
-    };
+    let token = super::read_credential_file(
+        args,
+        "HubSpot token",
+        "HubSpot access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build HubSpot HTTP client")?;
+    let client = super::build_http_client("HubSpot", None)?;
 
     let account_info = fetch_account_info(&client, token).await?;
 
@@ -205,12 +177,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         });
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&detected_scopes, contacts_accessible || deals_accessible);
 
@@ -255,55 +222,50 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
 }
 
 async fn fetch_account_info(client: &Client, token: &str) -> Result<HubSpotAccountInfo> {
-    let resp = client
-        .get(format!("{HUBSPOT_API}/account-info/v3/details"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("HubSpot access-map: failed to fetch account info")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "HubSpot access-map: account info lookup failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("HubSpot access-map: invalid account info JSON")
+    let v = super::bearer_get_json(
+        client,
+        &format!("{HUBSPOT_API}/account-info/v3/details"),
+        token,
+        "HubSpot access-map: failed to fetch account info",
+        "HubSpot access-map: account info lookup failed with",
+        "HubSpot access-map: invalid account info JSON",
+    )
+    .await?;
+    Ok(HubSpotAccountInfo {
+        portal_id: super::json_u64(&v, "portalId"),
+        account_type: super::json_string(&v, "accountType"),
+        time_zone: super::json_string(&v, "timeZone"),
+        ui_domain: super::json_string(&v, "uiDomain"),
+    })
 }
 
 async fn fetch_owners(client: &Client, token: &str) -> Result<Vec<HubSpotOwner>> {
-    let resp = client
-        .get(format!("{HUBSPOT_API}/crm/v3/owners/"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("HubSpot access-map: failed to fetch owners")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "HubSpot access-map: owners lookup failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    let body: HubSpotOwnersResponse =
-        resp.json().await.context("HubSpot access-map: invalid owners JSON")?;
-    Ok(body.results)
+    let v = super::bearer_get_json(
+        client,
+        &format!("{HUBSPOT_API}/crm/v3/owners/"),
+        token,
+        "HubSpot access-map: failed to fetch owners",
+        "HubSpot access-map: owners lookup failed with",
+        "HubSpot access-map: invalid owners JSON",
+    )
+    .await?;
+    Ok(super::json_array(&v, "results")
+        .iter()
+        .map(|o| HubSpotOwner {
+            email: super::json_string(o, "email"),
+            first_name: super::json_string(o, "firstName"),
+            last_name: super::json_string(o, "lastName"),
+        })
+        .collect())
 }
 
 async fn probe_crm_object(client: &Client, token: &str, object_type: &str) -> bool {
-    let resp = client
+    let req = client
         .get(format!("{HUBSPOT_API}/crm/v3/objects/{object_type}?limit=1"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await;
-
-    match resp {
-        Ok(r) => r.status().is_success(),
+        .header(header::ACCEPT, "application/json");
+    match super::send_for_bytes(req, "HubSpot access-map: probe failed").await {
+        Ok((status, _, _)) => status.is_success(),
         Err(err) => {
             warn!("HubSpot access-map: {object_type} probe failed: {err}");
             false
@@ -340,14 +302,4 @@ fn derive_severity(scopes: &[String], has_crm_write: bool) -> Severity {
     }
 
     Severity::Low
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }

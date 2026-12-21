@@ -5,11 +5,11 @@ use serde_json::Value;
 use std::{collections::BTreeMap, sync::LazyLock};
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const FALLBACK_SALESFORCE_API_VERSION: &str = "v60.0";
@@ -159,12 +159,11 @@ struct SalesforceDiscovery {
 }
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().ok_or_else(|| {
-        anyhow!("Salesforce access-map requires a credential file with token and instance")
-    })?;
-    let raw = std::fs::read_to_string(path).with_context(|| {
-        format!("Failed to read Salesforce credential file from {}", path.display())
-    })?;
+    let raw = super::read_credential_file(
+        args,
+        "Salesforce credential file",
+        "Salesforce access-map requires a credential file with token and instance",
+    )?;
     let (token, instance) = parse_salesforce_credentials(&raw)?;
     map_access_from_token_and_instance(&token, &instance).await
 }
@@ -177,10 +176,7 @@ pub async fn map_access_from_token_and_instance(
         .ok_or_else(|| anyhow!("Salesforce access-map requires a valid instance domain"))?;
     let base_url = format!("https://{instance_host}");
 
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Salesforce HTTP client")?;
+    let client = super::build_http_client("Salesforce", None)?;
 
     map_access_with_client(&client, token, &base_url, &instance_host).await
 }
@@ -390,7 +386,7 @@ fn build_access_map(
         ));
     }
 
-    objects.sort_by(|left, right| {
+    crate::util::sort_stable_by(&mut objects, |left, right| {
         object_priority(right).cmp(&object_priority(left)).then_with(|| left.name.cmp(&right.name))
     });
 
@@ -504,7 +500,7 @@ fn build_access_map(
 }
 
 fn parse_salesforce_credentials(raw: &str) -> Result<(String, String)> {
-    if let Ok(json) = serde_json::from_str::<Value>(raw) {
+    if let Ok(json) = serde_json::from_slice::<Value>(raw.as_bytes()) {
         let token = value_as_string(&json, &["token", "access_token", "salesforce_token"]);
         let instance =
             value_as_string(&json, &["instance", "instance_url", "instanceUrl", "domain", "host"]);
@@ -677,7 +673,7 @@ async fn list_sobjects(
             });
         }
     }
-    objects.sort_by(|left, right| left.name.cmp(&right.name));
+    crate::util::sort_stable_by(&mut objects, |left, right| left.name.cmp(&right.name));
     objects.dedup_by(|left, right| left.name == right.name);
     Ok(objects)
 }
@@ -777,7 +773,7 @@ async fn fetch_effective_system_permissions(
             risk: tracked.risk,
         })
         .collect::<Vec<_>>();
-    permissions.sort_by(|left, right| left.api_name.cmp(&right.api_name));
+    crate::util::sort_stable_by(&mut permissions, |left, right| left.api_name.cmp(&right.api_name));
     Ok(permissions)
 }
 
@@ -837,12 +833,13 @@ fn authorized_get(client: &Client, token: &str, url: String) -> reqwest::Request
         .header(header::ACCEPT, "application/json")
 }
 
+#[inline(never)]
 async fn send_json(request: reqwest::RequestBuilder, context: &'static str) -> Result<Value> {
-    let response = request.send().await.context(context)?;
-    if response.status() != StatusCode::OK {
-        return Err(anyhow!("{context} with HTTP {}", response.status()));
+    let (status, _, bytes) = super::send_for_bytes(request, context).await?;
+    if status != StatusCode::OK {
+        return Err(anyhow!("{context} with HTTP {status}"));
     }
-    response.json().await.with_context(|| format!("{context}: invalid JSON"))
+    serde_json::from_slice(&bytes).with_context(|| format!("{context}: invalid JSON"))
 }
 
 fn salesforce_id_from_value(value: &Value, keys: &[&str], pattern: &Regex) -> Option<String> {
@@ -1004,16 +1001,6 @@ fn value_as_string(value: &Value, keys: &[&str]) -> Option<String> {
 
 fn value_as_bool(value: &Value, key: &str) -> bool {
     value.get(key).and_then(Value::as_bool).unwrap_or(false)
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }
 
 #[cfg(test)]

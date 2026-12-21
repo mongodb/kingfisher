@@ -29,11 +29,28 @@ fn main() {
         "cargo:rustc-env=KINGFISHER_BUILD_RUSTFLAGS={}",
         std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default()
     );
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
     let viewer_dir = Path::new("docs/viewer");
-    let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR must be set"))
-        .join("viewer-assets.gz");
-    write_viewer_bundle(viewer_dir, &output)
+    write_viewer_bundle(viewer_dir, &out_dir.join("viewer-assets.gz"))
         .expect("failed to create embedded viewer asset bundle");
+    for (src, dst) in [
+        ("src/access_map/aws/inventory/partitions.json", "partitions.json.gz"),
+        ("src/reporter/finding-filters.js", "finding-filters.js.gz"),
+        ("src/reporter/html-report.css", "html-report.css.gz"),
+        ("src/reporter/html-table.js", "html-table.js.gz"),
+    ] {
+        write_gzipped_asset(Path::new(src), &out_dir.join(dst))
+            .unwrap_or_else(|err| panic!("failed to compress embedded asset {src}: {err}"));
+    }
+}
+
+fn write_gzipped_asset(input: &Path, output: &Path) -> std::io::Result<()> {
+    println!("cargo:rerun-if-changed={}", input.display());
+    let contents = fs::read(input)?;
+    let mut encoder = GzEncoder::new(fs::File::create(output)?, Compression::best());
+    encoder.write_all(&contents)?;
+    encoder.finish()?;
+    Ok(())
 }
 
 fn build_mimalloc() {

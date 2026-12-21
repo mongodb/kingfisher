@@ -9,19 +9,20 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
+use jiff::Timestamp;
 use reqwest::{
     Client, Response, StatusCode,
     header::{AUTHORIZATION, HeaderMap, HeaderValue, IF_MATCH},
 };
-use serde::Deserialize;
 use sha2::Sha256;
 use tracing::{debug, warn};
 use url::Url;
 
+#[cfg(test)]
+use crate::object_cache::ObjectCache;
 use crate::{
-    object_cache::{ObjectCache, ObjectVersion},
+    object_cache::{ObjectScanOptions, ObjectVersion},
     path_selection::PathSelection,
 };
 
@@ -138,6 +139,29 @@ impl StorageAuth {
         Ok(Self::Anonymous)
     }
 
+    fn cache_auth_scope(&self) -> String {
+        match self {
+            Self::Anonymous => "anonymous".to_owned(),
+            Self::Sas(pairs) => {
+                let mut sorted = pairs.clone();
+                sorted.sort();
+                let mut parts = Vec::with_capacity(sorted.len() * 2);
+                for (name, value) in &sorted {
+                    parts.push(name.as_bytes());
+                    parts.push(value.as_bytes());
+                }
+                crate::object_cache::auth_scope_fingerprint("azure-sas", &parts)
+            }
+            Self::SharedKey { account, key } => crate::object_cache::auth_scope_fingerprint(
+                "azure-shared-key",
+                &[account.as_bytes(), key.as_slice()],
+            ),
+            Self::Bearer(value) => {
+                crate::object_cache::auth_scope_fingerprint("azure-bearer", &[value.as_bytes()])
+            }
+        }
+    }
+
     fn headers(&self, url: &mut Url, etag: Option<&str>) -> Result<HeaderMap> {
         // List Blobs can expose a bare ETag; HTTP If-Match requires a quoted entity tag.
         // Preserve already-quoted tags and sign exactly the value sent on the wire.
@@ -151,7 +175,8 @@ impl StorageAuth {
         let etag = etag.as_deref();
         let mut headers = HeaderMap::new();
         headers.insert("x-ms-version", HeaderValue::from_static(API_VERSION));
-        let date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let date = jiff::fmt::rfc2822::DateTimePrinter::new()
+            .timestamp_to_rfc9110_string(&Timestamp::now())?;
         headers.insert("x-ms-date", HeaderValue::from_str(&date)?);
         if let Some(etag) = etag {
             headers
@@ -202,47 +227,227 @@ fn signing_string(url: &Url, account: &str, date: &str, etag: Option<&str>) -> S
     value
 }
 
-#[derive(Deserialize)]
-#[serde(rename = "EnumerationResults")]
 struct Listing {
-    #[serde(rename = "Blobs")]
     blobs: Blobs,
-    #[serde(rename = "NextMarker", default)]
     next_marker: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
 struct Blobs {
-    #[serde(rename = "Blob", default)]
     entries: Vec<BlobEntry>,
 }
 
-#[derive(Deserialize)]
 struct BlobEntry {
-    #[serde(rename = "Name")]
     name: BlobName,
-    #[serde(rename = "Properties")]
     properties: BlobProperties,
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
 struct BlobName {
-    #[serde(rename = "$text", default)]
     text: String,
-    #[serde(rename = "@Encoded", default)]
     encoded: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
 struct BlobProperties {
-    #[serde(rename = "Etag", alias = "ETag", default)]
     etag: Option<String>,
-    #[serde(rename = "Last-Modified", default)]
     modified: Option<String>,
-    #[serde(rename = "Content-Length", default)]
     size: Option<u64>,
-    #[serde(rename = "ResourceType", default)]
     resource_type: Option<String>,
+}
+
+fn push_xml_ref(out: &mut String, e: &quick_xml::events::BytesRef<'_>) -> Result<()> {
+    if let Some(ch) = e.resolve_char_ref().map_err(|_| anyhow::anyhow!("Invalid XML char ref"))? {
+        out.push(ch);
+        return Ok(());
+    }
+    match e.xml_content(quick_xml::XmlVersion::default()).as_ref() {
+        "amp" => out.push('&'),
+        "lt" => out.push('<'),
+        "gt" => out.push('>'),
+        "quot" => out.push('"'),
+        "apos" => out.push('\''),
+        _ => anyhow::bail!("Unknown XML entity"),
+    }
+    Ok(())
+}
+
+fn parse_listing_xml(body: &[u8]) -> Result<Listing> {
+    use quick_xml::{Reader, events::Event};
+
+    let text = std::str::from_utf8(body).map_err(|_| anyhow::anyhow!("Invalid UTF-8 XML"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().check_end_names = true;
+
+    let mut stack: Vec<String> = Vec::new();
+    let mut saw_root = false;
+    let mut saw_blobs = false;
+    let mut entries = Vec::new();
+    let mut next_marker = String::new();
+
+    let mut cur_name: Option<BlobName> = None;
+    let mut cur_props: Option<BlobProperties> = None;
+    let mut cur_text = String::new();
+    let mut collecting = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = e.local_name().as_ref().to_owned();
+                if stack.is_empty() {
+                    ensure!(!saw_root && local == "EnumerationResults", "Invalid root element");
+                    saw_root = true;
+                }
+                stack.push(local);
+                let depth = stack.len();
+                if depth == 2 && stack[1] == "Blobs" {
+                    saw_blobs = true;
+                } else if depth == 2 && stack[1] == "NextMarker" {
+                    cur_text.clear();
+                    collecting = true;
+                } else if depth == 3 && stack[1] == "Blobs" && stack[2] == "Blob" {
+                    cur_name = None;
+                    cur_props = None;
+                } else if depth == 4 && stack[1] == "Blobs" && stack[2] == "Blob" {
+                    if stack[3] == "Name" {
+                        let mut encoded = false;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == "Encoded" {
+                                encoded = matches!(
+                                    attr.normalized_value(quick_xml::XmlVersion::default())
+                                        .as_deref(),
+                                    Ok("true" | "1")
+                                );
+                            }
+                        }
+                        cur_name = Some(BlobName { text: String::new(), encoded });
+                        cur_text.clear();
+                        collecting = true;
+                    } else if stack[3] == "Properties" {
+                        cur_props = Some(BlobProperties::default());
+                    }
+                } else if depth == 5
+                    && stack[1] == "Blobs"
+                    && stack[2] == "Blob"
+                    && stack[3] == "Properties"
+                    && matches!(
+                        stack[4].as_str(),
+                        "Etag" | "ETag" | "Last-Modified" | "Content-Length" | "ResourceType"
+                    )
+                {
+                    cur_text.clear();
+                    collecting = true;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let local_name = e.local_name();
+                let local = local_name.as_ref();
+                if stack.is_empty() {
+                    ensure!(!saw_root && local == "EnumerationResults", "Invalid root element");
+                    saw_root = true;
+                } else if stack.len() == 1 && local == "Blobs" {
+                    saw_blobs = true;
+                } else if stack.len() == 3
+                    && stack[1] == "Blobs"
+                    && stack[2] == "Blob"
+                    && local == "Name"
+                {
+                    let mut encoded = false;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "Encoded" {
+                            encoded = matches!(
+                                attr.normalized_value(quick_xml::XmlVersion::default()).as_deref(),
+                                Ok("true" | "1")
+                            );
+                        }
+                    }
+                    cur_name = Some(BlobName { text: String::new(), encoded });
+                } else if stack.len() == 3
+                    && stack[1] == "Blobs"
+                    && stack[2] == "Blob"
+                    && local == "Properties"
+                {
+                    cur_props = Some(BlobProperties::default());
+                }
+            }
+            Ok(Event::End(_)) => {
+                let depth = stack.len();
+                if depth == 2 && stack[1] == "NextMarker" {
+                    next_marker = std::mem::take(&mut cur_text);
+                    collecting = false;
+                } else if depth == 3 && stack[1] == "Blobs" && stack[2] == "Blob" {
+                    let name =
+                        cur_name.take().ok_or_else(|| anyhow::anyhow!("Missing Blob Name"))?;
+                    let properties = cur_props
+                        .take()
+                        .ok_or_else(|| anyhow::anyhow!("Missing Blob Properties"))?;
+                    entries.push(BlobEntry { name, properties });
+                } else if depth == 4
+                    && stack[1] == "Blobs"
+                    && stack[2] == "Blob"
+                    && stack[3] == "Name"
+                {
+                    if let Some(name) = cur_name.as_mut() {
+                        name.text = std::mem::take(&mut cur_text);
+                    }
+                    collecting = false;
+                } else if depth == 5
+                    && stack[1] == "Blobs"
+                    && stack[2] == "Blob"
+                    && stack[3] == "Properties"
+                    && collecting
+                {
+                    let val = std::mem::take(&mut cur_text);
+                    collecting = false;
+                    if let Some(props) = cur_props.as_mut() {
+                        match stack[4].as_str() {
+                            "Etag" | "ETag" => props.etag = Some(val),
+                            "Last-Modified" => props.modified = Some(val),
+                            "Content-Length" => {
+                                props.size = Some(
+                                    val.trim()
+                                        .parse::<u64>()
+                                        .map_err(|_| anyhow::anyhow!("Invalid Content-Length"))?,
+                                );
+                            }
+                            "ResourceType" => props.resource_type = Some(val),
+                            _ => {}
+                        }
+                    }
+                }
+                ensure!(stack.pop().is_some(), "Unbalanced XML end tag");
+            }
+            Ok(Event::Text(e)) => {
+                let s = e.xml_content(quick_xml::XmlVersion::default());
+                if collecting {
+                    cur_text.push_str(&s);
+                } else if stack.is_empty() && !s.trim().is_empty() {
+                    anyhow::bail!("Unexpected text outside root");
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let s = e.as_ref();
+                if collecting {
+                    cur_text.push_str(s);
+                } else if stack.is_empty() {
+                    anyhow::bail!("Unexpected CDATA outside root");
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if collecting {
+                    push_xml_ref(&mut cur_text, &e)?;
+                } else if stack.is_empty() {
+                    anyhow::bail!("Unexpected entity outside root");
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => anyhow::bail!("Malformed XML"),
+        }
+    }
+    ensure!(saw_root && saw_blobs && stack.is_empty(), "Incomplete Azure Blob XML listing");
+    Ok(Listing { blobs: Blobs { entries }, next_marker })
 }
 
 /// Append literal blob names without interpreting percent escapes, '?' or '#' as URL syntax.
@@ -379,6 +584,18 @@ pub async fn visit_container_blobs<F>(
 where
     F: FnMut(String, Vec<u8>) -> Result<()>,
 {
+    visit_container_blobs_excluding(container, options, &[], visitor).await
+}
+
+pub(crate) async fn visit_container_blobs_excluding<F>(
+    container: &Url,
+    options: AzureBlobOptions<'_>,
+    exclusions: &[String],
+    visitor: F,
+) -> Result<()>
+where
+    F: FnMut(String, Vec<u8>) -> Result<()>,
+{
     check_container_url(container)?;
     options.selection.check()?;
     let auth = StorageAuth::from_env(container)?;
@@ -386,21 +603,36 @@ where
         .redirect(reqwest::redirect::Policy::none())
         .danger_accept_invalid_certs(options.ignore_certs)
         .no_gzip()
-        .no_brotli()
         .no_deflate()
         .no_zstd();
     if !options.no_timeouts {
         builder =
             builder.connect_timeout(Duration::from_secs(30)).read_timeout(Duration::from_secs(30));
     }
-    visit_with_client(&builder.build()?, &auth, container, &options, visitor).await
+    visit_with_client_excluding(&builder.build()?, &auth, container, &options, exclusions, visitor)
+        .await
 }
 
+#[cfg(test)]
 async fn visit_with_client<F>(
     client: &Client,
     auth: &StorageAuth,
     container: &Url,
     options: &AzureBlobOptions<'_>,
+    visitor: F,
+) -> Result<()>
+where
+    F: FnMut(String, Vec<u8>) -> Result<()>,
+{
+    visit_with_client_excluding(client, auth, container, options, &[], visitor).await
+}
+
+async fn visit_with_client_excluding<F>(
+    client: &Client,
+    auth: &StorageAuth,
+    container: &Url,
+    options: &AzureBlobOptions<'_>,
+    exclusions: &[String],
     mut visitor: F,
 ) -> Result<()>
 where
@@ -411,24 +643,27 @@ where
         .path_segments_mut()
         .map_err(|_| anyhow::anyhow!("Invalid container URL"))?
         .pop_if_empty();
-    let policy = (options.selection, options.max_object_bytes);
-    let mut cache = options
-        .cache_dir
-        .map(|dir| ObjectCache::open(dir, container.as_str(), &policy))
-        .transpose()?;
-    if let Some(cache) = &cache {
-        for key in cache.completed_objects() {
-            visitor(key.clone(), cache.read(&key)?)?;
-        }
+    let excludes = crate::build_exclude_globset(exclusions)?;
+    let auth_scope = auth.cache_auth_scope();
+    let mut cache = ObjectScanOptions {
+        cache_dir: options.cache_dir,
+        max_object_bytes: options.max_object_bytes,
+        exclusions,
     }
+    .open_cache(container.as_str(), &auth_scope, options.selection)?;
+    // Defer replaying previously checkpointed objects until the current credentials
+    // have successfully listed the container.
+    let mut pending_replay =
+        cache.as_ref().map(|cache| cache.completed_objects()).unwrap_or_default();
     // After an individual download fails, keep scanning but do not commit past that page.
     // Resuming then retries the incomplete page rather than reporting it as completed.
     let mut downloads_complete = true;
-    for prefix in options.selection.listing_prefixes(None) {
-        if cache.as_ref().is_some_and(|cache| cache.scope_complete(&prefix)) {
+    let prefixes = options.selection.listing_prefixes(None);
+    for prefix in &prefixes {
+        if cache.as_ref().is_some_and(|cache| cache.scope_complete(prefix)) {
             continue;
         }
-        let mut marker = cache.as_ref().and_then(|cache| cache.continuation_token(&prefix));
+        let mut marker = cache.as_ref().and_then(|cache| cache.continuation_token(prefix));
         let mut markers = HashSet::new();
         if let Some(marker) = &marker {
             markers.insert(marker.clone());
@@ -439,7 +674,7 @@ where
                 .append_pair("restype", "container")
                 .append_pair("comp", "list")
                 .append_pair("maxresults", "5000")
-                .append_pair("prefix", &prefix);
+                .append_pair("prefix", prefix);
             if let Some(marker) = &marker {
                 url.query_pairs_mut().append_pair("marker", marker);
             }
@@ -447,8 +682,15 @@ where
             let body = read_body(response, Some(MAX_LIST_BYTES))
                 .await?
                 .context("Azure Blob listing exceeds 32 MiB")?;
-            let listing: Listing = quick_xml::de::from_reader(body.as_slice())
+            let listing = parse_listing_xml(&body)
                 .map_err(|_| anyhow::anyhow!("Invalid Azure Blob XML listing"))?;
+            if !pending_replay.is_empty()
+                && let Some(cache) = &cache
+            {
+                for key in std::mem::take(&mut pending_replay) {
+                    visitor(key.clone(), cache.read(&key)?)?;
+                }
+            }
             // Check before checkpointing or processing a repeated page.
             let next = (!listing.next_marker.is_empty()).then_some(listing.next_marker);
             if let Some(next) = &next {
@@ -475,6 +717,7 @@ where
                 let props = entry.properties;
                 if key.is_empty()
                     || !options.selection.matches(&key)
+                    || excludes.as_ref().is_some_and(|set| set.is_match(&key))
                     || props.resource_type.as_deref() == Some("directory")
                     || (key.ends_with('/') && props.size == Some(0))
                     || options
@@ -528,12 +771,31 @@ where
                 visitor(key, data)?;
             }
             if downloads_complete && let Some(cache) = &mut cache {
-                cache.finish_page(&prefix, next.clone())?;
+                cache.finish_page(prefix, next.clone())?;
             }
             match next {
                 Some(next) => marker = Some(next),
                 None => break,
             }
+        }
+    }
+    if !pending_replay.is_empty()
+        && let Some(cache) = &cache
+    {
+        let mut url = container.clone();
+        url.query_pairs_mut()
+            .append_pair("restype", "container")
+            .append_pair("comp", "list")
+            .append_pair("maxresults", "1")
+            .append_pair("prefix", prefixes.first().map(String::as_str).unwrap_or(""));
+        let response = get(client, auth, url, None).await?;
+        let body = read_body(response, Some(MAX_LIST_BYTES))
+            .await?
+            .context("Azure Blob listing exceeds 32 MiB")?;
+        let _ = parse_listing_xml(&body)
+            .map_err(|_| anyhow::anyhow!("Invalid Azure Blob XML listing"))?;
+        for key in std::mem::take(&mut pending_replay) {
+            visitor(key.clone(), cache.read(&key)?)?;
         }
     }
     if downloads_complete {
@@ -703,6 +965,7 @@ mod tests {
         let container = Url::parse(&format!("{}/container", server.uri())).unwrap();
         let mut entries = blob("configs/key ?#%&amp;.ENV", "v1", 3);
         entries += &blob("configs/generated/skipped.env", "v1", 3);
+        entries += &blob("configs/vendor/skipped.env", "v1", 3);
         entries += &blob("configs/wrong.yaml", "v1", 3);
         entries += &blob("configs/large.env", "v1", 101);
         entries += "<Blob><Name>configs/folder.env</Name><Properties><ResourceType>directory</ResourceType></Properties></Blob>";
@@ -739,11 +1002,12 @@ mod tests {
             ..Default::default()
         };
         let mut seen = Vec::new();
-        visit_with_client(
+        visit_with_client_excluding(
             &client(),
             &StorageAuth::Anonymous,
             &container,
             &options(&selection, None),
+            &["vendor/".into()],
             |key, data| {
                 assert_eq!(data, b"key");
                 seen.push(key);
@@ -1269,5 +1533,88 @@ mod tests {
         .unwrap();
         assert_eq!(keys, ["changing.env", "stable.env"]);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn different_credentials_and_anonymous_do_not_share_or_replay_cached_objects() {
+        let server = MockServer::start().await;
+        let container = Url::parse(&format!("{}/container", server.uri())).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let selection = PathSelection::default();
+        let opts = options(&selection, Some(root.path()));
+        let auth_a = StorageAuth::from_values(&container, |name| {
+            (name == "KF_AZURE_STORAGE_TOKEN").then(|| "token-a".into())
+        })
+        .unwrap();
+        let auth_b = StorageAuth::from_values(&container, |name| {
+            (name == "KF_AZURE_STORAGE_TOKEN").then(|| "token-b".into())
+        })
+        .unwrap();
+        assert_ne!(auth_a.cache_auth_scope(), auth_b.cache_auth_scope());
+        assert_ne!(auth_a.cache_auth_scope(), StorageAuth::Anonymous.cache_auth_scope());
+
+        // Principal A completes page 1 and fails on page 2.
+        Mock::given(path("/container"))
+            .and(query_param_is_missing("marker"))
+            .respond_with(listing(&blob("secret.env", "v1", 6), "p2"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/container/secret.env"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("secret"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/container"))
+            .and(query_param("marker", "p2"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(
+            visit_with_client(&client(), &auth_a, &container, &opts, |_, _| Ok(())).await.is_err()
+        );
+        server.verify().await;
+        server.reset().await;
+
+        // 1) Principal A gets 403 on resume -> must not replay cached objects.
+        Mock::given(path("/container"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut replayed = Vec::new();
+        assert!(
+            visit_with_client(&client(), &auth_a, &container, &opts, |k, _| {
+                replayed.push(k);
+                Ok(())
+            })
+            .await
+            .is_err()
+        );
+        assert!(replayed.is_empty());
+        server.verify().await;
+        server.reset().await;
+
+        // 2) Principal B and anonymous get isolated namespaces.
+        Mock::given(path("/container"))
+            .respond_with(listing("", ""))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let mut seen = Vec::new();
+        visit_with_client(&client(), &auth_b, &container, &opts, |k, _| {
+            seen.push(k);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        visit_with_client(&client(), &StorageAuth::Anonymous, &container, &opts, |k, _| {
+            seen.push(k);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(seen.is_empty());
     }
 }

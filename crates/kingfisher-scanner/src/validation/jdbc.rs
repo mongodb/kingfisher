@@ -4,7 +4,7 @@ use tracing::debug;
 use url::Url;
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::postgres;
+use super::{host_scheduler::HostScheduler, postgres};
 
 /// Result of attempting to validate a JDBC connection string.
 pub struct JdbcValidationOutcome {
@@ -24,6 +24,15 @@ pub async fn validate_jdbc(
     lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<JdbcValidationOutcome> {
+    validate_jdbc_with_scheduler(jdbc_conn, lax_tls, allow_internal_ips, None).await
+}
+
+pub(crate) async fn validate_jdbc_with_scheduler(
+    jdbc_conn: &str,
+    lax_tls: bool,
+    allow_internal_ips: bool,
+    host_scheduler: Option<&HostScheduler>,
+) -> Result<JdbcValidationOutcome> {
     let trimmed = jdbc_conn.trim();
     if !trimmed.to_ascii_lowercase().starts_with("jdbc:") {
         return Err(anyhow!("JDBC connection string must start with `jdbc:`"));
@@ -38,7 +47,7 @@ pub async fn validate_jdbc(
 
     match subprotocol_lower.as_str() {
         "postgres" | "postgresql" | "postgis" => {
-            validate_postgres_jdbc(subname, lax_tls, allow_internal_ips)
+            validate_postgres_jdbc(subname, lax_tls, allow_internal_ips, host_scheduler)
                 .await
                 .context("Postgres JDBC validation failed")
         }
@@ -60,9 +69,16 @@ async fn validate_postgres_jdbc(
     subname: &str,
     lax_tls: bool,
     allow_internal_ips: bool,
+    host_scheduler: Option<&HostScheduler>,
 ) -> Result<JdbcValidationOutcome> {
     let normalized = normalize_postgres_url(subname)?;
-    let (ok, meta) = postgres::validate_postgres(&normalized, lax_tls, allow_internal_ips).await?;
+    let (ok, meta) = postgres::validate_postgres_with_scheduler(
+        &normalized,
+        lax_tls,
+        allow_internal_ips,
+        host_scheduler,
+    )
+    .await?;
 
     let mut message = if ok {
         "JDBC Postgres connection is valid.".to_string()

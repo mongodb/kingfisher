@@ -57,7 +57,9 @@ impl GitUrl {
             if ssh {
                 result.extend(segments.map(ssh_cache_component));
             } else {
-                result.extend(segments);
+                for segment in segments {
+                    result.push(safe_http_path_segment(segment).as_ref());
+                }
             }
         }
 
@@ -68,6 +70,28 @@ impl GitUrl {
     pub fn as_str(&self) -> &str {
         self.1.as_ref().map_or_else(|| self.0.as_str(), |scp| scp.original.as_str())
     }
+}
+
+/// Prevent HTTP(S) path segments from turning into Windows drive prefixes or
+/// backslash separators when joined onto a `PathBuf`, while keeping safe
+/// existing HTTP cache mappings untouched.
+fn safe_http_path_segment(segment: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = segment.as_bytes();
+    let is_windows_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let has_separator = segment.contains(['\\', '/']);
+    if !is_windows_drive && !has_separator {
+        return std::borrow::Cow::Borrowed(segment);
+    }
+    let mut escaped = String::with_capacity(segment.len() + 4);
+    for ch in segment.chars() {
+        match ch {
+            ':' => escaped.push_str("%3A"),
+            '\\' => escaped.push_str("%5C"),
+            '/' => escaped.push_str("%2F"),
+            other => escaped.push(other),
+        }
+    }
+    std::borrow::Cow::Owned(escaped)
 }
 
 /// Keep SSH cache components portable and injective without migrating HTTP caches.
@@ -128,7 +152,7 @@ impl std::str::FromStr for GitUrl {
             || parsed.password().is_some()
             || s.contains(['?', '#', '\n', '\r', '\0'])
             || parsed.path.is_empty()
-            || parsed.path.split(|byte| *byte == b'/').any(|part| part == b"..")
+            || parsed.path.split(|byte| matches!(*byte, b'/' | b'\\')).any(|part| part == b"..")
             || matches!(parsed.user_as_argument(), gix::url::ArgumentSafety::Dangerous(_))
             || matches!(parsed.host_as_argument(), gix::url::ArgumentSafety::Dangerous(_))
         {
@@ -371,6 +395,14 @@ mod test {
             url.to_path_buf(),
             Path::new("https/example.com/CON/percent%25/ending./repo.git"),
         );
+    }
+
+    #[test]
+    fn http_drive_prefix_and_scp_backslash_traversal_are_safe() {
+        let drive: GitUrl = "https://example.com/C:/repo.git".parse().unwrap();
+        let path = drive.to_path_buf();
+        assert_eq!(path, Path::new("https/example.com/C%3A/repo.git"));
+        assert!("git@example.com:foo\\..\\..\\bar.git".parse::<GitUrl>().is_err());
     }
 
     #[test]

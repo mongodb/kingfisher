@@ -26,7 +26,7 @@
 Git history with the same Rust engine and rule catalog used by Kingfisher's CLI
 and Python SDK—directly inside your Node.js process.
 
-The prepared **stable SDK release 1.1.3** uses a smaller archive for offline Betterleaks TOML imports.
+The prepared **stable SDK release 1.1.4** uses a smaller archive for offline Betterleaks TOML imports.
 SDK 1.1.0 introduced cryptographic authentication helpers in Liquid and
 Betterleaks expressions. The SDK includes ESM, CommonJS and TypeScript declarations.
 

@@ -1,6 +1,6 @@
 [package]
 name = "kingfisher-python"
-version = "1.7.3"
+version = "1.7.4"
 description = "Native Python bindings for Kingfisher"
 repository.workspace = true
 edition.workspace = true
@@ -23,3 +23,6 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "time", "net", "macro
 
 ignore.workspace = true
 tempfile = "3.27"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -131,6 +131,10 @@ def test_staged_baseline_rejects_a_crafted_tree_cycle(repo):
         path.write_bytes(zlib.compress(raw))
         return identity
 
+    loop_dir = repo / "loop"
+    loop_dir.mkdir()
+    (loop_dir / "file.txt").write_bytes(b"staged under cyclic tree\n")
+    git(repo, "add", "loop/file.txt")
     tree = "1" * 40
     # A corrupt loose object can lie about its object ID; ordinary hashed trees
     # cannot be self-referential. Fixture writes never touch the caller's repo.

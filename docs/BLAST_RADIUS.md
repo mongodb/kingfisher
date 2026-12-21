@@ -117,10 +117,18 @@ flowchart TD
 
 ## What “supported tokens” means
 
+The **Analysis** column in the [built-in rules catalog](../docs-site/docs/rules/builtin-rules.md)
+lists all **157 built-in rules** with blast-radius analysis: **131** define Betterleaks v2
+`analyze` expressions (from upstream Betterleaks, the capability overlay, and 29 bundled
+`kingfisher.*` provider rules) and **57** map through native Kingfisher access-map handlers
+(with 31 rules supporting both, where the native handler takes precedence during mapping).
+
 Standalone provider support does not guarantee automatic mapping during a scan.
 The scan collector in `src/scanner/validation.rs` builds `AccessMapRequest`
-values from eligible findings. Some providers need additional fields, such as
-an account ID or a trusted instance URL.
+values from eligible findings—including native handlers such as `digitalocean`, `terraform`,
+and CircleCI project tokens (`veles.secrets/circleciproject` via `/api/v1.1/projects`), plus
+generic Betterleaks v2 `analyze` programs for verified credentials without a native handler.
+Some providers need additional fields, such as an account ID or a trusted instance URL.
 
 ### Authorization evidence output
 

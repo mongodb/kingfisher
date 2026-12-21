@@ -43,6 +43,11 @@ rules:
             {"X-BB-API-Key": finding.secret});
           r.status == 200 && type(r.json) == "array" &&
             all(r.json, type(#) == "map" && type(#.id) == "string" && type(#.concurrency) == "int")
-            ? {"result": "valid"}
+            ? {"result": "valid", "analysis": {
+                "project_ids": map(r.json, #.id)}}
             : r.status == 401 && r.json?.statusCode == 401 && r.json?.message == "Unauthorized"
               ? {"result": "invalid"} : validate.unknown(r)
+        analyze: >-
+          let a = validation.analysis;
+          {"metadata": {"project_ids": a.project_ids, "project_count": len(a.project_ids)},
+            "capabilities": analysis.capabilities({"read": true})}

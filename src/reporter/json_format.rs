@@ -1,21 +1,17 @@
 use super::*;
 
-/// Comparison metadata lives on JSON snapshots and the final JSONL audit.
-/// Include rules that returned zero hits to distinguish newly enabled rules.
-#[derive(Serialize)]
-struct Snapshot<'a, T> {
-    #[serde(flatten)]
-    report: T,
-    rule_ids: Vec<&'a str>,
-    scan_scope: String,
-    filtered_results: bool,
+fn write_json_value(writer: &mut dyn std::io::Write, value: &serde_json::Value) -> Result<()> {
+    serde_json::to_writer(writer, value)?;
+    Ok(())
 }
 
 fn scan_scope(args: &cli::commands::scan::ScanArgs) -> Result<String> {
     let files = &args.content_filtering_args;
     // Record changes to the effective filters without copying user-provided
     // regexes, exclusions or other potentially sensitive configuration.
-    let settings = serde_json::to_vec(&(
+    // Keep the 2.23 byte representation (including path field order and f32 precision)
+    // so an upgrade alone cannot turn resolved findings into unconfirmed ones.
+    let mut settings = serde_json::to_vec(&(
         (
             &files.path_selection,
             &files.exclude,
@@ -24,7 +20,7 @@ fn scan_scope(args: &cli::commands::scan::ScanArgs) -> Result<String> {
             files.no_extract_archives,
             files.extraction_depth,
             files.no_limits,
-            files.modified_after.map(|t| t.to_rfc3339()),
+            files.modified_after.map(crate::util::format_rfc3339_utc_offset),
         ),
         (
             args.confidence.to_string(),
@@ -49,19 +45,20 @@ fn scan_scope(args: &cli::commands::scan::ScanArgs) -> Result<String> {
             args.input_specifier_args.scan_nested_repos,
         ),
     ))?;
+    if files.exclude_vendor {
+        settings.extend_from_slice(b"\0exclude_vendor");
+    }
     Ok(blake3::hash(&settings).to_hex().to_string())
 }
 
 impl DetailsReporter {
-    fn write_snapshot<T: Serialize>(
+    /// Comparison metadata lives on JSON snapshots and the final JSONL audit.
+    /// Include rules that returned zero hits to distinguish newly enabled rules.
+    fn snapshot_meta(
         &self,
-        writer: impl std::io::Write,
         args: &cli::commands::scan::ScanArgs,
-        report: T,
-    ) -> Result<()> {
+    ) -> Result<(Vec<Arc<kingfisher_rules::rule::Rule>>, String, bool)> {
         let rules = self.datastore.lock().unwrap().get_rules()?;
-        let mut rule_ids: Vec<_> = rules.iter().map(|rule| rule.id()).collect();
-        rule_ids.sort_unstable();
         // Changes to baseline contents, validation availability, or pre-commit
         // file selection can make an unchanged finding disappear even when the
         // flags and repository audit look identical.
@@ -69,18 +66,18 @@ impl DetailsReporter {
             || args.baseline_file.is_some()
             || args.effective_validation_filter() != cli::commands::scan::ValidationFilter::All
             || self.audit_context.as_ref().is_some_and(|ctx| ctx.pre_commit_files);
-        let snapshot =
-            Snapshot { report, rule_ids, scan_scope: scan_scope(args)?, filtered_results };
-        serde_json::to_writer(writer, &snapshot)?;
-        Ok(())
+        Ok((rules, scan_scope(args)?, filtered_results))
     }
 
-    pub fn json_format<W: std::io::Write>(
+    pub(super) fn json_format_dyn(
         &self,
-        mut writer: W,
+        writer: &mut dyn std::io::Write,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
         let envelope = self.build_report_envelope(args)?;
+        let (rules, scan_scope, filtered_results) = self.snapshot_meta(args)?;
+        let mut rule_ids: Vec<_> = rules.iter().map(|rule| rule.id()).collect();
+        rule_ids.sort_unstable();
         // Emit one compact report, including when no findings were found.
         // JSONL has a separate writer for streaming individual records.
         //
@@ -92,10 +89,90 @@ impl DetailsReporter {
         // writers and `Cursor<Vec<u8>>` in tests. Flushing is the caller's
         // responsibility — flushing here would defeat upstream `BufWriter`
         // buffering and turn an otherwise-benign BrokenPipe into a hard error.
+        //
+        // Serialize each finding through `serde_json::Value` one at a time so
+        // report structs share the existing `Value` serializer monomorphization
+        // without materializing a full `Value::Array` of all findings in memory.
         let mut buf = Vec::with_capacity(8 * 1024);
-        self.write_snapshot(&mut buf, args, &envelope)?;
-        buf.push(b'\n');
+        buf.extend_from_slice(br#"{"findings":["#);
+        for (idx, record) in envelope.findings.iter().enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            let val = serde_json::to_value(record)?;
+            write_json_value(&mut buf, &val)?;
+        }
+        buf.push(b']');
+        if let Some(access_map) = envelope.access_map.as_ref() {
+            buf.extend_from_slice(br#","access_map":"#);
+            let val = serde_json::to_value(access_map)?;
+            write_json_value(&mut buf, &val)?;
+        }
+        if let Some(audit) = envelope.audit.as_ref() {
+            buf.extend_from_slice(br#","audit":"#);
+            let val = serde_json::to_value(audit)?;
+            write_json_value(&mut buf, &val)?;
+        }
+        if let Some(metadata) = envelope.metadata.as_ref() {
+            buf.extend_from_slice(br#","metadata":"#);
+            let val = serde_json::to_value(metadata)?;
+            write_json_value(&mut buf, &val)?;
+        }
+        buf.extend_from_slice(br#","rule_ids":"#);
+        let val = serde_json::to_value(&rule_ids)?;
+        write_json_value(&mut buf, &val)?;
+        buf.extend_from_slice(br#","scan_scope":"#);
+        write_json_value(&mut buf, &serde_json::Value::String(scan_scope))?;
+        buf.extend_from_slice(br#","filtered_results":"#);
+        write_json_value(&mut buf, &serde_json::Value::Bool(filtered_results))?;
+        buf.extend_from_slice(b"}\n");
         writer.write_all(&buf)?;
+        Ok(())
+    }
+
+    pub fn json_format<W: std::io::Write>(
+        &self,
+        mut writer: W,
+        args: &cli::commands::scan::ScanArgs,
+    ) -> Result<()> {
+        self.json_format_dyn(&mut writer, args)
+    }
+
+    pub(super) fn jsonl_format_dyn(
+        &self,
+        writer: &mut dyn std::io::Write,
+        args: &cli::commands::scan::ScanArgs,
+    ) -> Result<()> {
+        let envelope = self.build_report_records(args)?;
+        for record in envelope.findings {
+            let val = serde_json::to_value(&record)?;
+            write_json_value(writer, &val)?;
+            writeln!(writer)?;
+        }
+
+        if let Some(access_map) = envelope.access_map {
+            let payload = serde_json::json!({ "access_map": access_map });
+            write_json_value(writer, &payload)?;
+            writeln!(writer)?;
+        }
+
+        if let Some(audit) = envelope.audit {
+            let payload = if audit.completed_at.is_some() {
+                let (rules, scan_scope, filtered_results) = self.snapshot_meta(args)?;
+                let mut rule_ids: Vec<_> = rules.iter().map(|rule| rule.id()).collect();
+                rule_ids.sort_unstable();
+                serde_json::json!({
+                    "audit": audit,
+                    "rule_ids": rule_ids,
+                    "scan_scope": scan_scope,
+                    "filtered_results": filtered_results,
+                })
+            } else {
+                serde_json::json!({ "audit": audit })
+            };
+            write_json_value(writer, &payload)?;
+            writeln!(writer)?;
+        }
         Ok(())
     }
 
@@ -104,32 +181,7 @@ impl DetailsReporter {
         mut writer: W,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
-        let envelope = self.build_report_records(args)?;
-        for record in envelope.findings {
-            serde_json::to_writer(&mut writer, &record)?;
-            writeln!(writer)?;
-        }
-
-        if let Some(access_map) = envelope.access_map {
-            let payload = serde_json::json!({ "access_map": access_map });
-            serde_json::to_writer(&mut writer, &payload)?;
-            writeln!(writer)?;
-        }
-
-        if let Some(audit) = envelope.audit {
-            #[derive(Serialize)]
-            struct AuditRecord {
-                audit: crate::scan_audit::ScanAuditManifest,
-            }
-            let payload = AuditRecord { audit };
-            if payload.audit.completed_at.is_some() {
-                self.write_snapshot(&mut writer, args, &payload)?;
-            } else {
-                serde_json::to_writer(&mut writer, &payload)?;
-            }
-            writeln!(writer)?;
-        }
-        Ok(())
+        self.jsonl_format_dyn(&mut writer, args)
     }
 }
 
@@ -165,6 +217,20 @@ mod tests {
         sync::{Arc, Mutex},
     };
     use url::Url;
+
+    #[test]
+    fn scan_scope_preserves_legacy_snapshots_until_new_filters_are_enabled() -> Result<()> {
+        let mut args = create_default_args();
+        args.min_entropy = Some(3.2);
+        let old = br#"[[{"include_prefixes":[],"exclude_prefixes":[],"include_extensions":[],"exclude_extensions":[]},[],26214400,true,false,2,false,null],["medium",3.2,false,false,false,false,false,false,false,[],[],[],[]],["all",null,"full",false,true]]"#;
+        let legacy = blake3::hash(old).to_hex().to_string();
+        assert_eq!(scan_scope(&args)?, legacy);
+        let mut scopes = std::collections::HashSet::from([legacy]);
+        args.content_filtering_args.exclude_vendor = true;
+        assert!(scopes.insert(scan_scope(&args)?));
+        Ok(())
+    }
+
     fn create_default_args() -> cli::commands::scan::ScanArgs {
         use crate::cli::commands::gitlab::GitLabRepoType; // bring enum into scope
 
@@ -303,6 +369,7 @@ mod tests {
                 no_extract_archives: false,
                 extraction_depth: 2,
                 exclude: Vec::new(), // Exclude patterns
+                exclude_vendor: false,
                 modified_after: None,
                 no_binary: true,
             },
@@ -651,7 +718,8 @@ mod tests {
 
         let mut bson = Cursor::new(Vec::new());
         reporter.bson_format(&mut bson, &args)?;
-        let bson = mongodb::bson::Document::from_reader(Cursor::new(bson.into_inner()))?;
+        let bson =
+            kingfisher_scanner::validation::bson_lite::BsonDoc::from_bytes(&bson.into_inner())?;
         assert!(bson.contains_key("audit"));
 
         let mut toon = Cursor::new(Vec::new());

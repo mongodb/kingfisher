@@ -28,10 +28,6 @@ impl std::fmt::Debug for AnalysisRequest {
     }
 }
 
-pub async fn map_access(request: AnalysisRequest) -> Result<AccessMapResult> {
-    map_access_with_evidence(request, None).await
-}
-
 pub(crate) async fn map_access_with_evidence(
     request: AnalysisRequest,
     evidence: Option<BetterleaksAnalysisEvidence>,
@@ -74,7 +70,7 @@ async fn map_access_inner(
             request.globals.get(name).and_then(|value| serde_json::to_value(value).ok())
         {
             let value = if let Value::String(source) = value {
-                serde_json::from_str(&source).unwrap_or(Value::Null)
+                serde_json::from_slice(source.as_bytes()).unwrap_or(Value::Null)
             } else {
                 value
             };
@@ -82,7 +78,7 @@ async fn map_access_inner(
         }
     }
     credentials.retain(|value| !value.is_empty());
-    credentials.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    crate::util::sort_stable_by(&mut credentials, |a, b| b.len().cmp(&a.len()));
     credentials.dedup();
     let client = build_analysis_client(request.allow_internal_ips)?;
     let (validation, evidence) = match request.validation_result {

@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, anyhow};
 use reqwest::{Client, Url, header};
-use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
@@ -8,45 +7,39 @@ use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations, jfrog,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, jfrog, severity_to_str,
 };
 
 const MAX_REPO_RESOURCES: usize = 100;
 
-#[derive(Deserialize)]
 struct ArtifactoryUser {
     name: Option<String>,
     email: Option<String>,
     admin: Option<bool>,
-    #[expect(dead_code)]
-    #[serde(rename = "profileUpdatable")]
-    profile_updatable: Option<bool>,
-    #[serde(default)]
     groups: Vec<String>,
 }
 
-#[derive(Deserialize)]
 struct ArtifactoryRepo {
     key: Option<String>,
-    #[serde(rename = "type")]
     repo_type: Option<String>,
-    #[serde(rename = "packageType")]
     package_type: Option<String>,
 }
 
 /// Entry point when invoked via the CLI `access-map jfrog-art` subcommand.
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().ok_or_else(|| {
-        anyhow!(
-            "Artifactory access-map requires a credential file with token (and optionally base_url)"
-        )
-    })?;
-    let raw = std::fs::read_to_string(path).with_context(|| {
-        format!("Failed to read Artifactory credential file from {}", path.display())
-    })?;
+pub(super) async fn map_access_with_policy(
+    args: &AccessMapArgs,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let raw = super::read_credential_file(
+        args,
+        "Artifactory credential file",
+        "Artifactory access-map requires a credential file with token (and optionally base_url)",
+    )?;
     let (token, base_url) = parse_artifactory_credentials(&raw)?;
     match base_url {
-        Some(url) => map_access_from_token_and_url(&token, &url).await,
+        Some(url) => {
+            map_access_from_token_and_url_with_policy(&token, &url, allow_internal_ips).await
+        }
         None => map_access_from_token(&token).await,
     }
 }
@@ -104,6 +97,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
 }
 
 /// Maps an Artifactory token with a known base URL to an access profile.
+#[cfg(test)]
 pub async fn map_access_from_token_and_url(token: &str, base_url: &str) -> Result<AccessMapResult> {
     map_access_from_token_and_url_with_policy(token, base_url, false).await
 }
@@ -166,12 +160,7 @@ pub(super) async fn map_access_from_token_and_url_with_policy(
         permissions.read_only.push("repositories:list".to_string());
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = if is_admin {
         Severity::Critical
@@ -260,7 +249,7 @@ pub(super) async fn map_access_from_token_and_url_with_policy(
 }
 
 fn parse_artifactory_credentials(raw: &str) -> Result<(String, Option<String>)> {
-    if let Ok(json) = serde_json::from_str::<Value>(raw) {
+    if let Ok(json) = serde_json::from_slice::<Value>(raw.as_bytes()) {
         let token = json
             .get("token")
             .or_else(|| json.get("access_token"))
@@ -324,7 +313,19 @@ async fn fetch_current_user(
         ));
     }
 
-    resp.json().await.context("Artifactory access-map: invalid security/current JSON")
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("Artifactory access-map: invalid security/current JSON")?;
+    let v =
+        super::parse_json_value(&bytes, "Artifactory access-map: invalid security/current JSON")?;
+    Ok(ArtifactoryUser {
+        name: super::json_string(&v, "name"),
+        email: super::json_string(&v, "email"),
+        admin: super::json_bool(&v, "admin"),
+        groups: super::json_string_vec(&v, "groups"),
+    })
 }
 
 async fn fetch_repositories(
@@ -349,15 +350,20 @@ async fn fetch_repositories(
         ));
     }
 
-    resp.json().await.context("Artifactory access-map: invalid repositories JSON")
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("Artifactory access-map: invalid repositories JSON")?;
+    let v = super::parse_json_value(&bytes, "Artifactory access-map: invalid repositories JSON")?;
+    let arr =
+        v.as_array().ok_or_else(|| anyhow!("Artifactory access-map: invalid repositories JSON"))?;
+    Ok(arr
+        .iter()
+        .map(|r| ArtifactoryRepo {
+            key: super::json_string(r, "key"),
+            repo_type: super::json_string(r, "type"),
+            package_type: super::json_string(r, "packageType"),
+        })
+        .collect())
 }

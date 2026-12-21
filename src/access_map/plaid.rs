@@ -1,25 +1,13 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use reqwest::{Client, StatusCode, header};
-use serde::Deserialize;
 use tracing::warn;
 
 use crate::cli::commands::access_map::AccessMapArgs;
-use crate::validation::GLOBAL_USER_AGENT;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
-
-// ---------------------------------------------------------------------------
-// API response types
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-struct InstitutionsResponse {
-    #[serde(default)]
-    total: i64,
-}
 
 // ---------------------------------------------------------------------------
 // Environment detection
@@ -63,13 +51,15 @@ impl PlaidEnvironment {
 // ---------------------------------------------------------------------------
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().ok_or_else(|| {
-        anyhow!("Plaid access-map requires a credential file with client_id and secret")
-    })?;
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read Plaid credential file from {}", path.display()))?;
-    let json: serde_json::Value = serde_json::from_str(&raw)
-        .context("Plaid credential file must be valid JSON with client_id and secret")?;
+    let raw = super::read_credential_file(
+        args,
+        "Plaid credential file",
+        "Plaid access-map requires a credential file with client_id and secret",
+    )?;
+    let json = super::parse_json_value(
+        raw.as_bytes(),
+        "Plaid credential file must be valid JSON with client_id and secret",
+    )?;
 
     let client_id = json
         .get("client_id")
@@ -84,10 +74,7 @@ pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
 }
 
 pub async fn map_access_from_credentials(client_id: &str, secret: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Plaid HTTP client")?;
+    let client = super::build_http_client("Plaid", None)?;
 
     let mut risk_notes: Vec<String> = Vec::new();
     let mut permissions = PermissionSummary::default();
@@ -150,12 +137,7 @@ pub async fn map_access_from_credentials(client_id: &str, secret: &str) -> Resul
         reason: format!("Plaid {} API access with real financial data implications", env.label()),
     }];
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     Ok(AccessMapResult {
         cloud: "plaid".into(),
@@ -191,25 +173,12 @@ async fn detect_environment(
     client_id: &str,
     secret: &str,
 ) -> Result<(PlaidEnvironment, Option<i64>)> {
-    // Try production first
-    if let Ok(resp) =
-        try_institutions_get(client, client_id, secret, PlaidEnvironment::Production).await
+    for env in
+        [PlaidEnvironment::Production, PlaidEnvironment::Development, PlaidEnvironment::Sandbox]
     {
-        return Ok((PlaidEnvironment::Production, Some(resp.total)));
-    }
-
-    // Try development
-    if let Ok(resp) =
-        try_institutions_get(client, client_id, secret, PlaidEnvironment::Development).await
-    {
-        return Ok((PlaidEnvironment::Development, Some(resp.total)));
-    }
-
-    // Try sandbox
-    if let Ok(resp) =
-        try_institutions_get(client, client_id, secret, PlaidEnvironment::Sandbox).await
-    {
-        return Ok((PlaidEnvironment::Sandbox, Some(resp.total)));
+        if let Ok(total) = try_institutions_get(client, client_id, secret, env).await {
+            return Ok((env, Some(total)));
+        }
     }
 
     Err(anyhow!("Plaid access-map: credentials not valid for production, development, or sandbox"))
@@ -220,7 +189,7 @@ async fn try_institutions_get(
     client_id: &str,
     secret: &str,
     env: PlaidEnvironment,
-) -> Result<InstitutionsResponse> {
+) -> Result<i64> {
     let body = serde_json::json!({
         "client_id": client_id,
         "secret": secret,
@@ -229,28 +198,24 @@ async fn try_institutions_get(
         "country_codes": ["US"],
     });
 
-    let resp = client
+    let req = client
         .post(format!("https://{}/institutions/get", env.host()))
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/json")
-        .json(&body)
-        .send()
-        .await
-        .with_context(|| {
-            format!("Plaid access-map: failed to query institutions/get on {}", env.host())
-        })?;
+        .json(&body);
+    let (status, _, bytes) =
+        super::send_for_bytes(req, "Plaid access-map: failed to query institutions/get").await?;
 
-    if resp.status() != StatusCode::OK {
+    if status != StatusCode::OK {
         return Err(anyhow!(
             "Plaid access-map: institutions/get returned HTTP {} on {}",
-            resp.status(),
+            status,
             env.host()
         ));
     }
 
-    resp.json::<InstitutionsResponse>()
-        .await
-        .context("Plaid access-map: invalid institutions/get JSON")
+    let v = super::parse_json_value(&bytes, "Plaid access-map: invalid institutions/get JSON")?;
+    Ok(super::json_i64(&v, "total").unwrap_or(0))
 }
 
 async fn try_item_get(
@@ -265,28 +230,17 @@ async fn try_item_get(
         "access_token": "",
     });
 
-    let resp = client
+    let req = client
         .post(format!("https://{}/item/get", env.host()))
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/json")
-        .json(&body)
-        .send()
-        .await
-        .context("Plaid access-map: failed to query item/get")?;
+        .json(&body);
+    let (status, _, _) =
+        super::send_for_bytes(req, "Plaid access-map: failed to query item/get").await?;
 
-    if resp.status().is_success() {
+    if status.is_success() {
         Ok(())
     } else {
-        Err(anyhow!("Plaid access-map: item/get returned HTTP {}", resp.status()))
-    }
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
+        Err(anyhow!("Plaid access-map: item/get returned HTTP {}", status))
     }
 }

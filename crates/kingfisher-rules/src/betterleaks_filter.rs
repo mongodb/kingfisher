@@ -1014,6 +1014,219 @@ pub(crate) fn evaluate_filter_with_engine_and_fragment(
     Ok(BetterleaksFilterOutcome { discard, confidence: None })
 }
 
+/// Return whether a Betterleaks filter expression references `attributes` anywhere.
+pub(crate) fn expr_uses_attributes(expression: &BetterleaksExpr) -> bool {
+    let mut stack = vec![expression];
+    while let Some(node) = stack.pop() {
+        match node {
+            BetterleaksExpr::Identifier { value } => {
+                if value == "attributes" {
+                    return true;
+                }
+            }
+            BetterleaksExpr::Unary { node, .. }
+            | BetterleaksExpr::Chain { node }
+            | BetterleaksExpr::Predicate { node } => stack.push(node),
+            BetterleaksExpr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            BetterleaksExpr::Member { node, property, .. } => {
+                stack.push(node);
+                stack.push(property);
+            }
+            BetterleaksExpr::Slice { node, from, to } => {
+                stack.push(node);
+                stack.push(from);
+                stack.push(to);
+            }
+            BetterleaksExpr::Call { callee, arguments } => {
+                stack.push(callee);
+                stack.extend(arguments);
+            }
+            BetterleaksExpr::Builtin { arguments, .. } => stack.extend(arguments),
+            BetterleaksExpr::Conditional { cond, exp1, exp2 } => {
+                stack.push(cond);
+                stack.push(exp1);
+                stack.push(exp2);
+            }
+            BetterleaksExpr::VariableDeclarator { value, expr, .. } => {
+                stack.push(value);
+                stack.push(expr);
+            }
+            BetterleaksExpr::Sequence { nodes }
+            | BetterleaksExpr::Array { nodes }
+            | BetterleaksExpr::Map { pairs: nodes } => stack.extend(nodes),
+            BetterleaksExpr::Pair { key, value } => {
+                stack.push(key);
+                stack.push(value);
+            }
+            BetterleaksExpr::Nil
+            | BetterleaksExpr::Integer { .. }
+            | BetterleaksExpr::Float { .. }
+            | BetterleaksExpr::Bool { .. }
+            | BetterleaksExpr::String { .. }
+            | BetterleaksExpr::Pointer { .. } => {}
+        }
+    }
+    false
+}
+
+/// Conservatively return whether a Betterleaks filter expression may inspect
+/// `finding.fragment_raw` or slice offsets against the raw fragment window.
+pub(crate) fn expr_uses_fragment_raw(expression: &BetterleaksExpr) -> bool {
+    let mut stack = vec![expression];
+    while let Some(node) = stack.pop() {
+        match node {
+            BetterleaksExpr::Member { node, property, .. } => {
+                if matches!(node.as_ref(), BetterleaksExpr::Identifier { value } if value == "finding")
+                {
+                    match property.as_ref() {
+                        BetterleaksExpr::String { value } => {
+                            if matches!(
+                                value.as_str(),
+                                "fragment_raw" | "match_start_idx" | "match_end_idx"
+                            ) {
+                                return true;
+                            }
+                        }
+                        _ => return true,
+                    }
+                } else {
+                    stack.push(node);
+                    stack.push(property);
+                }
+            }
+            BetterleaksExpr::Identifier { value } => {
+                // Any bare `finding` reference (not via static `finding.<field>`) could read
+                // `fragment_raw` dynamically.
+                if value == "finding" {
+                    return true;
+                }
+            }
+            BetterleaksExpr::Unary { node, .. }
+            | BetterleaksExpr::Chain { node }
+            | BetterleaksExpr::Predicate { node } => stack.push(node),
+            BetterleaksExpr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            BetterleaksExpr::Slice { node, from, to } => {
+                stack.push(node);
+                stack.push(from);
+                stack.push(to);
+            }
+            BetterleaksExpr::Call { callee, arguments } => {
+                stack.push(callee);
+                stack.extend(arguments);
+            }
+            BetterleaksExpr::Builtin { arguments, .. } => stack.extend(arguments),
+            BetterleaksExpr::Conditional { cond, exp1, exp2 } => {
+                stack.push(cond);
+                stack.push(exp1);
+                stack.push(exp2);
+            }
+            BetterleaksExpr::VariableDeclarator { value, expr, .. } => {
+                stack.push(value);
+                stack.push(expr);
+            }
+            BetterleaksExpr::Sequence { nodes }
+            | BetterleaksExpr::Array { nodes }
+            | BetterleaksExpr::Map { pairs: nodes } => stack.extend(nodes),
+            BetterleaksExpr::Pair { key, value } => {
+                stack.push(key);
+                stack.push(value);
+            }
+            BetterleaksExpr::Nil
+            | BetterleaksExpr::Integer { .. }
+            | BetterleaksExpr::Float { .. }
+            | BetterleaksExpr::Bool { .. }
+            | BetterleaksExpr::String { .. }
+            | BetterleaksExpr::Pointer { .. } => {}
+        }
+    }
+    false
+}
+
+fn collect_top_level_or_branches<'a>(
+    expression: &'a BetterleaksExpr,
+    out: &mut Vec<&'a BetterleaksExpr>,
+) {
+    if let BetterleaksExpr::Binary { operator, left, right } = expression
+        && matches!(operator.as_str(), "||" | "or")
+    {
+        collect_top_level_or_branches(left, out);
+        collect_top_level_or_branches(right, out);
+        return;
+    }
+    out.push(expression);
+}
+
+/// Evaluate a Betterleaks filter without path/attributes metadata.
+///
+/// Returns `Ok(true)` only when the candidate is provably discarded regardless of
+/// `attributes` (including `attributes.path`):
+/// - Evaluates top-level short-circuit `||` / `or` branches strictly left-to-right.
+/// - Stops immediately and returns `Ok(false)` (retain) on the first branch that
+///   references `attributes`.
+pub(crate) fn evaluate_path_independent_with_engine_and_fragment(
+    expression: &BetterleaksExpr,
+    context: &BetterleaksFilterContext<'_>,
+    filter_engine: &BetterleaksFilterEngine,
+    line_range: Range<usize>,
+    line_cache: Option<&mut BetterleaksFilterLineCache>,
+    fragment: &BetterleaksFilterFragment<'_>,
+) -> Result<bool> {
+    let mut branches = Vec::new();
+    collect_top_level_or_branches(expression, &mut branches);
+    let prefix_len = branches.iter().take_while(|branch| !expr_uses_attributes(branch)).count();
+    if prefix_len == 0 {
+        return Ok(false);
+    }
+
+    let mut finding = BTreeMap::new();
+    finding.insert("secret".into(), Value::string(context.secret));
+    finding.insert("match".into(), Value::string(context.full_match));
+    finding.insert("line".into(), Value::string(context.line));
+    finding.insert("rule_id".into(), Value::string(context.rule_id));
+    finding.insert("description".into(), Value::string(context.description));
+    finding.insert("context".into(), Value::string(context.full_match));
+    finding.insert("fragment_raw".into(), Value::string(context.fragment_raw));
+    finding.insert("match_start_idx".into(), Value::Integer(context.match_start_idx as i64));
+    finding.insert("match_end_idx".into(), Value::Integer(context.match_end_idx as i64));
+    finding
+        .insert("match_line_start_idx".into(), Value::Integer(context.match_line_start_idx as i64));
+    finding.insert("match_line_end_idx".into(), Value::Integer(context.match_line_end_idx as i64));
+    finding.insert(
+        "captures".into(),
+        Value::map(
+            context
+                .captures
+                .iter()
+                .map(|(key, value)| (Cow::Borrowed(key.as_str()), Value::string(value.as_str())))
+                .collect(),
+        ),
+    );
+    let variables = BTreeMap::from([
+        ("finding", Value::map(finding)),
+        ("attributes", Value::map(BTreeMap::new())),
+    ]);
+    let mut evaluator = Evaluator {
+        variables,
+        filter_engine,
+        source_line: context.line,
+        line_range,
+        line_cache,
+        fragment,
+    };
+    for branch in &branches[..prefix_len] {
+        if evaluator.eval(branch)?.truthy() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Evaluate the Betterleaks source prefilter for one path.
 ///
 /// Unlike finding filters, this runs once before any content matching. Betterleaks currently
@@ -1393,6 +1606,12 @@ impl<'a> Evaluator<'a, '_> {
                     bail!("malformedPrivateKey expects one argument");
                 };
                 Ok(Value::Bool(crate::private_key::is_malformed(input.as_string()?)))
+            }
+            "malformedJwt" => {
+                let [input] = arguments.as_slice() else {
+                    bail!("malformedJwt expects one argument");
+                };
+                Ok(Value::Bool(is_malformed_jwt(input.as_string()?)))
             }
             "filter.matchesAny" | "matchesAny" => self.matches_any(arguments),
             "filter.findMatch" | "findMatch" => self.find_match(arguments),
@@ -2014,38 +2233,98 @@ pub fn fails_token_efficiency_value(input: &str) -> bool {
     analyzed.len() as f64 / tokens as f64 >= threshold
 }
 
+const MAX_TOKEN_EFFICIENCY_INPUT_BYTES: usize = 16 * 1024;
+
 fn normalize_efficiency_input<'a>(input: &'a str, normalized: &'a mut String) -> &'a str {
-    if input.len() < 20 && (input.contains('\n') || input.contains('\r')) {
-        *normalized = input.replace(['\n', '\r'], "");
+    let bounded = if input.len() <= MAX_TOKEN_EFFICIENCY_INPUT_BYTES {
+        input
+    } else {
+        &input[..input.floor_char_boundary(MAX_TOKEN_EFFICIENCY_INPUT_BYTES)]
+    };
+    if bounded.len() < 20 && (bounded.contains('\n') || bounded.contains('\r')) {
+        *normalized = bounded.replace(['\n', '\r'], "");
         normalized.as_str()
     } else {
-        input
+        bounded
     }
 }
 
-static EFFICIENCY_WORDS: LazyLock<BTreeMap<usize, rustc_hash::FxHashSet<String>>> =
-    LazyLock::new(|| {
-        use std::io::Read;
-        let mut words = String::new();
-        flate2::read::GzDecoder::new(include_bytes!("../data/betterleaks-words.txt.gz").as_slice())
-            .read_to_string(&mut words)
-            .expect("bundled Betterleaks wordlist is valid gzip/UTF-8");
-        let mut by_length: BTreeMap<usize, rustc_hash::FxHashSet<String>> = BTreeMap::new();
-        for word in words.lines().filter(|word| !word.is_empty()) {
-            by_length.entry(word.len()).or_default().insert(word.to_string());
+fn decode_efficiency_words() -> Vec<String> {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(flate2::read::GzDecoder::new(
+        include_bytes!(concat!(env!("OUT_DIR"), "/betterleaks-words.fc.gz")).as_slice(),
+    ));
+    let mut words = Vec::with_capacity(34_000);
+    let mut entry = Vec::new();
+    let mut prev = Vec::new();
+    loop {
+        entry.clear();
+        let n =
+            reader.read_until(0, &mut entry).expect("bundled Betterleaks wordlist is valid gzip");
+        if n == 0 {
+            break;
         }
-        by_length
-    });
+        if entry.last() == Some(&0) {
+            entry.pop();
+        }
+        if entry.is_empty() {
+            continue;
+        }
+        let lcp = usize::from(entry[0] - 1);
+        prev.truncate(lcp);
+        prev.extend_from_slice(&entry[1..]);
+        let word = String::from_utf8(prev.clone()).expect("bundled Betterleaks wordlist is UTF-8");
+        words.push(word);
+    }
+    words
+}
+
+struct EfficiencyMatchers {
+    min5: aho_corasick::AhoCorasick,
+    len4: aho_corasick::AhoCorasick,
+}
+
+static EFFICIENCY_MATCHERS: LazyLock<EfficiencyMatchers> = LazyLock::new(|| {
+    let words = decode_efficiency_words();
+    let mut len4_words = Vec::new();
+    let mut min5_words = Vec::new();
+    for word in words {
+        if word.len() == 4 {
+            len4_words.push(word);
+        } else if word.len() >= 5 {
+            min5_words.push(word);
+        }
+    }
+    let build = |patterns: &[String]| {
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
+            .build(patterns)
+            .expect("bundled Betterleaks wordlist builds Aho-Corasick automaton")
+    };
+    EfficiencyMatchers { min5: build(&min5_words), len4: build(&len4_words) }
+});
 
 fn contains_dictionary_word(input: &str, minimum: usize) -> bool {
-    let input = input.to_lowercase();
     if input.len() < minimum {
         return false;
     }
-    EFFICIENCY_WORDS.range(minimum..=input.len()).any(|(&length, words)| {
-        (0..=input.len() - length)
-            .any(|start| input.get(start..start + length).is_some_and(|part| words.contains(part)))
-    })
+    let lowered;
+    let haystack = if input.is_ascii() {
+        input
+    } else {
+        lowered = input.to_lowercase();
+        if lowered.len() < minimum {
+            return false;
+        }
+        lowered.as_str()
+    };
+    let matchers = &*EFFICIENCY_MATCHERS;
+    match minimum {
+        0..=4 => matchers.len4.is_match(haystack) || matchers.min5.is_match(haystack),
+        5 => matchers.min5.is_match(haystack),
+        _ => matchers.min5.find_overlapping_iter(haystack).any(|m| m.len() >= minimum),
+    }
 }
 
 fn length<'a>(arguments: Vec<Value<'a>>) -> Result<Value<'a>> {
@@ -2301,7 +2580,7 @@ fn simple_builtin<'a>(name: &str, arguments: Vec<Value<'a>>) -> Result<Value<'a>
             }))
         }
         "toJSON" => Ok(Value::string(serde_json::to_string(&value_to_json(input))?)),
-        "fromJSON" => Ok(value_from_json(serde_json::from_str(text()?)?)),
+        "fromJSON" => Ok(value_from_json(serde_json::from_slice(text()?.as_bytes())?)),
         _ => {
             let Value::Array(values) = input else {
                 bail!("{name} expects an array");
@@ -2379,6 +2658,68 @@ fn simple_builtin<'a>(name: &str, arguments: Vec<Value<'a>>) -> Result<Value<'a>
             }
         }
     }
+}
+
+fn is_malformed_jwt(secret: &str) -> bool {
+    let mut parts = secret.split('.');
+    let (Some(header), Some(payload), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return true;
+    };
+    if header.len() < 8 || payload.len() < 4 || signature.len() < 16 {
+        return true;
+    }
+    let sig_lower = signature.to_ascii_lowercase();
+    const PLACEHOLDER_SIG_PREFIXES: &[&str] = &[
+        "invalid",
+        "dummy",
+        "fake",
+        "test",
+        "example",
+        "placeholder",
+        "redacted",
+        "sample",
+        "mock",
+    ];
+    if sig_lower == "signature"
+        || PLACEHOLDER_SIG_PREFIXES.iter().any(|prefix| {
+            sig_lower.strip_prefix(prefix).is_some_and(|rest| {
+                rest.starts_with("_signature") || rest.starts_with("-signature")
+            })
+        })
+    {
+        return true;
+    }
+    let decode_json_object = |segment: &str| -> Option<serde_json::Map<String, serde_json::Value>> {
+        let stripped = segment.trim_end_matches('=');
+        if stripped.len() % 4 == 1 {
+            return None;
+        }
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(stripped).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        match serde_json::from_str::<serde_json::Value>(text).ok()? {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        }
+    };
+    let Some(header_obj) = decode_json_object(header) else {
+        return true;
+    };
+    let Some(alg) = header_obj.get("alg").and_then(|v| v.as_str()) else {
+        return true;
+    };
+    if alg.is_empty() || alg.eq_ignore_ascii_case("none") {
+        return true;
+    }
+    let Some(payload_obj) = decode_json_object(payload) else {
+        return true;
+    };
+    // Canonical or minimally modified jwt.io documentation sample payloads
+    // (`1516239022` is jwt.io's hardcoded `2018-01-18T01:30:22Z` `iat` claim).
+    payload_obj.get("name").and_then(|v| v.as_str()) == Some("John Doe")
+        && (payload_obj.get("sub").and_then(|v| v.as_str()) == Some("1234567890")
+            || payload_obj.get("iat").and_then(|v| v.as_i64()) == Some(1_516_239_022))
 }
 
 #[cfg(test)]
@@ -2783,6 +3124,85 @@ mod tests {
                 .evaluate_betterleaks_filter_prefix(&expression.clone(), "needle")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_jwt_filters_non_json_and_truncated_tokens_while_keeping_valid_jwts() {
+        let expression = parse("malformedJwt(finding.secret)");
+        let engine = BetterleaksFilterEngine::compile([&expression]).unwrap();
+        let valid_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
+eyJzdWIiOiJhY2N0XzhmM2ExOWQyIiwicm9sZSI6ImFkbWluIiwiaWF0IjoxNzEwMDAwMDAwfQ.\
+SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let canonical_jwt_io_sample = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
+eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.\
+SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let make_jwt = |payload_json: &str, sig: &str| {
+            format!(
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.{}.{sig}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_json)
+            )
+        };
+        let modified_jwt_io_sample = make_jwt(
+            r#"{"sub":"custom-user","name":"John Doe","iat":1516239022}"#,
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        );
+        let redacted_sig_jwt = make_jwt(
+            r#"{"sub":"acct_8f3a19d2","role":"admin","iat":1710000000}"#,
+            "REDACTED_SIGNATURE",
+        );
+        let john_doe_real_iat = make_jwt(
+            r#"{"sub":"acct_8f3a19d2","name":"John Doe","iat":1710000000}"#,
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        );
+        let other_name_same_iat = make_jwt(
+            r#"{"sub":"acct_8f3a19d2","name":"Jane Smith","iat":1516239022}"#,
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        );
+        let valid_compact_jwe_style_empty_sig = "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIn0.";
+        // Valid header JSON, non-JSON payload ("hello world"), and valid header + truncated payload
+        let non_json_payload =
+            "eyJhbGciOiJIUzI1NiJ9.aGVsbG8gd29ybGQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let truncated_payload = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM.abc1234567890";
+        let missing_alg_and_typ = "eyJmb28iOiJiYXIifQ.eyJzdWIiOiIxMjMifQ.sig1234567890";
+        let non_object_json = "WyJhIiwiYiJd.eyJzdWIiOiIxMjMifQ.sig1234567890";
+        let too_few_parts = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ";
+        let invalid_base64 = "eyJhbGciOiJIUzI1NiJ9.!!!not-base64!!!.sig1234567890";
+
+        for kept in [valid_jwt, john_doe_real_iat.as_str(), other_name_same_iat.as_str()] {
+            assert!(
+                !evaluate_filter_with_engine(&expression, &context(kept, "app.js"), &engine)
+                    .unwrap()
+                    .discard,
+                "well-formed non-sample JWT must not be discarded: {kept}"
+            );
+        }
+        for malformed in [
+            canonical_jwt_io_sample,
+            modified_jwt_io_sample.as_str(),
+            redacted_sig_jwt.as_str(),
+            valid_compact_jwe_style_empty_sig,
+            non_json_payload,
+            truncated_payload,
+            missing_alg_and_typ,
+            non_object_json,
+            too_few_parts,
+            invalid_base64,
+        ] {
+            assert!(
+                evaluate_filter_with_engine(&expression, &context(malformed, "app.js"), &engine)
+                    .unwrap()
+                    .discard,
+                "malformed JWT candidate must be discarded: {malformed}"
+            );
+        }
+        assert!(
+            evaluate_filter_with_engine(
+                &parse("malformedJwt()"),
+                &context(valid_jwt, "a"),
+                &engine
+            )
+            .is_err()
         );
     }
 
@@ -3673,6 +4093,34 @@ entropy(finding["secret"]) < 4 || len(payload) % 4 == 1 ||
     }
 
     #[test]
+    fn front_coded_wordlist_matches_upstream_exact_set() {
+        use std::io::Read;
+        let mut raw = String::new();
+        flate2::read::GzDecoder::new(include_bytes!("../data/betterleaks-words.txt.gz").as_slice())
+            .read_to_string(&mut raw)
+            .unwrap();
+        let mut expected: BTreeMap<usize, rustc_hash::FxHashSet<String>> = BTreeMap::new();
+        for word in raw.lines().filter(|w| !w.is_empty()) {
+            expected.entry(word.len()).or_default().insert(word.to_string());
+        }
+        let mut actual: BTreeMap<usize, rustc_hash::FxHashSet<String>> = BTreeMap::new();
+        for word in decode_efficiency_words() {
+            actual.entry(word.len()).or_default().insert(word);
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn token_efficiency_caps_oversized_inputs_cleanly() {
+        let oversized = "é".repeat(MAX_TOKEN_EFFICIENCY_INPUT_BYTES);
+        let mut normalized = String::new();
+        let analyzed = normalize_efficiency_input(&oversized, &mut normalized);
+        assert!(analyzed.len() <= MAX_TOKEN_EFFICIENCY_INPUT_BYTES);
+        assert!(token_efficiency_ratio(&oversized) > 0.0);
+        let _ = fails_token_efficiency_value(&oversized);
+    }
+
+    #[test]
     fn token_efficiency_uses_upstream_wordlist_and_normalization() {
         let secret = "linkedinX9qB2mK7pR4zT8";
         assert!(fails_token_efficiency_value(secret));
@@ -4201,5 +4649,72 @@ entropy(finding["secret"]) < 4 || len(payload) % 4 == 1 ||
         context.line = "prefix secret suffix";
 
         assert!(evaluate_filter(&expression, &context).unwrap().discard);
+    }
+
+    #[test]
+    fn path_independent_filter_evaluates_leading_or_branches_without_attributes() {
+        let expr = parse(
+            r#"finding.secret == "placeholder" || attributes.file_path matches "test" || finding.secret == "after_attr""#,
+        );
+        let engine = BetterleaksFilterEngine::compile([&expr]).unwrap();
+
+        let hit = context("placeholder", "");
+        let hit_frag = BetterleaksFilterFragment::new(hit.fragment_raw);
+        assert!(
+            evaluate_path_independent_with_engine_and_fragment(
+                &expr,
+                &hit,
+                &engine,
+                0..hit.fragment_raw.len(),
+                None,
+                &hit_frag,
+            )
+            .unwrap(),
+            "leading path-independent branch discards without needing attributes"
+        );
+
+        let after_attr = context("after_attr", "");
+        let after_frag = BetterleaksFilterFragment::new(after_attr.fragment_raw);
+        assert!(
+            !evaluate_path_independent_with_engine_and_fragment(
+                &expr,
+                &after_attr,
+                &engine,
+                0..after_attr.fragment_raw.len(),
+                None,
+                &after_frag,
+            )
+            .unwrap(),
+            "stops conservatively at the first attributes-dependent branch"
+        );
+
+        let pure = parse(r#"finding.secret == "placeholder" || finding.secret == "example""#);
+        let pure_engine = BetterleaksFilterEngine::compile([&pure]).unwrap();
+        let real = context("real_secret", "");
+        let real_frag = BetterleaksFilterFragment::new(real.fragment_raw);
+        assert!(
+            !evaluate_path_independent_with_engine_and_fragment(
+                &pure,
+                &real,
+                &pure_engine,
+                0..real.fragment_raw.len(),
+                None,
+                &real_frag,
+            )
+            .unwrap()
+        );
+
+        assert!(expr_uses_fragment_raw(&parse(r#"finding.fragment_raw contains "x""#)));
+        assert!(expr_uses_fragment_raw(&parse(r#"finding.match_start_idx > 0"#)));
+        assert!(expr_uses_fragment_raw(&parse(r#"finding.match_end_idx > 0"#)));
+        assert!(!expr_uses_fragment_raw(&parse(r#"finding.secret == "x" || finding.line == "y""#)));
+    }
+
+    #[test]
+    fn contains_dictionary_word_finds_longer_word_overlapping_shorter_prefix() {
+        // "water" (len 5) precedes/overlaps "watermelon" (len 10); minimum=6 must still match.
+        assert!(contains_dictionary_word("watermelon", 6));
+        assert!(contains_dictionary_word("xxwatermelon99", 8));
+        assert!(!contains_dictionary_word("water", 6));
     }
 }

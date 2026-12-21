@@ -7,7 +7,6 @@ use std::{
 };
 
 use anyhow::Result;
-use chrono::{Local, Utc};
 #[cfg(test)]
 use http::StatusCode;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
@@ -154,8 +153,9 @@ fn format_validation_response(validation_body: &str, redact: bool, full_response
 
     // Betterleaks bodies sort JSON keys, placing potentially large metadata before
     // the result. Keep that result visible in a bounded human-readable preview.
-    let summary_first =
-        serde_json::from_str::<serde_json::Value>(validation_body).ok().and_then(|mut body| {
+    let summary_first = serde_json::from_slice::<serde_json::Value>(validation_body.as_bytes())
+        .ok()
+        .and_then(|mut body| {
             let fields = body.as_object_mut()?;
             let result = fields.remove("result")?;
             if !matches!(
@@ -752,7 +752,7 @@ impl DetailsReporter {
             }
             matches = expanded;
         }
-        matches.sort_by(|a, b| {
+        crate::util::sort_stable_by(&mut matches, |a, b| {
             Self::output_sort_path(a.origin.first())
                 .cmp(&Self::output_sort_path(b.origin.first()))
                 .then_with(|| {
@@ -1355,34 +1355,46 @@ pub trait Reportable {
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()>;
 }
+impl DetailsReporter {
+    fn report_dyn(
+        &self,
+        format: ReportOutputFormat,
+        writer: &mut dyn std::io::Write,
+        args: &cli::commands::scan::ScanArgs,
+    ) -> Result<()> {
+        match format {
+            ReportOutputFormat::Pretty => self.pretty_format_dyn(writer, args),
+            ReportOutputFormat::Json => self.json_format_dyn(writer, args),
+            ReportOutputFormat::Jsonl => self.jsonl_format_dyn(writer, args),
+            ReportOutputFormat::Bson => self.bson_format_dyn(writer, args),
+            ReportOutputFormat::Toon => self.toon_format_dyn(writer, args),
+            ReportOutputFormat::Sarif => self.sarif_format_dyn(writer, args.no_dedup, args),
+            ReportOutputFormat::Html => self.html_format_dyn(writer, args),
+        }
+    }
+}
+
 impl Reportable for DetailsReporter {
     type Format = ReportOutputFormat;
 
     fn report<W: std::io::Write>(
         &self,
         format: Self::Format,
-        writer: W,
+        mut writer: W,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
-        match format {
-            ReportOutputFormat::Pretty => self.pretty_format(writer, args),
-            ReportOutputFormat::Json => self.json_format(writer, args),
-            ReportOutputFormat::Jsonl => self.jsonl_format(writer, args),
-            ReportOutputFormat::Bson => self.bson_format(writer, args),
-            ReportOutputFormat::Toon => self.toon_format(writer, args),
-            ReportOutputFormat::Sarif => self.sarif_format(writer, args.no_dedup, args),
-            ReportOutputFormat::Html => self.html_format(writer, args),
-        }
+        self.report_dyn(format, &mut writer, args)
     }
 }
 
 fn generated_at_for_scan_timezone(scan_timestamp: Option<&str>) -> String {
     if let Some(scan_timestamp) = scan_timestamp
-        && let Ok(scan_dt) = chrono::DateTime::parse_from_rfc3339(scan_timestamp)
+        && let Some((_, offset)) = crate::util::parse_rfc3339_with_offset(scan_timestamp)
     {
-        return Utc::now().with_timezone(scan_dt.offset()).to_rfc3339();
+        let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::fixed(offset));
+        return crate::util::format_zoned_rfc3339(&now);
     }
-    Local::now().to_rfc3339()
+    crate::util::format_zoned_rfc3339(&jiff::ZonedDateTime::now())
 }
 
 fn derive_scan_target(args: &cli::commands::scan::ScanArgs) -> Option<String> {
@@ -1522,7 +1534,7 @@ pub fn access_map_entry_from_result(result: &crate::access_map::AccessMapResult)
             AccessMapResourceGroup { resources, permissions }
         })
         .collect();
-    groups.sort_by(|a, b| a.resources.cmp(&b.resources));
+    crate::util::sort_stable_by(&mut groups, |a, b| a.resources.cmp(&b.resources));
 
     let permissions_by_severity =
         if result.permissions.is_empty() { None } else { Some(result.permissions.clone()) };
@@ -1930,6 +1942,7 @@ mod tests {
                 no_limits: false,
                 max_file_size_mb: 256.0,
                 exclude: Vec::new(),
+                exclude_vendor: false,
                 no_extract_archives: false,
                 extraction_depth: 2,
                 modified_after: None,
@@ -2326,7 +2339,7 @@ mod tests {
     #[test]
     fn report_titles_strip_builtin_rule_namespaces() {
         assert_eq!(display_rule_id("betterleaks.gcp-api-key"), "gcp-api-key");
-        assert_eq!(display_rule_id("veles.secrets/npmjsaccesstoken"), "secrets/npmjsaccesstoken");
+        assert_eq!(display_rule_id("veles.secrets/circleciproject"), "secrets/circleciproject");
         assert_eq!(display_rule_id("custom.gcp-api-key"), "custom.gcp-api-key");
     }
 
@@ -2343,13 +2356,13 @@ mod tests {
         };
         let (mut report_match, _) = sample_report_match("", StatusCode::OK.as_u16(), false);
         let rule = Arc::get_mut(&mut report_match.m.rule).expect("sample rule should be unique");
-        rule.syntax.name = "npm Access Token".to_string();
-        rule.syntax.id = "veles.secrets/npmjsaccesstoken".to_string();
+        rule.syntax.name = "CircleCI Project Token".to_string();
+        rule.syntax.id = "veles.secrets/circleciproject".to_string();
 
         let record = reporter.build_finding_record(&report_match, &sample_scan_args());
 
-        assert_eq!(record.rule.name, "secrets/npmjsaccesstoken");
-        assert_eq!(record.rule.description, "npm Access Token");
+        assert_eq!(record.rule.name, "secrets/circleciproject");
+        assert_eq!(record.rule.description, "CircleCI Project Token");
     }
 
     #[test]

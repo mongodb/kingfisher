@@ -16,6 +16,9 @@ pub struct Symbol<T> {
 pub trait SymbolType: Copy + Eq + std::hash::Hash {
     fn to_range(self) -> Range<usize>;
     fn from_range(range: Range<usize>) -> Self;
+    fn try_from_range(range: Range<usize>) -> Option<Self> {
+        Some(Self::from_range(range))
+    }
 }
 
 impl SymbolType for Symbol<usize> {
@@ -38,10 +41,12 @@ impl SymbolType for Symbol<u32> {
 
     #[inline]
     fn from_range(range: Range<usize>) -> Self {
-        Symbol {
-            i: range.start.try_into().expect("start fits in u32"),
-            j: range.end.try_into().expect("end fits in u32"),
-        }
+        Self::try_from_range(range).expect("range fits in u32")
+    }
+
+    #[inline]
+    fn try_from_range(range: Range<usize>) -> Option<Self> {
+        Some(Symbol { i: u32::try_from(range.start).ok()?, j: u32::try_from(range.end).ok()? })
     }
 }
 
@@ -53,7 +58,7 @@ pub struct BStringTable<S = Symbol<u32>> {
 }
 
 impl<S: SymbolType> BStringTable<S> {
-    /// Default: ~32 KB symbols, ~1 MB bytes.
+    /// Default: ~32 KB symbols, ~1 MB bytes.
     #[inline]
     pub fn new() -> Self {
         Self::with_capacity(32 * 1024, 1024 * 1024)
@@ -67,20 +72,28 @@ impl<S: SymbolType> BStringTable<S> {
         }
     }
 
+    /// Fallibly interns `s`, returning `None` without mutating storage if the
+    /// resulting range would overflow `S`.
+    #[inline]
+    pub fn try_get_or_intern(&mut self, s: BString) -> Option<S> {
+        match self.mapping.entry(s) {
+            Entry::Occupied(e) => Some(*e.get()),
+            Entry::Vacant(e) => {
+                let key = e.key();
+                let start = self.storage.len();
+                let end = start.checked_add(key.len())?;
+                let sym = S::try_from_range(start..end)?;
+                self.storage.extend_from_slice(key.as_slice());
+                Some(*e.insert(sym))
+            }
+        }
+    }
+
     /// Interns `s`, returning an existing or new symbol.
     #[inline]
     #[must_use]
     pub fn get_or_intern(&mut self, s: BString) -> S {
-        match self.mapping.entry(s) {
-            Entry::Occupied(e) => *e.get(),
-            Entry::Vacant(e) => {
-                let key = e.key();
-                let start = self.storage.len();
-                let end = start + key.len();
-                self.storage.extend_from_slice(key.as_slice());
-                *e.insert(S::from_range(start..end))
-            }
-        }
+        self.try_get_or_intern(s).expect("BStringTable storage range overflow")
     }
 
     /// Look up the `BStr` slice for `symbol`.
@@ -110,5 +123,13 @@ mod tests {
         assert_ne!(s1, s2);
         assert_eq!(a, table.resolve(s1));
         assert_eq!(b, table.resolve(s2));
+    }
+
+    #[test]
+    fn symbol_u32_try_from_range_rejects_overflow_without_panicking() {
+        let max = u32::MAX as usize;
+        assert!(Symbol::<u32>::try_from_range(0..max).is_some());
+        assert!(Symbol::<u32>::try_from_range(0..(max + 1)).is_none());
+        assert!(Symbol::<u32>::try_from_range((max + 1)..(max + 2)).is_none());
     }
 }

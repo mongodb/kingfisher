@@ -527,7 +527,7 @@ mod tests {
     // with RFC 6979 A.2.5's public key, never a key supplied by the request.
     fn verify_documented_envelope(body: &str) -> bool {
         let verify = || -> Result<()> {
-            let json: JsonValue = serde_json::from_str(body)?;
+            let json: JsonValue = serde_json::from_slice(body.as_bytes())?;
             let field = |name: &str| -> Result<&str> {
                 json[name].as_str().ok_or_else(|| anyhow::anyhow!("missing envelope field"))
             };

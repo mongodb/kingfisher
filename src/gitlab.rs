@@ -210,7 +210,7 @@ async fn send_gitlab_json<T: serde::de::DeserializeOwned>(
         warn_on_rate_limit("GitLab", response.status(), "calling API");
         anyhow::bail!("GitLab API request to {request_url} failed with HTTP {}", response.status());
     }
-    response.json().await.map_err(Into::into)
+    serde_json::from_slice(&crate::util::read_response_bytes(response).await?).map_err(Into::into)
 }
 
 async fn fetch_paged_projects(
@@ -613,7 +613,8 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
         warn_on_rate_limit("GitLab", project_resp.status(), "fetching project metadata");
         return Ok(Vec::new());
     }
-    let project: GitLabProjectId = project_resp.json().await?;
+    let project: GitLabProjectId =
+        serde_json::from_slice(&crate::util::read_response_bytes(project_resp).await?)?;
     let project_id = project.id;
 
     let mut contributors = Vec::new();
@@ -632,7 +633,8 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
             warn_on_rate_limit("GitLab", resp.status(), "listing contributors");
             break;
         }
-        let page_contributors: Vec<GitLabContributor> = resp.json().await?;
+        let page_contributors: Vec<GitLabContributor> =
+            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
         if page_contributors.is_empty() {
             break;
         }
@@ -655,7 +657,8 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
             warn_on_rate_limit("GitLab", resp.status(), "searching for contributor users");
             continue;
         }
-        let users_resp: Vec<GitLabUser> = resp.json().await?;
+        let users_resp: Vec<GitLabUser> =
+            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
         let matching = users_resp.into_iter().find(|user| {
             contributor
                 .email
@@ -719,7 +722,8 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
                 warn_on_rate_limit("GitLab", resp.status(), "listing user projects");
                 break;
             }
-            let projects: Vec<SimpleProject> = resp.json().await?;
+            let projects: Vec<SimpleProject> =
+                serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
             if projects.is_empty() {
                 break;
             }
@@ -866,48 +870,123 @@ pub fn wiki_url(repo_url: &GitUrl) -> Option<GitUrl> {
 
 pub async fn fetch_repo_items(
     repo_url: &GitUrl,
+    api_url: &Url,
     ignore_certs: bool,
     output_root: &Path,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
 ) -> Result<Vec<PathBuf>> {
-    let (host, path) = parse_repo(repo_url).context("invalid GitLab repo URL")?;
+    // Only fetch GitLab artifacts for repositories belonging to the explicitly
+    // configured GitLab instance so KF_GITLAB_TOKEN is never sent to an
+    // arbitrary scanned repository host.
+    let Some(path) = git_host::repository_path(repo_url, api_url, "gitlab.com", "/api/v4") else {
+        return Ok(Vec::new());
+    };
+    let segments = path
+        .split('/')
+        .map(|part| percent_encoding::percent_decode_str(part).decode_utf8())
+        .collect::<std::result::Result<Vec<_>, _>>();
+    let Ok(segments) = segments else { return Ok(Vec::new()) };
+    if segments.len() < 2
+        || segments.iter().any(|part| {
+            part.is_empty()
+                || matches!(part.as_ref(), "." | ".." | "-")
+                || part.contains(['/', '\\'])
+        })
+    {
+        return Ok(Vec::new());
+    }
+    let path = segments.join("/");
     let encoded = form_urlencoded::byte_serialize(path.as_bytes()).collect::<String>();
-    let client = create_gitlab_http_client(ignore_certs)?;
+    let api_base = normalize_api_base(api_url);
+    let api_prefix =
+        if api_url.path().trim_end_matches('/').ends_with("/api/v4") { "" } else { "api/v4/" };
+    let web_base = {
+        let mut base = api_base.clone();
+        let trimmed = base.path().trim_end_matches('/');
+        let root_path = trimmed.strip_suffix("/api/v4").unwrap_or(trimmed);
+        base.set_path(&format!("{}/", root_path.trim_end_matches('/')));
+        base
+    };
+    let client = reqwest::Client::builder()
+        .resource_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(ignore_certs)
+        .user_agent(GLOBAL_USER_AGENT.as_str())
+        .build()
+        .context("Failed to build GitLab artifact HTTP client")?;
+    let token = gitlab_private_token();
 
     let mut dirs = Vec::new();
+
+    let mut written_bytes = 0usize;
+    let mut written_items = 0usize;
+    let mut budget_exhausted = false;
 
     // Issues
     let issues_dir = output_root.join("gitlab_issues").join(path.replace('/', "_"));
     fs::create_dir_all(&issues_dir)?;
-    let mut page = 1;
-    loop {
-        let url = format!(
-            "https://{host}/api/v4/projects/{encoded}/issues?scope=all&state=all&per_page=100&page={page}"
-        );
-        let mut req = client.get(&url);
-        if let Ok(token) = env::var("KF_GITLAB_TOKEN")
-            && !token.is_empty()
-        {
+    let mut page = 1usize;
+    let mut seen_issues: HashSet<u64> = HashSet::new();
+    while page <= crate::util::ARTIFACT_MAX_PAGES && !budget_exhausted {
+        let url = gitlab_api_url(
+            &api_base,
+            &format!(
+                "{api_prefix}projects/{encoded}/issues?scope=all&state=all&per_page=100&page={page}"
+            ),
+        )?;
+        let mut req = client.get(url);
+        if let Some(ref token) = token {
             req = req.header("PRIVATE-TOKEN", token);
         }
         let resp = req.send().await?;
         if !resp.status().is_success() {
             break;
         }
-        let issues: Vec<Value> = resp.json().await?;
+        let body = crate::util::read_response_bytes_limited(
+            resp,
+            crate::util::ARTIFACT_RESPONSE_MAX_BYTES,
+        )
+        .await?;
+        let issues: Vec<Value> = serde_json::from_slice(&body)?;
         if issues.is_empty() {
             break;
         }
+        let mut new_in_page = 0usize;
         for issue in issues {
             let number = issue.get("iid").and_then(|v| v.as_u64()).unwrap_or(0);
+            if !seen_issues.insert(number) {
+                continue;
+            }
+            new_in_page += 1;
             let title = issue.get("title").and_then(|v| v.as_str()).unwrap_or("");
             let body = issue.get("description").and_then(|v| v.as_str()).unwrap_or("");
             let content = format!("# {title}\n\n{body}");
+            if written_items >= crate::util::ARTIFACT_MAX_ITEMS
+                || written_bytes.saturating_add(content.len())
+                    > crate::util::ARTIFACT_TOTAL_MAX_BYTES
+            {
+                warn!(
+                    "Stopping GitLab artifact export after {written_items} items / {written_bytes} bytes (budget reached)"
+                );
+                budget_exhausted = true;
+                break;
+            }
+            written_items += 1;
+            written_bytes += content.len();
             let file_path = issues_dir.join(format!("issue_{number}.md"));
             fs::write(&file_path, content)?;
-            let url = format!("https://{host}/{path}/-/issues/{number}");
+            let url = web_base
+                .join(&format!("{path}/-/issues/{number}"))
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| {
+                    format!("{}/{path}/-/issues/{number}", web_base.as_str().trim_end_matches('/'))
+                });
             let mut ds = datastore.lock().unwrap();
             ds.register_repo_link(file_path, url);
+        }
+        if new_in_page == 0 {
+            warn!("GitLab issues pagination repeated a previous page at page {page}; stopping");
+            break;
         }
         page += 1;
     }
@@ -919,39 +998,89 @@ pub async fn fetch_repo_items(
     let snippets_dir = output_root.join("gitlab_snippets").join(path.replace('/', "_"));
     fs::create_dir_all(&snippets_dir)?;
     page = 1;
-    loop {
-        let url =
-            format!("https://{host}/api/v4/projects/{encoded}/snippets?per_page=100&page={page}");
-        let mut req = client.get(&url);
-        if let Ok(token) = env::var("KF_GITLAB_TOKEN")
-            && !token.is_empty()
-        {
+    let mut seen_snippets: HashSet<u64> = HashSet::new();
+    while page <= crate::util::ARTIFACT_MAX_PAGES && !budget_exhausted {
+        let url = gitlab_api_url(
+            &api_base,
+            &format!("{api_prefix}projects/{encoded}/snippets?per_page=100&page={page}"),
+        )?;
+        let mut req = client.get(url);
+        if let Some(ref token) = token {
             req = req.header("PRIVATE-TOKEN", token);
         }
         let resp = req.send().await?;
         if !resp.status().is_success() {
             break;
         }
-        let snippets: Vec<Value> = resp.json().await?;
+        let body = crate::util::read_response_bytes_limited(
+            resp,
+            crate::util::ARTIFACT_RESPONSE_MAX_BYTES,
+        )
+        .await?;
+        let snippets: Vec<Value> = serde_json::from_slice(&body)?;
         if snippets.is_empty() {
             break;
         }
+        let mut new_in_page = 0usize;
         for snip in snippets {
+            if budget_exhausted {
+                break;
+            }
             if let Some(id) = snip.get("id").and_then(|v| v.as_u64()) {
-                let raw_url = format!("https://{host}/api/v4/projects/{encoded}/snippets/{id}/raw");
-                let mut req_s = client.get(&raw_url);
-                if let Ok(token) = env::var("KF_GITLAB_TOKEN")
-                    && !token.is_empty()
-                {
+                if !seen_snippets.insert(id) {
+                    continue;
+                }
+                new_in_page += 1;
+                let remaining = crate::util::ARTIFACT_TOTAL_MAX_BYTES.saturating_sub(written_bytes);
+                if written_items >= crate::util::ARTIFACT_MAX_ITEMS || remaining == 0 {
+                    warn!(
+                        "Stopping GitLab artifact export after {written_items} items / {written_bytes} bytes (budget reached)"
+                    );
+                    budget_exhausted = true;
+                    break;
+                }
+                let raw_url = gitlab_api_url(
+                    &api_base,
+                    &format!("{api_prefix}projects/{encoded}/snippets/{id}/raw"),
+                )?;
+                let mut req_s = client.get(raw_url);
+                if let Some(ref token) = token {
                     req_s = req_s.header("PRIVATE-TOKEN", token);
                 }
-                let raw = req_s.send().await?.text().await?;
+                let raw_resp = req_s.send().await?;
+                if !raw_resp.status().is_success() {
+                    continue;
+                }
+                let cap = crate::util::ARTIFACT_RESPONSE_MAX_BYTES.min(remaining);
+                let raw = match crate::util::read_response_bytes_limited(raw_resp, cap).await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        warn!(
+                            "Skipping GitLab snippet {id} because response exceeded size limit ({err})"
+                        );
+                        continue;
+                    }
+                };
+                written_items += 1;
+                written_bytes += raw.len();
                 let file_path = snippets_dir.join(format!("snippet_{id}"));
                 fs::write(&file_path, raw)?;
-                let url = format!("https://{host}/{path}/-/snippets/{id}");
+                let url = web_base
+                    .join(&format!("{path}/-/snippets/{id}"))
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| {
+                        format!(
+                            "{}/{path}/-/snippets/{id}",
+                            web_base.as_str().trim_end_matches('/')
+                        )
+                    });
                 let mut ds = datastore.lock().unwrap();
                 ds.register_repo_link(file_path, url);
             }
+        }
+        if new_in_page == 0 {
+            warn!("GitLab snippets pagination repeated a previous page at page {page}; stopping");
+            break;
         }
         page += 1;
     }
@@ -1047,5 +1176,25 @@ mod tests {
             parse_repo(&repo),
             Some(("gitlab.example.com:8443".to_string(), "group/project".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_repo_items_refuses_mismatched_lookalike_host() {
+        let attacker = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&attacker)
+            .await;
+
+        let repo_url = GitUrl::from_str(&format!("{}/group/project.git", attacker.uri())).unwrap();
+        let api_url = Url::parse("https://gitlab.com/").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Arc::new(Mutex::new(crate::findings_store::FindingsStore::new(
+            dir.path().to_path_buf(),
+        )));
+
+        let dirs = fetch_repo_items(&repo_url, &api_url, false, dir.path(), &ds).await.unwrap();
+        assert!(dirs.is_empty());
+        assert!(attacker.received_requests().await.unwrap().is_empty());
     }
 }

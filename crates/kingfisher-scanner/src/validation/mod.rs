@@ -9,7 +9,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! kingfisher-scanner = { version = "2.0.0", features = ["validation"] }
+//! kingfisher-scanner = { version = "6.0.0", features = ["validation"] }
 //! ```
 //!
 //! Prefer `Validator` for automatic rule dispatch, credential association,
@@ -32,6 +32,7 @@
 pub mod limits;
 
 pub(crate) mod candidates;
+pub(crate) mod host_scheduler;
 mod utils;
 mod validation_body;
 
@@ -50,6 +51,9 @@ pub use revoker::Revoker;
 pub mod aws;
 
 pub mod azure;
+
+#[doc(hidden)]
+pub mod bson_lite;
 
 pub mod coinbase;
 

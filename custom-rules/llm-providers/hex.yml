@@ -29,6 +29,11 @@ rules:
         expression: >-
           let r = http.get("https://app.hex.tech/api/v1/projects?limit=1", {"Authorization": "Bearer " + finding.secret});
           r.status == 200 && type(r.json?.values) == "array" && type(r.json?.pagination) == "map"
-            ? {"result": "valid"}
+            ? {"result": "valid", "analysis": {
+                "token_scope": finding.secret startsWith "hxtw_" ? "workspace" : "personal"}}
             : r.status == 401 && trim(r.body) == "Unauthorized"
               ? {"result": "invalid"} : validate.unknown(r)
+        analyze: >-
+          let a = validation.analysis;
+          {"metadata": {"token_scope": a.token_scope},
+            "capabilities": analysis.capabilities({"read": true})}

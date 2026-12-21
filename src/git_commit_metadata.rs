@@ -3,27 +3,81 @@
 //! This module re-exports from [`kingfisher_core::git_commit_metadata`] and
 //! owns the process-wide pool for Git identity strings gathered during scans.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use dashmap::DashSet;
 
 pub use kingfisher_core::git_commit_metadata::CommitMetadata;
 
-/// Interns a Git committer name or email address for the lifetime of the process.
+const MAX_INTERNED_IDENTITIES: usize = 65_536;
+const MAX_INTERNED_IDENTITY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INTERNED_IDENTITY_LEN: usize = 1024;
+
+struct IdentityPool {
+    identities: DashSet<Arc<str>>,
+    bytes: AtomicUsize,
+    max_entries: usize,
+    max_bytes: usize,
+    max_len: usize,
+}
+
+impl IdentityPool {
+    fn new(capacity: usize, max_entries: usize, max_bytes: usize, max_len: usize) -> Self {
+        Self {
+            identities: DashSet::with_capacity(capacity),
+            bytes: AtomicUsize::new(0),
+            max_entries,
+            max_bytes,
+            max_len,
+        }
+    }
+
+    fn intern(&self, value: &str) -> Arc<str> {
+        if let Some(existing) = self.identities.get(value) {
+            return Arc::clone(existing.key());
+        }
+
+        if value.len() > self.max_len || self.identities.len() >= self.max_entries {
+            return Arc::from(value);
+        }
+
+        let len = value.len();
+        if self
+            .bytes
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                cur.checked_add(len).filter(|&next| next <= self.max_bytes)
+            })
+            .is_err()
+        {
+            return Arc::from(value);
+        }
+
+        let interned: Arc<str> = Arc::from(value);
+        if self.identities.insert(Arc::clone(&interned)) {
+            return interned;
+        }
+
+        // Another thread inserted the same identity between lookup and insert.
+        self.bytes.fetch_sub(len, Ordering::Release);
+        self.identities.get(value).map(|existing| Arc::clone(existing.key())).unwrap_or(interned)
+    }
+}
+
+/// Interns a Git committer name or email address for the lifetime of the process,
+/// falling back to an un-interned `Arc<str>` once the process-wide pool budget is reached.
 pub(crate) fn intern_git_identity(value: &str) -> Arc<str> {
-    static IDENTITIES: LazyLock<DashSet<Arc<str>>> = LazyLock::new(|| DashSet::with_capacity(512));
-
-    if let Some(existing) = IDENTITIES.get(value) {
-        return Arc::clone(existing.key());
-    }
-
-    let interned: Arc<str> = value.into();
-    if IDENTITIES.insert(Arc::clone(&interned)) {
-        return interned;
-    }
-
-    // Another enumerator inserted the same identity between the lookup and insert.
-    Arc::clone(IDENTITIES.get(value).expect("inserted Git identity must exist").key())
+    static POOL: LazyLock<IdentityPool> = LazyLock::new(|| {
+        IdentityPool::new(
+            512,
+            MAX_INTERNED_IDENTITIES,
+            MAX_INTERNED_IDENTITY_BYTES,
+            MAX_INTERNED_IDENTITY_LEN,
+        )
+    });
+    POOL.intern(value)
 }
 
 #[cfg(test)]
@@ -36,5 +90,43 @@ mod tests {
         let second = intern_git_identity("committer@example.com");
 
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn identity_pool_enforces_entry_byte_and_length_bounds() {
+        let pool = IdentityPool::new(4, 2, 16, 8);
+
+        let a1 = pool.intern("alice");
+        let a2 = pool.intern("alice");
+        assert!(Arc::ptr_eq(&a1, &a2));
+
+        // Over max_len bypasses the pool without retaining.
+        let long1 = pool.intern("0123456789");
+        let long2 = pool.intern("0123456789");
+        assert!(!Arc::ptr_eq(&long1, &long2));
+        assert_eq!(pool.identities.len(), 1);
+
+        // Second entry fits (5 + 5 <= 16, entries 2 <= 2).
+        let b1 = pool.intern("bob42");
+        let b2 = pool.intern("bob42");
+        assert!(Arc::ptr_eq(&b1, &b2));
+        assert_eq!(pool.identities.len(), 2);
+
+        // Third distinct entry hits max_entries and falls back without growing the pool.
+        let c1 = pool.intern("carol");
+        let c2 = pool.intern("carol");
+        assert!(!Arc::ptr_eq(&c1, &c2));
+        assert_eq!(pool.identities.len(), 2);
+        assert_eq!(pool.bytes.load(Ordering::Relaxed), 10);
+
+        // Byte cap stops retaining even when entry cap still allows more entries.
+        let byte_pool = IdentityPool::new(4, 16, 8, 8);
+        let x1 = byte_pool.intern("12345");
+        let x2 = byte_pool.intern("12345");
+        assert!(Arc::ptr_eq(&x1, &x2));
+        let y1 = byte_pool.intern("67890");
+        let y2 = byte_pool.intern("67890");
+        assert!(!Arc::ptr_eq(&y1, &y2));
+        assert_eq!(byte_pool.identities.len(), 1);
     }
 }

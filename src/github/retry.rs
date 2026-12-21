@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use kingfisher_scanner::validation::limits::{ResourceTimeout, timeout};
 use reqwest::{ResponseBuilderExt, StatusCode, header::HeaderMap};
 use tracing::warn;
@@ -107,7 +107,7 @@ where
         }
 
         let Some(delay) =
-            retry_delay(response.status(), response.headers(), &body, retries, Utc::now())
+            retry_delay(response.status(), response.headers(), &body, retries, Timestamp::now())
         else {
             return Ok(response);
         };
@@ -192,7 +192,7 @@ where
         }
 
         let Some(delay) =
-            retry_delay(response.status(), response.headers(), &body, retries, Utc::now())
+            retry_delay(response.status(), response.headers(), &body, retries, Timestamp::now())
         else {
             return Ok(response);
         };
@@ -276,13 +276,13 @@ fn rate_limit_message(body: &[u8]) -> bool {
     message.contains("rate limit") || message.contains("abuse detection")
 }
 
-fn retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Duration> {
+fn retry_after(headers: &HeaderMap, now: Timestamp) -> Option<Duration> {
     let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
     }
-    let date = DateTime::parse_from_rfc2822(value).ok()?;
-    Some(date.signed_duration_since(now).to_std().unwrap_or_default())
+    let date = jiff::fmt::rfc2822::DateTimeParser::new().parse_timestamp(value).ok()?;
+    Some(Duration::try_from(date.duration_since(now)).unwrap_or_default())
 }
 
 pub(crate) fn retry_delay(
@@ -290,7 +290,7 @@ pub(crate) fn retry_delay(
     headers: &HeaderMap,
     body: &[u8],
     retries: u32,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<Duration> {
     let rate_limited = status == StatusCode::TOO_MANY_REQUESTS
         || (status == StatusCode::FORBIDDEN
@@ -304,7 +304,7 @@ pub(crate) fn retry_delay(
             // Wait past the reset second, including when the local clock is
             // fractionally ahead of the advertised timestamp.
             Duration::from_secs(
-                reset.saturating_sub(now.timestamp().max(0) as u64).saturating_add(1),
+                reset.saturating_sub(now.as_second().max(0) as u64).saturating_add(1),
             )
         })
     } else {
@@ -327,8 +327,8 @@ mod tests {
     use serde_json::json;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
-    fn now() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    fn now() -> Timestamp {
+        Timestamp::from_second(1_700_000_000).unwrap()
     }
 
     fn headers(values: &[(&str, &str)]) -> HeaderMap {
@@ -622,7 +622,7 @@ mod tests {
     #[tokio::test]
     async fn configured_budget_waits_for_primary_quota_reset_and_resumes_same_page() {
         let server = MockServer::start().await;
-        let reset = Utc::now().timestamp() + 3600;
+        let reset = Timestamp::now().as_second() + 3600;
         Mock::given(method("GET"))
             .respond_with(
                 ResponseTemplate::new(403)

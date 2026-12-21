@@ -56,12 +56,21 @@ impl InlineIgnoreConfig {
         cache: &std::sync::OnceLock<InlineIgnoreIndex>,
     ) -> bool {
         if let Some(index) = cache.get() {
-            return index.should_ignore(span);
+            return if index.capped {
+                self.should_ignore_with_budget(bytes, span, 65_536).unwrap_or(false)
+            } else {
+                index.should_ignore(span)
+            };
         }
         if let Some(ignore) = self.should_ignore_with_budget(bytes, span, 4096) {
             return ignore;
         }
-        cache.get_or_init(|| InlineIgnoreIndex::new(self, bytes)).should_ignore(span)
+        let index = cache.get_or_init(|| InlineIgnoreIndex::new(self, bytes));
+        if index.capped {
+            self.should_ignore_with_budget(bytes, span, 65_536).unwrap_or(false)
+        } else {
+            index.should_ignore(span)
+        }
     }
 
     fn should_ignore_with_budget(
@@ -162,11 +171,16 @@ impl InlineIgnoreConfig {
     }
 }
 
+/// Maximum number of physical lines materialized in [`InlineIgnoreIndex`]
+/// (~4 MiB ceiling) before falling back to bounded per-span probing.
+const MAX_INLINE_IGNORE_INDEX_LINES: usize = 250_000;
+
 /// Per-input summaries of the existing backward/forward directive searches.
 #[derive(Default, Clone)]
 pub struct InlineIgnoreIndex {
     lines: Vec<IgnoreLine>,
     byte_len: usize,
+    capped: bool,
 }
 
 #[derive(Clone)]
@@ -187,6 +201,9 @@ impl InlineIgnoreIndex {
         let mut start = 0;
         let mut before = false;
         for end in memchr::memchr_iter(b'\n', bytes).chain(std::iter::once(bytes.len())) {
+            if lines.len() >= MAX_INLINE_IGNORE_INDEX_LINES {
+                return Self { lines: Vec::new(), byte_len: bytes.len(), capped: true };
+            }
             let line = &bytes[start..end];
             let directive = line_has_directive(line, &config.tokens);
             let can_skip = should_skip_for_directive_search(line);
@@ -201,7 +218,7 @@ impl InlineIgnoreIndex {
             line.after = after;
             after = line.directive || (line.can_skip && after);
         }
-        Self { lines, byte_len: bytes.len() }
+        Self { lines, byte_len: bytes.len(), capped: false }
     }
 
     pub fn should_ignore(&self, span: &OffsetSpan) -> bool {
@@ -427,6 +444,19 @@ mod tests {
             &cache
         ));
         assert!(cache.get().is_some());
+    }
+
+    #[test]
+    fn oversized_line_count_caps_index_memory_and_falls_back_safely() {
+        let config = InlineIgnoreConfig::new(&[]);
+        let mut bytes = b"secret-value".to_vec();
+        bytes.extend(std::iter::repeat_n(b'\n', super::MAX_INLINE_IGNORE_INDEX_LINES + 500));
+        let cache = std::sync::OnceLock::new();
+        let span = OffsetSpan { start: 0, end: 12 };
+        assert!(!config.should_ignore_cached(&bytes, &span, &cache));
+        let index = cache.get().expect("capped sentinel should be cached");
+        assert!(index.capped);
+        assert!(index.lines.is_empty());
     }
 
     #[test]

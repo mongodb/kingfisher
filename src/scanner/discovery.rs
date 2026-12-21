@@ -13,9 +13,9 @@ use super::{
     NoScanInputsError, clone_or_update_git_repos_streaming, enumerate_azure_repos,
     enumerate_bitbucket_repos, enumerate_github_repos, enumerate_huggingface_repos,
     repos::{
-        enumerate_gitea_repos, enumerate_gitlab_repos, fetch_confluence_pages,
-        fetch_git_host_artifacts, fetch_jira_issues, fetch_postman_resources, fetch_slack_messages,
-        fetch_teams_messages,
+        effective_clone_destination, enumerate_gitea_repos, enumerate_gitlab_repos,
+        fetch_confluence_pages, fetch_git_host_artifacts, fetch_jira_issues,
+        fetch_postman_resources, fetch_slack_messages, fetch_teams_messages,
     },
     save_docker_archives, save_docker_images,
 };
@@ -112,18 +112,18 @@ async fn enumerate_all_repos(
     for target in github_event_targets {
         emit(target.repo_url.clone())?;
     }
-    enumerate_github_repos(args, global_args, datastore, &mut emit).await?;
-    enumerate_gitlab_repos(args, global_args, datastore, &mut emit).await?;
-    for url in enumerate_gitea_repos(args, global_args, datastore).await? {
+    Box::pin(enumerate_github_repos(args, global_args, datastore, &mut emit)).await?;
+    Box::pin(enumerate_gitlab_repos(args, global_args, datastore, &mut emit)).await?;
+    for url in Box::pin(enumerate_gitea_repos(args, global_args, datastore)).await? {
         emit(url)?;
     }
-    for url in enumerate_huggingface_repos(args, global_args, datastore).await? {
+    for url in Box::pin(enumerate_huggingface_repos(args, global_args, datastore)).await? {
         emit(url)?;
     }
-    for url in enumerate_bitbucket_repos(args, global_args, datastore).await? {
+    for url in Box::pin(enumerate_bitbucket_repos(args, global_args, datastore)).await? {
         emit(url)?;
     }
-    for url in enumerate_azure_repos(args, global_args, datastore).await? {
+    for url in Box::pin(enumerate_azure_repos(args, global_args, datastore)).await? {
         emit(url)?;
     }
     Ok(repo_urls)
@@ -131,12 +131,14 @@ async fn enumerate_all_repos(
 
 pub(super) fn github_event_targets_by_root(
     targets: &[github::GitHubEventScanTarget],
+    args: &scan::ScanArgs,
     datastore: &Arc<Mutex<FindingsStore>>,
 ) -> HashMap<PathBuf, Vec<github::GitHubEventScanTarget>> {
     let ds = datastore.lock().unwrap();
     let mut by_root: HashMap<PathBuf, Vec<github::GitHubEventScanTarget>> = HashMap::new();
     for target in targets {
-        by_root.entry(ds.clone_destination(&target.repo_url)).or_default().push(target.clone());
+        let root = effective_clone_destination(&ds, &args.input_specifier_args, &target.repo_url);
+        by_root.entry(root).or_default().push(target.clone());
     }
     for targets in by_root.values_mut() {
         targets.sort();
@@ -348,9 +350,10 @@ async fn fetch_all_artifacts(
     };
 
     if args.input_specifier_args.repo_artifacts {
-        fetch_git_host_artifacts(
+        Box::pin(fetch_git_host_artifacts(
             repo_urls,
             &args.input_specifier_args.github_api_url,
+            &args.input_specifier_args.gitlab_api_url,
             &args.input_specifier_args.bitbucket_api_url,
             &bitbucket_auth,
             bitbucket_host.clone(),
@@ -358,35 +361,35 @@ async fn fetch_all_artifacts(
             datastore,
             args.num_jobs,
             out_tx.clone(),
-        )
+        ))
         .await?;
     }
 
-    for d in fetch_jira_issues(args, global_args, datastore).await? {
+    for d in Box::pin(fetch_jira_issues(args, global_args, datastore)).await? {
         if !push(d, &out_tx) {
             return Ok(());
         }
     }
 
-    for d in fetch_confluence_pages(args, global_args, datastore).await? {
+    for d in Box::pin(fetch_confluence_pages(args, global_args, datastore)).await? {
         if !push(d, &out_tx) {
             return Ok(());
         }
     }
 
-    for d in fetch_slack_messages(args, global_args, datastore).await? {
+    for d in Box::pin(fetch_slack_messages(args, global_args, datastore)).await? {
         if !push(d, &out_tx) {
             return Ok(());
         }
     }
 
-    for d in fetch_teams_messages(args, global_args, datastore).await? {
+    for d in Box::pin(fetch_teams_messages(args, global_args, datastore)).await? {
         if !push(d, &out_tx) {
             return Ok(());
         }
     }
 
-    for d in fetch_postman_resources(args, global_args, datastore).await? {
+    for d in Box::pin(fetch_postman_resources(args, global_args, datastore)).await? {
         if !push(d, &out_tx) {
             return Ok(());
         }
@@ -401,12 +404,13 @@ async fn fetch_all_artifacts(
         };
         let mut docker_dirs = Vec::new();
         docker_dirs.extend(
-            save_docker_images(
+            Box::pin(save_docker_images(
                 &args.input_specifier_args.docker_image,
                 &clone_root,
                 progress_enabled,
                 args.content_filtering_args.resource_limits(),
-            )
+                global_args.allow_internal_ips,
+            ))
             .await?,
         );
         docker_dirs.extend(save_docker_archives(
@@ -634,6 +638,42 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[test]
+    fn github_event_targets_by_root_matches_effective_clone_destination() {
+        let command = crate::cli::CommandLineArgs::try_parse_from([
+            "kingfisher",
+            "scan",
+            "--branch",
+            "main",
+            "github",
+            "--user",
+            "octocat",
+            "--public-events",
+        ])
+        .unwrap();
+        let crate::cli::global::Command::Scan(scan) = command.command else { panic!() };
+        let scan::ScanOperation::Scan(args) = scan.into_operation().unwrap() else { panic!() };
+        let dir = tempfile::tempdir().unwrap();
+        let datastore = Arc::new(Mutex::new(FindingsStore::new(dir.path().to_path_buf())));
+        let repo_url: crate::git_url::GitUrl =
+            "https://github.com/octocat/hello.git".parse().unwrap();
+        let targets = vec![github::GitHubEventScanTarget {
+            repo_url: repo_url.clone(),
+            selector: GitHubEventScanSelector::Commit(
+                "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ),
+        }];
+        let by_root = github_event_targets_by_root(&targets, &args, &datastore);
+        let expected_root = effective_clone_destination(
+            &datastore.lock().unwrap(),
+            &args.input_specifier_args,
+            &repo_url,
+        );
+        assert!(by_root.contains_key(&expected_root));
+        // Event scanning forces full clones rather than narrowing to --branch.
+        assert_eq!(expected_root, datastore.lock().unwrap().clone_destination(&repo_url));
     }
 
     #[test]

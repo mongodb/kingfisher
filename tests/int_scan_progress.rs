@@ -172,6 +172,20 @@ fn reports_respect_deduplication_and_hidden_helpers() {
 }
 
 #[test]
+fn hidden_helpers_are_reported_even_without_a_primary_in_the_blob() {
+    let fixture = Fixture::new("http://127.0.0.1:9", &["helper_1234\n", "secret_5678\n"], true);
+    let output = fixture
+        .command()
+        .args(["--no-validate", "--quiet", "--include-hidden-findings"])
+        .output()
+        .unwrap();
+    let report = report(&output);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{report}");
+    assert!(findings.iter().any(|f| f["rule"]["id"] == "acme.progress.helper"));
+}
+
+#[test]
 fn identical_blobs_still_contribute_reportable_observations() {
     let fixture = Fixture::new(
         "http://127.0.0.1:9",

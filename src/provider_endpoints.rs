@@ -11,6 +11,7 @@ const GITHUB_API_BASE_URL: &str = "GITHUB_API_BASE_URL";
 const GITHUB_BASE_URL: &str = "GITHUB_BASE_URL";
 const GITHUB_WEB_BASE_URL: &str = "GITHUB_WEB_BASE_URL";
 const GITLAB_API_BASE_URL: &str = "GITLAB_API_BASE_URL";
+const GITLAB_BASE_URL: &str = "GITLAB_BASE_URL";
 const GITEA_API_BASE_URL: &str = "GITEA_API_BASE_URL";
 const JIRA_BASE_URL: &str = "JIRA_BASE_URL";
 const JIRA_CLOUD_BASE_URL: &str = "JIRA_CLOUD_BASE_URL";
@@ -59,13 +60,20 @@ impl ProviderEndpointOverrides {
         apply_builtin_defaults(globals);
         self.cli.apply(globals, true);
     }
+
+    /// Return an explicit operator-configured endpoint override from CLI flags or endpoint config.
+    pub fn override_value(&self, name: &str) -> Option<&str> {
+        self.cli.values.get(name).or_else(|| self.config.values.get(name)).map(String::as_str)
+    }
 }
 
 impl EndpointVars {
     fn from_config_path(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path)
+        let raw = fs::read(path)
             .with_context(|| format!("Failed to read endpoint config from {}", path.display()))?;
-        let parsed: EndpointConfigFile = yaml_serde::from_str(&raw)
+        let json = kingfisher_rules::yaml_slice_to_json_vec(&raw)
+            .with_context(|| format!("Failed to parse endpoint config {}", path.display()))?;
+        let parsed: EndpointConfigFile = serde_json::from_slice(&json)
             .with_context(|| format!("Failed to parse endpoint config {}", path.display()))?;
 
         let mut merged = parsed.endpoints;
@@ -95,10 +103,9 @@ impl EndpointVars {
                     values.insert(GITHUB_WEB_BASE_URL.to_string(), github.web_base_url);
                 }
                 "gitlab" => {
-                    values.insert(
-                        GITLAB_API_BASE_URL.to_string(),
-                        normalize_api_base_url(&endpoint, "/api/v4")?,
-                    );
+                    let gitlab = normalize_gitlab_endpoint(&endpoint)?;
+                    values.insert(GITLAB_API_BASE_URL.to_string(), gitlab.api_base_url);
+                    values.insert(GITLAB_BASE_URL.to_string(), gitlab.base_url);
                 }
                 "gitea" => {
                     values.insert(
@@ -145,8 +152,28 @@ struct GitHubEndpoint {
     web_base_url: String,
 }
 
+#[derive(Debug)]
+struct GitLabEndpoint {
+    api_base_url: String,
+    base_url: String,
+}
+
+pub fn is_reserved_trusted_endpoint_var(name: &str) -> bool {
+    [
+        GITHUB_API_BASE_URL,
+        GITHUB_BASE_URL,
+        GITHUB_WEB_BASE_URL,
+        GITLAB_API_BASE_URL,
+        GITLAB_BASE_URL,
+        GITEA_API_BASE_URL,
+    ]
+    .iter()
+    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
 pub fn hydrate_endpoint_globals_for_rule(_rule_id: &str, globals: &mut Object) {
     hydrate_github_globals(globals);
+    hydrate_gitlab_globals(globals);
     hydrate_artifactory_globals(globals);
     hydrate_confluence_globals(globals);
     hydrate_jira_dc_globals(globals);
@@ -159,6 +186,7 @@ pub fn endpoint_var_names() -> &'static [&'static str] {
         GITHUB_BASE_URL,
         GITHUB_WEB_BASE_URL,
         GITLAB_API_BASE_URL,
+        GITLAB_BASE_URL,
         GITEA_API_BASE_URL,
         JIRA_BASE_URL,
         JIRA_CLOUD_BASE_URL,
@@ -171,14 +199,53 @@ fn hydrate_github_globals(globals: &mut Object) {
     match (string_var(globals, GITHUB_API_BASE_URL), string_var(globals, GITHUB_WEB_BASE_URL)) {
         (Some(api), None) => {
             if let Ok(normalized) = normalize_github_endpoint(&api) {
-                globals.insert(GITHUB_API_BASE_URL.into(), Value::scalar(normalized.api_base_url));
+                globals.insert(
+                    GITHUB_API_BASE_URL.into(),
+                    Value::scalar(normalized.api_base_url.clone()),
+                );
+                if !globals.contains_key(GITHUB_BASE_URL) {
+                    globals.insert(GITHUB_BASE_URL.into(), Value::scalar(normalized.api_base_url));
+                }
                 globals.insert(GITHUB_WEB_BASE_URL.into(), Value::scalar(normalized.web_base_url));
             }
         }
         (None, Some(web)) => {
             if let Ok(normalized) = normalize_github_endpoint(&web) {
-                globals.insert(GITHUB_API_BASE_URL.into(), Value::scalar(normalized.api_base_url));
+                globals.insert(
+                    GITHUB_API_BASE_URL.into(),
+                    Value::scalar(normalized.api_base_url.clone()),
+                );
+                if !globals.contains_key(GITHUB_BASE_URL) {
+                    globals.insert(GITHUB_BASE_URL.into(), Value::scalar(normalized.api_base_url));
+                }
                 globals.insert(GITHUB_WEB_BASE_URL.into(), Value::scalar(normalized.web_base_url));
+            }
+        }
+        _ => {}
+    }
+    if let Some(base) = string_var(globals, GITHUB_BASE_URL)
+        && !globals.contains_key(GITHUB_API_BASE_URL)
+        && let Ok(normalized) = normalize_github_endpoint(&base)
+    {
+        globals.insert(GITHUB_API_BASE_URL.into(), Value::scalar(normalized.api_base_url));
+        if !globals.contains_key(GITHUB_WEB_BASE_URL) {
+            globals.insert(GITHUB_WEB_BASE_URL.into(), Value::scalar(normalized.web_base_url));
+        }
+    }
+}
+
+fn hydrate_gitlab_globals(globals: &mut Object) {
+    match (string_var(globals, GITLAB_API_BASE_URL), string_var(globals, GITLAB_BASE_URL)) {
+        (Some(api), None) => {
+            if let Ok(normalized) = normalize_gitlab_endpoint(&api) {
+                globals.insert(GITLAB_API_BASE_URL.into(), Value::scalar(normalized.api_base_url));
+                globals.insert(GITLAB_BASE_URL.into(), Value::scalar(normalized.base_url));
+            }
+        }
+        (None, Some(base)) => {
+            if let Ok(normalized) = normalize_gitlab_endpoint(&base) {
+                globals.insert(GITLAB_API_BASE_URL.into(), Value::scalar(normalized.api_base_url));
+                globals.insert(GITLAB_BASE_URL.into(), Value::scalar(normalized.base_url));
             }
         }
         _ => {}
@@ -239,6 +306,7 @@ fn apply_builtin_defaults(globals: &mut Object) {
         (GITHUB_BASE_URL, "https://api.github.com"),
         (GITHUB_WEB_BASE_URL, "https://github.com"),
         (GITLAB_API_BASE_URL, "https://gitlab.com/api/v4"),
+        (GITLAB_BASE_URL, "https://gitlab.com"),
         (GITEA_API_BASE_URL, "https://gitea.com/api/v1"),
     ] {
         if !globals.contains_key(name) {
@@ -291,6 +359,22 @@ fn normalize_artifactory_base_url(raw: &str) -> Result<String> {
         path = prefix.to_string();
     }
     Ok(url_with_path(&url, &path))
+}
+
+fn normalize_gitlab_endpoint(raw: &str) -> Result<GitLabEndpoint> {
+    let url = parse_url_or_assume_https(raw)?;
+    let path = url.path().trim_end_matches('/');
+    let (base_path, api_path) = if path.is_empty() {
+        ("".to_string(), "/api/v4".to_string())
+    } else if let Some(prefix) = path.strip_suffix("/api/v4") {
+        (prefix.to_string(), path.to_string())
+    } else {
+        (path.to_string(), format!("{path}/api/v4"))
+    };
+    Ok(GitLabEndpoint {
+        api_base_url: url_with_path(&url, &api_path),
+        base_url: url_with_path(&url, &base_path),
+    })
 }
 
 fn normalize_github_endpoint(raw: &str) -> Result<GitHubEndpoint> {
@@ -458,5 +542,45 @@ mod tests {
             string_var(&globals, ARTIFACTORY_BASE_URL).as_deref(),
             Some("https://repo.example.com")
         );
+    }
+
+    #[test]
+    fn gitlab_endpoint_hydrates_both_api_and_web_base_urls() {
+        let mut globals = Object::new();
+        globals.insert(
+            GITLAB_API_BASE_URL.into(),
+            Value::scalar("https://gitlab.corp.example.com/sub/api/v4"),
+        );
+        hydrate_gitlab_globals(&mut globals);
+        assert_eq!(
+            string_var(&globals, GITLAB_API_BASE_URL).as_deref(),
+            Some("https://gitlab.corp.example.com/sub/api/v4")
+        );
+        assert_eq!(
+            string_var(&globals, GITLAB_BASE_URL).as_deref(),
+            Some("https://gitlab.corp.example.com/sub")
+        );
+        assert!(is_reserved_trusted_endpoint_var("GITHUB_API_BASE_URL"));
+        assert!(is_reserved_trusted_endpoint_var("gitlab_base_url"));
+        assert!(!is_reserved_trusted_endpoint_var("TOKEN"));
+    }
+
+    #[test]
+    fn override_value_exposes_jira_base_url_and_prefers_cli_over_config() {
+        let overrides = ProviderEndpointOverrides {
+            config: EndpointVars::from_map(BTreeMap::from([
+                ("jira".to_string(), "https://jira-cfg.example.com".to_string()),
+                ("artifactory".to_string(), "https://art-cfg.example.com/artifactory".to_string()),
+            ]))
+            .unwrap(),
+            cli: EndpointVars::from_pairs(&["jira=https://jira-cli.example.com/".to_string()])
+                .unwrap(),
+        };
+        assert_eq!(overrides.override_value(JIRA_BASE_URL), Some("https://jira-cli.example.com"));
+        assert_eq!(
+            overrides.override_value(ARTIFACTORY_BASE_URL),
+            Some("https://art-cfg.example.com")
+        );
+        assert_eq!(overrides.override_value(CONFLUENCE_BASE_URL), None);
     }
 }

@@ -271,11 +271,19 @@ fn build_var_args(
             && !name.eq_ignore_ascii_case("TOKEN")
             && !value.is_empty()
         {
-            var_args.push(format!("--var {}={}", name, escape_for_shell(value)));
+            if is_plain_var_name(name) {
+                var_args.push(format!("--var {}={}", name, escape_for_shell(value)));
+            } else {
+                var_args.push(format!("--var={}", escape_for_shell(&format!("{name}={value}"))));
+            }
         }
     }
 
     if var_args.is_empty() { String::new() } else { format!("{} ", var_args.join(" ")) }
+}
+
+fn is_plain_var_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Build rule-loading flags for a direct command emitted from a scan result.
@@ -601,17 +609,27 @@ pub(super) fn build_blast_radius_command(
     };
     match validation {
         Validation::Betterleaks(validation) => {
-            let mapping = validation.capabilities.access_map.as_ref()?;
-            for source in mapping.inputs.values() {
-                if let Some(component) = source.strip_prefix("components.") {
-                    let variable = validation.components.get(component)?.to_ascii_uppercase();
-                    if dependent_captures.get(&variable).is_none_or(String::is_empty) {
-                        return None;
+            if let Some(mapping) = validation.capabilities.access_map.as_ref() {
+                for source in mapping.inputs.values() {
+                    if let Some(component) = source.strip_prefix("components.") {
+                        let variable = validation.components.get(component)?.to_ascii_uppercase();
+                        if dependent_captures.get(&variable).is_none_or(String::is_empty) {
+                            return None;
+                        }
+                        required_vars.insert(variable);
                     }
-                    required_vars.insert(variable);
                 }
+            } else {
+                let analyze = validation.analyze.as_ref()?;
+                required_vars.extend(validation.components.values().cloned());
+                required_vars.extend(validation.expression.env_input_vars());
+                required_vars.extend(analyze.env_input_vars());
+                required_betterleaks_context_vars(&validation.expression, &mut required_vars);
+                required_betterleaks_context_vars(analyze, &mut required_vars);
             }
         }
+        Validation::Http(_)
+            if kingfisher_rules::rule::veles_access_map_handler(rule_id).is_some() => {}
         Validation::AWS => {
             required_vars.insert("AKID".to_string());
             let akid_from_dependencies = dependent_captures
@@ -920,6 +938,17 @@ mod tests {
             .unwrap(),
             "kingfisher revoke --rule 'custom.env-revoker' 'secret'"
         );
+    }
+
+    #[test]
+    fn build_var_args_shell_escapes_unusual_variable_names() {
+        let mut captures = BTreeMap::new();
+        captures.insert("EVIL$(id)".to_string(), "val".to_string());
+        captures.insert("PLAIN_NAME".to_string(), "safe".to_string());
+        let required = BTreeSet::from(["EVIL$(ID)".to_string(), "PLAIN_NAME".to_string()]);
+        let args = build_var_args(&captures, None, None, &required);
+        assert!(args.contains("--var='EVIL$(id)=val'"), "got: {args}");
+        assert!(args.contains("--var PLAIN_NAME='safe'"), "got: {args}");
     }
 
     #[test]

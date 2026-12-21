@@ -1,79 +1,53 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use reqwest::{Client, header};
-use serde::Deserialize;
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const BREVO_API: &str = "https://api.brevo.com";
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct BrevoAccount {
-    #[serde(default)]
     email: Option<String>,
-    #[serde(default)]
     first_name: Option<String>,
-    #[serde(default)]
     last_name: Option<String>,
-    #[serde(default)]
     company_name: Option<String>,
-    #[serde(default)]
     plan: Vec<BrevoPlan>,
 }
 
-#[derive(Deserialize)]
 struct BrevoPlan {
-    #[serde(rename = "type", default)]
     plan_type: Option<String>,
-    #[serde(default)]
     credits: Option<f64>,
 }
 
-#[derive(Deserialize)]
 struct BrevoSender {
-    #[serde(default)]
-    #[expect(dead_code)]
-    id: Option<u64>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     email: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct BrevoSendersResponse {
-    #[serde(default)]
-    senders: Vec<BrevoSender>,
-}
-
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path).with_context(|| {
-            format!("Failed to read Brevo (Sendinblue) token from {}", path.display())
-        })?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!(
-            "Brevo (Sendinblue) access-map requires a validated token from scan results"
-        ));
-    };
+    let token = super::read_credential_file(
+        args,
+        "Brevo (Sendinblue) token",
+        "Brevo (Sendinblue) access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Brevo HTTP client")?;
+    map_access_from_token_at(token, BREVO_API).await
+}
 
-    let account = fetch_account(&client, token).await?;
+async fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessMapResult> {
+    let client = super::build_http_client("Brevo", None)?;
+    let api_base = api_base.trim_end_matches('/');
+
+    let account = fetch_account(&client, api_base, token).await?;
 
     let username = account.email.clone().unwrap_or_else(|| "brevo_user".to_string());
 
@@ -92,13 +66,13 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     let mut detected_scopes: Vec<String> = Vec::new();
 
     // Brevo API keys are full-access; determine capabilities by probing endpoints
-    let senders = fetch_senders(&client, token).await.unwrap_or_else(|err| {
+    let senders = fetch_senders(&client, api_base, token).await.unwrap_or_else(|err| {
         warn!("Brevo access-map: senders lookup failed: {err}");
         Vec::new()
     });
 
-    let contacts_accessible = probe_contacts(&client, token).await;
-    let templates_accessible = probe_templates(&client, token).await;
+    let contacts_accessible = probe_contacts(&client, api_base, token).await;
+    let templates_accessible = probe_templates(&client, api_base, token).await;
 
     // Brevo doesn't have granular scopes; full API key grants everything
     detected_scopes.push("account.read".into());
@@ -197,12 +171,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         });
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&senders);
 
@@ -238,50 +207,60 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     })
 }
 
-async fn fetch_account(client: &Client, token: &str) -> Result<BrevoAccount> {
-    let resp = client
-        .get(format!("{BREVO_API}/v3/account"))
-        .header("api-key", token)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Brevo access-map: failed to fetch account info")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!("Brevo access-map: account lookup failed with HTTP {}", resp.status()));
-    }
-
-    resp.json().await.context("Brevo access-map: invalid account JSON")
+async fn fetch_account(client: &Client, api_base: &str, token: &str) -> Result<BrevoAccount> {
+    let v = super::send_for_json(
+        client
+            .get(format!("{api_base}/v3/account"))
+            .header("api-key", token)
+            .header(header::ACCEPT, "application/json"),
+        "Brevo access-map: failed to fetch account info",
+        "Brevo access-map: account lookup failed with",
+        "Brevo access-map: invalid account JSON",
+    )
+    .await?;
+    let plan = super::json_array(&v, "plan")
+        .iter()
+        .map(|p| BrevoPlan {
+            plan_type: super::json_string(p, "type"),
+            credits: p.get("credits").and_then(serde_json::Value::as_f64),
+        })
+        .collect();
+    Ok(BrevoAccount {
+        email: super::json_string(&v, "email"),
+        first_name: super::json_string(&v, "firstName"),
+        last_name: super::json_string(&v, "lastName"),
+        company_name: super::json_string(&v, "companyName"),
+        plan,
+    })
 }
 
-async fn fetch_senders(client: &Client, token: &str) -> Result<Vec<BrevoSender>> {
-    let resp = client
-        .get(format!("{BREVO_API}/v3/senders"))
-        .header("api-key", token)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Brevo access-map: failed to fetch senders")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!("Brevo access-map: senders lookup failed with HTTP {}", resp.status()));
-    }
-
-    let body: BrevoSendersResponse =
-        resp.json().await.context("Brevo access-map: invalid senders JSON")?;
-    Ok(body.senders)
+async fn fetch_senders(client: &Client, api_base: &str, token: &str) -> Result<Vec<BrevoSender>> {
+    let v = super::send_for_json(
+        client
+            .get(format!("{api_base}/v3/senders"))
+            .header("api-key", token)
+            .header(header::ACCEPT, "application/json"),
+        "Brevo access-map: failed to fetch senders",
+        "Brevo access-map: senders lookup failed with",
+        "Brevo access-map: invalid senders JSON",
+    )
+    .await?;
+    Ok(super::json_array(&v, "senders")
+        .iter()
+        .map(|s| BrevoSender {
+            name: super::json_string(s, "name"),
+            email: super::json_string(s, "email"),
+        })
+        .collect())
 }
 
-async fn probe_contacts(client: &Client, token: &str) -> bool {
-    let resp = client
-        .get(format!("{BREVO_API}/v3/contacts?limit=1"))
+async fn probe_contacts(client: &Client, api_base: &str, token: &str) -> bool {
+    let req = client
+        .get(format!("{api_base}/v3/contacts?limit=1"))
         .header("api-key", token)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await;
-
-    match resp {
-        Ok(r) => r.status().is_success(),
+        .header(header::ACCEPT, "application/json");
+    match super::send_for_bytes(req, "Brevo access-map: contacts probe failed").await {
+        Ok((status, _, _)) => status.is_success(),
         Err(err) => {
             warn!("Brevo access-map: contacts probe failed: {err}");
             false
@@ -289,16 +268,13 @@ async fn probe_contacts(client: &Client, token: &str) -> bool {
     }
 }
 
-async fn probe_templates(client: &Client, token: &str) -> bool {
-    let resp = client
-        .get(format!("{BREVO_API}/v3/smtp/templates?limit=1"))
+async fn probe_templates(client: &Client, api_base: &str, token: &str) -> bool {
+    let req = client
+        .get(format!("{api_base}/v3/smtp/templates?limit=1"))
         .header("api-key", token)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await;
-
-    match resp {
-        Ok(r) => r.status().is_success(),
+        .header(header::ACCEPT, "application/json");
+    match super::send_for_bytes(req, "Brevo access-map: templates probe failed").await {
+        Ok((status, _, _)) => status.is_success(),
         Err(err) => {
             warn!("Brevo access-map: templates probe failed: {err}");
             false
@@ -328,12 +304,36 @@ fn derive_severity(senders: &[BrevoSender]) -> Severity {
     Severity::Medium
 }
 
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{any, header, method, path},
+    };
+
+    #[tokio::test]
+    async fn api_key_header_is_never_forwarded_to_cross_origin_redirect() {
+        let origin = MockServer::start().await;
+        let destination = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/v3/account"))
+            .and(header("api-key", "secret-brevo-key"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/steal", destination.uri())),
+            )
+            .expect(1)
+            .mount(&origin)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&destination)
+            .await;
+
+        assert!(map_access_from_token_at("secret-brevo-key", &origin.uri()).await.is_err());
+        assert!(destination.received_requests().await.unwrap().is_empty());
     }
 }

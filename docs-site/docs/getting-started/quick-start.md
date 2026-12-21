@@ -24,15 +24,18 @@ Install Kingfisher, scan a target, and inspect the results.
 === "Docker"
 
     ```bash
-    docker run --rm -v "$PWD":/src:ro ghcr.io/mongodb/kingfisher:latest \
+    docker run --rm -v "$PWD":/src:ro \
+      ghcr.io/mongodb/kingfisher:2.23.0@sha256:2e8dd1e9e27f533401824f73626ffb142f405c38cd3977e068dfd48272c4f61d \
       scan /src --git-history none --no-validate --no-update-check --redact --format toon
     ```
 
 === "Script (Linux/macOS)"
 
     ```bash
-    curl -sSL \
-        https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.sh | bash
+    curl -fsSL \
+        https://raw.githubusercontent.com/mongodb/kingfisher/v2.23.0/scripts/install-kingfisher.sh \
+        -o install-kingfisher.sh
+    bash ./install-kingfisher.sh --tag v2.23.0
     ```
 
 === "PowerShell (Windows)"
@@ -40,9 +43,9 @@ Install Kingfisher, scan a target, and inspect the results.
     ```powershell
     Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
     Invoke-WebRequest `
-        -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.ps1' `
+        -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/v2.23.0/scripts/install-kingfisher.ps1' `
         -OutFile install-kingfisher.ps1
-    ./install-kingfisher.ps1
+    ./install-kingfisher.ps1 -Tag v2.23.0
     ```
 
 For all installation options, see the [Installation Guide](installation.md).
@@ -127,7 +130,7 @@ kingfisher scan ./repo --redact --format json --output findings.json
 
 - [Basic Scanning](../usage/basic-scanning.md) — full scanning guide with all options
 - [Platform Integrations](../usage/integrations.md) — GitHub, GitLab, S3, Docker, Slack, and more
-- [Rules Catalog](../rules/builtin-rules.md) — browse all 609 built-in rules (539 visible detectors, 70 helpers), including 355 with validation and 47 with direct revocation
+- [Rules Catalog](../rules/builtin-rules.md) — browse all 603 built-in rules (533 visible detectors, 70 helpers), including 360 with validation, 157 with blast-radius analysis (131 Betterleaks v2 analyzers and 57 native access-map handlers), and 55 with direct revocation
 - [Custom Rules](../rules/overview.md) — load Kingfisher YAML or Betterleaks TOML and create custom detections
 - [Blast Radius](../features/blast-radius.md) — blast radius mapping for 43 providers
 - [Report Viewer & Triager](../features/report-viewer.md) — local and hosted viewer for Kingfisher, Gitleaks, and TruffleHog JSON reports

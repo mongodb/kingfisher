@@ -169,7 +169,7 @@ fn pdf_fallback_diagnostic_requires_debug_logging() -> Result<()> {
 }
 
 #[test]
-fn lopdf_reader_errors_require_debug_logging() -> Result<()> {
+fn pdf_reader_errors_require_debug_logging() -> Result<()> {
     let root = tempfile::tempdir()?;
     let rules = rules(root.path())?;
     // Break the catalog's object header without changing any xref offsets.
@@ -192,7 +192,11 @@ fn lopdf_reader_errors_require_debug_logging() -> Result<()> {
     ] {
         let assertion = scan(&file, &rules).args(&flags).assert().code(200);
         let stderr = String::from_utf8_lossy(&assertion.get_output().stderr);
-        assert_eq!(stderr.contains("lopdf::reader"), debug, "{flags:?}: {stderr}");
+        assert_eq!(
+            stderr.contains("kingfisher_scanner::extraction::pdf"),
+            debug,
+            "{flags:?}: {stderr}"
+        );
         assert_eq!(stderr.contains("Object load error"), debug, "{flags:?}: {stderr}");
     }
     Ok(())

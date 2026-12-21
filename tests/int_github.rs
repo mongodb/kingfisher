@@ -170,6 +170,7 @@ fn test_github_remote_scan() -> Result<()> {
             extraction_depth: 2,
             no_binary: true,
             exclude: Vec::new(), // Exclude patterns
+            exclude_vendor: false,
             modified_after: None,
         },
         confidence: ConfidenceLevel::Medium,

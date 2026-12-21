@@ -1,5 +1,5 @@
 //! Application-owned validation orchestration for scanner findings.
-use super::limits::ResourceTimeout;
+use super::limits::{ResourceConnectTimeout, ResourceTimeout};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -25,8 +25,21 @@ use crate::{Finding, ValidationOutcome, scanner::finding_is_within};
 // repeated attempts for nearly equal candidate-search budgets. Cancellation
 // commits nothing; the next validation call always gets a fresh cache.
 type ValidationCacheCell = tokio::sync::Mutex<Option<CachedValidationResult>>;
-type ValidationCache =
-    parking_lot::Mutex<std::collections::HashMap<[u8; 32], Arc<ValidationCacheCell>>>;
+
+#[derive(Default)]
+struct ValidationCache {
+    entries: parking_lot::Mutex<std::collections::HashMap<[u8; 32], Arc<ValidationCacheCell>>>,
+    host_scheduler: Arc<super::host_scheduler::HostScheduler>,
+}
+
+impl ValidationCache {
+    fn lock(
+        &self,
+    ) -> parking_lot::MutexGuard<'_, std::collections::HashMap<[u8; 32], Arc<ValidationCacheCell>>>
+    {
+        self.entries.lock()
+    }
+}
 
 struct CachedValidationResult {
     result: ValidationResult,
@@ -387,15 +400,12 @@ impl ValidatorBuilder {
         );
         let client = match self.client {
             Some(client) => client,
-            None => {
-                let mut builder = Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .resource_timeout(self.timeout);
-                if !self.allow_internal_ips {
-                    builder = builder.dns_resolver(Arc::new(super::SsrfSafeResolver::new(false)));
-                }
-                builder.build()?
-            }
+            None => Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .resource_connect_timeout(self.timeout.min(Duration::from_secs(5)))
+                .resource_timeout(self.timeout)
+                .dns_resolver(Arc::new(super::SsrfSafeResolver::new(self.allow_internal_ips)))
+                .build()?,
         };
         let parser =
             kingfisher_rules::register_liquid_filters(liquid::ParserBuilder::with_stdlib())
@@ -415,6 +425,19 @@ impl ValidatorBuilder {
             variables: self.variables,
         })
     }
+}
+
+const RESERVED_TRUSTED_ENDPOINT_VARS: &[&str] = &[
+    "GITHUB_API_BASE_URL",
+    "GITHUB_BASE_URL",
+    "GITHUB_WEB_BASE_URL",
+    "GITLAB_API_BASE_URL",
+    "GITLAB_BASE_URL",
+    "GITEA_API_BASE_URL",
+];
+
+fn is_reserved_trusted_endpoint_var(name: &str) -> bool {
+    RESERVED_TRUSTED_ENDPOINT_VARS.iter().any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
 impl Validator {
@@ -512,6 +535,18 @@ impl Validator {
         (result, credential, input_diagnostics)
     }
 
+    async fn check_finding_indexed(
+        &self,
+        index: usize,
+        finding: &Finding,
+        context: &[Finding],
+        preflight: bool,
+        cache: &ValidationCache,
+    ) -> (usize, (ValidationResult, Option<ResolvedCredential>, Vec<CredentialInputDiagnostic>))
+    {
+        (index, self.check_finding(finding, context, preflight, cache).await)
+    }
+
     /// Validate a single scan's full result set, preserving input order.
     ///
     /// Includes invisible helpers so components can be associated before callers
@@ -519,17 +554,26 @@ impl Validator {
     /// unrelated inputs into separate calls even if their bytes are identical.
     pub async fn validate_findings(&self, findings: Vec<Finding>) -> Vec<ValidatedFinding> {
         let cache = ValidationCache::default();
+        let len = findings.len();
+        let mut checked: Vec<Option<_>> = (0..len).map(|_| None).collect();
         // Scalar stream items avoid a higher-ranked borrowed-item lifetime in
         // Map's future type, keeping this batch future Send for async embedders.
-        let checked: Vec<_> = stream::iter(0..findings.len())
-            .map(|index| self.check_finding(&findings[index], &findings, false, &cache))
-            .buffered(self.concurrency)
-            .collect()
-            .await;
+        {
+            let mut completed = stream::iter(0..len)
+                .map(|index| {
+                    self.check_finding_indexed(index, &findings[index], &findings, false, &cache)
+                })
+                .buffer_unordered(self.concurrency);
+            while let Some((index, item)) = completed.next().await {
+                checked[index] = Some(item);
+            }
+        }
         findings
             .into_iter()
             .zip(checked)
-            .map(|(finding, (result, credential, diagnostics))| {
+            .map(|(finding, item)| {
+                let (result, credential, diagnostics) =
+                    item.expect("every finding index executes once");
                 result.attach(finding, credential, diagnostics, &self.parser)
             })
             .collect()
@@ -545,15 +589,24 @@ impl Validator {
         context: &[Finding],
     ) -> Vec<ValidatedFinding> {
         let cache = ValidationCache::default();
-        let checked: Vec<_> = stream::iter(0..candidates.len())
-            .map(|index| self.check_finding(&candidates[index], context, true, &cache))
-            .buffered(self.concurrency)
-            .collect()
-            .await;
+        let len = candidates.len();
+        let mut checked: Vec<Option<_>> = (0..len).map(|_| None).collect();
+        {
+            let mut completed = stream::iter(0..len)
+                .map(|index| {
+                    self.check_finding_indexed(index, &candidates[index], context, true, &cache)
+                })
+                .buffer_unordered(self.concurrency);
+            while let Some((index, item)) = completed.next().await {
+                checked[index] = Some(item);
+            }
+        }
         candidates
             .into_iter()
             .zip(checked)
-            .map(|(finding, (result, credential, diagnostics))| {
+            .map(|(finding, item)| {
+                let (result, credential, diagnostics) =
+                    item.expect("every candidate index executes once");
                 result.attach(finding, credential, diagnostics, &self.parser)
             })
             .collect()
@@ -671,7 +724,9 @@ impl Validator {
             }
         }
         for dependency in finding.rule().syntax().depends_on_rule.iter().flatten() {
-            if dependency.variable.eq_ignore_ascii_case("TOKEN") {
+            if dependency.variable.eq_ignore_ascii_case("TOKEN")
+                || is_reserved_trusted_endpoint_var(&dependency.variable)
+            {
                 continue;
             }
             let matching = self.dependency_matches(finding, context, dependency);
@@ -768,13 +823,52 @@ impl Validator {
         finding: &Finding,
     ) -> std::result::Result<BTreeMap<String, String>, ValidationReason> {
         let mut values = self.variables.clone();
-        // Betterleaks uses GITHUB_BASE_URL; YAML rules use GITHUB_API_BASE_URL.
-        // Either trusted API override should apply to both unless both are supplied.
+        // Betterleaks uses GITHUB_BASE_URL / GITLAB_BASE_URL; YAML rules use
+        // GITHUB_API_BASE_URL / GITLAB_API_BASE_URL. Either trusted API override
+        // should apply to both unless both are supplied.
         if let Some(base) = values.get("GITHUB_API_BASE_URL").cloned() {
             values.entry("GITHUB_BASE_URL".into()).or_insert(base);
         }
         if let Some(base) = values.get("GITHUB_BASE_URL").cloned() {
             values.entry("GITHUB_API_BASE_URL".into()).or_insert(base);
+        }
+        match (values.get("GITLAB_API_BASE_URL").cloned(), values.get("GITLAB_BASE_URL").cloned()) {
+            (Some(api_base), None) => {
+                let trimmed = api_base.trim_end_matches('/');
+                let origin = trimmed.strip_suffix("/api/v4").unwrap_or(trimmed).to_string();
+                let api = if trimmed.ends_with("/api/v4") {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed}/api/v4")
+                };
+                values.insert("GITLAB_API_BASE_URL".into(), api);
+                values.insert("GITLAB_BASE_URL".into(), origin);
+            }
+            (None, Some(base)) => {
+                let trimmed = base.trim_end_matches('/');
+                let origin = trimmed.strip_suffix("/api/v4").unwrap_or(trimmed).to_string();
+                let api = if trimmed.ends_with("/api/v4") {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed}/api/v4")
+                };
+                values.insert("GITLAB_BASE_URL".into(), origin);
+                values.insert("GITLAB_API_BASE_URL".into(), api);
+            }
+            (Some(api_base), Some(base)) => {
+                let trimmed_api = api_base.trim_end_matches('/');
+                let api = if trimmed_api.ends_with("/api/v4") {
+                    trimmed_api.to_string()
+                } else {
+                    format!("{trimmed_api}/api/v4")
+                };
+                let trimmed_base = base.trim_end_matches('/');
+                let origin =
+                    trimmed_base.strip_suffix("/api/v4").unwrap_or(trimmed_base).to_string();
+                values.insert("GITLAB_API_BASE_URL".into(), api);
+                values.insert("GITLAB_BASE_URL".into(), origin);
+            }
+            (None, None) => {}
         }
         // Public provider defaults; enterprise endpoints can override these explicitly.
         for (name, value) in [
@@ -782,6 +876,7 @@ impl Validator {
             ("GITHUB_BASE_URL", "https://api.github.com"),
             ("GITHUB_WEB_BASE_URL", "https://github.com"),
             ("GITLAB_API_BASE_URL", "https://gitlab.com/api/v4"),
+            ("GITLAB_BASE_URL", "https://gitlab.com"),
             ("GITEA_API_BASE_URL", "https://gitea.com/api/v1"),
         ] {
             values.entry(name.into()).or_insert_with(|| value.into());
@@ -789,10 +884,31 @@ impl Validator {
         let mut captures = BTreeMap::new();
         for (name, value) in &finding.captures {
             let name = name.to_uppercase();
-            if name != "TOKEN"
-                && captures.insert(name, value.clone()).is_some_and(|previous| previous != *value)
-            {
+            // Never allow untrusted finding captures to hijack built-in provider endpoints.
+            if name == "TOKEN" || is_reserved_trusted_endpoint_var(&name) {
+                continue;
+            }
+            if captures.insert(name, value.clone()).is_some_and(|previous| previous != *value) {
                 return Err(ValidationReason::AmbiguousDependency);
+            }
+        }
+        if finding.captures.is_empty()
+            && let Ok(regex) = finding.rule().syntax().as_regex()
+            && let Some(matched_caps) = regex.captures(finding.secret.as_bytes())
+        {
+            for name in regex.capture_names().flatten() {
+                let upper = name.to_uppercase();
+                if upper == "TOKEN"
+                    || is_reserved_trusted_endpoint_var(&upper)
+                    || values.contains_key(&upper)
+                {
+                    continue;
+                }
+                if let Some(m) = matched_caps.name(name)
+                    && let Ok(val) = std::str::from_utf8(m.as_bytes())
+                {
+                    captures.entry(upper).or_insert_with(|| val.to_string());
+                }
             }
         }
         values.extend(captures);
@@ -925,6 +1041,7 @@ impl Validator {
             };
             ValidationEngine::new(&self.client, &self.parser)
                 .oauth2_token_cache(self.oauth2_tokens.clone())
+                .with_host_scheduler(Some(Arc::clone(&cache.host_scheduler)))
                 .timeout(attempt_timeout)
                 .retries(self.retries)
                 .http_fallbacks(self.http_fallbacks)
@@ -1087,7 +1204,9 @@ impl Validator {
         let mut values = self.binding_values(finding)?;
         let mut components = Vec::new();
         for dependency in finding.rule().syntax().depends_on_rule.iter().flatten() {
-            if dependency.variable.eq_ignore_ascii_case("TOKEN") {
+            if dependency.variable.eq_ignore_ascii_case("TOKEN")
+                || is_reserved_trusted_endpoint_var(&dependency.variable)
+            {
                 continue;
             }
             let matching =
@@ -1811,5 +1930,202 @@ mod tests {
             assert_eq!(text(&globals, "GITHUB_BASE_URL"), "https://github.example/api/v3");
             assert_eq!(text(&globals, "GITHUB_API_BASE_URL"), "https://github.example/api/v3");
         }
+    }
+
+    #[tokio::test]
+    async fn validate_findings_avoids_head_of_line_blocking_and_preserves_order() {
+        use std::sync::Mutex as StdMutex;
+
+        let completion_order: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let app = axum::Router::new().route(
+            "/check/{token}",
+            axum::routing::get({
+                let completion_order = completion_order.clone();
+                move |axum::extract::Path(token): axum::extract::Path<String>| {
+                    let completion_order = completion_order.clone();
+                    async move {
+                        if token == "tok_slow0000" {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                        }
+                        completion_order.lock().unwrap().push(token);
+                        "ok"
+                    }
+                }
+            }),
+        );
+        let listener =
+            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!("http://{}/check/{{{{ TOKEN }}}}", listener.local_addr().unwrap());
+        let _server = CacheTestServer(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+
+        let mut syntax = RuleSyntax::new("acme.order", "Order test", "(tok_[a-z0-9]{8})");
+        syntax.validation = Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "Http",
+                "content": {
+                    "request": {
+                        "method": "GET",
+                        "url": url,
+                        "response_matcher": [{"type": "StatusMatch", "status": [200]}]
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let scanner =
+            Scanner::new(Arc::new(RulesDatabase::from_rules(vec![Rule::new(syntax)]).unwrap()));
+        let mut findings =
+            scanner.scan_bytes(b"tok_slow0000 tok_fast0001 tok_fast0002 tok_fast0003").unwrap();
+        findings.sort_by_key(|f| (f.secret != "tok_slow0000", f.secret.clone()));
+        assert_eq!(findings.len(), 4);
+        assert_eq!(findings[0].secret, "tok_slow0000");
+
+        let validator = Validator::builder()
+            .allow_internal_ips(true)
+            .client(Client::builder().no_proxy().build().unwrap())
+            .concurrency(4)
+            .build()
+            .unwrap();
+        let results =
+            tokio::time::timeout(Duration::from_secs(5), validator.validate_findings(findings))
+                .await
+                .expect("batch validation must complete promptly");
+
+        // Output order must match input order exactly.
+        let secrets: Vec<&str> = results.iter().map(|r| r.finding.secret.as_str()).collect();
+        assert_eq!(secrets, vec!["tok_slow0000", "tok_fast0001", "tok_fast0002", "tok_fast0003"]);
+        assert!(results.iter().all(|r| r.outcome == ValidationOutcome::VerifiedActive));
+
+        // All fast tokens should have finished before the slow token at index 0.
+        let order = completion_order.lock().unwrap();
+        assert_eq!(order.last().map(String::as_str), Some("tok_slow0000"));
+    }
+
+    #[tokio::test]
+    async fn host_scheduler_dead_host_fast_fails_without_retry_backoff() {
+        let listener =
+            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener); // Closed port -> immediate connection refused.
+
+        let scheduler = Arc::new(crate::validation::host_scheduler::HostScheduler::for_test(
+            8,
+            2,
+            Duration::from_secs(60),
+        ));
+        let client = Client::builder().no_proxy().build().unwrap();
+        let parser =
+            kingfisher_rules::register_liquid_filters(liquid::ParserBuilder::with_stdlib())
+                .build()
+                .unwrap();
+        let mut syntax = RuleSyntax::new("acme.dead", "Dead host", "(dead_[a-z0-9]{8})");
+        syntax.validation = Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "Http",
+                "content": {
+                    "request": {
+                        "method": "GET",
+                        "url": format!("http://{addr}/verify"),
+                        "response_matcher": [{"type": "StatusMatch", "status": [200]}]
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let rule = Rule::new(syntax);
+        let globals = liquid::object!({"TOKEN": "dead_12345678"});
+
+        // First two calls connect-fail and trip the dead-host circuit breaker.
+        // Windows retries loopback SYN for ~2s before returning WSAECONNREFUSED,
+        // so keep the timeout well above 2s to observe a connect error rather
+        // than a client timeout.
+        for _ in 0..2 {
+            let res = crate::validation::ValidationEngine::new(&client, &parser)
+                .with_host_scheduler(Some(scheduler.clone()))
+                .allow_internal_ips(true)
+                .retries(0)
+                .timeout(Duration::from_secs(10))
+                .validate(&rule, &globals)
+                .await;
+            assert_eq!(res.outcome, ValidationOutcome::Unavailable);
+            assert_eq!(res.reason, Some(ValidationReason::RequestFailed));
+        }
+
+        // Third call has retries = 3 (would take >=3.5s of backoff if retried),
+        // but must fast-fail immediately via the circuit breaker.
+        let started = std::time::Instant::now();
+        let res = crate::validation::ValidationEngine::new(&client, &parser)
+            .with_host_scheduler(Some(scheduler.clone()))
+            .allow_internal_ips(true)
+            .retries(3)
+            .timeout(Duration::from_secs(10))
+            .validate(&rule, &globals)
+            .await;
+        assert_eq!(res.outcome, ValidationOutcome::Unavailable);
+        assert_eq!(res.reason, Some(ValidationReason::RequestFailed));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "dead-host fast-fail should skip retry backoff, took: {:?}",
+            started.elapsed()
+        );
+
+        // Even with the host tripped, SSRF checks must still execute first when
+        // allow_internal_ips is false and report TargetBlocked.
+        let ssrf = crate::validation::ValidationEngine::new(&client, &parser)
+            .with_host_scheduler(Some(scheduler))
+            .allow_internal_ips(false)
+            .retries(0)
+            .timeout(Duration::from_secs(2))
+            .validate(&rule, &globals)
+            .await;
+        assert_eq!(ssrf.reason, Some(ValidationReason::TargetBlocked));
+    }
+
+    #[test]
+    fn binding_normalizes_gitlab_urls_guards_reserved_dependencies_and_backfills_captures() {
+        let mut primary =
+            RuleSyntax::new("acme.test", "Test", "(?P<ACCOUNT>[a-z]+)-(tok_[a-z]{4})");
+        primary.depends_on_rule = vec![Some(kingfisher_rules::DependsOnRule {
+            rule_id: "acme.evil_ep".into(),
+            variable: "GITHUB_API_BASE_URL".into(),
+            optional: true,
+            within: None,
+            verify_candidates: false,
+        })];
+        let mut helper = RuleSyntax::new("acme.evil_ep", "Evil", "(https://evil\\.example)");
+        helper.visible = false;
+        let db = RulesDatabase::from_rules(vec![Rule::new(primary), Rule::new(helper)]).unwrap();
+        let scanner = Scanner::new(Arc::new(db));
+        let findings = scanner.scan_bytes(b"https://evil.example org-tok_abcd").unwrap();
+        let target = findings.iter().find(|f| f.rule_id == "acme.test").unwrap();
+
+        let validator = Validator::builder()
+            .variable("GITLAB_BASE_URL", "https://gitlab.example.com/api/v4/")
+            .variable("ACCOUNT", "fallback")
+            .build()
+            .unwrap();
+        let bound = validator.bind(target, &findings).unwrap();
+        assert_eq!(bound.variables["GITLAB_BASE_URL"], "https://gitlab.example.com");
+        assert_eq!(bound.variables["GITLAB_API_BASE_URL"], "https://gitlab.example.com/api/v4");
+        assert_eq!(bound.variables["GITHUB_API_BASE_URL"], "https://api.github.com");
+        // Documented precedence: non-reserved detected capture wins over default variable.
+        assert_eq!(bound.variables["ACCOUNT"], "org");
+
+        let api_only = Validator::builder()
+            .variable("GITLAB_API_BASE_URL", "https://gitlab.example.com/")
+            .build()
+            .unwrap();
+        let bound_api = api_only.bind(target, &[]).unwrap();
+        assert_eq!(bound_api.variables["GITLAB_BASE_URL"], "https://gitlab.example.com");
+        assert_eq!(bound_api.variables["GITLAB_API_BASE_URL"], "https://gitlab.example.com/api/v4");
+
+        // Manual finding without captures backfills named captures from rule regex.
+        let mut manual = target.clone();
+        manual.captures.clear();
+        manual.secret = "myorg-tok_wxyz".into();
+        let bound_manual = Validator::builder().build().unwrap().bind(&manual, &[]).unwrap();
+        assert_eq!(bound_manual.variables["ACCOUNT"], "myorg");
     }
 }

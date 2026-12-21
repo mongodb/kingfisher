@@ -7,7 +7,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use globset::{Glob, GlobSet, GlobSetBuilder};
 use indicatif::{ProgressBar, ProgressStyle};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use reqwest::{StatusCode, Url, header::LINK};
@@ -78,6 +77,15 @@ impl AuthConfig {
 
     pub(crate) fn has_token(&self) -> bool {
         self.token.is_some()
+    }
+
+    pub(crate) fn cache_auth_scope(&self) -> String {
+        match &self.token {
+            Some(token) => {
+                crate::object_cache::auth_scope_fingerprint("hf-token", &[token.as_bytes()])
+            }
+            None => "anonymous".to_owned(),
+        }
     }
 }
 
@@ -455,6 +463,8 @@ fn parse_next_link(value: &str) -> Option<Url> {
 }
 
 const BODY_SNIPPET_LIMIT: usize = 200;
+const HF_API_RESPONSE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const HF_MAX_DOWNLOAD_REDIRECTS: usize = 5;
 
 async fn fetch_paginated<T>(
     client: &reqwest::Client,
@@ -484,7 +494,8 @@ where
             .get(LINK)
             .and_then(|value| value.to_str().ok())
             .map(|value| value.to_string());
-        let body = response.bytes().await?;
+        let body =
+            crate::util::read_response_bytes_limited(response, HF_API_RESPONSE_MAX_BYTES).await?;
         items.extend(parse_response_items::<T>(&body, context)?);
         if let Some(link_value) = link_header
             && let Some(next_url) = parse_next_link(&link_value)
@@ -528,19 +539,28 @@ async fn check_api_status(
 }
 
 fn parse_response_items<T: DeserializeOwned>(body: &[u8], context: &str) -> Result<Vec<T>> {
-    let value: Value = serde_json::from_slice(body).map_err(|err| {
-        anyhow!("Failed to parse Hugging Face response while enumerating {context}: {err}. Body snippet: {}", body_snippet(body))
-    })?;
-    let array = value.as_array().ok_or_else(|| {
-        anyhow!("Unexpected Hugging Face response format while enumerating {context} (expected array). Body snippet: {}", body_snippet(body))
-    })?;
+    let array: Vec<&serde_json::value::RawValue> = match serde_json::from_slice(body) {
+        Ok(array) => array,
+        Err(err) => {
+            if serde_json::from_slice::<Value>(body).is_ok() {
+                return Err(anyhow!(
+                    "Unexpected Hugging Face response format while enumerating {context} (expected array). Body snippet: {}",
+                    body_snippet(body)
+                ));
+            }
+            return Err(anyhow!(
+                "Failed to parse Hugging Face response while enumerating {context}: {err}. Body snippet: {}",
+                body_snippet(body)
+            ));
+        }
+    };
     let mut items = Vec::new();
     for (index, element) in array.iter().enumerate() {
-        match serde_json::from_value::<T>(element.clone()) {
+        match serde_json::from_slice::<T>(element.get().as_bytes()) {
             Ok(item) => items.push(item),
             Err(err) => warn!(
                 "Skipping Hugging Face item at index {index} while enumerating {context}: {err}. Item snippet: {}",
-                value_snippet(element)
+                truncate_for_display(element.get(), BODY_SNIPPET_LIMIT)
             ),
         }
     }
@@ -549,11 +569,6 @@ fn parse_response_items<T: DeserializeOwned>(body: &[u8], context: &str) -> Resu
 
 fn body_snippet(body: &[u8]) -> String {
     truncate_for_display(&String::from_utf8_lossy(body), BODY_SNIPPET_LIMIT)
-}
-
-fn value_snippet(value: &Value) -> String {
-    let text = value.to_string();
-    truncate_for_display(&text, BODY_SNIPPET_LIMIT)
 }
 
 fn truncate_for_display(text: &str, limit: usize) -> String {
@@ -675,6 +690,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
     on_repo: &mut (dyn FnMut(&str, Option<String>) -> Result<()> + Send),
 ) -> Result<Vec<String>> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .resource_timeout(Duration::from_secs(30))
         .danger_accept_invalid_certs(ignore_certs)
         .build()?;
@@ -772,6 +788,7 @@ pub async fn enumerate_bucket_targets(
     progress: Option<&mut ProgressBar>,
 ) -> Result<Vec<BucketTarget>> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .resource_timeout(Duration::from_secs(30))
         .danger_accept_invalid_certs(ignore_certs)
         .build()?;
@@ -810,7 +827,9 @@ pub async fn enumerate_bucket_targets(
     }
 
     collected.retain(|bucket| !excludes.should_exclude(ResourceKind::Bucket, bucket.bucket_id()));
-    collected.sort_by(|a, b| a.bucket_id.cmp(&b.bucket_id).then_with(|| a.prefix.cmp(&b.prefix)));
+    crate::util::sort_stable_by(&mut collected, |a, b| {
+        a.bucket_id.cmp(&b.bucket_id).then_with(|| a.prefix.cmp(&b.prefix))
+    });
     collected.dedup();
 
     let root_buckets: HashSet<String> = collected
@@ -824,30 +843,171 @@ pub async fn enumerate_bucket_targets(
     Ok(collected)
 }
 
-fn build_exclude_globset(patterns: &[String]) -> Result<Option<GlobSet>> {
-    if patterns.is_empty() {
-        return Ok(None);
+fn validate_bucket_relative_path(path: &str) -> Result<()> {
+    let trimmed = path.trim_matches('/');
+    anyhow::ensure!(!trimmed.is_empty(), "Hugging Face bucket path must not be empty");
+    for seg in trimmed.split('/') {
+        anyhow::ensure!(
+            !seg.is_empty() && seg != "." && seg != ".." && !seg.contains('\\'),
+            "Hugging Face bucket path contains invalid path segment"
+        );
+        let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+        anyhow::ensure!(
+            decoded != "." && decoded != ".." && !decoded.contains('/') && !decoded.contains('\\'),
+            "Hugging Face bucket path contains encoded traversal segment"
+        );
     }
-    let mut builder = GlobSetBuilder::new();
-    for pattern in patterns {
-        builder.add(Glob::new(pattern)?);
-    }
-    Ok(Some(builder.build()?))
+    Ok(())
 }
 
 fn bucket_tree_url(api_base: &Url, bucket: &BucketTarget) -> Result<Url> {
-    let mut url = api_base.join(&format!("buckets/{}/tree", bucket.bucket_id()))?;
+    let base_tree = api_base.join(&format!("buckets/{}/tree", bucket.bucket_id()))?;
+    let expected_prefix = base_tree.path().to_owned();
+    let mut url = base_tree;
     if let Some(prefix) = bucket.prefix() {
+        validate_bucket_relative_path(prefix)?;
         let encoded = encode_bucket_path(prefix);
         url = Url::parse(&format!("{url}/{encoded}"))?;
+        anyhow::ensure!(
+            url.origin() == api_base.origin()
+                && (url.path() == expected_prefix
+                    || url.path().starts_with(&format!("{expected_prefix}/"))),
+            "Hugging Face bucket tree URL escaped configured bucket prefix"
+        );
     }
     url.query_pairs_mut().append_pair("recursive", "true");
     Ok(url)
 }
 
 fn bucket_download_url(endpoint: &Url, bucket_id: &str, path: &str) -> Result<Url> {
+    validate_bucket_relative_path(path)?;
+    let expected_base = Url::parse(&format!("{endpoint}buckets/{bucket_id}/resolve/"))?;
     let encoded = encode_bucket_path(path);
-    Ok(Url::parse(&format!("{endpoint}buckets/{bucket_id}/resolve/{encoded}"))?)
+    let url = Url::parse(&format!("{endpoint}buckets/{bucket_id}/resolve/{encoded}"))?;
+    anyhow::ensure!(
+        url.origin() == endpoint.origin() && url.path().starts_with(expected_base.path()),
+        "Hugging Face bucket download URL escaped bucket resolve prefix"
+    );
+    Ok(url)
+}
+
+fn origin_is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+async fn validate_download_redirect_target(origin: &Url, target: &Url) -> Result<()> {
+    anyhow::ensure!(
+        target.username().is_empty() && target.password().is_none(),
+        "Hugging Face download redirect URL must not contain embedded credentials"
+    );
+    let allow_loopback_test = origin_is_loopback(origin) && target.origin() == origin.origin();
+    if !allow_loopback_test {
+        anyhow::ensure!(
+            target.scheme() == "https",
+            "Hugging Face download redirect target must use HTTPS"
+        );
+        match target.host() {
+            Some(url::Host::Ipv4(ip)) => {
+                anyhow::ensure!(
+                    kingfisher_scanner::validation::http_validation::is_ssrf_safe_ip(
+                        &std::net::IpAddr::V4(ip)
+                    ),
+                    "Hugging Face download redirect target resolves to a blocked internal IP"
+                );
+            }
+            Some(url::Host::Ipv6(ip)) => {
+                anyhow::ensure!(
+                    kingfisher_scanner::validation::http_validation::is_ssrf_safe_ip(
+                        &std::net::IpAddr::V6(ip)
+                    ),
+                    "Hugging Face download redirect target resolves to a blocked internal IP"
+                );
+            }
+            Some(url::Host::Domain(host)) => {
+                let port = target.port_or_known_default().unwrap_or(443);
+                let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+                    .await
+                    .context("Failed to resolve Hugging Face download redirect host")?
+                    .collect();
+                anyhow::ensure!(
+                    !addrs.is_empty(),
+                    "Hugging Face download redirect host resolved to no addresses"
+                );
+                for addr in addrs {
+                    anyhow::ensure!(
+                        kingfisher_scanner::validation::http_validation::is_ssrf_safe_ip(
+                            &addr.ip()
+                        ),
+                        "Hugging Face download redirect target resolves to a blocked internal IP"
+                    );
+                }
+            }
+            None => anyhow::bail!("Hugging Face download redirect target is missing a host"),
+        }
+    }
+    Ok(())
+}
+
+async fn download_bucket_object(
+    client: &reqwest::Client,
+    endpoint: &Url,
+    initial_url: Url,
+    auth: &AuthConfig,
+    max_file_size: Option<u64>,
+) -> Result<Option<Vec<u8>>> {
+    let mut current = initial_url;
+    for hop in 0..=HF_MAX_DOWNLOAD_REDIRECTS {
+        let mut req = client.get(current.clone());
+        // Never forward Hugging Face bearer tokens to cross-origin redirect targets.
+        if current.origin() == endpoint.origin() {
+            req = auth.apply(req);
+        }
+        let response = req.send().await.context("Cannot download Hugging Face bucket object")?;
+        if response.status().is_redirection() {
+            anyhow::ensure!(
+                hop < HF_MAX_DOWNLOAD_REDIRECTS,
+                "Hugging Face bucket object download exceeded maximum redirects"
+            );
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| anyhow!("Hugging Face redirect missing Location header"))?;
+            let next = current.join(location).context("Invalid Hugging Face redirect Location")?;
+            validate_download_redirect_target(endpoint, &next).await?;
+            current = next;
+            continue;
+        }
+        let response = check_api_status(response, auth, "bucket object download").await?;
+        if max_file_size
+            .is_some_and(|limit| response.content_length().is_some_and(|len| len > limit))
+        {
+            return Ok(None);
+        }
+        return read_object_body(response, max_file_size).await;
+    }
+    Err(anyhow!("Hugging Face bucket object download exceeded maximum redirects"))
+}
+
+async fn read_object_body(
+    mut response: reqwest::Response,
+    limit: Option<u64>,
+) -> Result<Option<Vec<u8>>> {
+    let mut data = Vec::new();
+    while let Some(chunk) =
+        response.chunk().await.context("Cannot read Hugging Face bucket object body")?
+    {
+        if limit.is_some_and(|max| data.len() as u64 + chunk.len() as u64 > max) {
+            return Ok(None);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(Some(data))
 }
 
 fn encode_bucket_path(path: &str) -> String {
@@ -893,6 +1053,10 @@ where
     F: FnMut(&BucketTarget, String, Vec<u8>) -> Result<()>,
 {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(
+            kingfisher_scanner::validation::http_validation::SsrfSafeResolver::new(false),
+        ))
         .resource_timeout(Duration::from_secs(120))
         .danger_accept_invalid_certs(ignore_certs)
         .user_agent(GLOBAL_USER_AGENT.as_str())
@@ -929,7 +1093,7 @@ where
     F: FnMut(&BucketTarget, String, Vec<u8>) -> Result<()>,
 {
     selection.check()?;
-    let exclude_globset = build_exclude_globset(exclude_patterns)?;
+    let exclude_globset = crate::build_exclude_globset(exclude_patterns)?;
     // Combine overlapping explicit bucket targets before enumerating any content.
     let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for target in targets {
@@ -947,19 +1111,19 @@ where
         let selected = selected.within_prefix(None).expect("nonempty bucket selection");
         let bucket = BucketTarget::new(bucket_id, None);
         let policy = (&selected, max_file_size, exclude_patterns);
-        let mut cache =
-            cache_dir.map(|dir| ObjectCache::open(dir, &bucket.uri(), &policy)).transpose()?;
+        let cache_source = format!("{}|{}", api_base.origin().ascii_serialization(), bucket.uri());
+        let auth_scope = auth.cache_auth_scope();
+        let mut cache = cache_dir
+            .map(|dir| ObjectCache::open_scoped(dir, &cache_source, &auth_scope, &policy))
+            .transpose()?;
         let mut seen_objects = HashSet::new();
-        if let Some(cache) = &cache {
-            for key in cache.completed_objects() {
-                visitor(&bucket, key.clone(), cache.read(&key)?)?;
-                seen_objects.insert(key);
-                visited += 1;
-            }
-        }
+        // Defer replaying previously checkpointed objects until the current credentials
+        // have successfully listed the bucket.
+        let mut pending_replay =
+            cache.as_ref().map(|cache| cache.completed_objects()).unwrap_or_default();
         let scopes = selected.listing_prefixes(None);
-        for scope in scopes {
-            if cache.as_ref().is_some_and(|cache| cache.scope_complete(&scope)) {
+        for scope in &scopes {
+            if cache.as_ref().is_some_and(|cache| cache.scope_complete(scope)) {
                 continue;
             }
             let target = BucketTarget::new(
@@ -969,7 +1133,7 @@ where
             let initial = bucket_tree_url(api_base, &target)?;
             let mut current = cache
                 .as_ref()
-                .and_then(|cache| cache.continuation_token(&scope))
+                .and_then(|cache| cache.continuation_token(scope))
                 .map(|token| Url::parse(&token))
                 .transpose()?
                 .unwrap_or_else(|| initial.clone());
@@ -991,6 +1155,20 @@ where
                     .context("Cannot list Hugging Face bucket objects")?;
                 let context = format!("objects in bucket {}", bucket.bucket_id());
                 let response = check_api_status(response, auth, &context).await?;
+                if !pending_replay.is_empty()
+                    && let Some(cache) = &cache
+                {
+                    for key in std::mem::take(&mut pending_replay) {
+                        // Earlier checkpoints only matched the literal glob and could
+                        // contain objects beneath a now-excluded directory.
+                        if exclude_globset.as_ref().is_some_and(|set| set.is_match(&key)) {
+                            continue;
+                        }
+                        visitor(&bucket, key.clone(), cache.read(&key)?)?;
+                        seen_objects.insert(key);
+                        visited += 1;
+                    }
+                }
                 let next = response
                     .headers()
                     .get(LINK)
@@ -1003,7 +1181,9 @@ where
                         "Hugging Face pagination left its configured listing scope"
                     );
                 }
-                let body = response.bytes().await?;
+                let body =
+                    crate::util::read_response_bytes_limited(response, HF_API_RESPONSE_MAX_BYTES)
+                        .await?;
                 let entries = parse_response_items::<BucketTreeEntry>(&body, &context)?;
                 for entry in entries {
                     if entry.entry_type != "file"
@@ -1012,6 +1192,10 @@ where
                         || max_file_size.is_some_and(|limit| entry.size > limit)
                         || seen_objects.contains(&entry.path)
                     {
+                        continue;
+                    }
+                    if let Err(err) = validate_bucket_relative_path(&entry.path) {
+                        warn!(path = %entry.path, error = %err, "Skipping unsafe Hugging Face bucket object path");
                         continue;
                     }
                     let version = ObjectVersion {
@@ -1030,16 +1214,13 @@ where
                         Vec::new()
                     } else {
                         let url = bucket_download_url(endpoint, bucket.bucket_id(), &entry.path)?;
-                        let response = auth
-                            .apply(client.get(url))
-                            .send()
-                            .await
-                            .context("Cannot download Hugging Face bucket object")?;
-                        check_api_status(response, auth, "bucket object download")
-                            .await?
-                            .bytes()
-                            .await?
-                            .to_vec()
+                        let Some(bytes) =
+                            download_bucket_object(client, endpoint, url, auth, max_file_size)
+                                .await?
+                        else {
+                            continue;
+                        };
+                        bytes
                     };
                     if let Some(cache) = &mut cache {
                         cache.store(&entry.path, version, &bytes)?;
@@ -1049,12 +1230,37 @@ where
                     visited += 1;
                 }
                 if let Some(cache) = &mut cache {
-                    cache.finish_page(&scope, next.as_ref().map(ToString::to_string))?;
+                    cache.finish_page(scope, next.as_ref().map(ToString::to_string))?;
                 }
                 match next {
                     Some(next) => current = next,
                     None => break,
                 }
+            }
+        }
+        if !pending_replay.is_empty()
+            && let Some(cache) = &cache
+        {
+            let probe_scope = scopes.first().map(String::as_str).unwrap_or("");
+            let probe_target = BucketTarget::new(
+                bucket.bucket_id.clone(),
+                (!probe_scope.is_empty()).then(|| probe_scope.trim_end_matches('/').to_owned()),
+            );
+            let probe_url = bucket_tree_url(api_base, &probe_target)?;
+            let response = auth
+                .apply(client.get(probe_url))
+                .send()
+                .await
+                .context("Cannot verify access to Hugging Face bucket before cache replay")?;
+            let context = format!("objects in bucket {}", bucket.bucket_id());
+            let _ = check_api_status(response, auth, &context).await?;
+            for key in std::mem::take(&mut pending_replay) {
+                if exclude_globset.as_ref().is_some_and(|set| set.is_match(&key)) {
+                    continue;
+                }
+                visitor(&bucket, key.clone(), cache.read(&key)?)?;
+                seen_objects.insert(key);
+                visited += 1;
             }
         }
         if let Some(cache) = &mut cache {
@@ -1461,6 +1667,7 @@ mod tests {
                 {"type":"file","path":"configs/photo.png","size":6},
                 {"type":"file","path":"configs/large.env","size":1000},
                 {"type":"file","path":"configs/glob.env","size":6},
+                {"type":"file","path":"configs/vendor/library.env","size":6},
                 {"type":"file","path":"outside/key.env","size":6}
             ])))
             .expect(1)
@@ -1489,7 +1696,7 @@ mod tests {
             &targets,
             &super::AuthConfig::default(),
             Some(100),
-            &["**/glob.env".into()],
+            &["**/glob.env".into(), "vendor/".into()],
             &selection,
             None,
             |_, key, _| {
@@ -1755,5 +1962,246 @@ mod tests {
     fn truncate_for_display_adds_ellipsis() {
         assert_eq!(truncate_for_display("abcdef", 3), "abc…");
         assert_eq!(truncate_for_display("abc", 5), "abc");
+    }
+
+    #[tokio::test]
+    async fn bucket_cache_isolates_credentials_and_does_not_replay_before_listing_succeeds() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path, query_param, query_param_is_missing},
+        };
+
+        let server = MockServer::start().await;
+        let api_base = Url::parse(&format!("{}/api/", server.uri())).unwrap();
+        let endpoint = Url::parse(&format!("{}/", server.uri())).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let target = BucketTarget::new("owner/private".into(), None);
+        let auth_a = AuthConfig { token: Some("hf_token_a".into()) };
+        let auth_b = AuthConfig { token: Some("hf_token_b".into()) };
+        let anon = AuthConfig { token: None };
+        assert_ne!(auth_a.cache_auth_scope(), auth_b.cache_auth_scope());
+        assert_ne!(auth_a.cache_auth_scope(), anon.cache_auth_scope());
+
+        // Principal A finishes page 1, fails page 2 -> checkpoint stored in cache_dir.
+        let next_link = format!(
+            "<{}/api/buckets/owner/private/tree?recursive=true&cursor=p2>; rel=\"next\"",
+            server.uri()
+        );
+        Mock::given(method("GET"))
+            .and(path("/api/buckets/owner/private/tree"))
+            .and(query_param_is_missing("cursor"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("link", next_link)
+                    .set_body_json(serde_json::json!([{"type":"file","path":"secret.env","size":6,"xetHash":"h1"}])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/buckets/owner/private/resolve/secret%2Eenv"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("secret"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/buckets/owner/private/tree"))
+            .and(query_param("cursor", "p2"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        assert!(
+            visit_bucket_objects_at(
+                &http,
+                &api_base,
+                &endpoint,
+                std::slice::from_ref(&target),
+                &auth_a,
+                None,
+                &[],
+                &PathSelection::default(),
+                Some(root.path()),
+                |_, _, _| Ok(()),
+            )
+            .await
+            .is_err()
+        );
+        server.verify().await;
+        server.reset().await;
+
+        // 1) Principal A gets 403 on resume -> must not replay cached objects.
+        Mock::given(method("GET"))
+            .and(path("/api/buckets/owner/private/tree"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut replayed = Vec::new();
+        assert!(
+            visit_bucket_objects_at(
+                &http,
+                &api_base,
+                &endpoint,
+                std::slice::from_ref(&target),
+                &auth_a,
+                None,
+                &[],
+                &PathSelection::default(),
+                Some(root.path()),
+                |_, key, _| {
+                    replayed.push(key);
+                    Ok(())
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert!(replayed.is_empty());
+        server.verify().await;
+        server.reset().await;
+
+        // 2) Anonymous and principal B get isolated namespaces and see none of principal A's objects.
+        Mock::given(method("GET"))
+            .and(path("/api/buckets/owner/private/tree"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let mut seen = Vec::new();
+        visit_bucket_objects_at(
+            &http,
+            &api_base,
+            &endpoint,
+            std::slice::from_ref(&target),
+            &anon,
+            None,
+            &[],
+            &PathSelection::default(),
+            Some(root.path()),
+            |_, key, _| {
+                seen.push(key);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        visit_bucket_objects_at(
+            &http,
+            &api_base,
+            &endpoint,
+            &[target],
+            &auth_b,
+            None,
+            &[],
+            &PathSelection::default(),
+            Some(root.path()),
+            |_, key, _| {
+                seen.push(key);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(seen.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bucket_paths_reject_traversal_and_enforce_streaming_size_limit() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        let api_base = Url::parse(&format!("{}/api/", server.uri())).unwrap();
+        let endpoint = Url::parse(&format!("{}/", server.uri())).unwrap();
+
+        assert!(validate_bucket_relative_path("../secret").is_err());
+        assert!(validate_bucket_relative_path("a/%2e%2e/b").is_err());
+        assert!(bucket_download_url(&endpoint, "owner/data", "../../etc/passwd").is_err());
+
+        Mock::given(method("GET"))
+            .and(path("/api/buckets/owner/data/tree"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"type":"file","path":"../../escape.env","size":4},
+                {"type":"file","path":"oversize.env","size":4},
+                {"type":"file","path":"ok.env","size":4}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Listed size claims 4 bytes, actual body exceeds max_file_size = 8.
+        Mock::given(method("GET"))
+            .and(path("/buckets/owner/data/resolve/oversize%2Eenv"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("0123456789abcdef"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/buckets/owner/data/resolve/ok%2Eenv"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("good"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client =
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let mut seen = Vec::new();
+        visit_bucket_objects_at(
+            &client,
+            &api_base,
+            &endpoint,
+            &[BucketTarget::new("owner/data".into(), None)],
+            &AuthConfig::default(),
+            Some(8),
+            &[],
+            &PathSelection::default(),
+            None,
+            |_, key, bytes| {
+                seen.push((key, bytes));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen, vec![("ok.env".to_string(), b"good".to_vec())]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn download_redirects_block_unsafe_targets_and_do_not_leak_tokens() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        let other = MockServer::start().await;
+        let endpoint = Url::parse(&format!("{}/", server.uri())).unwrap();
+        let auth = AuthConfig { token: Some("hf_secret_token".into()) };
+
+        // Cross-origin HTTP redirect to another loopback server must be rejected.
+        Mock::given(method("GET"))
+            .and(path("/buckets/owner/data/resolve/bad%2Eenv"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/stolen", other.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client =
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let url = bucket_download_url(&endpoint, "owner/data", "bad.env").unwrap();
+        assert!(download_bucket_object(&client, &endpoint, url, &auth, Some(1024)).await.is_err());
+        assert!(other.received_requests().await.unwrap().is_empty());
+
+        // Metadata / private IP redirect target must be rejected even over HTTPS.
+        let imds = Url::parse("https://169.254.169.254/latest/meta-data/").unwrap();
+        assert!(validate_download_redirect_target(&endpoint, &imds).await.is_err());
     }
 }

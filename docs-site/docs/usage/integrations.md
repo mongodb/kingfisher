@@ -134,7 +134,7 @@ Docker example:
 docker run --rm \
   -e KF_AWS_KEY=AKIA... \
   -e KF_AWS_SECRET=g5nYW... \
-  ghcr.io/mongodb/kingfisher:latest \
+  ghcr.io/mongodb/kingfisher:2.23.0@sha256:2e8dd1e9e27f533401824f73626ffb142f405c38cd3977e068dfd48272c4f61d \
     scan s3 bucket-name
 ```
 
@@ -248,8 +248,8 @@ emulators, and redirects are rejected.
 
 ## Docker
 
-Kingfisher first tries to export a locally available image through the Docker Engine API using
-Bollard. If that fails, it tries the Docker CLI when available. Registry fallback via OCI
+Kingfisher first tries to export a locally available image directly through the Docker Engine
+API. If that fails, it tries the Docker CLI when available. Registry fallback via OCI
 requires confirmed local image absence, or both Docker surfaces being unavailable.
 Failed exports and inconclusive local lookups are reported as errors.
 Registry pulls and archive scans do not require Docker.

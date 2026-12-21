@@ -138,5 +138,11 @@ rules:
             let r = http.get("https://" + resource + ".openai.azure.com/openai/v1/models",
               {"api-key": token, "Accept": "application/json"});
             r.status == 200 && r.json.object == "list" && type(r.json.data) == "array" ?
-              {"result": "valid"} : validate.unknown(r)
+              {"result": "valid", "analysis": {"resource": resource, "model_count": len(r.json.data)}}
+              : validate.unknown(r)
           ) : {"result": "skipped", "reason": "invalid Azure OpenAI resource label or key format"}
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"account": {"id": a.resource, "name": a.resource + ".openai.azure.com"}},
+            "metadata": {"model_count": a.model_count},
+            "capabilities": analysis.capabilities({"read": true})}

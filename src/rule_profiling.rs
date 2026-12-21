@@ -109,7 +109,9 @@ impl ConcurrentRuleProfiler {
 
     pub fn generate_report(&self) -> Vec<RuleStats> {
         let mut stats: Vec<_> = self.inner.read().rules.values().cloned().collect();
-        stats.sort_by_key(|b| std::cmp::Reverse(b.slowest_match_time));
+        crate::util::sort_stable_by(&mut stats, |a, b| {
+            b.slowest_match_time.cmp(&a.slowest_match_time)
+        });
         stats
     }
 }

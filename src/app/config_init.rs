@@ -2,17 +2,17 @@
 
 use std::io::Write;
 
+use crate::cli::{self, GlobalArgs};
 use anyhow::{Context, Result};
-use kingfisher::cli::{self, GlobalArgs};
 use tracing::info;
 
 /// Run `kingfisher config <subcommand>`.
 pub(crate) fn run_config_command(
-    config_args: kingfisher::cli::commands::config_command::ConfigArgs,
+    config_args: crate::cli::commands::config_command::ConfigArgs,
     global_args: &GlobalArgs,
     top_matches: &clap::ArgMatches,
 ) -> Result<()> {
-    use kingfisher::cli::commands::config_command::ConfigSubcommand;
+    use crate::cli::commands::config_command::ConfigSubcommand;
 
     match config_args.command {
         ConfigSubcommand::Init(init_args) => {
@@ -25,14 +25,7 @@ pub(crate) fn run_config_command(
 
             match init_args.out.as_deref() {
                 Some(path) => {
-                    if !init_args.force && path.exists() {
-                        anyhow::bail!(
-                            "{} already exists. Pass --force to overwrite.",
-                            path.display()
-                        );
-                    }
-                    std::fs::write(path, &yaml)
-                        .with_context(|| format!("write {}", path.display()))?;
+                    write_config_file(path, &yaml, init_args.force)?;
                     info!("wrote {}", path.display());
                 }
                 None => {
@@ -45,19 +38,37 @@ pub(crate) fn run_config_command(
     Ok(())
 }
 
+/// Write a generated config file without following symlinks at the target path.
+/// Without `force`, uses atomic `create_new` (`O_CREAT | O_EXCL`) to avoid TOCTOU races.
+fn write_config_file(path: &std::path::Path, yaml: &str, force: bool) -> Result<()> {
+    let mut file = if force {
+        crate::util::create_no_follow(path).with_context(|| format!("write {}", path.display()))?
+    } else {
+        match crate::util::create_new_no_follow(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                anyhow::bail!("{} already exists. Pass --force to overwrite.", path.display());
+            }
+            Err(err) => return Err(err).with_context(|| format!("write {}", path.display())),
+        }
+    };
+    file.write_all(yaml.as_bytes()).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
 /// Reverse of `apply_config`: walk the user-supplied flags from `ArgMatches`
-/// and emit a [`kingfisher::cli::config::KingfisherConfig`] containing only the flags the user
+/// and emit a [`crate::cli::config::KingfisherConfig`] containing only the flags the user
 /// actually passed (CLI defaults are left out so the YAML stays minimal).
 pub(crate) fn build_config_yaml(
     scan_args: &cli::commands::scan::ScanArgs,
     global_args: &GlobalArgs,
     sub_matches: &clap::ArgMatches,
 ) -> Result<String> {
-    use clap::parser::ValueSource;
-    use kingfisher::cli::config::{
+    use crate::cli::config::{
         AlertsConfig, AlertsDefaultsConfig, BaselineConfig, FiltersConfig, GitConfig, GlobalConfig,
         KingfisherConfig, OutputConfig, RulesConfig, ScanConfig, ValidationConfig, WebhookConfig,
     };
+    use clap::parser::ValueSource;
     use std::collections::BTreeMap;
 
     fn user_set(matches: &clap::ArgMatches, id: &str) -> bool {
@@ -192,6 +203,9 @@ pub(crate) fn build_config_yaml(
     }
     if !scan_args.content_filtering_args.exclude.is_empty() {
         filters.exclude = scan_args.content_filtering_args.exclude.clone();
+    }
+    if user_set(sub_matches, "exclude_vendor") {
+        filters.exclude_vendor = Some(scan_args.content_filtering_args.exclude_vendor);
     }
     if user_set(sub_matches, "max_file_size_mb") {
         filters.max_file_size_mb = Some(scan_args.content_filtering_args.max_file_size_mb);
@@ -368,7 +382,7 @@ pub(crate) fn build_config_yaml(
 
     // Serialize, then prune null/empty mappings so the YAML is concise.
     let mut value =
-        yaml_serde::to_value(&cfg).context("serialize KingfisherConfig to YAML value")?;
+        serde_json::to_value(&cfg).context("serialize KingfisherConfig to JSON value")?;
     prune_empty(&mut value);
     let mut yaml = yaml_serde::to_string(&value).context("emit YAML")?;
 
@@ -383,34 +397,51 @@ pub(crate) fn build_config_yaml(
     Ok(yaml)
 }
 
-/// Recursively drop `null` values, empty sequences, and empty mappings from
-/// a [`yaml_serde::Value`]. Used by `build_config_yaml` to keep the output
+/// Recursively drop `null` values, empty arrays, and empty objects from
+/// a [`serde_json::Value`]. Used by `build_config_yaml` to keep the output
 /// file as small as the user's actual flag set.
-fn prune_empty(value: &mut yaml_serde::Value) {
-    use yaml_serde::Value;
+fn prune_empty(value: &mut serde_json::Value) {
+    use serde_json::Value;
     match value {
-        Value::Mapping(map) => {
-            let keys: Vec<_> = map.keys().cloned().collect();
-            for k in keys {
-                if let Some(v) = map.get_mut(&k) {
-                    prune_empty(v);
-                    let drop = match v {
-                        Value::Null => true,
-                        Value::Sequence(s) => s.is_empty(),
-                        Value::Mapping(m) => m.is_empty(),
-                        _ => false,
-                    };
-                    if drop {
-                        map.remove(&k);
-                    }
-                }
-            }
+        Value::Object(map) => {
+            map.retain(|_, v| {
+                prune_empty(v);
+                !matches!(v, Value::Null)
+                    && !matches!(v, Value::Array(s) if s.is_empty())
+                    && !matches!(v, Value::Object(m) if m.is_empty())
+            });
         }
-        Value::Sequence(s) => {
+        Value::Array(s) => {
             for v in s.iter_mut() {
                 prune_empty(v);
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_config_file_refuses_existing_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("kingfisher.yaml");
+        write_config_file(&target, "first: true\n", false).unwrap();
+        assert!(write_config_file(&target, "second: true\n", false).is_err());
+        write_config_file(&target, "second: true\n", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second: true\n");
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.txt");
+            std::fs::write(&outside, "sentinel").unwrap();
+            let link = dir.path().join("link.yaml");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(write_config_file(&link, "clobbered\n", false).is_err());
+            assert!(write_config_file(&link, "clobbered\n", true).is_err());
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "sentinel");
+        }
     }
 }

@@ -372,6 +372,9 @@ impl Flow {
     }
 }
 
+const MAX_MULTILINE_CONTEXT_BYTES: usize = 64 * 1024;
+const MAX_MULTILINE_CONTEXT_LINES: usize = 256;
+
 fn context_lines(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     // Yield candidates lazily so a caller that early-exits (`is_break`) once
     // its sink is satisfied stops the scan immediately instead of paying for a
@@ -381,6 +384,8 @@ fn context_lines(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     let mut lines = text.lines();
     let mut current = String::new();
     let mut active = false;
+    let mut stitched_lines = 0usize;
+    let mut structure = Structure::default();
     // A stitched statement produced while handling a source line is buffered
     // here and emitted on the next call, after that line.
     let mut pending: Option<Cow<'_, str>> = None;
@@ -394,19 +399,49 @@ fn context_lines(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
         if let Some(line) = lines.by_ref().next() {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
+                let mut line_consumed = false;
                 if active {
-                    current.push(' ');
-                    current.push_str(trimmed);
-                    let structure = scan_structure(&current);
-                    if multiline_context_complete(&current, structure) {
-                        pending = Some(Cow::Owned(std::mem::take(&mut current)));
+                    if stitched_lines >= MAX_MULTILINE_CONTEXT_LINES
+                        || current.len().saturating_add(1).saturating_add(trimmed.len())
+                            > MAX_MULTILINE_CONTEXT_BYTES
+                    {
+                        if !current.is_empty()
+                            && !extract_literal_values(&current, false).is_empty()
+                        {
+                            pending = Some(Cow::Owned(std::mem::take(&mut current)));
+                        } else {
+                            current.clear();
+                        }
                         active = false;
+                        stitched_lines = 0;
+                        structure = Structure::default();
+                    } else {
+                        line_consumed = true;
+                        current.push(' ');
+                        update_structure(&mut structure, " ");
+                        current.push_str(trimmed);
+                        update_structure(&mut structure, trimmed);
+                        stitched_lines += 1;
+                        if multiline_context_complete(&current, structure) {
+                            pending = Some(Cow::Owned(std::mem::take(&mut current)));
+                            active = false;
+                            stitched_lines = 0;
+                            structure = Structure::default();
+                        }
                     }
-                } else if starts_multiline_context(trimmed) {
+                }
+                if !line_consumed
+                    && !active
+                    && trimmed.len() <= MAX_MULTILINE_CONTEXT_BYTES
+                    && starts_multiline_context(trimmed)
+                {
                     current.push_str(trimmed);
-                    let structure = scan_structure(&current);
+                    structure = scan_structure(trimmed);
+                    stitched_lines = 1;
                     if multiline_context_complete(&current, structure) {
                         current.clear();
+                        stitched_lines = 0;
+                        structure = Structure::default();
                     } else {
                         active = true;
                     }
@@ -428,10 +463,18 @@ fn context_lines(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum OpenLiteral {
+    Quoted { quote: u8, triple: bool, escaped: bool },
+    Backtick,
+    Verbatim,
+    RustRaw { hashes: usize },
+}
+
 #[derive(Clone, Copy, Default)]
 struct Structure {
     depth: i32,
-    unclosed_literal: bool,
+    unclosed_literal: Option<OpenLiteral>,
 }
 
 fn starts_multiline_context(line: &str) -> bool {
@@ -444,11 +487,11 @@ fn starts_multiline_context(line: &str) -> bool {
     }
 
     let structure = scan_structure(line);
-    structure.unclosed_literal || structure.depth > 0 || statement_needs_more(line)
+    structure.unclosed_literal.is_some() || structure.depth > 0 || statement_needs_more(line)
 }
 
 fn multiline_context_complete(statement: &str, structure: Structure) -> bool {
-    !structure.unclosed_literal
+    structure.unclosed_literal.is_none()
         && structure.depth <= 0
         && !statement_needs_more(statement)
         && !extract_literal_values(statement, false).is_empty()
@@ -517,13 +560,172 @@ fn statement_needs_more(statement: &str) -> bool {
 }
 
 fn scan_structure(input: &str) -> Structure {
-    let bytes = input.as_bytes();
     let mut structure = Structure::default();
+    update_structure(&mut structure, input);
+    structure
+}
+
+fn detect_open_literal(slice: &str) -> OpenLiteral {
+    let bytes = slice.as_bytes();
+    if matches!(bytes.first(), Some(b'`')) {
+        return OpenLiteral::Backtick;
+    }
+    if (matches!(bytes.first(), Some(b'@')) && matches!(bytes.get(1), Some(b'"')))
+        || (matches!(bytes.first(), Some(b'$' | b'@'))
+            && matches!(bytes.get(1), Some(b'@' | b'$'))
+            && bytes[0] != bytes[1]
+            && matches!(bytes.get(2), Some(b'"')))
+    {
+        return OpenLiteral::Verbatim;
+    }
+    if matches!(bytes.first(), Some(b'r' | b'R')) {
+        let mut i = 1;
+        while matches!(bytes.get(i), Some(b'#')) {
+            i += 1;
+        }
+        if matches!(bytes.get(i), Some(b'"')) {
+            return OpenLiteral::RustRaw { hashes: i - 1 };
+        }
+    }
+    if matches!(bytes.first(), Some(b'b' | b'B')) && matches!(bytes.get(1), Some(b'r' | b'R')) {
+        let mut i = 2;
+        while matches!(bytes.get(i), Some(b'#')) {
+            i += 1;
+        }
+        if matches!(bytes.get(i), Some(b'"')) {
+            return OpenLiteral::RustRaw { hashes: i - 2 };
+        }
+    }
+    let mut quote_idx = 0;
+    if matches!(bytes.first(), Some(b'$')) {
+        quote_idx = 1;
+    } else if !matches!(bytes.first(), Some(b'\'' | b'"')) {
+        while quote_idx < bytes.len() && quote_idx < 3 && is_string_prefix_byte(bytes[quote_idx]) {
+            quote_idx += 1;
+        }
+    }
+    let quote = bytes.get(quote_idx).copied().unwrap_or(b'"');
+    let triple = quote_idx + 2 < bytes.len()
+        && bytes[quote_idx + 1] == quote
+        && bytes[quote_idx + 2] == quote;
+    let body_start = quote_idx + if triple { 3 } else { 1 };
+    let mut escaped = false;
+    if !triple && body_start <= bytes.len() {
+        let mut i = body_start;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                escaped = true;
+                break;
+            }
+            i += 1;
+        }
+    }
+    OpenLiteral::Quoted { quote, triple, escaped }
+}
+
+fn update_structure(structure: &mut Structure, input: &str) {
+    let bytes = input.as_bytes();
     let mut idx = 0;
+
+    if let Some(open) = structure.unclosed_literal {
+        match open {
+            OpenLiteral::Quoted { quote, triple, mut escaped } => {
+                let mut closed = false;
+                while idx < bytes.len() {
+                    if !triple && escaped {
+                        escaped = false;
+                        idx += 1;
+                        continue;
+                    }
+                    if !triple && bytes[idx] == b'\\' {
+                        escaped = true;
+                        idx += 1;
+                        continue;
+                    }
+                    if triple {
+                        if idx + 2 < bytes.len()
+                            && bytes[idx] == quote
+                            && bytes[idx + 1] == quote
+                            && bytes[idx + 2] == quote
+                        {
+                            idx += 3;
+                            closed = true;
+                            break;
+                        }
+                    } else if bytes[idx] == quote {
+                        idx += 1;
+                        closed = true;
+                        break;
+                    }
+                    idx += 1;
+                }
+                structure.unclosed_literal = if closed {
+                    None
+                } else {
+                    Some(OpenLiteral::Quoted { quote, triple, escaped })
+                };
+            }
+            OpenLiteral::Backtick => {
+                let mut closed = false;
+                while idx < bytes.len() {
+                    if bytes[idx] == b'`' {
+                        idx += 1;
+                        closed = true;
+                        break;
+                    }
+                    idx += 1;
+                }
+                if closed {
+                    structure.unclosed_literal = None;
+                }
+            }
+            OpenLiteral::Verbatim => {
+                let mut closed = false;
+                while idx < bytes.len() {
+                    if bytes[idx] == b'"' {
+                        if matches!(bytes.get(idx + 1), Some(b'"')) {
+                            idx += 2;
+                            continue;
+                        }
+                        idx += 1;
+                        closed = true;
+                        break;
+                    }
+                    idx += 1;
+                }
+                if closed {
+                    structure.unclosed_literal = None;
+                }
+            }
+            OpenLiteral::RustRaw { hashes } => {
+                let mut closed = false;
+                while idx < bytes.len() {
+                    if bytes[idx] == b'"'
+                        && idx + 1 + hashes <= bytes.len()
+                        && bytes[idx + 1..idx + 1 + hashes].iter().all(|ch| *ch == b'#')
+                    {
+                        idx += 1 + hashes;
+                        closed = true;
+                        break;
+                    }
+                    idx += 1;
+                }
+                if closed {
+                    structure.unclosed_literal = None;
+                }
+            }
+        }
+    }
 
     while idx < bytes.len() {
         if let Some(span) = parse_any_literal_span(input, idx) {
-            structure.unclosed_literal |= !span.closed;
+            if !span.closed {
+                structure.unclosed_literal = Some(detect_open_literal(&input[idx..]));
+            }
             idx = span.end;
             continue;
         }
@@ -535,8 +737,6 @@ fn scan_structure(input: &str) -> Structure {
         }
         idx += 1;
     }
-
-    structure
 }
 
 fn emit_assignment_literals<F>(line: &str, keep_full_key: bool, sink: &mut F) -> Flow
@@ -1042,40 +1242,8 @@ fn extract_literal_values(input: &str, allow_bare: bool) -> Vec<String> {
         }
 
         match bytes[idx] {
-            b' ' | b'\t' | b'\r' | b'\n' | b',' => {
+            b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'(' | b')' | b'{' | b'}' => {
                 idx += 1;
-            }
-            b'[' | b'(' | b'{' => {
-                let (close, start) = match bytes[idx] {
-                    b'[' => (b']', idx + 1),
-                    b'(' => (b')', idx + 1),
-                    _ => (b'}', idx + 1),
-                };
-                idx += 1;
-                let mut depth = 1usize;
-                let inner_start = start;
-                while idx < bytes.len() && depth > 0 {
-                    if let Some(span) = parse_any_literal_span(input, idx) {
-                        idx = span.end;
-                        continue;
-                    }
-
-                    match bytes[idx] {
-                        ch if ch == bytes[start - 1] => {
-                            depth += 1;
-                            idx += 1;
-                        }
-                        ch if ch == close => {
-                            depth -= 1;
-                            if depth == 0 {
-                                let inner = &input[inner_start..idx];
-                                values.extend(extract_literal_values(inner, allow_bare));
-                            }
-                            idx += 1;
-                        }
-                        _ => idx += 1,
-                    }
-                }
             }
             ch if ch.is_ascii_digit() || ch == b'+' || ch == b'-' => {
                 let start = idx;
@@ -1222,8 +1390,8 @@ impl CommentStyle {
 // are single-byte ASCII.  Interior bytes of multi-byte UTF-8 sequences
 // have their high bit set (0x80..0xFF) so they can never collide with
 // those ASCII delimiters.  The cast produces a garbage char for non-ASCII
-// bytes, but the output is only consumed by regex patterns that match
-// ASCII identifiers and quoted strings, so this is harmless.
+// Strips comments while copying UTF-8 bytes verbatim so multi-byte characters
+// inside string literals and identifiers are never mangled.
 fn strip_comments(source: &str, style: CommentStyle) -> String {
     #[derive(Clone, Copy)]
     enum StringState {
@@ -1236,7 +1404,7 @@ fn strip_comments(source: &str, style: CommentStyle) -> String {
     }
 
     let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
+    let mut out = Vec::with_capacity(source.len());
     let mut idx = 0usize;
     let mut string_state: Option<StringState> = None;
     let mut in_block_comment = false;
@@ -1248,7 +1416,7 @@ fn strip_comments(source: &str, style: CommentStyle) -> String {
                 idx += 2;
             } else {
                 if bytes[idx] == b'\n' {
-                    out.push('\n');
+                    out.push(b'\n');
                 }
                 idx += 1;
             }
@@ -1258,9 +1426,9 @@ fn strip_comments(source: &str, style: CommentStyle) -> String {
         if let Some(state) = string_state {
             match state {
                 StringState::Single => {
-                    out.push(bytes[idx] as char);
+                    out.push(bytes[idx]);
                     if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
-                        out.push(bytes[idx + 1] as char);
+                        out.push(bytes[idx + 1]);
                         idx += 2;
                         continue;
                     }
@@ -1270,9 +1438,9 @@ fn strip_comments(source: &str, style: CommentStyle) -> String {
                     idx += 1;
                 }
                 StringState::Double => {
-                    out.push(bytes[idx] as char);
+                    out.push(bytes[idx]);
                     if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
-                        out.push(bytes[idx + 1] as char);
+                        out.push(bytes[idx + 1]);
                         idx += 2;
                         continue;
                     }
@@ -1282,17 +1450,17 @@ fn strip_comments(source: &str, style: CommentStyle) -> String {
                     idx += 1;
                 }
                 StringState::Backtick => {
-                    out.push(bytes[idx] as char);
+                    out.push(bytes[idx]);
                     if bytes[idx] == b'`' {
                         string_state = None;
                     }
                     idx += 1;
                 }
                 StringState::Verbatim => {
-                    out.push(bytes[idx] as char);
+                    out.push(bytes[idx]);
                     if bytes[idx] == b'"' {
                         if idx + 1 < bytes.len() && bytes[idx + 1] == b'"' {
-                            out.push('"');
+                            out.push(b'"');
                             idx += 2;
                             continue;
                         }
@@ -1301,14 +1469,14 @@ fn strip_comments(source: &str, style: CommentStyle) -> String {
                     idx += 1;
                 }
                 StringState::TripleSingle => {
-                    out.push(bytes[idx] as char);
+                    out.push(bytes[idx]);
                     if idx + 2 < bytes.len()
                         && bytes[idx] == b'\''
                         && bytes[idx + 1] == b'\''
                         && bytes[idx + 2] == b'\''
                     {
-                        out.push('\'');
-                        out.push('\'');
+                        out.push(b'\'');
+                        out.push(b'\'');
                         idx += 3;
                         string_state = None;
                         continue;
@@ -1316,14 +1484,14 @@ fn strip_comments(source: &str, style: CommentStyle) -> String {
                     idx += 1;
                 }
                 StringState::TripleDouble => {
-                    out.push(bytes[idx] as char);
+                    out.push(bytes[idx]);
                     if idx + 2 < bytes.len()
                         && bytes[idx] == b'"'
                         && bytes[idx + 1] == b'"'
                         && bytes[idx + 2] == b'"'
                     {
-                        out.push('"');
-                        out.push('"');
+                        out.push(b'"');
+                        out.push(b'"');
                         idx += 3;
                         string_state = None;
                         continue;
@@ -1367,8 +1535,8 @@ fn strip_comments(source: &str, style: CommentStyle) -> String {
             && bytes[idx] == b'@'
             && bytes[idx + 1] == b'"'
         {
-            out.push('@');
-            out.push('"');
+            out.push(b'@');
+            out.push(b'"');
             idx += 2;
             string_state = Some(StringState::Verbatim);
             continue;
@@ -1380,9 +1548,9 @@ fn strip_comments(source: &str, style: CommentStyle) -> String {
             && bytes[idx + 1] == b'$'
             && bytes[idx + 2] == b'"'
         {
-            out.push('@');
-            out.push('$');
-            out.push('"');
+            out.push(b'@');
+            out.push(b'$');
+            out.push(b'"');
             idx += 3;
             string_state = Some(StringState::Verbatim);
             continue;
@@ -1390,17 +1558,17 @@ fn strip_comments(source: &str, style: CommentStyle) -> String {
 
         if style.triple_quotes && idx + 2 < bytes.len() {
             if bytes[idx] == b'\'' && bytes[idx + 1] == b'\'' && bytes[idx + 2] == b'\'' {
-                out.push('\'');
-                out.push('\'');
-                out.push('\'');
+                out.push(b'\'');
+                out.push(b'\'');
+                out.push(b'\'');
                 idx += 3;
                 string_state = Some(StringState::TripleSingle);
                 continue;
             }
             if bytes[idx] == b'"' && bytes[idx + 1] == b'"' && bytes[idx + 2] == b'"' {
-                out.push('"');
-                out.push('"');
-                out.push('"');
+                out.push(b'"');
+                out.push(b'"');
+                out.push(b'"');
                 idx += 3;
                 string_state = Some(StringState::TripleDouble);
                 continue;
@@ -1409,28 +1577,28 @@ fn strip_comments(source: &str, style: CommentStyle) -> String {
 
         match bytes[idx] {
             b'\'' => {
-                out.push('\'');
+                out.push(b'\'');
                 string_state = Some(StringState::Single);
                 idx += 1;
             }
             b'"' => {
-                out.push('"');
+                out.push(b'"');
                 string_state = Some(StringState::Double);
                 idx += 1;
             }
             b'`' if style.backticks => {
-                out.push('`');
+                out.push(b'`');
                 string_state = Some(StringState::Backtick);
                 idx += 1;
             }
             _ => {
-                out.push(bytes[idx] as char);
+                out.push(bytes[idx]);
                 idx += 1;
             }
         }
     }
 
-    out
+    String::from_utf8(out).expect("ASCII comment stripping preserves valid UTF-8")
 }
 
 #[cfg(test)]
@@ -1787,5 +1955,65 @@ mod tests {
             Flow::Continue
         ));
         assert!(texts.iter().any(|text| text == "password= = secret123"), "got {texts:?}");
+    }
+
+    #[test]
+    fn deeply_nested_brackets_extract_literals_without_stack_overflow() {
+        let depth = 50_000;
+        let mut input = String::with_capacity(depth * 2 + 16);
+        for _ in 0..depth {
+            input.push('[');
+        }
+        input.push_str(r#""deep_secret""#);
+        for _ in 0..depth {
+            input.push(']');
+        }
+        let vals = extract_literal_values(&input, false);
+        assert_eq!(vals, vec![r#""deep_secret""#]);
+    }
+
+    #[test]
+    fn strip_comments_preserves_multibyte_utf8_in_literals() {
+        let src = "let password = \"pässwörd_秘密_🔑\"; // trailing comment\n";
+        let stripped = strip_comments(src, CommentStyle::c_style());
+        assert!(stripped.contains("\"pässwörd_秘密_🔑\""), "got: {stripped}");
+        assert!(!stripped.contains("trailing comment"));
+    }
+
+    #[test]
+    fn unterminated_multiline_statement_stays_linear_and_bounded() {
+        let mut src = String::from("const secrets = [\n");
+        for i in 0..5_000 {
+            src.push_str(&format!("  \"item_{i}\",\n"));
+        }
+        let lines: Vec<_> = context_lines(&src).collect();
+        assert!(lines.len() >= 5_000);
+        assert!(lines.iter().all(|l| l.len() <= MAX_MULTILINE_CONTEXT_BYTES + 128));
+    }
+
+    #[test]
+    fn uppercase_rust_raw_literals_and_capped_multiline_flush_start_new_context() {
+        assert!(matches!(
+            detect_open_literal(r##"R#"unclosed"##),
+            OpenLiteral::RustRaw { hashes: 1 }
+        ));
+        assert!(matches!(
+            detect_open_literal(r###"BR##"unclosed"###),
+            OpenLiteral::RustRaw { hashes: 2 }
+        ));
+
+        let mut src = String::from("const filler = [\n");
+        for i in 0..MAX_MULTILINE_CONTEXT_LINES {
+            src.push_str(&format!("  \"item_{i}\",\n"));
+        }
+        // This line triggers the flush of `filler` AND starts a new multiline assignment.
+        src.push_str("const next_api_key = [\n  \"synthetic_key_value_123456\"\n];\n");
+        let lines: Vec<_> = context_lines(&src).collect();
+        assert!(
+            lines.iter().any(|text| {
+                text.contains("next_api_key") && text.contains("synthetic_key_value_123456")
+            }),
+            "new multiline context on flush boundary should not be dropped"
+        );
     }
 }

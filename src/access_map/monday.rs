@@ -1,154 +1,55 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use reqwest::{Client, header};
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, json_array, json_bool,
+    json_str, json_string, severity_to_str,
 };
 
 const MONDAY_API: &str = "https://api.monday.com/v2";
 
-#[derive(Deserialize)]
-struct MondayGraphResponse<T> {
-    #[serde(default = "Option::default")]
-    data: Option<T>,
-    #[serde(default)]
-    errors: Option<Vec<MondayGraphError>>,
-}
-
-#[derive(Deserialize)]
-struct MondayGraphError {
-    #[serde(default)]
-    message: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct MeEnvelope {
-    #[serde(default)]
-    me: Option<MondayUser>,
-}
-
-#[derive(Deserialize, Default)]
-struct MondayUser {
-    #[serde(default)]
-    id: Option<serde_json::Value>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    is_admin: Option<bool>,
-    #[serde(default)]
-    is_guest: Option<bool>,
-    #[serde(default)]
-    is_view_only: Option<bool>,
-    #[serde(default)]
-    created_at: Option<String>,
-    #[serde(default)]
-    account: Option<MondayAccount>,
-    #[serde(default)]
-    teams: Vec<MondayTeam>,
-}
-
-#[derive(Deserialize, Default)]
-struct MondayAccount {
-    #[serde(default)]
-    id: Option<serde_json::Value>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    slug: Option<String>,
-    #[serde(default)]
-    plan: Option<MondayPlan>,
-}
-
-#[derive(Deserialize, Default)]
-struct MondayPlan {
-    #[serde(default)]
-    tier: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct MondayTeam {
-    #[serde(default)]
-    name: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct WorkspacesEnvelope {
-    #[serde(default)]
-    workspaces: Vec<MondayWorkspace>,
-}
-
-#[derive(Deserialize, Default)]
-struct MondayWorkspace {
-    #[serde(default)]
-    id: Option<serde_json::Value>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    kind: Option<String>,
-    #[serde(default)]
-    state: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct BoardsEnvelope {
-    #[serde(default)]
-    boards: Vec<MondayBoard>,
-}
-
-#[derive(Deserialize, Default)]
-struct MondayBoard {
-    #[serde(default)]
-    id: Option<serde_json::Value>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    board_kind: Option<String>,
-    #[serde(default)]
-    state: Option<String>,
-}
-
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read monday.com token from {}", path.display()))?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!("monday.com access-map requires a validated token from scan results"));
-    };
+    let token = super::read_credential_file(
+        args,
+        "monday.com token",
+        "monday.com access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build monday.com HTTP client")?;
+    let client = super::build_http_client("monday.com", None)?;
 
     let me = fetch_me(&client, token).await?;
 
+    let me_name = json_string(&me, "name");
+    let me_email = json_string(&me, "email");
+    let is_admin = json_bool(&me, "is_admin").unwrap_or(false);
+    let is_guest = json_bool(&me, "is_guest").unwrap_or(false);
+    let is_view_only = json_bool(&me, "is_view_only").unwrap_or(false);
+
     let username =
-        me.name.clone().or_else(|| me.email.clone()).unwrap_or_else(|| "monday_user".to_string());
+        me_name.clone().or_else(|| me_email.clone()).unwrap_or_else(|| "monday_user".to_string());
 
-    let user_id = me.id.as_ref().map(value_to_string);
-    let account_slug = me.account.as_ref().and_then(|a| a.slug.clone());
-    let account_id = me.account.as_ref().and_then(|a| a.id.as_ref().map(value_to_string));
-    let account_name = me.account.as_ref().and_then(|a| a.name.clone());
-    let plan_tier = me.account.as_ref().and_then(|a| a.plan.as_ref().and_then(|p| p.tier.clone()));
+    let user_id = me.get("id").filter(|v| !v.is_null()).map(value_to_string);
+    let account = me.get("account");
+    let account_slug = account.and_then(|a| json_string(a, "slug"));
+    let account_id =
+        account.and_then(|a| a.get("id")).filter(|v| !v.is_null()).map(value_to_string);
+    let account_name = account.and_then(|a| json_string(a, "name"));
+    let plan_tier = account.and_then(|a| a.get("plan")).and_then(|p| json_string(p, "tier"));
 
-    let access_type = if me.is_guest.unwrap_or(false) {
+    let access_type = if is_guest {
         "guest"
-    } else if me.is_view_only.unwrap_or(false) {
+    } else if is_view_only {
         "viewer"
-    } else if me.is_admin.unwrap_or(false) {
+    } else if is_admin {
         "admin"
     } else {
         "user"
@@ -167,23 +68,22 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     let mut resources = Vec::new();
     let mut risk_notes = Vec::new();
 
-    if me.is_admin.unwrap_or(false) {
-        let role = RoleBinding {
+    if is_admin {
+        roles.push(RoleBinding {
             name: "account_admin".into(),
             source: "monday".into(),
             permissions: vec!["account:admin".into()],
-        };
-        roles.push(role);
+        });
         permissions.admin.push("account:admin".into());
         risk_notes.push("Token is attached to a monday.com account administrator".into());
-    } else if me.is_guest.unwrap_or(false) {
+    } else if is_guest {
         roles.push(RoleBinding {
             name: "guest".into(),
             source: "monday".into(),
             permissions: vec!["account:guest".into()],
         });
         permissions.read_only.push("account:guest".into());
-    } else if me.is_view_only.unwrap_or(false) {
+    } else if is_view_only {
         roles.push(RoleBinding {
             name: "viewer".into(),
             source: "monday".into(),
@@ -199,8 +99,8 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         permissions.risky.push("account:member".into());
     }
 
-    for team in &me.teams {
-        let team_name = team.name.clone().unwrap_or_else(|| "unknown_team".into());
+    for team in json_array(&me, "teams") {
+        let team_name = json_string(team, "name").unwrap_or_else(|| "unknown_team".into());
         roles.push(RoleBinding {
             name: format!("team:{team_name}"),
             source: "monday".into(),
@@ -214,13 +114,11 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     });
 
     for workspace in &workspaces {
-        let ws_name = workspace
-            .name
-            .clone()
-            .or_else(|| workspace.id.as_ref().map(value_to_string))
+        let ws_name = json_string(workspace, "name")
+            .or_else(|| workspace.get("id").filter(|v| !v.is_null()).map(value_to_string))
             .unwrap_or_else(|| "unknown_workspace".to_string());
-        let kind = workspace.kind.as_deref().unwrap_or("unknown");
-        let state = workspace.state.as_deref().unwrap_or("active");
+        let kind = json_str(workspace, "kind").unwrap_or("unknown");
+        let state = json_str(workspace, "state").unwrap_or("active");
 
         let risk = match kind {
             "open" => Severity::Medium,
@@ -243,13 +141,11 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     });
 
     for board in &boards {
-        let board_name = board
-            .name
-            .clone()
-            .or_else(|| board.id.as_ref().map(value_to_string))
+        let board_name = json_string(board, "name")
+            .or_else(|| board.get("id").filter(|v| !v.is_null()).map(value_to_string))
             .unwrap_or_else(|| "unknown_board".to_string());
-        let kind = board.board_kind.as_deref().unwrap_or("unknown");
-        let state = board.state.as_deref().unwrap_or("active");
+        let kind = json_str(board, "board_kind").unwrap_or("unknown");
+        let state = json_str(board, "state").unwrap_or("active");
 
         let risk = match kind {
             "private" | "share" => Severity::Medium,
@@ -265,17 +161,13 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         });
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
-    let severity = derive_severity(&me, &workspaces, &boards);
+    let severity =
+        derive_severity(is_admin, is_guest, is_view_only, workspaces.len(), boards.len());
 
     if workspaces.is_empty() && boards.is_empty() {
-        if !me.is_admin.unwrap_or(false) {
+        if !is_admin {
             resources.push(ResourceExposure {
                 resource_type: "account".into(),
                 name: account_name.clone().unwrap_or_else(|| username.clone()),
@@ -290,9 +182,9 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         );
     }
 
-    let token_type = if me.is_admin.unwrap_or(false) {
+    let token_type = if is_admin {
         Some("admin_api_token".into())
-    } else if me.is_guest.unwrap_or(false) {
+    } else if is_guest {
         Some("guest_api_token".into())
     } else {
         Some("api_token".into())
@@ -308,15 +200,15 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         recommendations: build_recommendations(severity),
         risk_notes,
         token_details: Some(AccessTokenDetails {
-            name: me.name.clone(),
-            username: me.email.clone(),
+            name: me_name,
+            username: me_email.clone(),
             account_type: Some(access_type.to_string()),
             company: account_name,
             location: None,
-            email: me.email.clone(),
+            email: me_email,
             url: account_slug.map(|slug| format!("https://{slug}.monday.com")),
             token_type,
-            created_at: me.created_at.clone(),
+            created_at: json_string(&me, "created_at"),
             last_used_at: None,
             expires_at: None,
             user_id,
@@ -330,7 +222,15 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     })
 }
 
-async fn fetch_me(client: &Client, token: &str) -> Result<MondayUser> {
+fn graphql_error_message(body: &Value) -> Option<String> {
+    let errors = json_array(body, "errors");
+    if errors.is_empty() {
+        return None;
+    }
+    Some(errors.iter().filter_map(|e| json_str(e, "message")).collect::<Vec<_>>().join("; "))
+}
+
+async fn fetch_me(client: &Client, token: &str) -> Result<Value> {
     let query = r#"
         query {
             me {
@@ -348,19 +248,19 @@ async fn fetch_me(client: &Client, token: &str) -> Result<MondayUser> {
         }
     "#;
 
-    let body: MondayGraphResponse<MeEnvelope> = send_query(client, token, query).await?;
-    if let Some(errors) = body.errors.as_ref().filter(|e| !e.is_empty()) {
-        let message =
-            errors.iter().filter_map(|e| e.message.clone()).collect::<Vec<_>>().join("; ");
+    let body = send_query(client, token, query).await?;
+    if let Some(message) = graphql_error_message(&body) {
         return Err(anyhow!("monday.com access-map: me query failed: {message}"));
     }
 
-    body.data
-        .and_then(|d| d.me)
+    body.get("data")
+        .and_then(|d| d.get("me"))
+        .filter(|v| !v.is_null())
+        .cloned()
         .ok_or_else(|| anyhow!("monday.com access-map: me query returned no data"))
 }
 
-async fn list_workspaces(client: &Client, token: &str) -> Result<Vec<MondayWorkspace>> {
+async fn list_workspaces(client: &Client, token: &str) -> Result<Vec<Value>> {
     let query = r#"
         query {
             workspaces(limit: 100) {
@@ -372,18 +272,16 @@ async fn list_workspaces(client: &Client, token: &str) -> Result<Vec<MondayWorks
         }
     "#;
 
-    let body: MondayGraphResponse<WorkspacesEnvelope> = send_query(client, token, query).await?;
-    if let Some(errors) = body.errors.as_ref().filter(|e| !e.is_empty()) {
-        let message =
-            errors.iter().filter_map(|e| e.message.clone()).collect::<Vec<_>>().join("; ");
+    let body = send_query(client, token, query).await?;
+    if let Some(message) = graphql_error_message(&body) {
         warn!("monday.com access-map: workspaces query reported errors: {message}");
         return Ok(Vec::new());
     }
 
-    Ok(body.data.map(|d| d.workspaces).unwrap_or_default())
+    Ok(body.get("data").map(|d| json_array(d, "workspaces").to_vec()).unwrap_or_default())
 }
 
-async fn list_boards(client: &Client, token: &str) -> Result<Vec<MondayBoard>> {
+async fn list_boards(client: &Client, token: &str) -> Result<Vec<Value>> {
     let query = r#"
         query {
             boards(limit: 50) {
@@ -395,55 +293,44 @@ async fn list_boards(client: &Client, token: &str) -> Result<Vec<MondayBoard>> {
         }
     "#;
 
-    let body: MondayGraphResponse<BoardsEnvelope> = send_query(client, token, query).await?;
-    if let Some(errors) = body.errors.as_ref().filter(|e| !e.is_empty()) {
-        let message =
-            errors.iter().filter_map(|e| e.message.clone()).collect::<Vec<_>>().join("; ");
+    let body = send_query(client, token, query).await?;
+    if let Some(message) = graphql_error_message(&body) {
         warn!("monday.com access-map: boards query reported errors: {message}");
         return Ok(Vec::new());
     }
 
-    Ok(body.data.map(|d| d.boards).unwrap_or_default())
+    Ok(body.get("data").map(|d| json_array(d, "boards").to_vec()).unwrap_or_default())
 }
 
-async fn send_query<T: for<'de> Deserialize<'de>>(
-    client: &Client,
-    token: &str,
-    query: &str,
-) -> Result<MondayGraphResponse<T>> {
-    let resp = client
+#[inline(never)]
+async fn send_query(client: &Client, token: &str, query: &str) -> Result<Value> {
+    let req = client
         .post(MONDAY_API)
         .header(header::AUTHORIZATION, token)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/json")
-        .json(&json!({ "query": query }))
-        .send()
-        .await
-        .context("monday.com access-map: request failed")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "monday.com access-map: GraphQL request failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("monday.com access-map: invalid GraphQL response JSON")
+        .json(&json!({ "query": query }));
+    super::send_for_json(
+        req,
+        "monday.com access-map: request failed",
+        "monday.com access-map: GraphQL request failed with",
+        "monday.com access-map: invalid GraphQL response JSON",
+    )
+    .await
 }
 
 fn derive_severity(
-    user: &MondayUser,
-    workspaces: &[MondayWorkspace],
-    boards: &[MondayBoard],
+    is_admin: bool,
+    is_guest: bool,
+    is_view_only: bool,
+    workspace_count: usize,
+    board_count: usize,
 ) -> Severity {
-    if user.is_admin.unwrap_or(false) {
+    if is_admin {
         return Severity::Critical;
     }
 
-    let workspace_count = workspaces.len();
-    let board_count = boards.len();
-
-    if user.is_guest.unwrap_or(false) || user.is_view_only.unwrap_or(false) {
+    if is_guest || is_view_only {
         return Severity::Low;
     }
 
@@ -458,20 +345,10 @@ fn derive_severity(
     Severity::Low
 }
 
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
-}
-
-fn value_to_string(value: &serde_json::Value) -> String {
+fn value_to_string(value: &Value) -> String {
     match value {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
         other => other.to_string(),
     }
 }

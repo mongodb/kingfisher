@@ -44,10 +44,17 @@ rules:
           key matches "^[A-Za-z0-9_-]{24,128}$" ? (
             let r = http.get("https://console.vast.ai/api/v0/users/current/",
               {"Authorization": "Bearer " + key, "Accept": "application/json"});
-            r.status == 200 && type(r.json?.id) == "int" && r.json.id > 0 ? {"result": "valid"} :
+            r.status == 200 && type(r.json?.id) == "int" && r.json.id > 0
+              ? {"result": "valid", "analysis": {"id": string(r.json.id),
+                  "username": type(r.json?.username) == "string" ? r.json.username : "",
+                  "email": type(r.json?.email) == "string" ? r.json.email : ""}} :
               r.status in [401, 404] && r.json?.error == "auth_error" && r.json?.msg == "Invalid user key"
                 ? {"result": "invalid"} : validate.unknown(r)
           ) : {"result": "skipped", "reason": "invalid Vast.ai API key format"}
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"id": a.id, "username": a.username, "email": a.email},
+            "capabilities": analysis.capabilities({"read": true})}
 
   - name: Vast.ai CLI API Key Argument
     id: kingfisher.vast-ai-api-key.cli-argument

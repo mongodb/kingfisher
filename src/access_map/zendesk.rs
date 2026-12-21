@@ -1,38 +1,20 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, SecondsFormat};
+use anyhow::{Result, anyhow};
 use reqwest::{Client, header};
-use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const KEY_USAGE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const KEY_USAGE_SOURCE: &str = "Zendesk current OAuth token";
 
-#[derive(Deserialize)]
-struct ZendeskTokenResponse {
-    token: ZendeskTokenUsage,
-}
-
-#[derive(Deserialize)]
-struct ZendeskTokenUsage {
-    used_at: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ZendeskUserResponse {
-    user: ZendeskUser,
-}
-
-#[derive(Deserialize)]
 struct ZendeskUser {
     id: Option<u64>,
     email: Option<String>,
@@ -41,36 +23,13 @@ struct ZendeskUser {
     active: Option<bool>,
 }
 
-#[derive(Deserialize)]
-struct ZendeskCountResponse {
-    count: Option<ZendeskCount>,
-}
-
-#[derive(Deserialize)]
-struct ZendeskCount {
-    value: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct ZendeskGroupsResponse {
-    groups: Option<Vec<ZendeskGroup>>,
-}
-
-#[derive(Deserialize)]
-struct ZendeskGroup {
-    #[expect(dead_code)]
-    id: Option<u64>,
-    name: Option<String>,
-}
-
 /// Entry point when invoked via the CLI `access-map zendesk` subcommand.
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().ok_or_else(|| {
-        anyhow!("Zendesk access-map requires a credential file with token and subdomain")
-    })?;
-    let raw = std::fs::read_to_string(path).with_context(|| {
-        format!("Failed to read Zendesk credential file from {}", path.display())
-    })?;
+    let raw = super::read_credential_file(
+        args,
+        "Zendesk credential file",
+        "Zendesk access-map requires a credential file with token and subdomain",
+    )?;
     let (token, subdomain) = parse_zendesk_credentials(&raw)?;
     map_access_from_token_and_subdomain(&token, &subdomain).await
 }
@@ -98,11 +57,7 @@ async fn map_access_from_token_at(
     subdomain: &str,
     base_url: &str,
 ) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("Failed to build Zendesk HTTP client")?;
+    let client = super::build_http_client("Zendesk", None)?;
 
     let mut risk_notes = Vec::new();
     let mut permissions = PermissionSummary::default();
@@ -179,12 +134,7 @@ async fn map_access_from_token_at(
         permissions.read_only.push("groups:list".to_string());
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let roles = vec![RoleBinding {
         name: format!("zendesk_role:{role}"),
@@ -206,16 +156,14 @@ async fn map_access_from_token_at(
         reason: "Zendesk instance accessible with this token".to_string(),
     }];
 
-    for group in &groups {
-        if let Some(name) = &group.name {
-            resources.push(ResourceExposure {
-                resource_type: "zendesk_group".into(),
-                name: name.clone(),
-                permissions: vec!["group:member".into()],
-                risk: severity_to_str(Severity::Low).to_string(),
-                reason: "Group visible to this token".to_string(),
-            });
-        }
+    for name in &groups {
+        resources.push(ResourceExposure {
+            resource_type: "zendesk_group".into(),
+            name: name.clone(),
+            permissions: vec!["group:member".into()],
+            risk: severity_to_str(Severity::Low).to_string(),
+            reason: "Group visible to this token".to_string(),
+        });
     }
 
     let identity_id = user_email
@@ -259,35 +207,32 @@ async fn map_access_from_token_at(
 }
 
 async fn fetch_token_last_used(client: &Client, token: &str, base_url: &str) -> Option<String> {
-    let response = client
+    let req = client
         .get(format!("{base_url}/api/v2/oauth/tokens/current"))
         .bearer_auth(token)
         .header(header::ACCEPT, "application/json")
-        .timeout(KEY_USAGE_LOOKUP_TIMEOUT)
-        .send()
-        .await;
-    let response = match response {
-        Ok(response) if response.status().is_success() => response,
-        Ok(response) => {
-            debug!(status = %response.status(), "Zendesk access-map: current OAuth token usage unavailable");
-            return None;
-        }
+        .timeout(KEY_USAGE_LOOKUP_TIMEOUT);
+    let (status, _, body) = match super::send_for_bytes(req, "Zendesk token usage").await {
+        Ok(res) => res,
         Err(_) => {
             debug!("Zendesk access-map: current OAuth token usage request failed");
             return None;
         }
     };
-    let usage: ZendeskTokenResponse = response
-        .json()
-        .await
+    if !status.is_success() {
+        debug!(status = %status, "Zendesk access-map: current OAuth token usage unavailable");
+        return None;
+    }
+    let usage: Value = serde_json::from_slice(&body)
         .inspect_err(|_| debug!("Zendesk access-map: invalid current OAuth token usage response"))
         .ok()?;
-    let date = DateTime::parse_from_rfc3339(usage.token.used_at.as_deref()?).ok()?;
-    Some(date.to_utc().to_rfc3339_opts(SecondsFormat::AutoSi, true))
+    let used_at = usage.get("token").and_then(|t| super::json_str(t, "used_at"))?;
+    let date = crate::util::parse_rfc3339_timestamp(used_at)?;
+    Some(crate::util::format_rfc3339_auto_si(date))
 }
 
 fn parse_zendesk_credentials(raw: &str) -> Result<(String, String)> {
-    if let Ok(json) = serde_json::from_str::<Value>(raw) {
+    if let Ok(json) = serde_json::from_slice::<Value>(raw.as_bytes()) {
         let token = json
             .get("token")
             .or_else(|| json.get("access_token"))
@@ -320,70 +265,55 @@ fn parse_zendesk_credentials(raw: &str) -> Result<(String, String)> {
 }
 
 async fn fetch_current_user(client: &Client, token: &str, base_url: &str) -> Result<ZendeskUser> {
-    let resp = client
-        .get(format!("{base_url}/api/v2/users/me.json"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Zendesk access-map: failed to query users/me endpoint")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Zendesk access-map: users/me endpoint returned HTTP {}",
-            resp.status()
-        ));
-    }
-
-    let user_resp: ZendeskUserResponse =
-        resp.json().await.context("Zendesk access-map: invalid users/me JSON")?;
-    Ok(user_resp.user)
+    let v = super::bearer_get_json(
+        client,
+        &format!("{base_url}/api/v2/users/me.json"),
+        token,
+        "Zendesk access-map: failed to query users/me endpoint",
+        "Zendesk access-map: users/me endpoint returned",
+        "Zendesk access-map: invalid users/me JSON",
+    )
+    .await?;
+    let u = v.get("user").ok_or_else(|| anyhow!("Zendesk access-map: invalid users/me JSON"))?;
+    Ok(ZendeskUser {
+        id: super::json_u64(u, "id"),
+        email: super::json_string(u, "email"),
+        name: super::json_string(u, "name"),
+        role: super::json_string(u, "role"),
+        active: super::json_bool(u, "active"),
+    })
 }
 
 async fn fetch_ticket_count(client: &Client, token: &str, base_url: &str) -> Result<Option<u64>> {
-    let resp = client
+    let req = client
         .get(format!("{base_url}/api/v2/tickets/count.json"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Zendesk access-map: failed to query tickets/count endpoint")?;
-
-    if !resp.status().is_success() {
+        .header(header::ACCEPT, "application/json");
+    let (status, _, body) =
+        super::send_for_bytes(req, "Zendesk access-map: failed to query tickets/count endpoint")
+            .await?;
+    if !status.is_success() {
         return Ok(None);
     }
-
-    let count_resp: ZendeskCountResponse =
-        resp.json().await.context("Zendesk access-map: invalid tickets/count JSON")?;
-    Ok(count_resp.count.and_then(|c| c.value))
+    let v = super::parse_json_value(&body, "Zendesk access-map: invalid tickets/count JSON")?;
+    Ok(v.get("count").and_then(|c| super::json_u64(c, "value")))
 }
 
-async fn fetch_groups(client: &Client, token: &str, base_url: &str) -> Result<Vec<ZendeskGroup>> {
-    let resp = client
+async fn fetch_groups(client: &Client, token: &str, base_url: &str) -> Result<Vec<String>> {
+    let req = client
         .get(format!("{base_url}/api/v2/groups.json"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Zendesk access-map: failed to query groups endpoint")?;
-
-    if !resp.status().is_success() {
+        .header(header::ACCEPT, "application/json");
+    let (status, _, body) =
+        super::send_for_bytes(req, "Zendesk access-map: failed to query groups endpoint").await?;
+    if !status.is_success() {
         return Ok(Vec::new());
     }
-
-    let groups_resp: ZendeskGroupsResponse =
-        resp.json().await.context("Zendesk access-map: invalid groups JSON")?;
-    Ok(groups_resp.groups.unwrap_or_default())
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
+    let v = super::parse_json_value(&body, "Zendesk access-map: invalid groups JSON")?;
+    Ok(super::json_array(&v, "groups")
+        .iter()
+        .filter_map(|g| super::json_string(g, "name"))
+        .collect())
 }
 
 #[cfg(test)]

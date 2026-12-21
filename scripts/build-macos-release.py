@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train and build the size-optimized macOS Kingfisher CLI with the locked toolchain."""
+"""Build the size-optimized macOS Kingfisher CLI with the locked toolchain."""
 
 import argparse
 import os
@@ -8,6 +8,7 @@ import platform
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from release_training import smoke, train
@@ -15,7 +16,9 @@ from release_training import smoke, train
 ROOT = Path(__file__).resolve().parents[1]
 MAX_BYTES = 30_000_000
 TARGETS = {"aarch64-apple-darwin": "arm64", "x86_64-apple-darwin": "x86_64"}
-COLD_FLAGS = (
+C_UNWIND_FLAGS = "-fno-asynchronous-unwind-tables -fno-unwind-tables"
+COMMON_RUST_FLAGS = ("-Cforce-unwind-tables=no",)
+PGO_COLD_FLAGS = (
     "-Cllvm-args=-pgso",
     "-Cllvm-args=-pgso-cold-code-only",
     "-Cllvm-args=-enable-machine-outliner=conservative-pgo",
@@ -64,28 +67,21 @@ def sdk_root(target, deployment_target, linker, icf, source, executable):
         if result.returncode == 0:
             return sdk
         failures.append(f"{sdk}: " + "\n".join(result.stdout.strip().splitlines()[:8]))
-    raise SystemExit("No installed macOS SDK is compatible with the Rust toolchain linker.\n"
-                     + "\n".join(failures))
+    raise RuntimeError("No installed macOS SDK is compatible with the Rust toolchain linker.\n"
+                       + "\n".join(failures))
 
 
-def rust_tools():
+def rust_tools(require_profdata):
     rustc = os.environ.get("RUSTC", "rustc")
     host = next(line.split(": ", 1)[1] for line in output([rustc, "-vV"]).splitlines()
                 if line.startswith("host: "))
     sysroot = Path(output([rustc, "--print", "sysroot"]))
     binaries = sysroot / "lib" / "rustlib" / host / "bin"
     profdata = binaries / "llvm-profdata"
-    if not profdata.is_file():
+    if require_profdata and not profdata.is_file():
         raise SystemExit("Install llvm-tools for the release Rust toolchain with "
                          "'rustup component add llvm-tools'.")
-    return rustc, sysroot, binaries / "rust-lld", profdata
-
-
-def sqlite_compiler(target):
-    for key in (f"CC_{target}", f"CC_{target.replace('-', '_')}", "TARGET_CC", "CC"):
-        if key in os.environ:
-            return shlex.split(os.environ[key])
-    return ["/usr/bin/cc"]
+    return rustc, sysroot, binaries / "rust-lld", (profdata if profdata.is_file() else None)
 
 
 def rust_flags(target):
@@ -96,10 +92,36 @@ def rust_flags(target):
     return os.environ.get("RUSTFLAGS", os.environ.get(target_key, "")).split()
 
 
+def remap_flags(sysroot):
+    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
+    flags = [
+        f"--remap-path-prefix={ROOT}=.",
+        f"--remap-path-prefix={cargo_home}=/cargo",
+    ]
+    registry_root = cargo_home / "registry" / "src"
+    if registry_root.is_dir():
+        # rustc applies the last matching remap rule, so specific registry dirs follow cargo_home.
+        for registry in sorted(registry_root.glob("index.crates.io-*")):
+            if registry.is_dir():
+                flags.append(f"--remap-path-prefix={registry.resolve()}=/cargo")
+    rust_src = sysroot / "lib" / "rustlib" / "src" / "rust"
+    flags.append(f"--remap-path-prefix={rust_src}=/rust")
+    return tuple(flags)
+
+
+def with_c_unwind_flags(env, target):
+    updated = dict(env)
+    # Strip C unwind tables without touching CXXFLAGS so Vectorscan C++ exceptions stay intact.
+    for key in ("CFLAGS", f"CFLAGS_{target.replace('-', '_')}"):
+        if key == "CFLAGS" or key in updated:
+            existing = updated.get(key, "").strip()
+            updated[key] = f"{existing} {C_UNWIND_FLAGS}".strip()
+    return updated
+
+
 def build(args, target_dir, instrument_dir, stage):
-    rustc, sysroot, lld, profdata = rust_tools()
-    if not lld.is_file():
-        raise SystemExit(f"Rust's Mach-O linker was not found at {lld}.")
+    use_pgo = not args.no_pgo
+    rustc, sysroot, lld, profdata = rust_tools(require_profdata=use_pgo)
 
     target = args.target
     deployment = output([rustc, "--print", "deployment-target", "--target", target])
@@ -107,80 +129,119 @@ def build(args, target_dir, instrument_dir, stage):
     # Keep the native C objects at the same deployment floor as the Rust binary.
     deployment_target = os.environ.get("MACOSX_DEPLOYMENT_TARGET") or deployment_target
 
-    linker = stage / "ld64.lld"
-    library_path = shlex.quote(str(sysroot / "lib"))
-    wrapper(linker, f"export DYLD_LIBRARY_PATH={library_path}\n"
-                    f"exec {shlex.quote(str(lld))} -flavor darwin \"$@\"\n")
-    # LLD can preserve address identity with thunks on arm64 only.
-    icf = "-Wl,--icf=safe_thunks" if target == "aarch64-apple-darwin" else "-Wl,--icf=safe"
-    sdk = sdk_root(target, deployment_target, linker, icf,
-                   stage / "link-probe.c", stage / "link-probe")
-    print(f"Building {target} with macOS SDK {sdk.name} and deployment floor {deployment_target}.",
-          flush=True)
+    use_lld = not args.no_icf
+    linker = None
+    icf = None
+    sdk = None
+    if use_lld:
+        if not lld.is_file():
+            if use_pgo:
+                raise SystemExit(f"Rust's Mach-O linker was not found at {lld}.")
+            print(f"Warning: {lld} not found; falling back to Apple ld without ICF.",
+                  file=sys.stderr, flush=True)
+            use_lld = False
+        else:
+            linker = instrument_dir / "ld64.lld"
+            library_path = shlex.quote(str(sysroot / "lib"))
+            wrapper(linker, f"export DYLD_LIBRARY_PATH={library_path}\n"
+                            f"exec {shlex.quote(str(lld))} -flavor darwin \"$@\"\n")
+            # LLD can preserve address identity with thunks on arm64 only.
+            icf = "-Wl,--icf=safe_thunks" if target == "aarch64-apple-darwin" else "-Wl,--icf=safe"
+            try:
+                sdk = sdk_root(target, deployment_target, linker, icf,
+                               stage / "link-probe.c", stage / "link-probe")
+            except RuntimeError as error:
+                if use_pgo:
+                    raise SystemExit(str(error)) from error
+                print(f"Warning: {error}\nFalling back to Apple ld without ICF.",
+                      file=sys.stderr, flush=True)
+                use_lld = False
 
-    compiler = stage / "sqlite-cc"
-    command = shlex.join(sqlite_compiler(target))
-    # Apply -Os to SQLite's amalgamation, preserving Cargo crate identity for PGO.
-    wrapper(compiler, "for argument do\n"
-                      "    case \"$argument\" in\n"
-                      f"        */sqlite3.c) exec {command} \"$@\" -Os ;;\n"
-                      "    esac\n"
-                      "done\n"
-                      f"exec {command} \"$@\"\n")
+    common_env = with_c_unwind_flags(
+        {**os.environ, "MACOSX_DEPLOYMENT_TARGET": deployment_target},
+        target,
+    )
+    if sdk is not None:
+        common_env["SDKROOT"] = str(sdk)
+        print(f"Building {target} with macOS SDK {sdk.name}, deployment floor {deployment_target}, "
+              f"and rust-lld ({icf}).", flush=True)
+    else:
+        print(f"Building {target} with Apple ld and deployment floor {deployment_target}.",
+              flush=True)
 
-    common_env = {**os.environ, "SDKROOT": str(sdk),
-                  "MACOSX_DEPLOYMENT_TARGET": deployment_target}
-    cargo = [os.environ.get("CARGO", "cargo"), "rustc", "--locked", "--release",
+    cargo_bin = os.environ.get("CARGO", "cargo")
+    subprocess.run([cargo_bin, "fetch", "--locked", "--target", target],
+                   cwd=ROOT, env=common_env, check=True)
+    cargo = [cargo_bin, "rustc", "--locked", "--release",
              "--target", target, "-p", "kingfisher-bin", "--bin", "kingfisher",
              "--no-default-features", "--features", args.features]
     release_relative = Path(target) / "release" / "kingfisher"
-    raw_profiles = stage / "raw"
-    raw_profiles.mkdir()
-    extras = rust_flags(target)
+    extras = (*rust_flags(target), *remap_flags(sysroot))
 
     def compile_cli(build_dir, env, flags, *final_rustc_args):
         encoded = "\x1f".join((*extras, *flags))
+        run_env = {**env, "CARGO_TARGET_DIR": str(build_dir),
+                   "CARGO_ENCODED_RUSTFLAGS": encoded}
+        run_env.pop("RUSTFLAGS", None)
         subprocess.run([*cargo, "--", *final_rustc_args], cwd=ROOT,
-                       env={**env, "CARGO_TARGET_DIR": str(build_dir),
-                            "CARGO_ENCODED_RUSTFLAGS": encoded}, check=True)
+                       env=run_env, check=True)
 
-    compile_cli(instrument_dir, common_env, [f"-Cprofile-generate={instrument_dir / 'raw'}"])
-    train_env = {
-        **common_env,
-        "LLVM_PROFILE_FILE": str(raw_profiles / "%m-%p.profraw"),
-        "KF_RULE_CACHE_DIR": str(stage / "rule-cache"),
-    }
-    train(instrument_dir / release_relative, stage, train_env)
-    profile = stage / "kingfisher.profdata"
-    profiles = sorted(raw_profiles.glob("*.profraw"))
-    if not profiles:
-        raise SystemExit("The training runs produced no LLVM profile data.")
-    subprocess.run([profdata, "merge", "-o", profile, *profiles], cwd=ROOT, check=True)
+    lld_args = (
+        ("-Cstrip=none", "-Clinker=/usr/bin/cc", f"-Clink-arg=--ld-path={linker}",
+         f"-Clink-arg={icf}")
+        if use_lld
+        else ()
+    )
 
-    optimize_env = {**common_env, f"CC_{target}": str(compiler)}
-    # Cargo fingerprints flags but not profile contents. Keep each optimized build isolated.
-    optimize_dir = stage / "optimize"
-    compile_cli(optimize_dir, optimize_env, [f"-Cprofile-use={profile}", *COLD_FLAGS],
-                "-Cstrip=none", "-Clinker=/usr/bin/cc", f"-Clink-arg=--ld-path={linker}",
-                f"-Clink-arg={icf}")
+    if use_pgo:
+        raw_profiles = stage / "raw"
+        raw_profiles.mkdir()
+        compile_cli(instrument_dir, common_env, [f"-Cprofile-generate={instrument_dir / 'raw'}"])
+        train_env = {
+            **common_env,
+            "LLVM_PROFILE_FILE": str(raw_profiles / "%m-%p.profraw"),
+            "KF_RULE_CACHE_DIR": str(stage / "rule-cache"),
+        }
+        train(instrument_dir / release_relative, stage, train_env)
+        profile = stage / "kingfisher.profdata"
+        profiles = sorted(raw_profiles.glob("*.profraw"))
+        if not profiles:
+            raise SystemExit("The training runs produced no LLVM profile data.")
+        subprocess.run([profdata, "merge", "-o", profile, *profiles], cwd=ROOT, check=True)
+
+        # Cargo fingerprints flags but not profile contents. Keep each optimized build isolated.
+        build_dir = stage / "optimize"
+        compile_cli(build_dir, common_env,
+                    [f"-Cprofile-use={profile}", *COMMON_RUST_FLAGS, *PGO_COLD_FLAGS],
+                    *lld_args)
+    else:
+        # Keep the unstripped/unsigned intermediate binary isolated from target_dir so
+        # --benchmark-output and failed strip/codesign/smoke checks never clobber the release path.
+        build_dir = stage / "optimize"
+        compile_cli(build_dir, common_env, COMMON_RUST_FLAGS, *lld_args)
 
     optimized = stage / "kingfisher"
-    shutil.copy2(optimize_dir / release_relative, optimized)
-    subprocess.run(["xcrun", "strip", optimized], check=True)
-    subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none",
-                    "--identifier", "kingfisher", optimized], check=True)
-    subprocess.run(["codesign", "--verify", "--strict", optimized], check=True)
+    shutil.copy2(build_dir / release_relative, optimized)
+    if use_lld:
+        subprocess.run(["xcrun", "strip", optimized], check=True)
+        # Apple Silicon requires an ad-hoc signature after stripping; x86_64 matches Apple ld
+        # (unsigned) to avoid ~190 KiB of 4 KiB page hashes in LC_CODE_SIGNATURE.
+        if target == "aarch64-apple-darwin":
+            subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none",
+                            "--identifier", "kingfisher", optimized], check=True)
+            subprocess.run(["codesign", "--verify", "--strict", optimized], check=True)
     architectures = output(["lipo", "-archs", optimized]).split()
     if architectures != [TARGETS[target]]:
         raise SystemExit(f"Expected a {TARGETS[target]} executable, found {architectures}.")
     libraries = output(["otool", "-L", optimized]).splitlines()[1:]
     if any(Path(line.strip().split(" (", 1)[0]).name.startswith("libsqlite3") for line in libraries):
-        raise SystemExit("The optimized CLI must use bundled SQLite.")
-    subprocess.run([optimized, "--version"], check=True)
+        raise SystemExit("The optimized CLI must not dynamically link libsqlite3.")
     size = optimized.stat().st_size
     if size >= MAX_BYTES and args.benchmark_output is None:
         raise SystemExit(f"{target} Kingfisher is {size:,} bytes. It must be below {MAX_BYTES:,}.")
-    smoke(optimized, stage, common_env)
+    if can_run_target(TARGETS[target]):
+        subprocess.run([optimized, "--version"], check=True)
+        smoke(optimized, stage, common_env)
 
     destination = args.benchmark_output or (target_dir / release_relative)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -212,8 +273,12 @@ def main():
                         default=Path(os.environ.get("CARGO_TARGET_DIR", "target")))
     parser.add_argument("--benchmark-output", type=Path,
                         help="write an artifact for benchmarking outside the release path")
+    parser.add_argument("--no-pgo", action="store_true",
+                        help="skip PGO training and apply release linker ICF and unwind stripping")
+    parser.add_argument("--no-icf", action="store_true",
+                        help="disable rust-lld Mach-O ICF and use Apple ld")
     args = parser.parse_args()
-    if not can_run_target(TARGETS[args.target]):
+    if not args.no_pgo and not can_run_target(TARGETS[args.target]):
         parser.error(f"PGO training for {args.target} must be able to run {TARGETS[args.target]} "
                      "macOS executables. Intel training also works through Rosetta.")
 
@@ -234,7 +299,7 @@ def main():
     # Serialize uses of the same runner binary and destination across builds of this target.
     with (instrument_dir / ".release.lock").open("wb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with tempfile.TemporaryDirectory(prefix=".kingfisher-pgo-", dir=target_dir) as directory:
+        with tempfile.TemporaryDirectory(prefix=".kingfisher-release-", dir=target_dir) as directory:
             build(args, target_dir, instrument_dir, Path(directory))
 
 

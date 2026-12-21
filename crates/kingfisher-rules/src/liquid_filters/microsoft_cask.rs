@@ -4,9 +4,6 @@
 //! Marvin32: <https://github.com/microsoft/security-utilities/blob/72d0f960e74c9ac2c5f4e5e802b9f3e292a5b8ab/src/security_utilities_rust/src/microsoft_security_utilities_core/marvin.rs#L35-L97>
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use liquid_core::{
-    Error as LiquidError, Filter, FilterReflection, ParseFilter, Result, Runtime, Value, ValueView,
-};
 use zeroize::Zeroizing;
 
 use super::encode_base62;
@@ -15,13 +12,7 @@ const ENCODED_BODY_LEN: usize = 80;
 const DECODED_BODY_LEN: usize = 60;
 const ENCODED_CHECKSUM_LEN: usize = 4;
 
-static_filter!(
-    /// Check the embedded checksum of an 84-character legacy Microsoft CASK value.
-    MicrosoftCaskChecksumValidFilter, "microsoft_cask_checksum_valid",
-    |input: &dyn ValueView| -> bool { checksum_valid(input.to_kstr().as_bytes()) }
-);
-
-fn checksum_valid(candidate: &[u8]) -> bool {
+pub(super) fn checksum_valid(candidate: &[u8]) -> bool {
     if candidate.len() != ENCODED_BODY_LEN + ENCODED_CHECKSUM_LEN {
         return false;
     }

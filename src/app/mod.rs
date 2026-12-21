@@ -1,5 +1,6 @@
 //! Application commands and configuration, private to the CLI binary.
 
+pub(crate) mod cli_main;
 mod config;
 mod config_init;
 pub(crate) mod diff;

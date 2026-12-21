@@ -28,6 +28,24 @@ pub struct RevocationSubmitted;
 #[error("provider could not confirm credential revocation; verify provider state before retrying")]
 pub struct RevocationIndeterminate;
 
+const MAX_REVOCATION_RESPONSE_BYTES: usize = 1024 * 1024;
+
+async fn read_bounded_revocation_body(mut response: Response) -> Result<String> {
+    if let Some(len) = response.content_length()
+        && len > MAX_REVOCATION_RESPONSE_BYTES as u64
+    {
+        bail!("Response body exceeded {MAX_REVOCATION_RESPONSE_BYTES} byte limit");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_REVOCATION_RESPONSE_BYTES {
+            bail!("Response body exceeded {MAX_REVOCATION_RESPONSE_BYTES} byte limit");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn submitted_error(error: anyhow::Error, may_mutate: bool) -> anyhow::Error {
     if may_mutate { error.context(RevocationSubmitted) } else { error }
 }
@@ -257,8 +275,8 @@ fn extract_value_from_response(
 ) -> Result<String> {
     match extractor {
         ResponseExtractor::JsonPath { path } => {
-            let json: serde_json::Value =
-                serde_json::from_str(body).context("Response body is not valid JSON")?;
+            let json: serde_json::Value = serde_json::from_slice(body.as_bytes())
+                .context("Response body is not valid JSON")?;
 
             // Simple JSONPath implementation supporting basic paths like:
             // $.field, $.field.nested, $.array[0], $.array[0].field, $[0], $[0].field
@@ -377,8 +395,7 @@ pub async fn execute_http_revocation_with_policy(
 
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response
-        .text()
+    let body = read_bounded_revocation_body(response)
         .await
         .context("Failed to read response body")
         .context(RevocationSubmitted)?;
@@ -386,8 +403,12 @@ pub async fn execute_http_revocation_with_policy(
     let display_body = truncate_with_ellipsis(&body, 500);
     let body_len = body.chars().count();
 
-    debug!("Revocation response status: {}", status);
-    debug!("Revocation response body (len={}): {}", body_len, display_body);
+    debug!(
+        "Revocation response: status={}, content_type={}, body_len={}",
+        status,
+        response_content_type(&headers),
+        body_len
+    );
 
     let html_allowed = http_revocation.request.response_is_html;
     let revoked = validate_response(matchers, &body, &status, &headers, html_allowed);
@@ -451,8 +472,7 @@ async fn execute_revocation_step(
 
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response
-        .text()
+    let body = read_bounded_revocation_body(response)
         .await
         .with_context(|| format!("Failed to read response body for {}", step_name))
         .map_err(|error| submitted_error(error, may_mutate))?;
@@ -460,8 +480,13 @@ async fn execute_revocation_step(
     let display_body = truncate_with_ellipsis(&body, 500);
     let body_len = body.chars().count();
 
-    debug!("Step {} response status: {}", step_number, status);
-    debug!("Step {} response body (len={}): {}", step_number, body_len, display_body);
+    debug!(
+        "Step {} response: status={}, content_type={}, body_len={}",
+        step_number,
+        status,
+        response_content_type(&headers),
+        body_len
+    );
 
     // Extract variables from the response if configured
     if let Some(extractors) = &step.extract {
@@ -477,10 +502,7 @@ async fn execute_revocation_step(
                     )
                 })
                 .map_err(|error| submitted_error(error, may_mutate))?;
-            debug!(
-                "Step {}: Rendered extractor for '{}': {:?}",
-                step_number, var_name, rendered_extractor
-            );
+            debug!("Step {}: Rendered extractor for '{}'", step_number, var_name);
 
             match extract_value_from_response(&rendered_extractor, &body, &headers, &status) {
                 Ok(value) => {
@@ -505,6 +527,16 @@ async fn execute_revocation_step(
     }
 
     Ok((status, headers, body))
+}
+
+fn response_content_type(headers: &reqwest::header::HeaderMap) -> &str {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown")
 }
 
 /// Execute multi-step HTTP revocation.
@@ -1221,5 +1253,194 @@ mod tests {
         assert!(output.ends_with("..."));
         assert_eq!(output.chars().count(), 503);
         assert!(output.chars().take(500).all(|ch| ch == 'é'));
+    }
+
+    #[tokio::test]
+    async fn debug_logs_omit_sensitive_revocation_response_bodies() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{
+            Router,
+            http::{HeaderValue, header},
+            routing::{delete, post},
+        };
+        use tracing::{
+            Event, Metadata, Subscriber,
+            field::{Field, Visit},
+            span::{Attributes, Id, Record},
+        };
+
+        #[derive(Clone, Default)]
+        struct LogCapture(Arc<Mutex<Vec<String>>>);
+
+        struct MessageVisitor(Vec<String>);
+        impl Visit for MessageVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push(format!("{}={:?}", field.name(), value));
+            }
+        }
+
+        impl Subscriber for LogCapture {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut visitor = MessageVisitor(Vec::new());
+                event.record(&mut visitor);
+                self.0.lock().unwrap().push(visitor.0.join(" "));
+            }
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+        }
+
+        const SINGLE_SECRET: &str = "SENSITIVE_SINGLE_STEP_TOKEN_98765";
+        const STEP1_SECRET: &str = "SENSITIVE_STEP1_SECRET_54321";
+        const STEP2_SECRET: &str = "SENSITIVE_STEP2_SECRET_11223";
+        const TOKEN_PREFIX: &str = "tok_prefix_secret";
+
+        let app = Router::new()
+            .route(
+                "/single",
+                post(|| async {
+                    (
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json; charset=utf-8"),
+                        )],
+                        format!(r#"{{"revoked":true,"replacement_token":"{SINGLE_SECRET}"}}"#),
+                    )
+                }),
+            )
+            .route(
+                "/step1",
+                post(|| async {
+                    (
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json; charset=utf-8"),
+                        )],
+                        format!(
+                            r#"{{"prefix":"tok_pref","id":"id-42","leaked":"{STEP1_SECRET}"}}"#
+                        ),
+                    )
+                }),
+            )
+            .route(
+                "/step2/id-42",
+                delete(|| async {
+                    (
+                        [(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))],
+                        format!("revoked {STEP2_SECRET}"),
+                    )
+                }),
+            );
+
+        let listener =
+            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let parser =
+            kingfisher_rules::register_liquid_filters(liquid::ParserBuilder::with_stdlib())
+                .build()
+                .unwrap();
+
+        let single_revocation: HttpValidation = serde_json::from_value(serde_json::json!({
+            "request": {
+                "method": "POST",
+                "url": format!("{origin}/single"),
+                "response_matcher": [{"type": "StatusMatch", "status": [200]}]
+            }
+        }))
+        .unwrap();
+
+        // Keep both `Dispatch` instances alive across the test so `tracing-core`'s global
+        // callsite registry sees `dispatchers.len() >= 2` (`has_just_one == false`).
+        // With only one live `Dispatch`, a parallel test running with `NoSubscriber` hits
+        // `Rebuilder::JustOne` on its own thread and caches `Interest::never()` on newly
+        // registered `debug!` callsites before this test reaches them.
+        let single_capture = LogCapture::default();
+        let multi_capture = LogCapture::default();
+        let single_dispatch = tracing::Dispatch::new(single_capture.clone());
+        let multi_dispatch = tracing::Dispatch::new(multi_capture.clone());
+
+        let single_result = {
+            let _guard = tracing::dispatcher::set_default(&single_dispatch);
+            execute_http_revocation(
+                &single_revocation,
+                &liquid::object!({"TOKEN": TOKEN_PREFIX}),
+                &client,
+                &parser,
+                Duration::from_secs(2),
+                0,
+            )
+            .await
+            .unwrap()
+        };
+        assert!(single_result.revoked);
+        assert!(single_result.message.contains(SINGLE_SECRET));
+        let single_logs = single_capture.0.lock().unwrap().join("\n");
+        assert!(
+            !single_logs.contains(SINGLE_SECRET),
+            "debug logs leaked response body: {single_logs}"
+        );
+        assert!(single_logs.contains("content_type=application/json"), "logs: {single_logs}");
+        assert!(single_logs.contains("body_len="), "logs: {single_logs}");
+
+        let multi_revocation: HttpMultiStepRevocation = serde_json::from_value(serde_json::json!({
+            "steps": [
+                {
+                    "request": {"method": "POST", "url": format!("{origin}/step1")},
+                    "extract": {
+                        "TOKEN_ID": {
+                            "type": "Regex",
+                            "pattern": r#""prefix":"{{ TOKEN | prefix: 8 }}","id":"([^"]+)""#
+                        }
+                    }
+                },
+                {
+                    "request": {
+                        "method": "DELETE",
+                        "url": format!("{origin}/step2/{{{{ TOKEN_ID }}}}"),
+                        "response_matcher": [{"type": "StatusMatch", "status": [200]}]
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut globals = liquid::object!({"TOKEN": TOKEN_PREFIX});
+        let multi_result = {
+            let _guard = tracing::dispatcher::set_default(&multi_dispatch);
+            execute_multi_step_revocation(
+                &multi_revocation,
+                &mut globals,
+                &client,
+                &parser,
+                Duration::from_secs(2),
+                0,
+            )
+            .await
+            .unwrap()
+        };
+        drop((single_dispatch, multi_dispatch));
+        server.abort();
+        assert!(multi_result.revoked);
+        assert!(multi_result.message.contains(STEP2_SECRET));
+        let multi_logs = multi_capture.0.lock().unwrap().join("\n");
+        assert!(!multi_logs.contains(STEP1_SECRET), "debug logs leaked step 1 body: {multi_logs}");
+        assert!(!multi_logs.contains(STEP2_SECRET), "debug logs leaked step 2 body: {multi_logs}");
+        assert!(
+            !multi_logs.contains("tok_pref"),
+            "debug logs leaked rendered extractor: {multi_logs}"
+        );
+        assert!(multi_logs.contains("content_type=application/json"), "logs: {multi_logs}");
+        assert!(multi_logs.contains("content_type=text/plain"), "logs: {multi_logs}");
+        assert!(multi_logs.contains("body_len="), "logs: {multi_logs}");
     }
 }

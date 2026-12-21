@@ -1,17 +1,13 @@
 //! Read-only Bedrock control-plane operations used by access-map inventory.
 
-use aws_smithy_http::{
-    label::{self, EncodingStrategy},
-    query::{Writer, fmt_string},
-};
 use aws_smithy_runtime_api::{box_error::BoxError, client::orchestrator::HttpRequest};
 use aws_smithy_types::error::operation::BuildError;
 use aws_types::SdkConfig;
-use serde::{Deserialize, Deserializer};
 
 use super::inventory::{
-    self, EndpointRules, InventoryResult, JsonObject, Operation, parse_json_object, rest_get,
-    rest_json_error,
+    self, EndpointRules, InventoryResult, Operation, QueryParamWriter, aws_opt_object,
+    aws_opt_object_vec, aws_opt_string, aws_req_string, parse_aws_json_object, percent_encode_aws,
+    rest_get, rest_json_error,
 };
 
 pub(super) struct Client {
@@ -56,7 +52,7 @@ const LIST_FOUNDATION_MODELS: Operation<Catalog, ()> = Operation {
     endpoint: EndpointRules::Regional,
     sensitive_output: false,
     request: |()| rest_get("/foundation-models".into()),
-    parse_page: parse_json_object,
+    parse_page: parse_catalog,
     parse_error: rest_json_error,
 };
 
@@ -67,7 +63,7 @@ const LIST_INFERENCE_PROFILES: Operation<Profiles, ProfilesRequest> = Operation 
     endpoint: EndpointRules::Regional,
     sensitive_output: true,
     request: profiles_request,
-    parse_page: parse_json_object,
+    parse_page: parse_profiles,
     parse_error: rest_json_error,
 };
 
@@ -78,7 +74,7 @@ const GET_FOUNDATION_MODEL_AVAILABILITY: Operation<Availability, String> = Opera
     endpoint: EndpointRules::Regional,
     sensitive_output: false,
     request: availability_request,
-    parse_page: parse_json_object,
+    parse_page: parse_availability,
     parse_error: rest_json_error,
 };
 
@@ -90,10 +86,10 @@ struct ProfilesRequest {
 
 fn profiles_request(request: ProfilesRequest) -> std::result::Result<HttpRequest, BoxError> {
     let mut path = String::from("/inference-profiles");
-    let mut query = Writer::new(&mut path);
+    let mut query = QueryParamWriter::new(&mut path);
     query.push_kv("maxResults", &request.max_results.to_string());
     if let Some(token) = request.next_token {
-        query.push_kv("nextToken", &fmt_string(token));
+        query.push_kv("nextToken", &percent_encode_aws(&token));
     }
     rest_get(path)
 }
@@ -102,24 +98,22 @@ fn availability_request(model_id: String) -> std::result::Result<HttpRequest, Bo
     if model_id.is_empty() {
         return Err(BuildError::missing_field("model_id", "cannot be empty or unset").into());
     }
-    let model_id = label::fmt_string(model_id, EncodingStrategy::Default);
+    let model_id = percent_encode_aws(&model_id);
     rest_get(format!("/foundation-model-availability/{model_id}"))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub(super) struct Catalog {
-    model_summaries: Option<Vec<JsonObject<ModelSummary>>>,
+    model_summaries: Vec<ModelSummary>,
 }
 
 impl Catalog {
     pub(super) fn model_summaries(&self) -> impl ExactSizeIterator<Item = &ModelSummary> {
-        self.model_summaries.as_deref().unwrap_or_default().iter().map(|object| &object.0)
+        self.model_summaries.iter()
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub(super) struct ModelSummary {
     model_id: Option<String>,
     model_arn: Option<String>,
@@ -135,10 +129,9 @@ impl ModelSummary {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub(super) struct Profiles {
-    inference_profile_summaries: Option<Vec<JsonObject<ProfileSummary>>>,
+    inference_profile_summaries: Vec<ProfileSummary>,
     next_token: Option<String>,
 }
 
@@ -146,11 +139,7 @@ impl Profiles {
     pub(super) fn inference_profile_summaries(
         &self,
     ) -> impl ExactSizeIterator<Item = &ProfileSummary> {
-        self.inference_profile_summaries
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|object| &object.0)
+        self.inference_profile_summaries.iter()
     }
 
     pub(super) fn next_token(&self) -> Option<&str> {
@@ -158,22 +147,11 @@ impl Profiles {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub(super) struct ProfileSummary {
     inference_profile_arn: Option<String>,
-    models: Option<Vec<JsonObject<ProfileModel>>>,
+    models: Vec<ProfileModel>,
     status: String,
-    #[serde(
-        rename = "inferenceProfileName",
-        default,
-        deserialize_with = "discard_optional_string"
-    )]
-    _name: (),
-    #[serde(rename = "inferenceProfileId", default, deserialize_with = "discard_optional_string")]
-    _id: (),
-    #[serde(rename = "type", deserialize_with = "discard_required_string")]
-    _profile_type: (),
 }
 
 impl ProfileSummary {
@@ -182,7 +160,7 @@ impl ProfileSummary {
     }
 
     pub(super) fn models(&self) -> impl ExactSizeIterator<Item = &ProfileModel> {
-        self.models.as_deref().unwrap_or_default().iter().map(|object| &object.0)
+        self.models.iter()
     }
 
     pub(super) fn status(&self) -> &str {
@@ -190,8 +168,7 @@ impl ProfileSummary {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub(super) struct ProfileModel {
     model_arn: Option<String>,
 }
@@ -202,15 +179,12 @@ impl ProfileModel {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub(super) struct Availability {
     authorization_status: String,
     entitlement_availability: String,
     region_availability: String,
-    agreement_availability: Option<JsonObject<Agreement>>,
-    #[serde(rename = "modelId", default, deserialize_with = "discard_optional_string")]
-    _model_id: (),
+    agreement_availability: Option<Agreement>,
 }
 
 impl Availability {
@@ -227,11 +201,11 @@ impl Availability {
     }
 
     pub(super) fn agreement_availability(&self) -> Option<&Agreement> {
-        self.agreement_availability.as_ref().map(|object| &object.0)
+        self.agreement_availability.as_ref()
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub(super) struct Agreement {
     status: String,
 }
@@ -242,17 +216,52 @@ impl Agreement {
     }
 }
 
-// Validate the types of unreported fields without retaining their values.
-fn discard_optional_string<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<(), D::Error> {
-    Option::<String>::deserialize(deserializer).map(drop)
+fn parse_catalog(body: &[u8]) -> Result<Catalog, BoxError> {
+    let obj = parse_aws_json_object(body)?;
+    let mut model_summaries = Vec::new();
+    for item in aws_opt_object_vec(&obj, "modelSummaries")? {
+        model_summaries.push(ModelSummary {
+            model_id: aws_opt_string(item, "modelId")?,
+            model_arn: aws_opt_string(item, "modelArn")?,
+        });
+    }
+    Ok(Catalog { model_summaries })
 }
 
-fn discard_required_string<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<(), D::Error> {
-    String::deserialize(deserializer).map(drop)
+fn parse_profiles(body: &[u8]) -> Result<Profiles, BoxError> {
+    let obj = parse_aws_json_object(body)?;
+    let mut inference_profile_summaries = Vec::new();
+    for item in aws_opt_object_vec(&obj, "inferenceProfileSummaries")? {
+        let inference_profile_arn = aws_opt_string(item, "inferenceProfileArn")?;
+        let status = aws_req_string(item, "status")?;
+        let _ = aws_opt_string(item, "inferenceProfileName")?;
+        let _ = aws_opt_string(item, "inferenceProfileId")?;
+        let _ = aws_req_string(item, "type")?;
+        let mut models = Vec::new();
+        for model in aws_opt_object_vec(item, "models")? {
+            models.push(ProfileModel { model_arn: aws_opt_string(model, "modelArn")? });
+        }
+        inference_profile_summaries.push(ProfileSummary { inference_profile_arn, models, status });
+    }
+    Ok(Profiles { inference_profile_summaries, next_token: aws_opt_string(&obj, "nextToken")? })
+}
+
+fn parse_availability(body: &[u8]) -> Result<Availability, BoxError> {
+    let obj = parse_aws_json_object(body)?;
+    let authorization_status = aws_req_string(&obj, "authorizationStatus")?;
+    let entitlement_availability = aws_req_string(&obj, "entitlementAvailability")?;
+    let region_availability = aws_req_string(&obj, "regionAvailability")?;
+    let _ = aws_opt_string(&obj, "modelId")?;
+    let agreement_availability = match aws_opt_object(&obj, "agreementAvailability")? {
+        Some(agree) => Some(Agreement { status: aws_req_string(agree, "status")? }),
+        None => None,
+    };
+    Ok(Availability {
+        authorization_status,
+        entitlement_availability,
+        region_availability,
+        agreement_availability,
+    })
 }
 
 #[cfg(test)]
@@ -283,10 +292,10 @@ mod tests {
 
     #[test]
     fn bedrock_accepts_absent_and_null_sdk_fields() {
-        let catalog: Catalog = parse_json_object(b"").unwrap();
+        let catalog = parse_catalog(b"").unwrap();
         assert_eq!(catalog.model_summaries().len(), 0);
 
-        let catalog: Catalog = parse_json_object(
+        let catalog = parse_catalog(
             br#"{"modelSummaries":[{"modelId":"first"},{"modelId":null,"modelArn":"arn:second"}]}"#,
         )
         .unwrap();
@@ -294,7 +303,7 @@ mod tests {
         assert_eq!((models[0].model_id(), models[0].model_arn()), (Some("first"), None));
         assert_eq!((models[1].model_id(), models[1].model_arn()), (None, Some("arn:second")));
 
-        let profiles: Profiles = parse_json_object(
+        let profiles = parse_profiles(
             br#"{
                 "inferenceProfileSummaries": [
                     {"status":"ACTIVE","type":"SYSTEM_DEFINED","inferenceProfileName":null,"models":null},
@@ -312,7 +321,7 @@ mod tests {
         assert_eq!(summaries[1].inference_profile_arn(), Some("arn:profile"));
         assert_eq!(summaries[1].models().len(), 0);
 
-        let availability: Availability = parse_json_object(
+        let availability = parse_availability(
             br#"{"authorizationStatus":"AUTHORIZED","entitlementAvailability":"AVAILABLE","regionAvailability":"AVAILABLE"}"#,
         )
         .unwrap();
@@ -322,22 +331,22 @@ mod tests {
 
     #[test]
     fn bedrock_rejects_invalid_shapes_and_retains_unknown_status_values() {
-        assert!(parse_json_object::<Catalog>(b"[]").is_err());
-        assert!(parse_json_object::<Catalog>(br#"{"modelSummaries":[["id","arn"]]}"#).is_err());
-        assert!(parse_json_object::<Catalog>(br#"{"modelSummaries":[null]}"#).is_err());
+        assert!(parse_catalog(b"[]").is_err());
+        assert!(parse_catalog(br#"{"modelSummaries":[["id","arn"]]}"#).is_err());
+        assert!(parse_catalog(br#"{"modelSummaries":[null]}"#).is_err());
         assert!(
-            parse_json_object::<Profiles>(
+            parse_profiles(
                 br#"{"inferenceProfileSummaries":[{"inferenceProfileArn":"arn","models":[],"type":"SYSTEM_DEFINED"}]}"#
             )
             .is_err()
         );
         assert!(
-            parse_json_object::<Availability>(
+            parse_availability(
                 br#"{"authorizationStatus":"AUTHORIZED","entitlementAvailability":"AVAILABLE"}"#
             )
             .is_err()
         );
-        let availability: Availability = parse_json_object(
+        let availability = parse_availability(
             br#"{
                 "modelId":"id",
                 "authorizationStatus":"FUTURE_STATUS",

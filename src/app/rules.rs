@@ -2,10 +2,7 @@
 
 use std::io::Write;
 
-use anyhow::{Context, Result, bail};
-use clap::Parser;
-use console::Term;
-use kingfisher::{
+use crate::{
     cli::{
         self,
         commands::rules::{
@@ -19,6 +16,9 @@ use kingfisher::{
         RuleCacheConfig, RuleCachePruneConfig, RuleCacheStatus, RulesDatabase, prune_rule_cache,
     },
 };
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use console::Term;
 use serde_json::json;
 use tracing::{info, warn};
 
@@ -27,7 +27,7 @@ use tracing::{info, warn};
 /// Returns true when every regex match reaches substring rejection; the caller must still
 /// check the other scan-time filters before treating the example as a warning.
 fn print_pattern_requirement_failures(
-    rule: &kingfisher::rules::rule::Rule,
+    rule: &crate::rules::rule::Rule,
     re: &regex::bytes::Regex,
     example: &str,
 ) -> bool {
@@ -331,7 +331,7 @@ pub(crate) fn run_rules_list(args: &RulesListArgs) -> Result<()> {
                 )?;
                 if show_validation && let Some(validation) = &rule.syntax().validation {
                     match validation {
-                        kingfisher::rules::Validation::Betterleaks(validation) => {
+                        crate::rules::Validation::Betterleaks(validation) => {
                             #[cfg(debug_assertions)]
                             writeln!(writer, "  Validation: {}", validation.source)?;
                             writeln!(writer, "  Validation AST: {:?}", validation.expression)?;
@@ -360,7 +360,7 @@ pub(crate) fn run_rules_list(args: &RulesListArgs) -> Result<()> {
                             rule.syntax()
                                 .validation
                                 .as_ref()
-                                .map(kingfisher::rules::Validation::redacted_for_inspection),
+                                .map(crate::rules::Validation::redacted_for_inspection),
                         )
                         .expect("validation serialization should succeed");
                         if !rule.syntax().fallbacks.is_empty() {

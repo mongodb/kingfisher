@@ -1,59 +1,37 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use reqwest::{Client, Url, header::HeaderValue};
-use serde::Deserialize;
 use tracing::debug;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const DEFAULT_GITLAB_HOST: &str = "gitlab.com";
 const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Deserialize)]
-struct GitLabCredentialFile {
-    token: String,
-    #[serde(alias = "base_url")]
-    api_endpoint: String,
-    audit_token: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct GitLabTokenActivity {
-    last_used_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Deserialize)]
 struct GitLabProject {
     path_with_namespace: String,
     visibility: String,
     permissions: Option<GitLabProjectPermissions>,
 }
 
-#[derive(Deserialize)]
 struct GitLabUser {
     id: u64,
     username: String,
     name: String,
-    #[serde(default)]
     email: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone)]
 struct GitLabProjectPermissions {
-    project_access: Option<GitLabAccess>,
-    group_access: Option<GitLabAccess>,
-}
-
-#[derive(Clone, Deserialize)]
-struct GitLabAccess {
-    access_level: u32,
+    project_access: Option<u32>,
+    group_access: Option<u32>,
 }
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
@@ -65,13 +43,22 @@ pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
         .with_context(|| format!("Failed to read GitLab token from {}", path.display()))?;
     let raw = raw.trim();
     if raw.starts_with('{') {
-        let credential: GitLabCredentialFile = serde_json::from_str(raw).map_err(|_| {
-            anyhow!("Invalid GitLab credential JSON; expected token and api_endpoint")
-        })?;
-        let api_url =
-            crate::provider_endpoints::access_map_api_url("gitlab", &credential.api_endpoint)?;
-        let token = credential.token.trim();
-        let audit_token = credential.audit_token.as_deref().map(str::trim);
+        let cred = super::parse_json_value(
+            raw.as_bytes(),
+            "Invalid GitLab credential JSON; expected token and api_endpoint",
+        )?;
+        let token = super::json_str(&cred, "token")
+            .ok_or_else(|| {
+                anyhow!("Invalid GitLab credential JSON; expected token and api_endpoint")
+            })?
+            .trim();
+        let api_endpoint = super::json_str(&cred, "api_endpoint")
+            .or_else(|| super::json_str(&cred, "base_url"))
+            .ok_or_else(|| {
+                anyhow!("Invalid GitLab credential JSON; expected token and api_endpoint")
+            })?;
+        let audit_token = super::json_str(&cred, "audit_token").map(str::trim);
+        let api_url = crate::provider_endpoints::access_map_api_url("gitlab", api_endpoint)?;
         if let Some(audit_token) = audit_token {
             if api_url.scheme() != "https" || api_url.host_str() == Some(DEFAULT_GITLAB_HOST) {
                 return Err(anyhow!("GitLab audit_token requires an HTTPS self-managed instance"));
@@ -80,8 +67,14 @@ pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
                 return Err(anyhow!("GitLab audit_token must be a separate administrator token"));
             }
         }
-        return map_access_with_client(&gitlab_client()?, &api_url, token, Utc::now(), audit_token)
-            .await;
+        return map_access_with_client(
+            &gitlab_client()?,
+            &api_url,
+            token,
+            Timestamp::now(),
+            audit_token,
+        )
+        .await;
     }
 
     map_access_from_token(raw).await
@@ -92,12 +85,12 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
 }
 
 pub async fn map_access_from_token_at(token: &str, api_endpoint: &str) -> Result<AccessMapResult> {
-    map_access_from_token_at_before(token, api_endpoint, Utc::now()).await
+    map_access_from_token_at_before(token, api_endpoint, Timestamp::now()).await
 }
 
 pub(super) async fn map_access_from_token_before(
     token: &str,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
 ) -> Result<AccessMapResult> {
     map_access_from_token_at_before(token, DEFAULT_GITLAB_HOST, activity_before).await
 }
@@ -105,26 +98,21 @@ pub(super) async fn map_access_from_token_before(
 pub(super) async fn map_access_from_token_at_before(
     token: &str,
     api_endpoint: &str,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
 ) -> Result<AccessMapResult> {
     let api_url = crate::provider_endpoints::access_map_api_url("gitlab", api_endpoint)?;
     map_access_with_client(&gitlab_client()?, &api_url, token, activity_before, None).await
 }
 
 fn gitlab_client() -> Result<Client> {
-    Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()
-        .context("Failed to build GitLab access-map client")
+    super::build_http_client("GitLab", Some(20))
 }
 
 async fn map_access_with_client(
     client: &Client,
     api_url: &Url,
     token: &str,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
     audit_token: Option<&str>,
 ) -> Result<AccessMapResult> {
     let last_use = fetch_last_use(client, api_url, token, audit_token, activity_before).await;
@@ -176,12 +164,7 @@ async fn map_access_with_client(
         }
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&projects);
 
@@ -212,7 +195,7 @@ async fn map_access_with_client(
         url: None,
         token_type: Some("gitlab_user_token".into()),
         created_at: None,
-        last_used_at: last_use.map(|(date, _)| date.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+        last_used_at: last_use.map(|(date, _)| crate::util::format_rfc3339_auto_si(date)),
         expires_at: None,
         user_id: Some(user.id.to_string()),
         scopes: Vec::new(),
@@ -241,8 +224,8 @@ async fn fetch_last_use(
     api_url: &Url,
     token: &str,
     audit_token: Option<&str>,
-    activity_before: DateTime<Utc>,
-) -> Option<(DateTime<Utc>, &'static str)> {
+    activity_before: Timestamp,
+) -> Option<(Timestamp, &'static str)> {
     let (request, authorization, source) = if let Some(audit_token) = audit_token {
         (
             client
@@ -260,32 +243,64 @@ async fn fetch_last_use(
     };
     let mut header = HeaderValue::from_str(authorization).ok()?;
     header.set_sensitive(true);
-    let response = request
-        .header("PRIVATE-TOKEN", header)
-        .timeout(ACTIVITY_TIMEOUT)
-        .send()
-        .await
-        .inspect_err(|err| debug!(status = ?err.status(), "GitLab token activity lookup failed"))
-        .ok()?;
-    if !response.status().is_success() {
-        debug!(status = %response.status(), "GitLab token activity lookup failed");
+    let (status, _, body) = super::send_for_bytes(
+        request.header("PRIVATE-TOKEN", header).timeout(ACTIVITY_TIMEOUT),
+        "GitLab token activity lookup failed",
+    )
+    .await
+    .inspect_err(|err| debug!(?err, "GitLab token activity lookup failed"))
+    .ok()?;
+    if !status.is_success() {
+        debug!(%status, "GitLab token activity lookup failed");
         return None;
     }
-    let timestamp = response.json::<GitLabTokenActivity>().await.ok()?.last_used_at?;
+    let val = super::parse_json_value(&body, "GitLab token activity").ok()?;
+    let timestamp =
+        super::json_str(&val, "last_used_at").and_then(crate::util::parse_rfc3339_timestamp)?;
     // A PAT-authenticated request can refresh GitLab's stored activity before the
     // endpoint reads it. Exclude even the cutoff's second for coarse server clocks.
-    (timestamp.timestamp() < activity_before.timestamp()).then_some((timestamp, source))
+    (timestamp.as_second() < activity_before.as_second()).then_some((timestamp, source))
 }
 
 async fn fetch_current_user(client: &Client, api_url: &Url, token: &str) -> Result<GitLabUser> {
-    let response = client.get(api_url.join("user")?).header("PRIVATE-TOKEN", token).send().await?;
-    if !response.status().is_success() {
-        return Err(anyhow!(
-            "GitLab access-map: user lookup failed with HTTP {}",
-            response.status()
-        ));
-    }
-    response.json().await.context("GitLab access-map: invalid current-user JSON")
+    let val = super::send_for_json(
+        client.get(api_url.join("user")?).header("PRIVATE-TOKEN", token),
+        "GitLab access-map: failed to fetch current user",
+        "GitLab access-map: user lookup failed with",
+        "GitLab access-map: invalid current-user JSON",
+    )
+    .await?;
+    Ok(GitLabUser {
+        id: super::json_u64(&val, "id")
+            .ok_or_else(|| anyhow!("GitLab access-map: invalid current-user JSON"))?,
+        username: super::json_string(&val, "username")
+            .ok_or_else(|| anyhow!("GitLab access-map: invalid current-user JSON"))?,
+        name: super::json_string(&val, "name")
+            .ok_or_else(|| anyhow!("GitLab access-map: invalid current-user JSON"))?,
+        email: super::json_string(&val, "email"),
+    })
+}
+
+fn parse_gitlab_project(v: &serde_json::Value) -> Option<GitLabProject> {
+    let permissions = v.get("permissions").and_then(|p| {
+        if p.is_null() {
+            return None;
+        }
+        let project_access = p
+            .get("project_access")
+            .and_then(|a| super::json_u64(a, "access_level"))
+            .and_then(|n| u32::try_from(n).ok());
+        let group_access = p
+            .get("group_access")
+            .and_then(|a| super::json_u64(a, "access_level"))
+            .and_then(|n| u32::try_from(n).ok());
+        Some(GitLabProjectPermissions { project_access, group_access })
+    });
+    Some(GitLabProject {
+        path_with_namespace: super::json_string(v, "path_with_namespace")?,
+        visibility: super::json_string(v, "visibility")?,
+        permissions,
+    })
 }
 
 async fn list_accessible_projects(
@@ -303,8 +318,13 @@ async fn list_accessible_projects(
             .append_pair("simple", "false")
             .append_pair("per_page", "100")
             .append_pair("page", &page.to_string());
-        let response = match client.get(url).header("PRIVATE-TOKEN", token).send().await {
-            Ok(response) => response,
+        let (status, headers, body) = match super::send_for_bytes(
+            client.get(url).header("PRIVATE-TOKEN", token),
+            "GitLab project enumeration failed",
+        )
+        .await
+        {
+            Ok(resp) => resp,
             Err(_) if page == 1 => {
                 return Err(anyhow!("GitLab project enumeration failed: request failed on page 1"));
             }
@@ -315,32 +335,31 @@ async fn list_accessible_projects(
                 return Ok(projects);
             }
         };
-        if !response.status().is_success() {
+        if !status.is_success() {
             if page == 1 {
-                return Err(anyhow!(
-                    "GitLab project enumeration failed: HTTP {}",
-                    response.status()
-                ));
+                return Err(anyhow!("GitLab project enumeration failed: HTTP {status}"));
             }
-            limitations
-                .push(format!("GitLab project enumeration is partial: HTTP {}", response.status()));
+            limitations.push(format!("GitLab project enumeration is partial: HTTP {status}"));
             return Ok(projects);
         }
         // A full final page is still complete. GitLab's explicit empty
         // X-Next-Page header is authoritative even at the page-work limit.
-        let last_page = response
-            .headers()
+        let last_page = headers
             .get("x-next-page")
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.trim().is_empty());
-        let items: Vec<GitLabProject> = match response.json().await {
-            Ok(items) => items,
-            Err(_) if page == 1 => {
+        let parsed: Option<Vec<GitLabProject>> =
+            super::parse_json_value(&body, "GitLab projects").ok().and_then(|v| {
+                v.as_array().and_then(|arr| arr.iter().map(parse_gitlab_project).collect())
+            });
+        let items = match parsed {
+            Some(items) => items,
+            None if page == 1 => {
                 return Err(anyhow!(
                     "GitLab project enumeration failed: invalid response on page 1"
                 ));
             }
-            Err(_) => {
+            None => {
                 limitations.push(format!(
                     "GitLab project enumeration is partial: invalid response on page {page}"
                 ));
@@ -358,9 +377,7 @@ async fn list_accessible_projects(
 }
 
 fn effective_access_level(perms: &GitLabProjectPermissions) -> u32 {
-    let project_level = perms.project_access.as_ref().map(|access| access.access_level);
-    let group_level = perms.group_access.as_ref().map(|access| access.access_level);
-    project_level.max(group_level).unwrap_or_default()
+    perms.project_access.max(perms.group_access).unwrap_or_default()
 }
 
 fn access_level_to_risk(access_level: u32) -> (&'static str, Severity) {
@@ -387,16 +404,6 @@ fn derive_severity(projects: &[GitLabProject]) -> Severity {
         }
     }
     severity
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }
 
 #[cfg(test)]
@@ -451,7 +458,7 @@ mod tests {
         };
 
         let server = MockServer::start().await;
-        let cutoff = "2026-01-02T03:04:05.500Z".parse::<DateTime<Utc>>().unwrap();
+        let cutoff = "2026-01-02T03:04:05.500Z".parse::<Timestamp>().unwrap();
         let api_url = Url::parse(&format!("{}/api/v4/", server.uri())).unwrap();
         let client = gitlab_client().unwrap();
 
@@ -488,7 +495,7 @@ mod tests {
             fetch_last_use(&client, &api_url, "test-token", Some("audit-token"), cutoff)
                 .await
                 .unwrap();
-        assert_eq!(date.to_rfc3339_opts(SecondsFormat::Secs, true), "2026-01-01T01:02:03Z");
+        assert_eq!(crate::util::format_rfc3339_secs(date), "2026-01-01T01:02:03Z");
         assert_eq!(source, "GitLab administrator token inspection");
     }
 
@@ -627,10 +634,8 @@ mod tests {
 
     #[test]
     fn inherited_group_access_contributes_to_effective_level() {
-        let permissions = GitLabProjectPermissions {
-            project_access: Some(GitLabAccess { access_level: 20 }),
-            group_access: Some(GitLabAccess { access_level: 40 }),
-        };
+        let permissions =
+            GitLabProjectPermissions { project_access: Some(20), group_access: Some(40) };
         assert_eq!(effective_access_level(&permissions), 40);
         assert_eq!(access_level_to_risk(40).0, "project:maintainer");
     }

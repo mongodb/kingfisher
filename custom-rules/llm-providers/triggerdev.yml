@@ -49,9 +49,15 @@ rules:
             let r = http.get("https://api.trigger.dev/api/v1/runs?page%5Bsize%5D=1",
               {"Authorization": "Bearer " + key, "Accept": "application/json"});
             r.status == 200 && type(r.json?.data) == "array" && type(r.json?.pagination) == "map"
-              ? {"result": "valid"}
+              ? {"result": "valid", "analysis": {
+                  "environment": split(key, "_", 3)[1],
+                  "visible_run_count": len(r.json.data)}}
               : r.status == 401 && r.json?.error == "Invalid API key" ? {"result": "invalid"} : validate.unknown(r)
           ) : {"result": "skipped", "reason": "Trigger.dev Cloud API URL and environment key required"}
+        analyze: >-
+          let a = validation.analysis;
+          {"metadata": {"environment": a.environment, "visible_run_count": a.visible_run_count},
+            "capabilities": analysis.capabilities({"read": true})}
 
   - name: Trigger.dev Personal Access Token
     id: kingfisher.triggerdev-personal-access-token
@@ -99,9 +105,14 @@ rules:
             r.status == 200 && type(r.json?.userId) == "string" && r.json.userId != "" &&
               type(r.json?.email) == "string" && r.json.email != "" &&
               r.json?.dashboardUrl in ["https://cloud.trigger.dev", "https://cloud.trigger.dev/"]
-              ? {"result": "valid"} : r.status == 401 && r.json?.error == "Invalid or Missing Access Token"
+              ? {"result": "valid", "analysis": {"user_id": r.json.userId, "email": r.json.email}}
+              : r.status == 401 && r.json?.error == "Invalid or Missing Access Token"
                 ? {"result": "invalid"} : validate.unknown(r)
           ) : {"result": "skipped", "reason": "Trigger.dev Cloud API URL and personal access token required"}
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"id": a.user_id, "email": a.email},
+            "capabilities": analysis.capabilities({"read": true})}
 
   - name: Trigger.dev API URL
     id: kingfisher.triggerdev-api-url

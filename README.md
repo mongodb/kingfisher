@@ -80,7 +80,8 @@ inspect Kingfisher, SARIF, Gitleaks and TruffleHog reports.
 Compare [Kingfisher, Gitleaks and TruffleHog](docs-site/docs/comparisons/index.md)
 by detection scope, validation, remediation and embedding support. The
 [rule catalog](docs-site/docs/rules/builtin-rules.md) lists which Kingfisher
-rules include validation or revocation.
+rules include validation, blast-radius analysis (Betterleaks v2 `analyze`
+expressions and native access-map handlers), or direct revocation.
 
 ## Built for Speed and Accuracy
 
@@ -94,6 +95,10 @@ The benchmark excludes live validation. Lower times are better.
 
 See the [benchmarks](docs/COMPARISON.md) for validation results, network-request counts, and
 the test environment, and [deployment options](docs/DEPLOYMENT.md) for local, CI, and embedded use.
+Kingfisher 2.24.0 also ships compact, un-packed native executables (**15.8–22.9 MB** across
+Linux, macOS, and Windows)—**83–91% smaller** than uncompressed TruffleHog v3.100.2 binaries
+and comparable to detection-only Gitleaks v8.30.1 despite bundling validation, blast-radius
+mapping, and revocation. See the [binary size comparison](docs/COMPARISON.md#binary-size-comparison).
 
 ## Why Kingfisher
 
@@ -167,11 +172,14 @@ always confirm the target and operational impact before containment.
 
 ## Built-in and custom rules
 
-The [built-in catalog](docs-site/docs/rules/builtin-rules.md) contains **609 rules**
-from Betterleaks, selected Veles detectors and Kingfisher. These include the
+The [built-in catalog](docs-site/docs/rules/builtin-rules.md) contains **603 rules**
+from Betterleaks, selected Veles detectors and Kingfisher (533 visible detectors and
+70 hidden helpers; **360** with validation, **157** with blast-radius analysis across
+**131** Betterleaks v2 `analyze` expressions and **57** native access-map handlers,
+and **55** with direct revocation). These include the
 [connection-string detectors](crates/kingfisher-rules/data/kingfisher-rules.md) and
 [78 AI and developer infrastructure rules](custom-rules/llm-providers/).
-The default `medium` threshold selects **607** rules. Add `--confidence low` to
+The default `medium` threshold selects **601** rules. Add `--confidence low` to
 include low-confidence rules such as `betterleaks.generic-api-key` and
 `betterleaks.brave-search-api-key`. See [configured confidence](docs/RULES.md#configured-confidence).
 
@@ -437,16 +445,18 @@ kingfisher scan docker \
 # Run Kingfisher against the current directory without installing it
 docker run \
     --rm \
-    -v "$PWD":/src \
-    ghcr.io/mongodb/kingfisher:latest scan /src \
+    -v "$PWD":/src:ro \
+    ghcr.io/mongodb/kingfisher:2.23.0@sha256:2e8dd1e9e27f533401824f73626ffb142f405c38cd3977e068dfd48272c4f61d \
+    scan /src \
     --format json
 
 # Run in Docker and serve the report viewer to the host
 docker run \
     --rm \
-    -v "$PWD":/src \
+    -v "$PWD":/src:ro \
     -p 127.0.0.1:7890:7890 \
-    ghcr.io/mongodb/kingfisher:latest scan /src \
+    ghcr.io/mongodb/kingfisher:2.23.0@sha256:2e8dd1e9e27f533401824f73626ffb142f405c38cd3977e068dfd48272c4f61d \
+    scan /src \
     --view-report \
     --view-report-address 0.0.0.0
 ```

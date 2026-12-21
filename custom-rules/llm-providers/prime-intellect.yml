@@ -44,9 +44,16 @@ rules:
             let r = http.get("https://api.primeintellect.ai/api/v1/user/whoami",
               {"Authorization": "Bearer " + key, "Accept": "application/json"});
             r.status == 200 && type(r.json?.data?.id) == "string" && len(r.json.data.id) > 0
-              ? {"result": "valid"} : r.status == 401 && r.json?.detail == "Invalid token"
+              ? {"result": "valid", "analysis": {"id": r.json.data.id,
+                  "email": type(r.json.data?.email) == "string" ? r.json.data.email : "",
+                  "name": type(r.json.data?.name) == "string" ? r.json.data.name : ""}}
+              : r.status == 401 && r.json?.detail == "Invalid token"
                 ? {"result": "invalid"} : validate.unknown(r)
           ) : {"result": "skipped", "reason": "invalid Prime Intellect API key format"}
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"id": a.id, "email": a.email, "name": a.name},
+            "capabilities": analysis.capabilities({"read": true})}
 
   - name: Prime Intellect CLI Config API Key
     id: kingfisher.prime-intellect-api-key.cli-config

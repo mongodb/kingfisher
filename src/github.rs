@@ -7,8 +7,8 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use indicatif::{ProgressBar, ProgressStyle};
+use jiff::{SignedDuration, Timestamp};
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
@@ -60,26 +60,6 @@ struct GitHubEventRepo {
     #[serde(default)]
     id: Option<u64>,
     name: String,
-}
-
-#[derive(Deserialize)]
-struct GitHubPushPayload {
-    #[serde(default)]
-    commits: Vec<GitHubPushCommit>,
-    #[serde(default)]
-    head: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct GitHubPushCommit {
-    sha: String,
-}
-
-#[derive(Deserialize)]
-struct GitHubCreatePayload {
-    ref_type: Option<String>,
-    #[serde(rename = "ref")]
-    ref_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -233,8 +213,8 @@ fn repo_clone_url_from_event(api_base: &Url, repo_name: &str) -> Option<GitUrl> 
     GitUrl::from_str(&format!("{}://{host}/{repo}.git", api_base.scheme())).ok()
 }
 
-fn event_created_at(event: &GitHubEvent) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(&event.created_at).ok().map(|dt| dt.with_timezone(&Utc))
+fn event_created_at(event: &GitHubEvent) -> Option<Timestamp> {
+    crate::util::parse_rfc3339_timestamp(&event.created_at)
 }
 
 fn targets_from_event(api_base: &Url, event: GitHubEvent) -> Vec<GitHubEventScanTarget> {
@@ -245,36 +225,43 @@ fn targets_from_event(api_base: &Url, event: GitHubEvent) -> Vec<GitHubEventScan
     let mut selectors = Vec::new();
     match event.event_type.as_str() {
         "PushEvent" => {
-            if let Ok(payload) = serde_json::from_value::<GitHubPushPayload>(event.payload.clone())
+            if let Some(commits) =
+                event.payload.get("commits").and_then(serde_json::Value::as_array)
             {
-                for commit in payload.commits {
-                    if let Some(sha) = clean_commit_sha(&commit.sha) {
+                for commit in commits {
+                    if let Some(sha) = commit
+                        .get("sha")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(clean_commit_sha)
+                    {
                         selectors.push(GitHubEventScanSelector::Commit(sha));
                     }
                 }
-                if selectors.is_empty()
-                    && let Some(head) = payload.head.as_deref().and_then(clean_commit_sha)
-                {
-                    selectors.push(GitHubEventScanSelector::Commit(head));
-                }
             }
-        }
-        "CreateEvent" => {
-            if let Ok(payload) =
-                serde_json::from_value::<GitHubCreatePayload>(event.payload.clone())
+            if selectors.is_empty()
+                && let Some(head) = event
+                    .payload
+                    .get("head")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(clean_commit_sha)
             {
-                match payload.ref_type.as_deref() {
-                    Some("repository") => selectors.push(GitHubEventScanSelector::Repository),
-                    Some("branch") => {
-                        if let Some(ref_name) = payload.ref_name.as_deref().and_then(clean_ref_name)
-                        {
-                            selectors.push(GitHubEventScanSelector::Branch(ref_name));
-                        }
-                    }
-                    _ => {}
-                }
+                selectors.push(GitHubEventScanSelector::Commit(head));
             }
         }
+        "CreateEvent" => match event.payload.get("ref_type").and_then(serde_json::Value::as_str) {
+            Some("repository") => selectors.push(GitHubEventScanSelector::Repository),
+            Some("branch") => {
+                if let Some(ref_name) = event
+                    .payload
+                    .get("ref")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(clean_ref_name)
+                {
+                    selectors.push(GitHubEventScanSelector::Branch(ref_name));
+                }
+            }
+            _ => {}
+        },
         _ => {}
     }
 
@@ -430,7 +417,8 @@ async fn fetch_github_orgs(
         )
         .await?;
         next_url = github_next_link(resp.headers());
-        let page_orgs: Vec<GitHubOrg> = resp.json().await?;
+        let page_orgs: Vec<GitHubOrg> =
+            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
         if page_orgs.is_empty() {
             break;
         }
@@ -464,7 +452,8 @@ async fn fetch_github_repos(
             .append_pair("direction", "desc");
         let resp =
             ensure_github_success(github_get(client, url, auth, action).await?, action).await?;
-        let page_repos: Vec<GitHubRepo> = resp.json().await?;
+        let page_repos: Vec<GitHubRepo> =
+            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
         if page_repos.is_empty() {
             break;
         }
@@ -506,7 +495,8 @@ async fn fetch_github_gist_urls(
         )
         .await?;
         next_url = github_next_link(resp.headers());
-        let gists: Vec<GitHubGist> = resp.json().await?;
+        let gists: Vec<GitHubGist> =
+            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
         if gists.is_empty() {
             break;
         }
@@ -571,7 +561,8 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
             break;
         }
         let resp = ensure_github_success(resp, "listing contributors").await?;
-        let contributors: Vec<GitHubContributor> = resp.json().await?;
+        let contributors: Vec<GitHubContributor> =
+            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
         if contributors.is_empty() {
             break;
         }
@@ -630,7 +621,8 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
                 break;
             }
             let resp = ensure_github_success(resp, "listing user repositories").await?;
-            let repos: Vec<GitHubRepo> = resp.json().await?;
+            let repos: Vec<GitHubRepo> =
+                serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
             if repos.is_empty() {
                 break;
             }
@@ -763,7 +755,8 @@ pub(crate) async fn enumerate_public_event_targets_with_metadata(
     let api_base = normalize_api_base(&github_url);
     let auth = GitHubAuth::from_env(&github_url, ignore_certs)?;
     let exclude_set = build_exclude_matcher(exclude_repos);
-    let cutoff = Utc::now() - ChronoDuration::hours(lookback_hours.min(i64::MAX as u64) as i64);
+    let cutoff = Timestamp::now()
+        - SignedDuration::from_hours(lookback_hours.min(i64::MAX as u64 / 3600) as i64);
     let mut targets = Vec::new();
     let mut repository_ids = BTreeMap::new();
 
@@ -785,7 +778,8 @@ pub(crate) async fn enumerate_public_event_targets_with_metadata(
             )
             .await?;
             next_url = github_next_link(resp.headers());
-            let events: Vec<GitHubEvent> = resp.json().await?;
+            let events: Vec<GitHubEvent> =
+                serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
             if events.is_empty() {
                 break;
             }
@@ -1085,6 +1079,245 @@ fn fallback_gist_url(host: &str, id: &str) -> String {
     }
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split(['.', ':']).next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn is_safe_single_path_component(name: &str) -> bool {
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || name.contains(['/', '\\', '\0', ':', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+        || name.ends_with(['.', ' '])
+        || is_windows_reserved_device_name(name)
+    {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
+fn safe_gist_component(name: &str, kind: &str) -> String {
+    if is_safe_single_path_component(name) {
+        name.to_string()
+    } else {
+        let digest = blake3::hash(name.as_bytes()).to_hex();
+        let safe = format!("sanitized_{}", &digest[..16]);
+        warn!(
+            "Unsafe GitHub gist {kind} '{}' replaced with safe filename '{}' to prevent path traversal",
+            name, safe
+        );
+        safe
+    }
+}
+
+fn is_allowed_gist_raw_url(api_base: &Url, raw_url: &Url) -> bool {
+    if !raw_url.has_host() || !raw_url.username().is_empty() || raw_url.password().is_some() {
+        return false;
+    }
+    if raw_url.origin() == api_base.origin() {
+        return true;
+    }
+    let is_public_github_api = api_base.host_str().is_some_and(|h| {
+        h.eq_ignore_ascii_case("api.github.com") || h.eq_ignore_ascii_case("github.com")
+    });
+    is_public_github_api
+        && raw_url.scheme() == "https"
+        && raw_url.host_str().is_some_and(|h| h.eq_ignore_ascii_case("gist.githubusercontent.com"))
+}
+
+struct ArtifactBudget {
+    written_bytes: usize,
+    written_items: usize,
+    exhausted: bool,
+}
+
+impl ArtifactBudget {
+    fn new() -> Self {
+        Self { written_bytes: 0, written_items: 0, exhausted: false }
+    }
+
+    fn remaining_bytes(&self) -> usize {
+        crate::util::ARTIFACT_TOTAL_MAX_BYTES.saturating_sub(self.written_bytes)
+    }
+
+    fn try_consume(&mut self, bytes: usize, label: &str) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        if self.written_items >= crate::util::ARTIFACT_MAX_ITEMS
+            || self.written_bytes.saturating_add(bytes) > crate::util::ARTIFACT_TOTAL_MAX_BYTES
+        {
+            warn!(
+                "Stopping {label} export after {} items / {} bytes (artifact budget reached)",
+                self.written_items, self.written_bytes
+            );
+            self.exhausted = true;
+            return false;
+        }
+        self.written_items += 1;
+        self.written_bytes += bytes;
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn export_gist_detail(
+    client: &reqwest::Client,
+    api_base: &Url,
+    auth: &GitHubAuth,
+    host: &str,
+    id: &str,
+    gists_dir: &Path,
+    datastore: &Arc<Mutex<findings_store::FindingsStore>>,
+    budget: &mut ArtifactBudget,
+) -> Result<()> {
+    if budget.exhausted {
+        return Ok(());
+    }
+    let encoded_id: String =
+        percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC).collect();
+    let url =
+        api_base.join(&format!("gists/{encoded_id}")).context("Failed to build GitHub gist URL")?;
+    let resp = github_get(client, url, auth, "fetching gist").await?;
+    if !resp.status().is_success() {
+        return Ok(());
+    }
+    let detail_bytes =
+        crate::util::read_response_bytes_limited(resp, crate::util::ARTIFACT_RESPONSE_MAX_BYTES)
+            .await?;
+    let detail: Value = serde_json::from_slice(&detail_bytes)?;
+    let gist_url = artifact_html_url(&detail, fallback_gist_url(host, id));
+    let Some(files) = detail.get("files").and_then(|v| v.as_object()) else {
+        return Ok(());
+    };
+    let safe_id = safe_gist_component(id, "id");
+    let gist_dir = gists_dir.join(safe_id);
+    fs::create_dir_all(&gist_dir)?;
+
+    for (fname, fobj) in files {
+        if budget.exhausted {
+            break;
+        }
+        let truncated = fobj.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false);
+        let fallback_content = fobj.get("content").and_then(|v| v.as_str());
+        let bytes: Vec<u8> = if truncated {
+            let fetched = match fobj
+                .get("raw_url")
+                .and_then(|v| v.as_str())
+                .and_then(|u| Url::parse(u).ok())
+            {
+                Some(raw_url) if is_allowed_gist_raw_url(api_base, &raw_url) => {
+                    let per_file_cap =
+                        crate::util::ARTIFACT_RESPONSE_MAX_BYTES.min(budget.remaining_bytes());
+                    if per_file_cap == 0 {
+                        None
+                    } else {
+                        let resp_res = if raw_url.origin() == api_base.origin() {
+                            github_get(client, raw_url, auth, "fetching truncated gist raw_url")
+                                .await
+                        } else {
+                            client
+                                .get(raw_url)
+                                .header("User-Agent", GLOBAL_USER_AGENT.as_str())
+                                .send()
+                                .await
+                                .map_err(anyhow::Error::from)
+                        };
+                        match resp_res {
+                            Ok(r) if r.status().is_success() => {
+                                match crate::util::read_response_bytes_limited(r, per_file_cap)
+                                    .await
+                                {
+                                    Ok(raw_bytes) => Some(raw_bytes),
+                                    Err(err) => {
+                                        warn!(
+                                            "GitHub gist {id} file '{fname}' raw_url download exceeded limit or failed ({err}); falling back to truncated content (incomplete artifact coverage)"
+                                        );
+                                        None
+                                    }
+                                }
+                            }
+                            Ok(r) => {
+                                warn!(
+                                    "GitHub gist {id} file '{fname}' raw_url returned HTTP {}; falling back to truncated content (incomplete artifact coverage)",
+                                    r.status()
+                                );
+                                None
+                            }
+                            Err(err) => {
+                                warn!(
+                                    "GitHub gist {id} file '{fname}' raw_url fetch failed ({err}); falling back to truncated content (incomplete artifact coverage)"
+                                );
+                                None
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    warn!(
+                        "GitHub gist {id} file '{fname}' is truncated with missing or disallowed raw_url; scanning truncated prefix only (incomplete artifact coverage)"
+                    );
+                    None
+                }
+            };
+            match fetched {
+                Some(full) => full,
+                None => match fallback_content {
+                    Some(prefix) => prefix.as_bytes().to_vec(),
+                    None => continue,
+                },
+            }
+        } else {
+            match fallback_content {
+                Some(content) => content.as_bytes().to_vec(),
+                None => continue,
+            }
+        };
+
+        if !budget.try_consume(bytes.len(), "GitHub gists") {
+            break;
+        }
+        let safe_name = safe_gist_component(fname, "filename");
+        let file_path = gist_dir.join(safe_name);
+        fs::write(&file_path, &bytes)?;
+        let mut ds = datastore.lock().unwrap();
+        ds.register_repo_link(file_path, gist_url.clone());
+    }
+    Ok(())
+}
+
 pub async fn fetch_repo_items(
     repo_url: &GitUrl,
     github_api_url: &Url,
@@ -1093,17 +1326,27 @@ pub async fn fetch_repo_items(
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
 ) -> Result<Vec<PathBuf>> {
     let (host, owner, repo) = parse_repo(repo_url).context("invalid GitHub repo URL")?;
-    let client = reqwest::Client::builder().danger_accept_invalid_certs(ignore_certs).build()?;
+    let client = kingfisher_scanner::validation::limits::ResourceTimeout::resource_timeout(
+        reqwest::Client::builder(),
+        std::time::Duration::from_secs(30),
+    )
+    .redirect(reqwest::redirect::Policy::none())
+    .danger_accept_invalid_certs(ignore_certs)
+    .build()?;
     let api_base = normalize_api_base(github_api_url);
     let auth = GitHubAuth::from_env(github_api_url, ignore_certs)?;
 
     let mut dirs = Vec::new();
+    let mut budget = ArtifactBudget::new();
 
     // Issues
-    let issues_dir = output_root.join("github_issues").join(&owner).join(&repo);
+    let safe_owner = safe_gist_component(&owner, "owner");
+    let safe_repo = safe_gist_component(&repo, "repo");
+    let issues_dir = output_root.join("github_issues").join(&safe_owner).join(&safe_repo);
     fs::create_dir_all(&issues_dir)?;
-    let mut page = 1;
-    loop {
+    let mut page = 1usize;
+    let mut seen_issue_numbers: HashSet<u64> = HashSet::new();
+    while page <= crate::util::ARTIFACT_MAX_PAGES && !budget.exhausted {
         let mut url = api_base
             .join(&format!("repos/{owner}/{repo}/issues"))
             .context("Failed to build GitHub issues URL")?;
@@ -1115,21 +1358,38 @@ pub async fn fetch_repo_items(
         if !resp.status().is_success() {
             break;
         }
-        let issues: Vec<Value> = resp.json().await?;
+        let body = crate::util::read_response_bytes_limited(
+            resp,
+            crate::util::ARTIFACT_RESPONSE_MAX_BYTES,
+        )
+        .await?;
+        let issues: Vec<Value> = serde_json::from_slice(&body)?;
         if issues.is_empty() {
             break;
         }
+        let mut new_in_page = 0usize;
         for issue in issues {
             let number = issue.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
+            if !seen_issue_numbers.insert(number) {
+                continue;
+            }
+            new_in_page += 1;
             let title = issue.get("title").and_then(|v| v.as_str()).unwrap_or("");
             let body = issue.get("body").and_then(|v| v.as_str()).unwrap_or("");
             let content = format!("# {title}\n\n{body}");
+            if !budget.try_consume(content.len(), "GitHub issues") {
+                break;
+            }
             let file_path = issues_dir.join(format!("issue_{number}.md"));
             fs::write(&file_path, content)?;
             let url =
                 artifact_html_url(&issue, format!("https://{host}/{owner}/{repo}/issues/{number}"));
             let mut ds = datastore.lock().unwrap();
             ds.register_repo_link(file_path, url);
+        }
+        if new_in_page == 0 {
+            warn!("GitHub issues pagination repeated a previous page at page {page}; stopping");
+            break;
         }
         page += 1;
     }
@@ -1138,13 +1398,13 @@ pub async fn fetch_repo_items(
     }
 
     // Gists
-    let gists_dir = output_root.join("github_gists").join(&owner);
+    let gists_dir = output_root.join("github_gists").join(&safe_owner);
     fs::create_dir_all(&gists_dir)?;
     let mut seen = HashSet::new();
 
     // Public gists for the owner
     page = 1;
-    loop {
+    while page <= crate::util::ARTIFACT_MAX_PAGES && !budget.exhausted {
         let mut url = api_base
             .join(&format!("users/{owner}/gists"))
             .context("Failed to build GitHub user gists URL")?;
@@ -1153,41 +1413,51 @@ pub async fn fetch_repo_items(
         if !resp.status().is_success() {
             break;
         }
-        let gists: Vec<Value> = resp.json().await?;
+        let body = crate::util::read_response_bytes_limited(
+            resp,
+            crate::util::ARTIFACT_RESPONSE_MAX_BYTES,
+        )
+        .await?;
+        let gists: Vec<Value> = serde_json::from_slice(&body)?;
         if gists.is_empty() {
             break;
         }
+        let mut new_in_page = 0usize;
         for gist in gists {
+            if budget.exhausted {
+                break;
+            }
             if let Some(id) = gist.get("id").and_then(|v| v.as_str())
                 && seen.insert(id.to_string())
             {
-                let url = api_base
-                    .join(&format!("gists/{id}"))
-                    .context("Failed to build GitHub gist URL")?;
-                let detail: Value =
-                    github_get(&client, url, &auth, "fetching gist").await?.json().await?;
-                let gist_url = artifact_html_url(&detail, fallback_gist_url(&host, id));
-                if let Some(files) = detail.get("files").and_then(|v| v.as_object()) {
-                    let gist_dir = gists_dir.join(id);
-                    fs::create_dir_all(&gist_dir)?;
-                    for (fname, fobj) in files {
-                        if let Some(content) = fobj.get("content").and_then(|v| v.as_str()) {
-                            let file_path = gist_dir.join(fname);
-                            fs::write(&file_path, content)?;
-                            let mut ds = datastore.lock().unwrap();
-                            ds.register_repo_link(file_path, gist_url.clone());
-                        }
-                    }
-                }
+                new_in_page += 1;
+                export_gist_detail(
+                    &client,
+                    &api_base,
+                    &auth,
+                    &host,
+                    id,
+                    &gists_dir,
+                    datastore,
+                    &mut budget,
+                )
+                .await?;
             }
+        }
+        if new_in_page == 0 {
+            warn!(
+                "GitHub public gists pagination repeated a previous page at page {page}; stopping"
+            );
+            break;
         }
         page += 1;
     }
 
     // Private gists for authenticated user if they own the repo
-    if auth.token(&client).await?.is_some() {
+    if !budget.exhausted && auth.token(&client).await?.is_some() {
         page = 1;
-        loop {
+        let mut seen_auth_pages: HashSet<[u8; 32]> = HashSet::new();
+        while page <= crate::util::ARTIFACT_MAX_PAGES && !budget.exhausted {
             let mut url =
                 api_base.join("gists").context("Failed to build authenticated GitHub gists URL")?;
             url.query_pairs_mut()
@@ -1197,35 +1467,42 @@ pub async fn fetch_repo_items(
             if !resp.status().is_success() {
                 break;
             }
-            let gists: Vec<Value> = resp.json().await?;
+            let body = crate::util::read_response_bytes_limited(
+                resp,
+                crate::util::ARTIFACT_RESPONSE_MAX_BYTES,
+            )
+            .await?;
+            if !seen_auth_pages.insert(*blake3::hash(&body).as_bytes()) {
+                warn!(
+                    "GitHub authenticated gists pagination repeated a previous page at page {page}; stopping"
+                );
+                break;
+            }
+            let gists: Vec<Value> = serde_json::from_slice(&body)?;
             if gists.is_empty() {
                 break;
             }
             for gist in gists {
+                if budget.exhausted {
+                    break;
+                }
                 let owner_login =
                     gist.get("owner").and_then(|o| o.get("login")).and_then(|v| v.as_str());
                 if owner_login == Some(owner.as_str())
                     && let Some(id) = gist.get("id").and_then(|v| v.as_str())
                     && seen.insert(id.to_string())
                 {
-                    let url = api_base
-                        .join(&format!("gists/{id}"))
-                        .context("Failed to build GitHub gist URL")?;
-                    let detail: Value =
-                        github_get(&client, url, &auth, "fetching gist").await?.json().await?;
-                    let gist_url = artifact_html_url(&detail, fallback_gist_url(&host, id));
-                    if let Some(files) = detail.get("files").and_then(|v| v.as_object()) {
-                        let gist_dir = gists_dir.join(id);
-                        fs::create_dir_all(&gist_dir)?;
-                        for (fname, fobj) in files {
-                            if let Some(content) = fobj.get("content").and_then(|v| v.as_str()) {
-                                let file_path = gist_dir.join(fname);
-                                fs::write(&file_path, content)?;
-                                let mut ds = datastore.lock().unwrap();
-                                ds.register_repo_link(file_path, gist_url.clone());
-                            }
-                        }
-                    }
+                    export_gist_detail(
+                        &client,
+                        &api_base,
+                        &auth,
+                        &host,
+                        id,
+                        &gists_dir,
+                        datastore,
+                        &mut budget,
+                    )
+                    .await?;
                 }
             }
             page += 1;
@@ -1471,7 +1748,7 @@ mod tests {
                 json!({
                     "type": "CreateEvent", "repo": {"name": name, "id": id},
                     "payload": {"ref_type": "repository"},
-                    "created_at": Utc::now().to_rfc3339()
+                    "created_at": crate::util::format_rfc3339_secs(Timestamp::now())
                 })
             })
             .collect::<Vec<_>>();
@@ -1602,7 +1879,7 @@ mod tests {
                 let next = format!("<{origin}/api/v3/{endpoint}?per_page=100>; rel=\"next\"");
                 let body = if events {
                     json!([{"type":"CreateEvent", "repo":{"name":"alice/repo"},
-                        "payload":{"ref_type":"repository"}, "created_at": Utc::now().to_rfc3339()}])
+                        "payload":{"ref_type":"repository"}, "created_at": crate::util::format_rfc3339_secs(Timestamp::now())}])
                 } else {
                     json!([{"login":"acme"}])
                 };
@@ -1685,6 +1962,92 @@ mod tests {
         let base = Url::parse(&format!("{}/api/v3/", server.uri())).unwrap();
         let organizations = fetch_test_orgs(&reqwest::Client::new(), &base, None).await.unwrap();
         assert_eq!(organizations, ["first", "second"]);
+    }
+
+    #[tokio::test]
+    async fn fetch_repo_items_sanitizes_hostile_gist_filenames_and_fetches_truncated_raw_url() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path, query_param},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/repos/alice/repo/issues"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/users/alice/gists"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id": "abc123"}])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/users/alice/gists"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let raw_url = format!("{}/api/v3/raw/abc123/full.txt", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/api/v3/gists/abc123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "abc123",
+                "html_url": format!("{}/gist/abc123", server.uri()),
+                "files": {
+                    "..\\..\\escaped.txt": {
+                        "content": "hostile-windows-path",
+                        "truncated": false
+                    },
+                    "big.txt": {
+                        "content": "prefix-only",
+                        "truncated": true,
+                        "raw_url": raw_url
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/raw/abc123/full.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("prefix-only-AND-FULL-SECRET"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Arc::new(Mutex::new(findings_store::FindingsStore::new(dir.path().to_path_buf())));
+        let repo_url = GitUrl::from_str(&format!("{}/alice/repo.git", server.uri())).unwrap();
+        let api_url = Url::parse(&format!("{}/api/v3/", server.uri())).unwrap();
+
+        let dirs = temp_env::async_with_vars(
+            [
+                ("KF_GITHUB_TOKEN", None::<&str>),
+                ("KF_GITHUB_APP_ID", None),
+                ("KF_GITHUB_APP_INSTALLATION_ID", None),
+                ("KF_GITHUB_APP_PRIVATE_KEY", None),
+                ("KF_GITHUB_APP_PRIVATE_KEY_PATH", None),
+            ],
+            fetch_repo_items(&repo_url, &api_url, false, dir.path(), &ds),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(dirs.len(), 1);
+        let gist_dir = dir.path().join("github_gists").join("alice").join("abc123");
+        // Hostile Windows-style traversal filename did not escape gist_dir
+        assert!(!dir.path().join("escaped.txt").exists());
+        assert!(!gist_dir.join("..\\..\\escaped.txt").exists());
+        // Truncated gist file fetched full content from raw_url
+        let full = std::fs::read_to_string(gist_dir.join("big.txt")).unwrap();
+        assert_eq!(full, "prefix-only-AND-FULL-SECRET");
+        // Sanitized entry was still written inside gist_dir so its content is scanned
+        let entries: Vec<_> = std::fs::read_dir(&gist_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|n| n.starts_with("sanitized_")));
     }
 
     #[test]
@@ -1920,5 +2283,26 @@ mod tests {
 
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].selector, GitHubEventScanSelector::Repository);
+    }
+
+    #[test]
+    fn is_safe_single_path_component_rejects_windows_illegal_and_reserved_names() {
+        for bad in [
+            "CON",
+            "CON:stream",
+            "CONIN$",
+            "CONOUT$",
+            "COM0",
+            "LPT0.txt",
+            "bad<name>",
+            "bad\"quote",
+            "bad|pipe",
+            "bad?query",
+            "bad*glob",
+            "bad\x07ctrl",
+        ] {
+            assert!(!is_safe_single_path_component(bad), "expected rejection for {bad:?}");
+        }
+        assert!(is_safe_single_path_component("normal-file_1.txt"));
     }
 }

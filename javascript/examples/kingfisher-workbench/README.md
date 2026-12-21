@@ -1,6 +1,6 @@
 # Kingfisher Workbench — runnable Node SDK application
 
-A complete local application targeting the stable **Kingfisher Node SDK 1.1.3**.
+A complete local application targeting the stable **Kingfisher Node SDK 1.1.4**.
 Scan a directory and its Git history, inspect a searchable HTML report, optionally
 validate findings, and explicitly revoke an authorized credential from the live
 report. Detection uses Rust **in process through Node-API**, not a scanner CLI,
@@ -50,7 +50,7 @@ npm run test:checkout
 
 ### With the installed npm SDK
 
-After npm SDK 1.1.3 is published, copy this example into a directory outside
+After npm SDK 1.1.4 is published, copy this example into a directory outside
 the checkout or use the example included in the npm package. Then install its
 exact stable dependency:
 
@@ -62,7 +62,7 @@ npm test
 ```
 
 The [private example manifest](<package.json>) pins
-`"kingfisher-secret-scanner": "1.1.3"`. Normal commands import that installed
+`"kingfisher-secret-scanner": "1.1.4"`. Normal commands import that installed
 package; they never auto-discover a source-tree addon. Only the explicit checkout
 runner overrides SDK selection. Installation and native build details are in the
 [SDK guide](<https://github.com/mongodb/kingfisher/blob/main/docs/JAVASCRIPT.md#build-and-test-from-a-checkout>).
@@ -284,7 +284,7 @@ cancellation/error identity, HTML escaping, tokenless snapshots,
 Host/Origin/token/confirmation guards, concurrent one-shot mutations, unknown
 outcomes, and private output handling.
 
-Verified locally on **macOS arm64 / Node 26.13.0** with native SDK 1.1.3.
+Verified locally on **macOS arm64 / Node 26.13.0** with native SDK 1.1.4.
 The screenshots were regenerated from the synthetic demo in headless Chrome on macOS.
 **Windows x64 and Windows arm64 execution remain pending**; local success is not
 cross-platform verification. The application's subprocess calls use argument

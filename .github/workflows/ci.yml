@@ -41,7 +41,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends rpm
-          cargo install --locked cargo-deb cargo-generate-rpm
+          cargo install --locked --version 3.8.0 cargo-deb
+          cargo install --locked --version 0.21.1 cargo-generate-rpm
       - uses: ./.github/actions/vectorscan-prebuilt
         with:
           target: x86_64-unknown-linux-musl

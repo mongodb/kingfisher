@@ -2,28 +2,1210 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use base64::Engine;
-use bollard::{
-    Docker as DockerClient,
-    query_parameters::{ExportImageOptions, InspectImageOptions},
-};
 use futures::TryStreamExt;
+use http_body_util::{BodyExt, Empty};
+use hyper_util::rt::TokioIo;
 use indicatif::{ProgressBar, ProgressStyle};
-use oci_client::Reference;
-use oci_client::client::{Client, ClientConfig, linux_amd64_resolver};
-use oci_client::secrets::RegistryAuth;
+use kingfisher_scanner::validation::http_validation::{SsrfSafeResolver, is_ssrf_safe_ip};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::time::Instant;
 use tracing::debug;
 use walkdir::WalkDir;
 
-use crate::decompress::{CompressedContent, decompress_file_with_single_stream_cap_and_limits};
+use crate::decompress::{CompressedContent, decompress_tar_strict_with_limits};
+
+const IMAGE_LAYER_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar";
+const IMAGE_LAYER_GZIP_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+const IMAGE_DOCKER_LAYER_TAR_MEDIA_TYPE: &str = "application/vnd.docker.image.rootfs.diff.tar";
+const IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE: &str =
+    "application/vnd.docker.image.rootfs.diff.tar.gzip";
+
+// Encode URI query/fragment/whitespace delimiters while preserving Docker image
+// reference characters (`:`, `/`, `@`, `-`, `_`, `.`).
+const DOCKER_IMAGE_PATH_ENCODE_SET: &AsciiSet =
+    &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>').add(b'?').add(b'`');
+
+enum RegistryAuth {
+    Anonymous,
+    Basic(String, String),
+    Bearer(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OciReference {
+    registry: String,
+    repository: String,
+    reference: String,
+}
+
+impl OciReference {
+    fn parse(raw: &str) -> Result<Self> {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+            return Err(anyhow!("invalid image reference {raw}"));
+        }
+
+        let (without_ref, reference) = if let Some((left, digest)) = raw.split_once('@') {
+            if left.is_empty() || digest.is_empty() || !digest.contains(':') {
+                return Err(anyhow!("invalid image digest in {raw}"));
+            }
+            // Strip any tag preceding `@digest` (e.g. `repo:tag@sha256:...`).
+            let name = match left.rfind('/') {
+                Some(slash) => match left[slash + 1..].find(':') {
+                    Some(colon) => &left[..slash + 1 + colon],
+                    None => left,
+                },
+                None => left.split_once(':').map_or(left, |(n, _)| n),
+            };
+            (name, digest.to_string())
+        } else {
+            let last_slash = raw.rfind('/');
+            let tag_sep = match last_slash {
+                Some(slash) => raw[slash + 1..].find(':').map(|i| slash + 1 + i),
+                None => raw.find(':'),
+            };
+            match tag_sep {
+                Some(colon) => {
+                    let tag = &raw[colon + 1..];
+                    if tag.is_empty() {
+                        return Err(anyhow!("empty image tag in {raw}"));
+                    }
+                    (&raw[..colon], tag.to_string())
+                }
+                None => (raw, "latest".to_string()),
+            }
+        };
+
+        if without_ref.is_empty() {
+            return Err(anyhow!("missing image repository in {raw}"));
+        }
+
+        let (registry, repository) = match without_ref.split_once('/') {
+            Some((first, rest))
+                if !rest.is_empty()
+                    && (first.contains('.') || first.contains(':') || first == "localhost") =>
+            {
+                let reg = if first == "index.docker.io" { "docker.io" } else { first };
+                let repo = if reg == "docker.io" && !rest.contains('/') {
+                    format!("library/{rest}")
+                } else {
+                    rest.to_string()
+                };
+                (reg.to_string(), repo)
+            }
+            _ => {
+                let repo = if without_ref.contains('/') {
+                    without_ref.to_string()
+                } else {
+                    format!("library/{without_ref}")
+                };
+                ("docker.io".to_string(), repo)
+            }
+        };
+
+        Ok(Self { registry, repository, reference })
+    }
+
+    fn registry(&self) -> &str {
+        &self.registry
+    }
+
+    fn api_base_url(&self) -> String {
+        let host = match self.registry.as_str() {
+            "docker.io" | "index.docker.io" => "registry-1.docker.io",
+            other => other,
+        };
+        let scheme = if host == "localhost"
+            || host.starts_with("localhost:")
+            || host == "127.0.0.1"
+            || host.starts_with("127.0.0.1:")
+            || host == "[::1]"
+            || host.starts_with("[::1]:")
+        {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{scheme}://{host}")
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Docker socket not found: {0}")]
+struct DockerSocketNotFound(String);
+
+#[derive(Debug, Clone)]
+enum DockerTransport {
+    #[cfg(unix)]
+    Unix(PathBuf),
+    #[cfg(windows)]
+    NamedPipe(String),
+    Tcp(String),
+}
+
+#[derive(Debug, Clone)]
+struct DockerApiClient {
+    transport: DockerTransport,
+    api_prefix: String,
+    timeout: Duration,
+}
+
+impl DockerApiClient {
+    fn connect_with_socket_defaults() -> Result<Self> {
+        #[cfg(unix)]
+        let transport = DockerTransport::Unix(PathBuf::from("/var/run/docker.sock"));
+        #[cfg(windows)]
+        let transport = DockerTransport::NamedPipe(r"\\.\pipe\docker_engine".to_string());
+        Ok(Self { transport, api_prefix: String::new(), timeout: Duration::from_secs(10) })
+    }
+
+    fn connect_with_host(host: &str) -> Result<Self> {
+        let host = host.trim();
+        let transport = if let Some(path) = host.strip_prefix("unix://") {
+            #[cfg(unix)]
+            {
+                DockerTransport::Unix(PathBuf::from(path))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                return Err(anyhow!("unix:// Docker hosts are unsupported on this platform"));
+            }
+        } else if let Some(pipe) = host.strip_prefix("npipe://") {
+            #[cfg(windows)]
+            {
+                DockerTransport::NamedPipe(pipe.replace('/', "\\"))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = pipe;
+                return Err(anyhow!("npipe:// Docker hosts are unsupported on this platform"));
+            }
+        } else if let Some(addr) =
+            host.strip_prefix("http://").or_else(|| host.strip_prefix("tcp://"))
+        {
+            DockerTransport::Tcp(addr.trim_end_matches('/').to_string())
+        } else {
+            return Err(anyhow!("Docker host {host} requires CLI connection handling"));
+        };
+        Ok(Self { transport, api_prefix: String::new(), timeout: Duration::from_secs(10) })
+    }
+
+    fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    async fn send_get(&self, path: &str) -> Result<hyper::Response<hyper::body::Incoming>> {
+        let req = hyper::Request::builder()
+            .method(hyper::Method::GET)
+            .uri(path)
+            .header(hyper::header::HOST, "docker")
+            .body(Empty::<bytes::Bytes>::new())
+            .context("building Docker Engine HTTP request")?;
+
+        async fn execute<S>(
+            stream: S,
+            req: hyper::Request<Empty<bytes::Bytes>>,
+        ) -> Result<hyper::Response<hyper::body::Incoming>>
+        where
+            S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        {
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .context("Docker Engine HTTP/1.1 handshake failed")?;
+            tokio::spawn(async move {
+                if let Err(err) = conn.await {
+                    debug!("Docker Engine HTTP/1.1 connection closed: {err}");
+                }
+            });
+            sender.send_request(req).await.context("sending Docker Engine HTTP request")
+        }
+
+        let fut = async {
+            match &self.transport {
+                #[cfg(unix)]
+                DockerTransport::Unix(path) => {
+                    let stream = tokio::net::UnixStream::connect(path).await.map_err(|err| {
+                        if err.kind() == std::io::ErrorKind::NotFound {
+                            anyhow!(DockerSocketNotFound(path.display().to_string()))
+                        } else {
+                            anyhow!(err)
+                                .context(format!("connecting to Docker socket {}", path.display()))
+                        }
+                    })?;
+                    execute(stream, req).await
+                }
+                #[cfg(windows)]
+                DockerTransport::NamedPipe(pipe) => {
+                    let stream = tokio::net::windows::named_pipe::ClientOptions::new()
+                        .open(pipe)
+                        .map_err(|err| {
+                        if err.kind() == std::io::ErrorKind::NotFound {
+                            anyhow!(DockerSocketNotFound(pipe.clone()))
+                        } else {
+                            anyhow!(err).context(format!("connecting to Docker named pipe {pipe}"))
+                        }
+                    })?;
+                    execute(stream, req).await
+                }
+                DockerTransport::Tcp(addr) => {
+                    let stream = tokio::net::TcpStream::connect(addr)
+                        .await
+                        .with_context(|| format!("connecting to Docker host {addr}"))?;
+                    execute(stream, req).await
+                }
+            }
+        };
+
+        tokio::time::timeout(self.timeout, fut)
+            .await
+            .map_err(|_| anyhow!("Docker Engine request timed out"))?
+    }
+
+    async fn negotiate_version(mut self) -> Result<Self> {
+        let resp = self.send_get("/version").await?;
+        let status = resp.status();
+        let body = read_bounded_hyper_body(
+            resp.into_body(),
+            MAX_DOCKER_VERSION_BYTES,
+            self.timeout,
+            "Docker Engine /version body",
+        )
+        .await?;
+        if !status.is_success() {
+            return Err(anyhow!("Docker Engine /version returned HTTP {status}"));
+        }
+        if let Ok(json) = serde_json::from_slice::<Value>(&body)
+            && let Some(ver) =
+                json.get("ApiVersion").and_then(Value::as_str).filter(|s| !s.is_empty())
+        {
+            self.api_prefix = format!("/v{ver}");
+        }
+        Ok(self)
+    }
+
+    async fn inspect_image(&self, image: &str) -> Result<http::StatusCode> {
+        let encoded = utf8_percent_encode(image, DOCKER_IMAGE_PATH_ENCODE_SET);
+        let path = format!("{}/images/{encoded}/json", self.api_prefix);
+        let resp = self.send_get(&path).await?;
+        Ok(resp.status())
+    }
+
+    async fn export_image_to_file(
+        &self,
+        image: &str,
+        tar_path: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<()> {
+        let encoded = utf8_percent_encode(image, DOCKER_IMAGE_PATH_ENCODE_SET);
+        let path = format!("{}/images/{encoded}/get", self.api_prefix);
+        let resp = self.send_get(&path).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(anyhow!("Docker Engine image export returned HTTP {status}"));
+        }
+        let body_stream = futures::stream::unfold(resp.into_body(), |mut body| async move {
+            loop {
+                match body.frame().await {
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data()
+                            && !data.is_empty()
+                        {
+                            return Some((Ok(data), body));
+                        }
+                    }
+                    Some(Err(err)) => {
+                        return Some((
+                            Err(anyhow!(err).context("reading Docker Engine export stream")),
+                            body,
+                        ));
+                    }
+                    None => return None,
+                }
+            }
+        });
+        // The request deadline covers response headers. Large, actively streaming
+        // exports may take longer and must still honor the byte limit.
+        write_docker_api_export(Box::pin(body_stream), tar_path, max_bytes).await
+    }
+}
+
+fn parse_www_authenticate_bearer(header: &str) -> Option<(String, Option<String>, Option<String>)> {
+    let trimmed = header.trim();
+    let rest = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+        .or_else(|| {
+            if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                Some(&trimmed[7..])
+            } else {
+                None
+            }
+        })?;
+
+    let mut realm = None;
+    let mut service = None;
+    let mut scope = None;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b',') {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            break;
+        }
+        let key = rest[key_start..i].trim();
+        i += 1;
+        let value = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut buf = String::new();
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                }
+                buf.push(bytes[i] as char);
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            buf
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            rest[val_start..i].trim().to_string()
+        };
+        if key.eq_ignore_ascii_case("realm") {
+            realm = Some(value);
+        } else if key.eq_ignore_ascii_case("service") {
+            service = Some(value);
+        } else if key.eq_ignore_ascii_case("scope") {
+            scope = Some(value);
+        }
+    }
+    realm.map(|r| (r, service, scope))
+}
+
+const MAX_OCI_TOKEN_BYTES: u64 = 1024 * 1024;
+const MAX_OCI_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_OCI_LAYERS: usize = 256;
+const MAX_OCI_MANIFEST_DEPTH: usize = 8;
+const MAX_OCI_MANIFEST_COUNT: usize = 64;
+const MAX_OCI_REDIRECTS: usize = 5;
+const MAX_DOCKER_IMAGE_ENTRIES: usize = 250_000;
+const OCI_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const OCI_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const OCI_PULL_DEADLINE: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, Copy)]
+struct DockerExtractionBudget {
+    remaining_bytes: u64,
+    remaining_entries: usize,
+    resources: crate::limits::ResourceLimits,
+}
+
+impl DockerExtractionBudget {
+    fn new(max_bytes: u64, max_entries: usize, resources: crate::limits::ResourceLimits) -> Self {
+        Self { remaining_bytes: max_bytes, remaining_entries: max_entries, resources }
+    }
+
+    fn record(&mut self, bytes: u64, entries: usize) -> Result<()> {
+        if self.resources.unlimited {
+            return Ok(());
+        }
+        ensure!(
+            bytes <= self.remaining_bytes,
+            "Docker image extraction exceeded aggregate byte budget"
+        );
+        ensure!(
+            entries <= self.remaining_entries,
+            "Docker image extraction exceeded aggregate entry budget"
+        );
+        self.remaining_bytes -= bytes;
+        self.remaining_entries -= entries;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OciDnsResolver {
+    allow_internal_ips: bool,
+    allowed_loopback_host: Option<String>,
+}
+
+impl reqwest::dns::Resolve for OciDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        if self.allow_internal_ips {
+            return SsrfSafeResolver::new(true).resolve(name);
+        }
+        let host = name.as_str().to_owned();
+        if self
+            .allowed_loopback_host
+            .as_deref()
+            .is_some_and(|allowed| allowed.eq_ignore_ascii_case(&host))
+        {
+            return Box::pin(async move {
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                    .await?
+                    .filter(|addr| addr.ip().is_loopback())
+                    .collect();
+                if addrs.is_empty() {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("OCI loopback host '{host}' did not resolve to loopback"),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                Ok(iter)
+            });
+        }
+        SsrfSafeResolver::new(false).resolve(name)
+    }
+}
+
+fn url_host_is_loopback(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+const MAX_DOCKER_VERSION_BYTES: usize = 1024 * 1024;
+
+async fn read_bounded_hyper_body(
+    mut body: hyper::body::Incoming,
+    max_bytes: usize,
+    timeout: Duration,
+    label: &str,
+) -> Result<Vec<u8>> {
+    tokio::time::timeout(timeout, async move {
+        let mut buf = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.with_context(|| format!("reading {label}"))?;
+            if let Some(chunk) = frame.data_ref() {
+                ensure!(
+                    buf.len().saturating_add(chunk.len()) <= max_bytes,
+                    "{label} exceeded maximum allowed size of {max_bytes} bytes"
+                );
+                buf.extend_from_slice(chunk);
+            }
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| anyhow!("{label} timed out"))?
+}
+
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str().zip(b.host_str()).is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Multi-tenant registry and common public suffixes that must not be treated as a
+/// shared organizational domain when deciding whether to forward credentials to
+/// an OCI `WWW-Authenticate` token realm.
+const UNSHARED_REALM_SUFFIXES: &[&str] = &[
+    "azurecr.io",
+    "amazonaws.com",
+    "pkg.dev",
+    "gcr.io",
+    "icr.io",
+    "ocir.io",
+    "aliyuncs.com",
+    "myhuaweicloud.com",
+    "digitalocean.com",
+    "heroku.com",
+    "github.io",
+    "gitlab.io",
+    "cloudfront.net",
+    "appspot.com",
+    "run.app",
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "gov.uk",
+    "com.au",
+    "net.au",
+    "org.au",
+    "co.jp",
+    "ne.jp",
+    "or.jp",
+    "com.br",
+    "com.cn",
+    "co.nz",
+    "co.in",
+    "com.sg",
+    "com.hk",
+    "co.za",
+    "co.kr",
+    "com.mx",
+    "com.tw",
+    "eu.org",
+];
+
+fn should_send_realm_auth(token_url: &reqwest::Url, registry_origin: &reqwest::Url) -> bool {
+    if same_origin(token_url, registry_origin) {
+        return true;
+    }
+    if !token_url.scheme().eq_ignore_ascii_case("https")
+        || !registry_origin.scheme().eq_ignore_ascii_case("https")
+    {
+        return false;
+    }
+    let (Some(reg_host), Some(tok_host)) = (registry_origin.host_str(), token_url.host_str())
+    else {
+        return false;
+    };
+    let reg_host = reg_host.trim_end_matches('.').to_ascii_lowercase();
+    let tok_host = tok_host.trim_end_matches('.').to_ascii_lowercase();
+    if reg_host.parse::<IpAddr>().is_ok() || tok_host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if matches!(
+        (reg_host.as_str(), tok_host.as_str()),
+        ("registry-1.docker.io" | "index.docker.io" | "docker.io", "auth.docker.io")
+            | ("nvcr.io", "authn.nvidia.com")
+            | (
+                "registry.redhat.io" | "registry.access.redhat.com" | "registry.connect.redhat.com",
+                "sso.redhat.com"
+            )
+    ) {
+        return true;
+    }
+
+    let reg_labels: Vec<&str> = reg_host.split('.').collect();
+    let tok_labels: Vec<&str> = tok_host.split('.').collect();
+    let common_len =
+        reg_labels.iter().rev().zip(tok_labels.iter().rev()).take_while(|(a, b)| a == b).count();
+    if common_len < 2 {
+        return false;
+    }
+    let shared_suffix = reg_labels[reg_labels.len() - common_len..].join(".");
+    !UNSHARED_REALM_SUFFIXES.contains(&shared_suffix.as_str())
+}
+
+fn validate_oci_url(
+    url: &reqwest::Url,
+    registry_origin: &reqwest::Url,
+    allow_internal_ips: bool,
+) -> Result<()> {
+    let scheme = url.scheme();
+    let is_loopback_registry = url_host_is_loopback(registry_origin);
+    match scheme {
+        "https" => {}
+        "http" => {
+            if !allow_internal_ips && !(is_loopback_registry && same_origin(url, registry_origin)) {
+                return Err(anyhow!(
+                    "OCI request refused insecure or cross-origin HTTP URL {}",
+                    url.as_str()
+                ));
+            }
+        }
+        _ => {
+            return Err(anyhow!("OCI request refused unsupported URL scheme '{scheme}'"));
+        }
+    }
+
+    let host = url.host_str().ok_or_else(|| anyhow!("OCI URL missing host"))?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if !allow_internal_ips {
+        if let Ok(ip) = bare.parse::<IpAddr>() {
+            let allowed_loopback =
+                ip.is_loopback() && is_loopback_registry && same_origin(url, registry_origin);
+            if !allowed_loopback && !is_ssrf_safe_ip(&ip) {
+                return Err(anyhow!("OCI request blocked internal/private IP target '{ip}'"));
+            }
+        } else if bare.eq_ignore_ascii_case("localhost")
+            && !(is_loopback_registry && same_origin(url, registry_origin))
+        {
+            return Err(anyhow!("OCI request blocked localhost target outside registry origin"));
+        }
+    }
+    Ok(())
+}
+
+fn build_oci_http_client(base_url: &str, allow_internal_ips: bool) -> Result<reqwest::Client> {
+    let parsed_base = reqwest::Url::parse(base_url).context("parsing OCI registry base URL")?;
+    let allowed_loopback_host = if url_host_is_loopback(&parsed_base) {
+        parsed_base.host_str().map(|h| h.trim_start_matches('[').trim_end_matches(']').to_owned())
+    } else {
+        None
+    };
+    let resolver = OciDnsResolver { allow_internal_ips, allowed_loopback_host };
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(OCI_CONNECT_TIMEOUT)
+        .read_timeout(OCI_READ_TIMEOUT)
+        .dns_resolver(Arc::new(resolver))
+        .build()
+        .context("building OCI registry HTTP client")
+}
+
+#[cfg(test)]
+struct OciPulledLayer {
+    #[allow(dead_code)]
+    media_type: String,
+    #[allow(dead_code)]
+    digest: String,
+    data: bytes::Bytes,
+}
+
+enum OciStreamingHasher {
+    Sha256(Sha256),
+    Sha384(Sha384),
+    Sha512(Sha512),
+}
+
+fn parse_oci_digest(expected: &str) -> Result<(&str, &str)> {
+    let (algorithm, hash) = expected.split_once(':').context("invalid OCI digest")?;
+    let expected_len = match algorithm {
+        "sha256" => 64,
+        "sha384" => 96,
+        "sha512" => 128,
+        _ => return Err(anyhow!("unsupported OCI digest algorithm")),
+    };
+    ensure!(
+        hash.len() == expected_len && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "invalid OCI digest format"
+    );
+    Ok((algorithm, hash))
+}
+
+impl OciStreamingHasher {
+    fn from_digest(expected: &str) -> Result<(Self, String)> {
+        let (algorithm, hash) = parse_oci_digest(expected)?;
+        let hasher = match algorithm {
+            "sha256" => Self::Sha256(Sha256::new()),
+            "sha384" => Self::Sha384(Sha384::new()),
+            "sha512" => Self::Sha512(Sha512::new()),
+            _ => unreachable!("parse_oci_digest validates supported algorithms"),
+        };
+        Ok((hasher, hash.to_owned()))
+    }
+
+    fn update(&mut self, chunk: &[u8]) {
+        match self {
+            Self::Sha256(h) => h.update(chunk),
+            Self::Sha384(h) => h.update(chunk),
+            Self::Sha512(h) => h.update(chunk),
+        }
+    }
+
+    fn finalize_hex(self) -> String {
+        match self {
+            Self::Sha256(h) => hex::encode(h.finalize()),
+            Self::Sha384(h) => hex::encode(h.finalize()),
+            Self::Sha512(h) => hex::encode(h.finalize()),
+        }
+    }
+}
+
+fn verify_oci_digest(data: &[u8], expected: &str) -> Result<()> {
+    let (mut hasher, expected_hash) = OciStreamingHasher::from_digest(expected)?;
+    hasher.update(data);
+    ensure!(hasher.finalize_hex() == expected_hash, "OCI digest mismatch");
+    Ok(())
+}
+
+async fn read_bounded_oci_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: u64,
+    deadline: Instant,
+    label: &str,
+) -> Result<bytes::Bytes> {
+    if let Some(len) = resp.content_length() {
+        ensure!(len <= max_bytes, "{label} exceeds maximum allowed size of {max_bytes} bytes");
+    }
+    let mut buf = Vec::new();
+    let mut total = 0u64;
+    while let Some(chunk) = tokio::time::timeout_at(deadline, resp.chunk())
+        .await
+        .with_context(|| format!("{label} timed out"))??
+    {
+        total = total.saturating_add(chunk.len() as u64);
+        ensure!(total <= max_bytes, "{label} exceeds maximum allowed size of {max_bytes} bytes");
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(bytes::Bytes::from(buf))
+}
+
+async fn oci_content_bounded(
+    resp: reqwest::Response,
+    expected: Option<&str>,
+    max_bytes: u64,
+    deadline: Instant,
+    label: &str,
+) -> Result<bytes::Bytes> {
+    let header = resp
+        .headers()
+        .get("docker-content-digest")
+        .map(|value| value.to_str().map(str::to_owned))
+        .transpose()?;
+    let bytes = read_bounded_oci_bytes(resp, max_bytes, deadline, label).await?;
+    if let Some(digest) = expected {
+        verify_oci_digest(&bytes, digest)?;
+    }
+    if let Some(digest) = header.as_deref()
+        && Some(digest) != expected
+    {
+        verify_oci_digest(&bytes, digest)?;
+    }
+    Ok(bytes)
+}
+
+async fn stream_oci_layer_to_file(
+    mut resp: reqwest::Response,
+    dest_path: &Path,
+    expected_digest: &str,
+    max_bytes: u64,
+    unlimited: bool,
+    deadline: Instant,
+) -> Result<u64> {
+    let header_digest = resp
+        .headers()
+        .get("docker-content-digest")
+        .map(|value| value.to_str().map(str::to_owned))
+        .transpose()?;
+    if !unlimited && let Some(len) = resp.content_length() {
+        ensure!(
+            len <= max_bytes,
+            "OCI layer {expected_digest} exceeds maximum allowed download budget of {max_bytes} bytes"
+        );
+    }
+    let (mut primary_hasher, primary_expected) = OciStreamingHasher::from_digest(expected_digest)?;
+    let mut secondary_hasher = match header_digest.as_deref() {
+        Some(hdr) if hdr != expected_digest => Some(OciStreamingHasher::from_digest(hdr)?),
+        _ => None,
+    };
+
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
+        .open(dest_path)
+        .await
+        .with_context(|| format!("creating OCI layer file {}", dest_path.display()))?;
+
+    let stream_res: Result<u64> = async {
+        let mut written = 0u64;
+        while let Some(chunk) = tokio::time::timeout_at(deadline, resp.chunk())
+            .await
+            .with_context(|| format!("downloading OCI layer {expected_digest} timed out"))??
+        {
+            written = written.saturating_add(chunk.len() as u64);
+            if !unlimited && written > max_bytes {
+                anyhow::bail!(
+                    "OCI layer {expected_digest} exceeded maximum allowed download budget of {max_bytes} bytes"
+                );
+            }
+            primary_hasher.update(&chunk);
+            if let Some((ref mut h, _)) = secondary_hasher {
+                h.update(&chunk);
+            }
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        drop(file);
+        ensure!(primary_hasher.finalize_hex() == primary_expected, "OCI digest mismatch");
+        if let Some((h, expected_hdr)) = secondary_hasher {
+            ensure!(h.finalize_hex() == expected_hdr, "OCI digest mismatch");
+        }
+        Ok(written)
+    }
+    .await;
+
+    if stream_res.is_err() {
+        let _ = std::fs::remove_file(dest_path);
+    }
+    stream_res
+}
+
+async fn oci_send_with_redirects(
+    http: &reqwest::Client,
+    initial_url: &reqwest::Url,
+    registry_origin: &reqwest::Url,
+    accept: Option<&str>,
+    auth_header: Option<(&str, &str)>,
+    allow_internal_ips: bool,
+    deadline: Instant,
+) -> Result<reqwest::Response> {
+    let mut current_url = initial_url.clone();
+    for hop in 0..=MAX_OCI_REDIRECTS {
+        validate_oci_url(&current_url, registry_origin, allow_internal_ips)?;
+        let mut req = http.get(current_url.clone());
+        if let Some(a) = accept {
+            req = req.header(reqwest::header::ACCEPT, a);
+        }
+        // Only send credentials on the original origin; never leak Authorization
+        // headers across cross-origin CDN/S3 redirects.
+        if same_origin(&current_url, initial_url)
+            && let Some((scheme_or_kind, value)) = auth_header
+        {
+            match scheme_or_kind {
+                "bearer" => req = req.bearer_auth(value),
+                "basic" => {
+                    if let Some((u, p)) = value.split_once('\0') {
+                        req = req.basic_auth(u, Some(p));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let resp = tokio::time::timeout_at(deadline, req.send())
+            .await
+            .with_context(|| format!("OCI request to {} timed out", current_url.as_str()))??;
+        let status = resp.status();
+        if matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            if hop == MAX_OCI_REDIRECTS {
+                return Err(anyhow!(
+                    "OCI request exceeded maximum of {MAX_OCI_REDIRECTS} redirects"
+                ));
+            }
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| anyhow!("OCI redirect response missing Location header"))?;
+            current_url = current_url
+                .join(location)
+                .with_context(|| format!("resolving OCI redirect location '{location}'"))?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err(anyhow!("OCI request exceeded maximum of {MAX_OCI_REDIRECTS} redirects"))
+}
+
+fn format_auth_for_send(
+    bearer: Option<&str>,
+    auth: &RegistryAuth,
+) -> Option<(&'static str, String)> {
+    if let Some(tok) = bearer {
+        return Some(("bearer", tok.to_owned()));
+    }
+    match auth {
+        RegistryAuth::Anonymous => None,
+        RegistryAuth::Basic(u, p) => Some(("basic", format!("{u}\0{p}"))),
+        RegistryAuth::Bearer(tok) => Some(("bearer", tok.to_owned())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn oci_get_with_auth(
+    http: &reqwest::Client,
+    url: &str,
+    registry_origin: &reqwest::Url,
+    accept: Option<&str>,
+    auth: &RegistryAuth,
+    cached_bearer: &mut Option<String>,
+    allow_internal_ips: bool,
+    deadline: Instant,
+) -> Result<reqwest::Response> {
+    let parsed_url = reqwest::Url::parse(url).context("parsing OCI request URL")?;
+    let initial_auth = format_auth_for_send(cached_bearer.as_deref(), auth);
+    let resp = oci_send_with_redirects(
+        http,
+        &parsed_url,
+        registry_origin,
+        accept,
+        initial_auth.as_ref().map(|(k, v)| (*k, v.as_str())),
+        allow_internal_ips,
+        deadline,
+    )
+    .await?;
+    if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(resp);
+    }
+
+    let Some(www_auth) =
+        resp.headers().get(reqwest::header::WWW_AUTHENTICATE).and_then(|v| v.to_str().ok())
+    else {
+        return Ok(resp);
+    };
+    let Some((realm, service, scope)) = parse_www_authenticate_bearer(www_auth) else {
+        return Ok(resp);
+    };
+
+    let mut token_url = reqwest::Url::parse(&realm).context("parsing OCI auth realm URL")?;
+    validate_oci_url(&token_url, registry_origin, allow_internal_ips)
+        .context("validating OCI auth realm URL")?;
+    {
+        let mut pairs = token_url.query_pairs_mut();
+        if let Some(svc) = service {
+            pairs.append_pair("service", &svc);
+        }
+        if let Some(sc) = scope {
+            pairs.append_pair("scope", &sc);
+        }
+    }
+    let send_realm_auth = should_send_realm_auth(&token_url, registry_origin);
+    let token_auth = if send_realm_auth { format_auth_for_send(None, auth) } else { None };
+    let tok_resp = oci_send_with_redirects(
+        http,
+        &token_url,
+        registry_origin,
+        None,
+        token_auth.as_ref().map(|(k, v)| (*k, v.as_str())),
+        allow_internal_ips,
+        deadline,
+    )
+    .await
+    .context("requesting OCI bearer token")?;
+    if !tok_resp.status().is_success() {
+        return Err(anyhow!("OCI token endpoint returned HTTP {}", tok_resp.status()));
+    }
+    let tok_bytes =
+        read_bounded_oci_bytes(tok_resp, MAX_OCI_TOKEN_BYTES, deadline, "OCI token response")
+            .await
+            .context("reading OCI token response")?;
+    let tok_json: Value =
+        serde_json::from_slice(&tok_bytes).context("parsing OCI token response")?;
+    let token = tok_json
+        .get("token")
+        .or_else(|| tok_json.get("access_token"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("OCI token response missing token field"))?
+        .to_string();
+    *cached_bearer = Some(token);
+    let retry_auth = format_auth_for_send(cached_bearer.as_deref(), auth);
+    oci_send_with_redirects(
+        http,
+        &parsed_url,
+        registry_origin,
+        accept,
+        retry_auth.as_ref().map(|(k, v)| (*k, v.as_str())),
+        allow_internal_ips,
+        deadline,
+    )
+    .await
+}
+
+struct OciManifestLayer {
+    media_type: String,
+    digest: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn oci_fetch_manifest_layers(
+    http: &reqwest::Client,
+    base_url: &str,
+    registry_origin: &reqwest::Url,
+    reference: &OciReference,
+    auth: &RegistryAuth,
+    accepted: &[&str],
+    cached_bearer: &mut Option<String>,
+    allow_internal_ips: bool,
+    deadline: Instant,
+) -> Result<Vec<OciManifestLayer>> {
+    const MANIFEST_ACCEPT: &str = concat!(
+        "application/vnd.docker.distribution.manifest.v2+json, ",
+        "application/vnd.docker.distribution.manifest.list.v2+json, ",
+        "application/vnd.oci.image.manifest.v1+json, ",
+        "application/vnd.oci.image.index.v1+json"
+    );
+    let mut manifest_ref = reference.reference.clone();
+    let mut by_digest = manifest_ref.contains(':');
+    let mut index_depth = 0;
+    let manifest: Value = loop {
+        let manifest_url =
+            format!("{base_url}/v2/{}/manifests/{manifest_ref}", reference.repository);
+        let resp = oci_get_with_auth(
+            http,
+            &manifest_url,
+            registry_origin,
+            Some(MANIFEST_ACCEPT),
+            auth,
+            cached_bearer,
+            allow_internal_ips,
+            deadline,
+        )
+        .await
+        .with_context(|| format!("fetching OCI manifest {manifest_url}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("OCI manifest fetch failed with HTTP {}", resp.status()));
+        }
+        let doc_bytes = oci_content_bounded(
+            resp,
+            by_digest.then_some(manifest_ref.as_str()),
+            MAX_OCI_MANIFEST_BYTES,
+            deadline,
+            "OCI manifest",
+        )
+        .await
+        .context("reading OCI manifest")?;
+        let doc: Value = serde_json::from_slice(&doc_bytes).context("parsing OCI manifest JSON")?;
+        ensure!(doc["schemaVersion"] == 2, "unsupported OCI manifest schema version");
+        if let Some(media_type) = doc.get("mediaType") {
+            ensure!(
+                media_type.as_str().is_some_and(|ty| MANIFEST_ACCEPT.split(", ").any(|s| s == ty)),
+                "unsupported OCI manifest media type"
+            );
+        }
+        if let Some(manifests) = doc.get("manifests").and_then(Value::as_array) {
+            ensure!(index_depth < MAX_OCI_MANIFEST_DEPTH, "too many nested OCI image indexes");
+            index_depth += 1;
+            let selected = manifests
+                .iter()
+                .find(|entry| {
+                    let is_attestation = entry
+                        .get("annotations")
+                        .and_then(|a| a.get("vnd.docker.reference.type"))
+                        .and_then(Value::as_str)
+                        == Some("attestation-manifest");
+                    let os =
+                        entry.get("platform").and_then(|p| p.get("os")).and_then(Value::as_str);
+                    let arch = entry
+                        .get("platform")
+                        .and_then(|p| p.get("architecture"))
+                        .and_then(Value::as_str);
+                    !is_attestation && os == Some("linux") && arch == Some("amd64")
+                })
+                .and_then(|entry| entry.get("digest").and_then(Value::as_str))
+                .ok_or_else(|| anyhow!("no linux/amd64 manifest found in image index"))?;
+            parse_oci_digest(selected).context("invalid OCI image index child digest")?;
+            manifest_ref = selected.to_string();
+            by_digest = true;
+            continue;
+        }
+        break doc;
+    };
+
+    let layers_val = manifest
+        .get("layers")
+        .and_then(Value::as_array)
+        .filter(|layers| !layers.is_empty())
+        .ok_or_else(|| anyhow!("OCI image manifest contained no layers"))?;
+    ensure!(
+        layers_val.len() <= MAX_OCI_LAYERS,
+        "OCI image manifest exceeds maximum of {MAX_OCI_LAYERS} layers"
+    );
+    // A partially supported image must not be reported as a complete, clean scan.
+    let mut layers = Vec::with_capacity(layers_val.len());
+    for entry in layers_val {
+        let ty = entry["mediaType"].as_str().context("OCI layer entry missing media type")?;
+        ensure!(accepted.contains(&ty), "unsupported OCI layer media type: {ty}");
+        let digest = entry
+            .get("digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("OCI layer entry missing digest"))?;
+        parse_oci_digest(digest).context("invalid OCI layer digest")?;
+        layers.push(OciManifestLayer { media_type: ty.to_string(), digest: digest.to_string() });
+    }
+    Ok(layers)
+}
+
+#[cfg(test)]
+async fn oci_pull_layers(
+    http: &reqwest::Client,
+    base_url: &str,
+    reference: &OciReference,
+    auth: &RegistryAuth,
+    accepted: &[&str],
+) -> Result<Vec<OciPulledLayer>> {
+    oci_pull_layers_with_limits(
+        http,
+        base_url,
+        reference,
+        auth,
+        accepted,
+        false,
+        MAX_DOCKER_SINGLE_STREAM_DECOMPRESSED_BYTES,
+        OCI_PULL_DEADLINE,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn oci_pull_layers_with_limits(
+    http: &reqwest::Client,
+    base_url: &str,
+    reference: &OciReference,
+    auth: &RegistryAuth,
+    accepted: &[&str],
+    allow_internal_ips: bool,
+    max_total_bytes: u64,
+    pull_timeout: Duration,
+) -> Result<Vec<OciPulledLayer>> {
+    let registry_origin = reqwest::Url::parse(base_url).context("parsing OCI registry base URL")?;
+    let deadline = Instant::now() + pull_timeout;
+    let mut cached_bearer = None;
+    let manifest_layers = oci_fetch_manifest_layers(
+        http,
+        base_url,
+        &registry_origin,
+        reference,
+        auth,
+        accepted,
+        &mut cached_bearer,
+        allow_internal_ips,
+        deadline,
+    )
+    .await?;
+    let mut remaining = max_total_bytes;
+    let mut layers = Vec::with_capacity(manifest_layers.len());
+    for entry in manifest_layers {
+        let blob_url = format!("{base_url}/v2/{}/blobs/{}", reference.repository, entry.digest);
+        let resp = oci_get_with_auth(
+            http,
+            &blob_url,
+            &registry_origin,
+            None,
+            auth,
+            &mut cached_bearer,
+            allow_internal_ips,
+            deadline,
+        )
+        .await
+        .with_context(|| format!("downloading OCI layer {}", entry.digest))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "OCI layer download {} failed with HTTP {}",
+                entry.digest,
+                resp.status()
+            ));
+        }
+        let data = oci_content_bounded(resp, Some(&entry.digest), remaining, deadline, "OCI layer")
+            .await
+            .context("reading OCI layer")?;
+        remaining = remaining.saturating_sub(data.len() as u64);
+        layers.push(OciPulledLayer { media_type: entry.media_type, digest: entry.digest, data });
+    }
+    Ok(layers)
+}
 
 /// Docker/OCI image layers are often large tar streams. Keep this high enough
 /// to avoid silently dropping scan coverage for normal base OS layers while
@@ -165,7 +1347,7 @@ fn collect_docker_manifest_layers(
         return Ok(());
     }
 
-    let manifest: Value = serde_json::from_reader(File::open(&manifest_path)?)
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)
         .with_context(|| format!("parsing {}", manifest_path.display()))?;
     if let Some(images) = manifest.as_array() {
         for image in images {
@@ -188,57 +1370,95 @@ fn blob_path_from_digest(out_dir: &Path, digest: &str) -> Option<PathBuf> {
     if is_safe_relative_path(&relative_path) { Some(out_dir.join(relative_path)) } else { None }
 }
 
+fn read_bounded_oci_json_file(path: &Path) -> Result<Value> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspecting OCI JSON file {}", path.display()))?;
+    ensure!(meta.file_type().is_file(), "OCI JSON file {} is not a regular file", path.display());
+    ensure!(
+        meta.len() <= MAX_OCI_MANIFEST_BYTES,
+        "OCI JSON file {} exceeds maximum size of {MAX_OCI_MANIFEST_BYTES} bytes",
+        path.display()
+    );
+    let mut file = File::open(path)?;
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_OCI_MANIFEST_BYTES) as usize);
+    (&mut file).take(MAX_OCI_MANIFEST_BYTES + 1).read_to_end(&mut buf)?;
+    ensure!(
+        (buf.len() as u64) <= MAX_OCI_MANIFEST_BYTES,
+        "OCI JSON file {} exceeds maximum size of {MAX_OCI_MANIFEST_BYTES} bytes",
+        path.display()
+    );
+    serde_json::from_slice(&buf).with_context(|| format!("parsing OCI manifest {}", path.display()))
+}
+
 fn collect_oci_layers_from_value(
     out_dir: &Path,
-    value: &Value,
+    root: &Value,
     layer_paths: &mut Vec<PathBuf>,
     seen_layers: &mut HashSet<PathBuf>,
     seen_manifests: &mut HashSet<PathBuf>,
 ) -> Result<()> {
-    if let Some(layers) = value.get("layers").and_then(|v| v.as_array()) {
-        for layer in layers {
-            if let Some(digest) = layer.get("digest").and_then(|v| v.as_str()) {
-                let path = blob_path_from_digest(out_dir, digest)
-                    .ok_or_else(|| anyhow!("invalid OCI layer digest {digest}"))?;
-                if !path.is_file() {
-                    return Err(anyhow!("OCI layer blob {} was not found", path.display()));
-                }
-                if seen_layers.insert(path.clone()) {
-                    layer_paths.push(path);
+    // Traverse manifests iteratively with explicit depth and count bounds so
+    // deeply nested or wide OCI manifest graphs cannot overflow the call stack.
+    let mut stack: Vec<(Value, usize)> = vec![(root.clone(), 0)];
+    let mut visited_manifests = 0usize;
+
+    while let Some((value, depth)) = stack.pop() {
+        if let Some(layers) = value.get("layers").and_then(|v| v.as_array()) {
+            for layer in layers {
+                if let Some(digest) = layer.get("digest").and_then(|v| v.as_str()) {
+                    let path = blob_path_from_digest(out_dir, digest)
+                        .ok_or_else(|| anyhow!("invalid OCI layer digest {digest}"))?;
+                    if !path.is_file() {
+                        return Err(anyhow!("OCI layer blob {} was not found", path.display()));
+                    }
+                    if seen_layers.insert(path.clone()) {
+                        ensure!(
+                            layer_paths.len() < MAX_OCI_LAYERS,
+                            "OCI image exceeds maximum of {MAX_OCI_LAYERS} layers"
+                        );
+                        layer_paths.push(path);
+                    }
                 }
             }
         }
-    }
 
-    if let Some(manifests) = value.get("manifests").and_then(|v| v.as_array()) {
-        for manifest in manifests {
-            let is_attestation = manifest
-                .get("annotations")
-                .and_then(|v| v.get("vnd.docker.reference.type"))
-                .and_then(|v| v.as_str())
-                == Some("attestation-manifest");
-            let is_unknown_platform =
-                manifest.get("platform").and_then(|v| v.get("os")).and_then(|v| v.as_str())
-                    == Some("unknown");
-            if is_attestation || is_unknown_platform {
-                continue;
-            }
-
-            if let Some(digest) = manifest.get("digest").and_then(|v| v.as_str()) {
-                let path = blob_path_from_digest(out_dir, digest)
-                    .ok_or_else(|| anyhow!("invalid OCI manifest digest {digest}"))?;
-                if !path.is_file() || !seen_manifests.insert(path.clone()) {
+        if let Some(manifests) = value.get("manifests").and_then(|v| v.as_array()) {
+            let mut children = Vec::new();
+            for manifest in manifests {
+                let is_attestation = manifest
+                    .get("annotations")
+                    .and_then(|v| v.get("vnd.docker.reference.type"))
+                    .and_then(|v| v.as_str())
+                    == Some("attestation-manifest");
+                let is_unknown_platform =
+                    manifest.get("platform").and_then(|v| v.get("os")).and_then(|v| v.as_str())
+                        == Some("unknown");
+                if is_attestation || is_unknown_platform {
                     continue;
                 }
-                let manifest_value: Value = serde_json::from_reader(File::open(&path)?)
-                    .with_context(|| format!("parsing OCI manifest {}", path.display()))?;
-                collect_oci_layers_from_value(
-                    out_dir,
-                    &manifest_value,
-                    layer_paths,
-                    seen_layers,
-                    seen_manifests,
-                )?;
+
+                if let Some(digest) = manifest.get("digest").and_then(|v| v.as_str()) {
+                    let path = blob_path_from_digest(out_dir, digest)
+                        .ok_or_else(|| anyhow!("invalid OCI manifest digest {digest}"))?;
+                    if !path.is_file() || !seen_manifests.insert(path.clone()) {
+                        continue;
+                    }
+                    let next_depth = depth + 1;
+                    ensure!(
+                        next_depth <= MAX_OCI_MANIFEST_DEPTH,
+                        "OCI manifest nesting exceeds maximum depth of {MAX_OCI_MANIFEST_DEPTH}"
+                    );
+                    visited_manifests += 1;
+                    ensure!(
+                        visited_manifests <= MAX_OCI_MANIFEST_COUNT,
+                        "OCI manifest graph exceeds maximum of {MAX_OCI_MANIFEST_COUNT} manifests"
+                    );
+                    let manifest_value = read_bounded_oci_json_file(&path)?;
+                    children.push((manifest_value, next_depth));
+                }
+            }
+            for child in children.into_iter().rev() {
+                stack.push(child);
             }
         }
     }
@@ -256,7 +1476,7 @@ fn collect_oci_layout_layers(
         return Ok(());
     }
 
-    let index: Value = serde_json::from_reader(File::open(&index_path)?)
+    let index = read_bounded_oci_json_file(&index_path)
         .with_context(|| format!("parsing {}", index_path.display()))?;
     let mut seen_manifests = HashSet::new();
     collect_oci_layers_from_value(out_dir, &index, layer_paths, seen_layers, &mut seen_manifests)
@@ -329,7 +1549,7 @@ fn remove_tar_wrapped_intermediate(path: &Path, out_dir: &Path) -> Result<()> {
 fn extract_docker_filesystem(
     archive_path: &Path,
     out_dir: &Path,
-    resources: crate::limits::ResourceLimits,
+    budget: &mut DockerExtractionBudget,
 ) -> Result<()> {
     // Stage on the same filesystem so hard links avoid copying large layer
     // blobs. The staging lifetime ends only after all members are materialized.
@@ -341,12 +1561,15 @@ fn extract_docker_filesystem(
         staging_builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let staging = staging_builder.tempdir_in(out_dir)?;
-    let content = decompress_file_with_single_stream_cap_and_limits(
+    let extraction = decompress_tar_strict_with_limits(
         archive_path,
-        Some(staging.path()),
-        MAX_DOCKER_SINGLE_STREAM_DECOMPRESSED_BYTES,
-        resources,
+        staging.path(),
+        budget.remaining_bytes,
+        budget.remaining_bytes,
+        budget.remaining_entries,
+        budget.resources,
     )?;
+    budget.record(extraction.extracted_bytes, extraction.extracted_entries)?;
     let archive_prefix = format!("{}!", archive_path.display());
     let intermediate_prefix = tar_wrapped_intermediate_path(archive_path, staging.path())
         .map(|path| format!("{}!", path.display()));
@@ -365,7 +1588,7 @@ fn extract_docker_filesystem(
         }
         Ok(path)
     };
-    match content {
+    match extraction.content {
         CompressedContent::ArchiveFiles(entries) => {
             for (logical, source) in entries {
                 let destination = out_dir.join(relative_member(&logical)?);
@@ -393,9 +1616,12 @@ fn extract_docker_filesystem(
                 std::fs::write(destination, bytes)?;
             }
         }
-        // Preserve the shared best-effort behavior for malformed/unsupported
-        // layers. Their original archive bytes are handled by the caller.
-        CompressedContent::Raw(_) | CompressedContent::RawFile(_) => {}
+        CompressedContent::Raw(_) | CompressedContent::RawFile(_) => {
+            return Err(anyhow!(
+                "Docker archive/layer {} could not be extracted as a valid TAR stream",
+                archive_path.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -403,7 +1629,7 @@ fn extract_docker_filesystem(
 fn extract_layer_archive(
     path: &Path,
     out_dir: &Path,
-    resources: crate::limits::ResourceLimits,
+    budget: &mut DockerExtractionBudget,
 ) -> Result<()> {
     let aliased_path;
     let layer_path = if path.extension().is_some() {
@@ -416,7 +1642,7 @@ fn extract_layer_archive(
         &aliased_path
     };
 
-    let result = extract_docker_filesystem(layer_path, out_dir, resources);
+    let result = extract_docker_filesystem(layer_path, out_dir, budget);
     let cleanup_result = if layer_path != path && layer_path.exists() {
         std::fs::remove_file(layer_path)
     } else {
@@ -440,7 +1666,12 @@ fn extract_saved_archive_layers(
     resources: crate::limits::ResourceLimits,
 ) -> Result<usize> {
     pb.set_message("extracting layers");
-    extract_docker_filesystem(archive_path, out_dir, resources)?;
+    let mut outer_budget = DockerExtractionBudget::new(
+        MAX_DOCKER_SINGLE_STREAM_DECOMPRESSED_BYTES,
+        MAX_DOCKER_IMAGE_ENTRIES,
+        resources,
+    );
+    extract_docker_filesystem(archive_path, out_dir, &mut outer_budget)?;
     remove_tar_wrapped_intermediate(archive_path, out_dir)?;
 
     let layer_paths = collect_saved_archive_layers(out_dir)?;
@@ -460,8 +1691,13 @@ fn extract_saved_archive_layers(
         staged.push(destination);
     }
     pb.set_length(layer_paths.len() as u64);
+    let mut layers_budget = DockerExtractionBudget::new(
+        MAX_DOCKER_SINGLE_STREAM_DECOMPRESSED_BYTES,
+        MAX_DOCKER_IMAGE_ENTRIES,
+        resources,
+    );
     for p in &staged {
-        extract_layer_archive(p, out_dir, resources)?;
+        extract_layer_archive(p, out_dir, &mut layers_budget)?;
         pb.inc(1);
     }
 
@@ -476,7 +1712,7 @@ fn creds_from_docker_config(registry: &str) -> Option<(String, String)> {
     let path = config_dir.join("config.json");
     let mut content = String::new();
     File::open(path).ok()?.read_to_string(&mut content).ok()?;
-    let json: Value = serde_json::from_str(&content).ok()?;
+    let json: Value = serde_json::from_slice(content.as_bytes()).ok()?;
 
     if let Some(ch) = json.get("credHelpers").and_then(|v| v.get(registry)).and_then(|v| v.as_str())
         && let Some(creds) = helper_get_creds(ch, registry)
@@ -505,7 +1741,7 @@ fn creds_from_docker_config(registry: &str) -> Option<(String, String)> {
     None
 }
 
-fn registry_auth(reference: &Reference) -> RegistryAuth {
+fn registry_auth(reference: &OciReference) -> RegistryAuth {
     if let Ok(token) = env::var("KF_DOCKER_TOKEN") {
         if let Some((user, pass)) = token.split_once(':') {
             return RegistryAuth::Basic(user.to_string(), pass.to_string());
@@ -586,9 +1822,8 @@ fn docker_api_host(
     Err(anyhow!("Docker context {context} was not found"))
 }
 
-fn docker_api_client() -> Result<DockerClient> {
-    // Let the CLI apply Docker's TLS settings and certificate material. Bollard
-    // treats even an empty DOCKER_TLS_VERIFY as enabling verified TLS, unlike Docker.
+fn docker_api_client() -> Result<DockerApiClient> {
+    // Let the CLI apply Docker's TLS settings and certificate material.
     if ["DOCKER_API_VERSION", "DOCKER_TLS", "DOCKER_CERT_PATH"]
         .iter()
         .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
@@ -606,8 +1841,8 @@ fn docker_api_client() -> Result<DockerClient> {
         config_dir.as_deref(),
     )?;
     let client = match host {
-        Some(host) => DockerClient::connect_with_host(&host),
-        None => DockerClient::connect_with_socket_defaults(),
+        Some(host) => DockerApiClient::connect_with_host(&host),
+        None => DockerApiClient::connect_with_socket_defaults(),
     }?;
     Ok(client)
 }
@@ -640,7 +1875,7 @@ fn prepare_image_directory(out_dir: &Path) -> Result<()> {
 }
 
 async fn write_docker_api_export(
-    mut stream: impl futures::Stream<Item = Result<bytes::Bytes, bollard::errors::Error>> + Unpin,
+    mut stream: impl futures::Stream<Item = Result<bytes::Bytes>> + Unpin,
     tar_path: &Path,
     max_bytes: Option<u64>,
 ) -> Result<()> {
@@ -673,17 +1908,18 @@ async fn write_docker_api_export(
 
 pub struct Docker {
     resources: crate::limits::ResourceLimits,
+    allow_internal_ips: bool,
 }
 
 impl Docker {
     #[cfg(test)]
     pub fn new() -> Self {
-        Docker { resources: crate::limits::ResourceLimits::default() }
+        Docker { resources: crate::limits::ResourceLimits::default(), allow_internal_ips: false }
     }
 
     async fn try_save_local_image_via_api(
         &self,
-        client: DockerClient,
+        client: DockerApiClient,
         image: &str,
         out_dir: &Path,
         use_progress: bool,
@@ -693,12 +1929,12 @@ impl Docker {
             .negotiate_version()
             .await
             .context("negotiating Docker API version")?;
-        match client.inspect_image(image, None::<InspectImageOptions>).await {
-            Ok(_) => {}
-            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {
-                return Err(LocalImageAbsent.into());
-            }
-            Err(error) => return Err(error).context("inspecting local Docker image"),
+        let status = client.inspect_image(image).await.context("inspecting local Docker image")?;
+        if status == http::StatusCode::NOT_FOUND {
+            return Err(LocalImageAbsent.into());
+        }
+        if !status.is_success() {
+            return Err(anyhow!("inspecting local Docker image returned HTTP {status}"));
         }
 
         let pb = progress_bar(use_progress);
@@ -706,12 +1942,13 @@ impl Docker {
         let result = async {
             let tar_path = out_dir.join("local_image.tar");
             let client = client.with_timeout(Duration::from_secs(600));
-            write_docker_api_export(
-                client.export_image(image, None::<ExportImageOptions>),
-                &tar_path,
-                self.resources.limit(MAX_DOCKER_SINGLE_STREAM_DECOMPRESSED_BYTES),
-            )
-            .await?;
+            client
+                .export_image_to_file(
+                    image,
+                    &tar_path,
+                    self.resources.limit(MAX_DOCKER_SINGLE_STREAM_DECOMPRESSED_BYTES),
+                )
+                .await?;
             let count = extract_saved_archive_layers(&tar_path, out_dir, &pb, self.resources)?;
             if count == 0 {
                 return Err(anyhow!("Docker API export did not contain image layers"));
@@ -729,7 +1966,7 @@ impl Docker {
 
     async fn try_save_local_image_with_fallback(
         &self,
-        client: Result<DockerClient>,
+        client: Result<DockerApiClient>,
         image: &str,
         out_dir: &Path,
         use_progress: bool,
@@ -765,10 +2002,7 @@ impl Docker {
                     .context(format!("Docker CLI fallback also failed: {error:#}"));
             }
             // Registry-only scanning still works when neither Docker surface is installed.
-            let no_socket = matches!(
-                api_error.downcast_ref::<bollard::errors::Error>(),
-                Some(bollard::errors::Error::SocketNotFoundError(_))
-            );
+            let no_socket = api_error.is::<DockerSocketNotFound>();
             let no_cli = error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound);
@@ -868,48 +2102,114 @@ impl Docker {
             }
             Err(error) => return Err(error).context(format!("saving local image {image}")),
         }
-        let reference: Reference =
-            image.parse().with_context(|| format!("invalid image reference {image}"))?;
+        let reference = OciReference::parse(image)
+            .with_context(|| format!("invalid image reference {image}"))?;
         debug!("Pulling {image}");
         let pb = progress_bar(use_progress);
         pb.set_message(format!("pulling {image}"));
-        let client = Client::new(ClientConfig {
-            platform_resolver: Some(Box::new(linux_amd64_resolver)),
-            ..Default::default()
-        });
-        let client = client;
+        let base_url = reference.api_base_url();
+        let registry_origin =
+            reqwest::Url::parse(&base_url).context("parsing OCI registry base URL")?;
+        let http = build_oci_http_client(&base_url, self.allow_internal_ips)?;
         let auth = registry_auth(&reference);
-        let accepted = vec![
-            oci_client::manifest::IMAGE_LAYER_MEDIA_TYPE,
-            oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE,
-            oci_client::manifest::IMAGE_DOCKER_LAYER_TAR_MEDIA_TYPE,
-            oci_client::manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE,
+        let accepted = [
+            IMAGE_LAYER_MEDIA_TYPE,
+            IMAGE_LAYER_GZIP_MEDIA_TYPE,
+            IMAGE_DOCKER_LAYER_TAR_MEDIA_TYPE,
+            IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE,
         ];
-        let pulled = client.pull(&reference, &auth, accepted).await?;
-        pb.set_length(pulled.layers.len() as u64);
+        let deadline = Instant::now() + OCI_PULL_DEADLINE;
+        let mut cached_bearer = None;
+        let manifest_layers = oci_fetch_manifest_layers(
+            &http,
+            &base_url,
+            &registry_origin,
+            &reference,
+            &auth,
+            &accepted,
+            &mut cached_bearer,
+            self.allow_internal_ips,
+            deadline,
+        )
+        .await?;
+        pb.set_length(manifest_layers.len() as u64);
         pb.set_message("extracting layers");
 
-        prepare_image_directory(out_dir)?;
-        for layer in pulled.layers.into_iter() {
+        let staging_parent = out_dir.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(staging_parent)?;
+        let mut staging_builder = tempfile::Builder::new();
+        staging_builder.prefix(".kingfisher-oci-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staging_builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let staging = staging_builder.tempdir_in(staging_parent)?;
+        let mut layer_dir_builder = tempfile::Builder::new();
+        layer_dir_builder.prefix(".kingfisher-oci-layers-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            layer_dir_builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let layer_dir = layer_dir_builder.tempdir_in(staging_parent)?;
+        let mut remaining_download = MAX_DOCKER_SINGLE_STREAM_DECOMPRESSED_BYTES;
+        let mut extraction_budget = DockerExtractionBudget::new(
+            MAX_DOCKER_SINGLE_STREAM_DECOMPRESSED_BYTES,
+            MAX_DOCKER_IMAGE_ENTRIES,
+            self.resources,
+        );
+
+        for (idx, layer) in manifest_layers.into_iter().enumerate() {
+            parse_oci_digest(&layer.digest).context("invalid OCI layer digest")?;
             let ext = match layer.media_type.as_str() {
-                oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE
-                | oci_client::manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE => "tar.gz",
-                oci_client::manifest::IMAGE_LAYER_MEDIA_TYPE
-                | oci_client::manifest::IMAGE_DOCKER_LAYER_TAR_MEDIA_TYPE => "tar",
-                _ => "bin",
+                IMAGE_LAYER_GZIP_MEDIA_TYPE | IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE => "tar.gz",
+                IMAGE_LAYER_MEDIA_TYPE | IMAGE_DOCKER_LAYER_TAR_MEDIA_TYPE => "tar",
+                _ => {
+                    return Err(anyhow!("unsupported OCI layer media type: {}", layer.media_type));
+                }
             };
-            let digest = layer.sha256_digest();
-            let file_name = format!("layer_{}.{}", digest.replace(':', "_"), ext);
-            let tmp_path = out_dir.join(file_name);
-            let mut tmp = std::fs::File::create(&tmp_path)?;
-            tmp.write_all(&layer.data)?;
-            // Close before extraction/removal so the layer is readable and can
-            // be removed on Windows without retaining a writer handle.
-            drop(tmp);
-            extract_docker_filesystem(&tmp_path, out_dir, self.resources)?;
-            std::fs::remove_file(&tmp_path)?;
+            let blob_url = format!("{base_url}/v2/{}/blobs/{}", reference.repository, layer.digest);
+            let resp = oci_get_with_auth(
+                &http,
+                &blob_url,
+                &registry_origin,
+                None,
+                &auth,
+                &mut cached_bearer,
+                self.allow_internal_ips,
+                deadline,
+            )
+            .await
+            .with_context(|| format!("downloading OCI layer {}", layer.digest))?;
+            if !resp.status().is_success() {
+                return Err(anyhow!(
+                    "OCI layer download {} failed with HTTP {}",
+                    layer.digest,
+                    resp.status()
+                ));
+            }
+            let tmp_path = layer_dir.path().join(format!("layer_{idx}.{ext}"));
+            let downloaded = stream_oci_layer_to_file(
+                resp,
+                &tmp_path,
+                &layer.digest,
+                remaining_download,
+                self.resources.unlimited,
+                deadline,
+            )
+            .await
+            .with_context(|| format!("streaming OCI layer {}", layer.digest))?;
+            if !self.resources.unlimited {
+                remaining_download = remaining_download.saturating_sub(downloaded);
+            }
+            let extract_res =
+                extract_docker_filesystem(&tmp_path, staging.path(), &mut extraction_budget);
+            let _ = std::fs::remove_file(&tmp_path);
+            extract_res?;
             pb.inc(1);
         }
+        publish_local_image(staging.path(), out_dir)?;
         pb.finish_with_message(format!("saved {image}"));
         Ok(())
     }
@@ -920,8 +2220,9 @@ pub async fn save_docker_images(
     clone_root: &Path,
     use_progress: bool,
     resources: crate::limits::ResourceLimits,
+    allow_internal_ips: bool,
 ) -> Result<Vec<(PathBuf, String)>> {
-    let docker = Docker { resources };
+    let docker = Docker { resources, allow_internal_ips };
     let mut dirs = Vec::new();
 
     for image in images {
@@ -946,7 +2247,7 @@ pub fn save_docker_archives(
     use_progress: bool,
     resources: crate::limits::ResourceLimits,
 ) -> Result<Vec<(PathBuf, String)>> {
-    let docker = Docker { resources };
+    let docker = Docker { resources, allow_internal_ips: false };
     let mut dirs = Vec::new();
 
     for archive in archives {
@@ -1000,9 +2301,9 @@ mod tests {
         ] {
             let dir = tempdir()?;
             let archive = dir.path().join("export.tar");
-            let stream = futures::stream::iter(chunks.into_iter().map(|chunk| {
-                Ok::<_, bollard::errors::Error>(bytes::Bytes::from_static(chunk.as_bytes()))
-            }));
+            let stream = futures::stream::iter(
+                chunks.into_iter().map(|chunk| Ok(bytes::Bytes::from_static(chunk.as_bytes()))),
+            );
             let resources = crate::limits::ResourceLimits { unlimited };
             let result = write_docker_api_export(stream, &archive, resources.limit(5)).await;
             if exceeds_limit {
@@ -1180,7 +2481,7 @@ mod tests {
     async fn mock_docker_api(
         inspect_status: u16,
         export: ResponseTemplate,
-    ) -> Result<(MockServer, DockerClient)> {
+    ) -> Result<(MockServer, DockerApiClient)> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path_regex(r"^(/v[0-9.]+)?/version$"))
@@ -1204,9 +2505,176 @@ mod tests {
             .expect(u64::from(inspect_status == 200))
             .mount(&server)
             .await;
-        let client =
-            DockerClient::connect_with_http(&server.uri(), 10, bollard::API_DEFAULT_VERSION)?;
+        let client = DockerApiClient::connect_with_host(&server.uri())?;
         Ok((server, client))
+    }
+
+    #[test]
+    fn oci_reference_parsing_covers_docker_hub_custom_registries_and_digests() -> Result<()> {
+        for image in ["docker.io/alpine", "index.docker.io/alpine"] {
+            assert_eq!(OciReference::parse(image)?, OciReference::parse("alpine")?);
+        }
+        assert_eq!(
+            OciReference::parse("127.0.0.10.example.org/app")?.api_base_url(),
+            "https://127.0.0.10.example.org"
+        );
+        assert_eq!(
+            OciReference::parse("alpine")?,
+            OciReference {
+                registry: "docker.io".into(),
+                repository: "library/alpine".into(),
+                reference: "latest".into(),
+            }
+        );
+        assert_eq!(
+            OciReference::parse("ghcr.io/org/app:v1.2")?,
+            OciReference {
+                registry: "ghcr.io".into(),
+                repository: "org/app".into(),
+                reference: "v1.2".into(),
+            }
+        );
+        assert_eq!(
+            OciReference::parse("localhost:5000/team/svc:1@sha256:deadbeef")?,
+            OciReference {
+                registry: "localhost:5000".into(),
+                repository: "team/svc".into(),
+                reference: "sha256:deadbeef".into(),
+            }
+        );
+        assert!(OciReference::parse("").is_err());
+        assert!(OciReference::parse("alpine:").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oci_pull_handles_bearer_challenge_and_multi_arch_index() -> Result<()> {
+        let server = MockServer::start().await;
+        let layer_bytes = build_layer_tar()?;
+        let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(&layer_bytes)));
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "layers": [{"mediaType": IMAGE_LAYER_MEDIA_TYPE, "digest": layer_digest}]
+        }))?;
+        let manifest_digest = format!("sha256:{}", hex::encode(Sha256::digest(&manifest)));
+
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/v2/org/app/manifests/latest$"))
+            .and(wiremock::matchers::header("authorization", "Bearer mock-tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "schemaVersion": 2,
+                "manifests": [
+                    {
+                        "digest": manifest_digest,
+                        "platform": {"os": "linux", "architecture": "amd64"}
+                    },
+                    {
+                        "digest": "sha256:arm64manifest",
+                        "platform": {"os": "linux", "architecture": "arm64"}
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/v2/org/app/manifests/latest$"))
+            .respond_with(ResponseTemplate::new(401).insert_header(
+                "www-authenticate",
+                format!(
+                    r#"Bearer realm="{}/token",service="registry.test",scope="repository:org/app:pull""#,
+                    server.uri()
+                ),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"token": "mock-tok"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(format!("/v2/org/app/manifests/{manifest_digest}")))
+            .and(wiremock::matchers::header("authorization", "Bearer mock-tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(manifest))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/v2/org/app/blobs/sha256:"))
+            .and(wiremock::matchers::header("authorization", "Bearer mock-tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(layer_bytes.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let reference = OciReference::parse("ghcr.io/org/app:latest")?;
+        let layers = oci_pull_layers(
+            &reqwest::Client::new(),
+            &server.uri(),
+            &reference,
+            &RegistryAuth::Anonymous,
+            &[IMAGE_LAYER_MEDIA_TYPE],
+        )
+        .await?;
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].data, layer_bytes);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oci_pull_rejects_incomplete_images_and_mismatched_content() -> Result<()> {
+        let server = MockServer::start().await;
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(b"expected")));
+        let layer = serde_json::json!({"mediaType": IMAGE_LAYER_MEDIA_TYPE, "digest": digest});
+        let cases = [
+            ("empty", serde_json::json!([]), "no layers"),
+            (
+                "mixed",
+                serde_json::json!([layer, {"mediaType":"unsupported"}]),
+                "unsupported OCI layer",
+            ),
+            ("changed", serde_json::json!([layer]), "digest mismatch"),
+            (digest.as_str(), serde_json::json!([layer]), "digest mismatch"),
+        ];
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(format!("/v2/org/app/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"unexpected"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for (tag, layers, reason) in cases {
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path(format!("/v2/org/app/manifests/{tag}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "schemaVersion": 2, "layers": layers,
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let separator = if tag.contains(':') { '@' } else { ':' };
+            let reference = OciReference::parse(&format!("ghcr.io/org/app{separator}{tag}"))?;
+            let error = oci_pull_layers(
+                &reqwest::Client::new(),
+                &server.uri(),
+                &reference,
+                &RegistryAuth::Anonymous,
+                &[IMAGE_LAYER_MEDIA_TYPE],
+            )
+            .await
+            .err()
+            .context("expected incomplete image to fail")?;
+            assert!(format!("{error:#}").contains(reason), "{tag}: {error:#}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1371,6 +2839,264 @@ mod tests {
                 entry.file_name().to_string_lossy().starts_with(".kingfisher-image-")
             })
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn oci_manifest_graph_enforces_depth_limit_iteratively() -> Result<()> {
+        let dir = tempdir()?;
+        let blobs = dir.path().join("blobs/sha256");
+        std::fs::create_dir_all(&blobs)?;
+
+        // Build a manifest chain deeper than MAX_OCI_MANIFEST_DEPTH (8).
+        let mut child_digest = String::new();
+        for level in (0..=(MAX_OCI_MANIFEST_DEPTH + 2)).rev() {
+            let doc = if child_digest.is_empty() {
+                serde_json::json!({ "layers": [] })
+            } else {
+                serde_json::json!({
+                    "manifests": [{
+                        "digest": child_digest,
+                        "platform": { "os": "linux", "architecture": "amd64" }
+                    }]
+                })
+            };
+            let bytes = serde_json::to_vec(&doc)?;
+            let hex_hash = hex::encode(Sha256::digest(&bytes));
+            if level == 0 {
+                std::fs::write(dir.path().join("index.json"), &bytes)?;
+            } else {
+                std::fs::write(blobs.join(&hex_hash), &bytes)?;
+                child_digest = format!("sha256:{hex_hash}");
+            }
+        }
+
+        let mut layers = Vec::new();
+        let mut seen = HashSet::new();
+        let err = collect_oci_layout_layers(dir.path(), &mut layers, &mut seen).unwrap_err();
+        assert!(format!("{err:#}").contains("maximum depth"), "unexpected error: {err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn docker_layer_extraction_fails_on_budget_truncation() -> Result<()> {
+        let dir = tempdir()?;
+        let layer_path = dir.path().join("layer.tar");
+        {
+            let mut tar = tar::Builder::new(File::create(&layer_path)?);
+            append_bytes(&mut tar, "a.txt", b"0123456789")?;
+            append_bytes(&mut tar, "b.txt", b"abcdefghij")?;
+            tar.finish()?;
+        }
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out)?;
+
+        // Tight byte budget must fail strictly rather than silently dropping b.txt.
+        let mut byte_budget =
+            DockerExtractionBudget::new(12, 100, crate::limits::ResourceLimits::default());
+        let err = extract_docker_filesystem(&layer_path, &out, &mut byte_budget).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("max_bytes budget"),
+            "unexpected byte budget error: {err:#}"
+        );
+
+        // Tight entry budget must fail strictly too.
+        let mut entry_budget =
+            DockerExtractionBudget::new(1024, 1, crate::limits::ResourceLimits::default());
+        let err = extract_docker_filesystem(&layer_path, &out, &mut entry_budget).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("max_entries budget"),
+            "unexpected entry budget error: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oci_pull_blocks_ssrf_bearer_realm_and_redirect_targets() -> Result<()> {
+        let server = MockServer::start().await;
+        let http = build_oci_http_client(&server.uri(), false)?;
+
+        // Case 1: Malicious WWW-Authenticate realm pointing to cloud metadata IP.
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path("/v2/org/app/manifests/ssrf-realm"))
+            .respond_with(ResponseTemplate::new(401).insert_header(
+                "WWW-Authenticate",
+                r#"Bearer realm="http://169.254.169.254/latest/meta-data/",service="evil""#,
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let reference = OciReference::parse("ghcr.io/org/app:ssrf-realm")?;
+        let err = oci_pull_layers(
+            &http,
+            &server.uri(),
+            &reference,
+            &RegistryAuth::Basic("user".into(), "pass".into()),
+            &[IMAGE_LAYER_MEDIA_TYPE],
+        )
+        .await
+        .err()
+        .context("expected SSRF bearer realm to be rejected")?;
+        assert!(
+            format!("{err:#}").contains("refused") || format!("{err:#}").contains("blocked"),
+            "unexpected error for SSRF realm: {err:#}"
+        );
+
+        // Case 2: Malicious 302 redirect pointing to internal IP.
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path("/v2/org/app/manifests/ssrf-redirect"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", "https://169.254.169.254/latest/meta-data/"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let reference = OciReference::parse("ghcr.io/org/app:ssrf-redirect")?;
+        let err = oci_pull_layers(
+            &http,
+            &server.uri(),
+            &reference,
+            &RegistryAuth::Anonymous,
+            &[IMAGE_LAYER_MEDIA_TYPE],
+        )
+        .await
+        .err()
+        .context("expected SSRF redirect to be rejected")?;
+        assert!(
+            format!("{err:#}").contains("blocked internal/private IP"),
+            "unexpected error for SSRF redirect: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oci_pull_enforces_download_byte_budget() -> Result<()> {
+        let server = MockServer::start().await;
+        let http = build_oci_http_client(&server.uri(), false)?;
+        let blob = vec![b'A'; 64];
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&blob)));
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path("/v2/org/app/manifests/oversized"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "schemaVersion": 2,
+                "layers": [{ "mediaType": IMAGE_LAYER_MEDIA_TYPE, "digest": digest }],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(format!("/v2/org/app/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(blob))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let reference = OciReference::parse("ghcr.io/org/app:oversized")?;
+        let err = oci_pull_layers_with_limits(
+            &http,
+            &server.uri(),
+            &reference,
+            &RegistryAuth::Anonymous,
+            &[IMAGE_LAYER_MEDIA_TYPE],
+            false,
+            16,
+            Duration::from_secs(30),
+        )
+        .await
+        .err()
+        .context("expected oversized OCI layer to be rejected")?;
+        assert!(
+            format!("{err:#}").contains("exceeds maximum allowed size"),
+            "unexpected budget error: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oci_realm_auth_is_scoped_to_trusted_origins_and_domains() -> Result<()> {
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+
+        // Same origin (including loopback HTTP in local tests) is allowed.
+        assert!(should_send_realm_auth(
+            &url("http://127.0.0.1:5000/token"),
+            &url("http://127.0.0.1:5000"),
+        ));
+        assert!(should_send_realm_auth(&url("https://ghcr.io/token"), &url("https://ghcr.io"),));
+
+        // Known cross-domain and shared organizational HTTPS pairs are allowed.
+        assert!(should_send_realm_auth(
+            &url("https://auth.docker.io/token"),
+            &url("https://registry-1.docker.io"),
+        ));
+        assert!(should_send_realm_auth(
+            &url("https://authn.nvidia.com/token"),
+            &url("https://nvcr.io"),
+        ));
+        assert!(should_send_realm_auth(
+            &url("https://sso.redhat.com/auth/realms/rhcc/protocol/redhat-docker-v2/auth"),
+            &url("https://registry.redhat.io"),
+        ));
+        assert!(should_send_realm_auth(
+            &url("https://gitlab.com/jwt/auth"),
+            &url("https://registry.gitlab.com"),
+        ));
+        assert!(should_send_realm_auth(
+            &url("https://auth.corp.example.com/token"),
+            &url("https://registry.corp.example.com"),
+        ));
+        assert!(should_send_realm_auth(
+            &url("https://auth.acme.co.uk/token"),
+            &url("https://registry.acme.co.uk"),
+        ));
+
+        // Arbitrary cross-origin, multi-tenant, public-suffix, IP, and insecure pairs are rejected.
+        assert!(!should_send_realm_auth(
+            &url("https://attacker.evil.com/token"),
+            &url("https://registry.example.com"),
+        ));
+        assert!(!should_send_realm_auth(
+            &url("https://attacker.azurecr.io/oauth2/token"),
+            &url("https://victim.azurecr.io"),
+        ));
+        assert!(!should_send_realm_auth(
+            &url("https://attacker.co.uk/token"),
+            &url("https://victim.co.uk"),
+        ));
+        assert!(!should_send_realm_auth(
+            &url("https://198.51.100.2/token"),
+            &url("https://198.51.100.1"),
+        ));
+        assert!(!should_send_realm_auth(
+            &url("https://auth.example.com/token"),
+            &url("http://registry.example.com"),
+        ));
+        assert!(!should_send_realm_auth(
+            &url("http://auth.example.com/token"),
+            &url("https://registry.example.com"),
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn docker_engine_version_response_is_size_bounded() -> Result<()> {
+        let server = MockServer::start().await;
+        let oversized = vec![b'x'; MAX_DOCKER_VERSION_BYTES + 1];
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path("/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(oversized))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = DockerApiClient::connect_with_host(&server.uri())?
+            .negotiate_version()
+            .await
+            .err()
+            .context("expected oversized /version response to be rejected")?;
+        assert!(
+            format!("{err:#}").contains("exceeded maximum allowed size"),
+            "unexpected /version error: {err:#}"
+        );
         Ok(())
     }
 
@@ -1559,5 +3285,26 @@ mod tests {
             entry.file_name().to_string_lossy().starts_with(".kingfisher-docker-")
         })));
         Ok(())
+    }
+
+    #[test]
+    fn parse_oci_digest_enforces_lowercase_algorithm_and_exact_hex_length() {
+        let valid_256 = format!("sha256:{}", "a".repeat(64));
+        assert_eq!(parse_oci_digest(&valid_256).unwrap(), ("sha256", "a".repeat(64).as_str()));
+        let valid_512 = format!("sha512:{}", "0123456789abcdef".repeat(8));
+        assert!(parse_oci_digest(&valid_512).is_ok());
+
+        for bad in [
+            "sha256:../../../etc/passwd",
+            "sha256:short",
+            &format!("sha256:{}", "A".repeat(64)),
+            &format!("sha256:{}", "a".repeat(63)),
+            &format!("sha256:{}", "a".repeat(65)),
+            "md5:0123456789abcdef0123456789abcdef",
+            "sha256:",
+            "no-colon",
+        ] {
+            assert!(parse_oci_digest(bad).is_err(), "expected rejection for {bad:?}");
+        }
     }
 }

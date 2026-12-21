@@ -1,12 +1,12 @@
 ---
 title: "Kingfisher vs Gitleaks"
-description: "Explore Kingfisher's 609 built-in rules and compare published scan runtimes, credential validation, access mapping, revocation, visual triage, and native SDKs with Gitleaks."
+description: "Explore Kingfisher's 603 built-in rules and compare published scan runtimes, credential validation, access mapping, revocation, visual triage, and native SDKs with Gitleaks."
 ---
 
 # Kingfisher vs Gitleaks
 
-Kingfisher's [current catalog](../rules/builtin-rules.md) contains **609 built-in rules**
-(539 visible detectors and 70 hidden helpers), compared with **222 rules in Gitleaks v8.30.1**.
+Kingfisher's [current catalog](../rules/builtin-rules.md) contains **603 built-in rules**
+(533 visible detectors and 70 hidden helpers), compared with **222 rules in Gitleaks v8.30.1**.
 In the [nine-repository detection benchmark](../reference/comparison.md#runtime-comparison-seconds),
 Kingfisher v2.20.0 used **86% less scan time** than Gitleaks v8.30.1.
 
@@ -27,12 +27,19 @@ for Kingfisher** and **1,798.76 seconds for Gitleaks**. Rules, Git enumeration,
 archives, and exclusions affect the work performed.
 [Full timings and methodology](../reference/comparison.md#runtime-comparison-seconds)
 
+Despite bundling 603 rules, live validation, blast-radius mapping, revocation, and
+document extractors, Kingfisher 2.24.0 binaries (`15.8–22.9 MB`) are also **smaller
+than Gitleaks v8.30.1 on four of six platforms** (`20.8–22.6 MB`) and virtually tied
+on Linux x64 and Windows x64.
+[Binary size comparison](../reference/comparison.md#binary-size-comparison)
+
 ## Rule coverage
 
 The [current Kingfisher catalog](../rules/builtin-rules.md) includes **78 bundled first-party
 AI and developer-infrastructure provider rules**. The default confidence threshold selects
-607 of the 609 built-ins. Across the full catalog, 355 rules include validation and
-47 support direct revocation.
+601 of the 603 built-ins. Across the full catalog, 360 rules include validation, 157 support
+blast-radius analysis (131 Betterleaks v2 analyzers and 57 native access-map handlers), and
+55 support direct revocation.
 
 For the versions benchmarked, the [Kingfisher v2.20.0 catalog](https://github.com/mongodb/kingfisher/tree/v2.20.0/crates/kingfisher-rules/generated/rules)
 contained 503 rules (456 visible detectors and 47 helpers; 502 selected at default confidence).

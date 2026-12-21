@@ -96,52 +96,31 @@ fn bare_pattern(pattern: &str, secret_group: usize) -> Result<String> {
 
 const OMITTED_BUILTIN_RULE_IDS: &[&str] = &["generic-password", "generic-username"];
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BetterleaksConfig {
-    #[serde(default, rename = "title")]
-    _title: String,
-    #[serde(default, rename = "description")]
-    _description: String,
     min_version: Option<String>,
     extend: Option<BetterleaksExtend>,
     prefilter: Option<String>,
     filter: Option<String>,
-    #[serde(default)]
     rules: Vec<BetterleaksRule>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BetterleaksExtend {
     path: Option<String>,
-    #[serde(default)]
     use_default: bool,
-    #[serde(default)]
     disabled_rules: Vec<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BetterleaksRule {
     id: String,
-    #[serde(default)]
     description: String,
     regex: Option<String>,
     path: Option<String>,
-    #[serde(default, alias = "valueGroup")]
     secret_group: usize,
-    #[serde(default)]
     confidence: String,
-    #[serde(default)]
     specificity: i64,
-    #[serde(default)]
     tags: Vec<String>,
-    #[serde(default)]
     keywords: Vec<String>,
-    #[serde(default)]
     skip_report: bool,
-    #[serde(default)]
     kingfisher_expr_semantics: BetterleaksExprSemantics,
     validate: Option<String>,
     analyze: Option<String>,
@@ -150,13 +129,201 @@ struct BetterleaksRule {
     components: Option<Vec<BetterleaksComponent>>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct BetterleaksComponent {
     id: String,
-    #[serde(default)]
     optional: bool,
     within: Option<String>,
+}
+
+fn toml_expect_str(field: &str, value: &toml::de::DeValue<'_>) -> Result<String> {
+    match value {
+        toml::de::DeValue::String(s) => Ok(s.as_ref().to_owned()),
+        _ => bail!("expected string for field `{field}`"),
+    }
+}
+
+fn toml_expect_bool(field: &str, value: &toml::de::DeValue<'_>) -> Result<bool> {
+    match value {
+        toml::de::DeValue::Boolean(b) => Ok(*b),
+        _ => bail!("expected boolean for field `{field}`"),
+    }
+}
+
+fn toml_expect_i64(field: &str, value: &toml::de::DeValue<'_>) -> Result<i64> {
+    match value {
+        toml::de::DeValue::Integer(n) => i64::from_str_radix(n.as_str(), n.radix())
+            .with_context(|| format!("invalid integer for field `{field}`")),
+        _ => bail!("expected integer for field `{field}`"),
+    }
+}
+
+fn toml_expect_usize(field: &str, value: &toml::de::DeValue<'_>) -> Result<usize> {
+    let raw = toml_expect_i64(field, value)?;
+    usize::try_from(raw)
+        .with_context(|| format!("invalid non-negative integer for field `{field}`"))
+}
+
+fn toml_expect_string_list(field: &str, value: &toml::de::DeValue<'_>) -> Result<Vec<String>> {
+    let toml::de::DeValue::Array(items) = value else {
+        bail!("expected array of strings for field `{field}`");
+    };
+    items.iter().map(|item| toml_expect_str(field, item.get_ref())).collect()
+}
+
+fn parse_betterleaks_extend(value: &toml::de::DeValue<'_>) -> Result<BetterleaksExtend> {
+    let toml::de::DeValue::Table(table) = value else {
+        bail!("expected table for field `extend`");
+    };
+    let mut extend =
+        BetterleaksExtend { path: None, use_default: false, disabled_rules: Vec::new() };
+    for (k, v) in table {
+        let key = k.get_ref().as_ref();
+        match key {
+            "path" => extend.path = Some(toml_expect_str(key, v.get_ref())?),
+            "useDefault" => extend.use_default = toml_expect_bool(key, v.get_ref())?,
+            "disabledRules" => extend.disabled_rules = toml_expect_string_list(key, v.get_ref())?,
+            other => bail!("unknown field `{other}` in Betterleaks `extend`"),
+        }
+    }
+    Ok(extend)
+}
+
+fn parse_betterleaks_component(value: &toml::de::DeValue<'_>) -> Result<BetterleaksComponent> {
+    let toml::de::DeValue::Table(table) = value else {
+        bail!("expected table in `components`");
+    };
+    let mut id: Option<String> = None;
+    let mut optional = false;
+    let mut within: Option<String> = None;
+    for (k, v) in table {
+        let key = k.get_ref().as_ref();
+        match key {
+            "id" => id = Some(toml_expect_str(key, v.get_ref())?),
+            "optional" => optional = toml_expect_bool(key, v.get_ref())?,
+            "within" => within = Some(toml_expect_str(key, v.get_ref())?),
+            other => bail!("unknown field `{other}` in Betterleaks component"),
+        }
+    }
+    let id = id.ok_or_else(|| anyhow!("missing field `id` in Betterleaks component"))?;
+    Ok(BetterleaksComponent { id, optional, within })
+}
+
+fn parse_betterleaks_rule(value: &toml::de::DeValue<'_>) -> Result<BetterleaksRule> {
+    let toml::de::DeValue::Table(table) = value else {
+        bail!("expected table in `rules`");
+    };
+    let mut id: Option<String> = None;
+    let mut description = String::new();
+    let mut regex: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut secret_group: Option<usize> = None;
+    let mut confidence = String::new();
+    let mut specificity = 0_i64;
+    let mut tags = Vec::new();
+    let mut keywords = Vec::new();
+    let mut skip_report = false;
+    let mut kingfisher_expr_semantics = BetterleaksExprSemantics::Legacy;
+    let mut validate: Option<String> = None;
+    let mut analyze: Option<String> = None;
+    let mut revoke: Option<String> = None;
+    let mut filter: Option<String> = None;
+    let mut components: Option<Vec<BetterleaksComponent>> = None;
+    for (k, v) in table {
+        let key = k.get_ref().as_ref();
+        match key {
+            "id" => id = Some(toml_expect_str(key, v.get_ref())?),
+            "description" => description = toml_expect_str(key, v.get_ref())?,
+            "regex" => regex = Some(toml_expect_str(key, v.get_ref())?),
+            "path" => path = Some(toml_expect_str(key, v.get_ref())?),
+            "secretGroup" | "valueGroup" => {
+                if secret_group.is_some() {
+                    bail!("duplicate field `secretGroup`/`valueGroup` in Betterleaks rule");
+                }
+                secret_group = Some(toml_expect_usize(key, v.get_ref())?);
+            }
+            "confidence" => confidence = toml_expect_str(key, v.get_ref())?,
+            "specificity" => specificity = toml_expect_i64(key, v.get_ref())?,
+            "tags" => tags = toml_expect_string_list(key, v.get_ref())?,
+            "keywords" => keywords = toml_expect_string_list(key, v.get_ref())?,
+            "skipReport" => skip_report = toml_expect_bool(key, v.get_ref())?,
+            "kingfisherExprSemantics" => {
+                kingfisher_expr_semantics = match toml_expect_str(key, v.get_ref())?.as_str() {
+                    "legacy" => BetterleaksExprSemantics::Legacy,
+                    "betterleaks" => BetterleaksExprSemantics::Betterleaks,
+                    other => bail!("unknown kingfisherExprSemantics `{other}`"),
+                };
+            }
+            "validate" => validate = Some(toml_expect_str(key, v.get_ref())?),
+            "analyze" => analyze = Some(toml_expect_str(key, v.get_ref())?),
+            "revoke" => revoke = Some(toml_expect_str(key, v.get_ref())?),
+            "filter" => filter = Some(toml_expect_str(key, v.get_ref())?),
+            "components" => {
+                let toml::de::DeValue::Array(items) = v.get_ref() else {
+                    bail!("expected array for field `components`");
+                };
+                components = Some(
+                    items
+                        .iter()
+                        .map(|item| parse_betterleaks_component(item.get_ref()))
+                        .collect::<Result<Vec<_>>>()?,
+                );
+            }
+            other => bail!("unknown field `{other}` in Betterleaks rule"),
+        }
+    }
+    let id = id.ok_or_else(|| anyhow!("missing field `id` in Betterleaks rule"))?;
+    Ok(BetterleaksRule {
+        id,
+        description,
+        regex,
+        path,
+        secret_group: secret_group.unwrap_or(0),
+        confidence,
+        specificity,
+        tags,
+        keywords,
+        skip_report,
+        kingfisher_expr_semantics,
+        validate,
+        analyze,
+        revoke,
+        filter,
+        components,
+    })
+}
+
+fn parse_betterleaks_config(contents: &str) -> Result<BetterleaksConfig> {
+    let table = toml::de::DeTable::parse(contents).context("invalid Betterleaks TOML")?;
+    let mut config = BetterleaksConfig {
+        min_version: None,
+        extend: None,
+        prefilter: None,
+        filter: None,
+        rules: Vec::new(),
+    };
+    for (k, v) in table.into_inner() {
+        let key = k.get_ref().as_ref();
+        match key {
+            "title" | "description" => {
+                let _ = toml_expect_str(key, v.get_ref())?;
+            }
+            "minVersion" => config.min_version = Some(toml_expect_str(key, v.get_ref())?),
+            "extend" => config.extend = Some(parse_betterleaks_extend(v.get_ref())?),
+            "prefilter" => config.prefilter = Some(toml_expect_str(key, v.get_ref())?),
+            "filter" => config.filter = Some(toml_expect_str(key, v.get_ref())?),
+            "rules" => {
+                let toml::de::DeValue::Array(items) = v.get_ref() else {
+                    bail!("expected array for field `rules`");
+                };
+                config.rules = items
+                    .iter()
+                    .map(|item| parse_betterleaks_rule(item.get_ref()))
+                    .collect::<Result<Vec<_>>>()?;
+            }
+            other => bail!("unknown field `{other}` in Betterleaks config"),
+        }
+    }
+    Ok(config)
 }
 
 #[derive(Serialize)]
@@ -179,11 +346,14 @@ struct RuleCapabilities {
     references: Vec<String>,
     #[serde(default)]
     verify_candidates: Vec<String>,
+    #[serde(default)]
+    component_within_overrides: BTreeMap<String, String>,
     access_map: Option<BetterleaksAccessMap>,
     revocation: Option<yaml_serde::Value>,
     revocation_bindings: Option<BetterleaksRevocationBindings>,
     validation: Option<TypedValidation>,
     validation_override: Option<String>,
+    analyze_override: Option<String>,
     filter_override: Option<String>,
     authoritative: Option<bool>,
     confidence: Option<String>,
@@ -219,6 +389,13 @@ enum ConfiguredTypedValidation {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum ImportedRevocation {
+    Overlay(yaml_serde::Value),
+    Betterleaks(Validation),
+}
+
+#[derive(Serialize)]
 struct ImportedRule {
     name: String,
     id: String,
@@ -242,7 +419,7 @@ struct ImportedRule {
     #[serde(skip_serializing_if = "Option::is_none")]
     validation: Option<Validation>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    revocation: Option<yaml_serde::Value>,
+    revocation: Option<ImportedRevocation>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     depends_on_rule: Vec<DependsOnRule>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -359,6 +536,7 @@ enum BetterleaksAccessMapHandler {
     Auth0,
     Buildkite,
     Circleci,
+    Digitalocean,
     Fastly,
     Github,
     Gitlab,
@@ -372,6 +550,7 @@ enum BetterleaksAccessMapHandler {
     Sendgrid,
     Sendinblue,
     Stripe,
+    Terraform,
     WeightsAndBiases,
 }
 
@@ -487,23 +666,65 @@ pub fn import_config_with_references(
     capabilities: &str,
     references: &BTreeMap<String, String>,
 ) -> Result<String> {
-    import_config_with_namespace(contents, source, capabilities, "betterleaks.", true, references)
+    let capability_overlay: CapabilityOverlay =
+        yaml_serde::from_str(capabilities).context("invalid Betterleaks capability overlay")?;
+    let (snapshot, source_count, omitted_low_value, omitted_path_only) =
+        import_snapshot_with_namespace(
+            contents,
+            capability_overlay,
+            "betterleaks.",
+            true,
+            references,
+        )?;
+    let yaml = yaml_serde::to_string(&snapshot)?;
+    Ok(format!(
+        "# Generated from source {source}; do not edit.\n\
+         # Imported {} of {source_count} Betterleaks rules. Omitted low-value generic rules: {}.\n\
+         # Omitted filename-only built-in rules: {}.\n\
+         # Custom path-only rules retain path matching semantics.\n{yaml}",
+        source_count - omitted_low_value.len() - omitted_path_only.len(),
+        omitted_low_value.join(", "),
+        omitted_path_only.join(", "),
+    ))
 }
 
-/// Import a Betterleaks TOML config supplied as a Kingfisher custom rule file.
-///
-/// Custom rules use the `custom.` namespace so they cannot accidentally replace a bundled
-/// Betterleaks detector with the same upstream ID.
+/// Import a Betterleaks TOML config supplied as a Kingfisher custom rule file,
+/// returning a YAML document (used by tests and CLI inspection helpers).
 #[allow(dead_code)]
 pub(crate) fn import_custom_config(contents: &str, source: &str) -> Result<String> {
-    import_config_with_namespace(
+    let (snapshot, source_count, omitted_low_value, omitted_path_only) =
+        import_snapshot_with_namespace(
+            contents,
+            CapabilityOverlay { version: 1, rules: BTreeMap::new() },
+            "custom.",
+            false,
+            &BTreeMap::new(),
+        )?;
+    let yaml = yaml_serde::to_string(&snapshot)?;
+    Ok(format!(
+        "# Generated from source {source}; do not edit.\n\
+         # Imported {} of {source_count} Betterleaks rules. Omitted low-value generic rules: {}.\n\
+         # Omitted filename-only built-in rules: {}.\n\
+         # Custom path-only rules retain path matching semantics.\n{yaml}",
+        source_count - omitted_low_value.len() - omitted_path_only.len(),
+        omitted_low_value.join(", "),
+        omitted_path_only.join(", "),
+    ))
+}
+
+/// Import a Betterleaks TOML config supplied as a Kingfisher custom rule file,
+/// returning compact JSON so the runtime rule loader avoids instantiating `yaml_serde::Serializer`
+/// for `Snapshot`.
+#[allow(dead_code)]
+pub(crate) fn import_custom_config_json(contents: &str) -> Result<String> {
+    let (snapshot, _, _, _) = import_snapshot_with_namespace(
         contents,
-        source,
-        "version: 1\nrules: {}\n",
+        CapabilityOverlay { version: 1, rules: BTreeMap::new() },
         "custom.",
         false,
         &BTreeMap::new(),
-    )
+    )?;
+    Ok(serde_json::to_string(&snapshot)?)
 }
 
 /// Parse custom YAML Expr source into the same portable representation as imported TOML.
@@ -540,7 +761,7 @@ fn resolve_config(
     depth: usize,
 ) -> Result<BetterleaksConfig> {
     let mut config: BetterleaksConfig =
-        toml::from_str(contents).context("invalid Betterleaks TOML")?;
+        parse_betterleaks_config(contents).context("invalid Betterleaks TOML")?;
     config.min_version = config.min_version.filter(|value| !value.trim().is_empty());
     config.prefilter = config.prefilter.filter(|value| !value.trim().is_empty());
     config.filter = config.filter.filter(|value| !value.trim().is_empty());
@@ -619,9 +840,28 @@ fn extend_expression(base: Option<String>, child: Option<String>) -> Option<Stri
     }
 }
 
+fn validate_component_within(window: &str, rule_id: &str) -> Result<()> {
+    let window_pattern = Regex::new(r"(?i)^[+-]?[0-9]+[CL]?$")?;
+    let trimmed = window.trim();
+    if trimmed.is_empty() {
+        bail!("invalid component within {window:?} on {rule_id}");
+    }
+    for token in trimmed.split(',').map(str::trim) {
+        if !window_pattern.is_match(token)
+            || token
+                .trim_start_matches(['+', '-'])
+                .trim_end_matches(['C', 'c', 'L', 'l'])
+                .parse::<usize>()
+                .is_err()
+        {
+            bail!("invalid component within {window:?} on {rule_id}");
+        }
+    }
+    Ok(())
+}
+
 fn validate_source_config(config: &BetterleaksConfig) -> Result<()> {
     let rules: BTreeMap<_, _> = config.rules.iter().map(|rule| (rule.id.as_str(), rule)).collect();
-    let window_pattern = Regex::new(r"(?i)^[+-]?[0-9]+[CL]?$")?;
     for rule in &config.rules {
         if rule.id.trim().is_empty() {
             bail!("Betterleaks rule id is missing or empty");
@@ -645,8 +885,14 @@ fn validate_source_config(config: &BetterleaksConfig) -> Result<()> {
         if rule.analyze.is_some() && rule.validate.is_none() {
             bail!("analysis on {} requires a validation expression", rule.id);
         }
-        if !rule.kingfisher_expr_semantics.is_legacy() && rule.validate.is_none() {
-            bail!("kingfisherExprSemantics on {} requires a validation expression", rule.id);
+        if !rule.kingfisher_expr_semantics.is_legacy()
+            && rule.validate.is_none()
+            && rule.revoke.is_none()
+        {
+            bail!(
+                "kingfisherExprSemantics on {} requires a validation or revocation expression",
+                rule.id
+            );
         }
         let mut components = BTreeSet::new();
         for component in rule.components.as_deref().unwrap_or_default() {
@@ -671,35 +917,22 @@ fn validate_source_config(config: &BetterleaksConfig) -> Result<()> {
             if let Some(window) =
                 component.within.as_deref().map(str::trim).filter(|window| !window.is_empty())
             {
-                for token in window.split(',').map(str::trim) {
-                    if !window_pattern.is_match(token)
-                        || token
-                            .trim_start_matches(['+', '-'])
-                            .trim_end_matches(['C', 'c', 'L', 'l'])
-                            .parse::<usize>()
-                            .is_err()
-                    {
-                        bail!("invalid component within {window:?} on {}", rule.id);
-                    }
-                }
+                validate_component_within(window, &rule.id)?;
             }
         }
     }
     Ok(())
 }
 
-fn import_config_with_namespace(
+fn import_snapshot_with_namespace(
     contents: &str,
-    source: &str,
-    capabilities: &str,
+    mut capability_overlay: CapabilityOverlay,
     namespace: &str,
     filter_builtins: bool,
     references: &BTreeMap<String, String>,
-) -> Result<String> {
+) -> Result<(Snapshot, usize, Vec<String>, Vec<String>)> {
     let source_config = resolve_config(contents, &mut Vec::new(), 0)?;
     validate_source_config(&source_config)?;
-    let mut capability_overlay: CapabilityOverlay =
-        yaml_serde::from_str(capabilities).context("invalid Betterleaks capability overlay")?;
     if capability_overlay.version != 1 {
         bail!("unsupported Betterleaks capability overlay version {}", capability_overlay.version);
     }
@@ -751,9 +984,12 @@ fn import_config_with_namespace(
                 bail!("bare on {} requires a regex", source_rule.id);
             }
             if !rule_capabilities.verify_candidates.is_empty()
+                || !rule_capabilities.component_within_overrides.is_empty()
                 || rule_capabilities.access_map.is_some()
                 || rule_capabilities.revocation.is_some()
                 || rule_capabilities.validation.is_some()
+                || rule_capabilities.validation_override.is_some()
+                || rule_capabilities.analyze_override.is_some()
             {
                 bail!("capabilities target path-only Betterleaks rule {}", source_rule.id);
             }
@@ -814,6 +1050,15 @@ fn import_config_with_namespace(
                 );
             }
         }
+        for (component_id, window) in &rule_capabilities.component_within_overrides {
+            if !components.contains_key(component_id) {
+                bail!(
+                    "component_within_overrides on {} references missing component {component_id}",
+                    source_rule.id
+                );
+            }
+            validate_component_within(window, &source_rule.id)?;
+        }
         let depends_on_rule = source_components
             .iter()
             .map(|component| DependsOnRule {
@@ -825,7 +1070,14 @@ fn import_config_with_namespace(
                 optional: component.optional,
                 // Preserve an explicit unconstrained marker so runtime association can distinguish
                 // Betterleaks components from legacy Kingfisher dependencies with `within: None`.
-                within: Some(component.within.clone().unwrap_or_else(|| "0".to_string())),
+                within: Some(
+                    rule_capabilities
+                        .component_within_overrides
+                        .get(&component.id)
+                        .cloned()
+                        .or_else(|| component.within.clone())
+                        .unwrap_or_else(|| "0".to_string()),
+                ),
             })
             .collect();
         if rule_capabilities.validation.is_some()
@@ -861,23 +1113,35 @@ fn import_config_with_namespace(
                 format!("unsupported validation operation in {}", source_rule.id)
             })?;
         }
-        let analysis_expression =
-            source_rule
-                .analyze
-                .as_deref()
-                .map(provider_parser)
+        let analysis_source =
+            rule_capabilities.analyze_override.as_deref().or(source_rule.analyze.as_deref());
+        let parse_analysis = if rule_capabilities.analyze_override.is_some() {
+            parse_expression
+        } else {
+            provider_parser
+        };
+        let analysis_expression = if rule_capabilities.validation.is_some() {
+            if rule_capabilities.analyze_override.is_some() {
+                bail!("analyze_override on {} requires Betterleaks validation", source_rule.id);
+            }
+            None
+        } else {
+            analysis_source
+                .map(parse_analysis)
                 .transpose()
-                .with_context(|| format!("failed to parse analysis for {}", source_rule.id))?;
+                .with_context(|| format!("failed to parse analysis for {}", source_rule.id))?
+        };
         if let Some(expression) = analysis_expression.as_ref() {
             validate_analysis_expression(expression)
                 .with_context(|| format!("unsupported analysis operation in {}", source_rule.id))?;
         }
         if validation_expression.is_none()
             && (rule_capabilities.access_map.is_some()
-                || rule_capabilities.revocation_bindings.is_some())
+                || rule_capabilities.revocation_bindings.is_some()
+                || analysis_expression.is_some())
         {
             bail!(
-                "access-map/revocation bindings on {} require Betterleaks validation",
+                "access-map/analysis/revocation bindings on {} require Betterleaks validation",
                 source_rule.id
             );
         }
@@ -996,24 +1260,47 @@ fn import_config_with_namespace(
             visible: !source_rule.skip_report,
             validation,
             revocation: match (rule_capabilities.revocation, source_rule.revoke.as_deref()) {
-                (Some(revocation), _) => Some(revocation),
+                (Some(mut revocation), _) => {
+                    if !components.is_empty()
+                        && let Some(mapping) = revocation.as_mapping_mut()
+                        && mapping.get(yaml_serde::Value::String("type".into()))
+                            == Some(&yaml_serde::Value::String("Betterleaks".into()))
+                        && let Some(content) = mapping
+                            .get_mut(yaml_serde::Value::String("content".into()))
+                            .and_then(yaml_serde::Value::as_mapping_mut)
+                    {
+                        let components_key = yaml_serde::Value::String("components".into());
+                        if !content.contains_key(&components_key) {
+                            content.insert(
+                                components_key,
+                                yaml_serde::to_value(&components).with_context(|| {
+                                    format!(
+                                        "failed to serialize components for revocation on {}",
+                                        source_rule.id
+                                    )
+                                })?,
+                            );
+                        }
+                    }
+                    Some(ImportedRevocation::Overlay(revocation))
+                }
                 (None, Some(source)) => {
-                    let expression = parse_source(source).with_context(|| {
+                    let expression = provider_parser(source).with_context(|| {
                         format!("failed to parse revocation for {}", source_rule.id)
                     })?;
                     validate_revocation_expression(&expression).with_context(|| {
                         format!("unsupported revocation operation in {}", source_rule.id)
                     })?;
-                    Some(yaml_serde::to_value(Validation::Betterleaks(Box::new(
+                    Some(ImportedRevocation::Betterleaks(Validation::Betterleaks(Box::new(
                         BetterleaksValidation {
                             source: source.to_string(),
                             expression,
-                            expr_semantics: BetterleaksExprSemantics::Legacy,
+                            expr_semantics: source_rule.kingfisher_expr_semantics,
                             analyze: None,
                             components,
                             capabilities: BetterleaksCapabilities::default(),
                         },
-                    )))?)
+                    ))))
                 }
                 (None, None) => None,
             },
@@ -1038,16 +1325,11 @@ fn import_config_with_namespace(
     }
     imported.sort_by(|left, right| left.id.cmp(&right.id));
 
-    let yaml =
-        yaml_serde::to_string(&Snapshot { betterleaks_prefilter: prefilter, rules: imported })?;
-    Ok(format!(
-        "# Generated from source {source}; do not edit.\n\
-         # Imported {} of {source_count} Betterleaks rules. Omitted low-value generic rules: {}.\n\
-         # Omitted filename-only built-in rules: {}.\n\
-         # Custom path-only rules retain path matching semantics.\n{yaml}",
-        source_count - omitted_low_value.len() - omitted_path_only.len(),
-        omitted_low_value.join(", "),
-        omitted_path_only.join(", "),
+    Ok((
+        Snapshot { betterleaks_prefilter: prefilter, rules: imported },
+        source_count,
+        omitted_low_value,
+        omitted_path_only,
     ))
 }
 
@@ -1353,6 +1635,7 @@ fn validate_filter_expression(expression: &BetterleaksExpr) -> Result<()> {
                     name.as_str(),
                     "matchesAny"
                         | "malformedPrivateKey"
+                        | "malformedJwt"
                         | "findMatch"
                         | "containsAny"
                         | "startsWithAny"
@@ -1887,10 +2170,14 @@ struct Parser {
     tokens: Vec<Token>,
     position: usize,
     precedence: Precedence,
+    depth: usize,
     expanded_nodes: usize,
     expanded_text_bytes: usize,
 }
 
+// Bound recursive descent depth so adversarially nested expressions fail cleanly
+// instead of overflowing the stack during custom rule import.
+const MAX_EXPR_NESTING_DEPTH: usize = 256;
 // Only syntax that evaluates the same source operand twice consumes this budget.
 // Nested omitted-branch ternaries would otherwise duplicate an AST exponentially.
 const MAX_EXPANDED_EXPR_NODES: usize = 512;
@@ -1902,31 +2189,60 @@ impl Parser {
             tokens: lex(source)?,
             position: 0,
             precedence,
+            depth: 0,
             expanded_nodes: 0,
             expanded_text_bytes: 0,
         })
     }
 
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_EXPR_NESTING_DEPTH {
+            bail!("expression exceeds maximum nesting depth ({MAX_EXPR_NESTING_DEPTH})");
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
+
+    fn bump_depth(&mut self, delta: usize) -> Result<()> {
+        if self.depth.saturating_add(delta) > MAX_EXPR_NESTING_DEPTH {
+            bail!("expression exceeds maximum nesting depth ({MAX_EXPR_NESTING_DEPTH})");
+        }
+        self.depth += delta;
+        Ok(())
+    }
+
     fn parse_program(&mut self, terminator: Token) -> Result<BetterleaksExpr> {
-        let mut declarations = Vec::new();
-        while self.peek() == &Token::Let {
-            self.advance();
-            let name = self.take_identifier("variable name after `let`")?;
-            self.expect_operator("=")?;
-            let value = self.parse_expr(0)?;
-            self.expect(Token::Semicolon)?;
-            declarations.push((name, value));
-        }
-        let expression = self.parse_expr(0)?;
-        let mut expression = self.finish_program(expression, terminator)?;
-        for (name, value) in declarations.into_iter().rev() {
-            expression = BetterleaksExpr::VariableDeclarator {
-                name,
-                value: Box::new(value),
-                expr: Box::new(expression),
-            };
-        }
-        Ok(expression)
+        self.with_depth(|this| this.parse_program_inner(terminator))
+    }
+
+    fn parse_program_inner(&mut self, terminator: Token) -> Result<BetterleaksExpr> {
+        let saved_depth = self.depth;
+        let result = (|| {
+            let mut declarations = Vec::new();
+            while self.peek() == &Token::Let {
+                self.bump_depth(1)?;
+                self.advance();
+                let name = self.take_identifier("variable name after `let`")?;
+                self.expect_operator("=")?;
+                let value = self.parse_expr(0)?;
+                self.expect(Token::Semicolon)?;
+                declarations.push((name, value));
+            }
+            let expression = self.parse_expr(0)?;
+            let mut expression = self.finish_program(expression, terminator)?;
+            for (name, value) in declarations.into_iter().rev() {
+                expression = BetterleaksExpr::VariableDeclarator {
+                    name,
+                    value: Box::new(value),
+                    expr: Box::new(expression),
+                };
+            }
+            Ok(expression)
+        })();
+        self.depth = saved_depth;
+        result
     }
 
     fn finish_program(
@@ -1947,112 +2263,129 @@ impl Parser {
     }
 
     fn parse_expr(&mut self, min_precedence: u16) -> Result<BetterleaksExpr> {
+        self.with_depth(|this| this.parse_expr_inner(min_precedence))
+    }
+
+    fn parse_expr_inner(&mut self, min_precedence: u16) -> Result<BetterleaksExpr> {
         if min_precedence == 0 && self.at_keyword("if") {
             return self.parse_if();
         }
-        let mut left = self.parse_prefix()?;
-        let mut previous_coalescing = false;
-        loop {
-            if self.peek() == &Token::Question && min_precedence == 0 {
-                self.advance();
-                let exp1 = if self.peek() == &Token::Colon {
-                    self.duplicate_operand(&left)?
-                } else {
-                    self.parse_expr(0)?
-                };
-                self.expect(Token::Colon)?;
-                let exp2 = self.parse_expr(0)?;
-                left = BetterleaksExpr::Conditional {
-                    cond: Box::new(left),
-                    exp1: Box::new(exp1),
-                    exp2: Box::new(exp2),
-                };
-                previous_coalescing = false;
-                continue;
-            }
-
-            let Token::Operator(operator) = self.peek() else {
-                break;
-            };
-            let negated = operator == "not";
-            let operator = if negated {
-                match self.tokens.get(self.position + 1) {
-                    Some(Token::Operator(op))
-                        if matches!(
-                            op.as_str(),
-                            "in" | "matches" | "contains" | "startsWith" | "endsWith"
-                        ) =>
-                    {
-                        op
-                    }
-                    _ => break,
+        let saved_depth = self.depth;
+        let result = (|| {
+            let mut left = self.parse_prefix()?;
+            let mut previous_coalescing = false;
+            loop {
+                if self.peek() == &Token::Question && min_precedence == 0 {
+                    self.bump_depth(1)?;
+                    self.advance();
+                    let exp1 = if self.peek() == &Token::Colon {
+                        self.duplicate_operand(&left)?
+                    } else {
+                        self.parse_expr(0)?
+                    };
+                    self.expect(Token::Colon)?;
+                    let exp2 = self.parse_expr(0)?;
+                    left = BetterleaksExpr::Conditional {
+                        cond: Box::new(left),
+                        exp1: Box::new(exp1),
+                        exp2: Box::new(exp2),
+                    };
+                    previous_coalescing = false;
+                    continue;
                 }
-            } else {
-                operator
-            };
-            let Some((precedence, right_associative)) =
-                binary_precedence(operator, self.precedence)
-            else {
-                break;
-            };
-            if precedence < min_precedence {
-                break;
-            }
-            if self.precedence == Precedence::Upstream
-                && previous_coalescing
-                && !matches!(operator.as_str(), "??" | "|")
-            {
-                bail!("coalescing and another binary operator require parentheses");
-            }
-            previous_coalescing = operator == "??";
-            let operator = operator.clone();
-            self.advance();
-            if negated {
+
+                let Token::Operator(operator) = self.peek() else {
+                    break;
+                };
+                let negated = operator == "not";
+                let operator = if negated {
+                    match self.tokens.get(self.position + 1) {
+                        Some(Token::Operator(op))
+                            if matches!(
+                                op.as_str(),
+                                "in" | "matches" | "contains" | "startsWith" | "endsWith"
+                            ) =>
+                        {
+                            op
+                        }
+                        _ => break,
+                    }
+                } else {
+                    operator
+                };
+                let Some((precedence, right_associative)) =
+                    binary_precedence(operator, self.precedence)
+                else {
+                    break;
+                };
+                if precedence < min_precedence {
+                    break;
+                }
+                if self.precedence == Precedence::Upstream
+                    && previous_coalescing
+                    && !matches!(operator.as_str(), "??" | "|")
+                {
+                    bail!("coalescing and another binary operator require parentheses");
+                }
+                previous_coalescing = operator == "??";
+                let operator = operator.clone();
                 self.advance();
-            }
-            if operator == "|" {
-                let value = self.take_identifier("function name after `|`")?;
-                let mut arguments = vec![left];
-                arguments.extend(self.parse_arguments()?);
-                left = Self::make_call(BetterleaksExpr::Identifier { value }, arguments);
-                continue;
-            }
-            let right =
-                self.parse_expr(if right_associative { precedence } else { precedence + 1 })?;
-            let mut middle = if is_ordered_comparison(&operator) && self.at_ordered_comparison() {
-                Some(self.duplicate_operand(&right)?)
-            } else {
-                None
-            };
-            let binary =
-                BetterleaksExpr::Binary { operator, left: Box::new(left), right: Box::new(right) };
-            left = if negated {
-                BetterleaksExpr::Unary { operator: "not".to_string(), node: Box::new(binary) }
-            } else {
-                binary
-            };
-            // An ordered chain short-circuits and reevaluates each shared operand if it continues.
-            while let Some(previous) = middle {
-                let Token::Operator(operator) = self.advance().clone() else { unreachable!() };
-                let right = self.parse_expr(precedence + 1)?;
-                middle = if self.at_ordered_comparison() {
+                if negated {
+                    self.advance();
+                }
+                if operator == "|" {
+                    self.bump_depth(1)?;
+                    let value = self.take_identifier("function name after `|`")?;
+                    let mut arguments = vec![left];
+                    arguments.extend(self.parse_arguments()?);
+                    left = Self::make_call(BetterleaksExpr::Identifier { value }, arguments);
+                    continue;
+                }
+                self.bump_depth(if negated { 2 } else { 1 })?;
+                let right =
+                    self.parse_expr(if right_associative { precedence } else { precedence + 1 })?;
+                let mut middle = if is_ordered_comparison(&operator) && self.at_ordered_comparison()
+                {
                     Some(self.duplicate_operand(&right)?)
                 } else {
                     None
                 };
-                let next = BetterleaksExpr::Binary {
+                let binary = BetterleaksExpr::Binary {
                     operator,
-                    left: Box::new(previous),
+                    left: Box::new(left),
                     right: Box::new(right),
                 };
-                left = BetterleaksExpr::Binary {
-                    operator: "&&".to_string(),
-                    left: Box::new(left),
-                    right: Box::new(next),
+                left = if negated {
+                    BetterleaksExpr::Unary { operator: "not".to_string(), node: Box::new(binary) }
+                } else {
+                    binary
                 };
+                // An ordered chain short-circuits and reevaluates each shared operand if it continues.
+                while let Some(previous) = middle {
+                    self.bump_depth(1)?;
+                    let Token::Operator(operator) = self.advance().clone() else { unreachable!() };
+                    let right = self.parse_expr(precedence + 1)?;
+                    middle = if self.at_ordered_comparison() {
+                        Some(self.duplicate_operand(&right)?)
+                    } else {
+                        None
+                    };
+                    let next = BetterleaksExpr::Binary {
+                        operator,
+                        left: Box::new(previous),
+                        right: Box::new(right),
+                    };
+                    left = BetterleaksExpr::Binary {
+                        operator: "&&".to_string(),
+                        left: Box::new(left),
+                        right: Box::new(next),
+                    };
+                }
             }
-        }
-        Ok(left)
+            Ok(left)
+        })();
+        self.depth = saved_depth;
+        result
     }
 
     fn at_ordered_comparison(&self) -> bool {
@@ -2115,6 +2448,10 @@ impl Parser {
     }
 
     fn parse_if(&mut self) -> Result<BetterleaksExpr> {
+        self.with_depth(|this| this.parse_if_inner())
+    }
+
+    fn parse_if_inner(&mut self) -> Result<BetterleaksExpr> {
         self.advance();
         let cond = self.parse_expr(0)?;
         self.expect(Token::LBrace)?;
@@ -2141,6 +2478,10 @@ impl Parser {
     }
 
     fn parse_prefix(&mut self) -> Result<BetterleaksExpr> {
+        self.with_depth(|this| this.parse_prefix_inner())
+    }
+
+    fn parse_prefix_inner(&mut self) -> Result<BetterleaksExpr> {
         if let Token::Operator(operator) = self.peek()
             && matches!(operator.as_str(), "!" | "not" | "-" | "+")
         {
@@ -2203,49 +2544,38 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self, mut node: BetterleaksExpr) -> Result<BetterleaksExpr> {
-        let mut optional_chain = false;
-        loop {
-            match self.peek() {
-                Token::Dot | Token::OptionalDot => {
-                    let optional = self.advance() == &Token::OptionalDot;
-                    optional_chain |= optional;
-                    if optional && self.peek() == &Token::LBracket {
-                        self.advance();
-                        let property = self.parse_expr(0)?;
-                        self.expect(Token::RBracket)?;
+        let saved_depth = self.depth;
+        let result = (|| {
+            let mut optional_chain = false;
+            loop {
+                match self.peek() {
+                    Token::Dot | Token::OptionalDot => {
+                        self.bump_depth(1)?;
+                        let optional = self.advance() == &Token::OptionalDot;
+                        optional_chain |= optional;
+                        if optional && self.peek() == &Token::LBracket {
+                            self.advance();
+                            let property = self.parse_expr(0)?;
+                            self.expect(Token::RBracket)?;
+                            node = BetterleaksExpr::Member {
+                                node: Box::new(node),
+                                property: Box::new(property),
+                                optional: true,
+                                method: false,
+                            };
+                            continue;
+                        }
+                        let property = self.take_member_name()?;
                         node = BetterleaksExpr::Member {
                             node: Box::new(node),
-                            property: Box::new(property),
-                            optional: true,
+                            property: Box::new(BetterleaksExpr::String { value: property }),
+                            optional,
                             method: false,
                         };
-                        continue;
                     }
-                    let property = self.take_member_name()?;
-                    node = BetterleaksExpr::Member {
-                        node: Box::new(node),
-                        property: Box::new(BetterleaksExpr::String { value: property }),
-                        optional,
-                        method: false,
-                    };
-                }
-                Token::LBracket => {
-                    self.advance();
-                    if self.peek() == &Token::Colon {
+                    Token::LBracket => {
+                        self.bump_depth(1)?;
                         self.advance();
-                        let to = if self.peek() == &Token::RBracket {
-                            BetterleaksExpr::Integer { value: i64::MAX }
-                        } else {
-                            self.parse_expr(0)?
-                        };
-                        self.expect(Token::RBracket)?;
-                        node = BetterleaksExpr::Slice {
-                            node: Box::new(node),
-                            from: Box::new(BetterleaksExpr::Integer { value: 0 }),
-                            to: Box::new(to),
-                        };
-                    } else {
-                        let from = self.parse_expr(0)?;
                         if self.peek() == &Token::Colon {
                             self.advance();
                             let to = if self.peek() == &Token::RBracket {
@@ -2256,28 +2586,52 @@ impl Parser {
                             self.expect(Token::RBracket)?;
                             node = BetterleaksExpr::Slice {
                                 node: Box::new(node),
-                                from: Box::new(from),
+                                from: Box::new(BetterleaksExpr::Integer { value: 0 }),
                                 to: Box::new(to),
                             };
                         } else {
-                            self.expect(Token::RBracket)?;
-                            node = BetterleaksExpr::Member {
-                                node: Box::new(node),
-                                property: Box::new(from),
-                                optional: false,
-                                method: false,
-                            };
+                            let from = self.parse_expr(0)?;
+                            if self.peek() == &Token::Colon {
+                                self.advance();
+                                let to = if self.peek() == &Token::RBracket {
+                                    BetterleaksExpr::Integer { value: i64::MAX }
+                                } else {
+                                    self.parse_expr(0)?
+                                };
+                                self.expect(Token::RBracket)?;
+                                node = BetterleaksExpr::Slice {
+                                    node: Box::new(node),
+                                    from: Box::new(from),
+                                    to: Box::new(to),
+                                };
+                            } else {
+                                self.expect(Token::RBracket)?;
+                                node = BetterleaksExpr::Member {
+                                    node: Box::new(node),
+                                    property: Box::new(from),
+                                    optional: false,
+                                    method: false,
+                                };
+                            }
                         }
                     }
+                    Token::LParen => {
+                        self.bump_depth(1)?;
+                        let arguments = self.parse_arguments()?;
+                        node = Self::make_call(node, arguments);
+                    }
+                    _ => break,
                 }
-                Token::LParen => {
-                    let arguments = self.parse_arguments()?;
-                    node = Self::make_call(node, arguments);
-                }
-                _ => break,
             }
-        }
-        Ok(if optional_chain { BetterleaksExpr::Chain { node: Box::new(node) } } else { node })
+            if optional_chain {
+                self.bump_depth(1)?;
+                Ok(BetterleaksExpr::Chain { node: Box::new(node) })
+            } else {
+                Ok(node)
+            }
+        })();
+        self.depth = saved_depth;
+        result
     }
 
     fn make_call(mut callee: BetterleaksExpr, arguments: Vec<BetterleaksExpr>) -> BetterleaksExpr {
@@ -2311,6 +2665,10 @@ impl Parser {
     }
 
     fn parse_arguments(&mut self) -> Result<Vec<BetterleaksExpr>> {
+        self.with_depth(|this| this.parse_arguments_inner())
+    }
+
+    fn parse_arguments_inner(&mut self) -> Result<Vec<BetterleaksExpr>> {
         self.expect(Token::LParen)?;
         let mut arguments = Vec::new();
         while self.peek() != &Token::RParen {
@@ -2325,6 +2683,10 @@ impl Parser {
     }
 
     fn parse_array(&mut self) -> Result<BetterleaksExpr> {
+        self.with_depth(|this| this.parse_array_inner())
+    }
+
+    fn parse_array_inner(&mut self) -> Result<BetterleaksExpr> {
         let mut nodes = Vec::new();
         while self.peek() != &Token::RBracket {
             nodes.push(self.parse_expr(0)?);
@@ -2338,6 +2700,10 @@ impl Parser {
     }
 
     fn parse_braced(&mut self) -> Result<BetterleaksExpr> {
+        self.with_depth(|this| this.parse_braced_inner())
+    }
+
+    fn parse_braced_inner(&mut self) -> Result<BetterleaksExpr> {
         if self.peek() == &Token::RBrace {
             self.advance();
             return Ok(BetterleaksExpr::Map { pairs: Vec::new() });
@@ -3298,7 +3664,7 @@ regex = 'new-token'
         for _ in 0..16 {
             nested = format!("({nested}) ?: false");
         }
-        let long_chain = vec!["1"; MAX_EXPANDED_EXPR_NODES + 3].join(" < ");
+        let long_chain = vec!["(1 + 1 + 1 + 1)"; (MAX_EXPANDED_EXPR_NODES / 7) + 4].join(" < ");
         let long_literal = format!("\"{}\" ?: false", "a".repeat(MAX_EXPANDED_EXPR_TEXT_BYTES + 1));
         for source in [nested, long_chain, long_literal] {
             let error = parse_expression(&source).expect_err("expansion should exceed its budget");
@@ -4191,5 +4557,75 @@ rules:
         assert!(validations["betterleaks.generic-credential-uri"].contains("type: CredentialUri"));
         assert!(validations["betterleaks.polymarket-private-key"].contains("type: Ethereum"));
         assert!(validations["betterleaks.polymarket-private-key"].contains("private_key"));
+    }
+
+    #[test]
+    fn component_within_overrides_tighten_and_validate_windows() {
+        let toml = r#"
+[[rules]]
+id = "primary"
+regex = 'secret_[a-z]{8}'
+components = [{ id = "tenant-url" }]
+
+[[rules]]
+id = "tenant-url"
+regex = 'https://[a-z]+\.example\.com'
+"#;
+        let yaml = import_config(
+            toml,
+            "test",
+            r#"
+version: 1
+rules:
+  primary:
+    component_within_overrides:
+      tenant-url: 15L
+"#,
+        )
+        .unwrap();
+        let snapshot: yaml_serde::Value = yaml_serde::from_str(&yaml).unwrap();
+        let primary = &snapshot["rules"][0];
+        assert_eq!(primary["depends_on_rule"][0]["within"], "15L");
+
+        let unknown = import_config(
+            toml,
+            "test",
+            "version: 1\nrules:\n  primary:\n    component_within_overrides:\n      missing: 15L\n",
+        )
+        .unwrap_err();
+        assert!(format!("{unknown:#}").contains("missing component"));
+
+        let invalid = import_config(
+            toml,
+            "test",
+            "version: 1\nrules:\n  primary:\n    component_within_overrides:\n      tenant-url: bogus\n",
+        )
+        .unwrap_err();
+        assert!(format!("{invalid:#}").contains("invalid component within"));
+    }
+
+    #[test]
+    fn rejects_deeply_nested_expressions_without_stack_overflow() {
+        let parens = format!("{}true{}", "(".repeat(400), ")".repeat(400));
+        let unary = format!("{}true", "!".repeat(400));
+        let arrays = format!("{}1{}", "[".repeat(400), "]".repeat(400));
+        let lets = format!("{}x", "let x = 1; ".repeat(300));
+        let binaries = format!("true{}", " || true".repeat(300));
+        let members = format!("a{}", ".b".repeat(300));
+        let pipes = format!("a{}", " | lower()".repeat(300));
+        let indices = format!("a{}", "[0]".repeat(300));
+        let comparisons = format!("1{}", " < 1".repeat(300));
+        for expr in [parens, unary, arrays, lets, binaries, members, pipes, indices, comparisons] {
+            let err = parse_expression(&expr).unwrap_err();
+            assert!(
+                err.to_string().contains("maximum nesting depth"),
+                "unexpected error for nested expr: {err}"
+            );
+            let err = parse_upstream_expression(&expr).unwrap_err();
+            assert!(
+                err.to_string().contains("maximum nesting depth"),
+                "unexpected upstream error for nested expr: {err}"
+            );
+        }
     }
 }

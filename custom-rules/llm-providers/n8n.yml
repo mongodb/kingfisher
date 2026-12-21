@@ -34,6 +34,7 @@ rules:
     depends_on_rule:
       - rule_id: kingfisher.n8n-api-key.api-url
         variable: API_URL
+        within: 15L
         optional: true
     validation:
       type: Betterleaks

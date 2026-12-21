@@ -15,8 +15,6 @@ anyhow.workspace = true
 base64.workspace = true
 # Match the workspace's ZIP backend so feature unification does not change bundle bytes.
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
-# Preserve the original vocabulary compression independently of the flate2 backend.
-miniz_oxide = "=0.9.1"
 regex.workspace = true
 regex-syntax = "0.8"
 serde.workspace = true

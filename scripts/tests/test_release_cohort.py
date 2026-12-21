@@ -522,13 +522,22 @@ class ReleaseCohortTests(unittest.TestCase):
                     self.assertIn("github-token: ${{ github.token }}", publish)
                     self.assertIn("artifact_id:\n        value: ${{ jobs.package.outputs.artifact_id }}", workflow.header)
                     self.assertIn("artifact_id: ${{ steps.staging.outputs.artifact-id }}", workflow.jobs[producer])
+                elif filename == "pypi.yml":
+                    downloads = list(action_options(publish, "actions/download-artifact"))
+                    self.assertEqual(len(downloads), 1)
+                    self.assertEqual(field(downloads[0], "artifact-ids", indent=0), "${{ needs.prepare-pypi.outputs.artifact_id }}")
+                    self.assertEqual(field(downloads[0], "run-id", indent=0), "${{ github.run_id }}")
+                    self.assertEqual(field(downloads[0], "github-token", indent=0), "${{ github.token }}")
+                    self.assertEqual(field(downloads[0], "digest-mismatch", indent=0), "error")
+                    self.assertIn("artifact_id:\n        description: Immutable artifact ID of the validated cli-pypi-staging upload\n        value: ${{ jobs.build-wheels.outputs.artifact_id }}", workflow.header)
+                    self.assertIn("wheels_sha256:\n        description: Sorted SHA-256 manifest of the validated wheels in cli-pypi-staging\n        value: ${{ jobs.build-wheels.outputs.wheels_sha256 }}", workflow.header)
+                    self.assertIn("artifact_id: ${{ steps.staging.outputs.artifact-id }}", workflow.jobs[producer])
+                    self.assertIn("EXPECTED_WHEELS_SHA256: ${{ needs.prepare-pypi.outputs.wheels_sha256 }}", publish)
                 else:
                     downloads = list(action_options(publish, "actions/download-artifact"))
                     same_run = [options for options in downloads if field(options, "name", indent=0) == artifact]
                     self.assertEqual(len(same_run), 1)
                     self.assertNotRegex(same_run[0], r"(?m)^\s*(?:run-id|github-token|repository|artifact-ids):")
-                    if filename == "pypi.yml":
-                        self.assertEqual(len(downloads), 1)
                 self.assertIn(f"path: {destination}", publish)
                 self.assertNotRegex(publish, r"(?:npm run (?:build|pack:release|prepare:)|maturin (?:build|sdist)|build-pypi-wheel\.sh|gh release download)")
         node = Workflow.load("node-sdk.yml")
@@ -559,7 +568,7 @@ class ReleaseCohortTests(unittest.TestCase):
                 self.assertEqual(field(body, "concurrency"),
                                  f"group: {group}\nqueue: max\ncancel-in-progress: false")
                 self.assertEqual(permission_levels(body), {
-                    "contents": 1, "id-token": 2, **({"actions": 1} if name == "publish-python-sdk" else {}),
+                    "contents": 1, "actions": 1, "id-token": 2,
                 })
                 checkout, = action_options(body, "actions/checkout")
                 self.assertEqual(field(checkout, "ref", indent=0), "${{ github.sha }}")

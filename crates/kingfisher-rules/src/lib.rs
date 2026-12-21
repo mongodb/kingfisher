@@ -3,6 +3,8 @@
 #[path = "../build_support/betterleaks.rs"]
 mod betterleaks;
 pub mod betterleaks_filter;
+#[doc(hidden)]
+pub mod bip39;
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../build_support/builtin_docs.rs"]
@@ -45,6 +47,8 @@ pub use rule::{
     RuleSyntax, TlsMode, Validation,
 };
 
+#[doc(hidden)]
+pub use rules::yaml_slice_to_json_vec;
 pub use rules::{Rules, RulesError};
 
 pub use rules_database::{RuleCacheConfig, RuleCacheStatus, RulesDatabase, format_regex_pattern};

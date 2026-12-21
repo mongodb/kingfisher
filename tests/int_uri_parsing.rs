@@ -73,8 +73,13 @@ fn filters_invalid_postgres_uri_even_without_validation() -> anyhow::Result<()> 
     let dir = tempdir()?;
     let file_path = dir.path().join("postgres.txt");
     let valid = "postgres://postgres:secret@exmple.com:5432";
+    let valid_verify_full = "postgres://postgres:secret@exmple.com:5432/app?sslmode=verify-full";
+    let valid_mixed_case = "postgres://postgres:secret@exmple.com:5432/app?sslmode=REQUIRE";
     let invalid = "postgres://postgres:secret@exmple.com:70000";
-    fs::write(&file_path, format!("{valid}\n{invalid}\n"))?;
+    fs::write(
+        &file_path,
+        format!("{valid}\n{valid_verify_full}\n{valid_mixed_case}\n{invalid}\n"),
+    )?;
     let rules_path = write_legacy_uri_rules(dir.path())?;
 
     Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
@@ -93,6 +98,8 @@ fn filters_invalid_postgres_uri_even_without_validation() -> anyhow::Result<()> 
         .assert()
         .code(200)
         .stdout(predicate::str::contains(valid))
+        .stdout(predicate::str::contains(valid_verify_full))
+        .stdout(predicate::str::contains(valid_mixed_case))
         .stdout(predicate::str::contains(invalid).not());
 
     dir.close()?;
@@ -104,8 +111,9 @@ fn filters_invalid_mysql_uri_even_without_validation() -> anyhow::Result<()> {
     let dir = tempdir()?;
     let file_path = dir.path().join("mysql.txt");
     let valid = "mysql://user:secret@exmple.com:3306/app";
+    let valid_ssl_ca = "mysql://user:secret@exmple.com:3306/app?ssl-ca=/etc/ssl/ca.pem";
     let invalid = "mysql://user:secret@exmple.com:70000/app";
-    fs::write(&file_path, format!("{valid}\n{invalid}\n"))?;
+    fs::write(&file_path, format!("{valid}\n{valid_ssl_ca}\n{invalid}\n"))?;
     let rules_path = write_legacy_uri_rules(dir.path())?;
 
     Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
@@ -124,6 +132,7 @@ fn filters_invalid_mysql_uri_even_without_validation() -> anyhow::Result<()> {
         .assert()
         .code(200)
         .stdout(predicate::str::contains(valid))
+        .stdout(predicate::str::contains(valid_ssl_ca))
         .stdout(predicate::str::contains(invalid).not());
 
     dir.close()?;

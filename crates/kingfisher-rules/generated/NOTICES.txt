@@ -857,6 +857,12 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+===== BIP-39 English wordlist (CC0-1.0) =====
+
+Source: https://github.com/rust-bitcoin/rust-bip39/blob/4f182f06ce7ed707b547dbecc20128373200a89a/src/language/english.rs
+Kingfisher stores the 2,048 words in their original order, one per line.
+https://creativecommons.org/publicdomain/zero/1.0/
+
 ===== Kingfisher first-party rules and detector exceptions (Apache-2.0) =====
 
 Sources: crates/kingfisher-rules/data/kingfisher-rules.yml, custom-rules/llm-providers/*.yml
@@ -1131,43 +1137,6 @@ provenance.json and custom-rules/llm-providers/PROVENANCE.md.
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package cloudflareapitoken contains a Veles Secret type, Detector, and Validator
-// for Cloudflare API Tokens. Detects 40-character tokens in environment variables,
-// JSON, and YAML formats.
-
-===== Upstream source header =====
-// Copyright 2026 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//      http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
-// Package cloudflareapitoken extends the veles cloudflareapitoken.Detector to search inside
-// Cloudflare-specific configuration files
-
-===== Upstream source header =====
-// Copyright 2026 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//      http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 // Package codecatalyst extends the veles codecatalyst.Detector to search inside the git config and history files
 
 ===== Upstream source header =====
@@ -1220,43 +1189,7 @@ provenance.json and custom-rules/llm-providers/PROVENANCE.md.
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package digitaloceanapikey contains a Veles Secret type and a Detector for
-// DigitalOcean API Tokens (prefix `dop_v1_`).
-
-===== Upstream source header =====
-// Copyright 2026 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//      http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 // Package list provides a public list of SCALIBR-internal extraction plugins.
-
-===== Upstream source header =====
-// Copyright 2026 Google LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//      http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
-// Package npmjsaccesstoken contains a Veles Secret type and a Detector for
-// npm.js Access Tokens (prefix `npm_`).
 
 ===== Upstream source header =====
 // Copyright 2026 Google LLC

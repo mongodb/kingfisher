@@ -8,6 +8,7 @@
 
 # Preserve byte hashes of rule generation inputs on Windows.
 /tools/rule-bundle/** text eol=lf
+/crates/kingfisher-rules/build.rs text eol=lf
 /crates/kingfisher-rules/build_support/** text eol=lf
 /crates/kingfisher-rules/data/** text eol=lf
 /crates/kingfisher-rules/data/*.gz -text
@@ -23,6 +24,7 @@
 /custom-rules/llm-providers/*.yml text eol=lf
 /custom-rules/llm-providers/PROVENANCE.md text eol=lf
 /docs-site/docs/rules/builtin-rules.md text eol=lf
+/scripts/strip-rust-eh-linker.sh text eol=lf
 # Release legal files are byte-checked against the sealed cross-platform staging tree.
 /THIRD_PARTY_NOTICES text eol=lf
 /javascript/THIRD_PARTY_NOTICES -text whitespace=-blank-at-eol,-blank-at-eof,cr-at-eol

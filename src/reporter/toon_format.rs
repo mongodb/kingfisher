@@ -120,9 +120,9 @@ fn non_empty(value: &str) -> Option<&str> {
 }
 
 impl DetailsReporter {
-    pub fn toon_format<W: std::io::Write>(
+    pub(super) fn toon_format_dyn(
         &self,
-        mut writer: W,
+        writer: &mut dyn std::io::Write,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
         let envelope = self.build_report_records(args)?;
@@ -147,5 +147,13 @@ impl DetailsReporter {
         write!(writer, "{}", crate::toon::encode_llm_friendly(&payload)?)?;
         writeln!(writer)?;
         Ok(())
+    }
+
+    pub fn toon_format<W: std::io::Write>(
+        &self,
+        mut writer: W,
+        args: &cli::commands::scan::ScanArgs,
+    ) -> Result<()> {
+        self.toon_format_dyn(&mut writer, args)
     }
 }

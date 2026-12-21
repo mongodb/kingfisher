@@ -6,22 +6,22 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as b64, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use chrono::{DateTime, SecondsFormat, Utc};
 use hmac::{Hmac, KeyInit, Mac};
+use jiff::Timestamp;
 use quick_xml::{Reader, events::Event};
 use reqwest::{Client, Url, header::HeaderValue};
-use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use sha2::Sha256;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, AuthorizationEvidence,
     AuthorizationStatement, HierarchyScope, PermissionSummary, PolicyEvidence, PrincipalEvidence,
-    ProviderMetadata, ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ProviderMetadata, ResourceExposure, RoleBinding, Severity, build_recommendations, json_array,
+    json_bool, json_string as val_string, json_string_vec, severity_to_str,
 };
 
 const DEFAULT_AUTHORITY_HOST: &str = "https://login.microsoftonline.com";
@@ -74,7 +74,7 @@ impl StorageService {
 
 pub(super) async fn map_access(
     args: &AccessMapArgs,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
 ) -> Result<AccessMapResult> {
     let path = args
         .credential_path
@@ -87,7 +87,7 @@ pub(super) async fn map_access(
 pub(super) async fn map_access_from_json_before(
     data: &str,
     containers_hint: Option<&[String]>,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
 ) -> Result<AccessMapResult> {
     let credential = parse_azure_credentials(data)?;
     match credential {
@@ -297,133 +297,176 @@ impl TokenClaims {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct OAuthTokenResponse {
-    access_token: String,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct GraphCollection<T> {
-    #[serde(default)]
-    value: Vec<T>,
-    #[serde(rename = "@odata.nextLink")]
-    next_link: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Default, Clone)]
 struct GraphPrincipal {
-    #[serde(default)]
     id: String,
-    #[serde(rename = "appId")]
     app_id: Option<String>,
-    #[serde(rename = "displayName")]
     display_name: Option<String>,
-    #[serde(rename = "userPrincipalName")]
     user_principal_name: Option<String>,
     mail: Option<String>,
-    #[serde(rename = "userType")]
     user_type: Option<String>,
-    #[serde(rename = "servicePrincipalType")]
     service_principal_type: Option<String>,
-    #[serde(rename = "accountEnabled")]
     account_enabled: Option<bool>,
-    #[serde(rename = "appOwnerOrganizationId")]
     app_owner_organization_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+impl GraphPrincipal {
+    fn from_value(v: &JsonValue) -> Self {
+        Self {
+            id: val_string(v, "id").unwrap_or_default(),
+            app_id: val_string(v, "appId"),
+            display_name: val_string(v, "displayName"),
+            user_principal_name: val_string(v, "userPrincipalName"),
+            mail: val_string(v, "mail"),
+            user_type: val_string(v, "userType"),
+            service_principal_type: val_string(v, "servicePrincipalType"),
+            account_enabled: json_bool(v, "accountEnabled"),
+            app_owner_organization_id: val_string(v, "appOwnerOrganizationId"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 struct GraphDirectoryObject {
-    #[serde(default)]
     id: String,
-    #[serde(rename = "displayName")]
     display_name: Option<String>,
-    #[serde(rename = "@odata.type")]
     odata_type: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+impl GraphDirectoryObject {
+    fn from_value(v: &JsonValue) -> Self {
+        Self {
+            id: val_string(v, "id").unwrap_or_default(),
+            display_name: val_string(v, "displayName"),
+            odata_type: val_string(v, "@odata.type"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 struct GraphOrganization {
-    #[serde(default)]
     id: String,
-    #[serde(rename = "displayName")]
     display_name: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct ArmCollection<T> {
-    #[serde(default)]
-    value: Vec<T>,
-    #[serde(rename = "nextLink")]
-    next_link: Option<String>,
+impl GraphOrganization {
+    fn from_value(v: &JsonValue) -> Self {
+        Self {
+            id: val_string(v, "id").unwrap_or_default(),
+            display_name: val_string(v, "displayName"),
+        }
+    }
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Default, Clone)]
 struct ArmSubscription {
-    #[serde(rename = "subscriptionId", default)]
     subscription_id: String,
-    #[serde(rename = "displayName")]
     display_name: Option<String>,
     state: Option<String>,
-    #[serde(rename = "tenantId")]
     tenant_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+impl ArmSubscription {
+    fn from_value(v: &JsonValue) -> Self {
+        Self {
+            subscription_id: val_string(v, "subscriptionId").unwrap_or_default(),
+            display_name: val_string(v, "displayName"),
+            state: val_string(v, "state"),
+            tenant_id: val_string(v, "tenantId"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 struct ArmResourceGroup {
-    #[serde(default)]
     id: String,
-    #[serde(default)]
     name: String,
     location: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+impl ArmResourceGroup {
+    fn from_value(v: &JsonValue) -> Self {
+        Self {
+            id: val_string(v, "id").unwrap_or_default(),
+            name: val_string(v, "name").unwrap_or_default(),
+            location: val_string(v, "location"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 struct ArmRoleAssignment {
-    #[serde(default)]
     id: String,
-    #[serde(default)]
     properties: ArmRoleAssignmentProperties,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+impl ArmRoleAssignment {
+    fn from_value(v: &JsonValue) -> Self {
+        let props = v.get("properties");
+        Self {
+            id: val_string(v, "id").unwrap_or_default(),
+            properties: props
+                .map(|p| ArmRoleAssignmentProperties {
+                    role_definition_id: val_string(p, "roleDefinitionId").unwrap_or_default(),
+                    scope: val_string(p, "scope").unwrap_or_default(),
+                    principal_id: val_string(p, "principalId"),
+                    principal_type: val_string(p, "principalType"),
+                    condition: val_string(p, "condition"),
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 struct ArmRoleAssignmentProperties {
-    #[serde(rename = "roleDefinitionId", default)]
     role_definition_id: String,
-    #[serde(default)]
     scope: String,
-    #[serde(rename = "principalId")]
     principal_id: Option<String>,
-    #[serde(rename = "principalType")]
     principal_type: Option<String>,
-    #[serde(default)]
     condition: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Default, Clone)]
 struct ArmRoleDefinition {
-    #[serde(default)]
     id: String,
-    #[serde(default)]
     properties: ArmRoleDefinitionProperties,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+impl ArmRoleDefinition {
+    fn from_value(v: &JsonValue) -> Self {
+        let props = v.get("properties");
+        Self {
+            id: val_string(v, "id").unwrap_or_default(),
+            properties: props
+                .map(|p| ArmRoleDefinitionProperties {
+                    role_name: val_string(p, "roleName"),
+                    permissions: json_array(p, "permissions")
+                        .iter()
+                        .map(|perm| ArmRolePermission {
+                            actions: json_string_vec(perm, "actions"),
+                            data_actions: json_string_vec(perm, "dataActions"),
+                            not_actions: json_string_vec(perm, "notActions"),
+                            not_data_actions: json_string_vec(perm, "notDataActions"),
+                        })
+                        .collect(),
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 struct ArmRoleDefinitionProperties {
-    #[serde(rename = "roleName")]
     role_name: Option<String>,
-    #[serde(default)]
     permissions: Vec<ArmRolePermission>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Default, Clone)]
 struct ArmRolePermission {
-    #[serde(default)]
     actions: Vec<String>,
-    #[serde(rename = "dataActions", default)]
     data_actions: Vec<String>,
-    #[serde(rename = "notActions", default)]
     not_actions: Vec<String>,
-    #[serde(rename = "notDataActions", default)]
     not_data_actions: Vec<String>,
 }
 
@@ -521,7 +564,7 @@ fn parse_azure_credentials(data: &str) -> Result<AzureCredential> {
 }
 
 fn parse_credential_values(data: &str) -> Result<BTreeMap<String, String>> {
-    if let Ok(JsonValue::Object(object)) = serde_json::from_str::<JsonValue>(data) {
+    if let Ok(JsonValue::Object(object)) = serde_json::from_slice::<JsonValue>(data.as_bytes()) {
         return Ok(object
             .into_iter()
             .filter_map(|(key, value)| value.as_str().map(|value| (key, value.to_string())))
@@ -561,14 +604,9 @@ fn find_value(values: &BTreeMap<String, String>, keys: &[&str]) -> Option<String
 
 async fn map_enterprise_access(
     config: EnterpriseCredential,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
 ) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()
-        .context("Failed to build Azure access-map HTTP client")?;
+    let client = super::build_http_client("Azure access-map", Some(20))?;
     let mut risk_notes = Vec::new();
     let activity_ids = config
         .client_secret_id
@@ -577,19 +615,19 @@ async fn map_enterprise_access(
     let mut last_used_at = if let (Some((key_id, app_id)), Some(observer)) =
         (activity_ids, config.graph_activity_access_token.as_deref())
     {
-        fetch_client_secret_last_used(
+        Box::pin(fetch_client_secret_last_used(
             &client,
             &config.graph_base_url,
             observer,
             app_id,
             key_id,
             activity_before,
-        )
+        ))
         .await
     } else {
         None
     };
-    let tokens = acquire_enterprise_tokens(&client, &config, &mut risk_notes).await?;
+    let tokens = Box::pin(acquire_enterprise_tokens(&client, &config, &mut risk_notes)).await?;
 
     let graph_claims = tokens.graph.as_deref().map(decode_token_claims).unwrap_or_default();
     let management_claims =
@@ -613,14 +651,14 @@ async fn map_enterprise_access(
         } else if config.graph_activity_access_token.is_none()
             && let Some(graph_token) = tokens.graph.as_deref()
         {
-            last_used_at = fetch_client_secret_last_used(
+            last_used_at = Box::pin(fetch_client_secret_last_used(
                 &client,
                 &config.graph_base_url,
                 graph_token,
                 app_id,
                 key_id,
                 activity_before,
-            )
+            ))
             .await;
         }
     }
@@ -629,13 +667,13 @@ async fn map_enterprise_access(
 
     let mut graph = GraphMapping::default();
     if let Some(graph_token) = tokens.graph.as_deref() {
-        graph = map_graph_access(
+        graph = Box::pin(map_graph_access(
             &client,
             &config.graph_base_url,
             graph_token,
             &claims,
             &mut risk_notes,
-        )
+        ))
         .await;
     } else {
         risk_notes.push(
@@ -677,13 +715,13 @@ async fn map_enterprise_access(
 
     let mut arm = ArmMapping::default();
     if let Some(management_token) = tokens.management.as_deref() {
-        arm = map_arm_access(
+        arm = Box::pin(map_arm_access(
             &client,
             &config.management_base_url,
             management_token,
             &rbac_principals,
             &mut risk_notes,
-        )
+        ))
         .await;
     } else {
         risk_notes.push(
@@ -940,7 +978,7 @@ async fn acquire_enterprise_tokens(
         )
         .await
         {
-            Ok(token) => tokens.graph = Some(token.access_token),
+            Ok(token) => tokens.graph = Some(token),
             Err(err) => {
                 warn!("Azure access-map: Microsoft Graph token acquisition failed: {err}");
                 risk_notes.push(format!("Microsoft Graph token acquisition failed: {err}"));
@@ -960,7 +998,7 @@ async fn acquire_enterprise_tokens(
         )
         .await
         {
-            Ok(token) => tokens.management = Some(token.access_token),
+            Ok(token) => tokens.management = Some(token),
             Err(err) => {
                 warn!("Azure access-map: Resource Manager token acquisition failed: {err}");
                 risk_notes.push(format!("Azure Resource Manager token acquisition failed: {err}"));
@@ -980,7 +1018,7 @@ async fn fetch_client_secret_last_used(
     access_token: &str,
     app_id: Uuid,
     key_id: Uuid,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
 ) -> Option<String> {
     match tokio::time::timeout(
         CREDENTIAL_ACTIVITY_TIMEOUT,
@@ -1013,7 +1051,7 @@ async fn read_client_secret_activity(
     access_token: &str,
     app_id: Uuid,
     key_id: Uuid,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
 ) -> Result<Option<String>> {
     let endpoint = append_url(graph_base_url, CREDENTIAL_ACTIVITY_PATH)
         .context("Invalid Microsoft Graph credential activity endpoint")?;
@@ -1057,8 +1095,8 @@ async fn read_client_secret_activity(
                     && matches!(record["keyType"].as_str(), Some("clientSecret" | "secret"))
             })
             .filter_map(|record| record["signInActivity"]["lastSignInDateTime"].as_str())
-            .filter_map(|date| DateTime::parse_from_rfc3339(date).ok())
-            .filter(|date| date.timestamp() < activity_before.timestamp())
+            .filter_map(crate::util::parse_rfc3339_timestamp)
+            .filter(|date| date.as_second() < activity_before.as_second())
             .max();
         last_used_at = last_used_at.max(page_last_used);
 
@@ -1079,8 +1117,7 @@ async fn read_client_secret_activity(
         );
     }
 
-    Ok(last_used_at
-        .map(|date| date.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::AutoSi, true)))
+    Ok(last_used_at.map(crate::util::format_rfc3339_auto_si))
 }
 
 async fn request_client_token(
@@ -1090,7 +1127,7 @@ async fn request_client_token(
     client_id: &str,
     client_secret: &str,
     scope: &str,
-) -> Result<OAuthTokenResponse> {
+) -> Result<String> {
     let url = append_url(authority_host, &format!("{tenant_id}/oauth2/v2.0/token"))?;
     let response = client
         .post(url)
@@ -1103,7 +1140,10 @@ async fn request_client_token(
         .send()
         .await
         .context("Azure OAuth2 token request failed")?;
-    parse_json_response(response, "Azure OAuth2 token request").await
+    let bytes = read_ok_response_bytes(response, "Azure OAuth2 token request").await?;
+    let val = super::parse_json_value(&bytes, "Azure OAuth2 token request returned invalid JSON")?;
+    val_string(&val, "access_token")
+        .ok_or_else(|| anyhow!("Azure OAuth2 token request returned invalid JSON"))
 }
 
 fn default_scope(base_url: &str) -> String {
@@ -1201,8 +1241,17 @@ async fn map_graph_access(
     };
 
     if let Some(path) = principal_path {
-        match graph_get::<GraphPrincipal>(client, graph_base_url, access_token, &path).await {
-            Ok(principal) => {
+        match bearer_get_path_json(
+            client,
+            graph_base_url,
+            access_token,
+            &path,
+            "Microsoft Graph request",
+        )
+        .await
+        {
+            Ok(val) => {
+                let principal = GraphPrincipal::from_value(&val);
                 let display_name = principal
                     .display_name
                     .clone()
@@ -1245,7 +1294,7 @@ async fn map_graph_access(
         );
     }
 
-    match graph_get_collection::<GraphOrganization>(
+    match graph_get_collection_values(
         client,
         graph_base_url,
         access_token,
@@ -1255,7 +1304,7 @@ async fn map_graph_access(
     .await
     {
         Ok(organizations) => {
-            if let Some(organization) = organizations.into_iter().next() {
+            if let Some(organization) = organizations.first().map(GraphOrganization::from_value) {
                 mapping.resources.push(ResourceExposure {
                     resource_type: "entra_tenant".into(),
                     name: organization
@@ -1283,16 +1332,12 @@ async fn map_graph_access(
         Some("v1.0/me/transitiveMemberOf?$select=id,displayName".to_string())
     };
     if let Some(path) = membership_path {
-        match graph_get_collection::<GraphDirectoryObject>(
-            client,
-            graph_base_url,
-            access_token,
-            &path,
-            risk_notes,
-        )
-        .await
+        match graph_get_collection_values(client, graph_base_url, access_token, &path, risk_notes)
+            .await
         {
-            Ok(memberships) => {
+            Ok(values) => {
+                let memberships: Vec<GraphDirectoryObject> =
+                    values.iter().map(GraphDirectoryObject::from_value).collect();
                 for membership in &memberships {
                     let is_role = membership
                         .odata_type
@@ -1358,74 +1403,24 @@ async fn map_graph_access(
     mapping
 }
 
-async fn graph_get<T: for<'de> Deserialize<'de>>(
-    client: &Client,
-    graph_base_url: &str,
-    access_token: &str,
-    path: &str,
-) -> Result<T> {
-    let url = append_url(graph_base_url, path)?;
-    let response = client.get(url).bearer_auth(access_token).send().await?;
-    parse_json_response(response, "Microsoft Graph request").await
-}
-
-async fn graph_get_collection<T: for<'de> Deserialize<'de> + Default>(
+async fn graph_get_collection_values(
     client: &Client,
     graph_base_url: &str,
     access_token: &str,
     path: &str,
     limitations: &mut Vec<String>,
-) -> Result<Vec<T>> {
-    let base = Url::parse(graph_base_url).context("Invalid Microsoft Graph base URL")?;
-    let mut next = Some(append_url(graph_base_url, path)?);
-    let mut values = Vec::new();
-
-    for _ in 0..MAX_GRAPH_PAGES {
-        let Some(url) = next.take() else {
-            break;
-        };
-        ensure_same_origin(&base, &url, "Microsoft Graph pagination")?;
-        let response = match client.get(url).bearer_auth(access_token).send().await {
-            Ok(response) => response,
-            Err(_) if !values.is_empty() => {
-                limitations.push(
-                    "Microsoft Graph enumeration is partial: a later page failed in transport"
-                        .into(),
-                );
-                return Ok(values);
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let page: GraphCollection<T> = match parse_json_response(
-            response,
-            "Microsoft Graph collection request",
-        )
-        .await
-        {
-            Ok(page) => page,
-            Err(_) if !values.is_empty() => {
-                limitations.push("Microsoft Graph enumeration is partial: a later page failed or returned invalid JSON".into());
-                return Ok(values);
-            }
-            Err(err) => return Err(err),
-        };
-        values.extend(page.value);
-        next = match page.next_link {
-            Some(value) => Some(
-                Url::parse(&value)
-                    .or_else(|_| append_url(graph_base_url, &value))
-                    .context("Microsoft Graph returned an invalid pagination URL")?,
-            ),
-            None => None,
-        };
-    }
-
-    if next.is_some() {
-        limitations.push(format!(
-            "Microsoft Graph enumeration was capped at {MAX_GRAPH_PAGES} pages for {path}"
-        ));
-    }
-    Ok(values)
+) -> Result<Vec<JsonValue>> {
+    fetch_paginated_values(
+        client,
+        graph_base_url,
+        access_token,
+        path,
+        MAX_GRAPH_PAGES,
+        "Microsoft Graph",
+        "@odata.nextLink",
+        limitations,
+    )
+    .await
 }
 
 #[derive(Default)]
@@ -1445,7 +1440,7 @@ async fn map_arm_access(
     risk_notes: &mut Vec<String>,
 ) -> ArmMapping {
     let mut mapping = ArmMapping::default();
-    let subscriptions = match arm_get_collection::<ArmSubscription>(
+    let subscriptions: Vec<ArmSubscription> = match arm_get_collection_values(
         client,
         management_base_url,
         access_token,
@@ -1454,7 +1449,7 @@ async fn map_arm_access(
     )
     .await
     {
-        Ok(subscriptions) => subscriptions,
+        Ok(values) => values.iter().map(ArmSubscription::from_value).collect(),
         Err(err) => {
             warn!("Azure access-map: subscription enumeration failed: {err}");
             risk_notes.push(format!("Azure subscription enumeration failed: {err}"));
@@ -1503,7 +1498,7 @@ async fn map_arm_access(
             "subscriptions/{}/resourcegroups?api-version=2021-04-01",
             subscription.subscription_id
         );
-        match arm_get_collection::<ArmResourceGroup>(
+        match arm_get_collection_values(
             client,
             management_base_url,
             access_token,
@@ -1512,8 +1507,8 @@ async fn map_arm_access(
         )
         .await
         {
-            Ok(resource_groups) => {
-                for group in resource_groups {
+            Ok(values) => {
+                for group in values.iter().map(ArmResourceGroup::from_value) {
                     mapping.resources.push(ResourceExposure {
                         resource_type: "azure_resource_group".into(),
                         name: if group.name.is_empty() { group.id } else { group.name },
@@ -1547,7 +1542,7 @@ async fn map_arm_access(
                  api-version=2022-04-01&$filter=principalId%20eq%20{}",
                 subscription.subscription_id, rbac_principal.id
             );
-            let assignments = match arm_get_collection::<ArmRoleAssignment>(
+            let assignments: Vec<ArmRoleAssignment> = match arm_get_collection_values(
                 client,
                 management_base_url,
                 access_token,
@@ -1556,7 +1551,7 @@ async fn map_arm_access(
             )
             .await
             {
-                Ok(assignments) => assignments,
+                Ok(values) => values.iter().map(ArmRoleAssignment::from_value).collect(),
                 Err(err) => {
                     warn!(
                         "Azure access-map: RBAC enumeration failed for {} via {}: {err}",
@@ -1577,16 +1572,20 @@ async fn map_arm_access(
                     && !role_definitions.contains_key(&role_definition_id)
                     && role_definitions.len() < MAX_ROLE_DEFINITIONS
                 {
-                    match arm_get::<ArmRoleDefinition>(
+                    match bearer_get_path_json(
                         client,
                         management_base_url,
                         access_token,
                         &format!("{role_definition_id}?api-version=2022-04-01"),
+                        "Azure Resource Manager request",
                     )
                     .await
                     {
-                        Ok(definition) => {
-                            role_definitions.insert(role_definition_id.clone(), definition);
+                        Ok(val) => {
+                            role_definitions.insert(
+                                role_definition_id.clone(),
+                                ArmRoleDefinition::from_value(&val),
+                            );
                         }
                         Err(err) => {
                             warn!("Azure access-map: role-definition lookup failed: {err}");
@@ -1710,82 +1709,153 @@ async fn map_arm_access(
     mapping
 }
 
-async fn arm_get<T: for<'de> Deserialize<'de>>(
-    client: &Client,
-    management_base_url: &str,
-    access_token: &str,
-    path: &str,
-) -> Result<T> {
-    let url = append_url(management_base_url, path)?;
-    let response = client.get(url).bearer_auth(access_token).send().await?;
-    parse_json_response(response, "Azure Resource Manager request").await
-}
-
-async fn arm_get_collection<T: for<'de> Deserialize<'de> + Default>(
+async fn arm_get_collection_values(
     client: &Client,
     management_base_url: &str,
     access_token: &str,
     path: &str,
     limitations: &mut Vec<String>,
-) -> Result<Vec<T>> {
-    let base = Url::parse(management_base_url).context("Invalid Azure management base URL")?;
-    let mut next = Some(append_url(management_base_url, path)?);
-    let mut values = Vec::new();
+) -> Result<Vec<JsonValue>> {
+    fetch_paginated_values(
+        client,
+        management_base_url,
+        access_token,
+        path,
+        MAX_ARM_PAGES,
+        "Azure Resource Manager",
+        "nextLink",
+        limitations,
+    )
+    .await
+}
 
-    for _ in 0..MAX_ARM_PAGES {
+#[inline(never)]
+async fn bearer_get_path_json(
+    client: &Client,
+    base_url: &str,
+    access_token: &str,
+    path: &str,
+    operation: &str,
+) -> Result<JsonValue> {
+    let url = append_url(base_url, path)?;
+    let response = client.get(url).bearer_auth(access_token).send().await?;
+    let bytes = read_ok_response_bytes(response, operation).await?;
+    super::parse_json_value(&bytes, &format!("{operation} returned invalid JSON"))
+}
+
+enum PageFetchOutcome {
+    Bytes(bytes::Bytes),
+    TransportErr(reqwest::Error),
+    ResponseErr(anyhow::Error),
+}
+
+#[inline(never)]
+async fn fetch_collection_page(
+    client: &Client,
+    base: &Url,
+    url: Url,
+    access_token: &str,
+    service: &str,
+) -> Result<PageFetchOutcome> {
+    let pagination_label = format!("{service} pagination");
+    ensure_same_origin(base, &url, &pagination_label)?;
+    let response = match client.get(url).bearer_auth(access_token).send().await {
+        Ok(response) => response,
+        Err(err) => return Ok(PageFetchOutcome::TransportErr(err)),
+    };
+    let op_label = format!("{service} collection request");
+    match read_ok_response_bytes(response, &op_label).await {
+        Ok(bytes) => Ok(PageFetchOutcome::Bytes(bytes)),
+        Err(err) => Ok(PageFetchOutcome::ResponseErr(err)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+async fn fetch_paginated_values(
+    client: &Client,
+    base_url: &str,
+    access_token: &str,
+    path: &str,
+    max_pages: usize,
+    service: &str,
+    next_link_key: &str,
+    limitations: &mut Vec<String>,
+) -> Result<Vec<JsonValue>> {
+    let base = Url::parse(base_url).with_context(|| format!("Invalid {service} base URL"))?;
+    let mut next = Some(append_url(base_url, path)?);
+    let mut values = Vec::new();
+    let parse_err = format!("{service} collection request returned invalid JSON");
+
+    for _ in 0..max_pages {
         let Some(url) = next.take() else {
             break;
         };
-        ensure_same_origin(&base, &url, "Azure Resource Manager pagination")?;
-        let response = match client.get(url).bearer_auth(access_token).send().await {
-            Ok(response) => response,
-            Err(_) if !values.is_empty() => {
-                limitations.push("Azure Resource Manager enumeration is partial: a later page failed in transport".into());
+        let bytes = match fetch_collection_page(client, &base, url, access_token, service).await? {
+            PageFetchOutcome::Bytes(bytes) => bytes,
+            PageFetchOutcome::TransportErr(_) if !values.is_empty() => {
+                limitations.push(format!(
+                    "{service} enumeration is partial: a later page failed in transport"
+                ));
                 return Ok(values);
             }
-            Err(err) => return Err(err.into()),
+            PageFetchOutcome::TransportErr(err) => return Err(err.into()),
+            PageFetchOutcome::ResponseErr(_) if !values.is_empty() => {
+                limitations.push(format!(
+                    "{service} enumeration is partial: a later page failed or returned invalid JSON"
+                ));
+                return Ok(values);
+            }
+            PageFetchOutcome::ResponseErr(err) => return Err(err),
         };
-        let page: ArmCollection<T> = match parse_json_response(
-            response,
-            "Azure Resource Manager collection request",
-        )
-        .await
-        {
-            Ok(page) => page,
+        let parsed = super::parse_json_value(&bytes, &parse_err).and_then(|mut val| {
+            let obj = val.as_object_mut().ok_or_else(|| anyhow!("{parse_err}"))?;
+            let next_link = obj.get(next_link_key).and_then(JsonValue::as_str).map(str::to_string);
+            let page_values = match obj.remove("value") {
+                None | Some(JsonValue::Null) => Vec::new(),
+                Some(JsonValue::Array(arr)) => arr,
+                _ => return Err(anyhow!("{parse_err}")),
+            };
+            Ok((page_values, next_link))
+        });
+        let (page_values, next_link) = match parsed {
+            Ok(parsed) => parsed,
             Err(_) if !values.is_empty() => {
-                limitations.push("Azure Resource Manager enumeration is partial: a later page failed or returned invalid JSON".into());
+                limitations.push(format!(
+                    "{service} enumeration is partial: a later page failed or returned invalid JSON"
+                ));
                 return Ok(values);
             }
             Err(err) => return Err(err),
         };
-        values.extend(page.value);
-        next = match page.next_link {
+        values.extend(page_values);
+        next = match next_link {
             Some(value) => Some(
                 Url::parse(&value)
-                    .or_else(|_| append_url(management_base_url, &value))
-                    .context("Azure Resource Manager returned an invalid pagination URL")?,
+                    .or_else(|_| append_url(base_url, &value))
+                    .with_context(|| format!("{service} returned an invalid pagination URL"))?,
             ),
             None => None,
         };
     }
 
     if next.is_some() {
-        limitations.push(format!(
-            "Azure Resource Manager enumeration was capped at {MAX_ARM_PAGES} pages for {path}"
-        ));
+        limitations
+            .push(format!("{service} enumeration was capped at {max_pages} pages for {path}"));
     }
     Ok(values)
 }
 
-async fn parse_json_response<T: for<'de> Deserialize<'de>>(
+#[inline(never)]
+async fn read_ok_response_bytes(
     response: reqwest::Response,
     operation: &str,
-) -> Result<T> {
+) -> Result<bytes::Bytes> {
     let status = response.status();
     if !status.is_success() {
         bail!("{operation} failed with HTTP {status}");
     }
-    response.json::<T>().await.with_context(|| format!("{operation} returned invalid JSON"))
+    response.bytes().await.with_context(|| format!("{operation} returned invalid JSON"))
 }
 
 fn append_url(base_url: &str, path: &str) -> Result<Url> {
@@ -1969,18 +2039,8 @@ fn derive_enterprise_severity(
     }
 }
 
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
-}
-
 fn format_timestamp(timestamp: i64) -> Option<String> {
-    DateTime::<Utc>::from_timestamp(timestamp, 0).map(|value| value.to_rfc3339())
+    Timestamp::from_second(timestamp).ok().map(crate::util::format_rfc3339_secs)
 }
 
 fn push_storage_resources(
@@ -2012,17 +2072,22 @@ fn push_storage_resources(
     }
 }
 
+const MAX_STORAGE_LIST_PAGES: usize = 100;
+const MAX_STORAGE_LIST_ITEMS: usize = 10_000;
+
 async fn list_service_items(
     storage_account: &str,
     storage_key: &str,
     service: StorageService,
 ) -> Result<Vec<String>> {
     let mut items = std::collections::BTreeSet::new();
+    let mut seen_markers = std::collections::HashSet::new();
     let mut marker: Option<String> = None;
-    let client = Client::builder().build()?;
+    let client = super::build_http_client("Azure storage", Some(20))?;
 
-    loop {
-        let now_rfc = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    for _page in 0..MAX_STORAGE_LIST_PAGES {
+        let now_rfc = jiff::fmt::rfc2822::DateTimePrinter::new()
+            .timestamp_to_rfc9110_string(&Timestamp::now())?;
         let mut url = reqwest::Url::parse(&format!(
             "https://{account}.{suffix}/",
             account = storage_account,
@@ -2067,7 +2132,13 @@ async fn list_service_items(
 
         let resp = client.get(url).headers(headers).send().await?;
         let status = resp.status();
-        let body_txt = resp.text().await?;
+        let body_bytes = super::read_bounded_response_bytes(
+            resp,
+            super::MAX_ACCESS_MAP_RESPONSE_BYTES,
+            "Azure Storage list response",
+        )
+        .await?;
+        let body_txt = String::from_utf8_lossy(&body_bytes);
 
         if !status.is_success() {
             return Err(anyhow!(
@@ -2089,7 +2160,7 @@ async fn list_service_items(
                 Ok(Event::Start(e)) if e.name().as_ref().eq_ignore_ascii_case("name") => {
                     let text = reader.read_text(e.name())?;
                     let name = text.into_inner().into_owned();
-                    if !name.is_empty() {
+                    if !name.is_empty() && items.len() < MAX_STORAGE_LIST_ITEMS {
                         items.insert(name);
                     }
                 }
@@ -2106,10 +2177,16 @@ async fn list_service_items(
             buf.clear();
         }
 
-        if next_marker.is_none() {
+        if items.len() >= MAX_STORAGE_LIST_ITEMS {
             break;
         }
-        marker = next_marker;
+        let Some(next) = next_marker else {
+            break;
+        };
+        if !seen_markers.insert(next.clone()) {
+            break;
+        }
+        marker = Some(next);
     }
 
     Ok(items.into_iter().collect())
@@ -2133,17 +2210,19 @@ mod tests {
 
     #[test]
     fn rbac_exclusions_remove_explicit_actions_without_dropping_other_grants() {
-        let definition: ArmRoleDefinition = serde_json::from_value(json!({
+        let definition = ArmRoleDefinition::from_value(&json!({
             "permissions": [],
             "properties": { "permissions": [
                 { "actions": ["Microsoft.Authorization/roleAssignments/write", "Microsoft.Resources/subscriptions/read"], "notActions": ["Microsoft.Authorization/*"] },
                 { "actions": ["Microsoft.Authorization/roleAssignments/write"] }
             ] }
-        })).unwrap();
+        }));
         let actions = role_definition_permissions(&definition);
         assert!(actions.contains(&"Microsoft.Resources/subscriptions/read".into()));
         assert!(actions.contains(&"Microsoft.Authorization/roleAssignments/write".into()));
-        let blocked: ArmRoleDefinition = serde_json::from_value(json!({ "properties": { "permissions": [{ "actions": ["Microsoft.Authorization/roleAssignments/write"], "notActions": ["Microsoft.Authorization/*"] }] } })).unwrap();
+        let blocked = ArmRoleDefinition::from_value(
+            &json!({ "properties": { "permissions": [{ "actions": ["Microsoft.Authorization/roleAssignments/write"], "notActions": ["Microsoft.Authorization/*"] }] } }),
+        );
         assert!(role_definition_permissions(&blocked).is_empty());
     }
 
@@ -2184,12 +2263,11 @@ mod tests {
             ("Reader", "*/read", None, "unknown", "medium"),
             ("Owner", "*", None, "critical", "critical"),
         ] {
-            let definition: ArmRoleDefinition = serde_json::from_value(json!({
+            let definition = ArmRoleDefinition::from_value(&json!({
                 "properties": { "roleName": name, "permissions": [{
                     "actions": [action], "dataActions": data_action.into_iter().map(|(action, _)| action).collect::<Vec<_>>()
                 }] }
-            }))
-            .unwrap();
+            }));
             // Exercise the actual provider projection, not hand-written,
             // unprefixed strings that these Azure roles never emit.
             let actions = role_definition_permissions(&definition);
@@ -2251,7 +2329,7 @@ mod tests {
             .mount(&server)
             .await;
         let mut limitations = Vec::new();
-        let values = graph_get_collection::<GraphOrganization>(
+        let values = graph_get_collection_values(
             &Client::new(),
             &format!("{}/graph", server.uri()),
             "token",
@@ -2272,7 +2350,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [{ "id": "tenant" }], "@odata.nextLink": format!("{}/graph/v1.0/organization", server.uri()) })))
             .expect(MAX_GRAPH_PAGES as u64).mount(&server).await;
         let mut limitations = Vec::new();
-        let values = graph_get_collection::<GraphOrganization>(
+        let values = graph_get_collection_values(
             &Client::new(),
             &format!("{}/graph", server.uri()),
             "token",
@@ -2332,11 +2410,11 @@ mod tests {
         let app_id = Uuid::from_u128(1);
         let key_id = Uuid::from_u128(2);
         let route = format!("/{CREDENTIAL_ACTIVITY_PATH}");
-        let cutoff = DateTime::parse_from_rfc3339("2026-01-02T08:00:00.500Z").unwrap().to_utc();
+        let cutoff = "2026-01-02T08:00:00.500Z".parse::<Timestamp>().unwrap();
         let record = |date: &str| {
             json!({
-                "appId": app_id,
-                "keyId": key_id,
+                "appId": app_id.to_string(),
+                "keyId": key_id.to_string(),
                 "keyType": "clientSecret",
                 "signInActivity": { "lastSignInDateTime": date },
             })
@@ -2428,7 +2506,7 @@ mod tests {
         .unwrap() else {
             panic!("expected enterprise credential");
         };
-        let result = map_enterprise_access(config, Utc::now()).await.unwrap();
+        let result = map_enterprise_access(config, Timestamp::now()).await.unwrap();
         assert_eq!(result.identity.account_id.as_deref(), Some(client_id));
         assert_eq!(
             result.token_details.unwrap().last_used_at.as_deref(),
@@ -2674,8 +2752,9 @@ mod tests {
             "graph_base_url": graph_base_url,
             "management_base_url": management_base_url
         });
-        let result =
-            map_access_from_json_before(&credential.to_string(), None, Utc::now()).await.unwrap();
+        let result = map_access_from_json_before(&credential.to_string(), None, Timestamp::now())
+            .await
+            .unwrap();
 
         assert_eq!(result.identity.id, "Kingfisher Enterprise App");
         assert_eq!(result.identity.tenant.as_deref(), Some(tenant_id));

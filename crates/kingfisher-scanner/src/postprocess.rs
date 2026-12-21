@@ -21,57 +21,21 @@ pub struct SpecificityOutcome {
     pub suppress_reporting: Vec<bool>,
 }
 
+const MAX_SPECIFICITY_EDGES: usize = 200_000;
+const MAX_SPECIFICITY_CHECKS: usize = 2_000_000;
+
 pub fn specificity_keep<'a>(
     entries: impl IntoIterator<Item = (&'a Rule, usize, &'a [u8])>,
     mut component_attached: impl FnMut(usize, usize, &kingfisher_rules::DependsOnRule) -> bool,
     control: &ScanControl,
 ) -> Result<SpecificityOutcome, ScanAborted> {
     let entries: Vec<_> = entries.into_iter().collect();
-    let mut keep = vec![true; entries.len()];
-    let mut suppress_reporting = vec![false; entries.len()];
+    let keep = vec![true; entries.len()];
+    let suppress_reporting = vec![false; entries.len()];
     if entries.iter().all(|(rule, _, _)| rule.syntax().specificity == 0) {
         return Ok(SpecificityOutcome { keep, suppress_reporting });
     }
-    // `skipReport` helpers have no standalone precedence. They participate only as
-    // components attached to an accepted visible primary, including dependency chains.
-    let mut by_rule: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
-    for (index, (rule, _, _)) in entries.iter().enumerate() {
-        by_rule.entry(rule.id()).or_default().push(index);
-    }
-    let mut components = vec![Vec::new(); entries.len()];
-    for (primary, (rule, _, _)) in entries.iter().enumerate() {
-        control.check()?;
-        for dependency in rule.syntax().depends_on_rule.iter().flatten() {
-            for &component in by_rule.get(dependency.rule_id.as_str()).into_iter().flatten() {
-                control.check()?;
-                if component_attached(primary, component, dependency) {
-                    components[primary].push(component);
-                }
-            }
-        }
-    }
-    // Retain every visible ancestor, not just the immediate parent: shared
-    // helpers can have several owners, and dependencies can themselves chain.
-    let mut owners = vec![Vec::new(); entries.len()];
-    let mut visited = vec![usize::MAX; entries.len()];
-    let mut primaries = VecDeque::new();
-    for (owner, (rule, _, _)) in entries.iter().enumerate() {
-        if !rule.visible() || components[owner].is_empty() {
-            continue;
-        }
-        visited[owner] = owner;
-        primaries.push_back(owner);
-        while let Some(primary) = primaries.pop_front() {
-            control.check()?;
-            for &component in &components[primary] {
-                if visited[component] != owner {
-                    visited[component] = owner;
-                    owners[component].push(owner);
-                    primaries.push_back(component);
-                }
-            }
-        }
-    }
+
     let mut lines: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     for (index, (_, line, _)) in entries.iter().enumerate() {
         control.check()?;
@@ -80,12 +44,15 @@ pub fn specificity_keep<'a>(
     for indexes in lines.values_mut() {
         indexes.sort_by_key(|&index| std::cmp::Reverse(entries[index].0.syntax().specificity));
     }
-    // Express every suppression in terms of a surviving visible finding. A
-    // helper contributes its owners, never itself, and cannot suppress any of
-    // its visible ancestors. Deduplicate owners shared by several helpers.
-    let mut dependents = vec![Vec::new(); entries.len()];
-    let mut remaining = vec![0usize; entries.len()];
-    let mut causes = rustc_hash::FxHashSet::default();
+
+    // First find same-line candidate suppression pairs under a strict work cap.
+    // Most inputs produce no same-line specificity pairs and can return
+    // immediately without expanding dependency graphs.
+    let mut direct_suppressors: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
+    let mut active_suppressors = rustc_hash::FxHashSet::default();
+    let mut relevant_seed_rules = rustc_hash::FxHashSet::default();
+    let mut checks = 0usize;
+    let mut edges = 0usize;
     for indexes in lines.values() {
         for (position, &index) in indexes.iter().enumerate() {
             control.check()?;
@@ -93,29 +60,154 @@ pub fn specificity_keep<'a>(
             if secret.is_empty() || !rule.visible() {
                 continue;
             }
-            causes.clear();
             for &higher in &indexes[..position] {
                 control.check()?;
                 let (other, _, value) = entries[higher];
                 if other.syntax().specificity <= rule.syntax().specificity {
                     break;
                 }
+                checks = checks.saturating_add(1);
+                if checks > MAX_SPECIFICITY_CHECKS {
+                    return Ok(SpecificityOutcome { keep, suppress_reporting });
+                }
                 if other.id() == rule.id() || value.find(secret).is_none() {
                     continue;
                 }
-                if other.visible() {
-                    causes.insert(higher);
+                edges = edges.saturating_add(1);
+                if edges > MAX_SPECIFICITY_EDGES {
+                    return Ok(SpecificityOutcome { keep, suppress_reporting });
                 }
-                if !owners[higher].contains(&index) {
-                    causes.extend(owners[higher].iter().copied());
-                }
-            }
-            remaining[index] = causes.len();
-            for &cause in &causes {
-                dependents[cause].push(index);
+                direct_suppressors[index].push(higher);
+                active_suppressors.insert(higher);
+                relevant_seed_rules.insert(other.id());
+                relevant_seed_rules.insert(rule.id());
             }
         }
     }
+    if active_suppressors.is_empty() {
+        return Ok(SpecificityOutcome { keep, suppress_reporting });
+    }
+
+    // Determine which rules can reach either an active suppressor or a
+    // threatened finding via `depends_on_rule` so unrelated dependencies are
+    // never expanded.
+    let mut parent_rules: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    let mut seen_rule_ids = rustc_hash::FxHashSet::default();
+    for (rule, _, _) in &entries {
+        if seen_rule_ids.insert(rule.id()) {
+            for dependency in rule.syntax().depends_on_rule.iter().flatten() {
+                parent_rules.entry(dependency.rule_id.as_str()).or_default().push(rule.id());
+            }
+        }
+    }
+    let mut relevant_rules = relevant_seed_rules.clone();
+    let mut rule_queue: VecDeque<&str> = relevant_seed_rules.into_iter().collect();
+    let mut needs_dependency_graph = false;
+    while let Some(rule_id) = rule_queue.pop_front() {
+        if let Some(parents) = parent_rules.get(rule_id) {
+            needs_dependency_graph = true;
+            for &parent in parents {
+                if relevant_rules.insert(parent) {
+                    rule_queue.push_back(parent);
+                }
+            }
+        }
+    }
+
+    // `skipReport` helpers have no standalone precedence. They participate only as
+    // components attached to an accepted visible primary, including dependency chains.
+    let mut owners = vec![Vec::new(); entries.len()];
+    let mut primaries = VecDeque::new();
+    if needs_dependency_graph {
+        let mut by_rule: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+        for (index, (rule, _, _)) in entries.iter().enumerate() {
+            if relevant_rules.contains(rule.id()) {
+                by_rule.entry(rule.id()).or_default().push(index);
+            }
+        }
+        let mut components = vec![Vec::new(); entries.len()];
+        for (primary, (rule, _, _)) in entries.iter().enumerate() {
+            control.check()?;
+            if !relevant_rules.contains(rule.id()) {
+                continue;
+            }
+            for dependency in rule.syntax().depends_on_rule.iter().flatten() {
+                if !relevant_rules.contains(dependency.rule_id.as_str()) {
+                    continue;
+                }
+                for &component in by_rule.get(dependency.rule_id.as_str()).into_iter().flatten() {
+                    control.check()?;
+                    checks = checks.saturating_add(1);
+                    if checks > MAX_SPECIFICITY_CHECKS {
+                        return Ok(SpecificityOutcome { keep, suppress_reporting });
+                    }
+                    if component_attached(primary, component, dependency) {
+                        edges = edges.saturating_add(1);
+                        if edges > MAX_SPECIFICITY_EDGES {
+                            return Ok(SpecificityOutcome { keep, suppress_reporting });
+                        }
+                        components[primary].push(component);
+                    }
+                }
+            }
+        }
+        // Retain every visible ancestor, not just the immediate parent: shared
+        // helpers can have several owners, and dependencies can themselves chain.
+        let mut visited = vec![usize::MAX; entries.len()];
+        for (owner, (rule, _, _)) in entries.iter().enumerate() {
+            if !rule.visible() || components[owner].is_empty() {
+                continue;
+            }
+            visited[owner] = owner;
+            primaries.push_back(owner);
+            while let Some(primary) = primaries.pop_front() {
+                control.check()?;
+                for &component in &components[primary] {
+                    if visited[component] != owner {
+                        visited[component] = owner;
+                        edges = edges.saturating_add(1);
+                        if edges > MAX_SPECIFICITY_EDGES {
+                            return Ok(SpecificityOutcome { keep, suppress_reporting });
+                        }
+                        owners[component].push(owner);
+                        primaries.push_back(component);
+                    }
+                }
+            }
+        }
+    }
+
+    // Express every suppression in terms of a surviving visible finding. A
+    // helper contributes its owners, never itself, and cannot suppress any of
+    // its visible ancestors. Deduplicate owners shared by several helpers.
+    let mut dependents = vec![Vec::new(); entries.len()];
+    let mut remaining = vec![0usize; entries.len()];
+    let mut causes = rustc_hash::FxHashSet::default();
+    for (index, suppressors) in direct_suppressors.iter().enumerate() {
+        if suppressors.is_empty() {
+            continue;
+        }
+        control.check()?;
+        causes.clear();
+        for &higher in suppressors {
+            let (other, _, _) = entries[higher];
+            if other.visible() {
+                causes.insert(higher);
+            }
+            if !owners[higher].contains(&index) {
+                causes.extend(owners[higher].iter().copied());
+            }
+        }
+        remaining[index] = causes.len();
+        for &cause in &causes {
+            edges = edges.saturating_add(1);
+            if edges > MAX_SPECIFICITY_EDGES {
+                return Ok(SpecificityOutcome { keep, suppress_reporting });
+            }
+            dependents[cause].push(index);
+        }
+    }
+
     // Resolve owners before their dependents, regardless of helper rank or
     // source-line order. A dead owner cannot suppress through a helper; an
     // owner restored by that fact can still supply its own helpers.
@@ -146,6 +238,8 @@ pub fn specificity_keep<'a>(
             }
         }
     }
+    let mut keep = keep;
+    let mut suppress_reporting = suppress_reporting;
     for (index, report) in reported.into_iter().enumerate() {
         // Cyclic helper precedence has no safe winner: preserve visible evidence
         // rather than lose credentials or choose based on traversal order.
@@ -814,4 +908,58 @@ pub fn credential_uri_keep<'a>(
             })?;
     }
     Ok(keep)
+}
+
+#[cfg(test)]
+mod specificity_budget_tests {
+    use super::*;
+    use kingfisher_rules::{Confidence, DependsOnRule, RuleSyntax};
+
+    #[test]
+    fn specificity_keep_bounds_quadratic_dependency_graphs() {
+        let mut primary_syntax = RuleSyntax::new("acme.primary", "Primary", r"(prim_[a-z0-9]+)");
+        primary_syntax.specificity = 2;
+        primary_syntax.confidence = Confidence::Medium;
+        primary_syntax.depends_on_rule = vec![Some(DependsOnRule {
+            rule_id: "acme.helper".to_string(),
+            variable: "HELPER".to_string(),
+            optional: false,
+            within: Some("0".to_string()),
+            verify_candidates: false,
+        })];
+        let mut helper_syntax = RuleSyntax::new("acme.helper", "Helper", r"(help_[a-z0-9]+)");
+        helper_syntax.specificity = 2;
+        helper_syntax.visible = false;
+        let mut low_syntax = RuleSyntax::new("acme.low", "Low", r"(help_[a-z0-9]+)");
+        low_syntax.specificity = 0;
+
+        let primary = Rule::new(primary_syntax);
+        let helper = Rule::new(helper_syntax);
+        let low = Rule::new(low_syntax);
+
+        // 1,000 primaries x 1,000 helpers = 1,000,000 pairs (> MAX_SPECIFICITY_EDGES).
+        let mut entries: Vec<(&Rule, usize, &[u8])> = Vec::with_capacity(2_001);
+        for i in 0..1_000 {
+            entries.push((&primary, i, b"prim_token"));
+        }
+        for i in 0..1_000 {
+            entries.push((&helper, 1_000 + i, b"help_secret_1234"));
+        }
+        entries.push((&low, 1_000, b"help_secret"));
+
+        let mut predicate_calls = 0usize;
+        let outcome = specificity_keep(
+            entries,
+            |_, _, _| {
+                predicate_calls += 1;
+                true
+            },
+            &ScanControl::default(),
+        )
+        .unwrap();
+
+        assert!(predicate_calls <= MAX_SPECIFICITY_EDGES + 1);
+        // Budget exhaustion fails safe by preserving all findings rather than dropping secrets.
+        assert!(outcome.keep.iter().all(|&k| k));
+    }
 }

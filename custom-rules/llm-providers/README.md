@@ -10,7 +10,8 @@ The bundle covers OpenCode Console and Go, TypeSafe Jev, Meta Model API, Higgsfi
 [issue #588](https://github.com/mongodb/kingfisher/issues/588), along with Fireworks AI, Novita AI,
 Runway, Luma Agents, Browserbase, Exa, and additional AI SaaS, compute, database,
 workflow, and developer infrastructure providers (38 provider rule files, 78 rules: 63 visible
-detectors and 15 hidden helpers; 46 with live validation and 3 with direct revocation).
+detectors and 15 hidden helpers; 46 with live validation, 29 with Betterleaks v2 `analyze`
+programs, and 3 with direct revocation).
 
 See the [coverage audit](COVERAGE.md) for the broader compute, inference, database,
 workflow, developer infrastructure, and enterprise credential inventory and remaining gaps.
@@ -27,8 +28,8 @@ From the repository root, regenerate the bundle after editing provider YAML or
 stay in sync.
 
 The bundled catalog already includes `betterleaks.anthropic-oauth-access-token` and
-`betterleaks.anthropic-oauth-refresh-token`. Inspect all 609 bundled rules without
-`--rules-path`. A scan at the default medium confidence selects 607 of them:
+`betterleaks.anthropic-oauth-refresh-token`. Inspect all 603 bundled rules without
+`--rules-path`. A scan at the default medium confidence selects 601 of them:
 
 ```sh
 kingfisher rules list --no-update-check

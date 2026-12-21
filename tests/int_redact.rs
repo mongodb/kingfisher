@@ -148,6 +148,7 @@ async fn test_redact_hashes_finding_values() -> Result<()> {
             no_binary: true,
             no_extract_archives: false,
             exclude: Vec::new(),
+            exclude_vendor: false,
             modified_after: None,
         },
         confidence: ConfidenceLevel::Low,

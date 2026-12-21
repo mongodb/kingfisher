@@ -1,18 +1,17 @@
 use std::{collections::HashSet, time::Duration};
 
-use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, SecondsFormat, Utc};
+use anyhow::Result;
 use futures::future::join_all;
-use reqwest::{Client, header};
-use serde::Deserialize;
+use jiff::Timestamp;
+use reqwest::Client;
 use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const BUILDKITE_API: &str = "https://api.buildkite.com/v2";
@@ -30,69 +29,48 @@ const MAX_TOKEN_AUDIT_PAGES: usize = 3;
 const MAX_TOKEN_AUDIT_RESPONSE_BYTES: usize = 128 * 1024;
 const TOKEN_AUDIT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Deserialize)]
 struct BuildkiteAccessToken {
-    #[serde(default)]
     uuid: Option<String>,
-    #[serde(default)]
     scopes: Vec<String>,
 }
 
-#[derive(Deserialize)]
 struct BuildkiteUser {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     email: Option<String>,
-    #[serde(default)]
     created_at: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct BuildkiteOrganization {
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     slug: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct BuildkitePipeline {
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     slug: Option<String>,
-    #[serde(default)]
     visibility: Option<String>,
 }
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read Buildkite token from {}", path.display()))?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!("Buildkite access-map requires a validated token from scan results"));
-    };
+    let token = super::read_credential_file(
+        args,
+        "Buildkite token",
+        "Buildkite access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_before(token, Utc::now()).await
+    map_access_from_token_before(token, Timestamp::now()).await
 }
 
 pub(crate) async fn map_access_from_token_before(
     token: &str,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
 ) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Buildkite HTTP client")?;
+    let client = super::build_http_client("Buildkite", None)?;
 
     let token_info = fetch_access_token(&client, token).await?;
 
@@ -142,7 +120,7 @@ pub(crate) async fn map_access_from_token_before(
     let last_used_at =
         find_token_activity(&client, BUILDKITE_GRAPHQL, token, &token_info, &orgs, activity_before)
             .await
-            .map(|timestamp| timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+            .map(crate::util::format_rfc3339_auto_si);
     let provider_metadata = last_used_at.as_ref().map(|_| ProviderMetadata {
         credential_last_used_source: Some("Buildkite organization token activity".into()),
         ..ProviderMetadata::default()
@@ -202,12 +180,7 @@ pub(crate) async fn map_access_from_token_before(
         }
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&token_info.scopes, &orgs);
 
@@ -257,8 +230,8 @@ async fn find_token_activity(
     token: &str,
     token_info: &BuildkiteAccessToken,
     orgs: &[BuildkiteOrganization],
-    activity_before: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+    activity_before: Timestamp,
+) -> Option<Timestamp> {
     let token_id = uuid::Uuid::parse_str(token_info.uuid.as_deref()?).ok()?;
     if !token_info.scopes.iter().any(|scope| scope.eq_ignore_ascii_case("graphql")) {
         return None;
@@ -276,7 +249,7 @@ async fn find_token_activity(
     join_all(requests).await.into_iter().flatten().max().filter(|timestamp| {
         // This API only gives the current last-use time. When our own requests may have replaced
         // it, the pre-scan value is unavailable.
-        timestamp.timestamp() < activity_before.timestamp()
+        timestamp.as_second() < activity_before.as_second()
     })
 }
 
@@ -286,7 +259,7 @@ async fn query_org_token_activity(
     token: &str,
     slug: &str,
     token_id: uuid::Uuid,
-) -> Option<DateTime<Utc>> {
+) -> Option<Timestamp> {
     let mut after: Option<String> = None;
     let mut seen = HashSet::new();
     for _ in 0..MAX_TOKEN_AUDIT_PAGES {
@@ -313,9 +286,7 @@ async fn query_org_token_activity(
             if node["uuid"].as_str().and_then(|value| uuid::Uuid::parse_str(value).ok())
                 == Some(token_id)
             {
-                return DateTime::parse_from_rfc3339(node["lastAccessedAt"].as_str()?)
-                    .ok()
-                    .map(|timestamp| timestamp.with_timezone(&Utc));
+                return crate::util::parse_rfc3339_timestamp(node["lastAccessedAt"].as_str()?);
             }
         }
         let page_info = &connection["pageInfo"];
@@ -332,59 +303,66 @@ async fn query_org_token_activity(
 }
 
 async fn fetch_access_token(client: &Client, token: &str) -> Result<BuildkiteAccessToken> {
-    let resp = client
-        .get(format!("{BUILDKITE_API}/access-token"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Buildkite access-map: failed to fetch access-token info")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Buildkite access-map: access-token lookup failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("Buildkite access-map: invalid access-token JSON")
+    let v = super::bearer_get_json(
+        client,
+        &format!("{BUILDKITE_API}/access-token"),
+        token,
+        "Buildkite access-map: failed to fetch access-token info",
+        "Buildkite access-map: access-token lookup failed with",
+        "Buildkite access-map: invalid access-token JSON",
+    )
+    .await?;
+    Ok(BuildkiteAccessToken {
+        uuid: super::json_string(&v, "uuid"),
+        scopes: super::json_string_vec(&v, "scopes"),
+    })
 }
 
 async fn fetch_user(client: &Client, token: &str) -> Result<BuildkiteUser> {
-    let resp = client
-        .get(format!("{BUILDKITE_API}/user"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Buildkite access-map: failed to fetch user info")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Buildkite access-map: user lookup failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("Buildkite access-map: invalid user JSON")
+    let v = super::bearer_get_json(
+        client,
+        &format!("{BUILDKITE_API}/user"),
+        token,
+        "Buildkite access-map: failed to fetch user info",
+        "Buildkite access-map: user lookup failed with",
+        "Buildkite access-map: invalid user JSON",
+    )
+    .await?;
+    Ok(BuildkiteUser {
+        id: super::json_string(&v, "id"),
+        name: super::json_string(&v, "name"),
+        email: super::json_string(&v, "email"),
+        created_at: super::json_string(&v, "created_at"),
+    })
 }
 
 async fn list_organizations(client: &Client, token: &str) -> Result<Vec<BuildkiteOrganization>> {
-    let resp = client
-        .get(format!("{BUILDKITE_API}/organizations"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Buildkite access-map: failed to list organizations")?;
-
-    if !resp.status().is_success() {
-        warn!("Buildkite access-map: organization enumeration failed with HTTP {}", resp.status());
+    let Some(v) = super::bearer_get_optional_json(
+        client,
+        &format!("{BUILDKITE_API}/organizations"),
+        token,
+        "Buildkite access-map: failed to list organizations",
+        "Buildkite access-map: organization enumeration failed with",
+        "Buildkite access-map: invalid organizations JSON",
+    )
+    .await?
+    else {
         return Ok(Vec::new());
-    }
-
-    resp.json().await.context("Buildkite access-map: invalid organizations JSON")
+    };
+    Ok(v.as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|o| BuildkiteOrganization {
+                    name: super::json_string(o, "name"),
+                    slug: super::json_string(o, "slug"),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
 }
+
+const MAX_PIPELINE_PAGES: usize = 100;
+const MAX_PIPELINES: usize = 10_000;
 
 async fn list_pipelines(
     client: &Client,
@@ -392,33 +370,38 @@ async fn list_pipelines(
     org_slug: &str,
 ) -> Result<Vec<BuildkitePipeline>> {
     let mut pipelines = Vec::new();
-    let mut page = 1;
 
-    loop {
-        let resp = client
-            .get(format!(
-                "{BUILDKITE_API}/organizations/{org_slug}/pipelines?per_page=100&page={page}"
-            ))
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::ACCEPT, "application/json")
-            .send()
-            .await
-            .context("Buildkite access-map: failed to list pipelines")?;
+    for page in 1..=MAX_PIPELINE_PAGES {
+        let Some(v) = super::bearer_get_optional_json(
+            client,
+            &format!("{BUILDKITE_API}/organizations/{org_slug}/pipelines?per_page=100&page={page}"),
+            token,
+            "Buildkite access-map: failed to list pipelines",
+            "Buildkite access-map: pipeline enumeration failed with",
+            "Buildkite access-map: invalid pipelines JSON",
+        )
+        .await?
+        else {
+            break;
+        };
 
-        if !resp.status().is_success() {
-            warn!("Buildkite access-map: pipeline enumeration failed with HTTP {}", resp.status());
+        let Some(arr) = v.as_array() else {
+            break;
+        };
+        if arr.is_empty() {
             break;
         }
 
-        let batch: Vec<BuildkitePipeline> =
-            resp.json().await.context("Buildkite access-map: invalid pipelines JSON")?;
-
-        if batch.is_empty() {
-            break;
+        for p in arr {
+            if pipelines.len() >= MAX_PIPELINES {
+                return Ok(pipelines);
+            }
+            pipelines.push(BuildkitePipeline {
+                name: super::json_string(p, "name"),
+                slug: super::json_string(p, "slug"),
+                visibility: super::json_string(p, "visibility"),
+            });
         }
-
-        pipelines.extend(batch);
-        page += 1;
     }
 
     Ok(pipelines)
@@ -472,16 +455,6 @@ fn derive_severity(scopes: &[String], orgs: &[BuildkiteOrganization]) -> Severit
     Severity::Low
 }
 
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,7 +503,7 @@ mod tests {
             .map(|slug| BuildkiteOrganization { name: None, slug: Some(slug.into()) });
         let endpoint = format!("{}/v1", server.uri());
         let client = Client::new();
-        let expected = "2026-01-01T15:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let expected = "2026-01-01T15:00:00Z".parse::<Timestamp>().unwrap();
 
         for (cutoff, result) in
             [("2026-01-01T17:00:00Z", Some(expected)), ("2026-01-01T15:00:00.500Z", None)]
@@ -566,7 +539,7 @@ mod tests {
                     "provided-token",
                     &token,
                     &orgs,
-                    Utc::now(),
+                    Timestamp::now(),
                 )
                 .await,
                 None,

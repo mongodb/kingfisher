@@ -95,6 +95,8 @@ class PrepareDocsTests(unittest.TestCase):
                 prepare_docs.process_file(str(source), str(target), title, description)
             generated = target.read_text(encoding="utf-8")
             self.assertIn("](../assets/images/runtime-comparison.png)", generated)
+            self.assertIn("](../assets/images/binary-size-comparison.png)", generated)
+            self.assertIn("## Binary Size Comparison", generated)
             self.assertIn("### Validated/Verified Findings Comparison", generated)
             self.assertNotIn("runtime-comparison-original.png", generated)
             self.assertNotIn("NoseyParker", generated)

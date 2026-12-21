@@ -1,6 +1,5 @@
 use anyhow::{Result, anyhow};
 use reqwest::header::AUTHORIZATION;
-use serde::Deserialize;
 
 use super::{
     AccessMapArgs, AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary,
@@ -17,29 +16,29 @@ pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = reqwest::Client::new();
-    let resp = client
+    let client = super::build_http_client("Slack", None)?;
+    let req = client
         .post("https://slack.com/api/auth.test")
-        .header(AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await?;
-
-    let headers = resp.headers().clone();
+        .header(AUTHORIZATION, format!("Bearer {token}"));
+    let (_, headers, body) =
+        super::send_for_bytes(req, "Slack access-map: auth.test request failed").await?;
     let scopes_header =
         headers.get("x-oauth-scopes").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
 
-    let body = resp.bytes().await?;
-    let json: AuthTestResponse = serde_json::from_slice(&body)?;
+    let json = super::parse_json_value(&body, "Slack access-map: invalid auth.test JSON")?;
 
-    if !json.ok {
-        return Err(anyhow!("Slack auth.test failed: {}", json.error.unwrap_or_default()));
+    if !super::json_bool(&json, "ok").unwrap_or(false) {
+        return Err(anyhow!(
+            "Slack auth.test failed: {}",
+            super::json_str(&json, "error").unwrap_or_default()
+        ));
     }
 
-    let user_id = json.user_id.unwrap_or_default();
-    let team_id = json.team_id.unwrap_or_default();
-    let team = json.team.unwrap_or_default();
-    let user = json.user.unwrap_or_default();
-    let url = json.url.unwrap_or_default();
+    let user_id = super::json_string(&json, "user_id").unwrap_or_default();
+    let team_id = super::json_string(&json, "team_id").unwrap_or_default();
+    let team = super::json_string(&json, "team").unwrap_or_default();
+    let user = super::json_string(&json, "user").unwrap_or_default();
+    let url = super::json_string(&json, "url").unwrap_or_default();
 
     let scopes: Vec<String> =
         scopes_header.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
@@ -100,17 +99,6 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         provider_metadata: Some(ProviderMetadata::default()),
         fingerprint: None,
     })
-}
-
-#[derive(Deserialize)]
-struct AuthTestResponse {
-    ok: bool,
-    error: Option<String>,
-    url: Option<String>,
-    team: Option<String>,
-    user: Option<String>,
-    team_id: Option<String>,
-    user_id: Option<String>,
 }
 
 fn classify_permissions(scopes: &[String]) -> PermissionSummary {

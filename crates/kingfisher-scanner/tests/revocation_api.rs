@@ -1,8 +1,7 @@
 #![cfg(feature = "validation")]
 
-use aws_config::BehaviorVersion;
-use aws_credential_types::Credentials;
-use aws_types::region::Region;
+use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
+use aws_types::{SdkConfig, region::Region};
 use axum::{
     Router,
     body::Bytes,
@@ -403,18 +402,17 @@ async fn aws_responder_revocation_sends_one_explicit_user_mutation() {
     .await;
 
     let responder_access_key_id = "AKIARESPONDEREXAMPLE";
-    let responder_config = aws_config::defaults(BehaviorVersion::latest())
-        .credentials_provider(Credentials::new(
+    let responder_config = SdkConfig::builder()
+        .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
             responder_access_key_id,
             "responderSecretKeyThatIsLongEnoughForSigning12345",
             None,
             None,
             "test-responder",
-        ))
+        )))
         .region(Region::new("us-east-1"))
         .endpoint_url(&server.url)
-        .load()
-        .await;
+        .build();
     let result = revoke_aws_access_key_with_options(
         "AKIAIOSFODNN7EXAMPLE",
         "unusedTargetSecretThatIsLongEnoughForValidation123",
@@ -470,18 +468,17 @@ async fn iam_mutations_retry_only_definitive_throttling_and_stop_after_three_att
                     (StatusCode::OK, [("content-type", "text/xml")], response).into_response()
                 }
             }))).await;
-            let config = aws_config::defaults(BehaviorVersion::latest())
-                .credentials_provider(Credentials::new(
+            let config = SdkConfig::builder()
+                .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
                     "AKIARESPONDEREXAMPLE",
                     "fixtureSecretKeyLongEnoughForSigning1234567890",
                     None,
                     None,
                     "test",
-                ))
+                )))
                 .region(Region::new("us-east-1"))
                 .endpoint_url(&server.url)
-                .load()
-                .await;
+                .build();
             let result = revoke_aws_access_key_with_options(
                 "AKIAIOSFODNN7EXAMPLE",
                 "unusedTargetSecret",

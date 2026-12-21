@@ -113,7 +113,7 @@ veles:
         let (betterleaks, _) =
             split_config(include_str!("../data/imported-rules-capabilities.yml")).unwrap();
         let value: yaml_serde::Value = yaml_serde::from_str(&betterleaks).unwrap();
-        for id in ["heroku-api-key-v2", "slack-app-token"] {
+        for id in ["aws-access-token", "gitlab-pat", "vercel-api-token"] {
             assert!(value["rules"][id]["filter_override"].is_string(), "{id}");
             assert!(value["rules"][id]["revocation"].is_mapping(), "{id}");
         }

@@ -225,8 +225,11 @@ capture, or the whole match if none is available. A custom rule can use `path` a
 `regex` to gate detection by source path, or `path` alone to report the path. Built-ins
 exclude path-only detectors.
 Unknown TOML keys, invalid component references, and malformed programs fail loading.
-Kingfisher-specific extensions, such as the offline `malformedPrivateKey` filter,
-should not be used in upstream contributions.
+Kingfisher-specific extensions, such as the offline `malformedPrivateKey` and
+`malformedJwt` filters, should not be used in upstream contributions.
+The [built-in catalog](../docs-site/docs/rules/builtin-rules.md) lists per-rule
+**Validation**, **Analysis** (Betterleaks v2 `analyze` and native access-map support),
+and **Revocation** support across all bundled rules.
 
 `[extend]` supports `path`, `useDefault`, and `disabledRules`, with at most two
 inheritance steps. `path` resolves from the working directory and is mutually exclusive

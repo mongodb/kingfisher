@@ -19,8 +19,9 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-/// Raw alias table, embedded at compile time.
-const LEGACY_ALIASES_YAML: &str = include_str!("../data/legacy-rule-aliases.yml");
+/// Raw alias table, gzip-compressed at build time.
+const LEGACY_ALIASES_YAML_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/legacy-rule-aliases.yml.gz"));
 
 /// Prefix used by every Kingfisher 1.x rule ID.
 pub const LEGACY_RULE_PREFIX: &str = "kingfisher.";
@@ -34,8 +35,15 @@ struct LegacyAliasFile {
 }
 
 fn parse() -> Result<BTreeMap<String, Vec<String>>> {
+    use std::io::Read;
+    let mut yaml = Vec::new();
+    flate2::read::GzDecoder::new(LEGACY_ALIASES_YAML_GZ)
+        .read_to_end(&mut yaml)
+        .context("invalid gzipped legacy rule alias table")?;
+    let json =
+        crate::rules::yaml_slice_to_json_vec(&yaml).context("invalid legacy rule alias table")?;
     let parsed: LegacyAliasFile =
-        yaml_serde::from_str(LEGACY_ALIASES_YAML).context("invalid legacy rule alias table")?;
+        serde_json::from_slice(&json).context("invalid legacy rule alias table")?;
     if parsed.version != 1 {
         bail!("unsupported legacy rule alias table version {}", parsed.version);
     }
@@ -117,6 +125,11 @@ mod tests {
             Some(["betterleaks.abuseipdb-api-key".to_string()].as_slice())
         );
         assert!(replacements_for("kingfisher.no-such-provider.1").is_none());
+        // Unrelated providers must not be aliased to similar-sounding names.
+        assert!(replacements_for("kingfisher.line.1").is_none());
+        assert!(replacements_for("kingfisher.scale.1").is_none());
+        assert!(replacements_for("kingfisher.linear.1").is_some());
+        assert!(replacements_for("kingfisher.scaleway.1").is_some());
     }
 
     #[test]

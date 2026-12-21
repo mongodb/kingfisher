@@ -1,67 +1,19 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use reqwest::{Client, Url, header};
-use serde::Deserialize;
 use std::collections::BTreeSet;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const HUGGINGFACE_API: &str = "https://huggingface.co/api";
 
-#[derive(Deserialize)]
-struct HfWhoAmI {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default, rename = "fullname")]
-    full_name: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    r#type: Option<String>,
-    #[serde(default)]
-    orgs: Vec<HfOrg>,
-    #[serde(default)]
-    auth: Option<HfAuth>,
-}
-
-#[derive(Deserialize)]
 struct HfOrg {
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default, rename = "roleInOrg")]
     role_in_org: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct HfAuth {
-    #[serde(default, rename = "type")]
-    token_type: Option<String>,
-    #[serde(default, rename = "accessToken")]
-    access_token: Option<HfAccessTokenInfo>,
-}
-
-#[derive(Deserialize)]
-struct HfAccessTokenInfo {
-    #[serde(default, rename = "displayName")]
-    display_name: Option<String>,
-    #[serde(default)]
-    role: Option<String>,
-    #[serde(default, rename = "createdAt")]
-    created_at: Option<String>,
-}
-
-#[derive(Clone, Deserialize)]
-struct HfStorageResource {
-    id: String,
-    #[serde(rename = "type")]
-    resource_type: String,
-    visibility: String,
-    #[serde(default)]
-    storage: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -72,53 +24,62 @@ struct HfResource {
     storage: Option<u64>,
 }
 
+fn parse_hf_resource(v: &serde_json::Value) -> Result<HfResource> {
+    Ok(HfResource {
+        id: super::json_string(v, "id")
+            .ok_or_else(|| anyhow!("Hugging Face access-map: invalid unified resource JSON"))?,
+        resource_type: super::json_string(v, "type")
+            .ok_or_else(|| anyhow!("Hugging Face access-map: invalid unified resource JSON"))?,
+        visibility: super::json_string(v, "visibility")
+            .ok_or_else(|| anyhow!("Hugging Face access-map: invalid unified resource JSON"))?,
+        storage: super::json_u64(v, "storage"),
+    })
+}
+
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path).with_context(|| {
-            format!("Failed to read Hugging Face token from {}", path.display())
-        })?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!(
-            "Hugging Face access-map requires a validated token from scan results"
-        ));
-    };
+    let token = super::read_credential_file(
+        args,
+        "Hugging Face token",
+        "Hugging Face access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Hugging Face HTTP client")?;
+    let client = super::build_http_client("Hugging Face", None)?;
 
     // Hugging Face documents this identity/token-role schema in its Hub OpenAPI document and in
     // the Apache-2.0 huggingface_hub SDK:
     // https://huggingface.co/.well-known/openapi.json
     // https://github.com/huggingface/huggingface_hub/blob/v0.24.3/src/huggingface_hub/hf_api.py
-    let whoami_resp = client
-        .get(format!("{HUGGINGFACE_API}/whoami-v2"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .context("Hugging Face access-map: failed to fetch whoami")?;
+    let whoami = super::bearer_get_json(
+        &client,
+        &format!("{HUGGINGFACE_API}/whoami-v2"),
+        token,
+        "Hugging Face access-map: failed to fetch whoami",
+        "Hugging Face access-map: whoami failed with",
+        "Hugging Face access-map: invalid whoami JSON",
+    )
+    .await?;
 
-    if !whoami_resp.status().is_success() {
-        return Err(anyhow!(
-            "Hugging Face access-map: whoami failed with HTTP {}",
-            whoami_resp.status()
-        ));
-    }
+    let whoami_name = super::json_string(&whoami, "name");
+    let whoami_full_name = super::json_string(&whoami, "fullname");
+    let whoami_email = super::json_string(&whoami, "email");
+    let whoami_type = super::json_string(&whoami, "type");
+    let whoami_orgs: Vec<HfOrg> = super::json_array(&whoami, "orgs")
+        .iter()
+        .map(|o| HfOrg {
+            name: super::json_string(o, "name"),
+            role_in_org: super::json_string(o, "roleInOrg"),
+        })
+        .collect();
 
-    let whoami: HfWhoAmI =
-        whoami_resp.json().await.context("Hugging Face access-map: invalid whoami JSON")?;
-
-    let username = whoami.name.clone().unwrap_or_else(|| "huggingface_user".to_string());
+    let username = whoami_name.clone().unwrap_or_else(|| "huggingface_user".to_string());
 
     let identity = AccessSummary {
         id: username.clone(),
-        access_type: whoami.r#type.clone().unwrap_or_else(|| "user".into()).to_lowercase(),
+        access_type: whoami_type.clone().unwrap_or_else(|| "user".into()).to_lowercase(),
         project: None,
         tenant: None,
         account_id: None,
@@ -130,19 +91,12 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     let mut roles = Vec::new();
 
     // Extract token role/type from auth info.
-    let token_role =
-        whoami.auth.as_ref().and_then(|a| a.access_token.as_ref()).and_then(|t| t.role.clone());
-    let token_type = whoami.auth.as_ref().and_then(|a| a.token_type.clone());
-    let token_name = whoami
-        .auth
-        .as_ref()
-        .and_then(|a| a.access_token.as_ref())
-        .and_then(|t| t.display_name.clone());
-    let token_created = whoami
-        .auth
-        .as_ref()
-        .and_then(|a| a.access_token.as_ref())
-        .and_then(|t| t.created_at.clone());
+    let auth = whoami.get("auth");
+    let access_token = auth.and_then(|a| a.get("accessToken"));
+    let token_role = access_token.and_then(|t| super::json_string(t, "role"));
+    let token_type = auth.and_then(|a| super::json_string(a, "type"));
+    let token_name = access_token.and_then(|t| super::json_string(t, "displayName"));
+    let token_created = access_token.and_then(|t| super::json_string(t, "createdAt"));
 
     if let Some(ref role) = token_role {
         roles.push(RoleBinding {
@@ -161,7 +115,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     }
 
     // Enumerate organizations.
-    for org in &whoami.orgs {
+    for org in &whoami_orgs {
         let org_name = org.name.clone().unwrap_or_else(|| "unknown_org".to_string());
         let org_role = org.role_in_org.clone().unwrap_or_else(|| "member".to_string());
 
@@ -212,7 +166,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         Ok(mut user_resources) => discovered_resources.append(&mut user_resources),
         Err(err) => risk_notes.push(format!("User repository inventory failed: {err}")),
     }
-    for org in &whoami.orgs {
+    for org in &whoami_orgs {
         if let Some(org_name) = org.name.as_deref().filter(|name| !name.is_empty()) {
             match list_storage_resources(&client, token, Some(org_name)).await {
                 Ok(mut org_resources) => discovered_resources.append(&mut org_resources),
@@ -254,16 +208,11 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         }
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
-    let severity = derive_severity(&token_role, &discovered_resources, &whoami.orgs);
+    let severity = derive_severity(&token_role, &discovered_resources, &whoami_orgs);
 
-    if discovered_resources.is_empty() && whoami.orgs.is_empty() {
+    if discovered_resources.is_empty() && whoami_orgs.is_empty() {
         resources.push(ResourceExposure {
             resource_type: "account".into(),
             name: username.clone(),
@@ -296,12 +245,12 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         recommendations: build_recommendations(severity),
         risk_notes,
         token_details: Some(AccessTokenDetails {
-            name: token_name.or_else(|| whoami.full_name.clone()),
-            username: whoami.name.clone(),
-            account_type: whoami.r#type.clone(),
+            name: token_name.or(whoami_full_name),
+            username: whoami_name,
+            account_type: whoami_type,
             company: None,
             location: None,
-            email: whoami.email.clone(),
+            email: whoami_email,
             url: Some(format!("https://huggingface.co/{username}")),
             token_type,
             created_at: token_created,
@@ -315,6 +264,15 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     })
 }
 
+const MAX_HF_PAGES: usize = 100;
+const MAX_HF_RESOURCES: usize = 10_000;
+
+fn is_same_origin(base: &Url, candidate: &Url) -> bool {
+    base.scheme() == candidate.scheme()
+        && base.host_str() == candidate.host_str()
+        && base.port_or_known_default() == candidate.port_or_known_default()
+}
+
 async fn list_storage_resources(
     client: &Client,
     token: &str,
@@ -324,24 +282,23 @@ async fn list_storage_resources(
     // GET /api/settings/repositories
     // GET /api/organizations/{name}/settings/repositories
     // https://huggingface.co/.well-known/openapi.json
-    let mut url = match organization {
+    let base_url = match organization {
         Some(org) => {
             Url::parse(&format!("{HUGGINGFACE_API}/organizations/{org}/settings/repositories"))?
         }
         None => Url::parse(&format!("{HUGGINGFACE_API}/settings/repositories"))?,
     };
+    let mut url = base_url.clone();
+    let mut seen_urls = std::collections::HashSet::new();
+    seen_urls.insert(url.as_str().to_string());
     let mut resources = Vec::new();
 
-    loop {
-        let response = client
-            .get(url.clone())
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .send()
-            .await
-            .context("Hugging Face access-map: failed to list unified resources")?;
-        let status = response.status();
-        let next = response
-            .headers()
+    for _page in 0..MAX_HF_PAGES {
+        let req = client.get(url.clone()).header(header::AUTHORIZATION, format!("Bearer {token}"));
+        let (status, headers, body) =
+            super::send_for_bytes(req, "Hugging Face access-map: failed to list unified resources")
+                .await?;
+        let next = headers
             .get(header::LINK)
             .and_then(|value| value.to_str().ok())
             .and_then(parse_next_link);
@@ -351,19 +308,33 @@ async fn list_storage_resources(
             ));
         }
 
-        let page: Vec<HfStorageResource> = response
-            .json()
-            .await
-            .context("Hugging Face access-map: invalid unified resource JSON")?;
-        resources.extend(page.into_iter().map(|resource| HfResource {
-            id: resource.id,
-            resource_type: resource.resource_type,
-            visibility: resource.visibility,
-            storage: resource.storage,
-        }));
+        let val = super::parse_json_value(
+            &body,
+            "Hugging Face access-map: invalid unified resource JSON",
+        )?;
+        let arr = val
+            .as_array()
+            .ok_or_else(|| anyhow!("Hugging Face access-map: invalid unified resource JSON"))?;
+        for item in arr {
+            if resources.len() >= MAX_HF_RESOURCES {
+                return Ok(resources);
+            }
+            resources.push(parse_hf_resource(item)?);
+        }
 
         match next {
-            Some(next) => url = next,
+            Some(next) => {
+                if !is_same_origin(&base_url, &next) {
+                    tracing::warn!(
+                        "Hugging Face access-map: ignoring cross-origin Link pagination URL"
+                    );
+                    break;
+                }
+                if !seen_urls.insert(next.as_str().to_string()) {
+                    break;
+                }
+                url = next;
+            }
             None => break,
         }
     }
@@ -415,16 +386,6 @@ fn derive_severity(
     if has_private_assets { Severity::Medium } else { Severity::Low }
 }
 
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,6 +400,20 @@ mod tests {
             storage: None,
         }];
         assert!(matches!(derive_severity(&role, &public, &[]), Severity::Low));
+    }
+
+    #[test]
+    fn pagination_link_origin_guard_rejects_cross_origin_targets() {
+        let base = Url::parse("https://huggingface.co/api/models").unwrap();
+        let same = Url::parse("https://huggingface.co/api/models?cursor=abc").unwrap();
+        let evil_host = Url::parse("https://evil.example/api/models?cursor=abc").unwrap();
+        let evil_scheme = Url::parse("http://huggingface.co/api/models?cursor=abc").unwrap();
+        let evil_port = Url::parse("https://huggingface.co:8443/api/models?cursor=abc").unwrap();
+
+        assert!(is_same_origin(&base, &same));
+        assert!(!is_same_origin(&base, &evil_host));
+        assert!(!is_same_origin(&base, &evil_scheme));
+        assert!(!is_same_origin(&base, &evil_port));
     }
 
     #[test]
@@ -467,7 +442,7 @@ mod tests {
 
     #[test]
     fn bucket_inventory_metadata_deserializes() {
-        let resource: HfStorageResource = serde_json::from_value(serde_json::json!({
+        let resource = parse_hf_resource(&serde_json::json!({
             "id": "owner/checkpoints",
             "type": "bucket",
             "visibility": "private",

@@ -176,7 +176,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends rpm
-          cargo install cargo-deb cargo-generate-rpm
+          cargo install --locked --version 3.8.0 cargo-deb
+          cargo install --locked --version 0.21.1 cargo-generate-rpm
 
       # Alpine supplies the GCC musl runtime required by Vectorscan 0.1.4 archives.
       # The reusable CI workflow runs tests separately.
@@ -272,7 +273,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends rpm
-          cargo install cargo-deb cargo-generate-rpm
+          cargo install --locked --version 3.8.0 cargo-deb
+          cargo install --locked --version 0.21.1 cargo-generate-rpm
 
       # Alpine supplies the GCC musl runtime required by Vectorscan 0.1.4 archives.
       # The reusable CI workflow runs tests separately.
@@ -787,10 +789,10 @@ jobs:
   # ──────────────── Publish PyPI wheels ────────────────
   publish-pypi:
     name: Publish CLI wheels to PyPI
-    needs: [release, publish-ready]
+    needs: [release, publish-ready, prepare-pypi]
     if: >-
       always() && !cancelled() && needs.release.result == 'success' &&
-      needs.publish-ready.result == 'success'
+      needs.publish-ready.result == 'success' && needs.prepare-pypi.result == 'success'
     runs-on: ubuntu-24.04
     concurrency:
       group: cli-pypi-publish
@@ -798,6 +800,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      actions: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -809,8 +812,38 @@ jobs:
         run: python3 scripts/check-release-source.py
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: cli-pypi-staging
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          artifact-ids: ${{ needs.prepare-pypi.outputs.artifact_id }}
           path: dist-pypi
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify downloaded wheels match staged digests
+        env:
+          EXPECTED_WHEELS_SHA256: ${{ needs.prepare-pypi.outputs.wheels_sha256 }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          expected_raw = os.environ["EXPECTED_WHEELS_SHA256"].strip()
+          assert expected_raw, "Missing staged wheel digests from prepare-pypi"
+          expected = {}
+          for entry in expected_raw.split(","):
+              digest, name = entry.split(":", 1)
+              assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest), entry
+              assert "/" not in name and "\\" not in name and name.endswith(".whl"), entry
+              expected[name] = digest
+
+          files = sorted(p for p in Path("dist-pypi").rglob("*") if p.is_file())
+          actual = {}
+          for path in files:
+              assert path.parent == Path("dist-pypi"), f"Unexpected nested file: {path}"
+              actual[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+          assert actual == expected, f"Staged wheel digest mismatch:\nexpected={expected}\nactual={actual}"
+          PY
       - name: Publish the exact staged wheels to PyPI (Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:

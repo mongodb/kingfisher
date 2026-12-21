@@ -4,20 +4,18 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use aws_config::{BehaviorVersion, SdkConfig};
 use aws_credential_types::{
     Credentials,
     provider::{ProvideCredentials, SharedCredentialsProvider},
 };
-use aws_sdk_iam::{
-    Client as IamClient,
-    error::{ProvideErrorMetadata, SdkError},
-    types::Role as IamRole,
-};
-use aws_sdk_s3::Client as S3Client;
-use aws_sdk_sts::Client as StsClient;
-use aws_smithy_types::{date_time::Format, retry::RetryConfig};
+#[cfg(test)]
+use aws_smithy_runtime_api::client::behavior_version::BehaviorVersion;
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use aws_smithy_types::{error::metadata::ProvideErrorMetadata, retry::RetryConfig};
+use aws_types::{SdkConfig, region::Region};
 use percent_encoding::percent_decode_str;
+
+type SdkError<E> = aws_smithy_runtime_api::client::result::SdkError<E, HttpResponse>;
 use serde_json::Value;
 use tracing::{debug, warn};
 
@@ -33,7 +31,8 @@ use super::{
 
 mod bedrock;
 mod ec2;
-mod inventory;
+mod iam;
+pub(crate) mod inventory;
 mod json_inventory;
 mod lambda;
 mod rds;
@@ -41,6 +40,7 @@ mod sns;
 mod ssm;
 
 use bedrock::Client as BedrockClient;
+use iam::{IamClient, IamRole, IamTag, PolicyEntity, S3_LIST_BUCKETS};
 
 const MAX_DISCOVERED_ROLES: usize = 2_000;
 const MAX_AUTHORIZATION_PATHS: usize = 256;
@@ -78,20 +78,6 @@ fn permissions_for_prefix(summary: &PermissionSummary, prefix: &str) -> Vec<Stri
     }
 
     matches.into_iter().collect()
-}
-
-pub async fn map_access_with_credentials(
-    access_key: &str,
-    secret_key: &str,
-    session_token: Option<&str>,
-) -> Result<AccessMapResult> {
-    map_access_with_credentials_and_options(
-        access_key,
-        secret_key,
-        session_token,
-        &BlastRadiusOptions::default(),
-    )
-    .await
 }
 
 pub async fn map_access_with_credentials_and_options(
@@ -138,7 +124,7 @@ fn regional_configs(config: &SdkConfig, requested: &[String]) -> Result<Vec<SdkC
     }
     Ok(regions
         .into_iter()
-        .map(|region| config.to_builder().region(aws_config::Region::new(region)).build())
+        .map(|region| config.to_builder().region(Region::new(region)).build())
         .collect())
 }
 
@@ -156,7 +142,6 @@ async fn map_access_with_config_and_options(
         }
     }
     let config = regional.first().expect("region selection is nonempty").clone();
-    let sts = StsClient::new(&config);
     let iam = IamClient::new(&config);
 
     // Read the timestamp before the mapper's other authenticated requests can affect it.
@@ -167,16 +152,14 @@ async fn map_access_with_config_and_options(
     let credential_last_used_source =
         last_used_at.as_ref().map(|_| "AWS IAM access key activity".into());
 
-    let caller =
-        sts.get_caller_identity().send().await.context("Failed to call sts:GetCallerIdentity")?;
+    let caller = kingfisher_scanner::validation::aws::get_caller_identity(&config)
+        .await
+        .context("Failed to call sts:GetCallerIdentity")?;
 
-    let arn = caller
-        .arn()
-        .ok_or_else(|| anyhow!("AWS GetCallerIdentity response missing ARN"))?
-        .to_string();
-    let account_id = caller.account().map(|s| s.to_string());
+    let arn = caller.arn.ok_or_else(|| anyhow!("AWS GetCallerIdentity response missing ARN"))?;
+    let account_id = caller.account;
     let partition = arn.split(':').nth(1).unwrap_or("aws");
-    let caller_user_id = caller.user_id().map(str::to_string);
+    let caller_user_id = caller.user_id;
 
     let identity = AccessSummary {
         id: arn.clone(),
@@ -201,17 +184,22 @@ async fn map_access_with_config_and_options(
         caller_user_id,
         classify_identity(&arn),
     );
-    let groups =
-        inspect_principal(&iam, &mut principal, &mut authorization_evidence, &mut risk_notes).await;
+    let groups = Box::pin(inspect_principal(
+        &iam,
+        &mut principal,
+        &mut authorization_evidence,
+        &mut risk_notes,
+    ))
+    .await;
 
-    let direct_permissions = expand_permissions(
+    let direct_permissions = Box::pin(expand_permissions(
         &iam,
         &principal,
         &groups,
         &mut roles,
         &mut authorization_evidence,
         &mut risk_notes,
-    )
+    ))
     .await
     .unwrap_or_else(|err| {
         warn!("AWS access-map: failed to enumerate IAM permissions: {err}");
@@ -219,8 +207,13 @@ async fn map_access_with_config_and_options(
         PermissionSummary::default()
     });
 
-    let role_discovery =
-        discover_role_paths(&iam, &principal, &mut authorization_evidence, &mut risk_notes).await;
+    let role_discovery = Box::pin(discover_role_paths(
+        &iam,
+        &principal,
+        &mut authorization_evidence,
+        &mut risk_notes,
+    ))
+    .await;
     let mut resources = Vec::new();
     let selected_regions = regional
         .iter()
@@ -237,7 +230,7 @@ async fn map_access_with_config_and_options(
                 .push(HierarchyScope { kind: "region".into(), id: region.as_ref().to_string() });
         }
         resources.extend(
-            enumerate_resources(
+            Box::pin(enumerate_resources(
                 region_config,
                 &direct_permissions,
                 AwsInventoryScope {
@@ -248,7 +241,7 @@ async fn map_access_with_config_and_options(
                 &role_discovery.inventory,
                 &mut authorization_evidence,
                 &mut risk_notes,
-            )
+            ))
             .await
             .unwrap_or_else(|err| {
                 warn!("AWS access-map: resource enumeration failed: {err}");
@@ -257,12 +250,12 @@ async fn map_access_with_config_and_options(
             }),
         );
         resources.extend(
-            enumerate_bedrock(
+            Box::pin(enumerate_bedrock(
                 region_config,
                 &direct_permissions,
                 &mut authorization_evidence,
                 &mut risk_notes,
-            )
+            ))
             .await,
         );
     }
@@ -375,11 +368,9 @@ async fn long_lived_credentials(config: &SdkConfig) -> Option<Credentials> {
 }
 
 async fn get_access_key_last_used(iam: &IamClient, access_key_id: &str) -> Option<String> {
-    let request = iam.get_access_key_last_used().access_key_id(access_key_id).send();
+    let request = iam.get_access_key_last_used(access_key_id);
     match tokio::time::timeout(KEY_USAGE_LOOKUP_TIMEOUT, request).await {
-        Ok(Ok(output)) => {
-            output.access_key_last_used()?.last_used_date()?.fmt(Format::DateTime).ok()
-        }
+        Ok(Ok(last_used)) => last_used,
         Ok(Err(error)) => {
             let code = error.as_service_error().and_then(ProvideErrorMetadata::code);
             debug!(?code, "AWS access-map: IAM access-key usage lookup failed");
@@ -451,23 +442,22 @@ async fn inspect_principal(
     match principal.kind.as_str() {
         "user" => {
             if let Some(user_name) = principal.name.as_deref() {
-                match iam.get_user().user_name(user_name).send().await {
-                    Ok(output) => {
-                        if let Some(user) = output.user() {
-                            principal.canonical_arn = Some(user.arn().to_string());
-                            principal.tags = tags_to_map(user.tags());
-                            principal.tags_complete = true;
-                            attributes.insert("iam_id".into(), user.user_id().to_string());
-                            attributes.insert("path".into(), user.path().to_string());
-                            if user.permissions_boundary().is_some() {
-                                attributes.insert("permissions_boundary".into(), "present".into());
-                                push_unique_note(
-                                    &mut evidence.limitations,
-                                    "An IAM permissions boundary applies to the principal and may reduce the listed permissions.".into(),
-                                );
-                            }
+                match iam.get_user(user_name).await {
+                    Ok(Some(user)) => {
+                        principal.canonical_arn = Some(user.arn);
+                        principal.tags = tags_to_map(&user.tags);
+                        principal.tags_complete = true;
+                        attributes.insert("iam_id".into(), user.user_id);
+                        attributes.insert("path".into(), user.path);
+                        if user.has_permissions_boundary {
+                            attributes.insert("permissions_boundary".into(), "present".into());
+                            push_unique_note(
+                                &mut evidence.limitations,
+                                "An IAM permissions boundary applies to the principal and may reduce the listed permissions.".into(),
+                            );
                         }
                     }
+                    Ok(None) => {}
                     Err(err) => record_iam_error(
                         err,
                         risk_notes,
@@ -475,15 +465,32 @@ async fn inspect_principal(
                     ),
                 }
 
-                let mut pages =
-                    iam.list_groups_for_user().user_name(user_name).into_paginator().items().send();
-                loop {
-                    match pages.try_next().await {
-                        Ok(Some(group)) => groups.push(AwsGroup {
-                            name: group.group_name().to_string(),
-                            arn: group.arn().to_string(),
-                        }),
-                        Ok(None) => break,
+                let mut marker: Option<String> = None;
+                let mut seen_markers = std::collections::HashSet::new();
+                const MAX_IAM_PAGES: usize = 100;
+                for page in 0..MAX_IAM_PAGES {
+                    match iam.list_groups_for_user(user_name, marker.as_deref()).await {
+                        Ok((page_groups, next_marker)) => {
+                            for group in page_groups {
+                                groups.push(AwsGroup { name: group.group_name, arn: group.arn });
+                            }
+                            let Some(next) = next_marker.filter(|m| !m.is_empty()) else {
+                                break;
+                            };
+                            if !seen_markers.insert(next.clone()) {
+                                break;
+                            }
+                            if page + 1 == MAX_IAM_PAGES {
+                                push_unique_note(
+                                    &mut evidence.limitations,
+                                    format!(
+                                        "IAM group membership enumeration capped at {MAX_IAM_PAGES} pages."
+                                    ),
+                                );
+                                break;
+                            }
+                            marker = Some(next);
+                        }
                         Err(err) => {
                             record_iam_error(
                                 err,
@@ -502,43 +509,40 @@ async fn inspect_principal(
         }
         "role" | "assumed_role" => {
             if let Some(role_name) = principal.name.as_deref() {
-                match iam.get_role().role_name(role_name).send().await {
-                    Ok(output) => {
-                        if let Some(role) = output.role() {
-                            principal.canonical_arn = Some(role.arn().to_string());
-                            principal.tags = tags_to_map(role.tags());
-                            principal.tags_complete = true;
-                            attributes.insert("iam_id".into(), role.role_id().to_string());
-                            attributes.insert("path".into(), role.path().to_string());
-                            if let Some(duration) = role.max_session_duration() {
-                                attributes.insert(
-                                    "max_session_duration_seconds".into(),
-                                    duration.to_string(),
-                                );
-                            }
-                            if role.permissions_boundary().is_some() {
-                                attributes.insert("permissions_boundary".into(), "present".into());
-                                push_unique_note(
-                                    &mut evidence.limitations,
-                                    "An IAM permissions boundary applies to the principal and may reduce the listed permissions.".into(),
-                                );
-                            }
-                            if let Some(document) = role.assume_role_policy_document()
-                                && let Err(err) = add_policy_evidence(
-                                    document,
-                                    PolicySource::trust(role.arn()),
-                                    evidence,
-                                )
-                            {
-                                push_unique_note(
-                                    risk_notes,
-                                    format!(
-                                        "Failed to parse trust policy for role {role_name}: {err}"
-                                    ),
-                                );
-                            }
+                match iam.get_role(role_name).await {
+                    Ok(Some(role)) => {
+                        principal.canonical_arn = Some(role.arn().to_string());
+                        principal.tags = tags_to_map(role.tags());
+                        principal.tags_complete = true;
+                        attributes.insert("iam_id".into(), role.role_id().to_string());
+                        attributes.insert("path".into(), role.path().to_string());
+                        if let Some(duration) = role.max_session_duration() {
+                            attributes.insert(
+                                "max_session_duration_seconds".into(),
+                                duration.to_string(),
+                            );
+                        }
+                        if role.has_permissions_boundary {
+                            attributes.insert("permissions_boundary".into(), "present".into());
+                            push_unique_note(
+                                &mut evidence.limitations,
+                                "An IAM permissions boundary applies to the principal and may reduce the listed permissions.".into(),
+                            );
+                        }
+                        if let Some(document) = role.assume_role_policy_document()
+                            && let Err(err) = add_policy_evidence(
+                                document,
+                                PolicySource::trust(role.arn()),
+                                evidence,
+                            )
+                        {
+                            push_unique_note(
+                                risk_notes,
+                                format!("Failed to parse trust policy for role {role_name}: {err}"),
+                            );
                         }
                     }
+                    Ok(None) => {}
                     Err(err) => {
                         record_iam_error(
                             err,
@@ -557,7 +561,7 @@ async fn inspect_principal(
         _ => {}
     }
 
-    groups.sort_by(|left, right| left.name.cmp(&right.name));
+    crate::util::sort_stable_by(&mut groups, |left, right| left.name.cmp(&right.name));
     evidence.principal = Some(PrincipalEvidence {
         id: principal.raw_arn.clone(),
         kind: principal.kind.clone(),
@@ -571,8 +575,8 @@ async fn inspect_principal(
     groups
 }
 
-fn tags_to_map(tags: &[aws_sdk_iam::types::Tag]) -> BTreeMap<String, String> {
-    tags.iter().map(|tag| (tag.key().to_string(), tag.value().to_string())).collect()
+fn tags_to_map(tags: &[IamTag]) -> BTreeMap<String, String> {
+    tags.iter().map(|tag| (tag.key.clone(), tag.value.clone())).collect()
 }
 
 fn redacted_tag_presence(tags: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -692,6 +696,145 @@ struct PolicyDocumentFlags {
     saw_scoped_resource: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn collect_entity_actions(
+    iam: &IamClient,
+    entity: PolicyEntity,
+    entity_name: &str,
+    attached_to: &str,
+    attached_via: Option<&str>,
+    actions: &mut Vec<String>,
+    policy_flags: &mut PolicyDocumentFlags,
+    evidence: &mut AuthorizationEvidence,
+    risk_notes: &mut Vec<String>,
+) {
+    let label = entity.label();
+
+    const MAX_IAM_PAGES: usize = 100;
+
+    let mut marker: Option<String> = None;
+    let mut seen_markers = std::collections::HashSet::new();
+    for page in 0..MAX_IAM_PAGES {
+        match iam.list_attached_policies(entity, entity_name, marker.as_deref()).await {
+            Ok((policies, next_marker)) => {
+                for policy in policies {
+                    if let Some(arn) = policy.policy_arn.as_deref()
+                        && let Err(err) = collect_managed_policy_actions(
+                            iam,
+                            arn,
+                            ManagedPolicyAttachment::new(
+                                policy.policy_name.as_deref(),
+                                attached_to,
+                                attached_via,
+                            ),
+                            actions,
+                            policy_flags,
+                            evidence,
+                            risk_notes,
+                        )
+                        .await
+                    {
+                        push_unique_note(risk_notes, format!("IAM enumeration incomplete: {err}"));
+                    }
+                }
+                let Some(next) = next_marker.filter(|m| !m.is_empty()) else {
+                    break;
+                };
+                if !seen_markers.insert(next.clone()) {
+                    break;
+                }
+                if page + 1 == MAX_IAM_PAGES {
+                    push_unique_note(
+                        &mut evidence.limitations,
+                        format!(
+                            "Attached IAM policy enumeration for {label} {entity_name} capped at {MAX_IAM_PAGES} pages."
+                        ),
+                    );
+                    break;
+                }
+                marker = Some(next);
+            }
+            Err(err) => {
+                record_iam_error(
+                    err,
+                    risk_notes,
+                    &format!("list_attached_{label}_policies failed for {label} {entity_name}"),
+                );
+                break;
+            }
+        }
+    }
+
+    let mut marker: Option<String> = None;
+    let mut seen_markers = std::collections::HashSet::new();
+    for page in 0..MAX_IAM_PAGES {
+        match iam.list_inline_policies(entity, entity_name, marker.as_deref()).await {
+            Ok((names, next_marker)) => {
+                for name in names {
+                    match iam.get_inline_policy(entity, entity_name, &name).await {
+                        Ok(policy_document) => {
+                            if let Err(err) = extract_actions_from_document(
+                                &policy_document,
+                                actions,
+                                policy_flags,
+                            ) {
+                                push_unique_note(
+                                    risk_notes,
+                                    format!(
+                                        "Failed to parse inline policy {name} for {label} {entity_name}: {err}"
+                                    ),
+                                );
+                            } else if let Err(err) = add_policy_evidence(
+                                &policy_document,
+                                PolicySource::inline(&name, attached_to, attached_via),
+                                evidence,
+                            ) {
+                                push_unique_note(
+                                    risk_notes,
+                                    format!(
+                                        "Failed to retain inline policy {name} for {label} {entity_name}: {err}"
+                                    ),
+                                );
+                            }
+                        }
+                        Err(err) => record_iam_error(
+                            err,
+                            risk_notes,
+                            &format!(
+                                "get_{label}_policy failed for {label} {entity_name} policy {name}"
+                            ),
+                        ),
+                    }
+                }
+                let Some(next) = next_marker.filter(|m| !m.is_empty()) else {
+                    break;
+                };
+                if !seen_markers.insert(next.clone()) {
+                    break;
+                }
+                if page + 1 == MAX_IAM_PAGES {
+                    push_unique_note(
+                        &mut evidence.limitations,
+                        format!(
+                            "Inline IAM policy enumeration for {label} {entity_name} capped at {MAX_IAM_PAGES} pages."
+                        ),
+                    );
+                    break;
+                }
+                marker = Some(next);
+            }
+            Err(err) => {
+                record_iam_error(
+                    err,
+                    risk_notes,
+                    &format!("list_{label}_policies failed for {label} {entity_name}"),
+                );
+                break;
+            }
+        }
+    }
+}
+
 async fn collect_role_actions(
     iam: &IamClient,
     role_name: &str,
@@ -701,88 +844,18 @@ async fn collect_role_actions(
     risk_notes: &mut Vec<String>,
 ) -> Vec<String> {
     let mut actions = Vec::new();
-
-    let mut attached =
-        iam.list_attached_role_policies().role_name(role_name).into_paginator().items().send();
-    loop {
-        match attached.try_next().await {
-            Ok(Some(policy)) => {
-                if let Some(arn) = policy.policy_arn()
-                    && let Err(err) = collect_managed_policy_actions(
-                        iam,
-                        arn,
-                        ManagedPolicyAttachment::new(policy.policy_name(), role_arn, None),
-                        &mut actions,
-                        policy_flags,
-                        evidence,
-                        risk_notes,
-                    )
-                    .await
-                {
-                    push_unique_note(risk_notes, format!("IAM enumeration incomplete: {err}"));
-                }
-            }
-            Ok(None) => break,
-            Err(err) => {
-                record_iam_error(
-                    err,
-                    risk_notes,
-                    &format!("list_attached_role_policies failed for role {role_name}"),
-                );
-                break;
-            }
-        }
-    }
-
-    let mut inline = iam.list_role_policies().role_name(role_name).into_paginator().items().send();
-    loop {
-        match inline.try_next().await {
-            Ok(Some(name)) => {
-                match iam.get_role_policy().role_name(role_name).policy_name(&name).send().await {
-                    Ok(policy) => {
-                        if let Err(err) = extract_actions_from_document(
-                            policy.policy_document(),
-                            &mut actions,
-                            policy_flags,
-                        ) {
-                            push_unique_note(
-                                risk_notes,
-                                format!(
-                                    "Failed to parse inline policy {name} for role {role_name}: {err}"
-                                ),
-                            );
-                        } else if let Err(err) = add_policy_evidence(
-                            policy.policy_document(),
-                            PolicySource::inline(&name, role_arn, None),
-                            evidence,
-                        ) {
-                            push_unique_note(
-                                risk_notes,
-                                format!(
-                                    "Failed to retain inline policy {name} for role {role_name}: {err}"
-                                ),
-                            );
-                        }
-                    }
-                    Err(err) => record_iam_error(
-                        err,
-                        risk_notes,
-                        &format!("get_role_policy failed for role {role_name} policy {name}"),
-                    ),
-                }
-            }
-            Ok(None) => break,
-            Err(err) => {
-                record_iam_error(
-                    err,
-                    risk_notes,
-                    &format!("list_role_policies failed for role {role_name}"),
-                );
-                break;
-            }
-        }
-    }
-
+    collect_entity_actions(
+        iam,
+        PolicyEntity::Role,
+        role_name,
+        role_arn,
+        None,
+        &mut actions,
+        policy_flags,
+        evidence,
+        risk_notes,
+    )
+    .await;
     actions
 }
 
@@ -796,92 +869,12 @@ async fn collect_user_actions(
     risk_notes: &mut Vec<String>,
 ) -> Vec<String> {
     let mut actions = Vec::new();
-
-    let mut attached =
-        iam.list_attached_user_policies().user_name(user_name).into_paginator().items().send();
-    loop {
-        match attached.try_next().await {
-            Ok(Some(policy)) => {
-                if let Some(arn) = policy.policy_arn()
-                    && let Err(err) = collect_managed_policy_actions(
-                        iam,
-                        arn,
-                        ManagedPolicyAttachment::new(policy.policy_name(), user_arn, None),
-                        &mut actions,
-                        policy_flags,
-                        evidence,
-                        risk_notes,
-                    )
-                    .await
-                {
-                    push_unique_note(risk_notes, format!("IAM enumeration incomplete: {err}"));
-                }
-            }
-            Ok(None) => break,
-            Err(err) => {
-                record_iam_error(
-                    err,
-                    risk_notes,
-                    &format!("list_attached_user_policies failed for user {user_name}"),
-                );
-                break;
-            }
-        }
-    }
-
-    let mut inline = iam.list_user_policies().user_name(user_name).into_paginator().items().send();
-    loop {
-        match inline.try_next().await {
-            Ok(Some(name)) => {
-                match iam.get_user_policy().user_name(user_name).policy_name(&name).send().await {
-                    Ok(policy) => {
-                        if let Err(err) = extract_actions_from_document(
-                            policy.policy_document(),
-                            &mut actions,
-                            policy_flags,
-                        ) {
-                            push_unique_note(
-                                risk_notes,
-                                format!(
-                                    "Failed to parse inline policy {name} for user {user_name}: {err}"
-                                ),
-                            );
-                        } else if let Err(err) = add_policy_evidence(
-                            policy.policy_document(),
-                            PolicySource::inline(&name, user_arn, None),
-                            evidence,
-                        ) {
-                            push_unique_note(
-                                risk_notes,
-                                format!(
-                                    "Failed to retain inline policy {name} for user {user_name}: {err}"
-                                ),
-                            );
-                        }
-                    }
-                    Err(err) => record_iam_error(
-                        err,
-                        risk_notes,
-                        &format!("get_user_policy failed for user {user_name} policy {name}"),
-                    ),
-                }
-            }
-            Ok(None) => break,
-            Err(err) => {
-                record_iam_error(
-                    err,
-                    risk_notes,
-                    &format!("list_user_policies failed for user {user_name}"),
-                );
-                break;
-            }
-        }
-    }
-
-    collect_user_group_actions(
+    collect_entity_actions(
         iam,
+        PolicyEntity::User,
+        user_name,
         user_arn,
-        groups,
+        None,
         &mut actions,
         policy_flags,
         evidence,
@@ -889,119 +882,22 @@ async fn collect_user_actions(
     )
     .await;
 
-    actions
-}
-
-async fn collect_user_group_actions(
-    iam: &IamClient,
-    user_arn: &str,
-    groups: &[AwsGroup],
-    actions: &mut Vec<String>,
-    policy_flags: &mut PolicyDocumentFlags,
-    evidence: &mut AuthorizationEvidence,
-    risk_notes: &mut Vec<String>,
-) {
     for group in groups {
-        let group_name = group.name.as_str();
-
-        let mut attached = iam
-            .list_attached_group_policies()
-            .group_name(group_name)
-            .into_paginator()
-            .items()
-            .send();
-        loop {
-            match attached.try_next().await {
-                Ok(Some(policy)) => {
-                    if let Some(arn) = policy.policy_arn()
-                        && let Err(err) = collect_managed_policy_actions(
-                            iam,
-                            arn,
-                            ManagedPolicyAttachment::new(
-                                policy.policy_name(),
-                                &group.arn,
-                                Some(user_arn),
-                            ),
-                            actions,
-                            policy_flags,
-                            evidence,
-                            risk_notes,
-                        )
-                        .await
-                    {
-                        push_unique_note(risk_notes, format!("IAM enumeration incomplete: {err}"));
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    record_iam_error(
-                        err,
-                        risk_notes,
-                        &format!("list_attached_group_policies failed for group {group_name}"),
-                    );
-                    break;
-                }
-            }
-        }
-
-        let mut inline =
-            iam.list_group_policies().group_name(group_name).into_paginator().items().send();
-        loop {
-            match inline.try_next().await {
-                Ok(Some(name)) => {
-                    match iam
-                        .get_group_policy()
-                        .group_name(group_name)
-                        .policy_name(&name)
-                        .send()
-                        .await
-                    {
-                        Ok(policy) => {
-                            if let Err(err) = extract_actions_from_document(
-                                policy.policy_document(),
-                                actions,
-                                policy_flags,
-                            ) {
-                                push_unique_note(
-                                    risk_notes,
-                                    format!(
-                                        "Failed to parse inline policy {name} for group {group_name}: {err}"
-                                    ),
-                                );
-                            } else if let Err(err) = add_policy_evidence(
-                                policy.policy_document(),
-                                PolicySource::inline(&name, &group.arn, Some(user_arn)),
-                                evidence,
-                            ) {
-                                push_unique_note(
-                                    risk_notes,
-                                    format!(
-                                        "Failed to retain inline policy {name} for group {group_name}: {err}"
-                                    ),
-                                );
-                            }
-                        }
-                        Err(err) => record_iam_error(
-                            err,
-                            risk_notes,
-                            &format!(
-                                "get_group_policy failed for group {group_name} policy {name}"
-                            ),
-                        ),
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    record_iam_error(
-                        err,
-                        risk_notes,
-                        &format!("list_group_policies failed for group {group_name}"),
-                    );
-                    break;
-                }
-            }
-        }
+        collect_entity_actions(
+            iam,
+            PolicyEntity::Group,
+            &group.name,
+            &group.arn,
+            Some(user_arn),
+            &mut actions,
+            policy_flags,
+            evidence,
+            risk_notes,
+        )
+        .await;
     }
+
+    actions
 }
 
 async fn collect_managed_policy_actions(
@@ -1013,33 +909,30 @@ async fn collect_managed_policy_actions(
     evidence: &mut AuthorizationEvidence,
     risk_notes: &mut Vec<String>,
 ) -> Result<()> {
-    let policy = iam.get_policy().policy_arn(policy_arn).send().await.map_err(|err| {
-        map_iam_error(err, risk_notes, &format!("get_policy failed for {policy_arn}"))
-    })?;
-    let version = policy
-        .policy()
-        .and_then(|p| p.default_version_id())
+    let version = iam
+        .get_policy_default_version(policy_arn)
+        .await
+        .map_err(|err| {
+            map_iam_error(err, risk_notes, &format!("get_policy failed for {policy_arn}"))
+        })?
         .ok_or_else(|| anyhow!("Managed policy {policy_arn} missing default version"))?;
 
-    let document =
-        iam.get_policy_version().policy_arn(policy_arn).version_id(version).send().await.map_err(
-            |err| {
-                map_iam_error(
-                    err,
-                    risk_notes,
-                    &format!("get_policy_version failed for {policy_arn} version {version}"),
-                )
-            },
-        )?;
+    let document = iam.get_policy_version_document(policy_arn, &version).await.map_err(|err| {
+        map_iam_error(
+            err,
+            risk_notes,
+            &format!("get_policy_version failed for {policy_arn} version {version}"),
+        )
+    })?;
 
-    if let Some(doc) = document.policy_version().and_then(|v| v.document()) {
+    if let Some(doc) = document.as_deref() {
         extract_actions_from_document(doc, actions, policy_flags)?;
         add_policy_evidence(
             doc,
             PolicySource::managed(
                 policy_arn,
                 attachment.name,
-                version,
+                &version,
                 attachment.attached_to,
                 attachment.attached_via,
             ),
@@ -1152,13 +1045,14 @@ fn truncate_authorization_evidence(evidence: &mut AuthorizationEvidence) {
                 .flat_map(|grant| grant.evidence.iter().cloned()),
         )
         .collect();
-    evidence.policies.sort_by_key(|policy| {
-        let referenced_policy = referenced.contains(&policy.id)
-            || policy.statements.iter().any(|statement| referenced.contains(&statement.id));
-        !referenced_policy
+    crate::util::stable_partition_vec(&mut evidence.policies, |policy| {
+        referenced.contains(&policy.id)
+            || policy.statements.iter().any(|statement| referenced.contains(&statement.id))
     });
     for policy in &mut evidence.policies {
-        policy.statements.sort_by_key(|statement| !referenced.contains(&statement.id));
+        crate::util::stable_partition_vec(&mut policy.statements, |statement| {
+            referenced.contains(&statement.id)
+        });
     }
 
     if evidence.policies.len() > MAX_POLICY_EVIDENCE {
@@ -1215,19 +1109,19 @@ fn truncate_authorization_evidence(evidence: &mut AuthorizationEvidence) {
 
 fn decode_policy_document(document: &str) -> Result<Value> {
     let trimmed = document.trim();
-    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+    if let Ok(value) = serde_json::from_slice::<Value>(trimmed.as_bytes()) {
         return match value {
-            Value::String(inner) => serde_json::from_str(&inner)
+            Value::String(inner) => serde_json::from_slice(inner.as_bytes())
                 .map_err(|err| anyhow!("Failed to parse wrapped IAM policy document: {err}")),
             other => Ok(other),
         };
     }
 
     let decoded = percent_decode_str(trimmed).decode_utf8()?.into_owned();
-    let value: Value = serde_json::from_str(&decoded)
+    let value: Value = serde_json::from_slice(decoded.as_bytes())
         .map_err(|err| anyhow!("Failed to parse IAM policy document: {err}"))?;
     match value {
-        Value::String(inner) => serde_json::from_str(&inner)
+        Value::String(inner) => serde_json::from_slice(inner.as_bytes())
             .map_err(|err| anyhow!("Failed to parse wrapped IAM policy document: {err}")),
         other => Ok(other),
     }
@@ -1538,20 +1432,32 @@ async fn discover_role_paths(
     );
 
     let mut inventory = Vec::new();
-    let mut pages = iam.list_roles().into_paginator().items().send();
+    let mut marker = None;
     loop {
-        match pages.try_next().await {
-            Ok(Some(role)) => {
-                inventory.push(role);
-                if inventory.len() >= MAX_DISCOVERED_ROLES {
-                    push_unique_note(
-                        &mut evidence.limitations,
-                        format!("IAM role discovery stopped after {MAX_DISCOVERED_ROLES} roles."),
-                    );
+        match iam.list_roles(marker.as_deref()).await {
+            Ok((roles, next_marker)) => {
+                let mut capped = false;
+                for role in roles {
+                    inventory.push(role);
+                    if inventory.len() >= MAX_DISCOVERED_ROLES {
+                        push_unique_note(
+                            &mut evidence.limitations,
+                            format!(
+                                "IAM role discovery stopped after {MAX_DISCOVERED_ROLES} roles."
+                            ),
+                        );
+                        capped = true;
+                        break;
+                    }
+                }
+                if capped
+                    || next_marker.as_deref().is_none_or(str::is_empty)
+                    || next_marker == marker
+                {
                     break;
                 }
+                marker = next_marker;
             }
-            Ok(None) => break,
             Err(err) => {
                 record_iam_error(err, risk_notes, "list_roles failed during role-path discovery");
                 push_unique_note(
@@ -2577,60 +2483,26 @@ async fn enumerate_resources(
     }
 
     if include_global && (no_permissions || can_read(permissions, "s3.")) {
-        let client = S3Client::new(config);
-        let mut pages = client.list_buckets().into_paginator().send();
-        let mut page_count = 0;
-        loop {
-            if page_count >= MAX_INVENTORY_PAGES {
-                evidence.limitations.push(format!(
-                    "s3.ListBuckets inventory in {} stopped at {MAX_INVENTORY_PAGES} pages; additional resources may exist.",
-                    config.region().map(|region| region.as_ref()).unwrap_or("global")
-                ));
-                break;
-            }
-            match pages.try_next().await {
-                Ok(Some(resp)) => {
-                    page_count += 1;
-                    record_inventory_probe(
-                        evidence,
-                        "s3",
-                        "s3.ListBuckets",
-                        config,
-                        account_id,
-                        page_count,
-                        None,
-                    );
-                    for bucket in resp.buckets() {
-                        if let Some(name) = bucket.name() {
-                            resources.push(ResourceExposure {
-                                resource_type: "s3_bucket".into(),
-                                name: format!("arn:{partition}:s3:::{name}"),
-                                permissions: permissions_for_prefix(permissions, "s3."),
-                                risk: "medium".into(),
-                                reason: "S3 bucket visible to the identity".into(),
-                            });
-                        }
-                    }
-                    if resp.continuation_token().is_none_or(str::is_empty) {
-                        break;
-                    }
+        collect_inventory_pages(
+            config,
+            account_id,
+            S3_LIST_BUCKETS,
+            evidence,
+            risk_notes,
+            |page| {
+                for name in page.bucket_names {
+                    resources.push(ResourceExposure {
+                        resource_type: "s3_bucket".into(),
+                        name: format!("arn:{partition}:s3:::{name}"),
+                        permissions: permissions_for_prefix(permissions, "s3."),
+                        risk: "medium".into(),
+                        reason: "S3 bucket visible to the identity".into(),
+                    });
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    record_inventory_probe(
-                        evidence,
-                        "s3",
-                        "s3.ListBuckets",
-                        config,
-                        account_id,
-                        page_count + 1,
-                        Some(iam_error_message(&err).as_str()),
-                    );
-                    record_enumeration_error("s3", &err, risk_notes);
-                    break;
-                }
-            }
-        }
+                page.continuation_token
+            },
+        )
+        .await;
     }
 
     if no_permissions || can_read(permissions, "ec2.") {
@@ -3078,7 +2950,7 @@ async fn discover_bedrock(
             .model_summaries()
             .filter_map(|model| Some((model.model_id()?, model.model_arn()?)))
             .collect();
-        summaries.sort_by_key(|&(id, _)| id);
+        crate::util::sort_stable_by(&mut summaries, |left, right| left.0.cmp(right.0));
         probe.attributes.insert("model_count".into(), summaries.len().to_string());
         if summaries.len() > MAX_BEDROCK_MODELS {
             push_unique_note(
@@ -3352,19 +3224,17 @@ async fn load_config_from_path(path: Option<&Path>) -> Result<SdkConfig> {
 }
 
 async fn load_config(credentials: Option<Credentials>) -> Result<SdkConfig> {
-    let mut loader = aws_config::defaults(BehaviorVersion::latest());
-
-    if let Some(creds) = credentials {
-        loader = loader.credentials_provider(creds);
-    }
-
-    Ok(loader.load().await)
+    Ok(crate::aws_auth::load_aws_sdk_config(crate::aws_auth::AwsLoadOptions {
+        credentials,
+        ..Default::default()
+    })
+    .await)
 }
 
 fn load_credentials_from_file(path: &Path) -> Result<Credentials> {
     let raw = std::fs::read_to_string(path).context("Failed to read AWS credential file")?;
 
-    if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+    if let Ok(value) = serde_json::from_slice::<Value>(raw.as_bytes()) {
         return credentials_from_json(&value);
     }
 
@@ -3512,23 +3382,11 @@ fn iam_error_message<
     }
 }
 
-fn record_iam_error<
-    E: std::error::Error + Send + Sync + 'static + std::fmt::Display + ProvideErrorMetadata,
->(
-    err: SdkError<E>,
-    risk_notes: &mut Vec<String>,
-    context: &str,
-) {
+fn record_iam_error(err: iam::IamError, risk_notes: &mut Vec<String>, context: &str) {
     let _ = map_iam_error(err, risk_notes, context);
 }
 
-fn map_iam_error<
-    E: std::error::Error + Send + Sync + 'static + std::fmt::Display + ProvideErrorMetadata,
->(
-    err: SdkError<E>,
-    risk_notes: &mut Vec<String>,
-    context: &str,
-) -> anyhow::Error {
+fn map_iam_error(err: iam::IamError, risk_notes: &mut Vec<String>, context: &str) -> anyhow::Error {
     let message = iam_error_message(&err);
     if iam_error_is_access_denied(&err) {
         push_unique_note(
@@ -3605,22 +3463,28 @@ mod tests {
         }
     }
 
-    fn bedrock_test_client(server: &MockServer) -> BedrockClient {
-        use aws_credential_types::{Token, provider::token::SharedTokenProvider};
+    fn plain_http_test_client() -> aws_smithy_runtime_api::client::http::SharedHttpClient {
         use aws_smithy_runtime_api::client::http::{SharedHttpConnector, http_client_fn};
 
-        // Use a plain HTTP client without loading OS root certificates so local wiremock tests
-        // avoid macOS Security.framework/trustd contention under parallel test execution.
+        // Use a dedicated plain HTTP client without idle connection pooling or OS root
+        // certificates so parallel local wiremock tests do not contend on Security.framework,
+        // trustd, or a process-global pool spanning separate tokio test runtimes.
         let http = reqwest::Client::builder()
             .no_proxy()
+            .pool_max_idle_per_host(0)
             .tls_certs_only(std::iter::empty())
             .build()
             .expect("plain HTTP test client should build");
         let connector = SharedHttpConnector::new(PlainHttpTestConnector(http));
+        http_client_fn(move |_, _| connector.clone())
+    }
+
+    fn bedrock_test_client(server: &MockServer) -> BedrockClient {
+        use aws_credential_types::{Token, provider::token::SharedTokenProvider};
 
         let config = SdkConfig::builder()
             .behavior_version(BehaviorVersion::latest())
-            .region(aws_config::Region::new("us-west-2"))
+            .region(Region::new("us-west-2"))
             .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
                 "AKIAEXAMPLE",
                 "test-secret",
@@ -3629,7 +3493,7 @@ mod tests {
                 "test",
             )))
             .token_provider(SharedTokenProvider::new(Token::new("unrelated-token", None)))
-            .http_client(http_client_fn(move |_, _| connector.clone()))
+            .http_client(plain_http_test_client())
             .retry_config(RetryConfig::disabled())
             .endpoint_url(server.uri())
             .build();
@@ -4101,7 +3965,7 @@ mod tests {
         }
         let config = SdkConfig::builder()
             .behavior_version(BehaviorVersion::latest())
-            .region(aws_config::Region::new("us-west-2"))
+            .region(Region::new("us-west-2"))
             .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
                 "AKIAEXAMPLE",
                 "test-secret",
@@ -4109,6 +3973,7 @@ mod tests {
                 None,
                 "test",
             )))
+            .http_client(plain_http_test_client())
             .endpoint_url(server.uri())
             .retry_config(RetryConfig::disabled())
             .build();
@@ -4190,8 +4055,9 @@ mod tests {
             );
             let config = SdkConfig::builder()
                 .behavior_version(BehaviorVersion::latest())
-                .region(aws_config::Region::new("us-west-2"))
+                .region(Region::new("us-west-2"))
                 .credentials_provider(SharedCredentialsProvider::new(credentials))
+                .http_client(plain_http_test_client())
                 .endpoint_url(server.uri())
                 .retry_config(RetryConfig::disabled())
                 .build();
@@ -4242,10 +4108,11 @@ mod tests {
             )).with_priority(10).mount(&server).await;
         let config = SdkConfig::builder()
             .behavior_version(BehaviorVersion::latest())
-            .region(aws_config::Region::new("us-west-2"))
+            .region(Region::new("us-west-2"))
             .credentials_provider(aws_credential_types::provider::SharedCredentialsProvider::new(
                 Credentials::new("AKIAEXAMPLE", "test-secret", None, None, "test"),
             ))
+            .http_client(plain_http_test_client())
             .endpoint_url(server.uri())
             .retry_config(RetryConfig::disabled())
             .build();
@@ -4291,10 +4158,11 @@ mod tests {
             .await;
         let config = SdkConfig::builder()
             .behavior_version(BehaviorVersion::latest())
-            .region(aws_config::Region::new("us-west-2"))
+            .region(Region::new("us-west-2"))
             .credentials_provider(aws_credential_types::provider::SharedCredentialsProvider::new(
                 Credentials::new("AKIAEXAMPLE", "test-secret", None, None, "test"),
             ))
+            .http_client(plain_http_test_client())
             .endpoint_url(server.uri())
             .retry_config(RetryConfig::disabled())
             .build();
@@ -4365,7 +4233,7 @@ mod tests {
 
     #[test]
     fn region_selection_preserves_the_default_and_rejects_unbounded_scopes() {
-        let config = SdkConfig::builder().region(aws_config::Region::new("cn-north-1")).build();
+        let config = SdkConfig::builder().region(Region::new("cn-north-1")).build();
         let selected = regional_configs(&config, &[]).unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].region().unwrap().as_ref(), "cn-north-1");
@@ -4411,12 +4279,13 @@ mod tests {
                 .await;
             let config = SdkConfig::builder()
                 .behavior_version(BehaviorVersion::latest())
-                .region(aws_config::Region::new("cn-north-1"))
+                .region(Region::new("cn-north-1"))
                 .credentials_provider(
                     aws_credential_types::provider::SharedCredentialsProvider::new(
                         Credentials::new("AKIAEXAMPLE", "test-secret", None, None, "test"),
                     ),
                 )
+                .http_client(plain_http_test_client())
                 .endpoint_url(server.uri())
                 .retry_config(RetryConfig::disabled())
                 .build();
@@ -4482,7 +4351,7 @@ mod tests {
                 .await;
             let config = SdkConfig::builder()
                 .behavior_version(BehaviorVersion::latest())
-                .region(aws_config::Region::new("us-gov-west-1"))
+                .region(Region::new("us-gov-west-1"))
                 .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
                     "AKIAEXAMPLE",
                     "test-secret",
@@ -4490,6 +4359,7 @@ mod tests {
                     None,
                     "test",
                 )))
+                .http_client(plain_http_test_client())
                 .endpoint_url(server.uri())
                 .retry_config(RetryConfig::disabled())
                 .build();

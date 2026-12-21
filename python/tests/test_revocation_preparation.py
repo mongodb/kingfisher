@@ -78,9 +78,9 @@ def test_builtin_github_family_and_veles_namespace():
     plan = Revoker(rules).prepare(token, provider="github")
     assert list(plan.rule_ids) == expected
     assert plan.candidate_rule_ids == ("betterleaks.github-pat",)
-    veles_id = "veles.secrets/slackappconfigaccesstoken"
+    veles_id = "veles.secrets/slackappconfigrefreshtoken"
     assert rules.resolve(veles_id) == [veles_id]
-    assert rules.resolve("slackappconfigaccesstoken") == [veles_id]
+    assert rules.resolve("slackappconfigrefreshtoken") == [veles_id]
 
 
 @pytest.mark.parametrize("selector", ["github", "custom.github-pat", "GitHub personal access token", None])

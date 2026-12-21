@@ -10,13 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use aws_config::{
-    BehaviorVersion, SdkConfig,
-    meta::region::ProvideRegion,
-    profile::{ProfileFileCredentialsProvider, ProfileFileRegionProvider},
-    provider_config::ProviderConfig,
-};
-use aws_types::region::Region;
+use aws_types::SdkConfig;
 use liquid::{Object, ValueView, model::Value};
 use reqwest::Client;
 use tracing::debug;
@@ -59,39 +53,24 @@ fn has_non_default_aws_options(args: &RevokeArgs) -> bool {
 
 async fn load_aws_responder_config(args: &RevokeArgs) -> Option<SdkConfig> {
     if let Some(profile) = args.aws_profile.as_deref() {
-        let region = match args.aws_region.as_deref() {
-            Some(region) => Region::new(region.to_owned()),
-            None => ProfileFileRegionProvider::builder()
-                .profile_name(profile)
-                .build()
-                .region()
-                .await
-                .unwrap_or_else(|| Region::new("us-east-1")),
-        };
-        let provider_config = ProviderConfig::without_region().with_region(Some(region.clone()));
-        let credentials = ProfileFileCredentialsProvider::builder()
-            .configure(&provider_config)
-            .profile_name(profile)
-            .build();
         Some(
-            aws_config::defaults(BehaviorVersion::latest())
-                .profile_name(profile)
-                .region(region)
-                .credentials_provider(credentials)
-                .load()
-                .await,
+            crate::aws_auth::load_aws_sdk_config(crate::aws_auth::AwsLoadOptions {
+                profile: Some(profile.to_owned()),
+                profile_only: true,
+                region: args.aws_region.clone(),
+                prefer_profile_region: true,
+                ..Default::default()
+            })
+            .await,
         )
     } else if args.aws_use_default_credentials {
-        let loader = aws_config::defaults(BehaviorVersion::latest());
-        let loader = match args.aws_region.as_deref() {
-            Some(region) => loader.region(Region::new(region.to_owned())),
-            None => loader,
-        };
-        let config = loader.load().await;
-        Some(match config.region() {
-            Some(_) => config,
-            None => config.to_builder().region(Region::new("us-east-1")).build(),
-        })
+        Some(
+            crate::aws_auth::load_aws_sdk_config(crate::aws_auth::AwsLoadOptions {
+                region: args.aws_region.clone(),
+                ..Default::default()
+            })
+            .await,
+        )
     } else {
         None
     }
@@ -640,7 +619,7 @@ pub async fn run_direct_revocation_detailed(
     }
 
     let aws_responder_config =
-        if has_aws_revocation { load_aws_responder_config(args).await } else { None };
+        if has_aws_revocation { Box::pin(load_aws_responder_config(args)).await } else { None };
 
     if num_matching_rules > 1 {
         debug!("Rule selector '{}' matches {} rules, trying all", args.rule, num_matching_rules);
@@ -669,7 +648,7 @@ pub async fn run_direct_revocation_detailed(
         debug!("Trying rule: {} ({})", rule_name, rule_id);
 
         if global_args.http_fallbacks {
-            let globals = validated_fallback_globals(
+            let globals = Box::pin(validated_fallback_globals(
                 args,
                 global_args,
                 allow_internal_ips,
@@ -677,7 +656,7 @@ pub async fn run_direct_revocation_detailed(
                 &secret,
                 &parser,
                 &endpoint_overrides,
-            )
+            ))
             .await?;
             let fallback_id =
                 globals.get("VALIDATION_FALLBACK_ID").map(|value| value.to_kstr().to_string());
@@ -802,7 +781,9 @@ pub async fn run_direct_revocation_detailed(
                         options = options.with_region(region);
                     }
 
-                    match revoke_aws_access_key_with_options(&akid, &secret, options).await {
+                    match Box::pin(revoke_aws_access_key_with_options(&akid, &secret, options))
+                        .await
+                    {
                         Ok(outcome) => {
                             let status = CliRevocationStatus::from_aws(outcome.status);
                             (
@@ -836,13 +817,13 @@ pub async fn run_direct_revocation_detailed(
                     .collect::<Vec<_>>();
                 let result = tokio::time::timeout(
                     timeout,
-                    kingfisher_scanner::validation::betterleaks::revoke_detailed(
+                    Box::pin(kingfisher_scanner::validation::betterleaks::revoke_detailed(
                         config,
                         &captures,
                         &globals,
                         client,
                         allow_internal_ips,
-                    ),
+                    )),
                 )
                 .await
                 .context(RevocationSubmitted)
@@ -853,29 +834,32 @@ pub async fn run_direct_revocation_detailed(
             Revocation::GCP => {
                 let key_id_override = get_global_var(&globals, "KEY_ID")
                     .or_else(|| get_global_var(&globals, "PRIVATE_KEY_ID"));
-                let result =
-                    match revoke_gcp_service_account_key(&secret, key_id_override.as_deref()).await
-                    {
-                        Ok(outcome) => DirectRevocationResult {
-                            rule_id: String::new(),
-                            rule_name: String::new(),
-                            revoked: outcome.revoked,
-                            status_code: outcome.status_code,
-                            message: outcome.message,
-                        },
-                        Err(e) => DirectRevocationResult {
-                            rule_id: String::new(),
-                            rule_name: String::new(),
-                            revoked: false,
-                            status_code: None,
-                            message: format!("GCP revocation error: {}", e),
-                        },
-                    };
+                let result = match Box::pin(revoke_gcp_service_account_key(
+                    &secret,
+                    key_id_override.as_deref(),
+                ))
+                .await
+                {
+                    Ok(outcome) => DirectRevocationResult {
+                        rule_id: String::new(),
+                        rule_name: String::new(),
+                        revoked: outcome.revoked,
+                        status_code: outcome.status_code,
+                        message: outcome.message,
+                    },
+                    Err(e) => DirectRevocationResult {
+                        rule_id: String::new(),
+                        rule_name: String::new(),
+                        revoked: false,
+                        status_code: None,
+                        message: format!("GCP revocation error: {}", e),
+                    },
+                };
                 let status = CliRevocationStatus::from_revoked(result.revoked);
                 (result, status)
             }
             Revocation::Http(http_revocation) => {
-                let result = execute_http_revocation_with_policy(
+                let result = Box::pin(execute_http_revocation_with_policy(
                     http_revocation,
                     &globals,
                     client,
@@ -883,13 +867,13 @@ pub async fn run_direct_revocation_detailed(
                     timeout,
                     args.retries,
                     allow_internal_ips,
-                )
+                ))
                 .await;
                 http_revocation_outcome(result)
             }
             Revocation::HttpMultiStep(multi_step) => {
                 let mut globals_mut = globals.clone();
-                let result = execute_multi_step_revocation_with_policy(
+                let result = Box::pin(execute_multi_step_revocation_with_policy(
                     multi_step,
                     &mut globals_mut,
                     client,
@@ -897,7 +881,7 @@ pub async fn run_direct_revocation_detailed(
                     timeout,
                     args.retries,
                     allow_internal_ips,
-                )
+                ))
                 .await;
                 http_revocation_outcome(result)
             }
@@ -996,16 +980,23 @@ pub fn print_detailed_results(
                     label.to_string()
                 };
 
-                println!("Rule:     {} ({})", result.rule_name, result.rule_id);
+                println!(
+                    "Rule:     {} ({})",
+                    kingfisher_core::sanitize_terminal_line(&result.rule_name),
+                    kingfisher_core::sanitize_terminal_line(&result.rule_id),
+                );
                 println!("Result:   {}", result_text);
                 if let Some(id) = &detailed.fallback_id {
-                    println!("Fallback: {}", id);
+                    println!("Fallback: {}", kingfisher_core::sanitize_terminal_line(id));
                 }
                 if let Some(status) = result.status_code {
                     println!("Status:   {}", status);
                 }
                 if !result.message.is_empty() {
-                    println!("Response: {}", result.message);
+                    println!(
+                        "Response: {}",
+                        kingfisher_core::sanitize_terminal_line(&result.message)
+                    );
                 }
             }
         }
@@ -1048,7 +1039,7 @@ fn build_revoke_http_client(
         .timeout(timeout)
         .user_agent(GLOBAL_USER_AGENT.as_str());
     if compressed {
-        builder = builder.gzip(true).deflate(true).brotli(true);
+        builder = builder.gzip(true).deflate(true);
     }
     if !allow_internal_ips {
         builder = builder.dns_resolver(std::sync::Arc::new(

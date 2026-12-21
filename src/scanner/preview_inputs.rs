@@ -297,17 +297,16 @@ fn write_content_filters(out: &mut impl Write, args: &ScanArgs) -> io::Result<()
             write_field(out, label, values.join(", "))?;
         }
     }
+    if filters.exclude_vendor {
+        write_field(out, "Exclude vendor preset", "enabled")?;
+    }
     if filters.max_file_size_bytes().is_some() {
         write_field(out, "Maximum file size", format_args!("{} MB", filters.max_file_size_mb))?;
     } else {
         write_field(out, "Maximum file size", "unlimited")?;
     }
     if let Some(modified_after) = filters.modified_after {
-        write_field(
-            out,
-            "Modified after",
-            modified_after.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
-        )?;
+        write_field(out, "Modified after", crate::util::format_rfc3339_auto_si(modified_after))?;
     }
     write_field(out, "Binary files", if filters.no_binary { "excluded" } else { "included" })?;
     if filters.no_extract_archives {

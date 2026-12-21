@@ -411,14 +411,14 @@ fn confidence_filter_does_not_bypass_serde_revocation_security_checks() {
         Rules::from_paths_and_contents([(path.as_path(), yaml.as_bytes())], Confidence::High)
             .err()
             .expect("Serde security rejects the low-confidence rule before filtering");
-    assert!(matches!(
-        memory.downcast_ref::<RulesError>(),
-        Some(RulesError::InvalidResponseMatcherVariant(_, _, _))
-    ));
+    assert!(matches!(memory.downcast_ref::<RulesError>(), Some(RulesError::YamlParseError(_))));
+    assert!(memory.to_string().contains("OAuth2 auth is supported for validation only"));
+    assert!(!memory.to_string().contains("at line 1 column"));
     let file = Rules::from_yaml_file(&path, Confidence::High)
         .err()
         .expect("file loading must reject the same forbidden auth before filtering");
     assert!(matches!(file.downcast_ref::<RulesError>(), Some(RulesError::YamlParseError(_))));
+    assert!(!file.to_string().contains("at line 1 column"));
     for error in [raw_error, memory.to_string(), file.to_string()] {
         assert!(!error.contains(password));
         assert!(!error.contains(client_secret));

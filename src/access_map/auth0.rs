@@ -1,46 +1,33 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use reqwest::{Client, header};
-use serde::Deserialize;
 use tracing::warn;
 
 use crate::cli::commands::access_map::AccessMapArgs;
-use crate::validation::GLOBAL_USER_AGENT;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 // ---------------------------------------------------------------------------
 // API response types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
 struct TokenResponse {
     access_token: String,
-    #[serde(default)]
     token_type: String,
-    #[serde(default)]
     scope: String,
-    #[serde(default)]
     expires_in: i64,
 }
 
-#[derive(Debug, Deserialize)]
 struct Auth0Client {
-    #[serde(default)]
     client_id: String,
-    #[serde(default)]
     name: String,
-    #[serde(default)]
     app_type: String,
 }
 
-#[derive(Debug, Deserialize)]
 struct Auth0ResourceServer {
-    #[serde(default)]
     identifier: String,
-    #[serde(default)]
     name: String,
 }
 
@@ -79,14 +66,13 @@ enum ScopeCategory {
 // ---------------------------------------------------------------------------
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().ok_or_else(|| {
-        anyhow!(
-            "Auth0 access-map requires a credential file with client_id, client_secret, and domain"
-        )
-    })?;
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read Auth0 credential file from {}", path.display()))?;
-    let json: serde_json::Value = serde_json::from_str(&raw).context(
+    let raw = super::read_credential_file(
+        args,
+        "Auth0 credential file",
+        "Auth0 access-map requires a credential file with client_id, client_secret, and domain",
+    )?;
+    let json = super::parse_json_value(
+        raw.as_bytes(),
         "Auth0 credential file must be valid JSON with client_id, client_secret, and domain",
     )?;
 
@@ -111,10 +97,7 @@ pub async fn map_access_from_credentials(
     client_secret: &str,
     domain: &str,
 ) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Auth0 HTTP client")?;
+    let client = super::build_http_client("Auth0", None)?;
 
     let domain = normalize_domain(domain);
     let mut risk_notes: Vec<String> = Vec::new();
@@ -200,12 +183,7 @@ pub async fn map_access_from_credentials(
         });
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     Ok(AccessMapResult {
         cloud: "auth0".into(),
@@ -266,20 +244,24 @@ async fn fetch_token(
         "grant_type": "client_credentials",
     });
 
-    let resp = client
-        .post(format!("https://{domain}/oauth/token"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json")
-        .json(&body)
-        .send()
-        .await
-        .context("Auth0 access-map: failed to exchange client credentials")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!("Auth0 access-map: token exchange failed with HTTP {}", resp.status()));
-    }
-
-    resp.json::<TokenResponse>().await.context("Auth0 access-map: invalid token response JSON")
+    let v = super::send_for_json(
+        client
+            .post(format!("https://{domain}/oauth/token"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json")
+            .json(&body),
+        "Auth0 access-map: failed to exchange client credentials",
+        "Auth0 access-map: token exchange failed with",
+        "Auth0 access-map: invalid token response JSON",
+    )
+    .await?;
+    Ok(TokenResponse {
+        access_token: super::json_string(&v, "access_token")
+            .ok_or_else(|| anyhow!("Auth0 access-map: invalid token response JSON"))?,
+        token_type: super::json_string(&v, "token_type").unwrap_or_default(),
+        scope: super::json_string(&v, "scope").unwrap_or_default(),
+        expires_in: super::json_i64(&v, "expires_in").unwrap_or(0),
+    })
 }
 
 async fn fetch_clients(
@@ -287,19 +269,24 @@ async fn fetch_clients(
     access_token: &str,
     domain: &str,
 ) -> Result<Vec<Auth0Client>> {
-    let resp = client
-        .get(format!("https://{domain}/api/v2/clients"))
-        .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Auth0 access-map: failed to list clients")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!("Auth0 access-map: client listing returned HTTP {}", resp.status()));
-    }
-
-    resp.json::<Vec<Auth0Client>>().await.context("Auth0 access-map: invalid client list JSON")
+    let v = super::bearer_get_json(
+        client,
+        &format!("https://{domain}/api/v2/clients"),
+        access_token,
+        "Auth0 access-map: failed to list clients",
+        "Auth0 access-map: client listing returned",
+        "Auth0 access-map: invalid client list JSON",
+    )
+    .await?;
+    let arr = v.as_array().ok_or_else(|| anyhow!("Auth0 access-map: invalid client list JSON"))?;
+    Ok(arr
+        .iter()
+        .map(|c| Auth0Client {
+            client_id: super::json_string(c, "client_id").unwrap_or_default(),
+            name: super::json_string(c, "name").unwrap_or_default(),
+            app_type: super::json_string(c, "app_type").unwrap_or_default(),
+        })
+        .collect())
 }
 
 async fn fetch_resource_servers(
@@ -307,32 +294,23 @@ async fn fetch_resource_servers(
     access_token: &str,
     domain: &str,
 ) -> Result<Vec<Auth0ResourceServer>> {
-    let resp = client
-        .get(format!("https://{domain}/api/v2/resource-servers"))
-        .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Auth0 access-map: failed to list resource servers")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Auth0 access-map: resource server listing returned HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json::<Vec<Auth0ResourceServer>>()
-        .await
-        .context("Auth0 access-map: invalid resource server list JSON")
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
+    let v = super::bearer_get_json(
+        client,
+        &format!("https://{domain}/api/v2/resource-servers"),
+        access_token,
+        "Auth0 access-map: failed to list resource servers",
+        "Auth0 access-map: resource server listing returned",
+        "Auth0 access-map: invalid resource server list JSON",
+    )
+    .await?;
+    let arr = v
+        .as_array()
+        .ok_or_else(|| anyhow!("Auth0 access-map: invalid resource server list JSON"))?;
+    Ok(arr
+        .iter()
+        .map(|rs| Auth0ResourceServer {
+            identifier: super::json_string(rs, "identifier").unwrap_or_default(),
+            name: super::json_string(rs, "name").unwrap_or_default(),
+        })
+        .collect())
 }

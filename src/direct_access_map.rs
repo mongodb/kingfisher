@@ -65,7 +65,7 @@ pub async fn run_direct_access_map(
     args: &BlastRadiusArgs,
     global_args: &GlobalArgs,
 ) -> Result<Vec<DirectAccessMapResult>> {
-    let activity_before = chrono::Utc::now();
+    let activity_before = jiff::Timestamp::now();
     args.analysis.validate()?;
     let internal_ip_policy = RuleInternalIpPolicy::from_global_args(global_args)?;
     let rule_selector = args
@@ -102,7 +102,7 @@ pub async fn run_direct_access_map(
             template_vars.insert("AWS_SECRET_ACCESS_KEY".to_string());
         }
 
-        let globals = build_globals(
+        let mut globals = build_globals(
             rule.id(),
             &secret,
             &args.args,
@@ -110,6 +110,7 @@ pub async fn run_direct_access_map(
             &template_vars,
             &endpoint_overrides,
         )?;
+        crate::direct_validate::backfill_named_captures_from_secret(rule, &secret, &mut globals);
         let variables = globals
             .iter()
             .filter(|(name, _)| name.as_str() != "TOKEN")
@@ -127,6 +128,7 @@ pub async fn run_direct_access_map(
             &secret,
             variables,
             internal_ip_policy.clone(),
+            global_args.tls_mode,
         );
         if requests.is_empty() {
             continue;
@@ -174,7 +176,10 @@ pub fn print_results(
 ) -> Result<()> {
     let mut writer = get_writer_for_file_or_stdout(output)?;
     match format {
-        "json" => writeln!(writer, "{}", serde_json::to_string_pretty(results)?)?,
+        "json" => {
+            serde_json::to_writer_pretty(&mut *writer, &serde_json::to_value(results)?)?;
+            writeln!(writer)?;
+        }
         "toon" => writeln!(
             writer,
             "{}",
@@ -195,7 +200,8 @@ pub fn print_results(
                     writeln!(writer)?;
                 }
                 writeln!(writer, "Rule: {} ({})", result.rule_name, result.rule_id)?;
-                writeln!(writer, "{}", serde_json::to_string_pretty(&result.result)?)?;
+                serde_json::to_writer_pretty(&mut *writer, &serde_json::to_value(&result.result)?)?;
+                writeln!(writer)?;
             }
         }
     }
@@ -204,7 +210,7 @@ pub fn print_results(
 
 /// Build an interactive viewer envelope for direct blast-radius results.
 pub fn build_viewer_report_bytes(results: &[DirectAccessMapResult]) -> Result<Vec<u8>> {
-    let generated_at = chrono::Local::now().to_rfc3339();
+    let generated_at = crate::util::format_zoned_rfc3339(&jiff::ZonedDateTime::now());
     let mut findings = Vec::with_capacity(results.len());
     let mut access_map = Vec::with_capacity(results.len());
 
@@ -283,7 +289,10 @@ pub fn build_viewer_report_bytes(results: &[DirectAccessMapResult]) -> Result<Ve
         }),
     };
 
-    Ok(serde_json::to_vec_pretty(&envelope)?)
+    let mut bytes = Vec::new();
+    let value = serde_json::to_value(&envelope)?;
+    serde_json::to_writer_pretty(&mut bytes as &mut dyn std::io::Write, &value)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]

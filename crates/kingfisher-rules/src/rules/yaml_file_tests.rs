@@ -166,6 +166,64 @@ fn legacy_yaml_entrypoints_preserve_defaults_anchors_and_block_scalars() {
 }
 
 #[test]
+fn legacy_unit_actions_allow_null_content_and_extra_metadata() {
+    for action in
+        ["{type: AWS, content: null, note: legacy}", "{note: legacy, content: null, type: AWS}"]
+    {
+        let document = format!(
+            "rules:\n  - id: acme.legacy\n    name: Legacy\n    pattern: token\n    validation: {action}\n    revocation: {action}\n"
+        );
+        let file = YamlTestFile::new(document.as_bytes());
+        let rules = Rules::from_yaml_file(&file.0, Confidence::Low).unwrap();
+        let rule = &rules.rules["acme.legacy"];
+        assert_eq!(rule.validation, Some(Validation::AWS));
+        assert_eq!(rule.revocation, Some(Revocation::AWS));
+    }
+    for invalid in ["{type: AWS, content: text}", "{content: {}, type: AWS}"] {
+        assert!(yaml_serde::from_str::<Validation>(invalid).is_err());
+        assert!(yaml_serde::from_str::<Revocation>(invalid).is_err());
+    }
+}
+
+#[test]
+fn legacy_plain_yaml_strings_keep_their_exact_spelling() {
+    let document = br#"rules:
+  - id: acme.digits
+    name: 1.0
+    pattern: '(\d{5})'
+    examples: [12345, 0xA1B2]
+    negative_examples: [FALSE, null, 1e3]
+    validation:
+      type: Http
+      content:
+        request:
+          method: GET
+          url: https://example.invalid
+          headers:
+            X-Version: 1.0
+          response_matcher:
+            - type: StatusMatch
+              status: [200]
+"#;
+    let file = YamlTestFile::new(document);
+    let raw: RawRules = load_yaml_file(&file.0).unwrap();
+    let expected = &raw.rules[0];
+    assert_eq!(expected.name, "1.0");
+    assert_eq!(expected.examples, ["12345", "0xA1B2"]);
+    assert_eq!(expected.negative_examples, ["FALSE", "null", "1e3"]);
+    let Some(Validation::Http(action)) = &expected.validation else { panic!() };
+    assert_eq!(action.request.headers["X-Version"], "1.0");
+
+    let loaded = Rules::from_yaml_file(&file.0, Confidence::Low).unwrap();
+    assert_eq!(&loaded.rules["acme.digits"], expected);
+    let memory =
+        Rules::from_paths_and_contents([(file.0.as_path(), document.as_slice())], Confidence::Low)
+            .unwrap();
+    assert_eq!(memory.rules, loaded.rules);
+    assert_eq!(RuleSyntax::from_yaml_file(&file.0).unwrap(), raw.rules);
+}
+
+#[test]
 fn runtime_policy_follows_the_winning_rule_definition() {
     let allowed = YamlTestFile::new(
         br#"rules:
@@ -337,4 +395,48 @@ fn legacy_yaml_parse_errors_keep_locations_paths_and_duplicate_key_rejection() {
         location.line(),
         location.column()
     )));
+
+    // Valid YAML with a schema error must not fabricate synthetic JSON `line 1 column <offset>`.
+    let bad_schema = "rules:\n  - id: acme.bad_matcher\n    name: Bad\n    pattern: (tok)\n    validation:\n      type: Http\n      content:\n        request:\n          method: GET\n          url: https://example.invalid\n          response_matcher:\n            - negative: true\n";
+    let schema_file = YamlTestFile::new(bad_schema.as_bytes());
+    let syntax_err = RuleSyntax::from_yaml_file(&schema_file.0).unwrap_err().to_string();
+    assert!(
+        !syntax_err.contains("at line 1 column"),
+        "unexpected fabricated JSON location: {syntax_err}"
+    );
+
+    // ReportResponse rejects unknown / non-ReportResponse matcher keys.
+    for invalid in [
+        r#"{"negative": true}"#,
+        r#"{"report_response": true, "negative": true}"#,
+        r#"{"match_all_words": true}"#,
+        r#"{"match_all_status": false}"#,
+        r#"{"match_all_values": true}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<crate::rule::ResponseMatcher>(invalid).is_err(),
+            "expected ReportResponse rejection for {invalid}"
+        );
+    }
+    assert!(
+        serde_json::from_str::<crate::rule::ResponseMatcher>(r#"{"report_response": false}"#)
+            .is_ok()
+    );
+
+    // RuleSyntax::from_yaml_file must expand hoisted global filters and suffixes.
+    let hoisted = r#"betterleaks_global_filter:
+  kind: bool
+  value: true
+betterleaks_filter_suffixes:
+  acme.one:
+    kind: bool
+    value: false
+rules:
+  - id: acme.one
+    name: One
+    pattern: (one)
+"#;
+    let hoisted_file = YamlTestFile::new(hoisted.as_bytes());
+    let loaded = RuleSyntax::from_yaml_file(&hoisted_file.0).unwrap();
+    assert!(loaded[0].betterleaks_filter.is_some(), "hoisted global filter must be expanded");
 }

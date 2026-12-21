@@ -1,28 +1,16 @@
-use gcloud_auth::{
-    credentials::CredentialsFile, project::Config, token::DefaultTokenSourceProvider,
-};
+use kingfisher::gcs::{CredentialsFile, TokenProvider};
 use rsa::{
     PrivateKey,
     pkcs8::{EncodePrivateKey, LineEnding},
 };
 use serde_json::json;
-use token_source::TokenSourceProvider;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{body_string_contains, method, path},
 };
 
-fn auth_config() -> Config<'static> {
-    Config::default().with_scopes(&[
-        "https://www.googleapis.com/auth/cloud-platform",
-        "https://www.googleapis.com/auth/devstorage.full_control",
-    ])
-}
-
-async fn token_provider(credentials: CredentialsFile) -> DefaultTokenSourceProvider {
-    DefaultTokenSourceProvider::new_with_credentials(auth_config(), Box::new(credentials))
-        .await
-        .unwrap()
+async fn token_provider(credentials: CredentialsFile) -> TokenProvider {
+    TokenProvider::new_with_credentials(credentials).await.unwrap()
 }
 
 /// Keep this in its own test binary: GCS must be able to sign its first JWT
@@ -59,11 +47,10 @@ async fn service_account_authentication_works_without_prior_jwt_initialization()
         .unwrap(),
     )
     .unwrap();
-    let credentials =
-        CredentialsFile::new_from_file(path.to_string_lossy().into_owned()).await.unwrap();
+    let credentials = CredentialsFile::new_from_file(&path).await.unwrap();
     let provider = token_provider(credentials).await;
     for _ in 0..3 {
-        let token = provider.token_source().token().await.unwrap();
+        let token = provider.token().await.unwrap();
         assert_eq!(token, "Bearer fixture-access-token");
     }
     server.verify().await;
@@ -73,9 +60,9 @@ async fn service_account_authentication_works_without_prior_jwt_initialization()
 async fn application_default_credentials_load_from_environment_and_gcloud_files() {
     const CHILD: &str = "KINGFISHER_GCS_ADC_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        let provider = DefaultTokenSourceProvider::new(auth_config()).await.unwrap();
+        let provider = TokenProvider::new_default().await.unwrap();
         for _ in 0..3 {
-            assert_eq!(provider.token_source().token().await.unwrap(), "Bearer adc-token");
+            assert_eq!(provider.token().await.unwrap(), "Bearer adc-token");
         }
         return;
     }
@@ -206,11 +193,10 @@ async fn authorized_user_credentials_refresh_expired_tokens_and_reuse_fresh_toke
         })
         .to_string(),
     )
-    .await
     .unwrap();
     let provider = token_provider(credentials).await;
     for _ in 0..3 {
-        assert_eq!(provider.token_source().token().await.unwrap(), "Bearer refreshed-token");
+        assert_eq!(provider.token().await.unwrap(), "Bearer refreshed-token");
     }
     server.verify().await;
 }

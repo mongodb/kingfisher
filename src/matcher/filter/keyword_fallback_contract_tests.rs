@@ -68,6 +68,11 @@ fn filtered(
 ) -> (bool, Vec<Finding>) {
     let blob = Blob::from_bytes(input.to_vec());
     let mut matches = Vec::new();
+    let sources = [BlobSource {
+        filename: std::borrow::Cow::Borrowed("keyword-fixture.txt"),
+        attributes: None,
+        betterleaks_prefiltered: false,
+    }];
     let confirmed = filter_match(
         database,
         &blob,
@@ -84,14 +89,14 @@ fn filtered(
         None,
         false,
         false,
-        "keyword-fixture.txt",
-        None,
+        &sources,
         None,
         &MatchFilters::new(InlineIgnoreConfig::disabled(), true),
         &std::sync::OnceLock::new(),
         bounded,
         None,
-        &mut BetterleaksFilterLineCache::default(),
+        None,
+        &mut BetterleaksFilterCaches::default(),
     );
     (confirmed, observe(&matches))
 }

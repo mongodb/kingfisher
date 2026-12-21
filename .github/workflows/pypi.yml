@@ -11,6 +11,13 @@ on:
         description: Package this run's tested binaries instead of a public release
         type: boolean
         default: false
+    outputs:
+      artifact_id:
+        description: Immutable artifact ID of the validated cli-pypi-staging upload
+        value: ${{ jobs.build-wheels.outputs.artifact_id }}
+      wheels_sha256:
+        description: Sorted SHA-256 manifest of the validated wheels in cli-pypi-staging
+        value: ${{ jobs.build-wheels.outputs.wheels_sha256 }}
   workflow_dispatch:
     inputs:
       tag:
@@ -24,6 +31,9 @@ jobs:
   build-wheels:
     name: Build PyPI wheels
     runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ steps.staging.outputs.artifact-id }}
+      wheels_sha256: ${{ steps.validate-wheels.outputs.wheels_sha256 }}
     permissions:
       contents: read
     steps:
@@ -176,17 +186,20 @@ jobs:
           ls -la dist-pypi/
 
       - name: Validate every wheel archive before the release gate
+        id: validate-wheels
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           python - <<'PY'
           import email.parser
+          import hashlib
           import os
           from pathlib import Path
           from zipfile import ZipFile
 
-          wheels = list(Path('dist-pypi').glob('*.whl'))
+          wheels = sorted(Path('dist-pypi').glob('*.whl'))
           assert len(wheels) == 6, f'Expected six CLI wheels, found {len(wheels)}'
+          entries = []
           for wheel in wheels:
               with ZipFile(wheel) as archive:
                   assert archive.testzip() is None, f'Corrupt wheel: {wheel}'
@@ -194,8 +207,13 @@ jobs:
                   assert len(metadata) == 1, f'Invalid metadata: {wheel}'
                   headers = email.parser.BytesParser().parsebytes(archive.read(metadata[0]))
                   assert headers['Version'] == os.environ['RELEASE_VERSION'], wheel
+              digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+              entries.append(f'{digest}:{wheel.name}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f"wheels_sha256={','.join(entries)}\n")
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: staging
         with:
           name: cli-pypi-staging
           path: dist-pypi/*.whl

@@ -413,8 +413,8 @@ class RecoveryWorkflowTests(unittest.TestCase):
             with self.subTest(guard=guard):
                 self.assertIn(guard, release_condition)
         self.assertIn("skipIfReleaseExists: true", release_job)
-        for name in ("publish-docker", "publish-pypi"):
-            self.assertIn("needs: [release, publish-ready]", self.job(name))
+        self.assertIn("needs: [release, publish-ready]", self.job("publish-docker"))
+        self.assertIn("needs: [release, publish-ready, prepare-pypi]", self.job("publish-pypi"))
 
     def test_publication_requires_successful_explicit_path_and_keeps_auth_order(self):
         prepare = self.job("prepare-crates")

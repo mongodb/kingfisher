@@ -1,5 +1,6 @@
 use crate::limits::ResourceLimits;
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{Cursor, ErrorKind, Read, Seek},
@@ -48,12 +49,13 @@ use crate::{
     findings_store,
     git_candidates::{GitContentFilter, RetainedGitBlob},
     git_commit_metadata::{CommitMetadata, intern_git_identity},
+    git_pack_cache::{SharedPackCache, install_shared_pack_cache},
     git_repo_enumerator::{GitBlobMetadata, GitBlobSource, MIN_SCANNABLE_BLOB_SIZE},
-    input::scan_repo_from_sync,
+    input::scan_repo_from_sync_with_cache,
     matcher::{Match, Matcher, MatcherStats, NativeScan},
     open_git_repo_with_options,
     origin::{Origin, OriginSet},
-    pyc::extract_pyc_strings_with_limits,
+    pyc::extract_pyc_strings_with_limits_status,
     rule_profiling::ConcurrentRuleProfiler,
     rules_database::RulesDatabase,
     scanner::{
@@ -62,7 +64,7 @@ use crate::{
         util::{is_compressed_content, is_compressed_file, is_pyc_file, is_sqlite_file},
     },
     scanner_pool::ScannerPool,
-    sqlite::extract_sqlite_contents_with_limits,
+    sqlite::extract_sqlite_contents_with_limits_status,
 };
 
 // The optional selection path preserves archive-member or PDF-container selection.
@@ -80,6 +82,180 @@ struct LoadedBlobContext {
     timeout_reported: Option<Arc<AtomicBool>>,
     // The Git prepass scanned the exact bytes of this raw blob without a native hit.
     native_negative: bool,
+    // The Git prepass scanned the exact single-chunk bytes and kept raw Vectorscan hits.
+    prepass_raw_matches: Option<Vec<crate::matcher::RawMatch>>,
+    // Reusable Phase 4 Git decode buffer borrowed during scanning and returned on drop.
+    pooled_git_blob: Option<PooledGitBlob>,
+}
+
+/// Git blobs up to this size decode into each worker's small thread-local scratch buffer.
+const SMALL_GIT_DECODE_BLOB_BYTES: u64 = 1024 * 1024;
+/// Per-worker small decode buffer retention cap (`4 MiB` accommodates `gix`'s `2 * blob + delta`
+/// workspace for blobs up to `1 MiB` without drop/regrow churn, while staying `<= 64 MiB` at 16 cores).
+const MAX_SMALL_GIT_DECODE_CAP: usize = 4 * 1024 * 1024;
+/// Maximum concurrent large (`> 1 MiB`) Git blob inflations/scans during streaming Phase 4.
+/// Bounds simultaneous multi-megabyte `gix` delta workspaces (`2 * blob + deltas`) to 4 slots
+/// instead of `num_cpus` slots, keeping throughput high while preventing large-allocation bloat.
+const MAX_CONCURRENT_LARGE_GIT_DECODES: usize = 4;
+/// Maximum retained capacity per shared large decode buffer so large delta workspaces are reused
+/// instead of dropped and regrown through repeated power-of-two reallocations.
+const MAX_LARGE_GIT_DECODE_CAP: usize = 64 * 1024 * 1024;
+
+type GitDecodeBufPool = Arc<thread_local::ThreadLocal<RefCell<Vec<u8>>>>;
+
+struct LargeDecodePoolState {
+    in_flight: usize,
+    buffers: Vec<Vec<u8>>,
+}
+
+struct SharedLargeGitDecodePool {
+    state: std::sync::Mutex<LargeDecodePoolState>,
+    condvar: std::sync::Condvar,
+    max_in_flight: usize,
+    max_cached_buffers: usize,
+}
+
+impl SharedLargeGitDecodePool {
+    fn new(max_in_flight: usize) -> Self {
+        let max_in_flight = max_in_flight.max(1);
+        Self {
+            state: std::sync::Mutex::new(LargeDecodePoolState {
+                in_flight: 0,
+                buffers: Vec::new(),
+            }),
+            condvar: std::sync::Condvar::new(),
+            max_in_flight,
+            max_cached_buffers: max_in_flight.min(MAX_CONCURRENT_LARGE_GIT_DECODES),
+        }
+    }
+
+    fn acquire(&self, min_cap: usize) -> Vec<u8> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.in_flight >= self.max_in_flight {
+            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.in_flight += 1;
+        // Prefer the smallest cached buffer that already fits `min_cap`, otherwise
+        // reuse the largest cached buffer to minimize power-of-two regrowth.
+        let pick_idx = state
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, buf)| buf.capacity() >= min_cap)
+            .min_by_key(|(_, buf)| buf.capacity())
+            .or_else(|| state.buffers.iter().enumerate().max_by_key(|(_, buf)| buf.capacity()))
+            .map(|(idx, _)| idx);
+        let mut buf = pick_idx.map(|idx| state.buffers.swap_remove(idx)).unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
+    fn cache_buffer_locked(buffers: &mut Vec<Vec<u8>>, max_cached: usize, buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_LARGE_GIT_DECODE_CAP || max_cached == 0 {
+            return;
+        }
+        if buffers.len() < max_cached {
+            buffers.push(buf);
+        } else if let Some(smallest) = buffers.iter_mut().min_by_key(|slot| slot.capacity())
+            && buf.capacity() > smallest.capacity()
+        {
+            *smallest = buf;
+        }
+    }
+
+    fn release(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight = state.in_flight.saturating_sub(1);
+        Self::cache_buffer_locked(&mut state.buffers, self.max_cached_buffers, buf);
+        self.condvar.notify_one();
+    }
+
+    fn donate(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        if buf.capacity() > MAX_LARGE_GIT_DECODE_CAP {
+            return;
+        }
+        if let Ok(mut state) = self.state.try_lock() {
+            Self::cache_buffer_locked(&mut state.buffers, self.max_cached_buffers, buf);
+        }
+    }
+}
+
+enum GitDecodeBufOrigin {
+    Small { small_pool: GitDecodeBufPool, large_pool: Arc<SharedLargeGitDecodePool> },
+    Large(Arc<SharedLargeGitDecodePool>),
+}
+
+struct PooledGitBlobBuffer {
+    data: Vec<u8>,
+    origin: GitDecodeBufOrigin,
+}
+
+impl PooledGitBlobBuffer {
+    fn take(
+        expected_size: Option<u64>,
+        small_pool: &GitDecodeBufPool,
+        large_pool: &Arc<SharedLargeGitDecodePool>,
+    ) -> Self {
+        if let Some(size) = expected_size.filter(|&sz| sz > SMALL_GIT_DECODE_BLOB_BYTES) {
+            let target_cap = usize::try_from(size)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(2)
+                .min(MAX_LARGE_GIT_DECODE_CAP);
+            let data = large_pool.acquire(target_cap);
+            return Self { data, origin: GitDecodeBufOrigin::Large(Arc::clone(large_pool)) };
+        }
+        let mut data = std::mem::take(&mut *small_pool.get_or_default().borrow_mut());
+        data.clear();
+        Self {
+            data,
+            origin: GitDecodeBufOrigin::Small {
+                small_pool: Arc::clone(small_pool),
+                large_pool: Arc::clone(large_pool),
+            },
+        }
+    }
+}
+
+impl std::fmt::Debug for PooledGitBlobBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PooledGitBlobBuffer")
+            .field("len", &self.data.len())
+            .field("capacity", &self.data.capacity())
+            .finish()
+    }
+}
+
+impl Drop for PooledGitBlobBuffer {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.data);
+        buf.clear();
+        match &self.origin {
+            GitDecodeBufOrigin::Large(large_pool) => {
+                large_pool.release(buf);
+            }
+            GitDecodeBufOrigin::Small { small_pool, large_pool } => {
+                if buf.capacity() > MAX_SMALL_GIT_DECODE_CAP {
+                    large_pool.donate(buf);
+                    return;
+                }
+                let cell = small_pool.get_or_default();
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && buf.capacity() > slot.capacity()
+                {
+                    *slot = buf;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PooledGitBlob {
+    id: BlobId,
+    buf: PooledGitBlobBuffer,
+    native_scan: NativeScan,
 }
 
 fn check_pdf_control(
@@ -226,6 +402,7 @@ pub fn enumerate_filesystem_inputs(
     shared_profiler: Arc<ConcurrentRuleProfiler>,
     matcher_stats: &Mutex<MatcherStats>,
     pre_commit_files: Option<&[PathBuf]>,
+    streaming_validator: Option<super::validation::StreamingValidationSender>,
 ) -> Result<bool> {
     let repo_scan_timeout = args.repository_timeout();
     let selection_base = if args.content_filtering_args.path_selection.is_empty() {
@@ -290,13 +467,18 @@ pub fn enumerate_filesystem_inputs(
             };
             (files.to_vec(), limits)
         });
-        let (fs_enumerator, exclude_globset) = if pre_commit_selection.is_some() {
-            (None, crate::build_exclude_globset(&args.content_filtering_args.exclude)?)
+        let effective_excludes = args.content_filtering_args.effective_exclude_patterns();
+        let exclude_globset = crate::build_exclude_globset(&effective_excludes)?;
+        let fs_enumerator = if pre_commit_selection.is_some() || diff_config.is_some() {
+            None
         } else {
-            let fs_enumerator = make_fs_enumerator(args, input_roots.to_vec(), discovered_repos)
-                .context("Failed to initialize filesystem enumerator")?;
-            let exclude_globset = fs_enumerator.as_ref().and_then(|ie| ie.exclude_globset());
-            (fs_enumerator, exclude_globset)
+            make_fs_enumerator(
+                args,
+                input_roots.to_vec(),
+                discovered_repos,
+                exclude_globset.clone(),
+            )
+            .context("Failed to initialize filesystem enumerator")?
         };
         let excludes_for_thread = exclude_globset.clone();
         let channel_size = std::cmp::max(args.num_jobs * 128, 1024);
@@ -334,8 +516,12 @@ pub fn enumerate_filesystem_inputs(
     let scanner_pool = Arc::new(ScannerPool::new(Arc::new(rules_db.vectorscan_db().clone())));
     // Path-only rules can match content negatives. A narrow path selection is
     // also cheaper with eager metadata because it can skip out-of-scope reads.
-    let can_prefilter =
-        args.content_filtering_args.path_selection.is_empty() && !rules_db.has_path_only_rules();
+    // The confirmation prepass treats standalone dependency helpers as clean.
+    let user_safe_list =
+        crate::safe_list::UserSafeList::from_patterns(&args.skip_regex, &args.skip_word)?;
+    let can_prefilter = !args.include_hidden_findings
+        && args.content_filtering_args.path_selection.is_empty()
+        && !rules_db.has_path_only_rules();
     let git_content_filter = can_prefilter.then(|| {
         let filter = GitContentFilter::new(
             Arc::clone(&scanner_pool),
@@ -344,6 +530,8 @@ pub fn enumerate_filesystem_inputs(
             extract_archives,
             args.content_filtering_args.resource_limits(),
         )
+        .with_rules(rules_db, !args.no_safe_list, !args.no_ignore_if_contains)
+        .with_user_safe_list(user_safe_list.clone())
         .with_archive_depth(extraction_depth)
         .with_max_blob_size(max_blob_size);
         if (0..rules_db.num_rules()).any(|index| rules_db.uses_vectorscan_prefilter(index)) {
@@ -389,7 +577,7 @@ pub fn enumerate_filesystem_inputs(
     };
     let (send_ds, recv_ds) = create_datastore_channel(args.num_jobs);
     let datastore_writer_thread =
-        spawn_datastore_writer_thread(datastore, recv_ds, !args.no_dedup)?;
+        spawn_datastore_writer_thread(datastore, recv_ds, !args.no_dedup, streaming_validator)?;
 
     let t1 = Instant::now();
     let had_errors = Arc::new(AtomicBool::new(false));
@@ -408,6 +596,8 @@ pub fn enumerate_filesystem_inputs(
         !args.no_ignore_if_contains,
     )?
     .with_builtin_safe_list(!args.no_safe_list)
+    .with_user_safe_list(user_safe_list)
+    .with_hidden_findings(args.include_hidden_findings)
     .with_resource_limits(args.content_filtering_args.resource_limits());
     let blob_processor_init_time = Mutex::new(t1.elapsed());
     let make_blob_processor = || -> BlobProcessor {
@@ -446,8 +636,14 @@ pub fn enumerate_filesystem_inputs(
                     }
                     Ok(entry) => entry,
                 };
-                let LoadedBlobContext { pages, control, timeout_reported, native_negative } =
-                    context;
+                let LoadedBlobContext {
+                    pages,
+                    control,
+                    timeout_reported,
+                    native_negative,
+                    mut prepass_raw_matches,
+                    mut pooled_git_blob,
+                } = context;
                 let is_pdf = !pages.is_empty();
                 let page_origin = is_pdf.then(|| origin.clone());
                 let page_selection = if is_pdf {
@@ -523,16 +719,46 @@ pub fn enumerate_filesystem_inputs(
                         let Some(selected) = OriginSet::try_from_iter(selected) else { continue };
                         origin = selected;
                     }
+                    let pooled = if is_raw { pooled_git_blob.take() } else { None };
+                    let (pooled_id, pooled_buf, pooled_native) = match pooled {
+                        Some(p) => (Some(p.id), Some(p.buf), Some(p.native_scan)),
+                        None => (None, None, None),
+                    };
+                    let borrowed_blob =
+                        pooled_buf.as_ref().map(|buf| Blob::from_borrowed(&buf.data));
+                    let active_blob: &Blob<'_> = borrowed_blob.as_ref().unwrap_or(&blob);
+                    let blob_id_override = pooled_id.as_ref();
+                    let effective_native_scan = if let (Some(buf), Some(borrowed), Some(native)) =
+                        (pooled_buf.as_ref(), borrowed_blob.as_ref(), pooled_native)
+                    {
+                        // Unicode normalization replaces the original buffer. The prepass proof
+                        // is only valid for the bytes it actually scanned.
+                        if (borrowed.bytes().as_ptr(), borrowed.len())
+                            == (buf.data.as_ptr(), buf.data.len())
+                        {
+                            native
+                        } else {
+                            NativeScan::Required
+                        }
+                    } else if !is_raw {
+                        NativeScan::Required
+                    } else if native_negative {
+                        NativeScan::PrepassNegative
+                    } else if let Some(raw_matches) = prepass_raw_matches.take() {
+                        NativeScan::PrepassRawMatches(raw_matches)
+                    } else {
+                        NativeScan::Required
+                    };
                     let filters = &args.content_filtering_args;
                     if filters.no_extract_archives || filters.no_binary {
                         // Recognize archives by extension or ZIP magic across input modes.
                         // Only non-archive inputs are subject to --no-binary.
                         let path = origin.first().blob_path();
-                        let is_archive =
-                            path.is_some_and(|path| is_compressed_content(path, blob.bytes()));
+                        let is_archive = path
+                            .is_some_and(|path| is_compressed_content(path, active_blob.bytes()));
                         let skip_kind = if is_archive {
                             filters.no_extract_archives.then_some("archive")
-                        } else if filters.no_binary && is_binary(blob.bytes()) {
+                        } else if filters.no_binary && is_binary(active_blob.bytes()) {
                             Some("binary blob")
                         } else {
                             None
@@ -540,25 +766,22 @@ pub fn enumerate_filesystem_inputs(
                         if let Some(kind) = skip_kind {
                             let path = path
                                 .map(|path| path.display().to_string())
-                                .unwrap_or_else(|| blob.temp_id().to_string());
+                                .unwrap_or_else(|| active_blob.temp_id().to_string());
                             debug!("Skipping {kind}: {path}");
                             continue;
                         }
                     }
                     match processor.run_with_native_prepass(
                         origin,
-                        blob,
+                        active_blob,
+                        blob_id_override,
                         // Raw PDF matches are also needed for representation-level
                         // suppression when an identical blob was scanned elsewhere.
                         args.no_dedup || is_pdf && is_raw,
                         args.redact,
                         args.no_base64,
                         args.turbo,
-                        if native_negative && is_raw {
-                            NativeScan::PrepassNegative
-                        } else {
-                            NativeScan::Required
-                        },
+                        effective_native_scan,
                     ) {
                         Ok(None) => {
                             // nothing to record
@@ -643,11 +866,11 @@ pub fn enumerate_filesystem_inputs(
             },
         );
 
-    enum_thread.join().unwrap().context("Failed to enumerate inputs")?;
-    let (..) = datastore_writer_thread
-        .join()
-        .unwrap()
-        .context("Failed to save results to the datastore")?;
+    let enum_res = enum_thread.join().unwrap().context("Failed to enumerate inputs");
+    let writer_res =
+        datastore_writer_thread.join().unwrap().context("Failed to save results to the datastore");
+    enum_res?;
+    writer_res?;
     scan_res.context("Failed to scan inputs")?;
     // Clear negatives were scanned by the content prepass instead of the matcher.
     // Include them in coverage statistics without counting retained candidates twice.
@@ -766,6 +989,7 @@ fn make_fs_enumerator(
     args: &scan::ScanArgs,
     input_roots: Vec<PathBuf>,
     discovered_repos: &[PathBuf],
+    exclude_globset: Option<Arc<globset::GlobSet>>,
 ) -> Result<Option<FilesystemEnumerator>> {
     if input_roots.is_empty() {
         Ok(None)
@@ -781,7 +1005,7 @@ fn make_fs_enumerator(
         // Pass no_dedup when enumerating git history
         ie.no_dedup(args.no_dedup);
 
-        ie.set_exclude_patterns(&args.content_filtering_args.exclude)?;
+        ie.set_exclude_globset(exclude_globset);
         // Determine whether to collect git metadata or not
         let collect_git_metadata = false;
         ie.collect_git_metadata(collect_git_metadata);
@@ -1001,13 +1225,13 @@ impl FileResult {
         }
 
         if extraction_enabled && is_sqlite_file(&self.path) {
-            return match extract_sqlite_contents_with_limits(&self.path, resources) {
-                Ok(tables) if tables.is_empty() => {
+            return match extract_sqlite_contents_with_limits_status(&self.path, resources) {
+                Ok((tables, _)) if tables.is_empty() => {
                     debug!("No tables found in SQLite database: {}", self.path.display());
                     self.raw_blob_iter(file, prefix, file_size, buffered).map(Some)
                 }
-                Ok(tables) => {
-                    let items = tables
+                Ok((tables, complete)) => {
+                    let mut items: Vec<_> = tables
                         .into_iter()
                         .map(|(logical_name, data)| {
                             let full_path = self.path.join(logical_name);
@@ -1015,6 +1239,18 @@ impl FileResult {
                             (origin, Blob::from_bytes(data), None, LoadedBlobContext::default())
                         })
                         .collect();
+                    if !complete {
+                        // Partial extraction (skipped/corrupt tables or truncated WAL): also scan
+                        // raw file bytes so decoy tables cannot mask secrets in failed tables.
+                        let raw_origin =
+                            OriginSet::new(Origin::from_file(self.path.clone()), vec![]);
+                        items.push((
+                            raw_origin,
+                            self.raw_blob(file, prefix, file_size, buffered)?,
+                            None,
+                            LoadedBlobContext::default(),
+                        ));
+                    }
                     Ok(Some(FileResultIter {
                         iter_kind: FileResultIterKind::Archive(items),
                         _marker: PhantomData,
@@ -1027,16 +1263,35 @@ impl FileResult {
             };
         }
         if extraction_enabled && is_pyc_file(&self.path) {
-            return match extract_pyc_strings_with_limits(&self.path, resources) {
-                Ok(strings) if strings.is_empty() => {
+            return match extract_pyc_strings_with_limits_status(&self.path, resources) {
+                Ok((strings, _)) if strings.is_empty() => {
                     debug!("No strings found in .pyc file: {}", self.path.display());
                     self.raw_blob_iter(file, prefix, file_size, buffered).map(Some)
                 }
-                Ok(strings) => {
+                Ok((strings, true)) => {
                     let origin = OriginSet::new(Origin::from_file(self.path.clone()), vec![]);
                     let blob = Blob::from_bytes(strings);
                     Ok(Some(FileResultIter {
                         iter_kind: FileResultIterKind::Single(Some((origin, blob))),
+                        _marker: PhantomData,
+                    }))
+                }
+                Ok((strings, false)) => {
+                    // Partial parse or trailing unparsed bytes after the marshal payload: emit
+                    // extracted strings and also scan raw bytes so polyglot payloads are not hidden.
+                    let origin = OriginSet::new(Origin::from_file(self.path.clone()), vec![]);
+                    let raw_origin = OriginSet::new(Origin::from_file(self.path.clone()), vec![]);
+                    let items = vec![
+                        (origin, Blob::from_bytes(strings), None, LoadedBlobContext::default()),
+                        (
+                            raw_origin,
+                            self.raw_blob(file, prefix, file_size, buffered)?,
+                            None,
+                            LoadedBlobContext::default(),
+                        ),
+                    ];
+                    Ok(Some(FileResultIter {
+                        iter_kind: FileResultIterKind::Archive(items),
                         _marker: PhantomData,
                     }))
                 }
@@ -1947,6 +2202,8 @@ struct GitRepoResultIter<'a> {
     resources: ResourceLimits,
     /// Skip git blobs larger than this many bytes, as `--max-file-size` does for files.
     max_blob_size: Option<u64>,
+    /// Bound concurrent `> 1 MiB` Git blob inflations during streaming consumption.
+    max_concurrent_large_decodes: usize,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -1964,6 +2221,7 @@ impl GitRepoResult {
             extraction_depth: cfg.extraction_depth,
             resources: cfg.resources,
             max_blob_size: cfg.max_blob_size,
+            max_concurrent_large_decodes: MAX_CONCURRENT_LARGE_GIT_DECODES,
             _marker: std::marker::PhantomData,
         }
     }
@@ -1977,6 +2235,7 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
         C: rayon::iter::plumbing::UnindexedConsumer<Self::Item>,
     {
         // ── shared state ──────────────────────────────────────────────
+        let pack_cache = self.inner.pack_cache;
         let repo_sync = Arc::new(self.inner.repository.into_sync());
         let repo_path = Arc::new(self.inner.path.clone());
         let deadline = self.deadline;
@@ -1989,6 +2248,11 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
         // A Rayon job is not a worker: map_init repeatedly recreates handles and
         // discards their delta-base caches. Reuse one bounded handle per worker.
         let repositories = thread_local::ThreadLocal::new();
+        // Reuse small decode scratch buffers (`<= 2 MiB`) per worker and cap concurrent
+        // large (`> 1 MiB`) delta workspaces via a shared bounded buffer pool.
+        let decode_bufs: GitDecodeBufPool = Arc::new(thread_local::ThreadLocal::new());
+        let large_decode_pool =
+            Arc::new(SharedLargeGitDecodePool::new(self.max_concurrent_large_decodes));
         // Loads one git blob and returns one *or more* `(OriginSet, Blob)`
         // tuples: a single tuple for normal blobs, multiple tuples for
         // archive blobs (zip/jar/apk/...) whose entries get unpacked into
@@ -1997,6 +2261,8 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
         let load_blob = {
             let repo_path = Arc::clone(&repo_path);
             let flag = Arc::clone(&flag);
+            let decode_bufs = Arc::clone(&decode_bufs);
+            let large_decode_pool = Arc::clone(&large_decode_pool);
 
             move |repo: &GixRepo, mut md: GitBlobMetadata| -> Result<LoadedGitBlobs<'a>> {
                 if !path_selection.is_empty() {
@@ -2024,28 +2290,66 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                 }
 
                 let blob_id = md.blob_oid;
-                // Check the indexed size, or read the header if it wasn't indexed,
-                // to skip oversized blobs without inflating them.
-                if let Some(limit) = max_blob_size {
-                    let size = match md.indexed_size {
-                        Some(size) => size.get(),
-                        None => repo.find_header(blob_id)?.size(),
-                    };
-                    if size > limit {
-                        debug!(blob = %blob_id, size, limit, repo = %repo_path.display(),
-                            "Skipping Git blob larger than the maximum file size");
-                        return Ok(Box::new(std::iter::empty()));
+                // Check the indexed size, or read the header when needed to
+                // enforce max_blob_size and route large decodes through the
+                // bounded large-decode pool.
+                let expected_size = match md.indexed_size {
+                    Some(size) => Some(size.get()),
+                    None if max_blob_size.is_some() || md.retained_data.is_none() => {
+                        Some(repo.find_header(blob_id)?.size())
+                    }
+                    None => None,
+                };
+                if let (Some(size), Some(limit)) = (expected_size, max_blob_size)
+                    && size > limit
+                {
+                    debug!(blob = %blob_id, size, limit, repo = %repo_path.display(),
+                        "Skipping Git blob larger than the maximum file size");
+                    return Ok(Box::new(std::iter::empty()));
+                }
+
+                enum DecodedGitBytes {
+                    Owned(Vec<u8>),
+                    Pooled(PooledGitBlobBuffer),
+                }
+                impl DecodedGitBytes {
+                    fn as_slice(&self) -> &[u8] {
+                        match self {
+                            Self::Owned(v) => v,
+                            Self::Pooled(p) => &p.data,
+                        }
+                    }
+                    fn into_owned_exact(self) -> Vec<u8> {
+                        match self {
+                            Self::Owned(v) => v,
+                            Self::Pooled(p) => p.data.to_vec(),
+                        }
                     }
                 }
-                let (data, native_negative) =
+
+                let (decoded, native_scan) =
                     match md.retained_data.take().and_then(RetainedGitBlob::into_data) {
-                        Some(data) => data,
+                        Some((data, native_scan)) => (DecodedGitBytes::Owned(data), native_scan),
                         None => {
-                            let mut raw = repo.find_object(blob_id)?.try_into_blob()?;
-                            (std::mem::take(&mut raw.data), false)
+                            use gix::prelude::FindExt;
+                            let mut pooled = PooledGitBlobBuffer::take(
+                                expected_size,
+                                &decode_bufs,
+                                &large_decode_pool,
+                            );
+                            let kind = repo.objects.find(&blob_id, &mut pooled.data)?.kind;
+                            if kind != gix::object::Kind::Blob {
+                                bail!("expected Git blob for {blob_id}, got {kind:?}");
+                            }
+                            let native_scan = md
+                                .prepass_scan
+                                .take()
+                                .and_then(Arc::into_inner)
+                                .unwrap_or(NativeScan::Required);
+                            (DecodedGitBytes::Pooled(pooled), native_scan)
                         }
                     };
-                let is_pdf = has_pdf_magic(&data);
+                let is_pdf = has_pdf_magic(decoded.as_slice());
 
                 // Try PDF text or archive extraction if any first-seen path looks like
                 // a known archive format, or the blob bytes are a ZIP under a
@@ -2062,7 +2366,7 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                         .map(|e| String::from_utf8_lossy(&e.path))
                         .find(|p| is_pdf || is_compressed_file(Path::new(p.as_ref())))
                         .or_else(|| {
-                            if looks_like_zip(&data) {
+                            if looks_like_zip(decoded.as_slice()) {
                                 md.first_seen.first().map(|e| String::from_utf8_lossy(&e.path))
                             } else {
                                 None
@@ -2073,7 +2377,7 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                         let archive_path = archive_path.into_owned();
                         let entries = lazy_expand_entry(
                             archive_path.clone(),
-                            data,
+                            decoded.into_owned_exact(),
                             extraction_depth,
                             resources,
                             deadline.map_or_else(
@@ -2134,14 +2438,6 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                     }
                 }
 
-                let raw_buffer = (data.as_ptr(), data.len());
-                let blob = Blob::new(BlobId::from(&blob_id), data);
-                // Unicode normalization replaces the original buffer. The prepass proof
-                // is only valid for the bytes it actually scanned.
-                let native_negative =
-                    native_negative && (blob.bytes().as_ptr(), blob.len()) == raw_buffer;
-                let context = LoadedBlobContext { native_negative, ..Default::default() };
-
                 let origin = OriginSet::try_from_iter(md.first_seen.iter().map(|e| {
                     Origin::from_git_repo_with_first_commit(
                         Arc::clone(&repo_path),
@@ -2151,7 +2447,46 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                 }))
                 .unwrap_or_else(|| Origin::from_git_repo(Arc::clone(&repo_path)).into());
 
-                Ok(Box::new(std::iter::once((origin, blob, None, context))))
+                match decoded {
+                    DecodedGitBytes::Owned(data) => {
+                        let raw_buffer = (data.as_ptr(), data.len());
+                        let blob = Blob::new(BlobId::from(&blob_id), data);
+                        // Unicode normalization replaces the original buffer. The prepass proof
+                        // is only valid for the bytes it actually scanned.
+                        let unchanged = (blob.bytes().as_ptr(), blob.len()) == raw_buffer;
+                        let (native_negative, prepass_raw_matches) = if unchanged {
+                            match native_scan {
+                                NativeScan::PrepassNegative => (true, None),
+                                NativeScan::PrepassRawMatches(raw) => (false, Some(raw)),
+                                NativeScan::Required => (false, None),
+                            }
+                        } else {
+                            (false, None)
+                        };
+                        let context = LoadedBlobContext {
+                            native_negative,
+                            prepass_raw_matches,
+                            ..Default::default()
+                        };
+                        Ok(Box::new(std::iter::once((origin, blob, None, context))))
+                    }
+                    DecodedGitBytes::Pooled(buf) => {
+                        let context = LoadedBlobContext {
+                            pooled_git_blob: Some(PooledGitBlob {
+                                id: BlobId::from(&blob_id),
+                                buf,
+                                native_scan,
+                            }),
+                            ..Default::default()
+                        };
+                        Ok(Box::new(std::iter::once((
+                            origin,
+                            Blob::from_borrowed(&[]),
+                            None,
+                            context,
+                        ))))
+                    }
+                }
             }
         };
 
@@ -2189,9 +2524,10 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
             }
         };
 
-        match self.inner.blobs {
+        let result = match self.inner.blobs {
             GitBlobSource::Precomputed(blobs) => {
                 let rs = Arc::clone(&repo_sync);
+                let cache = pack_cache.as_ref();
                 // Give small histories enough splits to use the scan pool. Cap the
                 // minimum at 1024 to keep large scans close to pack order.
                 let jobs = rayon::current_num_threads();
@@ -2199,7 +2535,12 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                 blobs
                     .into_par_iter()
                     .with_min_len(min_len)
-                    .map(|md| load_blob(repositories.get_or(|| scan_repo_from_sync(&rs)), md))
+                    .map(|md| {
+                        load_blob(
+                            repositories.get_or(|| scan_repo_from_sync_with_cache(&rs, cache)),
+                            md,
+                        )
+                    })
                     .flat_map_iter(fan_out)
                     .filter(timeout_filter)
                     .drive_unindexed(consumer)
@@ -2248,6 +2589,7 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                                     blob_oid: oid,
                                     indexed_size: std::num::NonZeroU64::new(size),
                                     retained_data: None,
+                                    prepass_scan: None,
                                     first_seen: Default::default(),
                                 };
                                 if blob_tx.send(md).is_err() {
@@ -2259,15 +2601,26 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                     .expect("failed to spawn ODB enumerator thread");
 
                 let rs = Arc::clone(&repo_sync);
+                let cache = pack_cache.as_ref();
                 blob_rx
                     .into_iter()
                     .par_bridge()
-                    .map(|md| load_blob(repositories.get_or(|| scan_repo_from_sync(&rs)), md))
+                    .map(|md| {
+                        load_blob(
+                            repositories.get_or(|| scan_repo_from_sync_with_cache(&rs, cache)),
+                            md,
+                        )
+                    })
                     .flat_map_iter(fan_out)
                     .filter(timeout_filter)
                     .drive_unindexed(consumer)
             }
+        };
+        if let Some(cache) = &pack_cache {
+            cache.log_stats("phase4_complete");
+            cache.clear();
         }
+        result
     }
 }
 
@@ -2314,9 +2667,10 @@ impl<'a> ParallelIterator for EnumeratorFileIter<'a> {
             .filter_map(|(line_num, line)| line.map(|line| (line_num, line)).ok())
             .par_bridge()
             .map(|(line_num, line)| {
-                let e: EnumeratorBlobResult = serde_json::from_str(&line).with_context(|| {
-                    format!("Error in enumerator {}:{line_num}", self.inner.path.display())
-                })?;
+                let e: EnumeratorBlobResult = serde_json::from_slice(line.as_bytes())
+                    .with_context(|| {
+                        format!("Error in enumerator {}:{line_num}", self.inner.path.display())
+                    })?;
                 let origin = OriginSet::new(Origin::from_extended(e.origin), Vec::new());
                 let blob = Blob::from_bytes(e.content.as_bytes().to_owned());
                 Ok((origin, blob, None, LoadedBlobContext::default()))
@@ -2444,17 +2798,24 @@ impl<'cfg> ParallelBlobIterator for (&'cfg EnumeratorConfig<'_>, FoundInput) {
                             deadline,
                         )
                     }
-                } else if collect_git_metadata {
-                    let enumerator = GitRepoWithMetadataEnumerator::new(
+                } else if collect_git_metadata || cfg.exclude_globset.is_some() {
+                    // The ODB-only iterator has no paths to filter, even when
+                    // --turbo or --commit-metadata=false hides commit details.
+                    let mut enumerator = GitRepoWithMetadataEnumerator::new(
                         path,
                         repository,
                         cfg.exclude_globset.clone(),
                     );
-                    let enumerator = if let Some(filter) = &cfg.git_content_filter {
-                        enumerator.with_content_filter(filter)
-                    } else {
-                        enumerator
+                    let select = |path: &str| {
+                        cfg.path_selection.matches(path)
+                            || (cfg.extract_archives && is_compressed_file(Path::new(path)))
                     };
+                    if !cfg.path_selection.is_empty() {
+                        enumerator = enumerator.with_path_filter(&select);
+                    }
+                    if let Some(filter) = &cfg.git_content_filter {
+                        enumerator = enumerator.with_content_filter(filter);
+                    }
                     enumerator.run_with_deadline(deadline)
                 } else {
                     GitRepoEnumerator::new(path, repository).run()
@@ -2524,6 +2885,135 @@ fn collect_git_history(
     Ok(commits)
 }
 
+/// Collect added or modified blob metadata between `base_tree_id` (or empty tree)
+/// and `head_commit`'s tree.
+#[allow(clippy::too_many_arguments)]
+fn collect_diff_blobs_for_commit(
+    path: &Path,
+    repository: &gix::Repository,
+    head_commit: &gix::Commit<'_>,
+    base_tree_id: Option<gix::ObjectId>,
+    diff_label: &str,
+    exclude_globset: Option<&globset::GlobSet>,
+    collect_commit_metadata: bool,
+    deadline: Option<Instant>,
+) -> Result<Vec<GitBlobMetadata>> {
+    check_repo_deadline(deadline, path, "git diff computation")?;
+    let head_tree = head_commit
+        .tree()
+        .with_context(|| format!("Failed to read tree for commit {}", head_commit.id))?;
+    if Some(head_tree.id) == base_tree_id {
+        return Ok(Vec::new());
+    }
+    let base_tree = match base_tree_id {
+        Some(tree_id) => Some(
+            repository
+                .find_tree(tree_id)
+                .with_context(|| format!("Failed to read base tree {tree_id}"))?,
+        ),
+        None => None,
+    };
+
+    // Only tree entry IDs and paths are needed. The high-level diff helper builds
+    // an index-backed attribute cache on every call (rebuilding HEAD's index in
+    // bare clones) and performs unnecessary rename similarity checks. A rename
+    // is equally useful here as a deletion plus an addition at its new path.
+    let mut control = kingfisher_scanner::ScanControl::default();
+    if let Some(deadline) = deadline {
+        control = control.with_deadline(deadline);
+    }
+    let changes = kingfisher_scanner::__cli_internals::git_tree_changes(
+        repository,
+        &head_tree,
+        base_tree.as_ref(),
+        &control,
+    )
+    .with_context(|| format!("Failed to compute diff for {diff_label}"))?;
+
+    if changes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut commit_metadata: Option<Arc<CommitMetadata>> = None;
+    let mut blobs = Vec::new();
+    for change in changes {
+        check_repo_deadline(deadline, path, "git diff change enumeration")?;
+        let (entry_mode, id, location) = match change {
+            Change::Addition { entry_mode, oid, path, .. }
+            | Change::Modification { entry_mode, oid, path, .. } => (entry_mode, oid, path),
+            Change::Deletion { .. } => continue,
+        };
+
+        match entry_mode.kind() {
+            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {}
+            _ => continue,
+        }
+
+        let relative_path_str = String::from_utf8_lossy(location.as_ref()).into_owned();
+        let relative_path = Path::new(&relative_path_str);
+        if let Some(gs) = exclude_globset
+            && (gs.is_match(relative_path) || gs.is_match(path.join(relative_path)))
+        {
+            debug!(
+                "Skipping {} due to --exclude while diffing {}",
+                relative_path.display(),
+                path.display()
+            );
+            continue;
+        }
+
+        let cm = match &commit_metadata {
+            Some(cm) => Arc::clone(cm),
+            None => {
+                let built = if collect_commit_metadata {
+                    let committer = head_commit
+                        .committer()
+                        .with_context(|| format!("Failed to read committer for {diff_label}"))?
+                        .trim();
+                    let timestamp = committer.time().unwrap_or_else(|_| gix::date::Time::new(0, 0));
+                    let author = head_commit.author().ok();
+                    Arc::new(CommitMetadata {
+                        commit_id: head_commit.id,
+                        author_name: author
+                            .as_ref()
+                            .map(|author| intern_git_identity(author.name.to_str_lossy().as_ref())),
+                        author_email: author.as_ref().map(|author| {
+                            intern_git_identity(author.email.to_str_lossy().as_ref())
+                        }),
+                        committer_name: intern_git_identity(committer.name.to_str_lossy().as_ref()),
+                        committer_email: intern_git_identity(
+                            committer.email.to_str_lossy().as_ref(),
+                        ),
+                        committer_timestamp: timestamp,
+                    })
+                } else {
+                    Arc::new(CommitMetadata {
+                        commit_id: head_commit.id,
+                        author_name: None,
+                        author_email: None,
+                        committer_name: intern_git_identity(""),
+                        committer_email: intern_git_identity(""),
+                        committer_timestamp: gix::date::Time::new(0, 0),
+                    })
+                };
+                commit_metadata = Some(Arc::clone(&built));
+                built
+            }
+        };
+
+        let appearance = BlobAppearance { commit_metadata: cm, path: location };
+        blobs.push(GitBlobMetadata {
+            blob_oid: id,
+            indexed_size: None,
+            retained_data: None,
+            prepass_scan: None,
+            first_seen: smallvec![appearance],
+        });
+    }
+
+    Ok(blobs)
+}
+
 /// Scan commits reachable from the selected ref (or all refs and HEAD), including merge parents,
 /// excluding the optional baseline and its ancestry.
 /// Diffing each commit against its first parent avoids enumerating unchanged trees.
@@ -2539,6 +3029,11 @@ fn enumerate_git_branch_history(
     deadline: Option<Instant>,
 ) -> Result<GitRepoResult> {
     check_repo_deadline(deadline, path, "git branch history setup")?;
+    let pack_cache = SharedPackCache::for_repo(&repository);
+    if let Some(cache) = &pack_cache {
+        install_shared_pack_cache(&mut repository, cache);
+    }
+
     let mut tips = Vec::new();
     if let Some(branch_ref) = branch_ref {
         let tip = resolve_diff_ref(&repository, path, branch_ref).with_context(|| {
@@ -2591,30 +3086,52 @@ fn enumerate_git_branch_history(
     }
     let commits = collect_git_history(&repository, tips, &excluded, path, deadline)?;
     let reachable: HashSet<_> = commits.iter().map(|(id, _)| *id).collect();
+    let mut commit_trees: HashMap<gix::ObjectId, gix::ObjectId> =
+        HashMap::with_capacity(commits.len());
     let mut blobs: HashMap<gix::ObjectId, GitBlobMetadata> = HashMap::new();
     for (commit, parent) in commits {
         check_repo_deadline(deadline, path, "git branch history enumeration")?;
+        let head_commit = repository.find_commit(commit).with_context(|| {
+            format!(
+                "While enumerating commit {commit} in history of '{}'",
+                branch_ref.unwrap_or("all refs and HEAD")
+            )
+        })?;
+        let head_tree_id = head_commit.tree_id()?.detach();
+        commit_trees.insert(commit, head_tree_id);
+
         // Filter after traversing: older descendants can have newer ancestors.
         // Keep all reachable parents above so older parent trees still bound diffs.
         if let Some((start, end)) = time_range {
-            let timestamp = repository.find_commit(commit)?.time()?.seconds;
+            let timestamp = head_commit.time()?.seconds;
             if timestamp < start || timestamp > end {
                 continue;
             }
         }
-        let result = enumerate_git_diff_repo(
+
+        // Shallow boundaries have no available parent tree: scan their full tree.
+        let base_tree_id = match parent.filter(|id| reachable.contains(id) || excluded.contains(id))
+        {
+            Some(parent_id) => {
+                if let Some(&tree_id) = commit_trees.get(&parent_id) {
+                    Some(tree_id)
+                } else {
+                    let parent_commit = repository.find_commit(parent_id)?;
+                    let tree_id = parent_commit.tree_id()?.detach();
+                    commit_trees.insert(parent_id, tree_id);
+                    Some(tree_id)
+                }
+            }
+            None => None,
+        };
+
+        let commit_blobs = collect_diff_blobs_for_commit(
             path,
-            repository,
-            GitDiffConfig {
-                // Shallow boundaries have no available parent tree: scan their full tree.
-                since_ref: parent
-                    .filter(|id| reachable.contains(id) || excluded.contains(id))
-                    .map(|id| id.to_string()),
-                branch_ref: commit.to_string(),
-                branch_root: None,
-                staged: false,
-            },
-            exclude_globset.clone(),
+            &repository,
+            &head_commit,
+            base_tree_id,
+            &commit.to_string(),
+            exclude_globset.as_deref(),
             collect_commit_metadata,
             deadline,
         )
@@ -2624,10 +3141,7 @@ fn enumerate_git_branch_history(
                 branch_ref.unwrap_or("all refs and HEAD")
             )
         })?;
-        repository = result.repository;
-        let GitBlobSource::Precomputed(commit_blobs) = result.blobs else {
-            unreachable!("git diff enumeration always precomputes blobs");
-        };
+
         for blob in commit_blobs {
             check_repo_deadline(deadline, path, "git branch blob assembly")?;
             match blobs.entry(blob.blob_oid) {
@@ -2656,18 +3170,24 @@ fn enumerate_git_branch_history(
         repository,
         path: path.to_owned(),
         blobs: GitBlobSource::Precomputed(blobs),
+        pack_cache,
     })
 }
 
 fn enumerate_git_diff_repo(
     path: &Path,
-    repository: gix::Repository,
+    mut repository: gix::Repository,
     diff_cfg: GitDiffConfig,
     exclude_globset: Option<Arc<globset::GlobSet>>,
     collect_commit_metadata: bool,
     deadline: Option<Instant>,
 ) -> Result<GitRepoResult> {
     check_repo_deadline(deadline, path, "git diff setup")?;
+    let pack_cache = SharedPackCache::for_repo(&repository);
+    if let Some(cache) = &pack_cache {
+        install_shared_pack_cache(&mut repository, cache);
+    }
+
     let GitDiffConfig { since_ref, branch_ref, branch_root, staged } = diff_cfg;
 
     let (branch_ref, since_ref, branch_root) = if staged {
@@ -2704,11 +3224,7 @@ fn enumerate_git_diff_repo(
             .try_into_commit()
             .with_context(|| format!("Referenced object {} is not a commit", head_id.to_hex()))?;
 
-        let head_tree = head_commit
-            .tree()
-            .with_context(|| format!("Failed to read tree for commit {}", head_id.to_hex()))?;
-
-        let mut base_tree = None;
+        let mut base_tree_id = None;
 
         if let Some(ref since_ref_value) = since_ref {
             check_repo_deadline(deadline, path, "git diff base resolution")?;
@@ -2728,11 +3244,14 @@ fn enumerate_git_diff_repo(
                 .with_context(|| {
                     format!("Referenced object {} is not a commit", base_id.to_hex())
                 })?;
-            let tree = commit
-                .tree()
-                .with_context(|| format!("Failed to read tree for commit {}", base_id.to_hex()))?;
-
-            base_tree = Some(tree);
+            base_tree_id = Some(
+                commit
+                    .tree_id()
+                    .with_context(|| {
+                        format!("Failed to read tree for commit {}", base_id.to_hex())
+                    })?
+                    .detach(),
+            );
         } else if let Some(ref branch_root_value) = branch_root {
             check_repo_deadline(deadline, path, "git diff branch-root resolution")?;
             let root_id =
@@ -2763,110 +3282,38 @@ fn enumerate_git_diff_repo(
                     .with_context(|| {
                         format!("Referenced object {} is not a commit", parent_id.to_hex())
                     })?;
-                let parent_tree = parent_commit.tree().with_context(|| {
-                    format!("Failed to read tree for commit {}", parent_id.to_hex())
-                })?;
-                base_tree = Some(parent_tree);
-            }
-        }
-
-        check_repo_deadline(deadline, path, "git diff computation")?;
-        // Only tree entry IDs and paths are needed. The high-level diff helper builds
-        // an index-backed attribute cache on every call (rebuilding HEAD's index in
-        // bare clones) and performs unnecessary rename similarity checks. A rename
-        // is equally useful here as a deletion plus an addition at its new path.
-        let mut control = kingfisher_scanner::ScanControl::default();
-        if let Some(deadline) = deadline {
-            control = control.with_deadline(deadline);
-        }
-        let changes = kingfisher_scanner::__cli_internals::git_tree_changes(
-            &repository,
-            &head_tree,
-            base_tree.as_ref(),
-            &control,
-        )
-        .with_context(|| {
-            if let Some(ref since_ref_value) = since_ref {
-                format!("Failed to compute diff between '{}' and '{}'", since_ref_value, branch_ref)
-            } else {
-                format!("Failed to compute tree for '{}'", branch_ref)
-            }
-        })?;
-
-        let commit_metadata = if collect_commit_metadata {
-            let committer = head_commit
-                .committer()
-                .with_context(|| format!("Failed to read committer for {}", branch_ref))?
-                .trim();
-            let timestamp = committer.time().unwrap_or_else(|_| gix::date::Time::new(0, 0));
-            let author = head_commit.author().ok();
-            Arc::new(CommitMetadata {
-                commit_id: head_commit.id,
-                author_name: author
-                    .as_ref()
-                    .map(|author| intern_git_identity(author.name.to_str_lossy().as_ref())),
-                author_email: author
-                    .as_ref()
-                    .map(|author| intern_git_identity(author.email.to_str_lossy().as_ref())),
-                committer_name: intern_git_identity(committer.name.to_str_lossy().as_ref()),
-                committer_email: intern_git_identity(committer.email.to_str_lossy().as_ref()),
-                committer_timestamp: timestamp,
-            })
-        } else {
-            Arc::new(CommitMetadata {
-                commit_id: head_commit.id,
-                author_name: None,
-                author_email: None,
-                committer_name: intern_git_identity(""),
-                committer_email: intern_git_identity(""),
-                committer_timestamp: gix::date::Time::new(0, 0),
-            })
-        };
-
-        let mut blobs = Vec::new();
-        for change in changes {
-            check_repo_deadline(deadline, path, "git diff change enumeration")?;
-            let (entry_mode, id, location) = match change {
-                Change::Addition { entry_mode, oid, path, .. }
-                | Change::Modification { entry_mode, oid, path, .. } => (entry_mode, oid, path),
-                Change::Deletion { .. } => continue,
-            };
-
-            match entry_mode.kind() {
-                EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {}
-                _ => continue,
-            }
-
-            let relative_path_str = String::from_utf8_lossy(location.as_ref()).into_owned();
-            let relative_path = Path::new(&relative_path_str);
-            if let Some(gs) = &exclude_globset
-                && (gs.is_match(relative_path) || gs.is_match(path.join(relative_path)))
-            {
-                debug!(
-                    "Skipping {} due to --exclude while diffing {}",
-                    relative_path.display(),
-                    path.display()
+                base_tree_id = Some(
+                    parent_commit
+                        .tree_id()
+                        .with_context(|| {
+                            format!("Failed to read tree for commit {}", parent_id.to_hex())
+                        })?
+                        .detach(),
                 );
-                continue;
             }
-
-            let appearance =
-                BlobAppearance { commit_metadata: Arc::clone(&commit_metadata), path: location };
-            blobs.push(GitBlobMetadata {
-                blob_oid: id,
-                indexed_size: None,
-                retained_data: None,
-                first_seen: smallvec![appearance],
-            });
         }
 
-        blobs
+        let diff_label = match &since_ref {
+            Some(since_ref_value) => format!("'{since_ref_value}'..'{branch_ref}'"),
+            None => format!("'{branch_ref}'"),
+        };
+        collect_diff_blobs_for_commit(
+            path,
+            &repository,
+            &head_commit,
+            base_tree_id,
+            &diff_label,
+            exclude_globset.as_deref(),
+            collect_commit_metadata,
+            deadline,
+        )?
     };
 
     Ok(GitRepoResult {
         repository,
         path: path.to_owned(),
         blobs: GitBlobSource::Precomputed(blobs),
+        pack_cache,
     })
 }
 
@@ -4309,16 +4756,23 @@ mod tests {
             blob_oid: oid,
             indexed_size: std::num::NonZeroU64::new(bytes.len() as u64),
             retained_data: filter.retain_blob(bytes),
+            prepass_scan: None,
             first_seen: Default::default(),
         }]);
         let iter = super::GitRepoResultIter {
-            inner: super::GitRepoResult { path: temp.path().to_owned(), repository: repo, blobs },
+            inner: super::GitRepoResult {
+                path: temp.path().to_owned(),
+                repository: repo,
+                blobs,
+                pack_cache: None,
+            },
             path_selection: Default::default(),
             deadline: None,
             extract_archives: false,
             extraction_depth: None,
             resources: Default::default(),
             max_blob_size: Some(bytes.len() as u64),
+            max_concurrent_large_decodes: usize::MAX,
             _marker: std::marker::PhantomData,
         };
         let loaded: Vec<_> = iter.collect::<Result<_>>()?;
@@ -4327,6 +4781,122 @@ mod tests {
         assert_eq!(loaded[0].1.id(), id);
         assert!(loaded[0].3.native_negative);
         Ok(())
+    }
+
+    #[test]
+    fn git_blob_loader_pools_unretained_buffers_and_preserves_git_blob_id() -> Result<()> {
+        let temp = tempdir()?;
+        let repo = gix::init_bare(temp.path())?;
+        // Use a > 128 KiB blob so BlobId::new (first/last 64 KiB sample) differs from Git's OID.
+        let mut payload = vec![b'x'; 200 * 1024];
+        payload[100 * 1024] = b'Z';
+        let oid = repo.write_blob(&payload)?.detach();
+        let expected_id = super::BlobId::from(&oid);
+        assert_ne!(
+            super::BlobId::new(&payload),
+            expected_id,
+            "large blob must distinguish Git OID from sampled BlobId::new"
+        );
+
+        let blobs = GitBlobSource::Precomputed(vec![super::GitBlobMetadata {
+            blob_oid: oid,
+            indexed_size: std::num::NonZeroU64::new(payload.len() as u64),
+            retained_data: None,
+            prepass_scan: None,
+            first_seen: Default::default(),
+        }]);
+        let iter = super::GitRepoResultIter {
+            inner: super::GitRepoResult {
+                path: temp.path().to_owned(),
+                repository: repo,
+                blobs,
+                pack_cache: None,
+            },
+            path_selection: Default::default(),
+            deadline: None,
+            extract_archives: false,
+            extraction_depth: None,
+            resources: Default::default(),
+            max_blob_size: Some(payload.len() as u64),
+            max_concurrent_large_decodes: usize::MAX,
+            _marker: std::marker::PhantomData,
+        };
+        let loaded: Vec<_> = iter.collect::<Result<_>>()?;
+        assert_eq!(loaded.len(), 1);
+        let pooled = loaded[0]
+            .3
+            .pooled_git_blob
+            .as_ref()
+            .expect("unretained Git blob must use pooled decode buffer");
+        assert_eq!(pooled.id, expected_id);
+        assert_eq!(pooled.buf.data, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn git_decode_buffer_pool_caps_small_workers_and_bounds_large_concurrency() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let small_pool: super::GitDecodeBufPool = Arc::new(thread_local::ThreadLocal::new());
+        let large_pool = Arc::new(super::SharedLargeGitDecodePool::new(2));
+
+        // Oversized buffer used on a small slot must not stay pinned on the worker;
+        // instead it is donated to the shared large pool.
+        {
+            let mut small = super::PooledGitBlobBuffer::take(Some(64), &small_pool, &large_pool);
+            small.data.reserve_exact(super::MAX_SMALL_GIT_DECODE_CAP + 4096);
+        }
+        assert_eq!(
+            small_pool.get_or_default().borrow().capacity(),
+            0,
+            "worker small slot must not retain buffers larger than MAX_SMALL_GIT_DECODE_CAP"
+        );
+        // The donated large buffer should be reused by the next large-blob acquire.
+        let reused_cap = {
+            let large = super::PooledGitBlobBuffer::take(
+                Some(super::SMALL_GIT_DECODE_BLOB_BYTES + 1),
+                &small_pool,
+                &large_pool,
+            );
+            large.data.capacity()
+        };
+        assert!(
+            reused_cap >= super::MAX_SMALL_GIT_DECODE_CAP + 4096,
+            "shared large pool should reuse donated large buffer (got cap={reused_cap})"
+        );
+
+        // Concurrent large-blob acquires must never exceed max_in_flight = 2.
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                let small_pool = Arc::clone(&small_pool);
+                let large_pool = Arc::clone(&large_pool);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                scope.spawn(move || {
+                    for _ in 0..4 {
+                        let _guard = super::PooledGitBlobBuffer::take(
+                            Some(super::SMALL_GIT_DECODE_BLOB_BYTES + 1024),
+                            &small_pool,
+                            &large_pool,
+                        );
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "large decode concurrency exceeded limit: peak={}",
+            peak.load(Ordering::SeqCst)
+        );
     }
 
     #[test]

@@ -727,7 +727,9 @@ kingfisher scan /path/to/repo --rule-stats
 
 ### Scan while ignoring likely test files
 
-`--exclude` skips any file or directory whose path matches this glob pattern (repeatable, uses gitignore-style syntax, case sensitive)
+`--exclude` skips any file or directory whose path matches this glob pattern (repeatable, uses gitignore-style syntax, case sensitive). In full-history Git scans, blobs that appear only under excluded paths are pruned before pack decompression so exclusions also speed up large repositories.
+
+Pass `--exclude-vendor` to add the built-in preset covering common dependency directories (`node_modules/`, `vendor/`, `third_party/`, `Pods/`, virtualenvs), package lockfiles (`package-lock.json`, `yarn.lock`, `Cargo.lock`, `go.sum`, etc.), and static images/fonts. Default scans remain exhaustive when neither flag is set.
 
 ```bash
 # Scan source but skip likely unit / integration tests

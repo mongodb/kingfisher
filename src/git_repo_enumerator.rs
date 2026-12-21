@@ -17,9 +17,11 @@ use tracing::{debug, debug_span};
 
 use crate::{
     blob::{BlobAppearance, BlobAppearanceSet},
-    git_candidates::{GitContentFilter, RetainedGitBlob},
+    git_candidates::{GitContentFilter, GitHandoffResult, RetainedGitBlob},
     git_commit_metadata::{CommitMetadata, intern_git_identity},
     git_metadata_graph::{GitMetadataGraph, RepositoryIndex},
+    git_pack_cache::{SharedPackCache, install_shared_pack_cache},
+    matcher::NativeScan,
 };
 
 /// Blobs smaller than this (in bytes) are skipped during enumeration.
@@ -53,6 +55,7 @@ pub struct GitRepoResult {
     pub path: PathBuf,
     pub repository: Repository,
     pub blobs: GitBlobSource,
+    pub(crate) pack_cache: Option<Arc<SharedPackCache>>,
 }
 
 #[derive(Clone)]
@@ -60,6 +63,7 @@ pub struct GitBlobMetadata {
     pub blob_oid: ObjectId,
     pub(crate) indexed_size: Option<NonZeroU64>,
     pub(crate) retained_data: Option<Arc<RetainedGitBlob>>,
+    pub(crate) prepass_scan: Option<Arc<NativeScan>>,
     pub first_seen: BlobAppearanceSet,
 }
 
@@ -67,6 +71,7 @@ pub struct GitRepoWithMetadataEnumerator<'a> {
     path: &'a Path,
     repo: Repository,
     exclude_globset: Option<std::sync::Arc<globset::GlobSet>>,
+    select_path: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
     content_filter: Option<&'a GitContentFilter<'a>>,
 }
 
@@ -76,7 +81,12 @@ impl<'a> GitRepoWithMetadataEnumerator<'a> {
         repo: Repository,
         exclude_globset: Option<std::sync::Arc<globset::GlobSet>>,
     ) -> Self {
-        Self { path, repo, exclude_globset, content_filter: None }
+        Self { path, repo, exclude_globset, select_path: None, content_filter: None }
+    }
+
+    pub(crate) fn with_path_filter(mut self, filter: &'a (dyn Fn(&str) -> bool + Sync)) -> Self {
+        self.select_path = Some(filter);
+        self
     }
 
     pub(crate) fn with_content_filter(mut self, filter: &'a GitContentFilter<'a>) -> Self {
@@ -93,12 +103,18 @@ impl<'a> GitRepoWithMetadataEnumerator<'a> {
     }
 
     fn run_with_minimum_blobs(
-        self,
+        mut self,
         deadline: Option<Instant>,
         minimum_blobs: usize,
     ) -> Result<GitRepoResult> {
         let started = Instant::now();
         check_deadline(deadline, "git repository metadata enumeration", self.path)?;
+        // One shared GreedyDual-Size pack cache stays warm across prepass, tree summaries,
+        // commit/tree metadata traversal, and final Phase 4 blob loading.
+        let pack_cache = SharedPackCache::for_repo(&self.repo);
+        if let Some(cache) = &pack_cache {
+            install_shared_pack_cache(&mut self.repo, cache);
+        }
         let repo_sync = self.repo.clone().into_sync();
         let odb = &self.repo.objects;
         let mut object_index = RepositoryIndex::new_with_deadline(&repo_sync, deadline, self.path)?;
@@ -111,56 +127,108 @@ impl<'a> GitRepoWithMetadataEnumerator<'a> {
             object_index.num_commits(),
         );
 
-        let retained = if let Some(filter) = self.content_filter
+        let should_run_prepass = self.content_filter.is_some()
             && (object_index.num_blobs() >= minimum_blobs
-                || object_index.tree_bytes() >= CONTENT_PREPASS_MIN_TREE_BYTES)
-        {
-            let retained =
-                object_index.retain_content_candidates(&repo_sync, filter, deadline, self.path)?;
+                || object_index.tree_bytes() >= CONTENT_PREPASS_MIN_TREE_BYTES);
+
+        let mut scratch = Vec::with_capacity(4 * 1024 * 1024);
+        let build_metadata_graph = |object_index: &RepositoryIndex,
+                                    scratch: &mut Vec<u8>|
+         -> Result<(GitMetadataGraph, bool)> {
+            let mut graph = GitMetadataGraph::with_capacity(object_index.num_commits());
+            let mut all_commit_trees_resolved = true;
+            for commit_oid in object_index.commits() {
+                check_deadline(deadline, "git commit graph enumeration", self.path)?;
+                let commit = match odb.find_commit(commit_oid, scratch) {
+                    Ok(commit) => commit,
+                    Err(e) => {
+                        debug!("Failed to find commit {commit_oid}: {e}");
+                        all_commit_trees_resolved = false;
+                        continue;
+                    }
+                };
+                let tree_oid = commit.tree();
+                let tree_idx = match object_index.get_tree_index(&tree_oid) {
+                    Some(idx) => idx,
+                    None => {
+                        debug!("Failed to find tree {tree_oid} for commit {commit_oid}");
+                        all_commit_trees_resolved = false;
+                        continue;
+                    }
+                };
+                let commit_idx = graph.get_commit_idx(*commit_oid, Some(tree_idx));
+
+                for parent_oid in commit.parents() {
+                    let parent_idx = graph.get_commit_idx(parent_oid, None);
+                    graph.add_commit_edge(parent_idx, commit_idx);
+                }
+            }
+            debug!("Built metadata graph in {:.6}s", started.elapsed().as_secs_f64());
+            Ok((graph, all_commit_trees_resolved))
+        };
+
+        // When explicit exclusions (`--exclude` / `--exclude-vendor`) are active,
+        // build the commit graph upfront and prune blobs whose every reachable tree
+        // path is excluded BEFORE the pack delta-tree DFS content prepass runs.
+        // Default exhaustive scans (no exclusions) skip this step completely.
+        let mut prebuilt_graph = if let Some(exclude_globset) = self.exclude_globset.as_deref() {
+            let (graph, all_commit_trees_resolved) =
+                build_metadata_graph(&object_index, &mut scratch)?;
+            if all_commit_trees_resolved {
+                let root_trees = graph.root_tree_indices();
+                object_index.prune_excluded_blobs(
+                    &repo_sync,
+                    pack_cache.as_ref(),
+                    &root_trees,
+                    exclude_globset,
+                    deadline,
+                    self.path,
+                )?;
+                if object_index.num_blobs() == 0 {
+                    return Ok(GitRepoResult {
+                        repository: self.repo,
+                        path: self.path.to_owned(),
+                        blobs: GitBlobSource::Precomputed(Vec::new()),
+                        pack_cache,
+                    });
+                }
+            }
+            Some(graph)
+        } else {
+            None
+        };
+
+        let handoff = if should_run_prepass && let Some(filter) = self.content_filter {
+            let handoff = object_index.retain_content_candidates(
+                &repo_sync,
+                pack_cache.as_ref(),
+                filter,
+                deadline,
+                self.path,
+            )?;
             if object_index.num_blobs() == 0 {
                 return Ok(GitRepoResult {
                     repository: self.repo,
                     path: self.path.to_owned(),
                     blobs: GitBlobSource::Precomputed(Vec::new()),
+                    pack_cache,
                 });
             }
-            object_index.prepare_candidate_trees(&repo_sync, deadline, self.path)?;
-            retained
+            object_index.prepare_candidate_trees(
+                &repo_sync,
+                pack_cache.as_ref(),
+                deadline,
+                self.path,
+            )?;
+            handoff
         } else {
-            Vec::new()
+            GitHandoffResult { retained_blobs: Vec::new(), prepass_scans: Vec::new() }
         };
 
-        let mut metadata_graph = GitMetadataGraph::with_capacity(object_index.num_commits());
-        let mut scratch = Vec::with_capacity(4 * 1024 * 1024);
-
-        // Build commit graph first; materialize committer metadata only for commits that
-        // actually introduce blobs.
-        for commit_oid in object_index.commits() {
-            check_deadline(deadline, "git commit graph enumeration", self.path)?;
-            let commit = match odb.find_commit(commit_oid, &mut scratch) {
-                Ok(commit) => commit,
-                Err(e) => {
-                    debug!("Failed to find commit {commit_oid}: {e}");
-                    continue;
-                }
-            };
-            let tree_oid = commit.tree();
-            let tree_idx = match object_index.get_tree_index(&tree_oid) {
-                Some(idx) => idx,
-                None => {
-                    debug!("Failed to find tree {tree_oid} for commit {commit_oid}");
-                    continue;
-                }
-            };
-            let commit_idx = metadata_graph.get_commit_idx(*commit_oid, Some(tree_idx));
-
-            for parent_oid in commit.parents() {
-                let parent_idx = metadata_graph.get_commit_idx(parent_oid, None);
-                metadata_graph.add_commit_edge(parent_idx, commit_idx);
-            }
-        }
-
-        debug!("Built metadata graph in {:.6}s", started.elapsed().as_secs_f64());
+        let mut metadata_graph = match prebuilt_graph.take() {
+            Some(graph) => graph,
+            None => build_metadata_graph(&object_index, &mut scratch)?.0,
+        };
 
         object_index.compact_candidate_trees(&mut metadata_graph);
 
@@ -169,14 +237,16 @@ impl<'a> GitRepoWithMetadataEnumerator<'a> {
             &object_index,
             &self.repo,
             self.exclude_globset.as_deref(),
+            self.select_path.map(|filter| filter as &dyn Fn(&str) -> bool),
             deadline,
         );
         // Reuse the dense object index rather than building an appearances hash map
         // alongside a second final blob collection. Pack order remains unchanged.
         check_deadline(deadline, "git blob metadata assembly", self.path)?;
         let (all_blobs, blob_sizes, blob_index) = object_index.into_blob_parts();
-        // Candidate compaction and cached bytes both preserve pack order.
-        let mut retained = retained.into_iter().peekable();
+        // Candidate compaction, cached bytes, and scan-only proofs all preserve pack order.
+        let mut retained = handoff.retained_blobs.into_iter().peekable();
+        let mut prepass_scans = handoff.prepass_scans.into_iter().peekable();
         let mut blobs: Vec<_> = all_blobs
             .into_iter()
             .zip(blob_sizes)
@@ -184,10 +254,14 @@ impl<'a> GitRepoWithMetadataEnumerator<'a> {
                 blob_oid,
                 indexed_size: NonZeroU64::new(size),
                 retained_data: retained.next_if(|(oid, _)| *oid == blob_oid).map(|(_, data)| data),
+                prepass_scan: prepass_scans
+                    .next_if(|(oid, _)| *oid == blob_oid)
+                    .map(|(_, scan)| scan),
                 first_seen: Default::default(),
             })
             .collect();
         debug_assert!(retained.next().is_none());
+        debug_assert!(prepass_scans.next().is_none());
         check_deadline(deadline, "git blob metadata assembly", self.path)?;
         match meta_result {
             Err(e) => {
@@ -271,10 +345,17 @@ impl<'a> GitRepoWithMetadataEnumerator<'a> {
             }
         }
 
+        if let Some(cache) = &pack_cache {
+            cache.log_stats("metadata_complete");
+            // Drop cached trees and commits before Phase 4 blob loading so dead
+            // metadata does not sit resident alongside blob scan buffers.
+            cache.clear();
+        }
         Ok(GitRepoResult {
             repository: self.repo,
             path: self.path.to_owned(),
             blobs: GitBlobSource::Precomputed(blobs),
+            pack_cache,
         })
     }
 }
@@ -299,10 +380,12 @@ impl<'a> GitRepoEnumerator<'a> {
 
     pub fn run(self) -> Result<GitRepoResult> {
         let _span = debug_span!("enumerate_git", path = ?self.path).entered();
+        let pack_cache = SharedPackCache::for_repo(&self.repo);
         Ok(GitRepoResult {
             repository: self.repo,
             path: self.path.to_owned(),
             blobs: GitBlobSource::StreamFromOdb,
+            pack_cache,
         })
     }
 }

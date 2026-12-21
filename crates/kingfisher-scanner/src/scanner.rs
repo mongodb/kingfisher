@@ -428,13 +428,21 @@ impl Scanner {
         } else {
             String::new()
         };
-        // Check for dedup
-        if self.config.enable_dedup && !retain_unresolved {
-            let blob_id = blob.id();
-            if self.seen_blobs.read().contains(&(blob_id, path.to_owned(), attribute_key.clone())) {
+        // Check for dedup using full-content digest so equal-length >128 KiB
+        // blobs that share identical 64 KiB ends cannot collide.
+        let dedup_blob_id = if self.config.enable_dedup && !retain_unresolved {
+            let id = if blob.bytes().len() <= 128 * 1024 {
+                blob.id()
+            } else {
+                BlobId::compute_from_bytes(blob.bytes())
+            };
+            if self.seen_blobs.read().contains(&(id, path.to_owned(), attribute_key.clone())) {
                 return Ok(Vec::new());
             }
-        }
+            Some(id)
+        } else {
+            None
+        };
 
         let bytes = blob.bytes();
         let path_only_rules =
@@ -555,13 +563,21 @@ impl Scanner {
                 if previous_full_spans.get(&rule_id).is_some_and(|spans| spans.contains_end(end)) {
                     continue;
                 }
-                (end.saturating_sub(lookback), end)
+                let default_start = end.saturating_sub(lookback);
+                let line_start = primitives::confirmation_line_floor(
+                    &self.rules_db,
+                    rule_id,
+                    bytes,
+                    default_start,
+                    end,
+                );
+                (line_start, end)
             };
             let bounded_confirmation = !self.rules_db.uses_vectorscan_prefilter(rule_id);
             let candidate_index = if bounded_confirmation {
                 candidate_indexes.entry(rule_id).or_default().get_or_try_insert_with(
                     bytes.len(),
-                    lookback,
+                    scan_end - scan_start,
                     || {
                         primitives::CandidateMatchIndex::with_control(
                             confirmation_regex,
@@ -582,6 +598,37 @@ impl Scanner {
                 control.check()?;
                 let haystack = &bytes[scan_start..scan_end];
                 let mut confirmed = false;
+
+                if !self.rules_db.confirmation_guard_matches(rule_id, haystack) {
+                    if bounded_confirmation
+                        && self
+                            .rules_db
+                            .confirmation_match_maximum_len(rule_id)
+                            .is_some_and(|max_len| haystack.len() >= max_len)
+                    {
+                        endpoint_match = Some(false);
+                    }
+                    if !primitives::confirmation_needs_wider_window(
+                        &self.rules_db,
+                        rule_id,
+                        false,
+                        scan_start,
+                        haystack,
+                        &mut endpoint_match,
+                    ) {
+                        break;
+                    }
+                    let lookback = (scan_end - scan_start).max(1);
+                    let widened = scan_end.saturating_sub(lookback.saturating_mul(2));
+                    scan_start = primitives::confirmation_line_floor(
+                        &self.rules_db,
+                        rule_id,
+                        bytes,
+                        widened,
+                        scan_end,
+                    );
+                    continue;
+                }
 
                 let mut captures = if let Some(index) = candidate_index {
                     index.captures_with_control(
@@ -812,8 +859,15 @@ impl Scanner {
 
                 // Keep the bounded fast path for ordinary candidates and widen only when exact
                 // confirmation may exceed it or recover a different iterator alignment.
-                let lookback = scan_end - scan_start;
-                scan_start = scan_end.saturating_sub(lookback.saturating_mul(2));
+                let lookback = (scan_end - scan_start).max(1);
+                let widened = scan_end.saturating_sub(lookback.saturating_mul(2));
+                scan_start = primitives::confirmation_line_floor(
+                    &self.rules_db,
+                    rule_id,
+                    bytes,
+                    widened,
+                    scan_end,
+                );
             }
         }
 
@@ -965,8 +1019,10 @@ impl Scanner {
         }
         control.check()?;
         // Mark blob as seen for dedup
-        if self.config.enable_dedup && !retain_unresolved && !findings.is_empty() {
-            self.seen_blobs.write().insert((blob.id(), path.to_owned(), attribute_key));
+        if let Some(dedup_id) = dedup_blob_id
+            && !findings.is_empty()
+        {
+            self.seen_blobs.write().insert((dedup_id, path.to_owned(), attribute_key));
         }
 
         Ok(findings.into_iter().map(|matched| matched.finding).collect())
@@ -2520,5 +2576,49 @@ test=sk_test_2MaYVU9EhTxxRKdvOPGiykzM",
 
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].secret, "Ab3dE5fG7hI9jK1lM3nO5pQ7rS9tU");
+    }
+
+    #[test]
+    fn dedup_distinguishes_large_blobs_sharing_identical_64k_ends() {
+        let mut rule_syntax = RuleSyntax::new("acme.secret", "Secret", r"(secret_[a-z0-9]{8})");
+        rule_syntax.min_entropy = 0.0;
+        let db = Arc::new(RulesDatabase::from_rules(vec![Rule::new(rule_syntax)]).unwrap());
+        let scanner = Scanner::with_config(
+            db,
+            ScannerConfig {
+                enable_dedup: true,
+                enable_base64_decoding: false,
+                ..Default::default()
+            },
+        );
+
+        let pad = vec![b'A'; 64 * 1024];
+        let mut first = Vec::with_capacity(128 * 1024 + 32);
+        first.extend_from_slice(&pad);
+        first.extend_from_slice(b" secret_1111aaaa ");
+        first.extend_from_slice(&pad);
+
+        let mut second = Vec::with_capacity(128 * 1024 + 32);
+        second.extend_from_slice(&pad);
+        second.extend_from_slice(b" secret_2222bbbb ");
+        second.extend_from_slice(&pad);
+
+        let blob1 = Blob::from_bytes(first);
+        let blob2 = Blob::from_bytes(second);
+        // Sampled BlobId collides on >128 KiB blobs with matching first/last 64 KiB.
+        assert_eq!(blob1.id(), blob2.id());
+
+        let f1 = scanner.scan_blob_at_path(&blob1, "same/path.txt").unwrap();
+        assert_eq!(f1.len(), 1);
+        assert_eq!(f1[0].secret, "secret_1111aaaa");
+
+        // Second blob has different middle bytes and must NOT be deduplicated away.
+        let f2 = scanner.scan_blob_at_path(&blob2, "same/path.txt").unwrap();
+        assert_eq!(f2.len(), 1);
+        assert_eq!(f2[0].secret, "secret_2222bbbb");
+
+        // Rescanning the exact same first blob at the same path IS deduplicated.
+        let f1_repeat = scanner.scan_blob_at_path(&blob1, "same/path.txt").unwrap();
+        assert!(f1_repeat.is_empty());
     }
 }

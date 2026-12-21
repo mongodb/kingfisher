@@ -12,30 +12,66 @@ use crate::control::{failure, interrupted};
 
 pub(crate) fn open_regular(path: &Path, control: &ScanControl) -> Result<File> {
     control.check().map_err(interrupted)?;
-    // Reject known special files before open, but do not trust path metadata:
-    // an attacker can replace a regular file with a FIFO between these calls.
-    if !std::fs::metadata(path).map_err(|_| failure("KF_IO", "input could not be read"))?.is_file()
-    {
+    // Reject symlinks and non-regular files via lstat before open, then bind
+    // the opened descriptor with O_NOFOLLOW | O_NONBLOCK and inode identity.
+    let pre =
+        std::fs::symlink_metadata(path).map_err(|_| failure("KF_IO", "input could not be read"))?;
+    if pre.file_type().is_symlink() || !pre.is_file() {
         return Err(failure("KF_IO", "input must be a regular file"));
     }
     let file = open_regular_handle(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let post = file.metadata().map_err(|_| failure("KF_IO", "input could not be read"))?;
+        if (post.dev(), post.ino()) != (pre.dev(), pre.ino()) {
+            return Err(failure("KF_IO", "input changed while opening"));
+        }
+    }
     control.check().map_err(interrupted)?;
     Ok(file)
 }
 
 // This is separate so the post-precheck swap state can be tested deterministically.
 fn open_regular_handle(path: &Path) -> Result<File> {
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|_| failure("KF_IO", "input could not be read"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(failure("KF_IO", "input must be a regular file"));
+        }
+    }
+
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         // A swapped FIFO must not wait for a writer before we can inspect its
-        // handle. O_NONBLOCK has no effect on ordinary regular-file reads.
-        options.custom_flags(libc::O_NONBLOCK);
+        // handle, and a swapped final-component symlink must never be followed.
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open any reparse point itself instead of following a swapped symlink.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path).map_err(|_| failure("KF_IO", "input could not be read"))?;
-    if !file.metadata().map_err(|_| failure("KF_IO", "input could not be read"))?.is_file() {
+    let meta = file.metadata().map_err(|_| failure("KF_IO", "input could not be read"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(failure("KF_IO", "input must be a regular file"));
+        }
+    }
+    if !meta.is_file() {
         return Err(failure("KF_IO", "input must be a regular file"));
     }
     Ok(file)
@@ -123,5 +159,19 @@ mod tests {
             .expect("regular-file opens must never wait for a FIFO writer");
         assert!(direct.starts_with("KF_IO:"));
         assert!(swapped.starts_with("KF_IO:"));
+    }
+
+    #[test]
+    fn symlink_is_rejected_before_and_at_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.txt");
+        let link = directory.path().join("link.txt");
+        std::fs::write(&target, b"secret").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let direct = open_regular(&link, &ScanControl::default()).unwrap_err();
+        let swapped = open_regular_handle(&link).unwrap_err();
+        assert!(direct.reason.starts_with("KF_IO:"));
+        assert!(swapped.reason.starts_with("KF_IO:"));
     }
 }

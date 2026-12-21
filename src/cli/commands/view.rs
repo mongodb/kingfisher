@@ -337,6 +337,7 @@ fn open_report_in_browser(url: &str) -> Result<()> {
 }
 
 async fn serve(listener: TcpListener, report: Option<Bytes>) -> ! {
+    let bound = listener.local_addr().expect("listener must have a local address");
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
@@ -357,8 +358,13 @@ async fn serve(listener: TcpListener, report: Option<Bytes>) -> ! {
         let report = report.clone();
         tokio::spawn(async move {
             let service = service_fn(move |request: Request<Incoming>| {
-                let response =
-                    serve_request(request.method(), request.uri().path(), report.as_ref());
+                let response = serve_request(
+                    bound,
+                    request.method(),
+                    request.uri().path(),
+                    request.headers(),
+                    report.as_ref(),
+                );
                 std::future::ready(Ok::<_, Infallible>(response))
             });
             // Browsers use HTTP/1.1 for this plain-text loopback viewer.
@@ -370,7 +376,111 @@ async fn serve(listener: TcpListener, report: Option<Bytes>) -> ! {
     }
 }
 
-fn serve_request(method: &Method, path: &str, report: Option<&Bytes>) -> Response<Full<Bytes>> {
+fn host_matches_bound(authority: &str, bound: SocketAddr) -> bool {
+    let authority = authority.trim();
+    if authority.is_empty() || authority.contains(['/', '\\', '@', ' ', '\t']) {
+        return false;
+    }
+
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if after.is_empty() {
+            80
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            let Ok(p) = port_str.parse::<u16>() else {
+                return false;
+            };
+            p
+        } else {
+            return false;
+        };
+        (ipv6, port)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        let Ok(p) = port_str.parse::<u16>() else {
+            return false;
+        };
+        (h, p)
+    } else {
+        (authority, 80)
+    };
+
+    if port != bound.port() {
+        return false;
+    }
+
+    if bound.ip().is_loopback() {
+        host.eq_ignore_ascii_case("localhost")
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    } else if bound.ip().is_unspecified() {
+        host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok()
+    } else {
+        host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip == bound.ip())
+    }
+}
+
+fn request_is_authorized(bound: SocketAddr, headers: &HeaderMap) -> bool {
+    // HTTP/1.1 requests must supply exactly one Host header matching the bound viewer address.
+    // This blocks DNS-rebinding pages whose browser-enforced Host is an attacker domain.
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host_header) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return false;
+    }
+    let Ok(host_str) = host_header.to_str() else {
+        return false;
+    };
+    if !host_matches_bound(host_str, bound) {
+        return false;
+    }
+
+    // If the browser sends an Origin header, require it to be the same plain HTTP viewer origin.
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let Ok(origin_str) = origin.to_str() else {
+            return false;
+        };
+        let Some(origin_authority) = origin_str.strip_prefix("http://") else {
+            return false;
+        };
+        if !host_matches_bound(origin_authority, bound) {
+            return false;
+        }
+    }
+
+    // Block cross-origin browser fetch/subresource requests via Fetch Metadata.
+    if let Some(fetch_site) = headers.get("sec-fetch-site") {
+        let Ok(site) = fetch_site.to_str() else {
+            return false;
+        };
+        if !site.eq_ignore_ascii_case("same-origin") && !site.eq_ignore_ascii_case("none") {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn serve_request(
+    bound: SocketAddr,
+    method: &Method,
+    path: &str,
+    request_headers: &HeaderMap,
+    report: Option<&Bytes>,
+) -> Response<Full<Bytes>> {
+    if !request_is_authorized(bound, request_headers) {
+        let body = Bytes::from_static(b"Forbidden");
+        let length = HeaderValue::from(body.len());
+        let mut response =
+            Response::new(Full::new(if method == Method::HEAD { Bytes::new() } else { body }));
+        *response.status_mut() = StatusCode::FORBIDDEN;
+        apply_security_headers(response.headers_mut());
+        response.headers_mut().insert(header::CONTENT_LENGTH, length);
+        return response;
+    }
+
     if method != Method::GET && method != Method::HEAD {
         let mut response = Response::new(Full::default());
         *response.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
@@ -444,10 +554,15 @@ fn apply_security_headers(headers: &mut HeaderMap) {
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'",
         ),
     );
 }
@@ -561,6 +676,48 @@ mod tests {
             assert!(!invalid_method.headers().contains_key(header::CACHE_CONTROL));
             assert!(invalid_method.bytes().await.unwrap().is_empty());
         }
+
+        // Reject DNS-rebinding Host headers and cross-origin browser requests.
+        let rebound = client
+            .get(format!("{endpoint}/report"))
+            .header(header::HOST, format!("attacker.example:{}", address.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebound.status(), StatusCode::FORBIDDEN);
+
+        let cross_origin = client
+            .get(format!("{endpoint}/report"))
+            .header(header::ORIGIN, "https://attacker.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+
+        let cross_site = client
+            .get(format!("{endpoint}/report"))
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+
+        let localhost_ok = client
+            .get(format!("{endpoint}/report"))
+            .header(header::HOST, format!("localhost:{}", address.port()))
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(localhost_ok.status(), StatusCode::OK);
+        assert_eq!(localhost_ok.headers()["cross-origin-resource-policy"], "same-origin");
+        assert_eq!(localhost_ok.headers()[header::X_FRAME_OPTIONS], "DENY");
+        assert!(
+            localhost_ok.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .contains("frame-ancestors 'none'")
+        );
         server.abort();
     }
 

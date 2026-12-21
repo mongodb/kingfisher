@@ -652,6 +652,18 @@ PACKAGIST-HMAC-SHA256 Key={{ PACKAGIST_KEY }}, Timestamp={{ ts }}, Cnonce={{ cno
     ])
 }
 
+fn packagist_repo_pattern(upstream_repo: &str) -> Result<String> {
+    if !upstream_repo.starts_with(r"https?://repo\.packagist\.com") {
+        bail!("unexpected upstream Packagist repoURLRe pattern: {upstream_repo}");
+    }
+    // Enforce HTTPS and require an explicit `/` path boundary after `repo.packagist.com`
+    // so cleartext `http://` URLs, prefix-spoofed domains (`repo.packagist.com.attacker`),
+    // and `..` path traversal segments are never captured as validation targets.
+    Ok(r"(https://repo\.packagist\.com(?:/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)+)/?".to_string())
+}
+
+const PACKAGIST_VALIDATION_URL: &str = "https://repo.packagist.com/{{ REPO_URL | remove_first: 'https://repo.packagist.com/' }}/packages.json";
+
 fn import_packagist_org(
     source: &mut impl SourceProvider,
     id: &str,
@@ -662,7 +674,7 @@ fn import_packagist_org(
     let validator_path = "veles/secrets/packagist/validator.go";
     let detector = source.source(detector_path)?;
     let token = regex_literal(&detector, token_name)?;
-    let repo = regex_literal(&detector, "repoURLRe")?;
+    let repo = packagist_repo_pattern(&regex_literal(&detector, "repoURLRe")?)?;
     source.source(validator_path)?;
     let repo_id = format!("{id}-repository");
     Ok(vec![
@@ -671,7 +683,7 @@ fn import_packagist_org(
             name,
             format!("({token})"),
             Some(Validation::Http(
-                http("GET", "{{ REPO_URL }}/packages.json")
+                http("GET", PACKAGIST_VALIDATION_URL)
                     .header("Accept", "application/json")
                     .header("Authorization", "Basic {{ 'token:' | append: TOKEN | b64enc }}")
                     .valid_statuses(&[200])
@@ -684,7 +696,7 @@ fn import_packagist_org(
         helper_rule(
             &repo_id,
             &format!("{name} Repository URL"),
-            format!("({repo})"),
+            repo,
             source_references(&[detector_path]),
         ),
     ])
@@ -697,7 +709,7 @@ fn import_packagist_user(source: &mut impl SourceProvider) -> Result<Vec<Importe
     let detector = source.source(detector_path)?;
     let token = regex_literal(&detector, "userUpdateTokenRe")?;
     let username = regex_literal(&detector, "usernameRe")?;
-    let repo = regex_literal(&detector, "repoURLRe")?;
+    let repo = packagist_repo_pattern(&regex_literal(&detector, "repoURLRe")?)?;
     source.source(validator_path)?;
     Ok(vec![
         rule(
@@ -705,7 +717,7 @@ fn import_packagist_user(source: &mut impl SourceProvider) -> Result<Vec<Importe
             "Packagist User Update Token",
             format!("({token})"),
             Some(Validation::Http(
-                http("GET", "{{ REPO_URL }}/packages.json")
+                http("GET", PACKAGIST_VALIDATION_URL)
                     .header("Accept", "application/json")
                     .header(
                         "Authorization",
@@ -724,7 +736,7 @@ fn import_packagist_user(source: &mut impl SourceProvider) -> Result<Vec<Importe
         helper_rule(
             &format!("{id}-repository"),
             "Packagist Repository URL",
-            format!("({repo})"),
+            repo,
             source_references(&[detector_path]),
         ),
         helper_rule(
@@ -768,15 +780,11 @@ fn import_git_credentials(
     let validator_path = format!("veles/secrets/gitbasicauth/{package}/validator.go");
     let detector = source.source(&detector_path)?;
     let url = regex_literal(&detector, "urlPattern")?;
-    let captures = url.replacen(
-        r"https://[^:\s]+:[^\s@]+@",
-        r"https://(?P<GIT_USERNAME>[^:\s]+):(?P<GIT_PASSWORD>[^\s@]+)@",
-        1,
-    );
+    let captures = git_credential_captures(package, &url)?;
     source.source(&validator_path)?;
 
     // Keep the whole credential-bearing URL as TOKEN for Veles parity, while named captures make
-    // Basic authentication explicit because reqwest does not infer it from URL userinfo.
+    // Basic authentication and host/path extraction explicit without `split | last` spoofing.
     let mut imported = rule(
         id,
         name,
@@ -798,16 +806,49 @@ fn import_git_credentials(
     Ok(vec![imported])
 }
 
+fn git_credential_captures(package: &str, url: &str) -> Result<String> {
+    let with_creds = url.replacen(
+        r"https://[^:\s]+:[^\s@]+@",
+        r"https://(?P<GIT_USERNAME>[^:\s]+):(?P<GIT_PASSWORD>[^\s@]+)@",
+        1,
+    );
+    if with_creds == url {
+        bail!("unexpected upstream {package} Git credential pattern: {url}");
+    }
+    let rewritten = match package {
+        "bitbucket" => with_creds.replacen(
+            r"@bitbucket\.org/[^\s]+\.git",
+            r"@bitbucket\.org/(?P<GIT_PATH>[^\s?#]+\.git)",
+            1,
+        ),
+        "codecommit" => with_creds.replacen(
+            r"@git-codecommit\.[a-zA-Z\-0-9]+\.amazonaws\.com/[^\s]+",
+            r"@git-codecommit\.(?P<GIT_REGION>[a-zA-Z\-0-9]+)\.amazonaws\.com/(?P<GIT_PATH>[^\s?#]+)",
+            1,
+        ),
+        "codecatalyst" => with_creds.replacen(
+            r"@git\.[^/]*codecatalyst\.aws/[^\s]*",
+            r"@git\.(?P<GIT_HOST_PREFIX>(?:[a-zA-Z0-9-]+\.)*)codecatalyst\.aws/(?P<GIT_PATH>[^\s?#]*)",
+            1,
+        ),
+        _ => unreachable!("adapter only calls known Git credential packages"),
+    };
+    if rewritten == with_creds {
+        bail!("unexpected upstream {package} host/path pattern: {url}");
+    }
+    Ok(rewritten)
+}
+
 fn git_validation_url(package: &str) -> String {
     match package {
         "bitbucket" => {
-            "https://bitbucket.org/{{ TOKEN | split: '@bitbucket.org/' | last }}/info/refs?service=git-upload-pack".to_string()
+            "https://bitbucket.org/{{ GIT_PATH }}/info/refs?service=git-upload-pack".to_string()
         }
         "codecommit" => {
-            "https://git-codecommit.{{ TOKEN | split: '@git-codecommit.' | last }}/info/refs?service=git-upload-pack".to_string()
+            "https://git-codecommit.{{ GIT_REGION }}.amazonaws.com/{{ GIT_PATH }}/info/refs?service=git-upload-pack".to_string()
         }
         "codecatalyst" => {
-            "https://git.{{ TOKEN | split: '@git.' | last }}/info/refs?service=git-upload-pack".to_string()
+            "https://git.{{ GIT_HOST_PREFIX }}codecatalyst.aws/{{ GIT_PATH }}/info/refs?service=git-upload-pack".to_string()
         }
         _ => unreachable!("adapter only calls known Git credential packages"),
     }
@@ -1080,6 +1121,51 @@ mod tests {
     fn extracts_go_regexp_literals() {
         let contents = r#"var keyRe = regexp.MustCompile(`token_[A-Za-z0-9]{20}`)"#;
         assert_eq!(regex_literal(contents, "keyRe").unwrap(), "token_[A-Za-z0-9]{20}");
+    }
+
+    #[test]
+    fn packagist_repo_pattern_enforces_https_and_exact_host() {
+        let pattern = packagist_repo_pattern(r"https?://repo\.packagist\.com[/\w\-\.]*").unwrap();
+        let re = Regex::new(&pattern).unwrap();
+
+        let cap = re.captures("https://repo.packagist.com/acme-org/").unwrap();
+        assert_eq!(&cap[1], "https://repo.packagist.com/acme-org");
+        let cap = re.captures("https://repo.packagist.com/acme.org/sub-repo").unwrap();
+        assert_eq!(&cap[1], "https://repo.packagist.com/acme.org/sub-repo");
+
+        assert!(!re.is_match("http://repo.packagist.com/acme-org"));
+        assert!(!re.is_match("https://repo.packagist.com.attacker.example/acme-org"));
+        assert!(!re.is_match("https://repo.packagist.com/../etc/passwd"));
+    }
+
+    #[test]
+    fn git_credential_captures_prevent_host_spoofing() {
+        let cc_pat = git_credential_captures(
+            "codecommit",
+            r"https://[^:\s]+:[^\s@]+@git-codecommit\.[a-zA-Z\-0-9]+\.amazonaws\.com/[^\s]+",
+        )
+        .unwrap();
+        let cc_re = Regex::new(&format!("(?P<TOKEN>{cc_pat})")).unwrap();
+        let cap = cc_re
+            .captures(
+                "https://u:p@git-codecommit.us-east-1.amazonaws.com/v1/repos/@git-codecommit.attacker.example/x",
+            )
+            .unwrap();
+        assert_eq!(&cap["GIT_REGION"], "us-east-1");
+        assert_eq!(&cap["GIT_PATH"], "v1/repos/@git-codecommit.attacker.example/x");
+
+        let cat_pat = git_credential_captures(
+            "codecatalyst",
+            r"\bhttps://[^:\s]+:[^\s@]+@git\.[^/]*codecatalyst\.aws/[^\s]*",
+        )
+        .unwrap();
+        let cat_re = Regex::new(&format!("(?P<TOKEN>{cat_pat})")).unwrap();
+        let cap = cat_re
+            .captures("https://u:p@git.us-east-1.codecatalyst.aws/v1/space/@git.attacker.example/x")
+            .unwrap();
+        assert_eq!(&cap["GIT_HOST_PREFIX"], "us-east-1.");
+        assert_eq!(&cap["GIT_PATH"], "v1/space/@git.attacker.example/x");
+        assert!(!cat_re.is_match("https://u:p@git.attacker.example?@codecatalyst.aws/v1/repo"));
     }
 
     #[test]

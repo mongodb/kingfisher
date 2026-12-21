@@ -846,9 +846,9 @@ function gitInputs(path, options = {}) {
     branchRoot: options.branchRoot === undefined ? undefined : string(options.branchRoot, 'branchRoot'),
     includeUnreachable: bool(options.includeUnreachable, false, 'includeUnreachable'),
     discover: bool(options.discover, true, 'discover'),
-    maxBlobSize: nullableInteger(options.maxBlobSize, undefined, 'maxBlobSize'),
-    maxCommits: nullableInteger(options.maxCommits, undefined, 'maxCommits', 1),
-    maxInputs: nullableInteger(options.maxInputs, undefined, 'maxInputs', 1),
+    maxBlobSize: nullableInteger(options.maxBlobSize, 64 * 1024 * 1024, 'maxBlobSize'),
+    maxCommits: nullableInteger(options.maxCommits, 100_000, 'maxCommits', 1),
+    maxInputs: nullableInteger(options.maxInputs, 250_000, 'maxInputs', 1),
     skipMissingBlobs: bool(options.skipMissingBlobs, false, 'skipMissingBlobs'),
   };
   const onWarning = options.onWarning;

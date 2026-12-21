@@ -3,7 +3,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use chrono::DateTime;
 use futures::{StreamExt, stream};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Client, StatusCode};
@@ -62,10 +61,6 @@ use super::{
     build_recommendations,
 };
 
-pub async fn map_access(credential_path: Option<&Path>) -> Result<AccessMapResult> {
-    map_access_with_options(credential_path, &BlastRadiusOptions::default()).await
-}
-
 pub async fn map_access_with_options(
     credential_path: Option<&Path>,
     options: &BlastRadiusOptions,
@@ -75,17 +70,13 @@ pub async fn map_access_with_options(
     map_access_from_json_with_options(&data, options).await
 }
 
-pub async fn map_access_from_json(data: &str) -> Result<AccessMapResult> {
-    map_access_from_json_with_options(data, &BlastRadiusOptions::default()).await
-}
-
 pub async fn map_access_from_json_with_options(
     data: &str,
     options: &BlastRadiusOptions,
 ) -> Result<AccessMapResult> {
     // Validate requested scopes before making authenticated requests.
     let credential: Value =
-        serde_json::from_str(data).context("Failed to parse GCP credential JSON")?;
+        serde_json::from_slice((data).as_bytes()).context("Failed to parse GCP credential JSON")?;
     select_project_scopes(
         credential.get("project_id").and_then(Value::as_str).filter(|id| !id.is_empty()),
         &options.gcp_projects,
@@ -177,7 +168,7 @@ pub async fn map_access_from_json_with_options(
             .hierarchy
             .push(HierarchyScope { kind: "project".into(), id: format!("projects/{project}") });
     }
-    let policy = fetch_project_policy(&http_client, &access_token, project_id.as_deref())
+    let policy = Box::pin(fetch_project_policy(&http_client, &access_token, project_id.as_deref()))
         .await
         .unwrap_or_else(|_| {
             authorization_evidence.limitations.push(
@@ -380,15 +371,17 @@ pub async fn map_access_from_json_with_options(
             }
         }
     }
-    iam_bindings.sort_by_key(|binding| binding.kind != "service_account_binding");
-    let impersonation_notes = add_incoming_impersonation_evidence(
+    crate::util::stable_partition_vec(&mut iam_bindings, |binding| {
+        binding.kind == "service_account_binding"
+    });
+    let impersonation_notes = Box::pin(add_incoming_impersonation_evidence(
         &http_client,
         &access_token,
         &client_email,
         &iam_bindings,
         &mut role_permissions,
         &mut authorization_evidence,
-    )
+    ))
     .await;
 
     let mut resources = Vec::new();
@@ -397,7 +390,7 @@ pub async fn map_access_from_json_with_options(
         let scoped_roles = if project_id.as_deref() == Some(project.as_str()) {
             roles.clone()
         } else {
-            let (scoped_roles, bindings) = collect_additional_project_roles(
+            let (scoped_roles, bindings) = Box::pin(collect_additional_project_roles(
                 &http_client,
                 &access_token,
                 project,
@@ -405,21 +398,21 @@ pub async fn map_access_from_json_with_options(
                 &mut role_permissions,
                 &mut authorization_evidence,
                 &mut scope_projects,
-            )
+            ))
             .await;
             iam_bindings.extend(bindings);
             roles.extend(scoped_roles.iter().cloned());
             scoped_roles
         };
         resources.extend(
-            enumerate_resources(
+            Box::pin(enumerate_resources(
                 &http_client,
                 &access_token,
                 project,
                 &classify_permissions(&scoped_roles),
                 &scoped_roles,
                 &mut authorization_evidence,
-            )
+            ))
             .await,
         );
     }
@@ -427,22 +420,22 @@ pub async fn map_access_from_json_with_options(
     authorization_evidence.policies.retain(|policy| seen_policies.insert(policy.id.clone()));
     let mut seen_bindings = HashSet::new();
     iam_bindings.retain(|binding| seen_bindings.insert(binding.id.clone()));
-    let target_bindings = fetch_visible_service_account_bindings(
+    let target_bindings = Box::pin(fetch_visible_service_account_bindings(
         &http_client,
         &access_token,
         &client_email,
         &resources,
         &roles,
         &mut authorization_evidence,
-    )
+    ))
     .await;
-    add_impersonation_binding_policy_evidence(
+    Box::pin(add_impersonation_binding_policy_evidence(
         &http_client,
         &access_token,
         &target_bindings,
         &mut role_permissions,
         &mut authorization_evidence,
-    )
+    ))
     .await;
     iam_bindings.extend(target_bindings);
     let reachable_targets = add_outgoing_impersonation_paths_with_scopes(
@@ -451,14 +444,14 @@ pub async fn map_access_from_json_with_options(
         &mut authorization_evidence,
         &scope_projects,
     );
-    let impersonated = build_outgoing_impersonation_impacts(
+    let impersonated = Box::pin(build_outgoing_impersonation_impacts(
         &http_client,
         &access_token,
         &reachable_targets,
         &iam_bindings,
         &mut role_permissions,
         &mut authorization_evidence,
-    )
+    ))
     .await;
     roles.extend(impersonated.roles);
     resources.extend(impersonated.resources);
@@ -567,7 +560,8 @@ async fn fetch_service_account_key_last_used(
     })?;
     let timestamp = activity["activity"]["lastAuthenticatedTime"].as_str()?;
     // Google's timestamp has day precision. Its clock time is always 07:00:00Z.
-    DateTime::parse_from_rfc3339(timestamp).ok().map(|time| time.date_naive().to_string())
+    crate::util::parse_rfc3339_with_offset(timestamp)
+        .map(|(ts, offset)| offset.to_datetime(ts).date().to_string())
 }
 
 async fn fetch_project_policy(
@@ -2114,7 +2108,7 @@ async fn fetch_visible_service_account_bindings(
     );
     let mut results: Vec<_> =
         stream::iter(requests).buffer_unordered(SERVICE_ACCOUNT_POLICY_CONCURRENCY).collect().await;
-    results.sort_by(|left, right| left.0.cmp(&right.0));
+    crate::util::sort_stable_by(&mut results, |left, right| left.0.cmp(&right.0));
 
     let mut bindings = Vec::new();
     let mut unreadable = 0usize;
@@ -2528,7 +2522,7 @@ async fn build_outgoing_impersonation_impacts(
     }
 
     let mut impacts: Vec<RoleImpact> = impacts.into_values().collect();
-    impacts.sort_by(|left, right| {
+    crate::util::sort_stable_by(&mut impacts, |left, right| {
         left.target.cmp(&right.target).then_with(|| left.role.cmp(&right.role))
     });
     let roles = impacts
