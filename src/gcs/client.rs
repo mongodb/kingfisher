@@ -22,6 +22,8 @@ const SCOPES: [&str; 2] = [
 ];
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_TOKEN_ERROR_BYTES: usize = 4 * 1024;
 const PATH_ESCAPE: &AsciiSet =
     &NON_ALPHANUMERIC.remove(b'*').remove(b'-').remove(b'.').remove(b'_');
 
@@ -341,11 +343,12 @@ impl TokenStrategy {
                         .map_err(|e| AuthError::Http(e.to_string()))?;
                     let status = resp.status();
                     if !status.is_success() {
-                        let body = resp.text().await.unwrap_or_default();
+                        let body = read_bounded_error_text(resp, MAX_TOKEN_ERROR_BYTES).await;
                         return Err(AuthError::Http(format!("HTTP {status}: {body}")));
                     }
-                    let parsed: ImpersonateResponse =
-                        resp.json().await.map_err(|e| AuthError::Http(e.to_string()))?;
+                    let body = read_bounded_bytes(resp, MAX_TOKEN_RESPONSE_BYTES).await?;
+                    let parsed: ImpersonateResponse = serde_json::from_slice(&body)
+                        .map_err(|e| AuthError::Http(e.to_string()))?;
                     Ok(CachedToken {
                         header_value: format!("Bearer {}", parsed.access_token),
                         refresh_at: Instant::now() + Duration::from_secs(3000),
@@ -381,14 +384,54 @@ struct OAuthTokenResponse {
     expires_in: Option<u64>,
 }
 
+async fn read_bounded_bytes(mut resp: Response, max_bytes: usize) -> Result<Vec<u8>, AuthError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(AuthError::Http(format!(
+            "token response body ({len} bytes) exceeds {max_bytes}-byte limit"
+        )));
+    }
+    let cap = resp.content_length().map(|l| (l as usize).min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| AuthError::Http(e.to_string()))? {
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            return Err(AuthError::Http(format!(
+                "token response body exceeds {max_bytes}-byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_error_text(mut resp: Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while buf.len() < max_bytes {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = max_bytes - buf.len();
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 async fn parse_oauth_token_response(resp: Response) -> Result<CachedToken, AuthError> {
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_bounded_error_text(resp, MAX_TOKEN_ERROR_BYTES).await;
         return Err(AuthError::Http(format!("HTTP {status}: {body}")));
     }
+    let body = read_bounded_bytes(resp, MAX_TOKEN_RESPONSE_BYTES).await?;
     let parsed: OAuthTokenResponse =
-        resp.json().await.map_err(|e| AuthError::Http(e.to_string()))?;
+        serde_json::from_slice(&body).map_err(|e| AuthError::Http(e.to_string()))?;
     let token_type = parsed.token_type.as_deref().filter(|s| !s.is_empty()).unwrap_or("Bearer");
     let expires_in = parsed.expires_in.unwrap_or(3600);
     let ttl = Duration::from_secs(expires_in).saturating_sub(TOKEN_REFRESH_MARGIN);
@@ -428,12 +471,13 @@ impl TokenProvider {
     }
 
     async fn from_strategy(strategy: TokenStrategy) -> Result<Self, AuthError> {
-        let mut builder =
-            reqwest::Client::builder().resource_connect_timeout(Duration::from_secs(15));
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .resource_connect_timeout(Duration::from_secs(15));
         if !NetworkLimits::current().no_timeouts {
             builder = builder.read_timeout(Duration::from_secs(30));
         }
-        let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+        let http = builder.build().map_err(|e| AuthError::Http(e.to_string()))?;
         let initial = strategy.fetch(&http).await?;
         Ok(Self { http, strategy: Arc::new(strategy), cached: Arc::new(Mutex::new(initial)) })
     }
@@ -657,4 +701,177 @@ struct ErrorResponse {
 #[derive(Deserialize)]
 struct ErrorMessage {
     message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    fn authorized_user_creds(token_uri: String) -> CredentialsFile {
+        CredentialsFile {
+            cred_type: "authorized_user".to_string(),
+            client_email: None,
+            private_key: None,
+            private_key_id: None,
+            token_uri: Some(token_uri),
+            client_id: Some("synthetic-client-id".to_string()),
+            client_secret: Some("synthetic-client-secret".to_string()),
+            refresh_token: Some("synthetic-refresh-token".to_string()),
+            service_account_impersonation_url: None,
+            source_credentials: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn token_provider_does_not_follow_redirects() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/redirected", server.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/redirected"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"access_token":"leaked","expires_in":3600}"#),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let err = TokenProvider::new_with_credentials(authorized_user_creds(format!(
+            "{}/token",
+            server.uri()
+        )))
+        .await
+        .err()
+        .expect("307 redirect must fail instead of replaying credentials");
+        assert!(err.to_string().contains("307"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn token_provider_rejects_oversized_oauth_and_impersonation_responses() {
+        let server = MockServer::start().await;
+        let oversized =
+            format!(r#"{{"access_token":"{}"}}"#, "a".repeat(MAX_TOKEN_RESPONSE_BYTES + 128));
+        Mock::given(method("POST"))
+            .and(path("/oversized-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(oversized.clone()))
+            .mount(&server)
+            .await;
+
+        let err = TokenProvider::new_with_credentials(authorized_user_creds(format!(
+            "{}/oversized-token",
+            server.uri()
+        )))
+        .await
+        .err()
+        .expect("oversized OAuth response must be rejected");
+        assert!(err.to_string().contains("exceeds"), "unexpected error: {err}");
+
+        Mock::given(method("POST"))
+            .and(path("/source-token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"access_token":"src-tok","expires_in":3600}"#),
+            )
+            .mount(&server)
+            .await;
+        let oversized_impersonate =
+            format!(r#"{{"accessToken":"{}"}}"#, "b".repeat(MAX_TOKEN_RESPONSE_BYTES + 128));
+        Mock::given(method("POST"))
+            .and(path("/impersonate"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(oversized_impersonate))
+            .mount(&server)
+            .await;
+
+        let imp_creds = CredentialsFile {
+            cred_type: "impersonated_service_account".to_string(),
+            client_email: None,
+            private_key: None,
+            private_key_id: None,
+            token_uri: None,
+            client_id: None,
+            client_secret: None,
+            refresh_token: None,
+            service_account_impersonation_url: Some(format!("{}/impersonate", server.uri())),
+            source_credentials: Some(Box::new(authorized_user_creds(format!(
+                "{}/source-token",
+                server.uri()
+            )))),
+        };
+        let err = TokenProvider::new_with_credentials(imp_creds)
+            .await
+            .err()
+            .expect("oversized impersonation response must be rejected");
+        assert!(err.to_string().contains("exceeds"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn token_provider_rejects_oversized_chunked_response_and_bounds_error_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                if idx == 0 {
+                    // Chunked 200 without Content-Length exceeding MAX_TOKEN_RESPONSE_BYTES
+                    let body = format!(
+                        r#"{{"access_token":"{}"}}"#,
+                        "c".repeat(MAX_TOKEN_RESPONSE_BYTES + 256)
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    // Oversized 500 error body must be bounded to MAX_TOKEN_ERROR_BYTES
+                    let body = "E".repeat(MAX_TOKEN_ERROR_BYTES * 4);
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let err_chunked = TokenProvider::new_with_credentials(authorized_user_creds(format!(
+            "http://{addr}/chunked"
+        )))
+        .await
+        .err()
+        .expect("oversized chunked token response must be rejected");
+        assert!(err_chunked.to_string().contains("exceeds"), "unexpected error: {err_chunked}");
+
+        let err_500 = TokenProvider::new_with_credentials(authorized_user_creds(format!(
+            "http://{addr}/error"
+        )))
+        .await
+        .err()
+        .expect("500 response must fail");
+        let msg = err_500.to_string();
+        assert!(msg.contains("HTTP 500"), "unexpected error: {msg}");
+        assert!(
+            msg.len() <= MAX_TOKEN_ERROR_BYTES + 128,
+            "error body was not bounded: {} bytes",
+            msg.len()
+        );
+        server_task.await.unwrap();
+    }
 }

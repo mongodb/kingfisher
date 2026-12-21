@@ -724,14 +724,11 @@ rules:
         r.status == 200 && type(r.json) == "array" &&
           all(r.json, type(#) == "map" && type(#.id) == "string" && type(#.concurrency) == "int")
           ? {"result": "valid", "analysis": {
-              "project_ids": map(r.json, #.id),
-              "first_project_id": len(r.json) > 0 ? r.json[0].id : "",
-              "first_project_name": len(r.json) > 0 && type(r.json[0]?.name) == "string" ? r.json[0].name : ""}}
+              "project_ids": map(r.json, #.id)}}
           : r.status == 401 && r.json?.statusCode == 401 && r.json?.message == "Unauthorized"
             ? {"result": "invalid"} : validate.unknown(r)
       analyze: |-
-        let a = validation.analysis; {"identity": {"account": {"id": a.first_project_id, "name": a.first_project_name}},
-          "metadata": {"project_ids": a.project_ids, "project_count": len(a.project_ids)},
+        let a = validation.analysis; {"metadata": {"project_ids": a.project_ids, "project_count": len(a.project_ids)},
           "capabilities": analysis.capabilities({"read": true})}
 - name: Database connection string password (double quoted)
   id: kingfisher.connection-string.password.double-quoted
@@ -2199,12 +2196,11 @@ rules:
             {"Authorization": "Bearer " + input + "." + signature, "Content-Type": "application/json"},
             toJSON({"names": ["kingfisher-validation-probe.invalid"]}));
           r.status == 200 && type(r.json?.rooms) == "array"
-            ? {"result": "valid", "analysis": {"key_id": key, "origin": origin, "room_count": len(r.json.rooms)}} :
+            ? {"result": "valid", "analysis": {"key_id": key, "origin": origin}} :
             r.status == 401 && r.json?.code == "unauthenticated" ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "LiveKit Cloud URL, API key ID, and secret required"}
       analyze: |-
         let a = validation.analysis; {"identity": {"id": a.key_id, "account": {"name": a.origin}},
-          "metadata": {"room_count": a.room_count},
           "capabilities": analysis.capabilities({"read": true})}
 - name: LiveKit CLI Config API Secret
   id: kingfisher.livekit-api-secret.cli-config
