@@ -17,11 +17,14 @@ use gix::{
     protocol::transport::client::blocking_io::http::{self, Http as _},
 };
 
+use super::{FetchBudget, FetchBudgetReader};
+
 type Backend = http::reqwest::Remote;
 
 pub(super) struct Http {
     backend: Option<Backend>,
     options: http::Options,
+    budget: Arc<FetchBudget>,
 }
 
 impl Http {
@@ -30,6 +33,7 @@ impl Http {
         remote: &gix::Remote<'_>,
         ignore_certs: bool,
         deadline: Option<Instant>,
+        budget: Arc<FetchBudget>,
     ) -> Result<Self> {
         let config = repo.config_snapshot();
         let remote_proxy = remote.name().map(|name| format!("remote.{}.proxy", name.as_bstr()));
@@ -197,7 +201,7 @@ impl Http {
             configure_request: None,
         })));
         // Never install proxy credential helpers or consult a Git installation.
-        Ok(Self { backend: None, options })
+        Ok(Self { backend: None, options, budget })
     }
 
     fn next(&mut self, initial: bool) -> gix::Result<&mut Backend> {
@@ -216,7 +220,7 @@ impl Http {
 
 impl http::Http for Http {
     type Headers = <Backend as http::Http>::Headers;
-    type ResponseBody = <Backend as http::Http>::ResponseBody;
+    type ResponseBody = FetchBudgetReader<<Backend as http::Http>::ResponseBody>;
     type PostBody = <Backend as http::Http>::PostBody;
 
     fn get(
@@ -225,7 +229,12 @@ impl http::Http for Http {
         base_url: &str,
         headers: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> gix::Result<http::GetResponse<Self::Headers, Self::ResponseBody>> {
-        self.next(true)?.get(url, base_url, headers)
+        let budget = Arc::clone(&self.budget);
+        let resp = self.next(true)?.get(url, base_url, headers)?;
+        Ok(http::GetResponse {
+            headers: resp.headers,
+            body: FetchBudgetReader::new(resp.body, budget),
+        })
     }
 
     fn post(
@@ -235,7 +244,13 @@ impl http::Http for Http {
         headers: impl IntoIterator<Item = impl AsRef<str>>,
         body: http::PostBodyDataKind,
     ) -> gix::Result<http::PostResponse<Self::Headers, Self::ResponseBody, Self::PostBody>> {
-        self.next(false)?.post(url, base_url, headers, body)
+        let budget = Arc::clone(&self.budget);
+        let resp = self.next(false)?.post(url, base_url, headers, body)?;
+        Ok(http::PostResponse {
+            headers: resp.headers,
+            body: FetchBudgetReader::new(resp.body, budget),
+            post_body: resp.post_body,
+        })
     }
 
     fn configure(&mut self, _config: &dyn Any) -> gix::Result<()> {

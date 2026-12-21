@@ -7,12 +7,12 @@ use aws_lc_rs::{
     signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::Utc;
-use reqwest::{Client, StatusCode, Url};
-use rsa::pkcs8::{
+use jiff::Timestamp;
+use pkcs8::{
     AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfoRef, SecretDocument,
     der::{Decode, asn1::OctetStringRef},
 };
+use reqwest::{Client, StatusCode, Url};
 use sha1::{Digest, Sha1};
 
 use super::http_validation as httpvalidation;
@@ -129,7 +129,7 @@ fn build_jwt(
             });
             let header_b64 = URL_SAFE_NO_PAD.encode(header.to_string());
 
-            let now = Utc::now().timestamp();
+            let now = Timestamp::now().as_second();
             let claims = serde_json::json!({
                 "sub": key_name,
                 "iss": "cdp",
@@ -168,7 +168,7 @@ fn build_jwt(
             });
             let header_b64 = URL_SAFE_NO_PAD.encode(header.to_string());
 
-            let now = Utc::now().timestamp();
+            let now = Timestamp::now().as_second();
             let claims = serde_json::json!({
                 "sub": key_name,
                 "iss": "cdp",
@@ -195,7 +195,7 @@ mod tests {
             Ed25519KeyPair, KeyPair, UnparsedPublicKey,
         },
     };
-    use rsa::pkcs8::{
+    use pkcs8::{
         Version,
         der::{
             Encode,
@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(claims["uri"], "GET api.coinbase.com/v2/user");
         let nbf = claims["nbf"].as_i64().unwrap();
         assert_eq!(claims["exp"].as_i64().unwrap() - nbf, 120);
-        assert!((Utc::now().timestamp() - nbf).abs() <= 10);
+        assert!((Timestamp::now().as_second() - nbf).abs() <= 10);
         let signature = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
         assert_eq!(signature.len(), 64, "JWT signatures must use fixed-width r||s/Ed25519");
         (format!("{}.{}", parts[0], parts[1]), signature)

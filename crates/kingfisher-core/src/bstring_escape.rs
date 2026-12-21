@@ -10,32 +10,90 @@ use std::{
 
 use console::strip_ansi_codes;
 
-/// Drops escape bytes and escapes other non-printing characters, preserving whitespace.
+/// Returns `true` for Unicode bidi/zero-width format controls that can reorder
+/// or disguise rendered terminal output.
+pub fn is_unsafe_terminal_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+    )
+}
+
+/// Drops escape bytes and escapes other non-printing characters, preserving whitespace
+/// (except standalone carriage returns not followed by `\n`) and neutralizing Unicode
+/// bidi/zero-width format controls.
 ///
 /// Returns borrowed data if no escaping was needed, avoiding allocations.
-fn escape_nonprinting(s: &str) -> Cow<'_, str> {
-    // Fast path - return original if no control chars (except whitespace)
-    if s.chars().all(|ch| !ch.is_control() || ch.is_whitespace()) {
+fn escape_nonprinting(s: &str, escape_whitespace_controls: bool) -> Cow<'_, str> {
+    let needs_escape = |ch: char| {
+        is_unsafe_terminal_format_char(ch)
+            || (ch.is_control() && (escape_whitespace_controls || !ch.is_whitespace()))
+    };
+
+    // Fast path: return original when clean and free of standalone CR.
+    let has_standalone_cr = !escape_whitespace_controls
+        && s.as_bytes()
+            .iter()
+            .enumerate()
+            .any(|(idx, &b)| b == b'\r' && s.as_bytes().get(idx + 1) != Some(&b'\n'));
+    if !has_standalone_cr && !s.chars().any(needs_escape) {
         return Cow::Borrowed(s);
     }
 
-    // Allocate with extra capacity for possible escape sequences
     let mut escaped = String::with_capacity(s.len() * 2);
-    for ch in s.chars() {
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             // Drop any escape byte left after ANSI sequence stripping.
             '\x1B' => continue,
-            // Escape non-whitespace control characters
-            ch if ch.is_control() && !ch.is_whitespace() => {
+            '\n' if escape_whitespace_controls => escaped.push_str("\\n"),
+            '\r' if escape_whitespace_controls => escaped.push_str("\\r"),
+            '\t' if escape_whitespace_controls => escaped.push_str("\\t"),
+            '\r' if chars.peek() != Some(&'\n') => escaped.push_str("\\r"),
+            ch if needs_escape(ch) => {
                 use std::fmt::Write;
                 write!(escaped, "{}", ch.escape_unicode()).expect("string writing must succeed");
             }
-            // Pass through all other characters unchanged
             ch => escaped.push(ch),
         }
     }
 
     Cow::Owned(escaped)
+}
+
+/// Sanitize a string for single-line human-facing terminal or log output.
+///
+/// Strips ANSI/OSC/CSI escape sequences, escapes all C0/C1 control characters
+/// (including `\r`, `\n`, and `\t`), and escapes Unicode bidi/zero-width format
+/// controls. Returns borrowed data without allocating when already clean.
+pub fn sanitize_terminal_line(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(|ch| ch.is_control() || is_unsafe_terminal_format_char(ch)) {
+        return Cow::Borrowed(s);
+    }
+    let stripped = strip_ansi_codes(s);
+    Cow::Owned(escape_nonprinting(&stripped, true).into_owned())
+}
+
+/// Sanitize a string for multi-line human-facing terminal output.
+///
+/// Strips ANSI/OSC/CSI escape sequences, escapes non-whitespace C0/C1 controls,
+/// standalone carriage returns, and Unicode bidi/zero-width format controls while
+/// preserving intentional newlines and CRLF line endings.
+pub fn sanitize_terminal_multiline(s: &str) -> Cow<'_, str> {
+    let has_standalone_cr = s
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .any(|(idx, &b)| b == b'\r' && s.as_bytes().get(idx + 1) != Some(&b'\n'));
+    if !has_standalone_cr
+        && !s.chars().any(|ch| {
+            is_unsafe_terminal_format_char(ch) || (ch.is_control() && !ch.is_whitespace())
+        })
+    {
+        return Cow::Borrowed(s);
+    }
+    let stripped = strip_ansi_codes(s);
+    Cow::Owned(escape_nonprinting(&stripped, false).into_owned())
 }
 
 /// A wrapper around `&[u8]` that provides safe string formatting.
@@ -61,9 +119,9 @@ impl Display for Escaped<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         // First handle UTF-8 decoding with replacement characters
         let decoded = String::from_utf8_lossy(self.0);
-        // Then strip ANSI sequences and escape control chars
+        // Then strip ANSI sequences and escape control/bidi chars
         let stripped = strip_ansi_codes(&decoded);
-        let escaped = escape_nonprinting(&stripped);
+        let escaped = escape_nonprinting(&stripped, false);
         f.write_str(&escaped)
     }
 }
@@ -75,7 +133,7 @@ mod tests {
     #[test]
     fn test_escape_normal_text() {
         let input = "Hello, World!";
-        let result = escape_nonprinting(input);
+        let result = escape_nonprinting(input, false);
         assert!(matches!(result, Cow::Borrowed(_)));
         assert_eq!(result, "Hello, World!");
     }
@@ -83,7 +141,7 @@ mod tests {
     #[test]
     fn test_escape_with_whitespace() {
         let input = "Hello\n\t World!";
-        let result = escape_nonprinting(input);
+        let result = escape_nonprinting(input, false);
         assert!(matches!(result, Cow::Borrowed(_)));
         assert_eq!(result, "Hello\n\t World!");
     }
@@ -91,9 +149,31 @@ mod tests {
     #[test]
     fn test_escape_control_chars() {
         let input = "Hello\x00World\x01";
-        let result = escape_nonprinting(input);
+        let result = escape_nonprinting(input, false);
         assert!(matches!(result, Cow::Owned(_)));
         assert_eq!(result, "Hello\\u{0}World\\u{1}");
+    }
+
+    #[test]
+    fn escaped_escapes_unicode_bidi_and_format_controls() {
+        let input = "safe\u{202E}txt.exe\u{202C}\u{2066}iso\u{2069}\u{061C}\u{200F}\u{FEFF}";
+        let rendered = Escaped(input.as_bytes()).to_string();
+        assert!(!rendered.contains('\u{202E}'));
+        assert!(!rendered.contains('\u{202C}'));
+        assert!(!rendered.contains('\u{2066}'));
+        assert!(!rendered.contains('\u{2069}'));
+        assert!(!rendered.contains('\u{061C}'));
+        assert!(!rendered.contains('\u{200F}'));
+        assert!(!rendered.contains('\u{FEFF}'));
+        assert!(rendered.contains("\\u{202e}"));
+    }
+
+    #[test]
+    fn sanitize_terminal_line_escapes_newlines_ansi_and_bidi() {
+        let input = "ok\x1b[31mred\x1b[0m\nforged\r\u{202E}evil";
+        let rendered = sanitize_terminal_line(input);
+        assert_eq!(rendered, "okred\\nforged\\r\\u{202e}evil");
+        assert!(matches!(sanitize_terminal_line("plain/path.txt"), Cow::Borrowed(_)));
     }
 
     #[test]

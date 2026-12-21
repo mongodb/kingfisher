@@ -10,7 +10,8 @@ use zip::ZipArchive;
 use super::{
     ScanArchive, ScanArchiveBuffer, ScanArchiveMember,
     decompress::{
-        MAX_INMEM_ZIP_ARCHIVE_BYTES, MAX_INMEM_ZIP_DECOMPRESSED_BYTES, is_safe_extract_path,
+        MAX_INMEM_ZIP_ARCHIVE_BYTES, MAX_INMEM_ZIP_DECOMPRESSED_BYTES, MAX_ZIP_ARCHIVE_ENTRIES,
+        is_safe_extract_path,
     },
     limits::ResourceLimits,
 };
@@ -46,12 +47,14 @@ pub(crate) fn scan_zip_with_budget<R: Read + Seek + Send + 'static>(
     let small_sniffed = magic_only && file_size <= MAX_INMEM_ZIP_ARCHIVE_BYTES as u64;
     let label = path.display().to_string();
     let mut zip = ZipArchive::new(BufReader::new(reader))?;
-    preflight(&mut zip, &label, small_sniffed)?;
+    let entry_limit =
+        if resources.unlimited { zip.len() } else { zip.len().min(MAX_ZIP_ARCHIVE_ENTRIES) };
+    preflight(&mut zip, &label, small_sniffed, entry_limit)?;
 
     let mut index = 0;
     let mut total = 0u64;
     let mut members = std::iter::from_fn(move || {
-        while index < zip.len() && !resources.reached(total, max_decompressed_bytes) {
+        while index < entry_limit && !resources.reached(total, max_decompressed_bytes) {
             let i = index;
             index += 1;
             let mut entry = match zip.by_index(i) {
@@ -65,10 +68,14 @@ pub(crate) fn scan_zip_with_budget<R: Read + Seek + Send + 'static>(
                 continue;
             }
             let name = match entry.name() {
-                Ok(name) if is_safe_extract_path(Path::new(name.as_ref())) => name.into_owned(),
                 Ok(name) => {
-                    tracing::debug!(archive = %label, member = %name, "Unsafe ZIP member path");
-                    continue;
+                    let normalized = name.replace('\\', "/");
+                    if is_safe_extract_path(Path::new(&normalized)) {
+                        normalized
+                    } else {
+                        tracing::debug!(archive = %label, member = %name, "Unsafe ZIP member path");
+                        continue;
+                    }
                 }
                 Err(error) => {
                     tracing::debug!(archive = %label, entry = i, %error, "ZIP entry name decoding failed");
@@ -109,10 +116,11 @@ fn preflight<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     label: &str,
     small_sniffed: bool,
+    entry_limit: usize,
 ) -> Result<()> {
     let mut staged_files = HashSet::new();
     let mut staged_dirs = HashSet::new();
-    for index in 0..zip.len() {
+    for index in 0..entry_limit {
         // The disk extractor opens each local header before yielding any work to
         // the matcher. Validate the same headers before streaming members so a
         // malformed archive can still be retried with legacy fallback semantics.
@@ -126,11 +134,11 @@ fn preflight<R: Read + Seek>(
             continue;
         }
         let name = match entry.name() {
-            Ok(name) => name,
+            Ok(name) => name.replace('\\', "/"),
             Err(_) if small_sniffed => continue,
             Err(error) => return Err(error.into()),
         };
-        let path = Path::new(name.as_ref());
+        let path = Path::new(&name);
         if !is_safe_extract_path(path) {
             continue;
         }

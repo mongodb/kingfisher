@@ -15,6 +15,158 @@ use crate::{
 
 const LOCATION_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 
+/// Lightweight magic-byte MIME classifier replacing `tree_magic_mini` (+ `nom 8`).
+fn detect_mime_essence(bytes: &[u8]) -> &'static str {
+    if bytes.is_empty() {
+        return "inode/x-empty";
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return "image/jpeg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if bytes.starts_with(b"BM")
+        && bytes.len() >= 18
+        && bytes[6..10] == [0, 0, 0, 0]
+        && matches!(
+            u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]),
+            12 | 40 | 52 | 56 | 64 | 108 | 124
+        )
+    {
+        return "image/bmp";
+    }
+    if bytes.starts_with(b"\x1f\x8b") {
+        return "application/gzip";
+    }
+    if bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+    {
+        return "application/zip";
+    }
+    if bytes.starts_with(b"BZh") {
+        return "application/x-bzip2";
+    }
+    if bytes.starts_with(b"\xfd7zXZ\x00") {
+        return "application/x-xz";
+    }
+    if bytes.starts_with(b"\x28\xb5\x2f\xfd") {
+        return "application/zstd";
+    }
+    if bytes.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        return "application/x-7z-compressed";
+    }
+    if bytes.starts_with(b"Rar!\x1a\x07") {
+        return "application/vnd.rar";
+    }
+    if bytes.len() >= 265 && &bytes[257..262] == b"ustar" {
+        return "application/x-tar";
+    }
+    if bytes.starts_with(b"SQLite format 3\0") {
+        return "application/vnd.sqlite3";
+    }
+    if bytes.starts_with(b"\x7fELF") {
+        return "application/x-executable";
+    }
+    if bytes.starts_with(b"\xca\xfe\xba\xbe") {
+        // Java classes and universal Mach-O binaries share the magic. A
+        // class has a major version >= 45 where a fat header has the low
+        // half of its (normally small) architecture count.
+        return if bytes.len() >= 8 && u16::from_be_bytes([bytes[6], bytes[7]]) >= 45 {
+            "application/java-vm"
+        } else {
+            "application/x-mach-binary"
+        };
+    }
+    if bytes.starts_with(b"\xca\xfe\xba\xbf")
+        || bytes.starts_with(b"\xcf\xfa\xed\xfe")
+        || bytes.starts_with(b"\xce\xfa\xed\xfe")
+        || bytes.starts_with(b"\xfe\xed\xfa\xcf")
+        || bytes.starts_with(b"\xfe\xed\xfa\xce")
+    {
+        return "application/x-mach-binary";
+    }
+    if bytes.starts_with(b"\x00asm") {
+        return "application/wasm";
+    }
+    if bytes.starts_with(b"MZ") && bytes.len() >= 64 {
+        let pe_off = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+        if bytes.get(pe_off..pe_off.saturating_add(4)) == Some(b"PE\0\0") {
+            return "application/vnd.microsoft.portable-executable";
+        }
+    }
+
+    // Strip optional UTF-8 BOM and leading ASCII whitespace for text-based formats.
+    let trimmed = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let trimmed =
+        trimmed.iter().position(|b| !b.is_ascii_whitespace()).map(|i| &trimmed[i..]).unwrap_or(&[]);
+
+    if trimmed.starts_with(b"<?xml") {
+        return "application/xml";
+    }
+    if trimmed.len() >= 5
+        && (trimmed[..5].eq_ignore_ascii_case(b"<html")
+            || trimmed.len() >= 14 && trimmed[..14].eq_ignore_ascii_case(b"<!doctype html"))
+    {
+        return "text/html";
+    }
+    if trimmed.starts_with(b"<svg") {
+        return "image/svg+xml";
+    }
+    if trimmed.starts_with(b"#!") {
+        return "text/x-shellscript";
+    }
+    if looks_like_json_start(trimmed) && is_likely_text(&bytes[..bytes.len().min(8192)]) {
+        return "application/json";
+    }
+    if is_likely_text(&bytes[..bytes.len().min(8192)]) {
+        return "text/plain";
+    }
+    "application/octet-stream"
+}
+
+fn looks_like_json_start(trimmed: &[u8]) -> bool {
+    let Some((&first, rest)) = trimmed.split_first() else {
+        return false;
+    };
+    let next =
+        rest.iter().position(|b| !b.is_ascii_whitespace()).map(|i| &rest[i..]).unwrap_or(&[]);
+    match first {
+        b'{' => matches!(next.first(), Some(b'"' | b'}')),
+        b'[' => match next.first() {
+            Some(b'"' | b'{' | b'[' | b']' | b'-' | b'0'..=b'9') => true,
+            Some(b't') => next.starts_with(b"true"),
+            Some(b'f') => next.starts_with(b"false"),
+            Some(b'n') => next.starts_with(b"null"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_likely_text(sample: &[u8]) -> bool {
+    if sample.contains(&0) {
+        return false;
+    }
+    let mut non_text = 0usize;
+    for &b in sample {
+        if b < 0x09 || (0x0e..0x20).contains(&b) || b == 0x7f {
+            non_text += 1;
+        }
+    }
+    non_text * 10 <= sample.len()
+}
+
 /// A matcher along with parameters that remain constant during a single
 /// `scan` run
 pub struct BlobProcessor<'a> {
@@ -63,7 +215,8 @@ impl<'a> BlobProcessor<'a> {
     ) -> Result<Option<ProcessedBlob>> {
         self.run_with_native_prepass(
             origin,
-            blob,
+            &blob,
+            None,
             no_dedup,
             redact,
             no_base64,
@@ -76,7 +229,8 @@ impl<'a> BlobProcessor<'a> {
     pub(crate) fn run_with_native_prepass(
         &mut self,
         origin: OriginSet,
-        blob: Blob,
+        blob: &Blob<'_>,
+        blob_id_override: Option<&crate::blob::BlobId>,
         no_dedup: bool,
         redact: bool,
         no_base64: bool,
@@ -96,7 +250,8 @@ impl<'a> BlobProcessor<'a> {
         };
         let language = OnceCell::new();
         let res = self.matcher.scan_blob_with_language_hint(
-            &blob,
+            blob,
+            blob_id_override,
             &origin,
             || language.get_or_init(guess_language).as_deref(),
             redact,
@@ -138,7 +293,7 @@ impl<'a> BlobProcessor<'a> {
                     Vec::new()
                 };
                 let metadata = BlobMetadata {
-                    id: blob.id(),
+                    id: blob_id_override.copied().unwrap_or_else(|| blob.id()),
                     num_bytes: blob.len(),
                     mime_essence: None,
                     language: None,
@@ -169,9 +324,9 @@ impl<'a> BlobProcessor<'a> {
             return Ok(None);
         }
         let metadata = BlobMetadata {
-            id: blob.id(),
+            id: blob_id_override.copied().unwrap_or_else(|| blob.id()),
             num_bytes: blob.len(),
-            mime_essence: (!fast_mode).then(|| tree_magic_mini::from_u8(blob.bytes()).to_string()),
+            mime_essence: (!fast_mode).then(|| detect_mime_essence(blob.bytes()).to_string()),
             language: language.into_inner().unwrap_or_else(guess_language),
         };
 
@@ -242,4 +397,43 @@ pub(super) fn pdf_match_key(
     ))
     .expect("PDF finding inputs serialize");
     *blake3::hash(&key).as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_mime_essence;
+
+    #[test]
+    fn detect_mime_essence_distinguishes_java_and_universal_mach_o() {
+        assert_eq!(detect_mime_essence(b"\xca\xfe\xba\xbe\0\0\0\x3d"), "application/java-vm");
+        assert_eq!(detect_mime_essence(b"\xca\xfe\xba\xbe\0\0\0\x02"), "application/x-mach-binary");
+        assert_eq!(detect_mime_essence(b"\xca\xfe\xba\xbf\0\0\0\x02"), "application/x-mach-binary");
+    }
+
+    #[test]
+    fn detect_mime_essence_avoids_text_false_positives() {
+        // INI / TOML files starting with `[section]` must not be classified as JSON.
+        assert_eq!(detect_mime_essence(b"[default]\naws_access_key_id = AKIA...\n"), "text/plain");
+        assert_eq!(detect_mime_essence(b"[package]\nname = \"foo\"\n"), "text/plain");
+        assert_eq!(detect_mime_essence(b"[network]\nport = 8080\n"), "text/plain");
+        // Plain text starting with BM or MZ must not be classified as BMP or PE.
+        assert_eq!(detect_mime_essence(b"BM_API_KEY=secret_value_1234567890\n"), "text/plain");
+        let mz_text = format!("MZ_SECRET_KEY={}\n", "a".repeat(80));
+        assert_eq!(detect_mime_essence(mz_text.as_bytes()), "text/plain");
+        // Valid JSON still detected.
+        assert_eq!(detect_mime_essence(b"{\"token\": \"abc\"}"), "application/json");
+        assert_eq!(detect_mime_essence(b"[1, 2, 3]"), "application/json");
+        assert_eq!(detect_mime_essence(b"[true, false, null]"), "application/json");
+        // Valid BMP header (reserved=0, DIB header size=40) still detected.
+        let mut bmp = vec![0u8; 54];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        assert_eq!(detect_mime_essence(&bmp), "image/bmp");
+        // Valid PE header (MZ + e_lfanew pointing to PE\0\0) still detected.
+        let mut pe = vec![0u8; 128];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+        pe[64..68].copy_from_slice(b"PE\0\0");
+        assert_eq!(detect_mime_essence(&pe), "application/vnd.microsoft.portable-executable");
+    }
 }

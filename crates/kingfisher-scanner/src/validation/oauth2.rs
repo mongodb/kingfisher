@@ -32,8 +32,11 @@ struct TokenEntry {
 pub struct OAuth2TokenCache {
     entries: Arc<Mutex<TokenEntries>>,
     client: Arc<OnceLock<Client>>,
+    client_no_timeouts: Arc<OnceLock<Client>>,
     internal_client: Arc<OnceLock<Client>>,
+    internal_client_no_timeouts: Arc<OnceLock<Client>>,
     loopback_http_client: Arc<OnceLock<Client>>,
+    loopback_http_client_no_timeouts: Arc<OnceLock<Client>>,
 }
 
 #[derive(Default)]
@@ -101,7 +104,11 @@ fn transport_builder(
     loopback_http: bool,
     allow_internal_ips: bool,
 ) -> reqwest::ClientBuilder {
-    let mut builder = builder.redirect(reqwest::redirect::Policy::none());
+    use super::limits::ResourceConnectTimeout;
+
+    let mut builder = builder
+        .redirect(reqwest::redirect::Policy::none())
+        .resource_connect_timeout(Duration::from_secs(5));
     if loopback_http {
         builder = builder.no_proxy();
     } else if !allow_internal_ips {
@@ -114,12 +121,14 @@ impl OAuth2TokenCache {
     fn transport(&self, url: &Url, allow_internal_ips: bool) -> Result<Client, ValidationReason> {
         // Callers have already checked fixed_url, so HTTP here is loopback-only.
         let loopback_http = url.scheme() == "http";
-        let slot = if loopback_http {
-            &self.loopback_http_client
-        } else if allow_internal_ips {
-            &self.internal_client
-        } else {
-            &self.client
+        let no_timeouts = super::limits::NetworkLimits::current().no_timeouts;
+        let slot = match (loopback_http, allow_internal_ips, no_timeouts) {
+            (true, _, true) => &self.loopback_http_client_no_timeouts,
+            (true, _, false) => &self.loopback_http_client,
+            (false, true, true) => &self.internal_client_no_timeouts,
+            (false, true, false) => &self.internal_client,
+            (false, false, true) => &self.client_no_timeouts,
+            (false, false, false) => &self.client,
         };
         if slot.get().is_none() {
             let client = transport_builder(Client::builder(), loopback_http, allow_internal_ips)
@@ -172,6 +181,7 @@ impl OAuth2TokenCache {
         verifier: &Url,
         timeout: Duration,
         allow_internal_ips: bool,
+        http_request_gate: Option<&dyn super::engine::HttpRequestGate>,
     ) -> Result<(HeaderName, HeaderValue, Client), ValidationReason> {
         let configured = fixed_url(verifier_template, allow_internal_ips)?;
         if configured.origin() != verifier.origin() {
@@ -254,6 +264,9 @@ impl OAuth2TokenCache {
             check_url_resolvable(&token_url, allow_internal_ips)
                 .await
                 .map_err(|_| ValidationReason::TargetBlocked)?;
+            if let Some(gate) = http_request_gate {
+                gate.wait().await;
+            }
             let mut response = token_client
                 .post(token_url)
                 .form(&form)

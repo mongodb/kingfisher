@@ -5,10 +5,10 @@ For native JavaScript/TypeScript and VS Code embedding, see the [Node SDK](JAVAS
 
 [← Back to README](../README.md)
 
-The prepared library releases are **kingfisher-core 3.0.0**,
-**kingfisher-rules 4.0.2**, and **kingfisher-scanner 5.0.2**.
+The prepared library releases are **kingfisher-core 3.0.1**,
+**kingfisher-rules 4.1.0**, and **kingfisher-scanner 6.0.0**.
 They require Rust **1.99** or newer and are versioned independently of the
-`kingfisher-bin` CLI (**2.23.0** in this checkout). See [publishing](PUBLISHING.md) and the
+`kingfisher-bin` CLI (**2.24.0** in this checkout). See [publishing](PUBLISHING.md) and the
 [dependency modernization migration](#dependency-modernization-migration).
 
 ## Crate Overview
@@ -83,7 +83,7 @@ Add the scanner crate to your application's `Cargo.toml`:
 
 ```toml
 [dependencies]
-kingfisher-scanner = "5.0.0"
+kingfisher-scanner = "6.0.0"
 anyhow = "1"
 ```
 
@@ -146,7 +146,7 @@ kingfisher scan path/to/project --no-validate --redact --format json --no-update
 ```
 
 For the `kingfisher-bin` library example in your own application, use
-`kingfisher = { package = "kingfisher-bin", version = "2.23.0" }` and `anyhow = "1"`.
+`kingfisher = { package = "kingfisher-bin", version = "2.24.0" }` and `anyhow = "1"`.
 The focused library examples use the crate versions listed above;
 `kingfisher-rules` and `kingfisher-scanner` examples also use `anyhow = "1"`.
 
@@ -155,18 +155,18 @@ The focused library examples use the crate versions listed above;
 Start with a complete example above and copy it into `src/main.rs` in a small Rust
 application. These are public-API consumers; no CLI process or private Kingfisher
 module is required. Choose dependencies from this table in addition to
-`kingfisher-scanner = "5.0.0"` and `anyhow = "1"`:
+`kingfisher-scanner = "6.0.0"` and `anyhow = "1"`:
 
 | Recipe | Additional dependencies / features |
 | ------ | ---------------------------------- |
 | `scan_content` | None |
 | `detection_policy` | Scanner feature `context` and `base64 = "0.23"` |
 | `pdf` | Scanner feature `extraction` |
-| `inspect_rules` | `serde_json = "1"`; `kingfisher-rules = "4.0.0"` for loading custom YAML/TOML |
+| `inspect_rules` | `serde_json = "1"`; `kingfisher-rules = "4.1.0"` for loading custom YAML/TOML |
 | `scan_files` | `serde_json = "1"` |
-| `scan_custom_rules` | `kingfisher-rules = "4.0.0"` |
+| `scan_custom_rules` | `kingfisher-rules = "4.1.0"` |
 | `scan_async` | `tokio = { version = "1.53", features = ["macros", "rt", "sync"] }` |
-| `local_validation` | Scanner feature `validation`; `kingfisher-rules = "4.0.0"` |
+| `local_validation` | Scanner feature `validation`; `kingfisher-rules = "4.1.0"` |
 | `http_validation` | Complete manifest below; also copy `fixtures/acme-http.yml` and `support/mod.rs` into `src/fixtures/` and `src/support/` |
 | `validate_file` | Scanner feature `validation`; `serde_json = "1"`; `tokio = { version = "1.53", features = ["macros", "rt"] }` |
 | `git_inputs` | Scanner feature `git` |
@@ -369,8 +369,8 @@ rust-version = "1.99"
 
 [dependencies]
 anyhow = "1"
-kingfisher-scanner = { version = "5.0.0", features = ["validation"] }
-kingfisher-rules = "4.0.0"
+kingfisher-scanner = { version = "6.0.0", features = ["validation"] }
+kingfisher-rules = "4.1.0"
 serde_json = "1"
 tokio = { version = "1.53", features = ["macros", "rt", "net", "io-util", "time"] }
 ```
@@ -593,7 +593,7 @@ Compile once and share the database. Preserve catalog metadata with
 `RulesDatabase::from_rule_collection`; converting the loaded collection into a
 `Vec<Rule>` loses its database-level source prefilter.
 
-For custom files, add `kingfisher-rules = "4.0.0"` and use:
+For custom files, add `kingfisher-rules = "4.1.0"` and use:
 
 ```rust
 use kingfisher_rules::{Confidence, Rules, RulesDatabase};
@@ -654,7 +654,7 @@ services or when every file occurrence must be reported.
 
 ## Scanning Methods
 
-For reuse across processes, add `kingfisher-rules = "4.0.0"` to your dependencies and load the collection with
+For reuse across processes, add `kingfisher-rules = "4.1.0"` to your dependencies and load the collection with
 `kingfisher_rules::RulesDatabase::from_rule_collection_with_cache` and
 `kingfisher_rules::RuleCacheConfig::from_dir_or_env(None)` (or `RuleCacheConfig::new(path)`).
 This is the CLI/Python compiled content-database cache and honors `KF_RULE_CACHE_DIR`.
@@ -743,7 +743,7 @@ No validator features are enabled by default:
 
 ```toml
 [dependencies]
-kingfisher-scanner = { version = "5.0.0", features = ["validation"] }
+kingfisher-scanner = { version = "6.0.0", features = ["validation"] }
 ```
 
 `validation` enables all supported validators and revocation: HTTP, gRPC,
@@ -760,7 +760,7 @@ logging or serializing it:
 ```toml
 [dependencies]
 anyhow = "1"
-kingfisher-scanner = { version = "5.0.0", features = ["validation"] }
+kingfisher-scanner = { version = "6.0.0", features = ["validation"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -859,7 +859,7 @@ retained credential inputs. Validation never calls revocation automatically.
 ```toml
 [dependencies]
 anyhow = "1"
-kingfisher-scanner = { version = "5.0.0", features = ["validation"] }
+kingfisher-scanner = { version = "6.0.0", features = ["validation"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -957,7 +957,7 @@ input limits and bound worker counts for untrusted or large workloads.
 The full application's library is available separately:
 
 ```toml
-kingfisher = { package = "kingfisher-bin", version = "2.23.0" }
+kingfisher = { package = "kingfisher-bin", version = "2.24.0" }
 ```
 
 It carries CLI dependencies and all validator features. The stable embedding
@@ -968,10 +968,18 @@ If you construct the application crate's CLI types with Rust struct literals,
 add `no_safe_list: false` to `ScanArgs` and `no_safe_list: None` to `FiltersConfig`
 when upgrading to 2.23.0. These values preserve the default placeholder filtering.
 
+For 2.24.0, set `ContentFilteringArgs.exclude_vendor` to `false` and
+`FiltersConfig.exclude_vendor` to `None` to preserve full scan coverage.
+Timestamp types in the application crate also migrated from `chrono`/`time` to `jiff`:
+`ContentFilteringArgs.modified_after` (`Option<jiff::Timestamp>`),
+`parse_modified_after` (`Result<jiff::Timestamp, String>`),
+`datetime_to_system_time` (`jiff::Timestamp -> Option<SystemTime>`), and
+`JiraComment.created` / `JiraComment.updated` (`Option<jiff::ZonedDateTime>`).
+
 ## API Stability
 
 The focused crates follow semantic versioning. Pair core 3.x (`gix` 0.91),
-rules 4.x (`BetterleaksValidation::expr_semantics`) and scanner 5.x when
+rules 4.x (`BetterleaksValidation::expr_semantics`) and scanner 6.x when
 sharing public types. See the [migration guide](#dependency-modernization-migration)
 before crossing major versions. Within a stable major, these guarantees apply.
 
@@ -1002,7 +1010,15 @@ behavior; review and behavioral tests remain required.
 
 ### Dependency modernization migration
 
-Upgrade direct dependencies to core `3.0.0`, rules `4.0.0`, and scanner `5.0.0`.
+Upgrade direct dependencies to core `3.0.1`, rules `4.1.0`, and scanner `6.0.0`.
+
+With the `validation` feature, scanner 6.0 replaces the database driver types in
+two public signatures. `validation::mysql::parse_mysql_url` returns `Result<MysqlUrl>`
+(previously `mysql_async::Opts` on success). `validation::postgres::parse_postgres_url`
+returns `Result<PostgresConfig>` (previously `tokio_postgres::Config` on success).
+Update type annotations and read the public fields on the new structs. Applications
+that need a driver-specific configuration should parse the URL with their driver.
+
 The full application package follows the CLI version (`kingfisher-bin`).
 Focused-crate major bumps cover exposed Rust dependency and schema types, not a rule-file
 migration: existing Kingfisher YAML, Betterleaks TOML, CLI flags, and Python/npm runtime
@@ -1225,9 +1241,9 @@ best-effort limits and may skip/truncate content. Strict counterparts
 `extract_sqlite_contents_with_budget` and
 `extract_pyc_strings_from_bytes_with_budget` enforce output budgets while
 extracting and propagate `ExtractionLimitExceeded` without partial text.
-SQLite uses read-only/defensive connections, disables trusted schema expressions,
-bounds native SQLite allocations and checks controls through a VM progress hook.
-Lock waits remain bounded even when content-size limits are disabled.
+The SQLite reader parses database pages and committed frames in an adjacent
+write-ahead log without executing SQL or acquiring SQLite locks. Use a stable
+snapshot if writers are active. The reader checks controls during traversal.
 The bytecode helper borrows input bytes and checks controls during parsing. Extraction is explicit and
 separate from scanning; findings refer to extracted content. The Python
 `expand_content()` adapter stages a separate copy and adds per-input budgets and
@@ -1253,13 +1269,11 @@ guarantees complete text coverage.
 Use `extract_pdf_text_from_bytes_with_control(bytes, resources, &control)` when
 combining CLI resource policy with an existing deadline or cancellation token.
 
-The bounded API caps input, aggregate text, and aggregate decoded page/font work
-separately at `max_bytes`, individual streams at `min(max_bytes, 32 MiB)`, and page
-count at 10,000. Shared streams are decoded once but charged on each page that
-uses them; repeated page IDs are skipped. Before
-loading, it divides `max_bytes` across a conservative count of literal stream
-markers (also at most 32 MiB per stream) to bound aggregate eager decompression.
-Payload/comment markers can tighten this budget; valid large streams may be rejected.
+The bounded API applies `max_bytes` separately to input, extracted text, decoded
+cross-reference and object streams, and decoded page and font streams. Individual
+streams are capped at `min(max_bytes, 32 MiB)`, with at most 10,000 pages per PDF.
+Each page that uses a shared stream counts toward the decoding budget.
+Repeated page IDs are skipped.
 Controls are checked around parsing and between pages, not inside a parser call;
 these caps do not bound total process memory. Preserve the original source
 provenance alongside synthetic page paths; finding offsets describe extracted

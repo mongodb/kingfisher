@@ -125,12 +125,18 @@ pub async fn search_messages(
 
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text =
+                crate::util::read_response_text_prefix(resp, crate::util::ERROR_BODY_MAX_BYTES)
+                    .await;
             return Err(anyhow::anyhow!("Microsoft Graph API error (HTTP {}): {}", status, text));
         }
 
-        let search_resp: SearchResponse =
-            resp.json().await.context("Failed to parse Microsoft Graph search response")?;
+        let search_resp: SearchResponse = serde_json::from_slice(
+            &crate::util::read_response_bytes(resp)
+                .await
+                .context("Failed to parse Microsoft Graph search response")?,
+        )
+        .context("Failed to parse Microsoft Graph search response")?;
 
         let results = search_resp.value.unwrap_or_default();
         let container = results

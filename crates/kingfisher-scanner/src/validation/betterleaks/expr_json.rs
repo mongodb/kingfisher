@@ -8,7 +8,7 @@ use super::Value;
 /// Go decodes numbers in an untyped JSON value as float64, including integral tokens.
 pub(super) fn decode(input: &str, upstream: bool) -> Result<Value> {
     if !upstream {
-        return Ok(Value::from_json(serde_json::from_str(input)?));
+        return Ok(Value::from_json(serde_json::from_slice(input.as_bytes())?));
     }
     match decode_upstream(input) {
         Err(error) => match replace_unpaired_surrogates(input) {
@@ -20,7 +20,7 @@ pub(super) fn decode(input: &str, upstream: bool) -> Result<Value> {
 }
 
 fn decode_upstream(input: &str) -> Result<Value> {
-    from_untyped_json(serde_json::from_str::<&RawValue>(input)?, 0)
+    from_untyped_json(serde_json::from_slice::<&RawValue>(input.as_bytes())?, 0)
 }
 
 // Go decodes unpaired surrogate escapes as U+FFFD. Try this repair only when the
@@ -80,18 +80,18 @@ fn from_untyped_json(value: &RawValue, depth: usize) -> Result<Value> {
             Value::Float(number)
         }
         Some(b'[') => Value::Array(
-            serde_json::from_str::<Vec<&RawValue>>(value)?
+            serde_json::from_slice::<Vec<&RawValue>>(value.as_bytes())?
                 .into_iter()
                 .map(|value| from_untyped_json(value, depth + 1))
                 .collect::<Result<Vec<_>>>()?,
         ),
         Some(b'{') => Value::Object(
-            serde_json::from_str::<BTreeMap<String, &RawValue>>(value)?
+            serde_json::from_slice::<BTreeMap<String, &RawValue>>(value.as_bytes())?
                 .into_iter()
                 .map(|(key, value)| Ok((key, from_untyped_json(value, depth + 1)?)))
                 .collect::<Result<BTreeMap<_, _>>>()?,
         ),
-        _ => Value::from_json(serde_json::from_str(value)?),
+        _ => Value::from_json(serde_json::from_slice(value.as_bytes())?),
     })
 }
 

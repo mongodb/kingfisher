@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use url::Url;
@@ -23,7 +24,9 @@ pub struct JiraIssue {
 impl JiraIssue {
     /// Read a typed field without changing the raw fields in the issue artifact.
     pub fn field<F: DeserializeOwned>(&self, name: &str) -> Option<serde_json::Result<F>> {
-        self.fields.get(name).map(|value| serde_json::from_value(value.clone()))
+        self.fields
+            .get(name)
+            .map(|value| serde_json::to_vec(value).and_then(|bytes| serde_json::from_slice(&bytes)))
     }
 
     /// Invalid or absent embedded pages fall back to the comments endpoint.
@@ -48,6 +51,62 @@ pub struct JiraComments {
     pub start_at: u32,
 }
 
+mod jira_iso8601_option {
+    use jiff::{ZonedDateTime, tz::TimeZone};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &Option<ZonedDateTime>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            None => serializer.serialize_none(),
+            Some(dt) => {
+                let year = dt.year();
+                let sign = if year < 0 { '-' } else { '+' };
+                let abs_year = year.unsigned_abs();
+                let offset_secs = dt.offset().seconds();
+                let tz = if offset_secs == 0 {
+                    "Z".to_string()
+                } else {
+                    let tz_sign = if offset_secs < 0 { '-' } else { '+' };
+                    let abs_secs = offset_secs.unsigned_abs();
+                    format!("{tz_sign}{:02}:{:02}", abs_secs / 3600, (abs_secs % 3600) / 60)
+                };
+                serializer.serialize_str(&format!(
+                    "{sign}{abs_year:06}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}{tz}",
+                    dt.month(),
+                    dt.day(),
+                    dt.hour(),
+                    dt.minute(),
+                    dt.second(),
+                    dt.subsec_nanosecond(),
+                ))
+            }
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<ZonedDateTime>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let Some(raw) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        let normalized = if raw.starts_with("+00")
+            && raw.len() > 7
+            && raw.as_bytes()[3..7].iter().all(u8::is_ascii_digit)
+        {
+            &raw[3..]
+        } else {
+            raw.as_str()
+        };
+        let (ts, offset) = crate::util::parse_rfc3339_with_offset(normalized)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid Jira timestamp: {raw}")))?;
+        Ok(Some(ts.to_zoned_datetime(TimeZone::fixed(offset))))
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct JiraComment {
     pub id: Option<String>,
@@ -56,10 +115,10 @@ pub struct JiraComment {
     pub author: Option<JiraUser>,
     #[serde(rename = "updateAuthor")]
     pub update_author: Option<JiraUser>,
-    #[serde(default, with = "time::serde::iso8601::option")]
-    pub created: Option<time::OffsetDateTime>,
-    #[serde(default, with = "time::serde::iso8601::option")]
-    pub updated: Option<time::OffsetDateTime>,
+    #[serde(default, with = "jira_iso8601_option")]
+    pub created: Option<jiff::ZonedDateTime>,
+    #[serde(default, with = "jira_iso8601_option")]
+    pub updated: Option<jiff::ZonedDateTime>,
     // Retain the raw string/ADF value; flatten_comment_bodies handles ADF using
     // the same extractor as issue descriptions, without an extra text cache.
     pub body: serde_json::Value,
@@ -124,6 +183,16 @@ const JIRA_CHANGELOG_PAGE_SIZE: u64 = 100;
 // Bound decoded bytes, not Content-Length: Jira responses may be compressed.
 // This is per API page, not a total artifact/result limit.
 const MAX_JIRA_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_JIRA_COMMENTS_PER_ISSUE: usize = 10_000;
+const MAX_JIRA_COMMENTS_BYTES_PER_ISSUE: usize = 64 * 1024 * 1024;
+const MAX_JIRA_CHANGELOG_HISTORIES_PER_ISSUE: usize = 10_000;
+const MAX_JIRA_CHANGELOG_BYTES_PER_ISSUE: usize = 64 * 1024 * 1024;
+const MAX_JIRA_PROJECT_PROPERTIES: usize = 1_000;
+const MAX_JIRA_PROJECT_PROPERTIES_BYTES: usize = 64 * 1024 * 1024;
+const MAX_JIRA_ATTACHMENTS_PER_ISSUE: usize = 100;
+const MAX_JIRA_ATTACHMENTS_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_JIRA_OPTIONAL_EXPORT_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_JIRA_KEY_BYTES: usize = 128;
 
 /// Field selector sent with every JQL search. Left unset, Jira Cloud returns
 /// only `id`, `key`, `summary`, and `status`, silently dropping issue
@@ -487,28 +556,10 @@ fn flatten_comment_bodies(
 }
 
 fn http_client_builder(ignore_certs: bool) -> Result<reqwest::ClientBuilder> {
-    let mut builder = Client::builder()
+    Ok(Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .danger_accept_invalid_certs(ignore_certs);
-    if !ignore_certs {
-        // reqwest 0.13 defaults to platform certificate verification. Preserve
-        // Jira's existing Mozilla roots (including on hosts without a CA bundle)
-        // and HTTP/1.1 behavior of the former reqwest 0.12 client. Use the same
-        // maintained AWS-LC provider as the rest of the CLI when none is installed.
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| rustls::crypto::aws_lc_rs::default_provider().into());
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .context("Failed to configure Jira TLS")?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        builder = builder.tls_backend_preconfigured(tls);
-    }
-    Ok(builder)
+        .http1_only()
+        .danger_accept_invalid_certs(ignore_certs))
 }
 
 fn build_http_client(ignore_certs: bool) -> Result<Client> {
@@ -584,19 +635,40 @@ fn jira_checked(response: reqwest::Response) -> Result<reqwest::Response> {
     }
 }
 
+#[inline(never)]
+async fn jira_get_bytes(client: &Client, auth: &JiraAuth, url: Url) -> Result<Vec<u8>> {
+    crate::util::AtlassianRetries::default()
+        .get(
+            || auth.apply(client.get(url.clone())),
+            JIRA_CONNECTION_ERROR,
+            |response| async move {
+                jira_response_body(jira_checked(response)?, MAX_JIRA_RESPONSE_BYTES).await
+            },
+        )
+        .await
+}
+
 async fn jira_get<T: DeserializeOwned>(
     client: &Client,
     auth: &JiraAuth,
     url: Url,
     parse_context: &'static str,
 ) -> Result<T> {
-    crate::util::AtlassianRetries::default()
-        .get(
-            || auth.apply(client.get(url.clone())),
-            JIRA_CONNECTION_ERROR,
-            |response| async move { jira_json(jira_checked(response)?).await.context(parse_context) },
-        )
-        .await
+    jira_get_with_len(client, auth, url, parse_context).await.map(|(value, _)| value)
+}
+
+async fn jira_get_with_len<T: DeserializeOwned>(
+    client: &Client,
+    auth: &JiraAuth,
+    url: Url,
+    parse_context: &'static str,
+) -> Result<(T, usize)> {
+    let body = jira_get_bytes(client, auth, url).await?;
+    let len = body.len();
+    let parsed = serde_json::from_slice(&body)
+        .context("Invalid Jira JSON response")
+        .context(parse_context)?;
+    Ok((parsed, len))
 }
 
 /// A key without a readable issue is an outcome rather than an error.
@@ -1055,13 +1127,17 @@ impl KeyWalker {
             for result in batch {
                 match result? {
                     KeyRead::Issue(issue) => {
-                        self.misses = 0;
                         let own = issue
                             .key
                             .rsplit_once('-')
                             .is_some_and(|(key, _)| key.eq_ignore_ascii_case(&self.project));
                         if own {
+                            self.misses = 0;
                             issues.push(issue);
+                        } else {
+                            // Count moved/non-owned issue responses toward the miss budget so a
+                            // server returning other projects' keys cannot keep walking forever.
+                            self.misses += 1;
                         }
                     }
                     KeyRead::Missing => self.misses += 1,
@@ -1118,8 +1194,94 @@ fn validate_issue_key(issue_key: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn is_path_safe_key(key: &str) -> bool {
-    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    !key.is_empty()
+        && key.len() <= MAX_JIRA_KEY_BYTES
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !is_windows_reserved_name(key)
+}
+
+struct JiraExportBudget {
+    optional_bytes: AtomicU64,
+    attachment_bytes: AtomicU64,
+    max_optional_bytes: u64,
+    max_attachment_bytes: u64,
+}
+
+impl Default for JiraExportBudget {
+    fn default() -> Self {
+        Self {
+            optional_bytes: AtomicU64::new(0),
+            attachment_bytes: AtomicU64::new(0),
+            max_optional_bytes: MAX_JIRA_OPTIONAL_EXPORT_TOTAL_BYTES,
+            max_attachment_bytes: MAX_JIRA_ATTACHMENTS_TOTAL_BYTES,
+        }
+    }
+}
+
+impl JiraExportBudget {
+    fn reserve_optional(&self, bytes: u64) -> Result<()> {
+        if NetworkLimits::current().unlimited_response {
+            return Ok(());
+        }
+        let prev = self.optional_bytes.fetch_add(bytes, Ordering::Relaxed);
+        anyhow::ensure!(
+            prev.saturating_add(bytes) <= self.max_optional_bytes,
+            "Jira optional export exceeded the {}-byte scan budget",
+            self.max_optional_bytes
+        );
+        Ok(())
+    }
+
+    fn remaining_attachment_bytes(&self) -> Option<u64> {
+        if NetworkLimits::current().unlimited_response {
+            return None;
+        }
+        let used = self.attachment_bytes.load(Ordering::Relaxed);
+        Some(self.max_attachment_bytes.saturating_sub(used))
+    }
+
+    fn record_attachment_bytes(&self, bytes: u64) -> Result<()> {
+        if NetworkLimits::current().unlimited_response {
+            return Ok(());
+        }
+        let prev = self.attachment_bytes.fetch_add(bytes, Ordering::Relaxed);
+        anyhow::ensure!(
+            prev.saturating_add(bytes) <= self.max_attachment_bytes,
+            "Jira attachment export exceeded the {}-byte scan budget",
+            self.max_attachment_bytes
+        );
+        self.reserve_optional(bytes)
+    }
 }
 
 pub async fn fetch_comments(
@@ -1138,12 +1300,34 @@ async fn fetch_raw_comments(
     issue_key: &str,
     ignore_certs: bool,
 ) -> Result<Vec<serde_json::Value>> {
+    fetch_raw_comments_with_limits(
+        jira_url,
+        issue_key,
+        ignore_certs,
+        MAX_JIRA_COMMENTS_PER_ISSUE,
+        MAX_JIRA_COMMENTS_BYTES_PER_ISSUE,
+        None,
+    )
+    .await
+}
+
+async fn fetch_raw_comments_with_limits(
+    jira_url: &Url,
+    issue_key: &str,
+    ignore_certs: bool,
+    max_comments: usize,
+    max_bytes: usize,
+    scan_budget: Option<&JiraExportBudget>,
+) -> Result<Vec<serde_json::Value>> {
     validate_issue_key(issue_key)?;
 
     let client = build_http_client(ignore_certs)?;
     let auth = JiraAuth::from_env()?;
     let mut start_at = 0u32;
     let mut all_comments = Vec::new();
+    let mut total_bytes = 0usize;
+    let unlimited_results = NetworkLimits::current().unlimited_results;
+    let unlimited_response = NetworkLimits::current().unlimited_response;
 
     loop {
         let url = jira_api_url(
@@ -1152,9 +1336,22 @@ async fn fetch_raw_comments(
                 "issue/{issue_key}/comment?startAt={start_at}&maxResults={JIRA_COMMENTS_PAGE_SIZE}"
             ),
         )?;
-        let page: JiraCommentsPage =
-            jira_get(&client, &auth, url, "Failed to parse Jira comments JSON").await?;
+        let (page, page_bytes): (JiraCommentsPage, usize) =
+            jira_get_with_len(&client, &auth, url, "Failed to parse Jira comments JSON").await?;
+        total_bytes = total_bytes.saturating_add(page_bytes);
+        anyhow::ensure!(
+            unlimited_response || total_bytes <= max_bytes,
+            "Jira comments for {issue_key} exceeded the {max_bytes}-byte aggregate limit"
+        );
+        if let Some(budget) = scan_budget {
+            budget.reserve_optional(page_bytes as u64)?;
+        }
         let received = page.comments.len() as u32;
+        anyhow::ensure!(
+            unlimited_results
+                || all_comments.len().saturating_add(page.comments.len()) <= max_comments,
+            "Jira comments for {issue_key} exceeded the {max_comments}-comment aggregate limit"
+        );
         all_comments.extend(page.comments);
 
         if received == 0 || start_at.saturating_add(received) >= page.total {
@@ -1184,11 +1381,33 @@ pub async fn fetch_changelog(
     issue_key: &str,
     ignore_certs: bool,
 ) -> Result<JiraChangelog> {
+    fetch_changelog_with_limits(
+        jira_url,
+        issue_key,
+        ignore_certs,
+        MAX_JIRA_CHANGELOG_HISTORIES_PER_ISSUE,
+        MAX_JIRA_CHANGELOG_BYTES_PER_ISSUE,
+        None,
+    )
+    .await
+}
+
+async fn fetch_changelog_with_limits(
+    jira_url: &Url,
+    issue_key: &str,
+    ignore_certs: bool,
+    max_histories: usize,
+    max_bytes: usize,
+    scan_budget: Option<&JiraExportBudget>,
+) -> Result<JiraChangelog> {
     validate_issue_key(issue_key)?;
     let client = build_http_client(ignore_certs)?;
     let auth = JiraAuth::from_env()?;
     let mut start_at = 0u64;
     let mut histories = Vec::new();
+    let mut total_bytes = 0usize;
+    let unlimited_results = NetworkLimits::current().unlimited_results;
+    let unlimited_response = NetworkLimits::current().unlimited_response;
     loop {
         let url = jira_api_url(
             jira_url,
@@ -1196,9 +1415,22 @@ pub async fn fetch_changelog(
                 "issue/{issue_key}/changelog?startAt={start_at}&maxResults={JIRA_CHANGELOG_PAGE_SIZE}"
             ),
         )?;
-        let page: JiraChangelogPage =
-            jira_get(&client, &auth, url, "Failed to parse Jira changelog response").await?;
+        let (page, page_bytes): (JiraChangelogPage, usize) =
+            jira_get_with_len(&client, &auth, url, "Failed to parse Jira changelog response")
+                .await?;
+        total_bytes = total_bytes.saturating_add(page_bytes);
+        anyhow::ensure!(
+            unlimited_response || total_bytes <= max_bytes,
+            "Jira changelog for {issue_key} exceeded the {max_bytes}-byte aggregate limit"
+        );
+        if let Some(budget) = scan_budget {
+            budget.reserve_optional(page_bytes as u64)?;
+        }
         let received = page.values.len() as u64;
+        anyhow::ensure!(
+            unlimited_results || histories.len().saturating_add(page.values.len()) <= max_histories,
+            "Jira changelog for {issue_key} exceeded the {max_histories}-history aggregate limit"
+        );
         histories.extend(page.values);
         let page_start = page.start_at.unwrap_or(start_at);
         let next = page_start.saturating_add(received);
@@ -1247,17 +1479,50 @@ pub async fn fetch_project_properties(
     project_key: &str,
     ignore_certs: bool,
 ) -> Result<BTreeMap<String, serde_json::Value>> {
+    fetch_project_properties_with_limits(
+        jira_url,
+        project_key,
+        ignore_certs,
+        MAX_JIRA_PROJECT_PROPERTIES,
+        MAX_JIRA_PROJECT_PROPERTIES_BYTES,
+        None,
+    )
+    .await
+}
+
+async fn fetch_project_properties_with_limits(
+    jira_url: &Url,
+    project_key: &str,
+    ignore_certs: bool,
+    max_properties: usize,
+    max_bytes: usize,
+    scan_budget: Option<&JiraExportBudget>,
+) -> Result<BTreeMap<String, serde_json::Value>> {
     anyhow::ensure!(is_path_safe_key(project_key), "Invalid Jira project key");
     let client = build_http_client(ignore_certs)?;
     let auth = JiraAuth::from_env()?;
     let list_url = jira_api_url(jira_url, &format!("project/{project_key}/properties"))?;
-    let listed: JiraPropertyKeys = jira_get(
+    let (listed, list_bytes): (JiraPropertyKeys, usize) = jira_get_with_len(
         &client,
         &auth,
         list_url.clone(),
         "Failed to parse Jira project properties response",
     )
     .await?;
+    let unlimited_results = NetworkLimits::current().unlimited_results;
+    let unlimited_response = NetworkLimits::current().unlimited_response;
+    anyhow::ensure!(
+        unlimited_results || listed.keys.len() <= max_properties,
+        "Jira project {project_key} properties exceeded the {max_properties}-property aggregate limit"
+    );
+    let mut total_bytes = list_bytes;
+    anyhow::ensure!(
+        unlimited_response || total_bytes <= max_bytes,
+        "Jira project {project_key} properties exceeded the {max_bytes}-byte aggregate limit"
+    );
+    if let Some(budget) = scan_budget {
+        budget.reserve_optional(list_bytes as u64)?;
+    }
 
     let (client, auth, list_url) = (&client, &auth, &list_url);
     let mut values = stream::iter(listed.keys)
@@ -1267,31 +1532,52 @@ pub async fn fetch_project_properties(
             url.path_segments_mut()
                 .map_err(|_| anyhow::anyhow!("Jira URL cannot be used as an API base"))?
                 .push(&entry.key);
-            let property: JiraProperty =
-                jira_get(client, auth, url, "Failed to parse a Jira project property").await?;
-            anyhow::Ok((entry.key, property.value))
+            let (property, prop_bytes): (JiraProperty, usize) =
+                jira_get_with_len(client, auth, url, "Failed to parse a Jira project property")
+                    .await?;
+            anyhow::Ok((entry.key, property.value, prop_bytes))
         })
         .buffered(4);
     let mut properties = BTreeMap::new();
     while let Some(property) = values.next().await {
-        let (key, value) = property?;
+        let (key, value, prop_bytes) = property?;
+        total_bytes = total_bytes.saturating_add(prop_bytes);
+        anyhow::ensure!(
+            unlimited_response || total_bytes <= max_bytes,
+            "Jira project {project_key} properties exceeded the {max_bytes}-byte aggregate limit"
+        );
+        if let Some(budget) = scan_budget {
+            budget.reserve_optional(prop_bytes as u64)?;
+        }
         properties.insert(key, value);
     }
     Ok(properties)
 }
 
 /// An entry of an issue's `attachment` field.
-#[derive(Deserialize)]
 struct JiraAttachment {
     id: serde_json::Value,
     filename: String,
-    #[serde(default)]
     size: Option<u64>,
-    #[serde(default)]
     content: Option<String>,
 }
 
 impl JiraAttachment {
+    fn from_value(value: &serde_json::Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let id = obj.get("id")?.clone();
+        let filename = obj.get("filename")?.as_str()?.to_owned();
+        let size = match obj.get("size") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(v.as_u64()?),
+        };
+        let content = match obj.get("content") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(v.as_str()?.to_owned()),
+        };
+        Some(Self { id, filename, size, content })
+    }
+
     /// Jira ids are numeric, as a string or a number depending on the endpoint.
     fn id(&self) -> Option<String> {
         let id = match &self.id {
@@ -1352,6 +1638,7 @@ async fn download_attachment_with_retry(
 }
 
 /// Downloads the files attached to an issue into `<issue dir>/attachments`.
+#[allow(clippy::too_many_arguments)]
 async fn download_issue_attachments(
     client: &Client,
     auth: &JiraAuth,
@@ -1360,14 +1647,24 @@ async fn download_issue_attachments(
     issue_dir: &Path,
     selection: &crate::path_selection::PathSelection,
     limit: Option<u64>,
+    budget: &JiraExportBudget,
 ) -> Result<Vec<PathBuf>> {
     let mut saved = Vec::new();
     let Some(entries) = issue.fields.get("attachment").and_then(|value| value.as_array()) else {
         return Ok(saved);
     };
+    let unlimited_results = NetworkLimits::current().unlimited_results;
     let dir = issue_dir.join("attachments");
     for entry in entries {
-        let Ok(attachment) = serde_json::from_value::<JiraAttachment>(entry.clone()) else {
+        if !unlimited_results && saved.len() >= MAX_JIRA_ATTACHMENTS_PER_ISSUE {
+            tracing::warn!(
+                "Stopping Jira attachment downloads for {}: reached per-issue limit ({})",
+                issue.key,
+                MAX_JIRA_ATTACHMENTS_PER_ISSUE
+            );
+            break;
+        }
+        let Some(attachment) = JiraAttachment::from_value(entry) else {
             continue;
         };
         let Some(id) = attachment.id() else {
@@ -1382,6 +1679,19 @@ async fn download_issue_attachments(
             );
             continue;
         }
+        let remaining_budget = budget.remaining_attachment_bytes();
+        let effective_limit = match (limit, remaining_budget) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if remaining_budget == Some(0) {
+            bail!(
+                "Jira attachment export exceeded the {}-byte scan budget",
+                budget.max_attachment_bytes
+            );
+        }
         if let (Some(limit), Some(size)) = (limit, attachment.size)
             && size > limit
         {
@@ -1393,6 +1703,17 @@ async fn download_issue_attachments(
                 mib(limit)
             );
             continue;
+        }
+        if let (Some(remaining), Some(size)) = (remaining_budget, attachment.size)
+            && size > remaining
+        {
+            bail!(
+                "Jira attachment {:?} ({id}) of {} ({} bytes) exceeds remaining scan attachment budget ({} bytes)",
+                attachment.filename,
+                issue.key,
+                size,
+                remaining
+            );
         }
         // `content` is the download URL, on the same host as the API; anything else is ignored.
         let url = match attachment
@@ -1406,7 +1727,14 @@ async fn download_issue_attachments(
         };
         tokio::fs::create_dir_all(&dir).await?;
         let dest = dir.join(attachment_file_name(&id, &attachment.filename));
-        let complete = match download_attachment_with_retry(client, auth, &url, &dest, limit).await
+        let complete = match download_attachment_with_retry(
+            client,
+            auth,
+            &url,
+            &dest,
+            effective_limit,
+        )
+        .await
         {
             Ok(complete) => complete,
             Err(error) => {
@@ -1421,7 +1749,17 @@ async fn download_issue_attachments(
             }
         };
         if complete {
+            let written = tokio::fs::metadata(&dest).await.map(|m| m.len()).unwrap_or(0);
+            if let Err(err) = budget.record_attachment_bytes(written) {
+                let _ = tokio::fs::remove_file(&dest).await;
+                return Err(err);
+            }
             saved.push(dest);
+        } else if remaining_budget.is_some_and(|rem| limit.is_none_or(|l| rem < l)) {
+            bail!(
+                "Jira attachment export exceeded the {}-byte scan budget",
+                budget.max_attachment_bytes
+            );
         } else {
             tracing::warn!(
                 "Skipping Jira attachment {:?} ({id}) of {}: its download exceeds \
@@ -1480,12 +1818,14 @@ pub async fn download_issues_to_dir_with_options(
     } else {
         None
     };
+    let budget = JiraExportBudget::default();
     let sink = IssueSink {
         jira_url,
         ignore_certs,
         output_dir,
         options: &options,
         attachment_http: attachment_http.as_ref(),
+        budget: &budget,
     };
     let mut paths = Vec::new();
     let mut projects = std::collections::BTreeSet::new();
@@ -1521,7 +1861,16 @@ pub async fn download_issues_to_dir_with_options(
     }
 
     for project in projects {
-        match fetch_project_properties(jira_url, &project, ignore_certs).await {
+        match fetch_project_properties_with_limits(
+            jira_url,
+            &project,
+            ignore_certs,
+            MAX_JIRA_PROJECT_PROPERTIES,
+            MAX_JIRA_PROJECT_PROPERTIES_BYTES,
+            Some(&budget),
+        )
+        .await
+        {
             Ok(properties) if !properties.is_empty() => {
                 // The first path segment is the project, so findings link to `/browse/<project>`.
                 let dir = issue_artifact_dir(output_dir, &project);
@@ -1564,6 +1913,7 @@ struct IssueSink<'a> {
     output_dir: &'a Path,
     options: &'a JiraFetchOptions,
     attachment_http: Option<&'a (Client, JiraAuth)>,
+    budget: &'a JiraExportBudget,
 }
 
 impl IssueSink<'_> {
@@ -1591,8 +1941,12 @@ impl IssueSink<'_> {
     ) -> Result<(Vec<PathBuf>, std::collections::BTreeSet<String>)> {
         let mut paths = Vec::new();
         let mut projects = std::collections::BTreeSet::new();
-        let IssueSink { jira_url, ignore_certs, output_dir, options, attachment_http } = *self;
-        validate_issue_key(&issue.key)?;
+        let IssueSink { jira_url, ignore_certs, output_dir, options, attachment_http, budget } =
+            *self;
+        if let Err(error) = validate_issue_key(&issue.key) {
+            tracing::warn!("Skipping Jira issue with unsafe key {:?}: {error}", issue.key);
+            return Ok((paths, projects));
+        }
         if options.include_project_properties {
             let project = issue
                 .fields
@@ -1603,11 +1957,25 @@ impl IssueSink<'_> {
             projects.extend(project.map(str::to_owned));
         }
         let issue_dir = issue_artifact_dir(output_dir, &issue.key);
-        std::fs::create_dir_all(&issue_dir)?;
+        if let Err(error) = std::fs::create_dir_all(&issue_dir) {
+            tracing::warn!(
+                "Skipping Jira issue {}: cannot create {}: {error}",
+                issue.key,
+                issue_dir.display()
+            );
+            return Ok((paths, projects));
+        }
 
         let issue_value = normalize_issue(&issue)?;
         let file = issue_dir.join("issue.json");
-        std::fs::write(&file, serde_json::to_vec(&issue_value)?)?;
+        if let Err(error) = std::fs::write(&file, serde_json::to_vec(&issue_value)?) {
+            tracing::warn!(
+                "Skipping Jira issue {}: cannot write {}: {error}",
+                issue.key,
+                file.display()
+            );
+            return Ok((paths, projects));
+        }
         paths.push(file);
 
         // With --include-comments the comments artifact covers the embedded comments.
@@ -1626,9 +1994,18 @@ impl IssueSink<'_> {
         if options.include_comments {
             let (mut comments, fetched) = match raw_embedded_comments(&issue)? {
                 Some((comments, true)) => (comments, false),
-                Some((_, false)) | None => {
-                    (fetch_raw_comments(jira_url, &issue.key, ignore_certs).await?, true)
-                }
+                Some((_, false)) | None => (
+                    Box::pin(fetch_raw_comments_with_limits(
+                        jira_url,
+                        &issue.key,
+                        ignore_certs,
+                        MAX_JIRA_COMMENTS_PER_ISSUE,
+                        MAX_JIRA_COMMENTS_BYTES_PER_ISSUE,
+                        Some(budget),
+                    ))
+                    .await?,
+                    true,
+                ),
             };
             rich_text.extend(flatten_comment_bodies(&mut comments));
             let file = issue_dir.join("comments.json");
@@ -1662,7 +2039,15 @@ impl IssueSink<'_> {
         }
 
         if options.include_changelog {
-            let changelog = fetch_changelog(jira_url, &issue.key, ignore_certs).await?;
+            let changelog = Box::pin(fetch_changelog_with_limits(
+                jira_url,
+                &issue.key,
+                ignore_certs,
+                MAX_JIRA_CHANGELOG_HISTORIES_PER_ISSUE,
+                MAX_JIRA_CHANGELOG_BYTES_PER_ISSUE,
+                Some(budget),
+            ))
+            .await?;
             let file = issue_dir.join("changelog.json");
             std::fs::write(&file, serde_json::to_vec(&changelog)?)?;
             paths.push(file);
@@ -1675,7 +2060,7 @@ impl IssueSink<'_> {
 
         if let Some((client, auth)) = &attachment_http {
             paths.extend(
-                download_issue_attachments(
+                Box::pin(download_issue_attachments(
                     client,
                     auth,
                     jira_url,
@@ -1683,7 +2068,8 @@ impl IssueSink<'_> {
                     &issue_dir,
                     &options.path_selection,
                     options.max_attachment_bytes,
-                )
+                    budget,
+                ))
                 .await?,
             );
         }
@@ -4369,5 +4755,142 @@ mod tests {
         assert_eq!(issue["fields"]["customfield_2"], json!({"type": "doc"}));
         assert_eq!(issue["fields"]["customfield_3"], json!({"nested": ["keep", 42, true]}));
         assert_eq!(issue["fields"]["customfield_4"], "AKIAIOSFODNN7EXAMPLE");
+    }
+
+    #[tokio::test]
+    async fn key_walk_terminates_when_server_only_returns_moved_issues() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(r"^/rest/api/latest/issue/OLD-\d+$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(walked_issue("OTHER-1")))
+            .mount(&server)
+            .await;
+
+        let issues = with_jira_credentials(super::fetch_issues_by_key(
+            &Url::parse(&server.uri()).unwrap(),
+            "OLD",
+            None,
+            100,
+            false,
+        ))
+        .await
+        .unwrap();
+        assert!(issues.is_empty());
+        let requests = server.received_requests().await.unwrap().len();
+        assert!(
+            requests <= (super::KEY_WALK_MAX_MISSES + super::KEY_WALK_BATCH) as usize,
+            "walk should stop after KEY_WALK_MAX_MISSES moved responses, sent {requests} requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_export_budgets_enforce_aggregate_comment_changelog_and_property_limits() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/latest/issue/LIM-1/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0, "total": 10,
+                "comments": [{"id": "1", "body": "a"}, {"id": "2", "body": "b"}, {"id": "3", "body": "c"}]
+            })))
+            .mount(&server)
+            .await;
+        let err = with_jira_credentials(super::fetch_raw_comments_with_limits(
+            &Url::parse(&server.uri()).unwrap(),
+            "LIM-1",
+            false,
+            2,
+            1024 * 1024,
+            None,
+        ))
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("aggregate limit"), "{err}");
+
+        Mock::given(method("GET"))
+            .and(path("/rest/api/latest/issue/LIM-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{"created": "c1", "items": []}, {"created": "c2", "items": []}],
+                "isLast": true, "total": 2
+            })))
+            .mount(&server)
+            .await;
+        let err = with_jira_credentials(super::fetch_changelog_with_limits(
+            &Url::parse(&server.uri()).unwrap(),
+            "LIM-1",
+            false,
+            1,
+            1024 * 1024,
+            None,
+        ))
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("aggregate limit"), "{err}");
+
+        Mock::given(method("GET"))
+            .and(path("/rest/api/latest/project/LIM/properties"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "keys": [{"key": "a"}, {"key": "b"}]
+            })))
+            .mount(&server)
+            .await;
+        let err = with_jira_credentials(super::fetch_project_properties_with_limits(
+            &Url::parse(&server.uri()).unwrap(),
+            "LIM",
+            false,
+            1,
+            1024 * 1024,
+            None,
+        ))
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("aggregate limit"), "{err}");
+
+        // Attachment scan budget stops aggregate disk consumption across files.
+        let budget = super::JiraExportBudget {
+            optional_bytes: std::sync::atomic::AtomicU64::new(0),
+            attachment_bytes: std::sync::atomic::AtomicU64::new(0),
+            max_optional_bytes: 16,
+            max_attachment_bytes: 8,
+        };
+        budget.record_attachment_bytes(5).unwrap();
+        assert!(budget.record_attachment_bytes(4).is_err());
+    }
+
+    #[tokio::test]
+    async fn filesystem_hostile_issue_keys_are_skipped_without_aborting_export() {
+        assert!(!super::is_path_safe_key("CON"));
+        assert!(!super::is_path_safe_key("nul"));
+        assert!(!super::is_path_safe_key("COM1"));
+        assert!(!super::is_path_safe_key(&"A".repeat(200)));
+
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        // Place a regular file where BLOCKED-1's directory would go to simulate OS write refusal.
+        std::fs::write(dir.path().join("BLOCKED-1"), b"blocker").unwrap();
+
+        let overlong = format!("{}-1", "A".repeat(200));
+        mount_search_returning(
+            &server,
+            json!([
+                walked_issue("CON"),
+                walked_issue(&overlong),
+                walked_issue("BLOCKED-1"),
+                walked_issue("GOOD-1")
+            ]),
+        )
+        .await;
+
+        let paths = with_jira_credentials(super::download_issues_to_dir_with_options(
+            &Url::parse(&server.uri()).unwrap(),
+            Some("project = GOOD"),
+            10,
+            false,
+            dir.path(),
+            super::JiraFetchOptions::default(),
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(paths, vec![dir.path().join("GOOD-1").join("issue.json")]);
     }
 }

@@ -34,6 +34,7 @@ pub struct ValidationEngine<'a> {
     allow_internal_ips: bool,
     use_lax_tls: bool,
     oauth2_tokens: super::OAuth2TokenCache,
+    host_scheduler: Option<Arc<super::host_scheduler::HostScheduler>>,
 }
 impl<'a> ValidationEngine<'a> {
     pub fn new(client: &'a Client, parser: &'a liquid::Parser) -> Self {
@@ -49,6 +50,7 @@ impl<'a> ValidationEngine<'a> {
             allow_internal_ips: false,
             use_lax_tls: false,
             oauth2_tokens: Default::default(),
+            host_scheduler: None,
         }
     }
     /// Set a separate client for credential-bearing URI challenges.
@@ -98,6 +100,24 @@ impl<'a> ValidationEngine<'a> {
     pub fn oauth2_token_cache(mut self, cache: super::OAuth2TokenCache) -> Self {
         self.oauth2_tokens = cache;
         self
+    }
+
+    /// Share per-host concurrency limits and dead-host circuit breaking across one batch/scan.
+    pub(crate) fn with_host_scheduler(
+        mut self,
+        scheduler: Option<Arc<super::host_scheduler::HostScheduler>>,
+    ) -> Self {
+        self.host_scheduler = scheduler;
+        self
+    }
+
+    #[cfg(feature = "__cli-internals")]
+    #[doc(hidden)]
+    pub fn host_scheduler(
+        self,
+        scheduler: Option<Arc<super::host_scheduler::HostScheduler>>,
+    ) -> Self {
+        self.with_host_scheduler(scheduler)
     }
 
     /// Execute a rule using uppercase scalar variables, including `TOKEN`.
@@ -152,7 +172,7 @@ impl<'a> ValidationEngine<'a> {
         let _ = rule;
         match validation {
             Validation::Assumed => ValidationResult::outcome(ValidationOutcome::Assumed),
-            Validation::Http(_) => self.http(rule, globals).await,
+            Validation::Http(_) => Box::pin(self.http(rule, globals)).await,
             Validation::Betterleaks(config) => {
                 let mut globals = globals.clone();
                 globals.insert(
@@ -163,14 +183,17 @@ impl<'a> ValidationEngine<'a> {
                     .iter()
                     .map(|(name, value)| (name.to_string(), value.to_kstr().to_string(), 0, 0))
                     .collect();
-                let (result, evidence) = super::betterleaks::validate_with_evidence(
-                    config,
-                    &captures,
-                    &globals,
-                    self.client,
-                    self.allow_internal_ips,
-                )
-                .await;
+                let (result, evidence) =
+                    Box::pin(super::betterleaks::validate_with_evidence_and_scheduler(
+                        config,
+                        &captures,
+                        &globals,
+                        self.client,
+                        self.allow_internal_ips,
+                        self.host_scheduler.clone(),
+                        self.http_request_gate,
+                    ))
+                    .await;
                 let mut check = ValidationResult::outcome(result.outcome)
                     .status(result.status)
                     .body(result.body.clone());
@@ -191,13 +214,14 @@ impl<'a> ValidationEngine<'a> {
                 {
                     return ValidationResult::skipped(ValidationReason::MissingDependency);
                 }
-                match super::validate_raw(
+                match Box::pin(super::raw::validate_raw_with_scheduler(
                     kind,
                     globals,
                     self.client,
                     self.use_lax_tls,
                     self.allow_internal_ips,
-                )
+                    self.host_scheduler.as_deref(),
+                ))
                 .await
                 {
                     Ok(result) if result.status == StatusCode::NOT_IMPLEMENTED => {
@@ -213,9 +237,12 @@ impl<'a> ValidationEngine<'a> {
                 if akid.is_empty() || secret.is_empty() {
                     return ValidationResult::skipped(ValidationReason::MissingDependency);
                 }
-                let result =
-                    super::aws::validate_aws_credential_pair(&akid, &secret, session.as_deref())
-                        .await;
+                let result = Box::pin(super::aws::validate_aws_credential_pair(
+                    &akid,
+                    &secret,
+                    session.as_deref(),
+                ))
+                .await;
                 ValidationResult::outcome(result.outcome).status(result.status).body(result.message)
             }
             Validation::AzureStorage => {
@@ -229,8 +256,11 @@ impl<'a> ValidationEngine<'a> {
                     serde_json::json!({"storage_account": account, "storage_key": text(globals, "TOKEN")}).to_string()
                 };
                 let cache = Arc::default();
-                let result =
-                    super::azure::validate_azure_storage_credentials(&credentials, &cache).await;
+                let result = Box::pin(super::azure::validate_azure_storage_credentials(
+                    &credentials,
+                    &cache,
+                ))
+                .await;
                 let key = super::azure::generate_azure_cache_key(&credentials);
                 if let Some(entry) = cache.get(&key) {
                     return classify_status(entry.value().is_valid, entry.value().status)
@@ -247,13 +277,13 @@ impl<'a> ValidationEngine<'a> {
                 }
                 let token = text(globals, "TOKEN");
                 let cache = Arc::default();
-                let result = super::coinbase::validate_cdp_api_key(
+                let result = Box::pin(super::coinbase::validate_cdp_api_key(
                     &name,
                     &token,
                     self.client,
                     self.parser,
                     &cache,
-                )
+                ))
                 .await;
                 let key = super::coinbase::generate_coinbase_cache_key(&name, &token);
                 if let Some(entry) = cache.get(&key) {
@@ -266,26 +296,27 @@ impl<'a> ValidationEngine<'a> {
             }
             Validation::GCP => match super::gcp::GcpValidator::global() {
                 Ok(validator) => positive_only(
-                    validator
-                        .validate_gcp_credentials(text(globals, "TOKEN").as_bytes())
+                    Box::pin(validator.validate_gcp_credentials(text(globals, "TOKEN").as_bytes()))
                         .await
                         .map(|(valid, body)| (valid, body.join("\n"))),
                 ),
                 Err(_) => ValidationResult::unavailable(ValidationReason::RequestFailed),
             },
             Validation::JWT => positive_only(
-                super::jwt::validate_jwt(
+                Box::pin(super::jwt::validate_jwt_with_scheduler(
                     &text(globals, "TOKEN"),
+                    &super::jwt::ValidateOptions::default(),
                     self.use_lax_tls,
                     self.allow_internal_ips,
-                )
+                    self.host_scheduler.as_deref(),
+                ))
                 .await,
             ),
             Validation::MongoDB | Validation::MySQL | Validation::Postgres | Validation::Jdbc => {
-                self.database(validation, &text(globals, "TOKEN")).await
+                Box::pin(self.database(validation, &text(globals, "TOKEN"))).await
             }
-            Validation::CredentialUri => self.credential_uri(globals).await,
-            Validation::Grpc(config) => self.grpc(config, globals).await,
+            Validation::CredentialUri => Box::pin(self.credential_uri(globals)).await,
+            Validation::Grpc(config) => Box::pin(self.grpc(config, globals)).await,
         }
     }
 
@@ -294,22 +325,34 @@ impl<'a> ValidationEngine<'a> {
         template: &str,
         globals: &Object,
         budget: &mut TemplateWorkBudget,
-    ) -> std::result::Result<Url, Box<ValidationResult>> {
+    ) -> std::result::Result<Url, (Box<ValidationResult>, bool)> {
         let rendered =
             self.parser.parse(template).and_then(|t| budget.render(&t, globals)).map_err(|_| {
-                ValidationResult::unavailable(ValidationReason::InvalidConfiguration)
+                (
+                    Box::new(ValidationResult::unavailable(ValidationReason::InvalidConfiguration)),
+                    true,
+                )
             })?;
-        let url = Url::parse(&rendered)
-            .map_err(|_| ValidationResult::unavailable(ValidationReason::InvalidConfiguration))?;
+        let url = Url::parse(&rendered).map_err(|_| {
+            (Box::new(ValidationResult::unavailable(ValidationReason::InvalidConfiguration)), true)
+        })?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
             || url.password().is_some()
         {
-            return Err(Box::new(ValidationResult::skipped(ValidationReason::TargetBlocked)));
+            return Err((
+                Box::new(ValidationResult::skipped(ValidationReason::TargetBlocked)),
+                true,
+            ));
         }
-        check_url_resolvable(&url, self.allow_internal_ips)
-            .await
-            .map_err(|error| resolution_failure(error.as_ref()))?;
+        check_url_resolvable(&url, self.allow_internal_ips).await.map_err(|error| {
+            let is_permanent_dns = error.is::<super::http_validation::PermanentDnsError>();
+            if is_permanent_dns && let Some(scheduler) = &self.host_scheduler {
+                scheduler.record_connect_failure(&url);
+            }
+            let fast_failed = error.is::<super::SsrfBlockedError>() || is_permanent_dns;
+            (Box::new(resolution_failure(error.as_ref())), fast_failed)
+        })?;
         Ok(url)
     }
 
@@ -387,7 +430,10 @@ impl<'a> ValidationEngine<'a> {
     ) -> ValidationResult {
         for attempt in 0..=self.retries {
             // Rebuild multipart requests rather than cloning their non-cloneable stream.
-            let result = self.http_once(config, url_template, globals).await;
+            let (result, fast_failed) = self.http_once(config, url_template, globals).await;
+            if fast_failed {
+                return result;
+            }
             let retryable = matches!(
                 result.reason,
                 Some(ValidationReason::RequestFailed | ValidationReason::DeadlineExceeded)
@@ -406,31 +452,36 @@ impl<'a> ValidationEngine<'a> {
         config: &HttpValidation,
         url_template: &str,
         globals: &Object,
-    ) -> ValidationResult {
+    ) -> (ValidationResult, bool) {
         let request = &config.request;
         let matchers = request.response_matcher.as_deref().unwrap_or_default();
         if !has_evidence_matcher(matchers) {
-            return ValidationResult::unavailable(ValidationReason::InvalidConfiguration);
+            return (ValidationResult::unavailable(ValidationReason::InvalidConfiguration), false);
         }
         // Reject finding-controlled origins before rendering or resolving their DNS.
         if config.auth.is_some()
             && let Err(reason) = super::oauth2::fixed_url(url_template, self.allow_internal_ips)
         {
-            return ValidationResult::unavailable(reason);
+            return (ValidationResult::unavailable(reason), false);
         }
         let globals = with_request_template_globals(globals);
         let mut budget = TemplateWorkBudget::default();
         let url = match self.url(url_template, &globals, &mut budget).await {
             Ok(url) => url,
-            Err(check) => return *check,
+            Err((check, fast_failed)) => return (*check, fast_failed),
         };
+        if let Some(scheduler) = &self.host_scheduler
+            && !scheduler.check_host(&url)
+        {
+            return (ValidationResult::unavailable(ValidationReason::RequestFailed), true);
+        }
         if let Some(auth) = &config.auth
             && request.headers.keys().any(|key| {
                 key.trim().eq_ignore_ascii_case(&auth.oauth2.token_header)
                     || key.trim().eq_ignore_ascii_case("host")
             })
         {
-            return ValidationResult::unavailable(ValidationReason::InvalidConfiguration);
+            return (ValidationResult::unavailable(ValidationReason::InvalidConfiguration), false);
         }
         let oauth2 = if let Some(auth) = &config.auth {
             match self
@@ -441,11 +492,12 @@ impl<'a> ValidationEngine<'a> {
                     &url,
                     self.timeout.unwrap_or_default(),
                     self.allow_internal_ips,
+                    self.http_request_gate,
                 )
                 .await
             {
                 Ok(header) => Some(header),
-                Err(reason) => return ValidationResult::unavailable(reason),
+                Err(reason) => return (ValidationResult::unavailable(reason), false),
             }
         } else {
             None
@@ -462,13 +514,18 @@ impl<'a> ValidationEngine<'a> {
             &mut budget,
         ) {
             Ok(builder) => builder,
-            Err(_) => return ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
+            Err(_) => {
+                return (
+                    ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
+                    false,
+                );
+            }
         };
         if let Some((name, value, _)) = &oauth2 {
             builder = builder.header(name.clone(), value.clone());
         }
         if let Some(multipart) = request.multipart.as_ref().or(config.multipart.as_ref()) {
-            let mut form = reqwest::multipart::Form::new();
+            let mut rendered_parts = Vec::with_capacity(multipart.parts.len());
             for part in &multipart.parts {
                 let content = match self
                     .parser
@@ -477,47 +534,77 @@ impl<'a> ValidationEngine<'a> {
                 {
                     Ok(content) => content,
                     Err(_) => {
-                        return ValidationResult::unavailable(
-                            ValidationReason::InvalidConfiguration,
+                        return (
+                            ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
+                            false,
                         );
                     }
                 };
-                let mut value = match part.part_type.as_str() {
-                    "text" => reqwest::multipart::Part::text(content),
+                let is_file = match part.part_type.as_str() {
+                    "text" => false,
                     // File parts are inline template bytes, never paths read from the host.
-                    "file" => reqwest::multipart::Part::bytes(content.into_bytes())
-                        .file_name(part.name.clone()),
+                    "file" => true,
                     _ => {
-                        return ValidationResult::unavailable(
-                            ValidationReason::InvalidConfiguration,
+                        return (
+                            ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
+                            false,
                         );
                     }
                 };
-                if let Some(content_type) = &part.content_type {
-                    value = match value.mime_str(content_type) {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return ValidationResult::unavailable(
-                                ValidationReason::InvalidConfiguration,
-                            );
-                        }
-                    };
+                if let Some(content_type) = &part.content_type
+                    && !is_valid_mime_type(content_type)
+                {
+                    return (
+                        ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
+                        false,
+                    );
                 }
-                form = form.part(part.name.clone(), value);
+                rendered_parts.push((
+                    part.name.as_str(),
+                    is_file,
+                    part.content_type.as_deref(),
+                    content,
+                ));
             }
-            builder = builder.multipart(form);
+            let (content_type, body) = encode_multipart_form_data(&rendered_parts);
+            builder = builder.header(reqwest::header::CONTENT_TYPE, content_type).body(body);
         }
         if let Some(gate) = self.http_request_gate {
             gate.wait().await;
         }
+        let _host_permit = match &self.host_scheduler {
+            Some(scheduler) => match scheduler.acquire_if_healthy(&url).await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return (ValidationResult::unavailable(ValidationReason::RequestFailed), true);
+                }
+            },
+            None => None,
+        };
         let mut response = match builder.send().await {
-            Ok(response) => response,
-            Err(error) => return request_failure(&error),
+            Ok(response) => {
+                if let Some(scheduler) = &self.host_scheduler {
+                    scheduler.record_success(&url);
+                }
+                response
+            }
+            Err(error) => {
+                let tripped = if let Some(scheduler) = &self.host_scheduler {
+                    scheduler.record_reqwest_error(&url, &error);
+                    !scheduler.check_host(&url)
+                } else {
+                    false
+                };
+                let non_retryable = super::http_validation::is_non_retryable_reqwest_error(&error);
+                return (request_failure(&error), tripped || non_retryable);
+            }
         };
         let status = response.status();
         if response.url() != &url {
-            return ValidationResult::unavailable(ValidationReason::ResponseMismatch)
-                .status(status);
+            return (
+                ValidationResult::unavailable(ValidationReason::ResponseMismatch).status(status),
+                false,
+            );
         }
         let headers = response.headers().clone();
         let mut body = Vec::new();
@@ -527,23 +614,20 @@ impl<'a> ValidationEngine<'a> {
                     if self.max_response_bytes != 0
                         && body.len().saturating_add(chunk.len()) > self.max_response_bytes
                     {
-                        return ValidationResult::unavailable(ValidationReason::ResponseTooLarge)
-                            .status(status);
+                        return (
+                            ValidationResult::unavailable(ValidationReason::ResponseTooLarge)
+                                .status(status),
+                            false,
+                        );
                     }
                     body.extend_from_slice(&chunk);
                 }
                 Ok(None) => break,
-                Err(error) => return request_failure(&error).status(status),
+                Err(error) => return (request_failure(&error).status(status), false),
             }
         }
-        let valid = validate_response(
-            matchers,
-            &String::from_utf8_lossy(&body),
-            &status,
-            &headers,
-            request.response_is_html,
-        );
         let mut body = String::from_utf8_lossy(&body).into_owned();
+        let valid = validate_response(matchers, &body, &status, &headers, request.response_is_html);
         if let Some((_, value, _)) = &oauth2
             && let Ok(value) = value.to_str()
         {
@@ -556,31 +640,48 @@ impl<'a> ValidationEngine<'a> {
         if result.outcome.is_verified_active() {
             result.accepted_http_endpoint = Some((0, 1 + request.fallback_urls.len(), url));
         }
-        result
+        (result, false)
     }
 
     async fn database(&self, validation: &Validation, uri: &str) -> ValidationResult {
+        // Each database validator runs localhost and SSRF checks *before*
+        // consulting the host scheduler so private/loopback targets are never
+        // masked by an open circuit breaker and multi-host URIs track health
+        // per actually-dialed `(host, port)`.
+        let scheduler = self.host_scheduler.as_deref();
         let result = match validation {
             Validation::MongoDB => {
-                super::mongodb::validate_mongodb(uri, self.use_lax_tls, self.allow_internal_ips)
-                    .await
-            }
-            Validation::MySQL => {
-                super::mysql::validate_mysql(uri, self.use_lax_tls, self.allow_internal_ips)
-                    .await
-                    .map(|(valid, body)| (valid, body.join("\n")))
-            }
-            Validation::Postgres => {
-                super::postgres::validate_postgres(uri, self.use_lax_tls, self.allow_internal_ips)
-                    .await
-                    .map(|(valid, body)| (valid, body.join("\n")))
-            }
-            Validation::Jdbc => {
-                return match super::jdbc::validate_jdbc(
+                Box::pin(super::mongodb::validate_mongodb_with_scheduler(
                     uri,
                     self.use_lax_tls,
                     self.allow_internal_ips,
-                )
+                    scheduler,
+                ))
+                .await
+            }
+            Validation::MySQL => Box::pin(super::mysql::validate_mysql_with_scheduler(
+                uri,
+                self.use_lax_tls,
+                self.allow_internal_ips,
+                scheduler,
+            ))
+            .await
+            .map(|(valid, body)| (valid, body.join("\n"))),
+            Validation::Postgres => Box::pin(super::postgres::validate_postgres_with_scheduler(
+                uri,
+                self.use_lax_tls,
+                self.allow_internal_ips,
+                scheduler,
+            ))
+            .await
+            .map(|(valid, body)| (valid, body.join("\n"))),
+            Validation::Jdbc => {
+                return match Box::pin(super::jdbc::validate_jdbc_with_scheduler(
+                    uri,
+                    self.use_lax_tls,
+                    self.allow_internal_ips,
+                    scheduler,
+                ))
                 .await
                 {
                     Ok(result) => classify_status(result.valid, result.status).body(result.message),
@@ -602,10 +703,11 @@ impl<'a> ValidationEngine<'a> {
         let scheme = text(globals, "SCHEME");
         let scheme_hint = (!scheme.is_empty()).then_some(scheme.as_str());
         if let Some(uri) = smtp_credential_uri(&uri, scheme_hint) {
-            return match super::raw::validate_smtp_uri(
+            return match super::raw::validate_smtp_uri_with_scheduler(
                 &uri,
                 self.use_lax_tls,
                 self.allow_internal_ips,
+                self.host_scheduler.as_deref(),
             )
             .await
             {
@@ -620,12 +722,13 @@ impl<'a> ValidationEngine<'a> {
                     return ValidationResult::unavailable(ValidationReason::InvalidConfiguration)
                         .body("HTTP credential URI validation requires HTTPS".into());
                 }
-                match super::credential_uri::validate_http_credential_uri(
+                match super::credential_uri::validate_http_credential_uri_with_scheduler(
                     &uri,
                     self.credential_uri_client,
                     self.timeout.unwrap_or_default(),
                     self.retries,
                     self.allow_internal_ips,
+                    self.host_scheduler.as_deref(),
                 )
                 .await
                 {
@@ -658,7 +761,17 @@ impl<'a> ValidationEngine<'a> {
         let mut budget = TemplateWorkBudget::default();
         let url = match self.url(&request.url, &globals, &mut budget).await {
             Ok(url) => url,
-            Err(check) => return *check,
+            Err((check, _)) => return *check,
+        };
+        let _host_permit = match &self.host_scheduler {
+            Some(scheduler) => match scheduler.acquire_if_healthy(&url).await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    return ValidationResult::unavailable(ValidationReason::RequestFailed)
+                        .body(format!("gRPC validation skipped: {}", err.skip_reason()));
+                }
+            },
+            None => None,
         };
         let (headers, body) = match super::grpc::render_request(
             &request.headers,
@@ -674,10 +787,19 @@ impl<'a> ValidationEngine<'a> {
                     .body("Failed to render gRPC request".into());
             }
         };
-        match super::grpc::grpc_unary_call(&url, headers, body, self.timeout.unwrap_or_default())
-            .await
+        match super::grpc::grpc_unary_call_with_policy(
+            &url,
+            headers,
+            body,
+            self.timeout.unwrap_or_default(),
+            self.allow_internal_ips,
+        )
+        .await
         {
             Ok(response) => {
+                if let Some(scheduler) = &self.host_scheduler {
+                    scheduler.record_success(&url);
+                }
                 let grpc_status =
                     response.headers.get("grpc-status").and_then(|v| v.to_str().ok()).unwrap_or("");
                 let valid = grpc_status == "0"
@@ -700,8 +822,18 @@ impl<'a> ValidationEngine<'a> {
                 };
                 check.body(format!("grpc-status={grpc_status}"))
             }
-            Err(_) => ValidationResult::unavailable(ValidationReason::RequestFailed)
-                .body("gRPC validation failed".into()),
+            Err(err) => {
+                if let Some(scheduler) = &self.host_scheduler {
+                    let msg = err.to_string();
+                    if msg.contains("connecting to gRPC host")
+                        || msg.contains("connect to gRPC host")
+                    {
+                        scheduler.record_connect_failure(&url);
+                    }
+                }
+                ValidationResult::unavailable(ValidationReason::RequestFailed)
+                    .body("gRPC validation failed".into())
+            }
         }
     }
 }
@@ -791,9 +923,148 @@ pub fn is_aws_session_token_rule(rule: &Rule) -> bool {
             .any(|dep| dep.variable.eq_ignore_ascii_case("AWS_SECRET_ACCESS_KEY"))
 }
 
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_valid_mime_type(input: &str) -> bool {
+    if input.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let mut sections = input.split(';');
+    let Some(essence) = sections.next().map(str::trim) else {
+        return false;
+    };
+    let Some((ty, subty)) = essence.split_once('/') else {
+        return false;
+    };
+    if !is_http_token(ty) || !is_http_token(subty) {
+        return false;
+    }
+    for param in sections {
+        let param = param.trim();
+        if param.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = param.split_once('=') else {
+            return false;
+        };
+        if !is_http_token(name.trim()) {
+            return false;
+        }
+        let val = val.trim();
+        if val.starts_with('"') {
+            if val.len() < 2 || !val.ends_with('"') {
+                return false;
+            }
+        } else if !is_http_token(val) {
+            return false;
+        }
+    }
+    true
+}
+
+fn escape_multipart_param(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            '"' => out.push_str("%22"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn encode_multipart_form_data(parts: &[(&str, bool, Option<&str>, String)]) -> (String, Vec<u8>) {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    let mut boundary = format!("----kingfisher-{:016x}", hasher.finish());
+    let mut suffix = 0u32;
+    while parts.iter().any(|(_, _, _, content)| content.contains(&boundary)) {
+        suffix = suffix.wrapping_add(1);
+        boundary.push_str(&format!("{suffix:x}"));
+    }
+
+    let mut body = Vec::new();
+    for (name, is_file, content_type, content) in parts {
+        let escaped = escape_multipart_param(name);
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary.as_bytes());
+        body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        body.extend_from_slice(escaped.as_bytes());
+        body.push(b'"');
+        if *is_file {
+            body.extend_from_slice(b"; filename=\"");
+            body.extend_from_slice(escaped.as_bytes());
+            body.push(b'"');
+        }
+        body.extend_from_slice(b"\r\n");
+        if let Some(ct) = content_type {
+            body.extend_from_slice(b"Content-Type: ");
+            body.extend_from_slice(ct.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(content.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
+
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multipart_encoder_validates_mime_and_escapes_headers() {
+        assert!(is_valid_mime_type("application/json"));
+        assert!(is_valid_mime_type("text/plain; charset=utf-8"));
+        assert!(is_valid_mime_type("application/vnd.api+json; version=\"1\""));
+        assert!(!is_valid_mime_type("not-a-mime"));
+        assert!(!is_valid_mime_type("text/plain\r\nX-Injected: 1"));
+        assert!(!is_valid_mime_type("text/"));
+
+        let (ct, body) = encode_multipart_form_data(&[
+            ("a\"b\r\n", false, None, "val".into()),
+            ("upload.txt", true, Some("text/plain"), "hello".into()),
+        ]);
+        assert!(ct.starts_with("multipart/form-data; boundary=----kingfisher-"));
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("name=\"a%22b%0D%0A\"\r\n\r\nval\r\n"));
+        assert!(text.contains(
+            "name=\"upload.txt\"; filename=\"upload.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n"
+        ));
+    }
 
     #[tokio::test]
     async fn yaml_http_crypto_budget_spans_all_fields_and_resets_on_retry() {

@@ -1,18 +1,28 @@
 use super::limits::ResourceTimeout;
-use std::{collections::BTreeMap, future::Future, net::IpAddr, str::FromStr, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::Future,
+    net::{IpAddr, SocketAddr},
+    str::FromStr,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use anyhow::{Error, Result, anyhow, bail};
 use http::StatusCode;
+use jiff::Timestamp;
 use liquid::{Object, model::Value};
-use quick_xml::de::from_str as xml_from_str;
+use parking_lot::Mutex;
+use quick_xml::{Reader as XmlReader, events::Event as XmlEvent};
 use reqwest::{
     Client, Method, RequestBuilder, Response, Url, header,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
-use serde::de::IgnoredAny;
 use sha1::{Digest, Sha1};
-use time::{OffsetDateTime, format_description::well_known::Rfc2822};
-use tokio::{net::lookup_host, time::sleep};
+use tokio::{net::lookup_host, sync::Notify, time::sleep};
 use tracing::debug;
 
 /// Error returned by [`check_url_resolvable`] when an IP address fails the
@@ -77,10 +87,8 @@ pub fn parse_http_method(method_str: &str) -> Result<Method, String> {
     Method::from_str(method_str).map_err(|_| format!("Invalid HTTP method: {}", method_str))
 }
 
-fn format_rfc1123(now: OffsetDateTime) -> String {
-    let rendered =
-        now.format(&Rfc2822).unwrap_or_else(|_| "Thu, 01 Jan 1970 00:00:00 +0000".to_string());
-    rendered.strip_suffix(" +0000").map(|prefix| format!("{prefix} GMT")).unwrap_or(rendered)
+fn format_rfc1123(now: Timestamp) -> String {
+    now.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
 pub fn is_auto_provided_request_var(var: &str) -> bool {
@@ -105,16 +113,13 @@ pub fn is_validation_endpoint_var(var: &str) -> bool {
 /// headers, body, and multipart parts of a single request.
 pub fn with_request_template_globals(globals: &Object) -> Object {
     let mut out = globals.clone();
-    let now = OffsetDateTime::now_utc();
+    let now = Timestamp::now();
 
     if !out.contains_key("REQUEST_RFC1123_DATE") {
         out.insert("REQUEST_RFC1123_DATE".into(), Value::scalar(format_rfc1123(now)));
     }
     if !out.contains_key("REQUEST_UNIX_MILLIS") {
-        out.insert(
-            "REQUEST_UNIX_MILLIS".into(),
-            Value::scalar((now.unix_timestamp_nanos() / 1_000_000).to_string()),
-        );
+        out.insert("REQUEST_UNIX_MILLIS".into(), Value::scalar(now.as_millisecond().to_string()));
     }
 
     out
@@ -332,6 +337,65 @@ where
     Err(anyhow!("Max retries reached"))
 }
 
+/// Returns `true` when a `reqwest::Error` is permanently non-retryable (SSRF
+/// block, permanent DNS NXDOMAIN/EAI_NONAME, or TLS/certificate failure).
+pub(crate) fn is_non_retryable_reqwest_error(req_err: &reqwest::Error) -> bool {
+    if error_contains_ssrf_block(req_err) || super::host_scheduler::is_tls_error(req_err) {
+        return true;
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(req_err);
+    while let Some(e) = current {
+        if e.is::<PermanentDnsError>() || e.is::<SsrfBlockedError>() {
+            return true;
+        }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && (inner.is::<PermanentDnsError>() || inner.is::<SsrfBlockedError>())
+        {
+            return true;
+        }
+        current = e.source();
+    }
+    false
+}
+
+/// Returns `true` when an error is permanently non-retryable (SSRF block,
+/// permanent DNS NXDOMAIN/EAI_NONAME, TLS/certificate failure, or a tripped
+/// dead-host circuit breaker).
+pub(crate) fn is_non_retryable_request_error(err: &Error) -> bool {
+    if let Some(req_err) = err.downcast_ref::<reqwest::Error>()
+        && is_non_retryable_reqwest_error(req_err)
+    {
+        return true;
+    }
+    for cause in err.chain() {
+        if cause.is::<SsrfBlockedError>() || cause.is::<PermanentDnsError>() {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_retry_http_result(res: &Result<Response, Error>, _attempt: usize) -> bool {
+    match res {
+        Ok(resp)
+            if matches!(
+                resp.status(),
+                StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+                    // Common when validation concurrency hits per-service limits.
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::REQUEST_TIMEOUT
+            ) =>
+        {
+            true
+        }
+        Err(err) => !is_non_retryable_request_error(err),
+        _ => false,
+    }
+}
+
 pub async fn retry_multipart_request<F, Fut>(
     mut build_request: F,
     max_retries: usize,
@@ -350,23 +414,7 @@ where
                 rb.send().await.map_err(Error::from)
             }
         },
-        |res: &Result<_, Error>, _attempt| match res {
-            Ok(resp)
-                if matches!(
-                    resp.status(),
-                    StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT
-                        // Common when validation concurrency hits per-service limits.
-                        | StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::REQUEST_TIMEOUT
-                ) =>
-            {
-                true
-            }
-            Err(_) => true,
-            _ => false,
-        },
+        should_retry_http_result,
         max_retries,
         backoff_min,
         backoff_max,
@@ -380,34 +428,64 @@ pub async fn retry_request(
     backoff_min: Duration,
     backoff_max: Duration,
 ) -> Result<Response, Error> {
-    retry_with_backoff(
-        move || {
-            let rb =
-                request_builder.try_clone().expect("retry_request: failed to clone RequestBuilder");
-            async move { rb.send().await.map_err(Error::from) }
-        },
-        |res: &Result<_, Error>, _attempt| match res {
-            Ok(resp)
-                if matches!(
-                    resp.status(),
-                    StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT
-                        // Common when validation concurrency hits per-service limits.
-                        | StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::REQUEST_TIMEOUT
-                ) =>
-            {
-                true
+    retry_request_with_scheduler(request_builder, max_retries, backoff_min, backoff_max, None, None)
+        .await
+}
+
+pub(crate) async fn retry_request_with_scheduler(
+    request_builder: RequestBuilder,
+    max_retries: u32,
+    backoff_min: Duration,
+    backoff_max: Duration,
+    scheduler: Option<&super::host_scheduler::HostScheduler>,
+    target_url: Option<&Url>,
+) -> Result<Response, Error> {
+    for attempt in 0..=max_retries as usize {
+        let host_permit = match (scheduler, target_url) {
+            (Some(scheduler), Some(url)) => match scheduler.acquire_if_healthy(url).await {
+                Ok(permit) => permit,
+                Err(err) => return Err(anyhow!("Validation skipped: {}", err.skip_reason())),
+            },
+            _ => None,
+        };
+        let rb =
+            request_builder.try_clone().expect("retry_request: failed to clone RequestBuilder");
+        let res = rb.send().await;
+        drop(host_permit);
+        match res {
+            Ok(resp) => {
+                if let (Some(scheduler), Some(url)) = (scheduler, target_url) {
+                    scheduler.record_success(url);
+                }
+                let ok_res = Ok(resp);
+                if attempt == max_retries as usize || !should_retry_http_result(&ok_res, attempt) {
+                    return ok_res;
+                }
             }
-            Err(_) => true,
-            _ => false,
-        },
-        max_retries as usize,
-        backoff_min,
-        backoff_max,
-    )
-    .await
+            Err(err) => {
+                let tripped = if let (Some(scheduler), Some(url)) = (scheduler, target_url) {
+                    scheduler.record_reqwest_error(url, &err);
+                    !scheduler.check_host(url)
+                } else {
+                    false
+                };
+                let wrapped = Err(Error::from(err));
+                if tripped
+                    || attempt == max_retries as usize
+                    || !should_retry_http_result(&wrapped, attempt)
+                {
+                    return wrapped;
+                }
+            }
+        }
+        let min_ms = backoff_min.as_millis() as u64;
+        let max_ms = backoff_max.as_millis() as u64;
+        let exp = 2u64.saturating_pow(attempt as u32);
+        let max_delay = min_ms.saturating_mul(exp).min(max_ms).max(min_ms);
+        let jitter = rand::RngExt::random_range(&mut rand::rng(), min_ms..=max_delay);
+        sleep(Duration::from_millis(jitter)).await;
+    }
+    Err(anyhow!("Max retries reached"))
 }
 
 /// Return `true` when the body is very likely HTML.
@@ -457,6 +535,7 @@ pub fn validate_response(
         })
         .all(|b| b);
 
+    let status_code = status.as_u16();
     let status_ok = matchers
         .iter()
         .filter_map(|m| {
@@ -468,9 +547,9 @@ pub fn validate_response(
             } = m
             {
                 let raw = if *match_all_status {
-                    expected.iter().all(|s| s.to_string() == status.as_str())
+                    expected.iter().all(|&s| s == status_code)
                 } else {
-                    expected.iter().any(|s| s.to_string() == status.as_str())
+                    expected.contains(&status_code)
                 };
                 Some(if *negative { !raw } else { raw })
             } else {
@@ -503,7 +582,7 @@ pub fn validate_response(
         .iter()
         .filter_map(|m| {
             if matches!(m, ResponseMatcher::JsonValid { .. }) {
-                Some(serde_json::from_str::<serde_json::Value>(body).is_ok())
+                Some(serde_json::from_slice::<serde::de::IgnoredAny>(body.as_bytes()).is_ok())
             } else {
                 None
             }
@@ -514,7 +593,7 @@ pub fn validate_response(
         .iter()
         .filter_map(|m| {
             if matches!(m, ResponseMatcher::XmlValid { .. }) {
-                Some(xml_from_str::<IgnoredAny>(body).is_ok())
+                Some(is_valid_xml(body))
             } else {
                 None
             }
@@ -525,6 +604,67 @@ pub fn validate_response(
     let html_ok = html_allowed || !html_detected;
 
     word_ok && status_ok && header_ok && json_ok && xml_ok && html_ok
+}
+
+fn is_valid_xml(body: &str) -> bool {
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let mut reader = XmlReader::from_str(body);
+    reader.config_mut().check_end_names = true;
+    let mut depth = 0usize;
+    let mut root_count = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(e)) => {
+                if e.attributes().any(|attr| attr.is_err()) {
+                    return false;
+                }
+                if depth == 0 {
+                    root_count += 1;
+                    if root_count > 1 {
+                        return false;
+                    }
+                }
+                depth += 1;
+            }
+            Ok(XmlEvent::Empty(e)) => {
+                if e.attributes().any(|attr| attr.is_err()) {
+                    return false;
+                }
+                if depth == 0 {
+                    root_count += 1;
+                    if root_count > 1 {
+                        return false;
+                    }
+                }
+            }
+            Ok(XmlEvent::End(_)) => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            Ok(XmlEvent::Text(e)) => {
+                if depth == 0 && !e.xml_content(quick_xml::XmlVersion::default()).trim().is_empty()
+                {
+                    return false;
+                }
+            }
+            Ok(XmlEvent::CData(_)) => {
+                if depth == 0 {
+                    return false;
+                }
+            }
+            Ok(XmlEvent::GeneralRef(e)) => {
+                if depth == 0 || e.resolve_char_ref().is_err() {
+                    return false;
+                }
+            }
+            Ok(XmlEvent::Eof) => break,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    depth == 0 && root_count == 1
 }
 
 /// Returns `true` if the IP address is safe for outbound validation requests
@@ -600,6 +740,47 @@ pub fn is_ssrf_safe_ip(ip: &IpAddr) -> bool {
             // Reject the entire ::/96 range.
             if segments[..6].iter().all(|&s| s == 0) {
                 return false;
+            }
+            // IPv4-translated IPv6 addresses (::ffff:0:a.b.c.d, RFC 2765)
+            if segments[..4].iter().all(|&s| s == 0) && segments[4] == 0xffff && segments[5] == 0 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segments[6] >> 8) as u8,
+                    segments[6] as u8,
+                    (segments[7] >> 8) as u8,
+                    segments[7] as u8,
+                );
+                return is_ssrf_safe_ip(&IpAddr::V4(embedded));
+            }
+            // NAT64 well-known prefix (64:ff9b::/96, RFC 6052)
+            if segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && segments[2..6].iter().all(|&s| s == 0)
+            {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segments[6] >> 8) as u8,
+                    segments[6] as u8,
+                    (segments[7] >> 8) as u8,
+                    segments[7] as u8,
+                );
+                return is_ssrf_safe_ip(&IpAddr::V4(embedded));
+            }
+            // NAT64 local-use prefix (64:ff9b:1::/48, RFC 8215)
+            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+                return false;
+            }
+            // Discard-only address block (100::/64, RFC 6666)
+            if segments[0] == 0x0100 && segments[1..4].iter().all(|&s| s == 0) {
+                return false;
+            }
+            // 6to4 addresses (2002::/16, RFC 3056) embed an IPv4 address in bits 16..48
+            if segments[0] == 0x2002 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segments[1] >> 8) as u8,
+                    segments[1] as u8,
+                    (segments[2] >> 8) as u8,
+                    segments[2] as u8,
+                );
+                return is_ssrf_safe_ip(&IpAddr::V4(embedded));
             }
             // Unique local (fc00::/7)
             if segments[0] & 0xfe00 == 0xfc00 {
@@ -706,12 +887,166 @@ pub async fn check_host_resolvable(
         .map_err(|err| err as Box<dyn std::error::Error>)
 }
 
+const DNS_POSITIVE_TTL: Duration = Duration::from_secs(30);
+const DNS_NEGATIVE_TTL: Duration = Duration::from_secs(10);
+const MAX_DNS_CACHE_ENTRIES: usize = 2048;
+
+/// Error returned when DNS resolution definitively fails (e.g. NXDOMAIN or empty
+/// answer) rather than encountering a transient resolver error.
+#[derive(Debug, Clone)]
+pub(crate) struct PermanentDnsError(pub(crate) String);
+
+impl std::fmt::Display for PermanentDnsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PermanentDnsError {}
+
+fn is_transient_dns_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(11002)) {
+        // Winsock WSATRY_AGAIN (non-authoritative host not found / temporary DNS error).
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("try again")
+        || msg.contains("temporary failure")
+        || msg.contains("temporary error")
+        || msg.contains("temporarily unavailable")
+        || msg.contains("timed out")
+        || msg.contains("timeout")
+        || msg.contains("eai_again")
+        || msg.contains("servfail")
+        || msg.contains("server failure")
+        || msg.contains("refused")
+}
+
+#[derive(Clone)]
+enum DnsCacheValue {
+    Addresses(Arc<[IpAddr]>),
+    PermanentNegative(String),
+}
+
+#[derive(Clone)]
+struct DnsCacheEntry {
+    value: DnsCacheValue,
+    expires_at: Instant,
+}
+
+struct DnsInFlight {
+    notify: Notify,
+    completed: AtomicBool,
+}
+
+static DNS_CACHE: OnceLock<Mutex<HashMap<String, DnsCacheEntry>>> = OnceLock::new();
+static DNS_IN_FLIGHT: OnceLock<Mutex<HashMap<String, Arc<DnsInFlight>>>> = OnceLock::new();
+
+fn dns_cache() -> &'static Mutex<HashMap<String, DnsCacheEntry>> {
+    DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dns_in_flight() -> &'static Mutex<HashMap<String, Arc<DnsInFlight>>> {
+    DNS_IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clear the short-TTL DNS resolution cache at scan boundaries.
+#[cfg(any(test, feature = "__cli-internals"))]
+pub(crate) fn clear_dns_cache() {
+    if let Some(cache) = DNS_CACHE.get() {
+        let mut map = cache.lock();
+        map.clear();
+        map.shrink_to_fit();
+    }
+}
+
+fn dns_cache_get(key: &str, now: Instant) -> Option<DnsCacheValue> {
+    let mut cache = dns_cache().lock();
+    match cache.get(key) {
+        Some(entry) if now < entry.expires_at => Some(entry.value.clone()),
+        Some(_) => {
+            cache.remove(key);
+            None
+        }
+        None => None,
+    }
+}
+
+fn dns_cache_insert(key: String, value: DnsCacheValue, ttl: Duration) {
+    let now = Instant::now();
+    let mut cache = dns_cache().lock();
+    if cache.len() >= MAX_DNS_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.retain(|_, entry| now < entry.expires_at);
+        if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+            // Drop oldest entry when saturated with active entries.
+            if let Some(oldest) =
+                cache.iter().min_by_key(|(_, entry)| entry.expires_at).map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+    }
+    cache.insert(key, DnsCacheEntry { value, expires_at: now + ttl });
+}
+
+struct DnsInFlightGuard {
+    key: String,
+    state: Arc<DnsInFlight>,
+}
+
+impl Drop for DnsInFlightGuard {
+    fn drop(&mut self) {
+        let mut inflight = dns_in_flight().lock();
+        if inflight.get(&self.key).is_some_and(|existing| Arc::ptr_eq(existing, &self.state)) {
+            inflight.remove(&self.key);
+        }
+        self.state.completed.store(true, Ordering::Release);
+        self.state.notify.notify_waiters();
+    }
+}
+
+fn finish_dns_result(
+    value: DnsCacheValue,
+    host: &str,
+    port: u16,
+    allow_internal_ips: bool,
+) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    match value {
+        DnsCacheValue::Addresses(ips) => {
+            if ips.is_empty() {
+                return Err("Failed to resolve URL".into());
+            }
+            for ip in ips.iter() {
+                if !allow_internal_ips && !is_ssrf_safe_ip(ip) {
+                    return Err(SsrfBlockedError(format!(
+                        "SSRF protection: resolved IP {} for host '{}' is not a public address. \
+                         Use --allow-internal-ips to permit internal addresses.",
+                        ip, host
+                    ))
+                    .into());
+                }
+            }
+            Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
+        }
+        DnsCacheValue::PermanentNegative(err) => Err(Box::new(PermanentDnsError(err))),
+    }
+}
+
 /// Resolve once and retain the SSRF-approved addresses for callers that can pin connections.
 pub(crate) async fn resolve_host_addresses(
     host: &str,
     port: u16,
     allow_internal_ips: bool,
-) -> Result<Vec<std::net::SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
     // Tolerate bracketed IPv6 literals (`[::1]`) and a stray trailing dot on
     // fully-qualified names (`example.com.`).
     let host = host.trim();
@@ -723,7 +1058,7 @@ pub(crate) async fn resolve_host_addresses(
     }
 
     // If the host is already an IP literal, check it directly without DNS.
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    if let Ok(ip) = host.parse::<IpAddr>() {
         if !allow_internal_ips && !is_ssrf_safe_ip(&ip) {
             return Err(SsrfBlockedError(format!(
                 "SSRF protection: resolved IP {} for host '{}' is not a public address. \
@@ -732,27 +1067,88 @@ pub(crate) async fn resolve_host_addresses(
             ))
             .into());
         }
-        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    // Hostname — resolve via DNS and check each resolved address.
-    let addr = format!("{}:{}", host, port);
-    let addresses: Vec<_> = lookup_host(&addr).await?.collect();
-    for socket_addr in &addresses {
-        if !allow_internal_ips && !is_ssrf_safe_ip(&socket_addr.ip()) {
-            return Err(SsrfBlockedError(format!(
-                "SSRF protection: resolved IP {} for host '{}' is not a public address. \
-                 Use --allow-internal-ips to permit internal addresses.",
-                socket_addr.ip(),
-                host
-            ))
-            .into());
+    // Hostname — check short-TTL cache, coalescing concurrent lookups per hostname.
+    // SSRF validation is always applied against the caller's policy on every read.
+    let cache_key = host.to_ascii_lowercase();
+    loop {
+        let now = Instant::now();
+        if let Some(hit) = dns_cache_get(&cache_key, now) {
+            return finish_dns_result(hit, host, port, allow_internal_ips);
+        }
+
+        enum Role {
+            Owner(DnsInFlightGuard),
+            Waiter(Arc<DnsInFlight>),
+            Hit(DnsCacheValue),
+        }
+
+        let role = {
+            let mut inflight = dns_in_flight().lock();
+            if let Some(hit) = dns_cache_get(&cache_key, Instant::now()) {
+                Role::Hit(hit)
+            } else if let Some(existing) = inflight.get(&cache_key) {
+                Role::Waiter(Arc::clone(existing))
+            } else {
+                let state = Arc::new(DnsInFlight {
+                    notify: Notify::new(),
+                    completed: AtomicBool::new(false),
+                });
+                inflight.insert(cache_key.clone(), Arc::clone(&state));
+                Role::Owner(DnsInFlightGuard { key: cache_key.clone(), state })
+            }
+        };
+
+        match role {
+            Role::Hit(hit) => return finish_dns_result(hit, host, port, allow_internal_ips),
+            Role::Waiter(existing) => {
+                let notified = existing.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !existing.completed.load(Ordering::Acquire) {
+                    notified.await;
+                }
+            }
+            Role::Owner(guard) => {
+                let lookup_res = lookup_host((host, port)).await;
+                let value = match lookup_res {
+                    Ok(addrs) => {
+                        let mut ips = Vec::new();
+                        for socket_addr in addrs {
+                            let ip = socket_addr.ip();
+                            if !ips.contains(&ip) {
+                                ips.push(ip);
+                            }
+                        }
+                        if ips.is_empty() {
+                            let val = DnsCacheValue::PermanentNegative(
+                                "Failed to resolve URL".to_string(),
+                            );
+                            dns_cache_insert(cache_key, val.clone(), DNS_NEGATIVE_TTL);
+                            val
+                        } else {
+                            let val = DnsCacheValue::Addresses(ips.into());
+                            dns_cache_insert(cache_key, val.clone(), DNS_POSITIVE_TTL);
+                            val
+                        }
+                    }
+                    Err(err) => {
+                        if is_transient_dns_error(&err) {
+                            drop(guard);
+                            return Err(err.into());
+                        }
+                        let val = DnsCacheValue::PermanentNegative(err.to_string());
+                        dns_cache_insert(cache_key, val.clone(), DNS_NEGATIVE_TTL);
+                        val
+                    }
+                };
+                drop(guard);
+                return finish_dns_result(value, host, port, allow_internal_ips);
+            }
         }
     }
-    if addresses.is_empty() {
-        return Err("Failed to resolve URL".into());
-    }
-    Ok(addresses)
 }
 
 /// Backwards-compatible wrapper: checks URL resolvability with SSRF protection
@@ -767,7 +1163,6 @@ mod tests {
     use super::*;
     use liquid::ValueView;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    use time::OffsetDateTime;
 
     #[test]
     fn crypto_body_errors_do_not_expose_liquid_input_or_source() {
@@ -937,7 +1332,7 @@ mod tests {
         let millis = rendered.get("REQUEST_UNIX_MILLIS").unwrap().to_kstr().to_string();
 
         assert!(date.ends_with(" GMT"), "unexpected date format: {date}");
-        assert!(OffsetDateTime::parse(&date.replace(" GMT", " +0000"), &Rfc2822).is_ok());
+        assert!(jiff::fmt::rfc2822::parse(&date.replace(" GMT", " +0000")).is_ok());
 
         let millis_val: i128 = millis.parse().unwrap();
         assert!(millis_val > 0);
@@ -1276,5 +1671,145 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         server.abort();
+    }
+
+    #[test]
+    fn is_valid_xml_validates_well_formed_and_rejects_malformed_documents() {
+        assert!(is_valid_xml("<root attr=\"ok\"><child>hello &amp; world</child></root>"));
+        assert!(is_valid_xml("\u{feff}<?xml version=\"1.0\"?><empty id=\"1\"/>"));
+        assert!(is_valid_xml("<!-- comment --><root><![CDATA[<not-tag>]]></root>"));
+        assert!(!is_valid_xml(""));
+        assert!(!is_valid_xml("plain text"));
+        assert!(!is_valid_xml("<root><child></root>"));
+        assert!(!is_valid_xml("<a/><b/>"));
+        assert!(!is_valid_xml("trailing <root/>"));
+        assert!(!is_valid_xml("<root foo=bar/>"));
+        assert!(!is_valid_xml("<root a=\"1\" a=\"2\"/>"));
+        assert!(!is_valid_xml("<root foo=bar></root>"));
+        assert!(!is_valid_xml("<root a=\"1\" a=\"2\"></root>"));
+    }
+
+    #[test]
+    fn transient_dns_error_classification_allows_retries() {
+        assert!(is_transient_dns_error(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "dns lookup timed out",
+        )));
+        assert!(is_transient_dns_error(&std::io::Error::other(
+            "Temporary failure in name resolution",
+        )));
+        assert!(is_transient_dns_error(&std::io::Error::other("EAI_AGAIN")));
+        assert!(!is_transient_dns_error(&std::io::Error::other(
+            "failed to lookup address information: nodename nor servname provided, or not known",
+        )));
+        assert!(!is_transient_dns_error(&std::io::Error::other(
+            "failed to lookup address information: Name or service not known",
+        )));
+    }
+
+    #[tokio::test]
+    async fn dns_cache_preserves_ssrf_gate_across_allow_internal_ips_modes() {
+        clear_dns_cache();
+        // Warm cache with allow_internal_ips = true
+        let allowed = resolve_host_addresses("localhost", 8080, true).await.unwrap();
+        assert!(!allowed.is_empty());
+        assert!(allowed.iter().all(|addr| addr.port() == 8080));
+
+        // Cached entry must STILL be rejected when allow_internal_ips = false
+        let blocked = resolve_host_addresses("localhost", 8080, false).await.unwrap_err();
+        assert!(
+            blocked.downcast_ref::<SsrfBlockedError>().is_some(),
+            "cached loopback entry must never bypass SSRF check: {blocked:?}"
+        );
+
+        // Cache hit must also preserve the caller's requested port
+        let allowed_alt_port = resolve_host_addresses("localhost", 9090, true).await.unwrap();
+        assert!(allowed_alt_port.iter().all(|addr| addr.port() == 9090));
+
+        clear_dns_cache();
+        assert!(DNS_CACHE.get().is_none_or(|cache| cache.lock().is_empty()));
+    }
+
+    #[test]
+    fn validate_response_status_and_json_matchers() {
+        use reqwest::header::HeaderMap;
+
+        let status_matcher = vec![ResponseMatcher::StatusMatch {
+            r#type: "StatusMatch".into(),
+            status: vec![200, 204],
+            match_all_status: false,
+            negative: false,
+        }];
+        let headers = HeaderMap::new();
+        assert!(validate_response(&status_matcher, "", &StatusCode::OK, &headers, false));
+        assert!(validate_response(&status_matcher, "", &StatusCode::NO_CONTENT, &headers, false));
+        assert!(!validate_response(
+            &status_matcher,
+            "",
+            &StatusCode::UNAUTHORIZED,
+            &headers,
+            false
+        ));
+
+        let json_matcher = vec![ResponseMatcher::JsonValid { r#type: "JsonValid".into() }];
+        assert!(validate_response(
+            &json_matcher,
+            r#"{"ok":true,"n":1}"#,
+            &StatusCode::OK,
+            &headers,
+            false
+        ));
+        assert!(!validate_response(&json_matcher, "not json", &StatusCode::OK, &headers, false));
+    }
+
+    #[tokio::test]
+    async fn retry_request_fast_fails_on_ssrf_block_without_backoff() {
+        let client = Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(SsrfSafeResolver::new(false)))
+            .build()
+            .unwrap();
+        let req = client.get("http://localhost:9/ssrf-fast-fail");
+        let started = std::time::Instant::now();
+        let err = retry_request(req, 3, Duration::from_secs(2), Duration::from_secs(5))
+            .await
+            .expect_err("SSRF-blocked request must fail");
+        assert!(
+            err.chain().any(|cause| cause.downcast_ref::<SsrfBlockedError>().is_some()),
+            "SSRF block must be preserved in error chain: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "SSRF block must fast-fail without sleeping through 3 retries (elapsed={:?})",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_request_with_scheduler_short_circuits_after_dead_host_trips() {
+        let listener =
+            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let scheduler =
+            super::super::host_scheduler::HostScheduler::for_test(2, 2, Duration::from_secs(60));
+        let client = Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{closed_port}/dead");
+        let parsed = Url::parse(&url).unwrap();
+
+        // First call with 1 retry records 2 connect failures and trips the breaker.
+        let _ = retry_request_with_scheduler(
+            client.get(&url),
+            1,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Some(&scheduler),
+            Some(&parsed),
+        )
+        .await
+        .expect_err("closed port must fail");
+
+        assert!(!scheduler.check_host(&parsed), "breaker should be open after 2 connect failures");
     }
 }

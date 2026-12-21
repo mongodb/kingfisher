@@ -1,8 +1,9 @@
 //! RDS DescribeDBInstances protocol fields consumed by access-map inventory.
 
-use aws_smithy_xml::decode::{Document, ScopedDecoder, XmlDecodeError, try_data};
-
-use super::inventory::{EndpointRules, Operation, query_request, wrapped_xml_error};
+use super::inventory::{
+    EndpointRules, Operation, query_request, wrapped_xml_error,
+    xml_dom::{Document, ScopedDecoder, XmlDecodeError, try_data},
+};
 
 pub(super) const DESCRIBE_DB_INSTANCES: Operation<Page> = Operation {
     service_id: "RDS",

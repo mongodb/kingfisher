@@ -7,6 +7,7 @@ use tracing::{debug, debug_span, error};
 use walkdir::WalkDir;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufReader, Read},
@@ -48,10 +49,45 @@ pub struct Rules {
 }
 
 #[derive(Deserialize)]
-struct RawRules {
+pub(crate) struct RawRules {
     #[serde(default)]
-    betterleaks_prefilter: Option<BetterleaksExpr>,
-    rules: Vec<RuleSyntax>,
+    pub(crate) betterleaks_prefilter: Option<BetterleaksExpr>,
+    #[serde(default)]
+    betterleaks_global_filter: Option<BetterleaksExpr>,
+    #[serde(default)]
+    betterleaks_skip_global_filter: BTreeSet<String>,
+    #[serde(default)]
+    betterleaks_filter_suffixes: BTreeMap<String, BetterleaksExpr>,
+    pub(crate) rules: Vec<RuleSyntax>,
+}
+
+impl RawRules {
+    pub(crate) fn expand_global_filters(&mut self) {
+        let Some(global_filter) = self.betterleaks_global_filter.take() else {
+            return;
+        };
+        for rule in &mut self.rules {
+            if self.betterleaks_skip_global_filter.contains(&rule.id) {
+                continue;
+            }
+            let mut combined = match rule.betterleaks_filter.take() {
+                Some(rule_filter) => BetterleaksExpr::Binary {
+                    operator: "||".into(),
+                    left: Box::new(global_filter.clone()),
+                    right: Box::new(rule_filter),
+                },
+                None => global_filter.clone(),
+            };
+            if let Some(suffix) = self.betterleaks_filter_suffixes.remove(&rule.id) {
+                combined = BetterleaksExpr::Binary {
+                    operator: "||".into(),
+                    left: Box::new(combined),
+                    right: Box::new(suffix),
+                };
+            }
+            rule.betterleaks_filter = Some(combined);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -89,8 +125,9 @@ impl Rules {
     ) -> Result<Self> {
         let mut rules = Self::new();
         for (path, contents) in iterable {
-            match yaml_serde::from_slice::<RawRules>(contents) {
-                Ok(rs) => {
+            match parse_rule_document::<RawRules>(contents) {
+                Ok((mut rs, _)) => {
+                    rs.expand_global_filters();
                     rules.update(Self {
                         rules: BTreeMap::new(),
                         betterleaks_prefilter: rs.betterleaks_prefilter,
@@ -130,26 +167,26 @@ impl Rules {
                         rules.rules.insert(rule_syntax.id.clone(), rule_syntax);
                     }
                 }
-                Err(e) => {
-                    if let Some(location) = e.location() {
+                Err((message, location)) => {
+                    if let Some((line, column)) = location {
                         error!(
                             "Failed to parse rules YAML from {}: {}, at line: {}, column: {}",
                             path.display(),
-                            e,
-                            location.line(),
-                            location.column()
+                            message,
+                            line,
+                            column
                         );
                         bail!(RulesError::InvalidResponseMatcherVariant(
                             path.display().to_string(),
-                            location.line(),
-                            location.column(),
+                            line,
+                            column,
                         ));
                     } else {
-                        error!("Failed to parse rules YAML from {}: {}", path.display(), e);
+                        error!("Failed to parse rules YAML from {}: {}", path.display(), message);
                         bail!(RulesError::YamlParseError(format!(
                             "Failed to load rules YAML from {}: {}",
                             path.display(),
-                            e
+                            message
                         )));
                     }
                 }
@@ -218,7 +255,8 @@ impl Rules {
     ) -> Result<Self> {
         let _span = debug_span!("Rules::from_yaml_file", "{}", path.display()).entered();
         match load_yaml_rule_file(path, opt_ins.is_some()) {
-            Ok((rs, policies)) => {
+            Ok((mut rs, policies)) => {
+                rs.expand_global_filters();
                 let mut rules = Rules::new();
                 rules.betterleaks_prefilter = rs.betterleaks_prefilter;
                 for (index, rule_syntax) in rs.rules.into_iter().enumerate() {
@@ -280,11 +318,10 @@ impl Rules {
         let path = path.as_ref();
         let contents = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to open Betterleaks TOML file: {}", path.display()))?;
-        let yaml = crate::betterleaks::import_custom_config(&contents, &path.display().to_string())
-            .with_context(|| {
-                format!("Failed to import Betterleaks TOML from {}", path.display())
-            })?;
-        Self::from_paths_and_contents([(path, yaml.as_bytes())], confidence)
+        let json = crate::betterleaks::import_custom_config_json(&contents).with_context(|| {
+            format!("Failed to import Betterleaks TOML from {}", path.display())
+        })?;
+        Self::from_paths_and_contents([(path, json.as_bytes())], confidence)
     }
 
     fn from_file(
@@ -385,11 +422,14 @@ impl Rules {
 }
 
 fn is_betterleaks_toml_document(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|contents| toml::from_str::<toml::Value>(&contents).ok())
-        .and_then(|document| document.get("rules").cloned())
-        .is_some_and(|rules| rules.is_array())
+    std::fs::read_to_string(path).ok().is_some_and(|contents| {
+        toml::de::DeTable::parse(&contents).ok().is_some_and(|table| {
+            table.into_inner().iter().any(|(key, value)| {
+                key.get_ref().as_ref() == "rules"
+                    && matches!(value.get_ref(), toml::de::DeValue::Array(_))
+            })
+        })
+    })
 }
 
 impl IntoIterator for Rules {
@@ -401,6 +441,174 @@ impl IntoIterator for Rules {
     }
 }
 
+fn check_finite_yaml_numbers(value: &yaml_serde::Value) -> std::result::Result<(), String> {
+    match value {
+        yaml_serde::Value::Number(n) if n.as_f64().is_some_and(|f| !f.is_finite()) => {
+            Err("non-finite YAML number is not supported".to_string())
+        }
+        yaml_serde::Value::Sequence(seq) => {
+            for item in seq {
+                check_finite_yaml_numbers(item)?;
+            }
+            Ok(())
+        }
+        yaml_serde::Value::Mapping(map) => {
+            for (k, v) in map {
+                check_finite_yaml_numbers(k)?;
+                check_finite_yaml_numbers(v)?;
+            }
+            Ok(())
+        }
+        yaml_serde::Value::Tagged(tagged) => check_finite_yaml_numbers(&tagged.value),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) type YamlJsonError = (String, Option<(usize, usize)>);
+
+pub(crate) fn yaml_slice_to_json_vec_with_location(
+    contents: &[u8],
+) -> std::result::Result<Vec<u8>, YamlJsonError> {
+    let value: yaml_serde::Value = yaml_serde::from_slice(contents)
+        .map_err(|e| (e.to_string(), e.location().map(|loc| (loc.line(), loc.column()))))?;
+    check_finite_yaml_numbers(&value).map_err(|msg| (msg, None))?;
+    serde_json::to_vec(&value).map_err(|e| (e.to_string(), None))
+}
+
+#[doc(hidden)]
+pub fn yaml_slice_to_json_vec(contents: &[u8]) -> Result<Vec<u8>> {
+    yaml_slice_to_json_vec_with_location(contents).map_err(|(msg, _)| anyhow::anyhow!(msg))
+}
+
+pub(crate) fn strip_json_line_col(msg: &str) -> &str {
+    // serde_json::Error::Display appends " at line <N> column <M>" pointing into the compact
+    // transcoded JSON buffer rather than the original YAML file.
+    if let Some((prefix, rest)) = msg.rsplit_once(" at line ")
+        && let Some((line, col)) = rest.split_once(" column ")
+        && !line.is_empty()
+        && !col.is_empty()
+        && line.bytes().all(|b| b.is_ascii_digit())
+        && col.bytes().all(|b| b.is_ascii_digit())
+    {
+        return prefix;
+    }
+    msg
+}
+
+// Reading through a generic YAML Value converts bare string fields such as an
+// example of 0xABCD into numbers before the schema sees them. When the normal
+// transcode fails, let the YAML reader recover the original spelling for these
+// fields. Keep the full rule schema on the shared JSON deserializer.
+struct LegacyRuleYaml(yaml_serde::Value);
+
+impl<'de> Deserialize<'de> for LegacyRuleYaml {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use yaml_serde::Value;
+
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LegacyRuleYaml;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a rule mapping or sequence")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LegacyRuleYaml(Value::Null))
+            }
+
+            fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(LegacyRuleYaml(Value::String(text.to_owned())))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(LegacyRuleYaml(value)) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(LegacyRuleYaml(Value::Sequence(values)))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = yaml_serde::Mapping::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = match key.as_str() {
+                        "rules"
+                        | "validation"
+                        | "revocation"
+                        | "fallbacks"
+                        | "content"
+                        | "steps"
+                        | "request"
+                        | "auth"
+                        | "oauth2"
+                        | "ropc"
+                        | "depends_on_rule"
+                        | "pattern_requirements"
+                        | "checksum"
+                        | "actual" => map.next_value::<LegacyRuleYaml>()?.0,
+                        "id" | "name" | "pattern" | "rule_id" | "variable" | "expected"
+                        | "template" | "client_id" | "method" => Value::String(map.next_value()?),
+                        "path" | "body" | "within" | "special_chars" | "requires_capture"
+                        | "username" | "password" | "client_secret" | "scope" => {
+                            map.next_value::<Option<String>>()?.map_or(Value::Null, Value::String)
+                        }
+                        "examples" | "negative_examples" | "keywords" | "tags" | "references"
+                        | "ignore_if_contains" => {
+                            map.next_value::<Option<Vec<String>>>()?.map_or(Value::Null, |items| {
+                                Value::Sequence(items.into_iter().map(Value::String).collect())
+                            })
+                        }
+                        "headers" => Value::Mapping(
+                            map.next_value::<BTreeMap<String, String>>()?
+                                .into_iter()
+                                .map(|(key, value)| (Value::String(key), Value::String(value)))
+                                .collect(),
+                        ),
+                        _ => map.next_value()?,
+                    };
+                    if values.insert(Value::String(key), value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate rule field"));
+                    }
+                }
+                Ok(LegacyRuleYaml(Value::Mapping(values)))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+pub(crate) fn parse_rule_document<T: DeserializeOwned>(
+    contents: &[u8],
+) -> std::result::Result<(T, Cow<'_, [u8]>), YamlJsonError> {
+    if contents.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+        && serde_json::from_slice::<serde::de::IgnoredAny>(contents).is_ok()
+    {
+        return serde_json::from_slice(contents)
+            .map(|doc| (doc, Cow::Borrowed(contents)))
+            .map_err(|e| (e.to_string(), Some((e.line(), e.column()))));
+    }
+    let json = yaml_slice_to_json_vec_with_location(contents)?;
+    match serde_json::from_slice(&json) {
+        Ok(doc) => Ok((doc, Cow::Owned(json))),
+        Err(error) => {
+            if let Ok(LegacyRuleYaml(value)) = yaml_serde::from_slice(contents)
+                && let Ok(json) = serde_json::to_vec(&value)
+                && let Ok(doc) = serde_json::from_slice(&json)
+            {
+                return Ok((doc, Cow::Owned(json)));
+            }
+            Err((strip_json_line_col(&error.to_string()).to_owned(), None))
+        }
+    }
+}
+
 pub fn load_yaml_file<T: DeserializeOwned, P: AsRef<Path>>(path: P) -> Result<T> {
     load_yaml_file_with(path.as_ref(), |reader| Ok(yaml_serde::from_reader(reader)?))
 }
@@ -409,22 +617,23 @@ fn load_yaml_rule_file(
     path: &Path,
     load_policy: bool,
 ) -> Result<(RawRules, Option<RawRulePolicies>)> {
-    if !load_policy {
-        return load_yaml_file(path).map(|rules| (rules, None));
-    }
     load_yaml_file_with(path, |mut reader| {
         let mut contents = Vec::new();
         reader.read_to_end(&mut contents)?;
-        let rules: RawRules = yaml_serde::from_slice(&contents)?;
+        let (rules, json) = parse_rule_document::<RawRules>(&contents)
+            .map_err(|(message, _)| anyhow::anyhow!(message))?;
+        if !load_policy {
+            return Ok((rules, None));
+        }
         // Most rule files never request internal IPs. Skip the second parse unless the key
         // appears anywhere in the bytes.
         const POLICY_KEY: &[u8] = b"allow_internal_ips";
-        if !contents.windows(POLICY_KEY.len()).any(|window| window == POLICY_KEY) {
+        if !json.windows(POLICY_KEY.len()).any(|window| window == POLICY_KEY) {
             return Ok((rules, None));
         }
         // Parse a second view of the same bytes to retain the legacy RuleSyntax decoder and its
         // diagnostics. The policy follows the rule at the same position in the document.
-        let policies: RawRulePolicies = yaml_serde::from_slice(&contents)?;
+        let policies: RawRulePolicies = serde_json::from_slice(&json)?;
         ensure!(
             policies.rules.len() == rules.rules.len(),
             "Rule policy entries do not line up with rule definitions"
@@ -625,5 +834,58 @@ regex = '''(toml_[A-Za-z0-9]+)'''
         assert!(directory_rules.rules.contains_key("kingfisher.algolia.1"));
         assert!(!directory_rules.rules.contains_key("kingfisher.modal.1"));
         assert!(explicit_rules.unwrap().rules.contains_key("kingfisher.modal.1"));
+    }
+
+    #[test]
+    fn expand_global_filters_applies_default_skip_and_suffix() {
+        let yaml = r#"
+betterleaks_global_filter:
+  kind: string
+  value: global
+betterleaks_skip_global_filter:
+  - skip-rule
+betterleaks_filter_suffixes:
+  suffix-rule:
+    kind: string
+    value: suffix
+rules:
+  - id: default-rule
+    name: Default
+    pattern: "a"
+    betterleaks_filter:
+      kind: string
+      value: local
+  - id: bare-rule
+    name: Bare
+    pattern: "b"
+  - id: skip-rule
+    name: Skip
+    pattern: "c"
+    betterleaks_filter:
+      kind: string
+      value: skip_only
+  - id: suffix-rule
+    name: Suffix
+    pattern: "d"
+    betterleaks_filter:
+      kind: string
+      value: mid
+"#;
+        let mut raw: RawRules = yaml_serde::from_str(yaml).unwrap();
+        raw.expand_global_filters();
+
+        let lit = |s: &str| BetterleaksExpr::String { value: s.into() };
+        let or = |left, right| BetterleaksExpr::Binary {
+            operator: "||".into(),
+            left: Box::new(left),
+            right: Box::new(right),
+        };
+        let by_id: BTreeMap<_, _> =
+            raw.rules.into_iter().map(|r| (r.id, r.betterleaks_filter)).collect();
+
+        assert_eq!(by_id["default-rule"], Some(or(lit("global"), lit("local"))));
+        assert_eq!(by_id["bare-rule"], Some(lit("global")));
+        assert_eq!(by_id["skip-rule"], Some(lit("skip_only")));
+        assert_eq!(by_id["suffix-rule"], Some(or(or(lit("global"), lit("mid")), lit("suffix"))));
     }
 }

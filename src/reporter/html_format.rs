@@ -28,20 +28,23 @@ fn escape_html(input: &str) -> Cow<'_, str> {
 }
 
 fn format_timestamp(input: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(input)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S %:z").to_string())
-        .unwrap_or_else(|_| input.to_string())
+    crate::util::parse_rfc3339_with_offset(input)
+        .map(|(ts, offset)| {
+            let zoned = ts.to_zoned_datetime(jiff::tz::TimeZone::fixed(offset));
+            zoned.strftime("%Y-%m-%d %H:%M:%S %:z").to_string()
+        })
+        .unwrap_or_else(|| input.to_string())
 }
 
 #[derive(Clone, Copy)]
 struct LastUse<'a> {
-    date: chrono::NaiveDate,
-    time: Option<chrono::NaiveTime>,
+    date: jiff::civil::Date,
+    time: Option<jiff::civil::Time>,
     source: Option<&'a str>,
 }
 
 impl LastUse<'_> {
-    fn sort_key(self) -> (chrono::NaiveDate, Option<chrono::NaiveTime>, bool) {
+    fn sort_key(self) -> (jiff::civil::Date, Option<jiff::civil::Time>, bool) {
         (self.date, self.time, self.source.is_some())
     }
 }
@@ -54,13 +57,14 @@ fn last_used_at(entry: &AccessMapEntry) -> Option<LastUse<'_>> {
         .and_then(|metadata| metadata.credential_last_used_source.as_deref())
         .map(str::trim)
         .filter(|source| !source.is_empty());
-    if let Ok(date) = timestamp.parse::<chrono::NaiveDate>()
+    if let Ok(date) = timestamp.parse::<jiff::civil::Date>()
         && date.to_string() == timestamp
     {
         return Some(LastUse { date, time: None, source });
     }
-    let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp).ok()?.with_timezone(&Utc);
-    Some(LastUse { date: timestamp.date_naive(), time: Some(timestamp.time()), source })
+    let timestamp =
+        crate::util::parse_rfc3339_timestamp(timestamp)?.to_zoned_datetime(jiff::tz::TimeZone::UTC);
+    Some(LastUse { date: timestamp.date(), time: Some(timestamp.time()), source })
 }
 
 fn render_last_used(last_use: Option<LastUse<'_>>) -> String {
@@ -70,11 +74,13 @@ fn render_last_used(last_use: Option<LastUse<'_>>) -> String {
             let Some(time) = time else {
                 return format!("<time datetime=\"{date}\">{date}</time>");
             };
-            let timestamp = date.and_time(time).and_utc();
+            let timestamp = jiff::tz::Offset::UTC
+                .to_timestamp(date.to_datetime(time))
+                .expect("valid UTC datetime");
             format!(
                 "<time datetime=\"{}\">{}</time>",
-                timestamp.to_rfc3339(),
-                timestamp.format("%Y-%m-%d %H:%M:%S UTC")
+                crate::util::format_rfc3339_utc_offset(timestamp),
+                timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
             )
         },
     );
@@ -400,7 +406,7 @@ fn render_findings_table(
     };
 
     let mut sorted: Vec<_> = findings.iter().collect();
-    sorted.sort_by(|a, b| {
+    crate::util::sort_stable_by(&mut sorted, |a, b| {
         validation_rank(&a.finding.validation.status)
             .cmp(&validation_rank(&b.finding.validation.status))
             .then_with(|| a.finding.path.cmp(&b.finding.path))
@@ -634,165 +640,14 @@ fn render_assessment(assessment: &crate::access_map::AccessAssessment) -> String
     )
 }
 
-const FINDING_FILTER_SCRIPT: &str = include_str!("finding-filters.js");
-
-const INTERACTIVE_TABLE_SCRIPT: &str = r#"<script>
-(() => {
-  const valueFor = (cell, type) => {
-    const raw = (cell?.dataset.sortValue ?? cell?.textContent ?? "").trim();
-    if (type === "number") {
-      const value = Number(raw);
-      return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY;
-    }
-    if (type === "date") {
-      const value = Date.parse(raw);
-      return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY;
-    }
-    return raw.toLocaleLowerCase();
-  };
-
-  const searchValueFor = (row) => {
-    const attributes = Array.from(row.querySelectorAll("[href], [title]"))
-      .flatMap((element) => [element.getAttribute("href"), element.getAttribute("title")])
-      .filter(Boolean)
-      .join(" ");
-    return (row.textContent + " " + attributes).toLocaleLowerCase();
-  };
-
-  document.querySelectorAll("table.interactive-table").forEach((table) => {
-    const body = table.tBodies[0];
-    const emptyRow = body.querySelector("[data-table-empty]");
-    const rows = Array.from(body.rows).filter((row) => row !== emptyRow);
-    const label = table.dataset.tableLabel || "rows";
-    const search = document.querySelector('[data-table-search="' + table.id + '"]');
-    const filters = Array.from(
-      document.querySelectorAll('[data-table-column-filter="' + table.id + '"]'),
-    );
-    const count = document.querySelector('[data-table-count="' + table.id + '"]');
-    const reset = document.querySelector('[data-table-reset="' + table.id + '"]');
-
-    rows.forEach((row, index) => {
-      row.dataset.originalIndex = String(index);
-    });
-
-    let advancedFilters;
-    let filterSummary;
-    const refresh = () => {
-      const query = (search?.value ?? "").trim().toLocaleLowerCase();
-      let visible = 0;
-      rows.forEach((row) => {
-        const matchesSearch = !query || (row.dataset.searchValue ??= searchValueFor(row)).includes(query);
-        const matchesColumns = filters.every((filter) => {
-          if (!filter.value) return true;
-          const cell = row.cells[Number(filter.dataset.column)];
-          const actual = (cell?.dataset.filterValue ?? cell?.textContent ?? "").trim().toLocaleLowerCase();
-          return actual === filter.value.toLocaleLowerCase();
-        });
-        row.hidden = !(matchesSearch && matchesColumns && (!advancedFilters || advancedFilters.matches(row)));
-        if (!row.hidden) visible += 1;
-      });
-      emptyRow.hidden = visible !== 0;
-      count.textContent =
-        "Showing " + visible.toLocaleString() + " of " + rows.length.toLocaleString() + " " + label;
-    };
-
-    table.querySelectorAll("thead th[data-sort-type]").forEach((header, column) => {
-      header.setAttribute("aria-sort", "none");
-      header.querySelector("button")?.addEventListener("click", () => {
-        const direction = header.getAttribute("aria-sort") === "ascending"
-          ? "descending"
-          : "ascending";
-        table.querySelectorAll("thead th[aria-sort]").forEach((other) => {
-          other.setAttribute("aria-sort", other === header ? direction : "none");
-        });
-        const type = header.dataset.sortType;
-        rows.sort((left, right) => {
-          const a = valueFor(left.cells[column], type);
-          const b = valueFor(right.cells[column], type);
-          let result = typeof a === "number"
-            ? a - b
-            : a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
-          if (result === 0) {
-            result = Number(left.dataset.originalIndex) - Number(right.dataset.originalIndex);
-          }
-          return direction === "ascending" ? result : -result;
-        });
-        rows.forEach((row) => body.insertBefore(row, emptyRow));
-        refresh();
-      });
-    });
-
-    if (table.id === "detailed-findings-table") {
-      const container = document.createElement("details");
-      container.className = "finding-filter-builder";
-      filterSummary = document.createElement("summary");
-      container.append(filterSummary);
-      const showFilterCount = () => {
-        filterSummary.textContent = advancedFilters.size ? "More filters (" + advancedFilters.size + " applied)" : "More filters";
-      };
-      container.setAttribute("aria-label", "Finding filters");
-      table.closest(".table-scroll").before(container);
-      const fields = {};
-      Array.from(table.tHead.rows[0].cells).slice(0, -1).forEach((header, index) => {
-        const values = (row) => [row.cells[index]?.dataset.filterValue ?? row.cells[index]?.textContent?.trim()];
-        fields[String(index)] = { label: header.textContent.trim(), values,
-          options: () => [...new Set(rows.flatMap(values).filter(Boolean))].sort().slice(0, 200) };
-      });
-      const urlKey = "finding-filters";
-      advancedFilters = createFindingFilters(container, fields, () => {
-        showFilterCount();
-        const url = new URL(window.location.href);
-        if (!advancedFilters.size) url.searchParams.delete(urlKey);
-        else url.searchParams.set(urlKey, advancedFilters.serialize());
-        window.history.replaceState(window.history.state, "", url);
-        refresh();
-      }, () => {
-        if (search) search.value = "";
-        filters.forEach((filter) => { filter.value = ""; });
-      });
-      const restoreFilters = () => {
-        advancedFilters.restore(new URLSearchParams(window.location.search).get(urlKey));
-        showFilterCount();
-        container.open = advancedFilters.size > 0;
-      };
-      restoreFilters();
-      window.addEventListener("popstate", () => {
-        restoreFilters();
-        refresh();
-      });
-    }
-    search?.addEventListener("input", refresh);
-    filters.forEach((filter) => filter.addEventListener("change", refresh));
-    reset?.addEventListener("click", () => {
-      if (search) search.value = "";
-      filters.forEach((filter) => { filter.value = ""; });
-      if (advancedFilters) {
-        advancedFilters.restore();
-        filterSummary.textContent = "More filters";
-        const url = new URL(window.location.href);
-        url.searchParams.delete("finding-filters");
-        window.history.replaceState(window.history.state, "", url);
-      }
-      refresh();
-      search?.focus();
-    });
-    refresh();
-  });
-
-  window.addEventListener("beforeprint", () => {
-    document.querySelectorAll("details.commands").forEach((details) => {
-      details.dataset.wasOpen = details.open ? "true" : "false";
-      details.open = true;
-    });
-  });
-  window.addEventListener("afterprint", () => {
-    document.querySelectorAll("details.commands").forEach((details) => {
-      details.open = details.dataset.wasOpen === "true";
-      delete details.dataset.wasOpen;
-    });
-  });
-})();
-</script>"#;
+fn decompress_embedded_str(gzipped: &[u8]) -> String {
+    use std::io::Read as _;
+    let mut out = String::new();
+    flate2::read::GzDecoder::new(gzipped)
+        .read_to_string(&mut out)
+        .expect("valid embedded gzipped UTF-8 asset");
+    out
+}
 
 fn write_html(writer: &mut dyn std::io::Write, envelope: &ReportEnvelope) -> std::io::Result<()> {
     let metadata_html = envelope.metadata.as_ref().map(render_metadata).unwrap_or_default();
@@ -800,6 +655,12 @@ fn write_html(writer: &mut dyn std::io::Write, envelope: &ReportEnvelope) -> std
     let access_map = envelope.access_map.as_deref().unwrap_or_default();
     let findings_html = render_findings_table(&envelope.findings, access_map);
     let access_map_html = render_access_map(access_map);
+    let report_css =
+        decompress_embedded_str(include_bytes!(concat!(env!("OUT_DIR"), "/html-report.css.gz")));
+    let finding_filter_script =
+        decompress_embedded_str(include_bytes!(concat!(env!("OUT_DIR"), "/finding-filters.js.gz")));
+    let interactive_table_script =
+        decompress_embedded_str(include_bytes!(concat!(env!("OUT_DIR"), "/html-table.js.gz")));
 
     writeln!(
         writer,
@@ -810,162 +671,7 @@ fn write_html(writer: &mut dyn std::io::Write, envelope: &ReportEnvelope) -> std
   <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
   <title>Kingfisher Audit Report — Local report snapshot</title>
   <style>
-    /* MongoDB brand / LeafyGreen palette: https://www.mongodb.design/foundations/palette
-   Keep semantic colors aligned with the local viewer and standalone reports. */
-    :root {{
-      --brand: #00684a;
-      --bg: #f9fbfa;
-      --surface-muted: #f9fbfa;
-      --surface-strong: #e8edeb;
-      --text: #001e2b;
-      --muted: #5c6c75;
-      --border: #c1c7c6;
-      --border-strong: #889397;
-      --danger: #970606;
-      --warning: #944f01;
-      --info: #1254b7;
-      --success: #00684a;
-      --purple: #5e0c9e;
-      --brand-soft: #e3fcf7;
-      --danger-soft: #ffeae5;
-      --warning-soft: #fef7db;
-      --info-soft: #e1f7ff;
-      --purple-soft: #f9ebff;
-    }}
-    * {{ box-sizing: border-box; }}
-    body {{ font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; margin: 0; padding: 24px; color: var(--text); background: var(--bg); border-top: 4px solid var(--brand); }}
-    .report-shell {{ width: 100%; max-width: 1600px; margin: 0 auto; }}
-    h1 {{ margin: 0 0 6px; color: var(--text); }}
-    .workspace-mode {{ color: var(--info); font-size: 11px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }}
-    .workspace-context {{ padding: 12px 16px; margin: 16px 0; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-muted); color: var(--muted); font-size: 13px; }}
-    h2 {{ margin: 0 0 10px; }}
-    h3 {{ margin: 16px 0 8px; font-size: 14px; }}
-    .subtitle {{ color: var(--muted); margin-bottom: 18px; line-height: 1.45; }}
-    .subtitle a {{ color: var(--brand); text-decoration: none; font-weight: 600; }}
-    .subtitle a:hover {{ text-decoration: underline; }}
-    .panel {{ background: #ffffff; border: 1px solid var(--border); border-radius: 7px; padding: 16px; margin-bottom: 16px; }}
-    .summary {{ display: grid; gap: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", monospace; }}
-    .summary-line {{ display: flex; align-items: baseline; gap: 8px; color: var(--text); }}
-    .summary-line .label {{ color: var(--brand); white-space: nowrap; }}
-    .summary-line .dots {{ flex: 1; border-bottom: 1px dotted var(--border); transform: translateY(-3px); }}
-    .summary-line .value {{ color: var(--text); }}
-    .cmdline {{ margin: 0; padding: 12px; background: #f1f5f9; border-radius: 8px; overflow-x: auto; }}
-    .cmdline code {{ color: var(--text); white-space: pre-wrap; word-break: break-word; }}
-    .section-note {{ color: var(--muted); font-family: ui-sans-serif, system-ui, sans-serif; font-size: 13px; line-height: 1.5; }}
-    .audit-metrics {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 14px 0; }}
-    .audit-metrics div {{ border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--bg); }}
-    .audit-metrics strong {{ display: block; color: var(--brand); font-size: 22px; }}
-    .audit-metrics span {{ color: var(--muted); font-family: ui-sans-serif, system-ui, sans-serif; font-size: 12px; }}
-    .table-toolbar {{ display: flex; align-items: end; flex-wrap: wrap; gap: 10px; margin: 14px 0 10px; }}
-    .table-toolbar label {{ display: grid; gap: 5px; color: var(--text); font-size: 12px; font-weight: 700; }}
-    .search-control {{ flex: 1 1 320px; }}
-    .select-control {{ flex: 0 1 210px; }}
-    .table-toolbar input, .table-toolbar select {{ width: 100%; min-height: 38px; border: 1px solid var(--border-strong); border-radius: 7px; padding: 8px 10px; color: var(--text); background: #fff; font: inherit; font-weight: 400; }}
-    .table-toolbar input:focus, .table-toolbar select:focus, .sort-button:focus-visible, .secondary-button:focus-visible {{ outline: 3px solid var(--brand); outline-offset: 1px; border-color: var(--brand); }}
-    .secondary-button {{ min-height: 38px; border: 1px solid var(--border-strong); border-radius: 7px; padding: 8px 14px; color: var(--text); background: var(--bg); font-weight: 700; cursor: pointer; }}
-    .secondary-button:hover {{ background: var(--surface-strong); }}
-    .table-count {{ margin-left: auto; padding: 0 2px 10px; color: var(--muted); font-size: 12px; white-space: nowrap; }}
-    .table-scroll {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }}
-    .audit-status {{ display: inline-block; padding: 2px 8px; border-radius: 999px; background: var(--surface-strong); font-weight: 700; }}
-    .audit-status--completed {{ background: #dcfce7; color: #166534; }}
-    .audit-status--failed, .audit-status--fetch_failed {{ background: #fee2e2; color: #991b1b; }}
-    .muted {{ color: var(--muted); font-size: 11px; }}
-    code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }}
-    table {{ width: 100%; border-collapse: separate; border-spacing: 0; }}
-    .interactive-table {{ table-layout: fixed; }}
-    .interactive-table th, .interactive-table td {{ border: 0; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); padding: 10px; font-size: 13px; line-height: 1.4; text-align: left; vertical-align: top; overflow-wrap: anywhere; }}
-    .interactive-table th:last-child, .interactive-table td:last-child {{ border-right: 0; }}
-    .interactive-table tbody tr:last-child td {{ border-bottom: 0; }}
-    .interactive-table th {{ position: sticky; top: 0; z-index: 2; padding: 0; background: var(--surface-strong); color: var(--text); box-shadow: inset 0 -1px var(--border-strong); }}
-    .interactive-table tbody tr:nth-child(even) {{ background: var(--bg); }}
-    .interactive-table tbody tr:hover {{ background: #ecfeff; }}
-    .findings-table {{ min-width: 1560px; }}
-    .findings-table col:nth-child(1) {{ width: 160px; }}
-    .findings-table col:nth-child(2) {{ width: 185px; }}
-    .findings-table col:nth-child(3) {{ width: 240px; }}
-    .findings-table col:nth-child(4) {{ width: 260px; }}
-    .findings-table col:nth-child(5) {{ width: 105px; }}
-    .findings-table col:nth-child(6) {{ width: 170px; }}
-    .findings-table col:nth-child(7) {{ width: 105px; }}
-    .findings-table col:nth-child(8) {{ width: 70px; }}
-    .findings-table col:nth-child(9) {{ width: 265px; }}
-    .audit-table {{ min-width: 1450px; }}
-    .audit-table col:nth-child(1) {{ width: 245px; }}
-    .audit-table col:nth-child(2) {{ width: 120px; }}
-    .audit-table col:nth-child(3) {{ width: 190px; }}
-    .audit-table col:nth-child(4) {{ width: 100px; }}
-    .audit-table col:nth-child(5) {{ width: 125px; }}
-    .audit-table col:nth-child(6) {{ width: 220px; }}
-    .audit-table col:nth-child(7) {{ width: 200px; }}
-    .audit-table col:nth-child(8) {{ width: 250px; }}
-    .sort-button {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 44px; border: 0; padding: 9px 10px; color: inherit; background: transparent; font: inherit; font-weight: 800; text-align: left; cursor: pointer; }}
-    .sort-button:hover {{ background: var(--border); }}
-    .sort-indicator::before {{ content: \"↕\"; color: var(--muted); font-size: 12px; }}
-    th[aria-sort=\"ascending\"] .sort-indicator::before {{ content: \"↑\"; color: var(--brand); }}
-    th[aria-sort=\"descending\"] .sort-indicator::before {{ content: \"↓\"; color: var(--brand); }}
-    .source-link {{ display: inline-flex; gap: 3px; color: var(--info); font-weight: 700; text-decoration: none; }}
-    .source-link:hover {{ text-decoration: underline; }}
-    .git-identities {{ display: grid; gap: 3px; margin-top: 6px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }}
-    .git-identity strong {{ color: var(--text); }}
-    .access-identity {{ margin-top: 20px; overflow-wrap: anywhere; }}
-    .credential-last-used {{ width: fit-content; max-width: 100%; margin-top: 6px; padding: 4px 8px; border-radius: 5px; background: var(--surface-strong); font-size: 12px; font-variant-numeric: tabular-nums; }}
-    .credential-last-used-source {{ display: block; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }}
-    .access-paths {{ list-style: none; padding: 0; display: grid; gap: 12px; }}
-    .access-path {{ display: grid; grid-template-columns: minmax(0, 1fr) 24px minmax(0, 1.2fr); gap: 12px; padding: 16px; border: 1px solid var(--border); border-radius: 8px; }}
-    .access-path h4 {{ margin: 0 0 10px; }}
-    .access-path > div {{ min-width: 0; }}
-    .access-path > span {{ align-self: center; }}
-    .access-path summary {{ cursor: pointer; min-height: 24px; }}
-    .access-path ul {{ padding-left: 18px; }}
-    .access-path li + li {{ margin-top: 8px; }}
-    @media (max-width: 600px) {{ .access-path {{ grid-template-columns: minmax(0, 1fr); }} .access-path > span {{ transform: rotate(90deg); justify-self: center; }} }}
-    .commands summary {{ color: var(--brand); font-weight: 800; cursor: pointer; }}
-    .commands div {{ margin-top: 9px; }}
-    .commands strong {{ display: block; margin-bottom: 3px; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }}
-    .commands code {{ display: block; padding: 7px; border-radius: 5px; background: #f1f5f9; white-space: pre-wrap; overflow-wrap: anywhere; }}
-    .empty-filter-row td {{ padding: 28px; color: var(--muted); text-align: center; font-style: italic; }}
-    .status {{ display: inline-block; max-width: 100%; padding: 3px 8px; border-radius: 999px; font-weight: 700; }}
-    .status-active, .status-invalid-material {{ background: var(--danger-soft); color: var(--danger); }}
-    .status-assumed, .status-local {{ background: var(--info-soft); color: var(--info); }}
-    .status-inactive {{ background: var(--brand-soft); color: var(--success); }}
-    .status-canary {{ background: var(--purple-soft); color: var(--purple); }}
-    .status-unavailable, .status-unknown {{ background: var(--warning-soft); color: var(--warning); }}
-    @media (max-width: 720px) {{
-      body {{ padding: 12px; }}
-      .panel {{ padding: 12px; }}
-      .table-count {{ width: 100%; margin-left: 0; padding: 0; }}
-    }}
-
-.finding-filter-builder {{ margin: 12px 0; padding: 16px; border: 1px solid var(--border-strong); border-radius: 12px; }}
-.finding-filter-builder summary {{ cursor: pointer; color: var(--brand); font-weight: 600; min-height: 24px; }}
-.finding-filter-builder[open] summary {{ margin-bottom: 12px; }}
-.finding-filter-form, .finding-filter-chips {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }}
-.finding-filter-form label {{ display: grid; gap: 6px; flex: 1 1 160px; min-width: 0; }}
-.finding-filter-form input, .finding-filter-form select, .finding-filter-builder button {{ min-height: 36px; max-width: 100%; padding: 8px 12px; border: 1px solid var(--border-strong); border-radius: 8px; background: #fff; color: var(--text); font: inherit; }}
-.finding-filter-builder button {{ cursor: pointer; overflow-wrap: anywhere; text-align: left; }}
-.finding-filter-builder p, .finding-filter-builder [role=status] {{ font-size: 12px; color: var(--muted); }}
-.finding-filter-chips {{ margin-bottom: 8px; }}
-.finding-filter-builder :focus-visible {{ outline: 2px solid var(--accent, #0e9f6e); outline-offset: 2px; }}
-@media (max-width: 600px) {{ .finding-filter-builder input, .finding-filter-builder select {{ font-size: 16px; }} .finding-filter-builder button, .finding-filter-builder select, .finding-filter-builder input {{ min-height: 44px; }} }}
-
-    @media print {{
-      @page {{ size: landscape; margin: 0.4in; }}
-      body {{ padding: 0; background: #fff; }}
-      .report-shell {{ max-width: none; }}
-      .table-toolbar, .finding-filter-builder {{ display: none; }}
-      .table-scroll {{ display: contents; overflow: visible; border: 0; }}
-      .interactive-table {{ width: 100%; min-width: 0; table-layout: auto; }}
-      .interactive-table thead {{ display: table-header-group; }}
-      .interactive-table tbody {{ display: table-row-group; }}
-      .interactive-table tr {{ break-inside: avoid; page-break-inside: avoid; }}
-      .interactive-table th {{ position: static; }}
-      .interactive-table .sort-indicator {{ display: none; }}
-      .interactive-table .empty-filter-row {{ display: none !important; }}
-      .interactive-table th, .interactive-table td {{ padding: 5px; font-size: 9px; }}
-      .commands {{ display: block; }}
-      .commands summary {{ display: none; }}
-      .commands code {{ font-size: 8px; }}
-    }}
+{report_css}
   </style>
 </head>
 <body>
@@ -982,22 +688,30 @@ fn write_html(writer: &mut dyn std::io::Write, envelope: &ReportEnvelope) -> std
   </section>
   {access_map_html}
  </main>
-  <script>{FINDING_FILTER_SCRIPT}</script>
-  {INTERACTIVE_TABLE_SCRIPT}
+  <script>{finding_filter_script}</script>
+  {interactive_table_script}
 </body>
 </html>"
     )
 }
 
 impl DetailsReporter {
+    pub(super) fn html_format_dyn(
+        &self,
+        writer: &mut dyn std::io::Write,
+        args: &cli::commands::scan::ScanArgs,
+    ) -> Result<()> {
+        let envelope = self.build_report_envelope(args)?;
+        write_html(writer, &envelope)?;
+        Ok(())
+    }
+
     pub fn html_format<W: std::io::Write>(
         &self,
         mut writer: W,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
-        let envelope = self.build_report_envelope(args)?;
-        write_html(&mut writer, &envelope)?;
-        Ok(())
+        self.html_format_dyn(&mut writer, args)
     }
 }
 

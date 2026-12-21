@@ -804,7 +804,13 @@ fn remote_branch_scans_use_narrow_caches_separate_from_full_clones() -> Result<(
     }
     // A subsequent unrestricted scan must get its own complete clone.
     run(&[]);
-    let full = gix::open(cache.join(url.replace(['/', ':'], "_")))?;
+    let full_clones: Vec<_> = fs::read_dir(&cache)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|entry| entry.file_name() != ".branch-clones")
+        .collect();
+    assert_eq!(full_clones.len(), 1, "unrestricted scan should create one full clone cache");
+    let full = gix::open(full_clones[0].path())?;
     assert!(full.references()?.local_branches()?.count() >= 2);
     Ok(())
 }
@@ -992,7 +998,7 @@ fn since_commit_without_branch_scans_all_refs() -> Result<()> {
 #[test]
 fn since_hours_scans_remote_history_with_one_window_for_all_repositories() -> Result<()> {
     let temp = tempdir()?;
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let old = gix::actor::Signature {
         time: gix::date::Time::new(now - 172800, 0),
         ..fixture::signature("tester", "tester@example.com")
@@ -1076,7 +1082,7 @@ fn since_hours_scans_remote_history_with_one_window_for_all_repositories() -> Re
         assert_eq!(git["until_timestamp"], first["until_timestamp"]);
         let end = git["until_timestamp"].as_i64().unwrap();
         assert_eq!(end - git["since_timestamp"].as_i64().unwrap(), 24 * 3600);
-        assert!(end >= now && end <= chrono::Utc::now().timestamp());
+        assert!(end >= now && end <= jiff::Timestamp::now().as_second());
     }
     Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
         .arg("scan")

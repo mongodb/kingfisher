@@ -128,6 +128,53 @@ fn archive_members_use_logical_paths_for_selection() -> Result<()> {
 }
 
 #[test]
+fn git_exclusions_still_apply_without_detailed_commit_metadata() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let rules = rules(root.path())?;
+    let source = root.path().join("repository.git");
+    let repo = gix::init_bare(&source)?;
+    let kept = repo.write_blob(KEPT.as_bytes())?.detach();
+    let skipped = repo.write_blob(SKIPPED.as_bytes())?.detach();
+    let link = repo.write_blob(b"acme_B2c3D4e5F6g7H8i9")?.detach();
+    let mut vendor = repo.empty_tree().edit()?;
+    fixture::insert(&mut vendor, "dependency.env", skipped, 0o100644)?;
+    fixture::insert(&mut vendor, "link", link, 0o120000)?;
+    let mut tree = repo.empty_tree().edit()?;
+    fixture::insert(&mut tree, "vendor", vendor.write()?.detach(), 0o040000)?;
+    fixture::insert(&mut tree, "app.env", kept, 0o100644)?;
+    let tree = tree.write()?.detach();
+    let signature = fixture::signature("Scanner test", "scanner@example.com");
+    fixture::commit(&repo, Some("HEAD"), &signature, &signature, "fixture", &tree, &[])?;
+
+    for flags in [
+        &["--commit-metadata=false", "--exclude-vendor"][..],
+        &["--turbo", "--exclude", "vendor/"][..],
+    ] {
+        let result = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
+            .arg("scan")
+            .arg(&source)
+            .arg("--rules-path")
+            .arg(&rules)
+            .args([
+                "--load-builtins=false",
+                "--no-validate",
+                "--no-update-check",
+                "--format",
+                "json",
+            ])
+            .args(flags)
+            .assert()
+            .code(200);
+        let report: serde_json::Value = serde_json::from_slice(&result.get_output().stdout)?;
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{flags:?} must exclude the dependency");
+        assert_eq!(findings[0]["finding"]["snippet"], KEPT);
+        assert_eq!(findings[0]["finding"]["path"], "app.env");
+    }
+    Ok(())
+}
+
+#[test]
 fn repository_selection_filters_shared_blob_appearances_for_azure_and_other_git_sources()
 -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -149,6 +196,8 @@ fn repository_selection_filters_shared_blob_appearances_for_azure_and_other_git_
         tree.write()?.detach()
     };
     let mut tree = repo.empty_tree().edit()?;
+    // The unselected alias sorts first and must not consume the shared tree.
+    fixture::insert(&mut tree, "backup", configs, 0o040000)?;
     fixture::insert(&mut tree, "configs", configs, 0o040000)?;
     fixture::insert(&mut tree, "outside.env", kept, 0o100644)?;
     let tree = tree.write()?.detach();
@@ -172,5 +221,52 @@ fn repository_selection_filters_shared_blob_appearances_for_azure_and_other_git_
             "internal commit {field} must respect --commit-metadata=false"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn exclude_vendor_keeps_svg_files_and_invalid_exclude_fails_early() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source");
+    fs::create_dir_all(&source)?;
+    fs::write(source.join("diagram.svg"), format!("<svg><script>{KEPT}</script></svg>"))?;
+    let rules = rules(root.path())?;
+
+    let result = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
+        .arg("scan")
+        .arg(&source)
+        .arg("--rules-path")
+        .arg(&rules)
+        .args([
+            "--load-builtins=false",
+            "--no-validate",
+            "--no-update-check",
+            "--exclude-vendor",
+            "--format",
+            "json",
+        ])
+        .assert()
+        .code(200);
+    let report: serde_json::Value = serde_json::from_slice(&result.get_output().stdout)?;
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "--exclude-vendor must still scan text SVG files");
+    assert_eq!(findings[0]["finding"]["snippet"], KEPT);
+
+    // Invalid --exclude glob must fail eagerly during scan setup even in non-pre-commit modes.
+    assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
+        .arg("scan")
+        .arg(&source)
+        .arg("--rules-path")
+        .arg(&rules)
+        .args([
+            "--load-builtins=false",
+            "--no-validate",
+            "--no-update-check",
+            "--exclude",
+            "[unclosed",
+        ])
+        .assert()
+        .failure();
+
     Ok(())
 }

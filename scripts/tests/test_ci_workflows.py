@@ -76,6 +76,21 @@ class CiWorkflowTests(unittest.TestCase):
     def test_release_uses_standard_linux_optimization(self):
         self.assertNotIn("LINUX_RELEASE_OPT_LEVEL", self.release)
 
+    def test_packaging_tools_and_rust_builder_images_are_pinned(self):
+        for label, contents in (("ci.yml", self.ci), ("release.yml", self.release)):
+            with self.subTest(workflow=label):
+                for line in contents.splitlines():
+                    if "cargo install" in line and ("cargo-deb" in line or "cargo-generate-rpm" in line):
+                        self.assertRegex(
+                            line,
+                            r"cargo install --locked --version [0-9]+\.[0-9]+\.[0-9]+ cargo-(?:deb|generate-rpm)\b",
+                        )
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertRegex(makefile, r"rust:1\.99\.0-alpine3\.23@sha256:[0-9a-f]{64}\b")
+        self.assertNotIn("--pull=always", makefile)
+        dockerfile_source = (ROOT / "docker/Dockerfile.source").read_text(encoding="utf-8")
+        self.assertRegex(dockerfile_source, r"FROM rust:1\.99\.0-alpine3\.23@sha256:[0-9a-f]{64} AS builder\b")
+
 
 if __name__ == "__main__":
     unittest.main()

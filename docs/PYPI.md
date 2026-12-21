@@ -18,7 +18,7 @@ requires CPython 3.10+ with the standard GIL build. Wheels target Linux x64/ARM6
 (glibc 2.28+), macOS x64/ARM64 (11+), and native Windows x64/ARM64. PyPy,
 free-threaded Python and musl wheels are not currently part of the release matrix.
 
-The prepared SDK release is **1.7.3**, versioned independently of the CLI and Rust crates.
+The prepared SDK release is **1.7.4**, versioned independently of the CLI and Rust crates.
 
 CLI and low-level Rust validation responses can include
 [allowlisted identity metadata](RULES.md#validation-response-identity-metadata)
@@ -639,21 +639,18 @@ for result in Scanner(redact=True).scan_inputs(sources):
     print(result.input.path, len(result.findings))
 ```
 
-The shared `lopdf`-based Rust extractor recognizes a `%PDF-` header or `.pdf`
+The shared Rust extractor recognizes a `%PDF-` header or `.pdf`
 extension and emits `document.pdf!page-N.txt` inputs. Hex strings, compressed
 page streams, split text operands, and supported font encodings are decoded.
 Original Git/source metadata is retained; offsets refer to each page's UTF-8
 text, not the PDF bytes. No rendering, OCR, PDF action execution, password support,
 embedded-file extraction, annotation extraction, or Form XObject text extraction.
 
-`max_bytes` separately caps input, aggregate extracted text, and aggregate decoded
-page/font work. Shared streams are decoded once but charged on each page that uses
-them; repeated page IDs are skipped. Individual streams are capped at
-`min(max_bytes, 32 MiB)`, with at most 10,000 pages per
-input. Loading divides the byte budget across a conservative count of literal
-stream markers (at most 32 MiB each), bounding aggregate eager decompression.
-Markers inside payloads/comments can tighten this budget and reject valid large
-streams. These caps are not a total process-memory limit. Controls run
+`max_bytes` separately caps input, extracted text, decoded cross-reference and
+object streams, and decoded page and font streams. Each page that uses a shared
+stream counts toward the decoding budget. Repeated page IDs are skipped.
+Individual streams are capped at `min(max_bytes, 32 MiB)`, with at most 10,000
+pages per input. These caps do not bound total process memory. Controls run
 before/after parsing and between pages; an individual parser call cannot be
 preempted. Limits and interruption raise without yielding partial pages, even
 with `strict=False`. Image-only/empty PDFs pass through unchanged. Malformed or
@@ -709,13 +706,11 @@ fall back to raw content or return partial extracted input.
 Output is bounded while extracting; exceeding it raises an error. Shared caps
 also limit SQL output to 256 MiB, bytecode output to 64 MiB and SQLite work to
 100,000 rows per table. Bytecode structural safety limits raise budget errors,
-so deeply nested or oversized advertised collections cannot silently fall back. SQLite opens the staged snapshot read-only, enables defensive
-mode, disables trusted schema expressions, and limits native lengths/columns.
-Its VM progress handler checks deadlines/cancellation; bytecode parsing checks
-controls too. `timeout` applies per input. Native reads and individual operations
-remain cooperative; members are prepared completely before yielding.
-
-SQLite lock waits remain bounded independently of content-size limits.
+so deeply nested or oversized advertised collections cannot silently fall back.
+The read-only SQLite parser reads pages from the staged snapshot without executing
+SQL or acquiring SQLite locks. Both parsers check deadlines and cancellation
+during extraction. `timeout` applies per input. Native reads and individual operations
+remain cooperative. Members are prepared completely before yielding.
 
 Bytecode and small ZIP extraction operate in memory. SQLite uses temporary
 storage under `temp_dir` (the system temporary directory by default). Choose a
@@ -978,7 +973,7 @@ for result in results:
 Family matching checks both full IDs and IDs with the `betterleaks.`, `custom.`,
 `kingfisher.` or `veles.secrets/` namespace removed. It is based on ID structure,
 not semantic provider classification or arbitrary substrings: a compact Veles ID
-such as `slackappconfigaccesstoken` requires that selector or its full ID, rather
+such as `slackappconfigrefreshtoken` requires that selector or its full ID, rather
 than `slack`. Unqualified IDs can also select descendants, so use a full exact ID
 to guarantee one rule. Only loaded rules participate, including the configured
 confidence level. `Rules.resolve()` returns sorted IDs and performs no scanning
@@ -1570,7 +1565,7 @@ in sync. The read-only preflight runs **before** wheel/source jobs:
 For a read-only local/orchestrator check (Python 3.11+), run:
 
 ```bash
-python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.3
+python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.4
 ```
 
 Omit `--expected-version` to infer the prepared manifest version. The command
@@ -1585,7 +1580,7 @@ that `HEAD` is the current upstream `main` commit, and use the exact version/SHA
 gh workflow run release.yml --repo mongodb/kingfisher --ref main \
   -f publish=true \
   -f expected_sha="$(git rev-parse HEAD)" \
-  -f expected_version=1.7.3
+  -f expected_version=1.7.4
 ```
 
 `publish` defaults to `false`. Publication requires both safety inputs: the full

@@ -1,60 +1,40 @@
-use anyhow::{Context, Result, anyhow};
-use reqwest::{Client, header};
-use serde::Deserialize;
+use anyhow::Result;
+use reqwest::Client;
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const AIRTABLE_API: &str = "https://api.airtable.com";
 
-#[derive(Deserialize)]
 struct AirtableWhoami {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     email: Option<String>,
-    #[serde(default)]
     scopes: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct AirtableBasesResponse {
-    #[serde(default)]
-    bases: Vec<AirtableBase>,
-}
-
-#[derive(Deserialize)]
 struct AirtableBase {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(rename = "permissionLevel", default)]
     permission_level: Option<String>,
 }
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read Airtable token from {}", path.display()))?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!("Airtable access-map requires a validated token from scan results"));
-    };
+    let token = super::read_credential_file(
+        args,
+        "Airtable token",
+        "Airtable access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Airtable HTTP client")?;
+    let client = super::build_http_client("Airtable", None)?;
 
     let whoami = fetch_whoami(&client, token).await?;
 
@@ -121,12 +101,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         });
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&whoami.scopes, &bases);
 
@@ -171,41 +146,43 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
 }
 
 async fn fetch_whoami(client: &Client, token: &str) -> Result<AirtableWhoami> {
-    let resp = client
-        .get(format!("{AIRTABLE_API}/v0/meta/whoami"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Airtable access-map: failed to fetch whoami")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Airtable access-map: whoami lookup failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("Airtable access-map: invalid whoami JSON")
+    let v = super::bearer_get_json(
+        client,
+        &format!("{AIRTABLE_API}/v0/meta/whoami"),
+        token,
+        "Airtable access-map: failed to fetch whoami",
+        "Airtable access-map: whoami lookup failed with",
+        "Airtable access-map: invalid whoami JSON",
+    )
+    .await?;
+    Ok(AirtableWhoami {
+        id: super::json_string(&v, "id"),
+        email: super::json_string(&v, "email"),
+        scopes: super::json_string_vec(&v, "scopes"),
+    })
 }
 
 async fn list_bases(client: &Client, token: &str) -> Result<Vec<AirtableBase>> {
-    let resp = client
-        .get(format!("{AIRTABLE_API}/v0/meta/bases"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Airtable access-map: failed to list bases")?;
-
-    if !resp.status().is_success() {
-        warn!("Airtable access-map: base enumeration failed with HTTP {}", resp.status());
+    let Some(v) = super::bearer_get_optional_json(
+        client,
+        &format!("{AIRTABLE_API}/v0/meta/bases"),
+        token,
+        "Airtable access-map: failed to list bases",
+        "Airtable access-map: base enumeration failed with",
+        "Airtable access-map: invalid bases JSON",
+    )
+    .await?
+    else {
         return Ok(Vec::new());
-    }
-
-    let body: AirtableBasesResponse =
-        resp.json().await.context("Airtable access-map: invalid bases JSON")?;
-    Ok(body.bases)
+    };
+    Ok(super::json_array(&v, "bases")
+        .iter()
+        .map(|b| AirtableBase {
+            id: super::json_string(b, "id"),
+            name: super::json_string(b, "name"),
+            permission_level: super::json_string(b, "permissionLevel"),
+        })
+        .collect())
 }
 
 enum ScopeRisk {
@@ -246,14 +223,4 @@ fn derive_severity(scopes: &[String], bases: &[AirtableBase]) -> Severity {
     }
 
     Severity::Low
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }

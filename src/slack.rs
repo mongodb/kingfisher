@@ -83,6 +83,7 @@ fn slack_token() -> Result<String> {
 fn slack_client(ignore_certs: bool) -> Result<Client> {
     Client::builder()
         .danger_accept_invalid_certs(ignore_certs)
+        .redirect(reqwest::redirect::Policy::none())
         .resource_connect_timeout(Duration::from_secs(30))
         .resource_timeout(Duration::from_secs(30))
         .build()
@@ -129,7 +130,7 @@ fn slack_download_client(api_url: &Url, ignore_certs: bool) -> Result<Client> {
                 return attempt.stop();
             }
             let target = attempt.url();
-            if target.scheme() == "https" || is_same_origin(&expected_api, target) {
+            if is_allowed_slack_download_url(&expected_api, target) {
                 attempt.follow()
             } else {
                 attempt.stop()
@@ -184,8 +185,12 @@ pub async fn search_messages(
             .await
             .context("Failed to send Slack request")?;
 
-        let body: SlackSearchResponse =
-            resp.json().await.context("Failed to parse Slack response")?;
+        let body: SlackSearchResponse = serde_json::from_slice(
+            &crate::util::read_response_bytes(resp)
+                .await
+                .context("Failed to parse Slack response")?,
+        )
+        .context("Failed to parse Slack response")?;
 
         if !body.ok {
             return Err(slack_api_error(body.error));
@@ -239,8 +244,12 @@ pub async fn search_files(
             .await
             .context("Failed to send Slack file search request")?;
 
-        let body: SlackFileSearchResponse =
-            resp.json().await.context("Failed to parse Slack file search response")?;
+        let body: SlackFileSearchResponse = serde_json::from_slice(
+            &crate::util::read_response_bytes(resp)
+                .await
+                .context("Failed to parse Slack file search response")?,
+        )
+        .context("Failed to parse Slack file search response")?;
 
         if !body.ok {
             return Err(slack_api_error(body.error));
@@ -349,6 +358,15 @@ pub async fn download_files_to_dir(
                     file.id
                 )
             })?;
+
+        if !response.status().is_success() {
+            warn!(
+                "Skipping Slack file {} because download returned non-success status {}",
+                file.id,
+                response.status()
+            );
+            continue;
+        }
 
         if let Some(limit) = max_file_size
             && let Some(content_length) = response.content_length()
@@ -647,6 +665,54 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/search.files"))
             .respond_with(ResponseTemplate::new(200).set_body_json(file_response))
+            .mount(&api_server)
+            .await;
+
+        let output = TempDir::new().expect("create temp dir");
+        let output_dir = output.path().to_path_buf();
+        let paths = with_slack_token(download_files_to_dir(
+            Url::parse(&format!("{}/", api_server.uri())).unwrap(),
+            "secret",
+            1,
+            false,
+            &output_dir,
+            None,
+        ))
+        .await
+        .unwrap();
+
+        assert!(paths.is_empty());
+        assert!(untrusted.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn download_files_to_dir_refuses_redirect_to_untrusted_host() {
+        let api_server = MockServer::start().await;
+        let untrusted = MockServer::start().await;
+        let file_response = serde_json::json!({
+            "ok": true,
+            "files": {
+                "matches": [{
+                    "id": "F790",
+                    "name": "secret.txt",
+                    "title": "secret.txt",
+                    "permalink": "https://example.slack.com/files/F790/secret.txt",
+                    "url_private_download": format!("{}/files-pri/F790/download", api_server.uri())
+                }],
+                "pagination": {"page": 1, "page_count": 1}
+            }
+        });
+        Mock::given(method("GET"))
+            .and(path("/search.files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(file_response))
+            .mount(&api_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/files-pri/F790/download"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/steal", untrusted.uri())),
+            )
             .mount(&api_server)
             .await;
 

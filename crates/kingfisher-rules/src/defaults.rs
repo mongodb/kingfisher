@@ -20,9 +20,69 @@ static BUILTIN_RULE_FILES: OnceLock<CachedBuiltinRuleFiles> = OnceLock::new();
 
 /// Return the generated snapshot entries containing the embedded built-in rules.
 ///
-/// The returned paths are relative to the bundled rules directory.
+/// The returned paths are relative to the bundled rules directory. Any hoisted
+/// `betterleaks_global_filter` / `betterleaks_filter_suffixes` metadata in the compact
+/// bundle is expanded back onto each rule so standalone parsers see complete rule filters.
 pub fn get_builtin_rule_files() -> Result<Vec<(PathBuf, Vec<u8>)>> {
-    Ok(builtin_rule_files()?.to_vec())
+    builtin_rule_files()?
+        .iter()
+        .map(|(path, bytes)| Ok((path.clone(), expand_hoisted_rule_file_json(bytes)?)))
+        .collect()
+}
+
+fn expand_hoisted_rule_file_json(bytes: &[u8]) -> Result<Vec<u8>> {
+    const HOIST_KEY: &[u8] = b"betterleaks_global_filter";
+    if !bytes.windows(HOIST_KEY.len()).any(|w| w == HOIST_KEY) {
+        return Ok(bytes.to_vec());
+    }
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(bytes).context("failed to parse embedded rule file JSON")?;
+    if let Some(root) = doc.as_object_mut()
+        && let Some(global_filter) = root.remove("betterleaks_global_filter")
+    {
+        let skip_ids: std::collections::BTreeSet<String> = root
+            .remove("betterleaks_skip_global_filter")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let mut suffixes: serde_json::Map<String, serde_json::Value> = root
+            .remove("betterleaks_filter_suffixes")
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if let Some(rules) = root.get_mut("rules").and_then(serde_json::Value::as_array_mut) {
+            for rule in rules {
+                let Some(rule_obj) = rule.as_object_mut() else {
+                    continue;
+                };
+                let Some(id) =
+                    rule_obj.get("id").and_then(serde_json::Value::as_str).map(str::to_owned)
+                else {
+                    continue;
+                };
+                if skip_ids.contains(&id) {
+                    continue;
+                }
+                let mut combined = match rule_obj.remove("betterleaks_filter") {
+                    Some(rule_filter) => serde_json::json!({
+                        "kind": "binary",
+                        "operator": "||",
+                        "left": global_filter.clone(),
+                        "right": rule_filter,
+                    }),
+                    None => global_filter.clone(),
+                };
+                if let Some(suffix) = suffixes.remove(&id) {
+                    combined = serde_json::json!({
+                        "kind": "binary",
+                        "operator": "||",
+                        "left": combined,
+                        "right": suffix,
+                    });
+                }
+                rule_obj.insert("betterleaks_filter".into(), combined);
+            }
+        }
+    }
+    serde_json::to_vec(&doc).context("failed to serialize expanded rule file JSON")
 }
 
 fn builtin_rule_files() -> Result<&'static [(PathBuf, Vec<u8>)]> {
@@ -527,8 +587,8 @@ mod test {
     #[test]
     fn builtin_catalog_tracks_betterleaks_release() {
         let rules = get_builtin_rules(Some(Confidence::Low)).unwrap();
-        assert_eq!(rules.num_rules(), 609);
-        assert_eq!(get_builtin_rules(None).unwrap().num_rules(), 607);
+        assert_eq!(rules.num_rules(), 603);
+        assert_eq!(get_builtin_rules(None).unwrap().num_rules(), 601);
         let provenance: serde_json::Value = serde_json::from_str(BUILTIN_RULE_PROVENANCE).unwrap();
         assert_eq!(
             provenance["betterleaks"]["revision"],
@@ -536,7 +596,7 @@ mod test {
         );
         assert_eq!(
             rules.rules.values().filter(|rule| rule.id.starts_with("veles.")).count(),
-            22,
+            16,
             "retain all selected Veles detectors and their four hidden component rules"
         );
         assert_eq!(
@@ -545,7 +605,7 @@ mod test {
                 .values()
                 .filter(|rule| rule.id.starts_with("veles.") && rule.visible)
                 .count(),
-            18,
+            12,
             "retain all selected Veles detectors"
         );
         assert_eq!(
@@ -867,26 +927,338 @@ mod test {
         }
 
         let heroku = &rules.rules["betterleaks.heroku-api-key-v2"];
-        let veles_heroku = &rules.rules["veles.secrets/herokuplatformkey"];
         let body: String = "Ab3DeF9gHk2mNp6Qr8St0Vw1".chars().cycle().take(57).collect();
-        for (last, covered) in [("A", true), ("_", true), ("-", false)] {
+        for last in ["A", "_", "-"] {
             let token = format!("HRKU-AA{body}{last}");
             for suffix in ["", "\n", " ", "\"", ";"] {
                 let input = format!("{token}{suffix}");
                 let captures = heroku.as_regex().unwrap().captures(input.as_bytes()).unwrap();
                 assert_eq!(captures.get(1).unwrap().as_bytes(), token.as_bytes());
-                assert_eq!(veles_heroku.as_regex().unwrap().is_match(input.as_bytes()), covered);
-                assert_eq!(
-                    filter_discards(heroku, "fixture.txt", &token, &input, &[]),
-                    covered,
-                    "Heroku suffix: {last:?}/{suffix:?}"
+                assert!(
+                    !filter_discards(heroku, "fixture.txt", &token, &input, &[]),
+                    "Heroku suffix {last:?}/{suffix:?} must not be suppressed after Veles retirement"
                 );
             }
         }
         for id in ["betterleaks.heroku-api-key-v2", "betterleaks.slack-app-token"] {
-            assert!(rules.rules[id].betterleaks_filter.is_some(), "{id}");
             assert!(rules.rules[id].revocation.is_some(), "{id}");
+            let Some(Validation::Betterleaks(validation)) = &rules.rules[id].validation else {
+                panic!("{id} should use Betterleaks validation");
+            };
+            assert!(validation.analyze.is_some(), "{id} should include a Betterleaks analyzer");
         }
+    }
+
+    #[test]
+    fn false_positive_filter_overrides_discard_placeholders_and_preserve_real_credentials() {
+        let rules = get_builtin_rules(Some(Confidence::Low)).unwrap();
+
+        let curl_user = &rules.rules["betterleaks.curl-auth-user"];
+        for placeholder in [
+            r#""username:apiKey""#,
+            r#""user:<your_access_token>""#,
+            "client_id:client_secret",
+            r#""{PUBLIC-KEY}:{PRIVATE-KEY}""#,
+            r#""{self._args.publickey}:{self._args.privatekey}""#,
+            r#""\${PUBLIC_KEY}:$\{PRIVATE_KEY}""#,
+            r#"' + globalSettings.GROUP_ID + ':' + globalSettings.AGENT_API_KEY + '"#,
+        ] {
+            let line = format!("curl -u {placeholder} https://api.invalid");
+            assert!(
+                filter_discards(curl_user, "fixture.sh", placeholder, &line, &[]),
+                "curl-auth-user should discard {placeholder}"
+            );
+        }
+        for real in [r#""qooxxeln:3cd75575-6735-411c-bcf2-9c8179772f06""#, "solr:SolrRocks"] {
+            let line = format!("curl -u {real} https://api.invalid");
+            assert!(
+                !filter_discards(curl_user, "fixture.sh", real, &line, &[]),
+                "curl-auth-user should keep {real}"
+            );
+        }
+
+        let curl_header = &rules.rules["betterleaks.curl-auth-header"];
+        for placeholder in [
+            "YOUR_JWT",
+            "ACCESS_TOKEN",
+            "OAUTH-TOKEN",
+            "FEDERATED_TOKEN",
+            "secret123",
+            "mdb_authn_sk_loadTestMockValue",
+        ] {
+            let line =
+                format!(r#"curl -H "Authorization: Bearer {placeholder}" https://api.invalid"#);
+            assert!(
+                filter_discards(curl_header, "fixture.sh", placeholder, &line, &[]),
+                "curl-auth-header should discard {placeholder}"
+            );
+        }
+        for real in [
+            "tok_9f8e7d6c5b4a3210",
+            "NHb_VhZhPOnBTSNfBSzmCmt28lLDWb2xtwr_c3DL148",
+            "5b7b64bb5ce74a8d8f58d0225f98e9684ec35e6cad3140b19ce3bec15971fbab",
+        ] {
+            let line = format!(r#"curl -H "Authorization: Bearer {real}" https://api.invalid"#);
+            assert!(
+                !filter_discards(curl_header, "fixture.sh", real, &line, &[]),
+                "curl-auth-header should keep {real}"
+            );
+        }
+
+        let uri = &rules.rules["betterleaks.generic-credential-uri"];
+        for password in [
+            "password",
+            "SECRET_TOKEN",
+            "YOUR-PERSONAL-ACCESS-TOKEN",
+            "MONGO_EXPERIMENTATION_PHOLIOTA_DB_PASSWORD",
+            "destPassword",
+            "srcPass",
+            "authorizedPwd",
+            "cluster0Password",
+            "&lt;PASSWORD&gt;",
+            r"\<db_password\>",
+            "<64-char-hex>-<hex-ciphertext>",
+            ".*",
+            "token)}",
+        ] {
+            let url = format!("https://svc:{password}@service.internal/api");
+            assert!(
+                filter_discards(uri, "fixture.env", password, &url, &[("uri", &url)]),
+                "generic-credential-uri should discard {password}"
+            );
+        }
+        for password in [
+            "hunter2",
+            "hunter2x",
+            "fixture%3A%40password",
+            "Ab3DeF9gHk2mNp6Qr8St0Vw1",
+            "Ab3$x9K2)",
+        ] {
+            let url = format!("https://svc:{password}@service.internal/api");
+            assert!(
+                !filter_discards(uri, "fixture.env", password, &url, &[("uri", &url)]),
+                "generic-credential-uri should keep {password}"
+            );
+        }
+
+        let mongo = &rules.rules["betterleaks.mongodb-connection-string"];
+        for placeholder in [
+            "mongodb+srv://user:{password}@cluster0.invalid/db",
+            "mongodb+srv://&lt;USERNAME&gt;:&lt;PASSWORD&gt;@cluster0.invalid/db",
+            "mongodb+srv://*****:*****@cluster0.invalid/?tls=true",
+            "mongodb+srv://readonly-user:...@cluster0.invalid/",
+            "mongodb+srv://SVC_USER:MONGO_METERING_SERVICE_PASSWORD@cluster0.invalid/db",
+            "mongodb+srv://docker:fakepassword@cluster0.invalid/db",
+            "mongodb+srv://gha:wrong_password@cluster0.invalid/db",
+            "mongodb+srv://test:newPassword123@cluster0.invalid/db",
+            r#"mongodb://host:27017"},{"user@cluster0.invalid/db"#,
+        ] {
+            assert!(
+                filter_discards(mongo, "fixture.yml", placeholder, placeholder, &[]),
+                "mongodb-connection-string should discard {placeholder}"
+            );
+        }
+        for real in [
+            "mongodb://svc_reader:q9V7nB2K4xL8@mongo.internal:27017/app",
+            "mongodb+srv://charts:922FPBCCGsEdtoPP@cluster0.invalid/test",
+            "mongodb://%24am:f%3Azzb%40z%2Fz%3D@127.0.0.1/admin",
+        ] {
+            assert!(
+                !filter_discards(mongo, "fixture.yml", real, real, &[]),
+                "mongodb-connection-string should keep {real}"
+            );
+        }
+
+        let apollo = &rules.rules["betterleaks.apollo-api-key.1"];
+        assert!(filter_discards(
+            apollo,
+            "clk.c",
+            "aclk_atb_apollo3_cssys",
+            "apollo_key = aclk_atb_apollo3_cssys",
+            &[]
+        ));
+        assert!(!filter_discards(
+            apollo,
+            "config.env",
+            "Ab3DeF9gHk2mNp6Qr8St0V",
+            "apollo_api_key=Ab3DeF9gHk2mNp6Qr8St0V",
+            &[]
+        ));
+
+        let slack = &rules.rules["betterleaks.slack-webhook-url"];
+        for fake in [
+            "https://hooks.slack.com/services/T11111111/B11111111/YYYYYYYYYYYYYYYYYYYYYYYY",
+            "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+            "https://hooks.slack.com/services/TXXXXXXXX/BYYYYYYYY/ZZZZZZZZZZZZZZZZZZZZZZZZ",
+        ] {
+            assert!(
+                filter_discards(slack, "fixture.yml", fake, fake, &[]),
+                "slack-webhook-url should discard {fake}"
+            );
+        }
+        let real_slack =
+            "https://hooks.slack.com/services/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";
+        assert!(!filter_discards(slack, "fixture.yml", real_slack, real_slack, &[]));
+
+        let dd_api = &rules.rules["betterleaks.datadog-api-key"];
+        assert!(filter_discards(
+            dd_api,
+            "fixture.env",
+            "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6",
+            "datadog_api_key=a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6",
+            &[]
+        ));
+        assert!(!filter_discards(
+            dd_api,
+            "fixture.env",
+            "26420551af2fa208751bb3a8d64840f1",
+            "datadog_api_key=26420551af2fa208751bb3a8d64840f1",
+            &[]
+        ));
+
+        let dd_app = &rules.rules["betterleaks.datadog-application-key"];
+        assert!(filter_discards(
+            dd_app,
+            "fixture.java",
+            "datadogShardingMetricsIntegrationEnabled",
+            "datadog_app_key = datadogShardingMetricsIntegrationEnabled",
+            &[]
+        ));
+        assert!(!filter_discards(
+            dd_app,
+            "fixture.env",
+            "26420551af2fa208751bb3a8d64840f1a9c4e7b2",
+            "datadog_app_key=26420551af2fa208751bb3a8d64840f1a9c4e7b2",
+            &[]
+        ));
+
+        let jwt = &rules.rules["betterleaks.jwt"];
+        let jwt_io_sample = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let jwt_alg_none = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1c2VyXzQ5MjEiLCJpYXQiOjE3MDAwMDAwMDB9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let jwt_short_sig = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzQ5MjEiLCJpYXQiOjE3MDAwMDAwMDB9.signature";
+        let jwt_real = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzQ5MjEiLCJpYXQiOjE3MDAwMDAwMDB9.7xK2mN9pQ4rS6tU8vW0xY1zA3bC5dE7fG9hI2jK4lM6";
+        for bad_jwt in [jwt_io_sample, jwt_alg_none, jwt_short_sig] {
+            assert!(
+                filter_discards(jwt, "fixture.ts", bad_jwt, bad_jwt, &[]),
+                "jwt filter should discard {bad_jwt}"
+            );
+        }
+        assert!(
+            !filter_discards(jwt, "fixture.ts", jwt_real, jwt_real, &[]),
+            "jwt filter should preserve valid signed JWT"
+        );
+
+        let aws = &rules.rules["betterleaks.aws-access-token"];
+        for fake in ["AKIASOMEAWSACCESSKEY", "AKIAFAKEAWSACCESSKEY", "AKIA123456789EXAMPLE"] {
+            assert!(
+                filter_discards(
+                    aws,
+                    "fixture.env",
+                    fake,
+                    &format!("AWS_ACCESS_KEY_ID={fake}"),
+                    &[]
+                ),
+                "aws-access-token should discard {fake}"
+            );
+        }
+        let real_aws = "AKIA7Q2M9X4K8R3P5W6N";
+        assert!(!filter_discards(
+            aws,
+            "fixture.env",
+            real_aws,
+            &format!("AWS_ACCESS_KEY_ID={real_aws}"),
+            &[]
+        ));
+
+        let vercel = &rules.rules["betterleaks.vercel-api-token"];
+        assert!(filter_discards(
+            vercel,
+            "fixture.ts",
+            "Ab3DeF9gHk2mNp6Qr8St0Vw1",
+            "vercelUserId = 'Ab3DeF9gHk2mNp6Qr8St0Vw1'",
+            &[]
+        ));
+        assert!(!filter_discards(
+            vercel,
+            "fixture.env",
+            "Ab3DeF9gHk2mNp6Qr8St0Vw1",
+            "VERCEL_TOKEN=Ab3DeF9gHk2mNp6Qr8St0Vw1",
+            &[]
+        ));
+
+        let ibm = &rules.rules["betterleaks.ibm-cloud-user-api-key"];
+        let ibm_token = "aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY-z_C9dEf1234";
+        let ibm_fp_line = format!("MSi2OBXi,{ibm_token}");
+        let ibm_fp_match = ibm
+            .as_regex()
+            .unwrap()
+            .find(ibm_fp_line.as_bytes())
+            .expect("ibm rule should match substring bx candidate");
+        assert!(
+            evaluate_filter(
+                ibm.betterleaks_filter.as_ref().unwrap(),
+                &BetterleaksFilterContext {
+                    attributes: None,
+                    path: "fixture.txt",
+                    secret: ibm_token,
+                    full_match: std::str::from_utf8(ibm_fp_match.as_bytes()).unwrap(),
+                    line: &ibm_fp_line,
+                    fragment_raw: &ibm_fp_line,
+                    match_start_idx: ibm_fp_match.start(),
+                    match_end_idx: ibm_fp_match.end(),
+                    match_line_start_idx: ibm_fp_match.start(),
+                    match_line_end_idx: ibm_fp_match.end(),
+                    rule_id: &ibm.id,
+                    description: &ibm.name,
+                    captures: Default::default(),
+                },
+            )
+            .unwrap()
+            .discard
+        );
+        assert!(!filter_discards(
+            ibm,
+            "fixture.env",
+            ibm_token,
+            &format!("bx_api_key={ibm_token}"),
+            &[]
+        ));
+
+        let gitlab_pat = &rules.rules["betterleaks.gitlab-pat"];
+        assert!(filter_discards(
+            gitlab_pat,
+            "fixture.rb",
+            "glpat-JUST20LETTERS1234567",
+            "token = 'glpat-JUST20LETTERS1234567'",
+            &[]
+        ));
+        assert!(!filter_discards(
+            gitlab_pat,
+            "fixture.env",
+            "glpat-9xK2mN7pQ4rS6tU8vW0y",
+            "GITLAB_TOKEN=glpat-9xK2mN7pQ4rS6tU8vW0y",
+            &[]
+        ));
+
+        let mut selected = Rules::new();
+        for rule in [
+            curl_user,
+            curl_header,
+            uri,
+            mongo,
+            apollo,
+            slack,
+            dd_api,
+            dd_app,
+            jwt,
+            aws,
+            vercel,
+            ibm,
+            gitlab_pat,
+        ] {
+            selected.rules.insert(rule.id.clone(), rule.clone());
+        }
+        crate::RulesDatabase::from_rule_collection(selected).unwrap();
     }
 
     #[test]
@@ -954,6 +1326,25 @@ mod test {
             serde_json::to_value(&exported.betterleaks_prefilter).unwrap(),
             serde_json::to_value(&embedded.betterleaks_prefilter).unwrap()
         );
+        // Embedded entries remain valid YAML 1.2 for callers that parse `get_builtin_rule_files()`
+        // directly with a YAML parser, with hoisted global filters expanded onto each rule.
+        for (name, bytes) in get_builtin_rule_files().unwrap() {
+            let doc = yaml_serde::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|e| {
+                panic!("embedded {} must stay valid YAML 1.2: {e}", name.display())
+            });
+            assert!(
+                doc.get("betterleaks_global_filter").is_none(),
+                "public get_builtin_rule_files() must expand hoisted filters in {}",
+                name.display()
+            );
+            if name.ends_with("betterleaks.yml") {
+                let rules = doc["rules"].as_array().unwrap();
+                assert!(
+                    rules.iter().any(|r| r.get("betterleaks_filter").is_some()),
+                    "betterleaks.yml returned by get_builtin_rule_files() must include expanded filters"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1229,16 +1620,10 @@ mod test {
         for id in [
             "veles.secrets/bitbucketcredentials",
             "veles.secrets/circleciproject",
-            "veles.secrets/cloudflareapitoken",
             "veles.secrets/codecatalystcredentials",
             "veles.secrets/codecommitcredentials",
-            "veles.secrets/digitaloceanapikey",
-            "veles.secrets/herokuplatformkey",
-            "veles.secrets/npmjsaccesstoken",
             "veles.secrets/postmancollectiontoken",
-            "veles.secrets/slackappconfigaccesstoken",
             "veles.secrets/slackappconfigrefreshtoken",
-            "veles.secrets/slackappleveltoken",
         ] {
             let rule = &rules.rules[id];
             assert!(rule.visible, "{id} should be the visible detector for its format");
@@ -1246,10 +1631,16 @@ mod test {
         }
 
         for (id, replacement) in [
+            ("veles.secrets/cloudflareapitoken", "betterleaks.cloudflare-api-key.1"),
+            ("veles.secrets/digitaloceanapikey", "betterleaks.digitalocean-pat"),
             ("veles.secrets/grokxaiapikey", "betterleaks.xai-api-key"),
+            ("veles.secrets/herokuplatformkey", "betterleaks.heroku-api-key-v2"),
+            ("veles.secrets/npmjsaccesstoken", "betterleaks.npm-access-token"),
             ("veles.secrets/openrouter", "betterleaks.openrouter-api-key"),
             ("veles.secrets/postmanapikey", "betterleaks.postman-api-token"),
             ("veles.secrets/sendgrid", "betterleaks.sendgrid-api-token"),
+            ("veles.secrets/slackappconfigaccesstoken", "betterleaks.slack-config-access-token"),
+            ("veles.secrets/slackappleveltoken", "betterleaks.slack-app-token"),
         ] {
             assert!(
                 !rules.rules.contains_key(id),
@@ -1262,21 +1653,55 @@ mod test {
             );
         }
 
-        for (id, sample) in [
+        for (id, sample, line) in [
+            (
+                "betterleaks.cloudflare-api-key.1",
+                "aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY-z_C9dEf",
+                "CLOUDFLARE_API_TOKEN=aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY-z_C9dEf",
+            ),
+            (
+                "betterleaks.digitalocean-pat",
+                "dop_v1_a9f3c7e1b5d28460f2a8c4e6b1d93750a3e5c7b9d1f30527496b8d0f2a4c6e81",
+                "dop_v1_a9f3c7e1b5d28460f2a8c4e6b1d93750a3e5c7b9d1f30527496b8d0f2a4c6e81",
+            ),
+            (
+                "betterleaks.heroku-api-key-v2",
+                "HRKU-AAAb3DeF9gHk2mNp6Qr8St0Vw1Ab3DeF9gHk2mNp6Qr8St0Vw1Ab3DeF9gHk",
+                "HRKU-AAAb3DeF9gHk2mNp6Qr8St0Vw1Ab3DeF9gHk2mNp6Qr8St0Vw1Ab3DeF9gHk",
+            ),
+            (
+                "betterleaks.npm-access-token",
+                "npm_aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY9zC2",
+                "npm_aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY9zC2",
+            ),
             (
                 "betterleaks.openrouter-api-key",
+                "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",
                 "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",
             ),
             (
                 "betterleaks.postman-api-token",
                 "PMAK-67a9f3c7e1b5d28460f2a8c4-e6b1d93750a3e5c7b9d1f30527496b8d0f",
+                "PMAK-67a9f3c7e1b5d28460f2a8c4-e6b1d93750a3e5c7b9d1f30527496b8d0f",
             ),
             (
                 "betterleaks.sendgrid-api-token",
                 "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",
+                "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",
+            ),
+            (
+                "betterleaks.slack-app-token",
+                "xapp-1-A01C259PH2A-1440755929120-7d5241948a2cc1b464add85df8a8e75f9040ae2869f6599926ed0b9dcafdb32b",
+                "xapp-1-A01C259PH2A-1440755929120-7d5241948a2cc1b464add85df8a8e75f9040ae2869f6599926ed0b9dcafdb32b",
+            ),
+            (
+                "betterleaks.slack-config-access-token",
+                "xoxe.xoxp-1-Mi0yLTEyMzQ1Njc4OTAtMTIzNDU2Nzg5MC0xMjM0NTY3ODkwLWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ubw",
+                "xoxe.xoxp-1-Mi0yLTEyMzQ1Njc4OTAtMTIzNDU2Nzg5MC0xMjM0NTY3ODkwLWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ubw",
             ),
             (
                 "betterleaks.xai-api-key",
+                "xai-Ab3DeF9gHk2mNp6Qr8St0Vw1XyZ4aB7cD0eF3gH6iJ9kL2mN5oP8qR1sT4uV7wX0yZ3aB6cD9eF2gH5i",
                 "xai-Ab3DeF9gHk2mNp6Qr8St0Vw1XyZ4aB7cD0eF3gH6iJ9kL2mN5oP8qR1sT4uV7wX0yZ3aB6cD9eF2gH5i",
             ),
         ] {
@@ -1286,45 +1711,76 @@ mod test {
                 matches!(rule.validation, Some(Validation::Betterleaks(_))),
                 "{id} should use Betterleaks validation"
             );
-            assert!(rule.as_regex().unwrap().is_match(sample.as_bytes()), "{id} should match");
+            assert!(rule.as_regex().unwrap().is_match(line.as_bytes()), "{id} should match");
             if rule.betterleaks_filter.is_some() {
                 assert!(
-                    !filter_discards(rule, "fixture.txt", sample, sample, &[]),
+                    !filter_discards(rule, "fixture.txt", sample, line, &[]),
                     "{id} should not discard its own tokens after Veles retirement"
                 );
             }
         }
 
-        let Some(Validation::Betterleaks(sendgrid_validation)) =
-            &rules.rules["betterleaks.sendgrid-api-token"].validation
-        else {
-            panic!("betterleaks.sendgrid-api-token should use Betterleaks validation");
-        };
-        assert_eq!(
-            sendgrid_validation.capabilities.access_map.as_ref().map(|map| &map.handler),
-            Some(&BetterleaksAccessMapHandler::Sendgrid)
-        );
+        for (id, expected_handler) in [
+            ("betterleaks.sendgrid-api-token", BetterleaksAccessMapHandler::Sendgrid),
+            ("betterleaks.digitalocean-pat", BetterleaksAccessMapHandler::Digitalocean),
+            ("betterleaks.digitalocean-access-token", BetterleaksAccessMapHandler::Digitalocean),
+            ("betterleaks.hashicorp-tf-api-token", BetterleaksAccessMapHandler::Terraform),
+        ] {
+            let Some(Validation::Betterleaks(validation)) = &rules.rules[id].validation else {
+                panic!("{id} should use Betterleaks validation");
+            };
+            assert_eq!(
+                validation.capabilities.access_map.as_ref().map(|map| &map.handler),
+                Some(&expected_handler),
+                "{id} should expose {expected_handler:?} access map"
+            );
+        }
 
         for id in [
-            "veles.secrets/cloudflareapitoken",
-            "veles.secrets/digitaloceanapikey",
-            "veles.secrets/herokuplatformkey",
-            "veles.secrets/npmjsaccesstoken",
-            "veles.secrets/slackappleveltoken",
+            "betterleaks.aiven-auth-token",
+            "betterleaks.cloudflare-api-key.1",
+            "betterleaks.cloudflare-api-key.2",
+            "betterleaks.digitalocean-access-token",
+            "betterleaks.digitalocean-pat",
+            "betterleaks.discord-webhook-url",
+            "betterleaks.dropbox-long-lived-api-token",
+            "betterleaks.dropbox-short-lived-api-token",
+            "betterleaks.dropbox-short-lived-api-token.2",
+            "betterleaks.fastly-api-token",
+            "betterleaks.hashicorp-tf-api-token",
+            "betterleaks.heroku-api-key",
+            "betterleaks.heroku-api-key-v2",
+            "betterleaks.lichess-personal-access-token",
+            "betterleaks.npm-access-token",
+            "betterleaks.slack-app-token",
+            "betterleaks.tailscale-api-key.1",
         ] {
             assert!(rules.rules[id].revocation.is_some(), "{id} should support revocation");
         }
 
         for id in [
-            "betterleaks.cloudflare-api-key.1",
+            "betterleaks.aiven-auth-token",
+            "betterleaks.digitalocean-access-token",
             "betterleaks.digitalocean-pat",
-            "betterleaks.generic-credential-uri",
+            "betterleaks.discord-webhook-url",
+            "betterleaks.dropbox-long-lived-api-token",
+            "betterleaks.flyio-access-token",
+            "betterleaks.greptile-api-key",
+            "betterleaks.hashicorp-tf-api-token",
+            "betterleaks.heroku-api-key",
             "betterleaks.heroku-api-key-v2",
             "betterleaks.npm-access-token",
+            "betterleaks.planetscale-oauth-token",
             "betterleaks.slack-app-token",
             "betterleaks.slack-config-access-token",
-            "betterleaks.slack-config-refresh-token",
         ] {
+            let Some(Validation::Betterleaks(validation)) = &rules.rules[id].validation else {
+                panic!("{id} should use Betterleaks validation");
+            };
+            assert!(validation.analyze.is_some(), "{id} should include a Betterleaks analyzer");
+        }
+
+        for id in ["betterleaks.generic-credential-uri", "betterleaks.slack-config-refresh-token"] {
             assert!(
                 rules.rules[id].betterleaks_filter.is_some(),
                 "{id} should retain a Veles source-precedence filter"
@@ -1336,39 +1792,26 @@ mod test {
             Some(Validation::Betterleaks(_))
         ));
 
-        let npm = &rules.rules["betterleaks.npm-access-token"];
-        assert!(filter_discards(
-            npm,
-            "config.env",
-            "npm_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-            "npm_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-            &[],
-        ));
-
-        let cloudflare = &rules.rules["betterleaks.cloudflare-api-key.1"];
-        let token = ["aB3dE5fG", "7hJ9kL2m", "N4pQ6rS8", "tU0vW1xY", "-z_C9dEf"].concat();
-        assert!(filter_discards(
-            cloudflare,
-            "cloudflare.env",
-            &token,
-            &format!("CF_API_TOKEN={token}"),
-            &[],
-        ));
-        assert!(filter_discards(
-            cloudflare,
-            "application.env",
-            &token,
-            &format!("CLOUDFLARE_API_TOKEN={token}"),
-            &[],
-        ));
-
         let uri = &rules.rules["betterleaks.generic-credential-uri"];
         assert!(matches!(uri.validation, Some(Validation::CredentialUri)));
         assert_eq!(uri.tls_mode, Some(TlsMode::Lax));
-        let git_uri = "https://user:password@bitbucket.org/team/repo.git";
-        let uri_captures = [("uri", git_uri), ("host", "bitbucket.org"), ("password", "password")];
-        assert!(filter_discards(uri, "project/.git/config", "password", git_uri, &uri_captures,));
-        assert!(!filter_discards(uri, "README.md", "password", git_uri, &uri_captures));
+        let git_uri = "https://user:Ab3DeF9gHk2mNp6Qr8St0Vw1@bitbucket.org/team/repo.git";
+        let uri_captures =
+            [("uri", git_uri), ("host", "bitbucket.org"), ("password", "Ab3DeF9gHk2mNp6Qr8St0Vw1")];
+        assert!(filter_discards(
+            uri,
+            "project/.git/config",
+            "Ab3DeF9gHk2mNp6Qr8St0Vw1",
+            git_uri,
+            &uri_captures,
+        ));
+        assert!(!filter_discards(
+            uri,
+            "README.md",
+            "Ab3DeF9gHk2mNp6Qr8St0Vw1",
+            git_uri,
+            &uri_captures,
+        ));
     }
 
     /// Coverage drift guard.

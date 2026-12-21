@@ -65,6 +65,7 @@ rules:
     depends_on_rule:
       - rule_id: kingfisher.glean-api-token.server-url
         variable: GLEAN_SERVER_URL
+        within: 15L
         optional: true
     validation:
       type: Betterleaks
@@ -104,7 +105,9 @@ rules:
           let jwt_iss = type(jwt_claims?.iss) == "string" ? lower(trimSuffix(jwt_claims.iss, "/")) : "";
           let is_glean_oauth_jwt = jwt_iss matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com/oauth$";
           let jwt_origin = is_glean_oauth_jwt ? trimSuffix(jwt_iss, "/oauth") : "";
-          let origin = raw != "" ? comp_origin : jwt_origin;
+          let origin = is_glean_oauth_jwt
+            ? (raw == "" || comp_origin == jwt_origin ? jwt_origin : "")
+            : comp_origin;
           !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com$")
             ? {"result": "skipped", "reason": "Glean backend server URL (https://<instance>-be.glean.com) required"} : (
               let r = http.post(origin + "/rest/api/v1/checkdatasourceauth",
@@ -146,6 +149,7 @@ rules:
     depends_on_rule:
       - rule_id: kingfisher.glean-api-token.server-url
         variable: GLEAN_SERVER_URL
+        within: 15L
         optional: true
     validation:
       type: Betterleaks
@@ -185,7 +189,9 @@ rules:
           let jwt_iss = type(jwt_claims?.iss) == "string" ? lower(trimSuffix(jwt_claims.iss, "/")) : "";
           let is_glean_oauth_jwt = jwt_iss matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com/oauth$";
           let jwt_origin = is_glean_oauth_jwt ? trimSuffix(jwt_iss, "/oauth") : "";
-          let origin = raw != "" ? comp_origin : jwt_origin;
+          let origin = is_glean_oauth_jwt
+            ? (raw == "" || comp_origin == jwt_origin ? jwt_origin : "")
+            : comp_origin;
           !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com$")
             ? {"result": "skipped", "reason": "Glean backend server URL (https://<instance>-be.glean.com) required"} : (
               let r = http.post(origin + "/rest/api/v1/checkdatasourceauth",

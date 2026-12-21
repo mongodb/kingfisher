@@ -14,7 +14,9 @@ pub mod validation;
 pub use blob::{
     Blob, BlobAppearance, BlobAppearanceSet, BlobData, BlobId, BlobIdMap, BlobMetadata,
 };
-pub use bstring_escape::Escaped;
+pub use bstring_escape::{
+    Escaped, is_unsafe_terminal_format_char, sanitize_terminal_line, sanitize_terminal_multiline,
+};
 pub use content_type::{ContentInspector, ContentType};
 pub use entropy::calculate_shannon_entropy;
 pub use error::{Error, Result};

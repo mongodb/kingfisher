@@ -13,11 +13,27 @@ use serde::{Deserialize, Serialize};
 struct Manifest {
     version: u32,
     source: String,
+    #[serde(default)]
+    auth_scope: String,
     policy: serde_json::Value,
     in_progress: bool,
     scopes: BTreeMap<String, Scope>,
     completed_objects: BTreeSet<String>,
     objects: BTreeMap<String, CachedObject>,
+}
+
+/// Derives a non-secret, domain-separated fingerprint binding an object cache namespace
+/// to a specific credential/principal scope without storing raw credentials on disk.
+pub(crate) fn auth_scope_fingerprint(kind: &str, parts: &[&[u8]]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kingfisher-object-cache-auth-v1\0");
+    hasher.update(kind.as_bytes());
+    hasher.update(&[0]);
+    for part in parts {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    format!("{kind}:{}", hasher.finalize().to_hex())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -55,10 +71,61 @@ pub(crate) struct ObjectCache {
     _lock: File,
 }
 
+#[derive(Default)]
+pub(crate) struct ObjectScanOptions<'a> {
+    pub cache_dir: Option<&'a Path>,
+    pub max_object_bytes: Option<u64>,
+    pub exclusions: &'a [String],
+}
+
+impl ObjectScanOptions<'_> {
+    /// A listing checkpoint is only reusable under the same selection policy and credential scope.
+    /// Preserve the existing on-disk format for scans without glob exclusions.
+    pub fn open_cache(
+        &self,
+        source: &str,
+        auth_scope: &str,
+        selection: &crate::path_selection::PathSelection,
+    ) -> Result<Option<ObjectCache>> {
+        let Some(directory) = self.cache_dir else { return Ok(None) };
+        if self.exclusions.is_empty() {
+            ObjectCache::open_scoped(
+                directory,
+                source,
+                auth_scope,
+                &(selection, self.max_object_bytes),
+            )
+        } else {
+            ObjectCache::open_scoped(
+                directory,
+                source,
+                auth_scope,
+                &(selection, self.max_object_bytes, self.exclusions),
+            )
+        }
+        .map(Some)
+    }
+}
+
 impl ObjectCache {
+    #[cfg(test)]
     pub fn open(directory: &Path, source: &str, policy: &impl Serialize) -> Result<Self> {
-        // One cache root can hold independent sources without mixing credentials or content.
-        let directory = directory.join(blake3::hash(source.as_bytes()).to_hex().as_str());
+        Self::open_scoped(directory, source, "anonymous", policy)
+    }
+
+    pub fn open_scoped(
+        directory: &Path,
+        source: &str,
+        auth_scope: &str,
+        policy: &impl Serialize,
+    ) -> Result<Self> {
+        ensure!(!auth_scope.is_empty(), "Object cache credential scope must not be empty");
+        // One cache root can hold independent sources and principals without mixing credentials or content.
+        let mut namespace_hasher = blake3::Hasher::new();
+        namespace_hasher.update(source.as_bytes());
+        namespace_hasher.update(&[0]);
+        namespace_hasher.update(auth_scope.as_bytes());
+        let directory = directory.join(namespace_hasher.finalize().to_hex().as_str());
         let policy = serde_json::to_value(policy)?;
         std::fs::create_dir_all(directory.join("objects"))
             .context("Cannot create object cache directory")?;
@@ -75,14 +142,18 @@ impl ObjectCache {
                 let manifest: Manifest =
                     serde_json::from_slice(&bytes).context("Invalid object cache manifest")?;
                 ensure!(
-                    manifest.version == 1 && manifest.source == source && manifest.policy == policy,
-                    "Object cache policy changed; use a different --object-cache-dir"
+                    manifest.version == 1
+                        && manifest.source == source
+                        && manifest.auth_scope == auth_scope
+                        && manifest.policy == policy,
+                    "Object cache policy or credential scope changed; use a different --object-cache-dir"
                 );
                 manifest
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Manifest {
                 version: 1,
                 source: source.into(),
+                auth_scope: auth_scope.into(),
                 policy,
                 in_progress: false,
                 scopes: BTreeMap::new(),
@@ -312,6 +383,70 @@ mod tests {
     }
 
     #[test]
+    fn object_exclusions_are_part_of_the_resume_policy() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let selection = crate::path_selection::PathSelection::default();
+        let mut options = ObjectScanOptions {
+            cache_dir: Some(root.path()),
+            exclusions: &["vendor/".into()],
+            ..Default::default()
+        };
+        drop(options.open_cache("source", "anonymous", &selection)?);
+        drop(options.open_cache("source", "anonymous", &selection)?);
+        options.exclusions = &[];
+        assert!(options.open_cache("source", "anonymous", &selection).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn auth_scopes_isolate_namespaces_and_reject_mismatched_or_unscoped_manifests() {
+        let root = tempfile::tempdir().unwrap();
+        let scope_a = auth_scope_fingerprint("token", &[b"secret-a"]);
+        let scope_b = auth_scope_fingerprint("token", &[b"secret-b"]);
+        assert_ne!(scope_a, scope_b);
+        assert!(!scope_a.contains("secret-a"));
+
+        {
+            let mut cache_a =
+                ObjectCache::open_scoped(root.path(), "s3://bucket", &scope_a, &()).unwrap();
+            cache_a.store("secret.env", version("v1"), b"from-principal-a").unwrap();
+            cache_a.finish_page("", Some("next".into())).unwrap();
+        }
+
+        // Anonymous and principal B get isolated namespaces and see none of principal A's entries.
+        {
+            let anon =
+                ObjectCache::open_scoped(root.path(), "s3://bucket", "anonymous", &()).unwrap();
+            assert!(anon.completed_objects().is_empty());
+            assert!(anon.cached("secret.env", &version("v1")).unwrap().is_none());
+        }
+        {
+            let cache_b =
+                ObjectCache::open_scoped(root.path(), "s3://bucket", &scope_b, &()).unwrap();
+            assert!(cache_b.completed_objects().is_empty());
+            assert!(cache_b.cached("secret.env", &version("v1")).unwrap().is_none());
+        }
+
+        // A legacy unscoped manifest (empty/missing auth_scope) is rejected even in the exact directory.
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"s3://bucket\0");
+        hasher.update(scope_a.as_bytes());
+        let dir_a = root.path().join(hasher.finalize().to_hex().as_str());
+        let legacy_manifest = serde_json::json!({
+            "version": 1,
+            "source": "s3://bucket",
+            "policy": null,
+            "in_progress": true,
+            "scopes": {},
+            "completed_objects": ["secret.env"],
+            "objects": {}
+        });
+        std::fs::write(dir_a.join("manifest.json"), serde_json::to_vec(&legacy_manifest).unwrap())
+            .unwrap();
+        assert!(ObjectCache::open_scoped(root.path(), "s3://bucket", &scope_a, &()).is_err());
+    }
+
+    #[test]
     fn sources_are_isolated_locked_and_bound_to_their_selection_policy() {
         let root = tempfile::tempdir().unwrap();
         let mut first = ObjectCache::open(root.path(), "s3://bucket", &()).unwrap();
@@ -466,7 +601,11 @@ mod tests {
     fn finish_refuses_to_sweep_a_symlinked_object_directory() {
         let root = tempfile::tempdir().unwrap();
         let source = "s3://bucket";
-        let source_directory = root.path().join(blake3::hash(source.as_bytes()).to_hex().as_str());
+        let mut namespace_hasher = blake3::Hasher::new();
+        namespace_hasher.update(source.as_bytes());
+        namespace_hasher.update(&[0]);
+        namespace_hasher.update(b"anonymous");
+        let source_directory = root.path().join(namespace_hasher.finalize().to_hex().as_str());
         std::fs::create_dir(&source_directory).unwrap();
         let external = root.path().join("external");
         std::fs::create_dir(&external).unwrap();

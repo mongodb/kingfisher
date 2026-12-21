@@ -1,6 +1,6 @@
 [package]
 name = "kingfisher-rules"
-version = "4.0.2"
+version = "4.1.0"
 description = "Rule definitions and database for Kingfisher secret scanner"
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,7 @@ authors.workspace = true
 homepage.workspace = true
 repository.workspace = true
 publish.workspace = true
-include = ["src/**", "examples/**", "build_support/**", "generated/**", "data/*.yml", "data/*.md", "data/*.gz", "data/*.txt", "LICENSE", "README.md"]
+include = ["build.rs", "src/**", "examples/**", "build_support/**", "generated/**", "data/*.yml", "data/*.md", "data/*.gz", "data/*.txt", "LICENSE", "README.md"]
 
 # docs.rs blocks network access, so compile the vendored native source there.
 [package.metadata.docs.rs]
@@ -25,7 +25,7 @@ __scanner-internals = ["dep:memchr", "dep:regex-automata"]
 serde.workspace = true
 serde_json.workspace = true
 yaml_serde.workspace = true
-toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
+toml = { version = "1.2", default-features = false, features = ["std", "parse"] }
 schemars.workspace = true
 
 # Error handling
@@ -49,7 +49,6 @@ liquid-core = "0.26"
 # Crypto for liquid filters
 aws-lc-rs = { version = "1.19", default-features = false, features = ["alloc", "non-fips"] }
 base64.workspace = true
-bip39.workspace = true
 crc32fast = "1.5"
 der = { version = "0.8.3", features = ["oid"] }
 hmac.workspace = true
@@ -60,7 +59,6 @@ percent-encoding.workspace = true
 pem = "4.0.0"
 pkcs1 = { version = "0.8", features = ["alloc"] }
 pkcs8 = "0.11"
-time.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 rand.workspace = true
 zeroize.workspace = true
@@ -74,7 +72,6 @@ thread_local.workspace = true
 
 # Logging
 tracing.workspace = true
-tiktoken-rs.workspace = true
 rustc-hash.workspace = true
 
 # File walking
@@ -89,8 +86,12 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
+[build-dependencies]
+flate2 = "1.1.11"
+
 [dev-dependencies]
-toml = { version = "1.2", default-features = false, features = ["display"] }
+tiktoken-rs.workspace = true
+toml = { version = "1.2", default-features = false, features = ["display", "serde"] }
 # Keep fork/timeout support; none of our strategies require optional bit sets.
 proptest = { version = "1.12", default-features = false, features = ["std", "fork", "timeout"] }
 rsa = { version = "0.10", features = ["getrandom", "pkcs1v15"] }

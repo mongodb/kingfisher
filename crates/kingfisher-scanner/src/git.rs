@@ -7,7 +7,7 @@
 //! traversed during a diff. No subprocess, fetch, checkout or repository writes
 //! are performed, including for partial clones.
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::Path,
     sync::Arc,
 };
@@ -207,7 +207,6 @@ struct Record {
     unreachable: Option<bool>,
 }
 type Records = BTreeMap<(Vec<u8>, gix::ObjectId), Record>;
-type Files = BTreeMap<Vec<u8>, (gix::ObjectId, u16)>;
 type CommitGraph = BTreeMap<gix::ObjectId, Vec<gix::ObjectId>>;
 
 fn resolve(repo: &gix::Repository, name: &str) -> Result<gix::ObjectId> {
@@ -435,36 +434,87 @@ pub(crate) fn cli_tree_changes(
     Ok(output)
 }
 
-fn snapshot(repo: &gix::Repository, id: gix::ObjectId, control: &ScanControl) -> Result<Files> {
-    let mut files = Files::new();
-    // Track ancestors, not all visited OIDs: the same subtree can legitimately
-    // appear under several paths. Exit markers keep the ancestry set bounded.
-    let mut ancestors = HashSet::new();
-    let mut pending = vec![(repo.find_commit(id)?.tree_id()?.detach(), Some(Vec::new()))];
-    while let Some((id, prefix)) = pending.pop() {
-        control.check()?;
-        let Some(prefix) = prefix else {
-            ancestors.remove(&id);
-            continue;
-        };
-        if !ancestors.insert(id) {
-            bail!("cyclic Git tree in staged baseline");
-        }
-        pending.push((id, None));
-        for entry in repo.find_tree(id)?.iter() {
+struct CachedBaselineTree {
+    name: Vec<u8>,
+    oid: gix::ObjectId,
+    entries: HashMap<Vec<u8>, (gix::ObjectId, gix::object::tree::EntryMode)>,
+}
+
+struct BaselineTreeLookup<'a> {
+    repo: &'a gix::Repository,
+    root_oid: gix::ObjectId,
+    // Active ancestor chain from root (`stack[0]`) to the current entry's parent.
+    // Because Git index entries are sorted lexicographically by raw path bytes, all entries
+    // under a directory prefix are contiguous, so each traversed baseline directory is loaded
+    // at most once and freed immediately upon leaving that subtree.
+    stack: Vec<CachedBaselineTree>,
+}
+
+impl<'a> BaselineTreeLookup<'a> {
+    fn new(repo: &'a gix::Repository, commit_id: gix::ObjectId) -> Result<Self> {
+        let root_oid = repo.find_commit(commit_id)?.tree_id()?.detach();
+        Ok(Self { repo, root_oid, stack: Vec::new() })
+    }
+
+    fn load_tree(
+        &self,
+        name: Vec<u8>,
+        oid: gix::ObjectId,
+        control: &ScanControl,
+    ) -> Result<CachedBaselineTree> {
+        let mut entries = HashMap::new();
+        for entry in self.repo.find_tree(oid)?.iter() {
             control.check()?;
             let entry = entry?;
-            let mut path = prefix.clone();
-            path.extend_from_slice(entry.filename());
-            if entry.mode().kind() == gix::object::tree::EntryKind::Tree {
-                path.push(b'/');
-                pending.push((entry.object_id(), Some(path)));
-            } else if regular(entry.mode().value()) {
-                files.insert(path, (entry.object_id(), canonical_mode(entry.mode())));
-            }
+            entries.insert(entry.filename().to_vec(), (entry.object_id(), entry.mode()));
         }
+        Ok(CachedBaselineTree { name, oid, entries })
     }
-    Ok(files)
+
+    fn lookup(
+        &mut self,
+        path: &[u8],
+        control: &ScanControl,
+    ) -> Result<Option<(gix::ObjectId, u16)>> {
+        control.check()?;
+        let mut parts = path.split(|&b| b == b'/');
+        let Some(file) = parts.next_back() else {
+            return Ok(None);
+        };
+        if self.stack.is_empty() {
+            let root = self.load_tree(Vec::new(), self.root_oid, control)?;
+            self.stack.push(root);
+        }
+        let dirs: Vec<&[u8]> = parts.collect();
+        let mut common = 0;
+        while common < dirs.len()
+            && common + 1 < self.stack.len()
+            && self.stack[common + 1].name.as_slice() == dirs[common]
+        {
+            common += 1;
+        }
+        self.stack.truncate(common + 1);
+        for &dir in &dirs[common..] {
+            let Some(&(child_oid, mode)) = self.stack.last().and_then(|top| top.entries.get(dir))
+            else {
+                return Ok(None);
+            };
+            if mode.kind() != gix::object::tree::EntryKind::Tree {
+                return Ok(None);
+            }
+            if self.stack.iter().any(|frame| frame.oid == child_oid) {
+                bail!("cyclic Git tree in staged baseline");
+            }
+            let child = self.load_tree(dir.to_vec(), child_oid, control)?;
+            self.stack.push(child);
+        }
+        Ok(self
+            .stack
+            .last()
+            .and_then(|top| top.entries.get(file))
+            .filter(|(_, mode)| regular(mode.value()))
+            .map(|(oid, mode)| (*oid, canonical_mode(*mode))))
+    }
 }
 
 fn metadata(commit: &gix::Commit<'_>) -> Result<GitCommit> {
@@ -632,8 +682,7 @@ fn enumerate(
             if baseline.is_some() && options.max_commits == Some(0) {
                 bail!("Git preparation exceeds max_commits budget");
             }
-            let base =
-                baseline.map(|id| snapshot(repo, id, control)).transpose()?.unwrap_or_default();
+            let mut base = baseline.map(|id| BaselineTreeLookup::new(repo, id)).transpose()?;
             let index = repo.index()?;
             for entry in index.entries() {
                 control.check()?;
@@ -648,17 +697,22 @@ fn enumerate(
                 }
                 if let Some(mode) = entry.mode.to_tree_entry_mode()
                     && regular(mode.value())
-                    && base.get::<[u8]>(entry.path(&index).as_ref())
-                        != Some(&(entry.id, canonical_mode(mode)))
                 {
-                    add(
-                        &mut records,
-                        entry.path(&index).to_vec(),
-                        entry.id,
-                        None,
-                        Some(false),
-                        options,
-                    )?;
+                    let entry_path = entry.path(&index);
+                    let baseline_entry = match base.as_mut() {
+                        Some(lookup) => lookup.lookup(entry_path.as_ref(), control)?,
+                        None => None,
+                    };
+                    if baseline_entry != Some((entry.id, canonical_mode(mode))) {
+                        add(
+                            &mut records,
+                            entry_path.to_vec(),
+                            entry.id,
+                            None,
+                            Some(false),
+                            options,
+                        )?;
+                    }
                 }
             }
         }
@@ -935,22 +989,31 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_preserves_shared_subtrees_and_canonicalizes_legacy_modes() {
+    fn baseline_lookup_preserves_shared_subtrees_and_skips_untouched_trees() {
         use gix::object::tree::EntryKind::{Blob, Tree};
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(dir.path()).unwrap();
         let blob = repo.write_blob(b"data").unwrap().detach();
         let subtree = tree(&repo, vec![(b"file", blob, Blob)]);
-        let root = tree(&repo, vec![(b"a", subtree, Tree), (b"b", subtree, Tree)]);
+        // A missing subtree under `untouched/` proves BaselineTreeLookup never materializes
+        // unrelated baseline directories (preventing unbounded baseline snapshot work).
+        let missing = gix::ObjectId::null(repo.object_hash());
+        let root = tree(
+            &repo,
+            vec![(b"a", subtree, Tree), (b"b", subtree, Tree), (b"untouched", missing, Tree)],
+        );
         let sig = gix::actor::SignatureRef::from_bytes(b"test <test@example.com> 1700000000 +0000")
             .unwrap();
         let commit = repo
             .commit_as(sig, sig, "refs/heads/test", "test", root, Vec::<gix::ObjectId>::new())
             .unwrap()
             .detach();
-        let files = snapshot(&repo, commit, &ScanControl::default()).unwrap();
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[b"a/file".as_slice()], files[b"b/file".as_slice()]);
+        let mut lookup = BaselineTreeLookup::new(&repo, commit).unwrap();
+        let a_file = lookup.lookup(b"a/file", &ScanControl::default()).unwrap();
+        let b_file = lookup.lookup(b"b/file", &ScanControl::default()).unwrap();
+        assert_eq!(a_file, Some((blob, 0o100644)));
+        assert_eq!(a_file, b_file);
+        assert_eq!(lookup.lookup(b"missing/file", &ScanControl::default()).unwrap(), None);
         let legacy = gix::object::tree::EntryMode::try_from(0o100664).unwrap();
         assert_eq!(canonical_mode(legacy), 0o100644);
     }

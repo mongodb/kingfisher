@@ -33,10 +33,16 @@ rules:
             let r = http.post("https://api.convex.dev/api/deployment/team_and_project_for_key",
               {"Authorization": "Bearer " + key, "Content-Type": "application/json"}, toJSON({"deployKey": key}));
             r.status == 200 && type(r.json?.team) == "string" && len(r.json.team) > 0 &&
-              type(r.json?.project) == "string" && len(r.json.project) > 0 ? {"result": "valid"} :
+              type(r.json?.project) == "string" && len(r.json.project) > 0
+              ? {"result": "valid", "analysis": {"team": r.json.team, "project": r.json.project}} :
               r.status == 401 && r.json?.code == "AuthenticationFailed" && r.json?.message == "Invalid Convex deploy key"
                 ? {"result": "invalid"} : validate.unknown(r)
           ) : {"result": "skipped", "reason": "invalid Convex cloud deploy key format"}
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"id": a.project, "account": {"name": a.team}},
+            "metadata": {"team": a.team, "project": a.project},
+            "capabilities": analysis.capabilities({"read": true})}
 
   - name: Convex Preview Deploy Key
     id: kingfisher.convex-preview-deploy-key
@@ -96,9 +102,13 @@ rules:
             let r = http.get("https://api.convex.dev/v1/list_personal_access_tokens?limit=1",
               {"Authorization": "Bearer " + key, "Accept": "application/json"});
             r.status == 200 && type(r.json?.items) == "array" && type(r.json?.pagination) == "map"
-              ? {"result": "valid"} : r.status == 401 && r.json?.code == "AccessTokenInvalid"
+              ? {"result": "valid", "analysis": {"token_count": len(r.json.items)}} : r.status == 401 && r.json?.code == "AccessTokenInvalid"
                 ? {"result": "invalid"} : validate.unknown(r)
           ) : {"result": "skipped", "reason": "invalid Convex access token format"}
+        analyze: >-
+          let a = validation.analysis;
+          {"metadata": {"visible_token_count": a.token_count},
+            "capabilities": analysis.capabilities({"read": true})}
     revocation:
       type: Betterleaks
       content:

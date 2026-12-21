@@ -14,12 +14,12 @@ pub fn is_parseable_mongodb_uri(uri: &str) -> bool {
 
 /// Returns `true` if the provided string can be parsed as a Postgres connection URI.
 pub fn is_parseable_postgres_uri(uri: &str) -> bool {
-    postgres::parse_postgres_url(uri).is_ok()
+    postgres::looks_like_postgres_uri(uri)
 }
 
 /// Returns `true` if the provided string can be parsed as a MySQL connection URI.
 pub fn is_parseable_mysql_uri(uri: &str) -> bool {
-    mysql::parse_mysql_url(uri).is_ok()
+    mysql::looks_like_mysql_uri(uri)
 }
 
 /// A validator target selected from a credential-bearing URI.
@@ -171,6 +171,25 @@ pub async fn validate_http_credential_uri(
     retries: u32,
     allow_internal_ips: bool,
 ) -> Result<(bool, StatusCode, String)> {
+    validate_http_credential_uri_with_scheduler(
+        uri,
+        client,
+        timeout,
+        retries,
+        allow_internal_ips,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn validate_http_credential_uri_with_scheduler(
+    uri: &str,
+    client: &Client,
+    timeout: Duration,
+    retries: u32,
+    allow_internal_ips: bool,
+    host_scheduler: Option<&super::host_scheduler::HostScheduler>,
+) -> Result<(bool, StatusCode, String)> {
     let mut url =
         Url::parse(uri).map_err(|error| anyhow!("Invalid HTTP credential URI: {error}"))?;
     if url.scheme() != "https" {
@@ -196,14 +215,28 @@ pub async fn validate_http_credential_uri(
         return Err(anyhow!("HTTP Basic Auth usernames cannot contain ':'"));
     }
 
-    httpvalidation::check_url_resolvable(&url, allow_internal_ips)
-        .await
-        .map_err(|error| anyhow!("HTTP credential URI resolution failed: {error}"))?;
-
     url.set_username("").map_err(|_| anyhow!("Failed to remove HTTP URI username"))?;
     url.set_password(None).map_err(|_| anyhow!("Failed to remove HTTP URI password"))?;
 
-    let unauthenticated = httpvalidation::retry_request(
+    if let Err(error) = httpvalidation::check_url_resolvable(&url, allow_internal_ips).await {
+        if error.downcast_ref::<httpvalidation::SsrfBlockedError>().is_some() {
+            return Err(anyhow!("HTTP credential URI blocked by SSRF protection: {error}"));
+        }
+        if let Some(scheduler) = host_scheduler
+            && error.downcast_ref::<httpvalidation::PermanentDnsError>().is_some()
+        {
+            scheduler.record_connect_failure(&url);
+        }
+        return Err(anyhow!("HTTP credential URI resolution failed: {error}"));
+    }
+
+    if let Some(scheduler) = host_scheduler
+        && !scheduler.check_host(&url)
+    {
+        return Err(anyhow!("HTTP credential URI skipped: host circuit breaker is open"));
+    }
+
+    let unauthenticated = httpvalidation::retry_request_with_scheduler(
         client
             .get(url.clone())
             .header(header::USER_AGENT, GLOBAL_USER_AGENT.as_str())
@@ -211,6 +244,8 @@ pub async fn validate_http_credential_uri(
         retries,
         Duration::from_millis(500),
         Duration::from_secs(2),
+        host_scheduler,
+        Some(&url),
     )
     .await
     .map_err(|error| anyhow!("HTTP credential URI challenge request failed: {error}"))?;
@@ -235,7 +270,7 @@ pub async fn validate_http_credential_uri(
     }
     drop(unauthenticated);
 
-    let authenticated = httpvalidation::retry_request(
+    let authenticated = httpvalidation::retry_request_with_scheduler(
         client
             .get(url.clone())
             .basic_auth(username, Some(password))
@@ -244,6 +279,8 @@ pub async fn validate_http_credential_uri(
         retries,
         Duration::from_millis(500),
         Duration::from_secs(2),
+        host_scheduler,
+        Some(&url),
     )
     .await
     .map_err(|error| anyhow!("HTTP credential URI request failed: {error}"))?;
@@ -274,4 +311,32 @@ pub async fn validate_http_credential_uri(
         format!("HTTP Basic Auth validation was inconclusive (HTTP {})", response_status)
     };
     Ok((valid, status, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::host_scheduler::HostScheduler;
+    use super::*;
+
+    #[tokio::test]
+    async fn http_credential_uri_ssrf_runs_before_circuit_breaker() {
+        let scheduler = HostScheduler::for_test(8, 1, Duration::from_secs(60));
+        let target = Url::parse("https://10.0.0.1/").unwrap();
+        scheduler.record_connect_failure(&target);
+        assert!(!scheduler.check_host(&target));
+
+        let client = Client::new();
+        let err = validate_http_credential_uri_with_scheduler(
+            "https://alice:secret@10.0.0.1/protected",
+            &client,
+            Duration::from_secs(2),
+            0,
+            false,
+            Some(&scheduler),
+        )
+        .await
+        .expect_err("private IP must be rejected by SSRF before circuit breaker");
+        let msg = err.to_string();
+        assert!(msg.contains("SSRF"), "expected SSRF rejection before circuit breaker, got: {msg}");
+    }
 }

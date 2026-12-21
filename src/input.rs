@@ -2,9 +2,11 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
+use crate::git_pack_cache::{SharedPackCache, install_shared_pack_cache};
 pub use crate::git_repo_enumerator::{
     GitBlobSource, GitRepoEnumerator, GitRepoResult, GitRepoWithMetadataEnumerator,
 };
@@ -56,15 +58,20 @@ impl DecodeEntry for ScanPackCache {
 fn configure_default_pack_cache(repo: &mut Repository) {
     let config = repo.config_snapshot();
     // Honor the same trusted core setting that gix used at open, including
-    // zero to disable the cache. Invalid values are ignored by lenient open.
-    if config
+    // zero to disable the cache, while clamping hostile multi-GiB values.
+    if let Some(explicit) = config
         .plumbing()
         .integer_filter("core.deltaBaseCacheLimit", gix::config::section::is_trusted)
         .ok()
         .flatten()
         .and_then(|bytes| usize::try_from(bytes).ok())
-        .is_some()
     {
+        if explicit > SharedPackCache::MAX_REPO_PACK_CACHE_BUDGET_BYTES {
+            let clamped = SharedPackCache::MAX_REPO_PACK_CACHE_BUDGET_BYTES;
+            repo.objects.set_pack_cache(move || {
+                Box::new(ScanPackCache { inner: MemoryCappedHashmap::new(clamped), limit: clamped })
+            });
+        }
         return;
     }
     let Some(limit) = config
@@ -82,11 +89,24 @@ fn configure_default_pack_cache(repo: &mut Repository) {
     });
 }
 
+#[cfg(test)]
 pub(crate) fn scan_repo_from_sync(repo: &ThreadSafeRepository) -> Repository {
+    scan_repo_from_sync_with_cache(repo, None)
+}
+
+pub(crate) fn scan_repo_from_sync_with_cache(
+    repo: &ThreadSafeRepository,
+    shared_cache: Option<&Arc<SharedPackCache>>,
+) -> Repository {
     let mut repo = repo.to_thread_local();
     // The thread-safe repository preserves configuration and discards custom
-    // thread-local cache factories. Restore the scan's cache on each reader.
-    configure_default_pack_cache(&mut repo);
+    // thread-local cache factories. Attach the shared GreedyDual-Size cache
+    // when available, or fall back to the configured default cache.
+    if let Some(cache) = shared_cache {
+        install_shared_pack_cache(&mut repo, cache);
+    } else {
+        configure_default_pack_cache(&mut repo);
+    }
     repo
 }
 
@@ -362,8 +382,16 @@ impl FilesystemEnumerator {
     }
 
     pub fn set_exclude_patterns(&mut self, patterns: &[String]) -> Result<&mut Self> {
-        let Some(globset) = build_exclude_globset(patterns)? else {
-            return Ok(self);
+        let globset = build_exclude_globset(patterns)?;
+        Ok(self.set_exclude_globset(globset))
+    }
+
+    pub(crate) fn set_exclude_globset(
+        &mut self,
+        globset: Option<std::sync::Arc<GlobSet>>,
+    ) -> &mut Self {
+        let Some(globset) = globset else {
+            return self;
         };
         self.exclude_globset = Some(globset.clone());
         self.filter_entry(move |entry| {
@@ -374,7 +402,7 @@ impl FilesystemEnumerator {
             }
             !matches
         });
-        Ok(self)
+        self
     }
 
     /// Prune repository subtrees from a grouped filesystem root while keeping

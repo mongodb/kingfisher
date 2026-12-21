@@ -106,10 +106,11 @@ pub fn extract_zip_archive_in_memory_with_budget(
             continue;
         }
         let file_name = file.name()?;
-        if !is_safe_extract_path(Path::new(file_name.as_ref())) {
+        let normalized_name = file_name.replace('\\', "/");
+        if !is_safe_extract_path(Path::new(&normalized_name)) {
             anyhow::bail!("archive contains an unsafe ZIP member path");
         }
-        let name = format!("{archive_label}!{file_name}");
+        let name = format!("{archive_label}!{normalized_name}");
         let remaining = max_bytes.saturating_sub(total);
         if file.size() > remaining {
             anyhow::bail!("archive exceeds max_bytes budget");
@@ -161,10 +162,65 @@ pub fn is_safe_extract_path(path: &Path) -> bool {
             // Archive entry names must always be relative to the extraction root.
             Component::Prefix(_) | Component::RootDir => return false,
 
-            _ => {}
+            Component::Normal(os) => {
+                let Some(name) = os.to_str() else {
+                    return false;
+                };
+                if !is_safe_extract_component(name) {
+                    return false;
+                }
+            }
+
+            Component::CurDir => {}
         }
     }
     true
+}
+
+fn is_safe_extract_component(name: &str) -> bool {
+    if name.is_empty() || name.contains('\0') || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    // Reject Windows drive-relative / colon-prefixed components (e.g. `C:foo` or `dir/C:foo`)
+    // on Windows while preserving native Unix relative-filename semantics on POSIX hosts.
+    #[cfg(windows)]
+    {
+        let bytes = name.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return false;
+        }
+    }
+    // Windows strips trailing ASCII dots and spaces during path resolution, so
+    // components like ".. ", "...", or ". " can normalize into parent/current
+    // directory traversal or empty segments after literal Component checks.
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return false;
+    }
+    let stem = trimmed.split(['.', ':']).next().unwrap_or(trimmed);
+    !is_windows_reserved_device_name(stem)
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    if bytes.len() == 4 {
+        let prefix = &stem[..3];
+        if bytes[3].is_ascii_digit()
+            && (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_parent_or_embedded_prefix(path: &Path) -> bool {
@@ -223,8 +279,10 @@ fn handle_tar_archive_streaming(
         base_dir,
         TAR_EXTRACTION_LIMITS,
         resources,
+        false,
         None,
     )
+    .map(|(content, _, _)| content)
 }
 
 fn handle_tar_archive_streaming_with_limits(
@@ -233,35 +291,40 @@ fn handle_tar_archive_streaming_with_limits(
     base_dir: &Path,
     mut limits: TarExtractionLimits,
     resources: ResourceLimits,
+    fail_on_truncation: bool,
     budget: Option<&ArchiveBudget<'_>>,
-) -> Result<CompressedContent> {
+) -> Result<(CompressedContent, u64, usize)> {
+    let strict = fail_on_truncation || budget.is_some();
     if let Some(budget) = budget {
         limits.max_entries = limits.max_entries.min(budget.entries);
         limits.max_entry_bytes = limits.max_entry_bytes.min(budget.bytes);
         limits.max_total_bytes = limits.max_total_bytes.min(budget.bytes);
     }
-    let mut archive = Archive::new(file);
+    let mut file = file;
+    let mut archive = Archive::new(&mut file as &mut dyn Read);
     let mut entries_on_disk = Vec::new();
-    let mut total_decompressed = 0;
+    let mut total_decompressed = 0u64;
+    let mut entries_inspected = 0usize;
     let mut truncated = false;
 
     let entries = match archive.entries() {
         Ok(entries) => entries,
         Err(e) => {
-            if budget.is_some() {
+            if strict {
                 return Err(e.into());
             }
             tracing::debug!("failed to open tar archive {}: {}", archive_path.display(), e);
-            return Ok(CompressedContent::RawFile(archive_path.to_owned()));
+            return Ok((CompressedContent::RawFile(archive_path.to_owned()), 0, 0));
         }
     };
 
     for (index, entry) in entries.enumerate() {
+        entries_inspected = index + 1;
         if let Some(budget) = budget {
             budget.check_entry(index)?;
         }
         if resources.reached(index, limits.max_entries) {
-            if budget.is_some() {
+            if strict {
                 anyhow::bail!("archive exceeds max_entries budget");
             }
             tracing::debug!(
@@ -275,7 +338,7 @@ fn handle_tar_archive_streaming_with_limits(
         let mut entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                if budget.is_some() {
+                if strict {
                     return Err(e.into());
                 }
                 tracing::debug!("tar archive {} ended early: {}", archive_path.display(), e);
@@ -287,7 +350,7 @@ fn handle_tar_archive_streaming_with_limits(
             let path_in_tar = match entry.path() {
                 Ok(path) => path.to_string_lossy().to_string(),
                 Err(e) => {
-                    if budget.is_some() {
+                    if strict {
                         return Err(e.into());
                     }
                     tracing::debug!(
@@ -300,7 +363,7 @@ fn handle_tar_archive_streaming_with_limits(
                 }
             };
             if !is_safe_extract_path(Path::new(&path_in_tar)) {
-                if budget.is_some() {
+                if strict {
                     anyhow::bail!("archive contains an unsafe TAR member path");
                 }
                 tracing::debug!("unsafe tar path: {path_in_tar}");
@@ -309,7 +372,7 @@ fn handle_tar_archive_streaming_with_limits(
 
             let expected_size = entry.size();
             if resources.exceeds(expected_size, limits.max_entry_bytes) {
-                if budget.is_some() {
+                if strict {
                     anyhow::bail!("archive exceeds max_bytes budget");
                 }
                 tracing::debug!(
@@ -324,7 +387,7 @@ fn handle_tar_archive_streaming_with_limits(
 
             let remaining = limits.max_total_bytes.saturating_sub(total_decompressed);
             if resources.exceeds(expected_size, remaining) {
-                if budget.is_some() {
+                if strict {
                     anyhow::bail!("archive exceeds max_bytes budget");
                 }
                 tracing::debug!(
@@ -344,7 +407,7 @@ fn handle_tar_archive_streaming_with_limits(
             if let Some(parent) = out_path.parent()
                 && let Err(e) = fs::create_dir_all(parent)
             {
-                if budget.is_some() {
+                if strict {
                     return Err(e.into());
                 }
                 tracing::debug!("failed to create directory {}: {}", parent.display(), e);
@@ -364,7 +427,7 @@ fn handle_tar_archive_streaming_with_limits(
                             // it doesn't accumulate in the temp extraction dir.
                             drop(out_file);
                             let _ = fs::remove_file(&out_path);
-                            if budget.is_some() {
+                            if strict {
                                 return Err(e);
                             }
                             truncated = true;
@@ -379,7 +442,7 @@ fn handle_tar_archive_streaming_with_limits(
                         );
                         drop(out_file);
                         let _ = fs::remove_file(&out_path);
-                        if budget.is_some() {
+                        if strict {
                             anyhow::bail!("truncated TAR member {path_in_tar}");
                         }
                         truncated = true;
@@ -389,7 +452,7 @@ fn handle_tar_archive_streaming_with_limits(
                     entries_on_disk.push((logical_path, out_path));
                 }
                 Err(e) => {
-                    if budget.is_some() {
+                    if strict {
                         return Err(e.into());
                     }
                     tracing::debug!("failed to create file {}: {}", out_path.display(), e);
@@ -404,10 +467,10 @@ fn handle_tar_archive_streaming_with_limits(
             "tar archive {} was truncated before any entry completed; falling back to raw scan",
             archive_path.display()
         );
-        return Ok(CompressedContent::RawFile(archive_path.to_owned()));
+        return Ok((CompressedContent::RawFile(archive_path.to_owned()), 0, entries_inspected));
     }
 
-    Ok(CompressedContent::ArchiveFiles(entries_on_disk))
+    Ok((CompressedContent::ArchiveFiles(entries_on_disk), total_decompressed, entries_inspected))
 }
 
 /// Extract every file entry in a ZIP-based archive directly from a byte
@@ -462,6 +525,10 @@ pub fn zip_entries<R: std::io::Read + std::io::Seek>(
     zip_entries_with_budget(reader, archive_label, resources, MAX_INMEM_ZIP_DECOMPRESSED_BYTES)
 }
 
+/// Maximum number of ZIP central-directory entries inspected from one archive
+/// when resource limits are enabled.
+pub const MAX_ZIP_ARCHIVE_ENTRIES: usize = MAX_TAR_ARCHIVE_ENTRIES;
+
 fn zip_entries_with_budget<R: Read + std::io::Seek>(
     reader: R,
     archive_label: String,
@@ -469,10 +536,12 @@ fn zip_entries_with_budget<R: Read + std::io::Seek>(
     budget: u64,
 ) -> Result<impl Iterator<Item = (String, Vec<u8>)>> {
     let mut zip = ZipArchive::new(reader)?;
+    let entry_limit =
+        if resources.unlimited { zip.len() } else { zip.len().min(MAX_ZIP_ARCHIVE_ENTRIES) };
     let mut index = 0;
     let mut total = 0u64;
     Ok(std::iter::from_fn(move || {
-        while index < zip.len() && !resources.reached(total, budget) {
+        while index < entry_limit && !resources.reached(total, budget) {
             let i = index;
             index += 1;
             let mut file = match zip.by_index(i) {
@@ -486,13 +555,13 @@ fn zip_entries_with_budget<R: Read + std::io::Seek>(
                 continue;
             }
             let file_name = match file.name() {
-                Ok(name) => name,
+                Ok(name) => name.replace('\\', "/"),
                 Err(e) => {
                     tracing::debug!("zip entry {i} name decoding failed: {e}");
                     continue;
                 }
             };
-            if !is_safe_extract_path(Path::new(file_name.as_ref())) {
+            if !is_safe_extract_path(Path::new(&file_name)) {
                 continue;
             }
             let logical = format!("{archive_label}!{file_name}");
@@ -562,6 +631,14 @@ fn handle_zip_archive_streaming(
     for i in 0..zip.len() {
         if let Some(budget) = budget {
             budget.check_entry(i)?;
+        } else if !resources.unlimited && i >= MAX_ZIP_ARCHIVE_ENTRIES {
+            tracing::debug!(
+                "zip archive {} exceeded {} entry cap ({} total entries); truncating",
+                archive_path.display(),
+                MAX_ZIP_ARCHIVE_ENTRIES,
+                zip.len()
+            );
+            break;
         }
         if budget.is_none() && resources.reached(total_decompressed, aggregate_cap) {
             tracing::debug!(
@@ -575,7 +652,7 @@ fn handle_zip_archive_streaming(
 
         let mut zipped_file = zip.by_index(i)?;
         if zipped_file.is_file() {
-            let name_in_zip = zipped_file.name()?.into_owned();
+            let name_in_zip = zipped_file.name()?.replace('\\', "/");
             if !is_safe_extract_path(Path::new(&name_in_zip)) {
                 if budget.is_some() {
                     anyhow::bail!("archive contains an unsafe ZIP member path");
@@ -703,6 +780,8 @@ fn handle_hwp_archive_in_memory(
     // "magic number" or missing-limit rules, it *is* the limit.
     const MAX_HWP_RAW_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_HWP_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_HWP_AGGREGATE_DECODED_BYTES: u64 = MAX_INMEM_ZIP_DECOMPRESSED_BYTES;
+    const MAX_HWP_ENTRIES: usize = MAX_TAR_ARCHIVE_ENTRIES;
 
     let file = safe_open_for_read(path)?;
     let mut cf = CompoundFile::open(file)?;
@@ -710,6 +789,13 @@ fn handle_hwp_archive_in_memory(
     for entry in cf.walk().filter(|e| e.is_stream()) {
         if let Some(budget) = budget {
             budget.check_entry(stream_paths.len())?;
+        } else if !resources.unlimited && stream_paths.len() >= MAX_HWP_ENTRIES {
+            tracing::debug!(
+                "hwp archive {} exceeded {} stream entry cap; truncating",
+                archive_path.display(),
+                MAX_HWP_ENTRIES
+            );
+            break;
         }
         stream_paths.push(entry.path().to_path_buf());
     }
@@ -719,7 +805,17 @@ fn handle_hwp_archive_in_memory(
     for sp in stream_paths {
         if let Some(budget) = budget {
             budget.control.check()?;
+        } else if resources.reached(total, MAX_HWP_AGGREGATE_DECODED_BYTES) {
+            tracing::debug!(
+                "hwp archive {} reached {} byte aggregate cap; truncating remaining streams",
+                archive_path.display(),
+                MAX_HWP_AGGREGATE_DECODED_BYTES
+            );
+            break;
         }
+        let non_budget_remaining = resources
+            .limit(MAX_HWP_AGGREGATE_DECODED_BYTES)
+            .map_or(MAX_HWP_DECODED_BYTES, |cap| cap.saturating_sub(total));
         let mut raw = Vec::new();
         match cf.open_stream(&sp) {
             Ok(s) => {
@@ -727,7 +823,8 @@ fn handle_hwp_archive_in_memory(
                     raw = budget
                         .read(s, MAX_HWP_RAW_BYTES.min(budget.bytes.saturating_sub(total)))?;
                 } else {
-                    let mut limited = resources.reader(s, MAX_HWP_RAW_BYTES);
+                    let raw_cap = MAX_HWP_RAW_BYTES.min(non_budget_remaining);
+                    let mut limited = resources.reader(s, raw_cap);
                     if let Err(e) = limited.read_to_end(&mut raw) {
                         tracing::debug!("failed to read hwp stream {}: {}", sp.display(), e);
                         continue;
@@ -772,15 +869,14 @@ fn handle_hwp_archive_in_memory(
         } else if raw.is_empty() {
             raw
         } else {
-            let deflate = try_decode(Box::new(
-                resources.reader(DeflateDecoder::new(&raw[..]), MAX_HWP_DECODED_BYTES),
-            ));
+            let decode_cap = MAX_HWP_DECODED_BYTES.min(non_budget_remaining);
+            let deflate =
+                try_decode(Box::new(resources.reader(DeflateDecoder::new(&raw[..]), decode_cap)));
             if let Some(buf) = deflate {
                 buf
             } else {
-                let zlib = try_decode(Box::new(
-                    resources.reader(ZlibDecoder::new(&raw[..]), MAX_HWP_DECODED_BYTES),
-                ));
+                let zlib =
+                    try_decode(Box::new(resources.reader(ZlibDecoder::new(&raw[..]), decode_cap)));
                 zlib.unwrap_or(raw)
             }
         };
@@ -1166,13 +1262,31 @@ fn safe_create_for_write(path: &Path, owned_temporary: bool) -> Result<fs::File>
 // nosemgrep: this is the defensive cap — do not flag for missing-limit rules.
 pub const MAX_SINGLE_STREAM_DECOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// `Write` adaptor that drops everything past `remaining` bytes.
+/// Sentinel IO error returned by `CappedWriter` in best-effort mode so the
+/// underlying decoder stops immediately at the cap instead of decompressing
+/// gigabytes of discarded tail bytes to EOF.
+#[derive(Debug)]
+struct StreamCapReached;
+
+impl std::fmt::Display for StreamCapReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("decompressed stream reached output cap")
+    }
+}
+
+impl std::error::Error for StreamCapReached {}
+
+fn io_error_is_stream_cap(err: &std::io::Error) -> bool {
+    err.get_ref().is_some_and(|inner| inner.is::<StreamCapReached>())
+}
+
+/// `Write` adaptor that stops decoding once `remaining` bytes have been written.
 ///
-/// Bounds single-stream decompressors so a high-ratio compression bomb can't
-/// fill the disk. Writes past the cap are reported as fully consumed so the
-/// underlying decoder runs to completion by default. With `fail_on_truncation`,
-/// the first write past the cap fails instead, before partial content can be
-/// interpreted as a successfully expanded archive.
+/// Bounds single-stream decompressors so a high-ratio compression bomb neither
+/// fills the disk nor keeps burning CPU after the cap is reached. In
+/// best-effort mode, the first byte past the cap stops decoding via
+/// `StreamCapReached` while retaining the capped prefix; with
+/// `fail_on_truncation`, the first byte past the cap returns a strict error.
 struct CappedWriter<W: Write> {
     inner: W,
     remaining: Option<u64>,
@@ -1216,9 +1330,8 @@ impl<W: Write> Write for CappedWriter<W> {
             if self.fail_on_truncation {
                 return Err(std::io::Error::other("decompressed stream exceeds max_bytes budget"));
             }
+            return Err(std::io::Error::other(StreamCapReached));
         }
-        // In best-effort mode, report the dropped tail as consumed so decoders
-        // can finish normally. Strict callers have already received an error.
         Ok(buf.len())
     }
 
@@ -1241,7 +1354,14 @@ fn stream_to_file_capped<R: Read>(
     capped.remaining = resources.limit(cap);
     capped.fail_on_truncation = fail_on_truncation;
     capped.control = budget.map(|budget| budget.control.clone());
-    copy_controlled(&mut decoder, &mut capped, budget)?;
+    match copy_controlled(&mut decoder, &mut capped, budget) {
+        Ok(_) => {}
+        Err(err)
+            if !fail_on_truncation
+                && err.downcast_ref::<std::io::Error>().is_some_and(io_error_is_stream_cap) => {}
+        Err(err) => return Err(err),
+    }
+    capped.flush()?;
     if capped.truncated() {
         tracing::debug!(
             "decompressed stream written to {} exceeded {cap} byte cap; truncating",
@@ -1267,7 +1387,15 @@ fn stream_xz_to_file_capped(
     capped.remaining = resources.limit(cap);
     capped.fail_on_truncation = fail_on_truncation;
     capped.control = budget.map(|budget| budget.control.clone());
-    xz_decompress(&mut reader, &mut capped)?;
+    let mut dyn_in: &mut dyn std::io::BufRead = &mut reader;
+    let mut dyn_out: &mut dyn Write = &mut capped;
+    match xz_decompress(&mut dyn_in, &mut dyn_out) {
+        Ok(()) => {}
+        Err(lzma_rs::error::Error::IoError(err))
+            if !fail_on_truncation && io_error_is_stream_cap(&err) => {}
+        Err(err) => return Err(err.into()),
+    }
+    capped.flush()?;
     if capped.truncated() {
         tracing::debug!(
             "decompressed xz stream written to {} exceeded {cap} byte cap; truncating",
@@ -1322,16 +1450,19 @@ fn decompress_once_with_single_stream_cap(
                         base,
                         TAR_EXTRACTION_LIMITS,
                         resources,
+                        fail_on_truncation,
                         budget,
-                    );
+                    )
+                    .map(|(content, _, _)| content);
                 } else {
                     let temp = archive_tempdir()?;
-                    let content = handle_tar_archive_streaming_with_limits(
+                    let (content, _, _) = handle_tar_archive_streaming_with_limits(
                         &mut file,
                         path,
                         temp.path(),
                         TAR_EXTRACTION_LIMITS,
                         resources,
+                        fail_on_truncation,
                         budget,
                     )?;
                     return archive_files_to_memory(content);
@@ -1519,6 +1650,76 @@ pub fn decompress_file_with_strict_single_stream_cap_and_limits(
     resources: ResourceLimits,
 ) -> Result<CompressedContent> {
     decompress_file_with_stream_cap_policy(path, base_dir, single_stream_cap, resources, true, None)
+}
+
+/// Result of strict TAR/compressed-TAR extraction with accounting.
+#[derive(Debug)]
+pub struct StrictTarExtraction {
+    /// Fully extracted entries staged on disk inside `base_dir`.
+    pub content: CompressedContent,
+    /// Total file payload bytes extracted from the TAR archive.
+    pub extracted_bytes: u64,
+    /// Total TAR entries inspected (including directories and non-file headers).
+    pub extracted_entries: usize,
+}
+
+/// Strictly extract a TAR or single-stream-compressed TAR archive (e.g. `.tar`,
+/// `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`) into `base_dir`.
+///
+/// Fails immediately on any compressed-stream cap, per-entry size cap, aggregate
+/// byte cap, entry-count cap, truncated/corrupt TAR member, or unsafe member path
+/// instead of silently truncating. `resources.unlimited` disables byte/entry caps.
+pub fn decompress_tar_strict_with_limits(
+    path: &Path,
+    base_dir: &Path,
+    max_total_bytes: u64,
+    max_entry_bytes: u64,
+    max_entries: usize,
+    resources: ResourceLimits,
+) -> Result<StrictTarExtraction> {
+    let mut current_path: &Path = path;
+    let owned_buf: Option<PathBuf>;
+
+    if is_tar_wrapped_compression(current_path) {
+        let decompressed = decompress_once_with_single_stream_cap(
+            current_path,
+            Some(base_dir),
+            max_total_bytes,
+            resources,
+            true,
+            None,
+        )?;
+        match decompressed {
+            CompressedContent::RawFile(p) => {
+                owned_buf = Some(p);
+                current_path = owned_buf.as_ref().unwrap();
+            }
+            _ => {
+                anyhow::bail!(
+                    "expected compressed TAR stream for {}, got non-stream archive output",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let ext = current_path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase());
+    if ext.as_deref() != Some("tar") {
+        anyhow::bail!("unsupported TAR archive format for {}", path.display());
+    }
+
+    let mut file = safe_open_for_read(current_path)?;
+    let limits = TarExtractionLimits { max_entries, max_entry_bytes, max_total_bytes };
+    let (content, extracted_bytes, extracted_entries) = handle_tar_archive_streaming_with_limits(
+        &mut file,
+        current_path,
+        base_dir,
+        limits,
+        resources,
+        true,
+        None,
+    )?;
+    Ok(StrictTarExtraction { content, extracted_bytes, extracted_entries })
 }
 
 /// Expand with caller budgets enforced during extraction. Counts every inspected
@@ -2123,12 +2324,13 @@ mod tests {
 
         let extraction_dir = tempdir()?;
         let mut archive_file = File::open(&archive_path)?;
-        let content = super::handle_tar_archive_streaming_with_limits(
+        let (content, _, _) = super::handle_tar_archive_streaming_with_limits(
             &mut archive_file,
             &archive_path,
             extraction_dir.path(),
             super::TarExtractionLimits { max_entries: 10, max_entry_bytes: 8, max_total_bytes: 16 },
             crate::archive::limits::ResourceLimits::default(),
+            false,
             None,
         )?;
 
@@ -2155,12 +2357,13 @@ mod tests {
 
         let aggregate_dir = tempdir()?;
         let mut aggregate_file = File::open(&archive_path)?;
-        let aggregate_content = super::handle_tar_archive_streaming_with_limits(
+        let (aggregate_content, _, _) = super::handle_tar_archive_streaming_with_limits(
             &mut aggregate_file,
             &archive_path,
             aggregate_dir.path(),
             super::TarExtractionLimits { max_entries: 10, max_entry_bytes: 8, max_total_bytes: 6 },
             crate::archive::limits::ResourceLimits::default(),
+            false,
             None,
         )?;
         let CompressedContent::ArchiveFiles(aggregate_entries) = aggregate_content else {
@@ -2171,12 +2374,13 @@ mod tests {
 
         let count_dir = tempdir()?;
         let mut count_file = File::open(&archive_path)?;
-        let count_content = super::handle_tar_archive_streaming_with_limits(
+        let (count_content, _, _) = super::handle_tar_archive_streaming_with_limits(
             &mut count_file,
             &archive_path,
             count_dir.path(),
             super::TarExtractionLimits { max_entries: 1, max_entry_bytes: 8, max_total_bytes: 16 },
             crate::archive::limits::ResourceLimits::default(),
+            false,
             None,
         )?;
         let CompressedContent::ArchiveFiles(count_entries) = count_content else {
@@ -3762,15 +3966,16 @@ mod tests {
     }
 
     #[test]
-    fn capped_writer_drops_bytes_past_cap() {
+    fn capped_writer_stops_decoding_past_cap() {
         use std::io::Write;
 
-        use super::CappedWriter;
+        use super::{CappedWriter, io_error_is_stream_cap};
 
         let mut sink = Vec::new();
         let mut capped = CappedWriter::new(&mut sink, 40);
-        // Report full consumption even though the tail is dropped.
-        assert_eq!(capped.write(&[0u8; 100]).unwrap(), 100);
+        // Stop the decoder at the cap while retaining the exact prefix.
+        let err = capped.write(&[0u8; 100]).unwrap_err();
+        assert!(io_error_is_stream_cap(&err), "unexpected error: {err}");
         assert!(capped.truncated());
         capped.flush().unwrap();
         assert_eq!(sink.len(), 40);
@@ -3780,6 +3985,108 @@ mod tests {
         assert_eq!(capped.write(&[0u8; 10]).unwrap(), 10);
         assert!(!capped.truncated());
         assert_eq!(sink.len(), 10);
+    }
+
+    #[test]
+    fn stream_to_file_capped_stops_reading_decoder_at_cap() -> anyhow::Result<()> {
+        use std::io::Read;
+
+        use super::{CompressedContent, stream_to_file_capped};
+
+        struct CountingZeroReader {
+            read_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Read for CountingZeroReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b'A');
+                self.read_bytes.fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
+                Ok(buf.len())
+            }
+        }
+
+        let dir = tempdir()?;
+        let out_path = dir.path().join("out.bin");
+        let read_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = CountingZeroReader { read_bytes: std::sync::Arc::clone(&read_bytes) };
+
+        let content = stream_to_file_capped(
+            reader,
+            &out_path,
+            false,
+            128,
+            crate::archive::limits::ResourceLimits::default(),
+            false,
+            None,
+        )?;
+        match content {
+            CompressedContent::RawFile(p) => {
+                assert_eq!(std::fs::metadata(&p)?.len(), 128);
+            }
+            other => panic!("expected RawFile, got {other:?}"),
+        }
+        // Only a single read chunk (32 KiB) should have been pulled from the infinite stream.
+        assert!(read_bytes.load(std::sync::atomic::Ordering::Relaxed) <= 64 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn is_safe_extract_path_rejects_windows_normalized_traversal_and_devices() {
+        use super::is_safe_extract_path;
+
+        assert!(is_safe_extract_path(Path::new("dir/file.txt")));
+        assert!(is_safe_extract_path(Path::new(".env")));
+        assert!(is_safe_extract_path(Path::new("dir/.hidden.yml")));
+        for bad in [
+            ".. /evil.txt",
+            "dir/.. /evil.txt",
+            ".../evil.txt",
+            ". /evil.txt",
+            "   /evil.txt",
+            "dir/.. ./evil.txt",
+            "CON",
+            "CON:stream",
+            "CONIN$",
+            "CONOUT$",
+            "dir/nul.txt",
+            "COM0",
+            "COM1.log",
+            "LPT0.txt",
+            "LPT9",
+            "a\\..\\b",
+        ] {
+            assert!(!is_safe_extract_path(Path::new(bad)), "should reject {bad:?}");
+        }
+        if cfg!(windows) {
+            assert!(!is_safe_extract_path(Path::new("C:foo.txt")));
+        }
+    }
+
+    #[test]
+    fn zip_extraction_normalizes_windows_backslashes_and_still_rejects_traversal()
+    -> anyhow::Result<()> {
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("config\\secrets.env", opts)?;
+            zip.write_all(b"TOKEN=synthetic_value")?;
+            zip.finish()?;
+        }
+        let entries = super::extract_zip_archive_in_memory(&buf, "test.zip")?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "test.zip!config/secrets.env");
+        assert_eq!(entries[0].1, b"TOKEN=synthetic_value");
+
+        let mut bad_buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bad_buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("a\\..\\evil.txt", opts)?;
+            zip.write_all(b"nope")?;
+            zip.finish()?;
+        }
+        assert!(super::extract_zip_archive_in_memory(&bad_buf, "bad.zip")?.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -3924,24 +4231,27 @@ mod unlimited_tests {
         tar.finish()?;
         drop(tar);
         let limits = TarExtractionLimits { max_entries: 1, max_entry_bytes: 1, max_total_bytes: 1 };
-        let bounded = handle_tar_archive_streaming_with_limits(
+        let (bounded, _, _) = handle_tar_archive_streaming_with_limits(
             &mut fs::File::open(&path)?,
             &path,
             dir.path(),
             limits,
             ResourceLimits::default(),
+            false,
             None,
         )?;
         assert!(matches!(bounded, CompressedContent::RawFile(_)));
         assert!(!dir.path().join("secret.txt").exists());
-        let CompressedContent::ArchiveFiles(unlimited) = handle_tar_archive_streaming_with_limits(
-            &mut fs::File::open(&path)?,
-            &path,
-            dir.path(),
-            limits,
-            ResourceLimits { unlimited: true },
-            None,
-        )?
+        let (CompressedContent::ArchiveFiles(unlimited), _, _) =
+            handle_tar_archive_streaming_with_limits(
+                &mut fs::File::open(&path)?,
+                &path,
+                dir.path(),
+                limits,
+                ResourceLimits { unlimited: true },
+                false,
+                None,
+            )?
         else {
             panic!("expected entries")
         };

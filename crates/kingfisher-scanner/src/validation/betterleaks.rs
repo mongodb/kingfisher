@@ -7,9 +7,9 @@ use base64::{
     Engine as _, alphabet,
     engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD as BASE64},
 };
-use chrono::{DateTime, SecondsFormat};
 use hmac::{Hmac, KeyInit, Mac};
 use http::StatusCode;
+use jiff::Timestamp;
 use kingfisher_core::ValidationOutcome;
 use kingfisher_rules::rule::{
     BetterleaksAccessMapHandler, BetterleaksExpr, BetterleaksExprSemantics, BetterleaksValidation,
@@ -268,9 +268,10 @@ impl FastlyTokenUsage<'_> {
         self.observed = true;
         let Value::Object(fields) = response else { return };
         let Some(Value::String(timestamp)) = fields.get("last_used_at") else { return };
-        self.last_used_at = DateTime::parse_from_rfc3339(timestamp)
+        self.last_used_at = timestamp
+            .parse::<Timestamp>()
             .ok()
-            .map(|time| time.to_utc().to_rfc3339_opts(SecondsFormat::AutoSi, true))
+            .map(|time| time.to_string())
             .filter(|timestamp| !timestamp.contains(self.credential));
     }
 }
@@ -286,6 +287,8 @@ struct Evaluator<'a> {
     upstream_semantics: bool,
     mutation_submitted: bool,
     fastly_token_usage: Option<FastlyTokenUsage<'a>>,
+    host_scheduler: Option<Arc<super::host_scheduler::HostScheduler>>,
+    http_request_gate: Option<&'a dyn super::engine::HttpRequestGate>,
     /// Cumulative cryptographic work for this program run.
     crypto_budget: kingfisher_rules::crypto::WorkBudget,
 }
@@ -315,10 +318,35 @@ pub async fn validate_with_evidence(
         client,
         allow_internal_ips,
         FASTLY_TOKEN_ENDPOINT,
+        None,
+        None,
     )
     .await
 }
 
+pub(crate) async fn validate_with_evidence_and_scheduler(
+    validation: &BetterleaksValidation,
+    captures: &[(String, String, usize, usize)],
+    globals: &LiquidObject,
+    client: &Client,
+    allow_internal_ips: bool,
+    host_scheduler: Option<Arc<super::host_scheduler::HostScheduler>>,
+    http_request_gate: Option<&dyn super::engine::HttpRequestGate>,
+) -> (BetterleaksValidationOutcome, Option<BetterleaksAnalysisEvidence>) {
+    validate_with_fastly_endpoint(
+        validation,
+        captures,
+        globals,
+        client,
+        allow_internal_ips,
+        FASTLY_TOKEN_ENDPOINT,
+        host_scheduler,
+        http_request_gate,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn validate_with_fastly_endpoint(
     validation: &BetterleaksValidation,
     captures: &[(String, String, usize, usize)],
@@ -326,8 +354,12 @@ async fn validate_with_fastly_endpoint(
     client: &Client,
     allow_internal_ips: bool,
     fastly_endpoint: &str,
+    host_scheduler: Option<Arc<super::host_scheduler::HostScheduler>>,
+    http_request_gate: Option<&dyn super::engine::HttpRequestGate>,
 ) -> (BetterleaksValidationOutcome, Option<BetterleaksAnalysisEvidence>) {
     let mut evaluator = evaluator(validation, captures, globals, client, allow_internal_ips, false);
+    evaluator.host_scheduler = host_scheduler;
+    evaluator.http_request_gate = http_request_gate;
     let fastly_enabled = cfg!(feature = "__cli-internals")
         && validation
             .capabilities
@@ -612,7 +644,7 @@ pub(crate) fn add_finding_globals(
 fn structured_global(globals: &LiquidObject, name: &str) -> Option<JsonValue> {
     let value = serde_json::to_value(globals.get(name)?).ok()?;
     if let JsonValue::String(source) = value {
-        serde_json::from_str(&source).ok()
+        serde_json::from_slice(source.as_bytes()).ok()
     } else {
         Some(value)
     }
@@ -697,6 +729,8 @@ fn evaluator<'a>(
             && validation.expr_semantics == BetterleaksExprSemantics::Betterleaks,
         mutation_submitted: false,
         fastly_token_usage: None,
+        host_scheduler: None,
+        http_request_gate: None,
         crypto_budget: Default::default(),
     }
 }
@@ -1251,9 +1285,9 @@ impl Evaluator<'_> {
                 &args.first().map(Value::as_string).unwrap_or_default(),
             )?)),
             "time.nowUnix" => Ok(Value::String(unix_timestamp().to_string())),
-            "time.nowRFC3339" => Ok(Value::String(
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            )),
+            "time.nowRFC3339" => {
+                Ok(Value::String(Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()))
+            }
             "now" | "date" | "duration" | "timezone" => expr_time::call(&name, &args),
             "env.get" => {
                 let name = args.first().map(Value::as_string).unwrap_or_default();
@@ -1494,9 +1528,21 @@ impl Evaluator<'_> {
         let raw_url = args.first().map(Value::as_string).unwrap_or_default();
         let url = Url::parse(&raw_url)
             .map_err(|_| anyhow!("Betterleaks validation produced an invalid URL"))?;
-        crate::validation::check_url_resolvable(&url, self.allow_internal_ips)
-            .await
-            .map_err(|_| anyhow!("Betterleaks validation URL was blocked"))?;
+        if let Err(err) =
+            crate::validation::check_url_resolvable(&url, self.allow_internal_ips).await
+        {
+            if let Some(scheduler) = &self.host_scheduler
+                && err.is::<crate::validation::http_validation::PermanentDnsError>()
+            {
+                scheduler.record_connect_failure(&url);
+            }
+            bail!("Betterleaks validation URL was blocked");
+        }
+        if let Some(scheduler) = &self.host_scheduler
+            && !scheduler.check_host(&url)
+        {
+            bail!("Betterleaks validation host temporarily unreachable");
+        }
 
         let may_mutate =
             self.revocation && !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
@@ -1513,16 +1559,35 @@ impl Evaluator<'_> {
         // Resolve deferred header/URL/builder errors before marking submission.
         let request =
             request.build().map_err(|_| anyhow!("Betterleaks request could not be built"))?;
+        let _host_permit = match &self.host_scheduler {
+            Some(scheduler) => match scheduler.acquire_if_healthy(&url).await {
+                Ok(permit) => permit,
+                Err(err) => bail!("Betterleaks validation skipped: {}", err.skip_reason()),
+            },
+            None => None,
+        };
         let records_fastly_usage =
             self.fastly_token_usage.as_ref().is_some_and(|usage| usage.matches_request(&request));
         if may_mutate {
             self.mutation_submitted = true;
         }
-        let response = self
-            .client
-            .execute(request)
-            .await
-            .map_err(|_| anyhow!("Betterleaks validation request failed"))?;
+        if let Some(gate) = self.http_request_gate {
+            gate.wait().await;
+        }
+        let response = match self.client.execute(request).await {
+            Ok(response) => {
+                if let Some(scheduler) = &self.host_scheduler {
+                    scheduler.record_success(&url);
+                }
+                response
+            }
+            Err(err) => {
+                if let Some(scheduler) = &self.host_scheduler {
+                    scheduler.record_reqwest_error(&url, &err);
+                }
+                return Err(anyhow!("Betterleaks validation request failed"));
+            }
+        };
         if response.url() != &url {
             bail!("Betterleaks validation request was redirected");
         }
@@ -1578,6 +1643,9 @@ impl Evaluator<'_> {
     async fn aws_validate(&mut self, args: &[Value]) -> Result<Value> {
         let access_key = args.first().map(Value::as_string).unwrap_or_default();
         let secret_key = args.get(1).map(Value::as_string).unwrap_or_default();
+        if let Some(gate) = self.http_request_gate {
+            gate.wait().await;
+        }
         let (result, details) = crate::validation::aws::validate_aws_credential_pair_detailed(
             &access_key,
             &secret_key,
@@ -1609,8 +1677,8 @@ impl Evaluator<'_> {
 
     async fn gcp_validate(&mut self, args: &[Value]) -> Result<Value> {
         let credential_json = args.first().map(Value::as_string).unwrap_or_default();
-        let mut parsed: JsonValue =
-            serde_json::from_str(&credential_json).context("GCP credential is not valid JSON")?;
+        let mut parsed: JsonValue = serde_json::from_slice(credential_json.as_bytes())
+            .context("GCP credential is not valid JSON")?;
         if parsed.get("token_uri").and_then(JsonValue::as_str).is_none_or(str::is_empty)
             && let Some(fields) = parsed.as_object_mut()
         {
@@ -1626,6 +1694,9 @@ impl Evaluator<'_> {
         )]);
         match credential_type {
             "service_account" => {
+                if let Some(gate) = self.http_request_gate {
+                    gate.wait().await;
+                }
                 match crate::validation::gcp::GcpValidator::global()?
                     .get_access_token_from_sa_json(&serde_json::to_string(&parsed)?)
                     .await
@@ -1682,6 +1753,9 @@ impl Evaluator<'_> {
                     ("client_secret", parsed["client_secret"].as_str().unwrap_or_default()),
                     ("refresh_token", parsed["refresh_token"].as_str().unwrap_or_default()),
                 ];
+                if let Some(gate) = self.http_request_gate {
+                    gate.wait().await;
+                }
                 let remote = self
                     .client
                     .post(token_uri)
@@ -1734,7 +1808,7 @@ impl Evaluator<'_> {
         if !super::azure::is_storage_account_name(&account) {
             return Ok(input_error("invalid_storage_account"));
         }
-        let date = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let date = Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S GMT").to_string();
         let canonical_headers = format!("x-ms-date:{date}\nx-ms-version:2023-11-03\n");
         let string_to_sign =
             format!("GET\n\n\n\n\n\n\n\n\n\n\n\n{canonical_headers}/{account}/\ncomp:list");
@@ -1806,7 +1880,7 @@ impl Evaluator<'_> {
         let parsed = Url::parse(&endpoint).context("invalid App Configuration endpoint")?;
         let host =
             parsed.host_str().ok_or_else(|| anyhow!("App Configuration endpoint has no host"))?;
-        let date = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let date = Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S GMT").to_string();
         let content_hash = BASE64.encode(Sha256::digest([]));
         let path = "/kv?api-version=1.0";
         let string_to_sign = format!("GET\n{path}\n{date};{host};{content_hash}");
@@ -1884,39 +1958,198 @@ impl Evaluator<'_> {
     }
 }
 
+fn push_xml_general_ref(
+    out: &mut String,
+    e: &quick_xml::events::BytesRef<'_>,
+) -> std::result::Result<(), ()> {
+    if let Some(ch) = e.resolve_char_ref().map_err(|_| ())? {
+        out.push(ch);
+        return Ok(());
+    }
+    match e.xml_content(quick_xml::XmlVersion::default()).as_ref() {
+        "amp" => out.push('&'),
+        "lt" => out.push('<'),
+        "gt" => out.push('>'),
+        "quot" => out.push('"'),
+        "apos" => out.push('\''),
+        _ => return Err(()),
+    }
+    Ok(())
+}
+
+fn parse_azure_error_xml(body: &str) -> Option<(String, String)> {
+    use quick_xml::{Reader, events::Event};
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let mut reader = Reader::from_str(body);
+    reader.config_mut().check_end_names = true;
+    let mut stack: Vec<String> = Vec::new();
+    let mut saw_root = false;
+    let mut code = String::new();
+    let mut message = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = e.local_name().as_ref().to_owned();
+                if stack.is_empty() {
+                    if saw_root || local != "Error" {
+                        return None;
+                    }
+                    saw_root = true;
+                }
+                stack.push(local);
+            }
+            Ok(Event::Empty(e)) => {
+                if stack.is_empty() {
+                    let local_name = e.local_name();
+                    if saw_root || local_name.as_ref() != "Error" {
+                        return None;
+                    }
+                    saw_root = true;
+                }
+            }
+            Ok(Event::End(_)) => {
+                stack.pop()?;
+            }
+            Ok(Event::Text(e)) => {
+                let text = e.xml_content(quick_xml::XmlVersion::default());
+                if stack.len() == 2 && stack[0] == "Error" {
+                    if stack[1] == "Code" {
+                        code.push_str(&text);
+                    } else if stack[1] == "Message" {
+                        message.push_str(&text);
+                    }
+                } else if stack.is_empty() && !text.trim().is_empty() {
+                    return None;
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let text = e.as_ref();
+                if stack.len() == 2 && stack[0] == "Error" {
+                    if stack[1] == "Code" {
+                        code.push_str(text);
+                    } else if stack[1] == "Message" {
+                        message.push_str(text);
+                    }
+                } else if stack.is_empty() {
+                    return None;
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if stack.len() == 2 && stack[0] == "Error" {
+                    if stack[1] == "Code" {
+                        push_xml_general_ref(&mut code, &e).ok()?;
+                    } else if stack[1] == "Message" {
+                        push_xml_general_ref(&mut message, &e).ok()?;
+                    }
+                } else if stack.is_empty() {
+                    return None;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+    (saw_root && stack.is_empty()).then_some((code, message))
+}
+
+fn parse_azure_containers_xml(body: &str) -> Option<Vec<String>> {
+    use quick_xml::{Reader, events::Event};
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let mut reader = Reader::from_str(body);
+    reader.config_mut().check_end_names = true;
+    let mut stack: Vec<String> = Vec::new();
+    let mut saw_root = false;
+    let mut containers = Vec::new();
+    let mut current_name: Option<String> = None;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = e.local_name().as_ref().to_owned();
+                if stack.is_empty() {
+                    if saw_root {
+                        return None;
+                    }
+                    saw_root = true;
+                }
+                stack.push(local);
+                if stack.len() == 4
+                    && stack[1] == "Containers"
+                    && stack[2] == "Container"
+                    && stack[3] == "Name"
+                {
+                    current_name = Some(String::new());
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let local_name = e.local_name();
+                let local = local_name.as_ref();
+                if stack.is_empty() {
+                    if saw_root {
+                        return None;
+                    }
+                    saw_root = true;
+                } else if stack.len() == 3
+                    && stack[1] == "Containers"
+                    && stack[2] == "Container"
+                    && local == "Name"
+                {
+                    containers.push(String::new());
+                }
+            }
+            Ok(Event::End(_)) => {
+                if stack.len() == 4
+                    && stack[1] == "Containers"
+                    && stack[2] == "Container"
+                    && stack[3] == "Name"
+                    && let Some(name) = current_name.take()
+                {
+                    containers.push(name);
+                }
+                stack.pop()?;
+            }
+            Ok(Event::Text(e)) => {
+                let text = e.xml_content(quick_xml::XmlVersion::default());
+                if let Some(name) = current_name.as_mut() {
+                    name.push_str(&text);
+                } else if stack.is_empty() && !text.trim().is_empty() {
+                    return None;
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let text = e.as_ref();
+                if let Some(name) = current_name.as_mut() {
+                    name.push_str(text);
+                } else if stack.is_empty() {
+                    return None;
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if let Some(name) = current_name.as_mut() {
+                    push_xml_general_ref(name, &e).ok()?;
+                } else if stack.is_empty() {
+                    return None;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+    (saw_root && stack.is_empty()).then_some(containers)
+}
+
 fn azure_response_fields(value: Value, storage: bool, requires_token: bool) -> Value {
-    #[derive(serde::Deserialize, Default)]
-    struct Error {
-        #[serde(rename = "Code", default)]
-        code: String,
-        #[serde(rename = "Message", default)]
-        message: String,
-    }
-    #[derive(serde::Deserialize, Default)]
-    struct Container {
-        #[serde(rename = "Name", default)]
-        name: String,
-    }
-    #[derive(serde::Deserialize, Default)]
-    struct Containers {
-        #[serde(rename = "Container", default)]
-        values: Vec<Container>,
-    }
-    #[derive(serde::Deserialize, Default)]
-    struct Storage {
-        #[serde(rename = "Containers", default)]
-        containers: Containers,
-    }
     let Value::Object(mut values) = value else {
         return value;
     };
     let body = values.get("body").map(Value::as_string).unwrap_or_default();
-    if let Ok(error) = quick_xml::de::from_str::<Error>(&body) {
-        if !error.code.is_empty() {
-            values.insert("error_code".into(), Value::String(error.code));
+    if let Some((code, message)) = parse_azure_error_xml(&body) {
+        if !code.is_empty() {
+            values.insert("error_code".into(), Value::String(code));
         }
-        if !error.message.is_empty() {
-            values.insert("error_message".into(), Value::String(error.message));
+        if !message.is_empty() {
+            values.insert("error_message".into(), Value::String(message));
         }
     }
     if let Some(Value::Object(json)) = values.get("json").cloned() {
@@ -1944,18 +2177,11 @@ fn azure_response_fields(value: Value, storage: bool, requires_token: bool) -> V
     }
     if storage
         && values.get("status").and_then(Value::as_i64) == Some(200)
-        && let Ok(parsed) = quick_xml::de::from_str::<Storage>(&body)
+        && let Some(containers) = parse_azure_containers_xml(&body)
     {
         values.insert(
             "containers".into(),
-            Value::Array(
-                parsed
-                    .containers
-                    .values
-                    .into_iter()
-                    .map(|container| Value::String(container.name))
-                    .collect(),
-            ),
+            Value::Array(containers.into_iter().map(Value::String).collect()),
         );
     }
     Value::Object(values)
@@ -3092,6 +3318,8 @@ mod tests {
                 &client,
                 true,
                 &format!("{}/tokens/self", provider.endpoint),
+                None,
+                None,
             )
             .await;
             assert_eq!(provider.request_count(), 1);
@@ -4767,6 +4995,8 @@ mod tests {
             mutation_submitted: false,
             fastly_token_usage: None,
             crypto_budget: Default::default(),
+            host_scheduler: None,
+            http_request_gate: None,
         };
         let array = BetterleaksExpr::Array {
             nodes: vec![string("read"), BetterleaksExpr::Integer { value: 42 }, string("write")],
@@ -4867,6 +5097,8 @@ mod tests {
             mutation_submitted: false,
             fastly_token_usage: None,
             crypto_budget: Default::default(),
+            host_scheduler: None,
+            http_request_gate: None,
         };
 
         assert_eq!(

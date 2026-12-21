@@ -21,7 +21,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use flate2::{Compression, Crc, read::GzDecoder, write::GzEncoder};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -41,6 +41,9 @@ const CL100K_SOURCE: &str =
     "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken";
 const CL100K_SHA256: &str = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7";
 const CL100K_LICENSE: &str = "crates/kingfisher-rules/data/cl100k-LICENSE.txt";
+const BIP39_WORDS: &str = "crates/kingfisher-rules/data/bip39-english.txt.gz";
+const BIP39_SOURCE: &str = "https://github.com/rust-bitcoin/rust-bip39/blob/4f182f06ce7ed707b547dbecc20128373200a89a/src/language/english.rs";
+const BIP39_WORDS_SHA256: &str = "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda";
 // A null entry records an upstream NOTICE that was absent (HTTP 404) at the pinned revision.
 type Sources = BTreeMap<String, Option<String>>;
 type Downloader = fn(&str, bool) -> Result<Option<String>>;
@@ -172,6 +175,20 @@ fn generate(root: &Path, mode: Option<&str>) -> Result<()> {
          Kingfisher stores the original byte-pair ranks in a compact format.\n\n\
          {cl100k_license}"
     ));
+    // The indices in this list are significant. Check the canonical LF-separated
+    // words, independently of the compressed file's provenance hash.
+    let mut words_text = Vec::new();
+    std::io::Read::read_to_end(
+        &mut GzDecoder::new(fs::File::open(root.join(BIP39_WORDS))?),
+        &mut words_text,
+    )?;
+    ensure!(digest(&words_text) == BIP39_WORDS_SHA256, "BIP-39 English wordlist digest mismatch");
+    notices.push_str(&format!(
+        "\n===== BIP-39 English wordlist (CC0-1.0) =====\n\n\
+         Source: {BIP39_SOURCE}\n\
+         Kingfisher stores the 2,048 words in their original order, one per line.\n\
+         https://creativecommons.org/publicdomain/zero/1.0/\n"
+    ));
     let license = fs::read_to_string(root.join("LICENSE"))?;
     notices.push_str(&format!(
         "\n===== Kingfisher first-party rules and detector exceptions (Apache-2.0) =====\n\n\
@@ -198,11 +215,16 @@ fn generate(root: &Path, mode: Option<&str>) -> Result<()> {
         "archive contains unused inputs; run --refresh"
     );
 
-    let bundle = rule_bundle(&[
-        ("betterleaks.yml", &yaml),
-        ("kingfisher.yml", &kingfisher_yaml),
-        ("veles.yml", &veles_yaml),
-    ])?;
+    let analyze_sources =
+        extract_betterleaks_analyze_sources(&contents, &betterleaks_capabilities)?;
+    let bundle = rule_bundle(
+        &[
+            ("betterleaks.yml", &yaml),
+            ("kingfisher.yml", &kingfisher_yaml),
+            ("veles.yml", &veles_yaml),
+        ],
+        &analyze_sources,
+    )?;
     let docs = builtin_docs::generate_builtin_rules_page(&[&yaml, &veles_yaml, &kingfisher_yaml])?;
     let mut artifacts = BTreeMap::from([
         (format!("{RULES}/data/betterleaks.toml.gz"), gzip(contents.as_bytes())?),
@@ -254,6 +276,9 @@ fn generate(root: &Path, mode: Option<&str>) -> Result<()> {
         "tools/rule-bundle/Cargo.toml",
         "tools/rule-bundle/src/main.rs",
         "crates/kingfisher-rules/Cargo.toml",
+        "crates/kingfisher-rules/build.rs",
+        "crates/kingfisher-rules/data/legacy-rule-aliases.yml",
+        BIP39_WORDS,
         "crates/kingfisher-rules/build_support/betterleaks.rs",
         "crates/kingfisher-rules/build_support/builtin_docs.rs",
         "crates/kingfisher-rules/build_support/imported_capabilities.rs",
@@ -289,7 +314,7 @@ fn generate(root: &Path, mode: Option<&str>) -> Result<()> {
         artifacts.iter().map(|(path, bytes)| (path, digest(bytes))).collect();
     let mut manifest = json!({
         "schema_version": 1,
-        "bundle_format": "gzip / KFRULES v1 / generated YAML",
+        "bundle_format": "gzip / KFRULES v1 / compact JSON with shared filters",
         "transformation": "Kingfisher imports upstream rules, applies operational overlays, and includes first-party provider rules and reviewed exceptions; imported rules are modified derivatives, not verbatim upstream files.",
         "betterleaks": {"repository": "https://github.com/betterleaks/betterleaks", "revision": BETTERLEAKS_REVISION, "license": "MIT"},
         "veles": {"repository": "https://github.com/google/osv-scalibr", "revision": revision, "license": "Apache-2.0"},
@@ -300,8 +325,13 @@ fn generate(root: &Path, mode: Option<&str>) -> Result<()> {
             "license": "Apache-2.0",
             "policy": "First-party provider rules and reviewed detector exceptions are bundled under the kingfisher.* namespace with source provenance.",
         },
+        "bip39_english": {
+            "source": BIP39_SOURCE,
+            "wordlist_sha256": BIP39_WORDS_SHA256,
+            "license": "CC0-1.0",
+        },
         "tokenizer": {
-            "format": "gzip / KFBPE v1 / rank-ordered token bytes",
+            "format": "gzip / KFBPE v2 / single-byte tokens and tiered merge ranks",
             "source": CL100K_SOURCE,
             "source_sha256": CL100K_SHA256,
             "license": "MIT",
@@ -671,11 +701,151 @@ fn rule_provenance(
 }
 
 #[cfg(feature = "refresh")]
-fn download(url: &str, optional: bool) -> Result<Option<String>> {
-    use std::io::Read;
-    use std::sync::LazyLock;
+const ALLOWED_UPSTREAM_HOSTS: &[&str] = &[
+    "raw.githubusercontent.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "openaipublic.blob.core.windows.net",
+    "creativecommons.org",
+];
 
-    use reqwest::{Certificate, StatusCode, blocking::Client, redirect::Policy};
+#[cfg(feature = "refresh")]
+fn is_global_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || a == 0
+                || (a == 100 && (b & 0b1100_0000) == 64)
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_global_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            let is_benchmarking = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0;
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0;
+            let is_6to4 = seg[0] == 0x2002;
+            let is_global_unicast = (seg[0] & 0xe000) == 0x2000;
+            is_global_unicast
+                && !v6.is_unspecified()
+                && !v6.is_loopback()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+                && !is_doc
+                && !is_benchmarking
+                && !is_teredo
+                && !is_6to4
+        }
+    }
+}
+
+#[cfg(feature = "refresh")]
+fn validate_download_url_syntax(url: &reqwest::Url) -> Result<(&str, u16)> {
+    ensure!(url.scheme() == "https", "refusing non-HTTPS source URL: {url}");
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "refusing source URL with userinfo: {url}"
+    );
+    let port = url.port_or_known_default().context("source URL lacks port")?;
+    ensure!(port == 443, "refusing source URL on non-443 port {port}: {url}");
+    let host = url.host_str().context("source URL lacks host")?;
+    ensure!(
+        ALLOWED_UPSTREAM_HOSTS.iter().any(|allowed| host.eq_ignore_ascii_case(allowed)),
+        "refusing source URL outside allowed upstream hosts: {host}"
+    );
+    Ok((host, port))
+}
+
+#[cfg(feature = "refresh")]
+fn validate_download_target(url: &reqwest::Url) -> Result<()> {
+    use std::net::ToSocketAddrs;
+
+    let (host, port) = validate_download_url_syntax(url)?;
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .with_context(|| format!("failed to resolve source host {host}"))?
+        .collect();
+    ensure!(!addrs.is_empty(), "source host {host} resolved to no addresses");
+    for addr in addrs {
+        ensure!(
+            is_global_ip(addr.ip()),
+            "refusing non-public resolved address {} for source host {host}",
+            addr.ip()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "refresh")]
+fn download(url: &str, optional: bool) -> Result<Option<String>> {
+    download_with_validator(url, optional, validate_download_target)
+}
+
+#[cfg(feature = "refresh")]
+struct PublicOnlyDnsResolver;
+
+#[cfg(feature = "refresh")]
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            use std::net::ToSocketAddrs;
+
+            let addrs: Vec<_> = (host.as_str(), 0)
+                .to_socket_addrs()
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("source host {host} resolved to no addresses"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if !is_global_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing non-public resolved address {} for source host {host}",
+                            addr.ip()
+                        ),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+#[cfg(feature = "refresh")]
+fn download_with_validator<F>(
+    url: &str,
+    optional: bool,
+    validate_target: F,
+) -> Result<Option<String>>
+where
+    F: Fn(&reqwest::Url) -> Result<()>,
+{
+    use std::io::Read;
+    use std::sync::{Arc, LazyLock};
+
+    use reqwest::{Certificate, StatusCode, Url, blocking::Client, redirect::Policy};
+
+    const MAX_REDIRECTS: usize = 10;
 
     static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
         // Keep the Mozilla root set used by the original downloader.
@@ -687,13 +857,14 @@ fn download(url: &str, optional: bool) -> Result<Option<String>> {
             .tls_backend_rustls()
             .tls_certs_only(roots)
             .user_agent("kingfisher-rule-bundle")
-            .redirect(Policy::limited(10))
+            .redirect(Policy::none())
             .referer(false)
+            .no_proxy()
+            .dns_resolver(Arc::new(PublicOnlyDnsResolver))
             .timeout(None)
             // Cargo can enable decompression elsewhere in the workspace. Pinned
             // inputs must arrive byte-for-byte, including gzip source archives.
             .no_gzip()
-            .no_brotli()
             .no_deflate()
             .no_zstd()
             .build()
@@ -702,12 +873,38 @@ fn download(url: &str, optional: bool) -> Result<Option<String>> {
     eprintln!("Fetching {url}");
     let client =
         CLIENT.as_ref().map_err(|error| anyhow::anyhow!("build source downloader: {error}"))?;
-    let mut response = client.get(url).send().with_context(|| format!("failed to fetch {url}"))?;
+    let mut current_url = Url::parse(url).with_context(|| format!("invalid source URL: {url}"))?;
+    let mut hops = 0usize;
+    let mut response = loop {
+        validate_target(&current_url)?;
+        let resp = client
+            .get(current_url.clone())
+            .send()
+            .with_context(|| format!("failed to fetch {current_url}"))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .with_context(|| format!("failed to fetch {url}: unresolved redirect ({status})"))?
+                .to_str()
+                .context("redirect Location header is not valid ASCII")?;
+            ensure!(
+                hops < MAX_REDIRECTS,
+                "failed to fetch {url}: exceeded {MAX_REDIRECTS} redirects"
+            );
+            current_url = current_url
+                .join(location)
+                .with_context(|| format!("invalid redirect target {location:?}"))?;
+            hops += 1;
+            continue;
+        }
+        break resp;
+    };
     let status = response.status();
     if optional && status == StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    ensure!(!status.is_redirection(), "failed to fetch {url}: unresolved redirect ({status})");
     response.error_for_status_ref().with_context(|| format!("failed to fetch {url}"))?;
 
     let mut bytes = Vec::new();
@@ -738,19 +935,56 @@ fn hex_digest(digest: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn encode_tiered_ranks(values: &[u32], out: &mut Vec<u8>) -> Result<()> {
+    let mut tiers = vec![0u8; values.len().div_ceil(4)];
+    let mut lo = Vec::with_capacity(values.len());
+    let mut t1_hi: Vec<u8> = Vec::new();
+    let mut t2_hi: Vec<u8> = Vec::new();
+    let mut t3_hi: Vec<u8> = Vec::new();
+    for (i, &v) in values.iter().enumerate() {
+        ensure!(v < 131_072, "cl100k rank {v} exceeds tiered encoding limit");
+        lo.push((v & 0xff) as u8);
+        let tier = if v < 256 {
+            0u8
+        } else if v < 4096 {
+            t1_hi.push((v >> 8) as u8);
+            1u8
+        } else if v < 65_536 {
+            t2_hi.push((v >> 8) as u8);
+            2u8
+        } else {
+            t3_hi.push(((v - 65_536) >> 8) as u8);
+            3u8
+        };
+        tiers[i >> 2] |= tier << ((i & 3) * 2);
+    }
+    let mut t1_packed = vec![0u8; t1_hi.len().div_ceil(2)];
+    for (i, &nibble) in t1_hi.iter().enumerate() {
+        if (i & 1) == 0 {
+            t1_packed[i >> 1] |= nibble & 0x0f;
+        } else {
+            t1_packed[i >> 1] |= (nibble & 0x0f) << 4;
+        }
+    }
+    out.extend_from_slice(&tiers);
+    out.extend_from_slice(&lo);
+    out.extend_from_slice(&t1_packed);
+    out.extend_from_slice(&t2_hi);
+    out.extend_from_slice(&t3_hi);
+    Ok(())
+}
+
 fn compact_vocabulary() -> Result<Vec<u8>> {
     // Decode the pinned dependency's ranks through its public API and reconstruct the upstream
     // text to verify that the compact vocabulary has the same rank assignments.
     let tokenizer = tiktoken_rs::cl100k_base_singleton();
     let mut source_hash = Sha256::new();
-    let mut bytes = tokenizer_data::MAGIC.to_vec();
-    bytes.extend(tokenizer_data::MERGEABLE_RANKS.to_le_bytes());
+    let mut tokens: Vec<Vec<u8>> = Vec::with_capacity(tokenizer_data::MERGEABLE_RANKS as usize);
     for rank in 0..tokenizer_data::MERGEABLE_RANKS {
         let token = tokenizer.decode_bytes(&[rank])?;
         ensure!(!token.is_empty(), "empty cl100k token at rank {rank}");
-        bytes.push(u8::try_from(token.len()).context("cl100k token exceeds compact length limit")?);
         source_hash.update(format!("{} {rank}\n", BASE64.encode(&token)));
-        bytes.extend(token);
+        tokens.push(token);
     }
     ensure!(
         tokenizer.decode_bytes(&[tokenizer_data::MERGEABLE_RANKS]).is_err(),
@@ -758,14 +992,48 @@ fn compact_vocabulary() -> Result<Vec<u8>> {
     );
     ensure!(hex_digest(&source_hash.finalize()) == CL100K_SHA256, "cl100k source digest mismatch");
 
-    // Retain the former build script's deterministic gzip header and miniz level 9 stream.
-    let mut gzip = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 2, 255];
-    gzip.extend(miniz_oxide::deflate::compress_to_vec(&bytes, 9));
-    let mut crc = Crc::new();
-    crc.update(&bytes);
-    gzip.extend(crc.sum().to_le_bytes());
-    gzip.extend(crc.amount().to_le_bytes());
-    Ok(gzip)
+    let base_count = tokenizer_data::BASE_RANKS as usize;
+    let merge_count = (tokenizer_data::MERGEABLE_RANKS - tokenizer_data::BASE_RANKS) as usize;
+    let mut tok2rank: std::collections::HashMap<&[u8], u32> =
+        std::collections::HashMap::with_capacity(tokens.len());
+    let mut base_bytes = Vec::with_capacity(base_count);
+    for (rank, token) in tokens.iter().enumerate().take(base_count) {
+        ensure!(token.len() == 1, "expected single-byte cl100k base token at rank {rank}");
+        base_bytes.push(token[0]);
+        ensure!(tok2rank.insert(token.as_slice(), rank as u32).is_none(), "duplicate base token");
+    }
+
+    let mut lefts = Vec::with_capacity(merge_count);
+    let mut rights = Vec::with_capacity(merge_count);
+    for (rank, token) in tokens.iter().enumerate().skip(base_count) {
+        let mut best: Option<(u32, u32)> = None;
+        for split in 1..token.len() {
+            if let (Some(&a), Some(&b)) =
+                (tok2rank.get(&token[..split]), tok2rank.get(&token[split..]))
+            {
+                let better = match best {
+                    None => true,
+                    Some((ba, bb)) => (a + b, a) < (ba + bb, ba),
+                };
+                if better {
+                    best = Some((a, b));
+                }
+            }
+        }
+        let (a, b) =
+            best.with_context(|| format!("cl100k token at rank {rank} is unsplittable"))?;
+        lefts.push(a);
+        rights.push(b);
+        tok2rank.insert(token.as_slice(), rank as u32);
+    }
+
+    let mut bytes = tokenizer_data::MAGIC.to_vec();
+    bytes.extend(tokenizer_data::MERGEABLE_RANKS.to_le_bytes());
+    bytes.extend_from_slice(&base_bytes);
+    encode_tiered_ranks(&lefts, &mut bytes)?;
+    encode_tiered_ranks(&rights, &mut bytes)?;
+
+    gzip(&bytes)
 }
 
 fn gzip(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -775,13 +1043,220 @@ fn gzip(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(encoder.finish()?)
 }
 
-fn rule_bundle(files: &[(&str, &str)]) -> Result<Vec<u8>> {
+fn extract_betterleaks_analyze_sources(
+    toml_source: &str,
+    capabilities_yaml: &str,
+) -> Result<BTreeMap<String, String>> {
+    #[derive(Deserialize)]
+    struct RuleAnalyze {
+        id: String,
+        #[serde(default)]
+        analyze: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct ConfigAnalyze {
+        #[serde(default)]
+        rules: Vec<RuleAnalyze>,
+    }
+    #[derive(Deserialize)]
+    struct CapabilityAnalyze {
+        #[serde(default)]
+        analyze_override: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct CapabilityOverlayAnalyze {
+        #[serde(default)]
+        rules: BTreeMap<String, CapabilityAnalyze>,
+    }
+    let config: ConfigAnalyze = toml::from_str(toml_source)
+        .context("failed to read Betterleaks rule analyze sources from TOML")?;
+    let mut sources = BTreeMap::new();
+    for rule in config.rules {
+        if let Some(analyze) = rule.analyze.filter(|s| !s.trim().is_empty()) {
+            sources.insert(format!("betterleaks.{}", rule.id), analyze);
+        }
+    }
+    let overlay: CapabilityOverlayAnalyze = yaml_serde::from_str(capabilities_yaml)
+        .context("failed to read Betterleaks analyze overrides from capability overlay")?;
+    for (rule_id, cap) in overlay.rules {
+        if let Some(analyze) = cap.analyze_override.filter(|s| !s.trim().is_empty()) {
+            sources.insert(format!("betterleaks.{rule_id}"), analyze);
+        }
+    }
+    Ok(sources)
+}
+
+fn compact_betterleaks_program(program: &mut Value, analyze_source: Option<&str>) {
+    let Some(obj) = program.as_object_mut() else {
+        return;
+    };
+    let semantics = match obj.get("expr_semantics").and_then(Value::as_str) {
+        Some("betterleaks") => betterleaks::BetterleaksExprSemantics::Betterleaks,
+        _ => betterleaks::BetterleaksExprSemantics::Legacy,
+    };
+    if let (Some(source), Some(expr_ast)) =
+        (obj.get("source").and_then(Value::as_str).map(str::to_owned), obj.get("expression"))
+        && let Ok(mut reparsed) = betterleaks::parse_custom_provider_expression(&source, semantics)
+    {
+        reparsed.sort_all_objects();
+        if &reparsed == expr_ast {
+            obj.insert("expression".into(), Value::String(source));
+            obj.remove("source");
+        }
+    }
+    if let (Some(src), Some(analyze_ast)) = (analyze_source, obj.get("analyze"))
+        && let Ok(mut reparsed) = betterleaks::parse_custom_provider_expression(src, semantics)
+    {
+        reparsed.sort_all_objects();
+        if &reparsed == analyze_ast {
+            obj.insert("analyze".into(), Value::String(src.to_owned()));
+        }
+    }
+}
+
+fn is_binary_or(expr: &Value) -> Option<(&Value, &Value)> {
+    let obj = expr.as_object()?;
+    if obj.get("kind")?.as_str()? == "binary" && obj.get("operator")?.as_str()? == "||" {
+        Some((obj.get("left")?, obj.get("right")?))
+    } else {
+        None
+    }
+}
+
+fn compact_bundle_value(name: &str, value: &mut Value, analyze_sources: &BTreeMap<String, String>) {
+    let Some(root) = value.as_object_mut() else {
+        return;
+    };
+    let Some(rules) = root.get_mut("rules").and_then(Value::as_array_mut) else {
+        return;
+    };
+
+    for rule in rules.iter_mut() {
+        let Some(rule_obj) = rule.as_object_mut() else {
+            continue;
+        };
+        let rule_id = rule_obj.get("id").and_then(Value::as_str).map(str::to_owned);
+        let analyze_src =
+            rule_id.as_deref().and_then(|id| analyze_sources.get(id)).map(String::as_str);
+        for (field, analyze) in [("validation", analyze_src), ("revocation", None)] {
+            if let Some(entry) = rule_obj.get_mut(field).and_then(Value::as_object_mut)
+                && entry.get("type").and_then(Value::as_str) == Some("Betterleaks")
+                && let Some(content) = entry.get_mut("content")
+            {
+                compact_betterleaks_program(content, analyze);
+            }
+        }
+    }
+
+    if name != "betterleaks.yml" {
+        return;
+    }
+
+    // Hoist the shared Betterleaks global filter out of each rule while preserving exact
+    // left-associative `((global || rule) || override)` AST structure on load.
+    let global_filter = rules.iter().find_map(|rule| {
+        let filter = rule.get("betterleaks_filter")?;
+        let (left, _) = is_binary_or(filter)?;
+        // If `left` is itself `gf || rule_f`, use the deeper `gf`; otherwise check whether
+        // `left` matches exact filters across the catalog.
+        if rules.iter().any(|other| other.get("betterleaks_filter") == Some(left)) {
+            Some(left.clone())
+        } else {
+            None
+        }
+    });
+    let Some(global_filter) = global_filter else {
+        return;
+    };
+
+    let mut skip_ids = Vec::new();
+    let mut suffixes = serde_json::Map::new();
+    let mut can_hoist_all = true;
+    for rule in rules.iter() {
+        let Some(filter) = rule.get("betterleaks_filter") else {
+            continue;
+        };
+        if filter == &global_filter {
+            continue;
+        }
+        if let Some((left, _)) = is_binary_or(filter) {
+            if left == &global_filter {
+                continue;
+            }
+            if let Some((inner_left, _)) = is_binary_or(left)
+                && inner_left == &global_filter
+            {
+                continue;
+            }
+        }
+        can_hoist_all = false;
+        break;
+    }
+    if !can_hoist_all {
+        return;
+    }
+
+    for rule in rules.iter_mut() {
+        let Some(rule_obj) = rule.as_object_mut() else {
+            continue;
+        };
+        let Some(rule_id) = rule_obj.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        let Some(filter) = rule_obj.remove("betterleaks_filter") else {
+            skip_ids.push(Value::String(rule_id));
+            continue;
+        };
+        if filter == global_filter {
+            continue;
+        }
+        if let Some((left, right)) = is_binary_or(&filter) {
+            if left == &global_filter {
+                rule_obj.insert("betterleaks_filter".into(), right.clone());
+                continue;
+            }
+            if let Some((inner_left, inner_right)) = is_binary_or(left)
+                && inner_left == &global_filter
+            {
+                rule_obj.insert("betterleaks_filter".into(), inner_right.clone());
+                suffixes.insert(rule_id, right.clone());
+                continue;
+            }
+        }
+        rule_obj.insert("betterleaks_filter".into(), filter);
+    }
+
+    root.insert("betterleaks_global_filter".into(), global_filter);
+    if !skip_ids.is_empty() {
+        root.insert("betterleaks_skip_global_filter".into(), Value::Array(skip_ids));
+    }
+    if !suffixes.is_empty() {
+        root.insert("betterleaks_filter_suffixes".into(), Value::Object(suffixes));
+    }
+}
+
+fn rule_bundle(
+    files: &[(&str, &str)],
+    analyze_sources: &BTreeMap<String, String>,
+) -> Result<Vec<u8>> {
     let mut bytes = b"KFRULES\x01".to_vec();
     for (name, contents) in files {
+        // Store compact JSON (valid YAML 1.2) inside the embedded bundle so it compresses
+        // smaller, uses less cached memory, and deserializes faster while keeping the
+        // checked-in generated/rules/*.yml files human-readable.
+        let mut value: Value = yaml_serde::from_str(contents)
+            .with_context(|| format!("invalid YAML while bundling {name}"))?;
+        // Workspace dependencies may enable serde_json's preserve_order feature; keep canonical
+        // key ordering identical in both standalone and workspace builds.
+        value.sort_all_objects();
+        compact_bundle_value(name, &mut value, analyze_sources);
+        value.sort_all_objects();
+        let compact = serde_json::to_vec(&value)
+            .with_context(|| format!("failed to compact rule bundle entry {name}"))?;
         bytes.extend(u32::try_from(name.len())?.to_le_bytes());
-        bytes.extend(u64::try_from(contents.len())?.to_le_bytes());
+        bytes.extend(u64::try_from(compact.len())?.to_le_bytes());
         bytes.extend(name.as_bytes());
-        bytes.extend(contents.as_bytes());
+        bytes.extend_from_slice(&compact);
     }
     bytes.extend(0_u32.to_le_bytes());
     gzip(&bytes)
@@ -877,11 +1352,18 @@ mod download_tests {
         response
     }
 
+    fn download_local(url: &str, optional: bool) -> Result<Option<String>> {
+        download_with_validator(url, optional, |_| Ok(()))
+    }
+
     #[test]
     fn download_text_preserves_bytes_and_sets_user_agent() {
         let text = "pinned source: café\n";
         let server = DownloadServer::new(vec![download_response(200, &[], text.as_bytes())]);
-        assert_eq!(download(&server.url("/rules.yml"), false).unwrap().as_deref(), Some(text));
+        assert_eq!(
+            download_local(&server.url("/rules.yml"), false).unwrap().as_deref(),
+            Some(text)
+        );
         let request = server.request().to_ascii_lowercase();
         assert!(request.starts_with("get /rules.yml http/1.1\r\n"), "{request}");
         assert!(request.contains("\r\nuser-agent: kingfisher-rule-bundle\r\n"), "{request}");
@@ -892,7 +1374,7 @@ mod download_tests {
         let archive = gzip(b"pinned binary source\n").unwrap();
         let response = download_response(200, &[("Content-Encoding", "gzip")], &archive);
         let server = DownloadServer::new(vec![response]);
-        let downloaded = download(&server.url("/source.gz"), false).unwrap().unwrap();
+        let downloaded = download_local(&server.url("/source.gz"), false).unwrap().unwrap();
         assert_eq!(downloaded, format!("base64:{}", BASE64.encode(&archive)));
         assert_eq!(decode_archived_source("source.gz", &downloaded).unwrap(), archive);
         assert!(!server.request().to_ascii_lowercase().contains("\r\naccept-encoding:"));
@@ -901,7 +1383,7 @@ mod download_tests {
     #[test]
     fn download_rejects_non_utf8_text() {
         let server = DownloadServer::new(vec![download_response(200, &[], &[0xff, 0xfe])]);
-        let error = download(&server.url("/rules.yml"), false).unwrap_err();
+        let error = download_local(&server.url("/rules.yml"), false).unwrap_err();
         assert!(error.to_string().contains("non-UTF-8 source"), "{error:#}");
     }
 
@@ -913,10 +1395,10 @@ mod download_tests {
             .collect();
         let server = DownloadServer::new(responses);
         let url = server.url("/NOTICE");
-        assert_eq!(download(&url, true).unwrap(), None);
-        assert!(download(&url, false).is_err());
-        assert!(download(&url, true).is_err());
-        assert!(download(&url, true).is_err());
+        assert_eq!(download_local(&url, true).unwrap(), None);
+        assert!(download_local(&url, false).is_err());
+        assert!(download_local(&url, true).is_err());
+        assert!(download_local(&url, true).is_err());
     }
 
     #[test]
@@ -926,7 +1408,7 @@ mod download_tests {
         responses.push(download_response(200, &[], b"pinned source"));
         let server = DownloadServer::new(responses);
         assert_eq!(
-            download(&server.url("/original"), false).unwrap().as_deref(),
+            download_local(&server.url("/original"), false).unwrap().as_deref(),
             Some("pinned source")
         );
         assert!(server.request().starts_with("GET /original HTTP/1.1\r\n"));
@@ -939,7 +1421,7 @@ mod download_tests {
     fn download_rejects_more_than_ten_redirects() {
         let redirect = download_response(302, &[("Location", "/next")], b"");
         let server = DownloadServer::new(vec![redirect; 11]);
-        assert!(download(&server.url("/original"), false).is_err());
+        assert!(download_local(&server.url("/original"), false).is_err());
         for _ in 0..11 {
             server.request();
         }
@@ -948,8 +1430,32 @@ mod download_tests {
     #[test]
     fn download_rejects_redirect_without_destination() {
         let server = DownloadServer::new(vec![download_response(302, &[], b"unresolved redirect")]);
-        let error = download(&server.url("/original"), true).unwrap_err();
+        let error = download_local(&server.url("/original"), true).unwrap_err();
         assert!(error.to_string().contains("unresolved redirect"), "{error:#}");
+    }
+
+    #[test]
+    fn download_rejects_localhost_and_disallowed_redirect_targets() {
+        let server = DownloadServer::new(vec![download_response(
+            302,
+            &[("Location", "https://169.254.169.254/latest/meta-data/")],
+            b"",
+        )]);
+        // Direct production download refuses non-HTTPS / loopback immediately.
+        assert!(download(&server.url("/original"), false).is_err());
+        // Redirect target validation refuses non-allowlisted / metadata hosts on follow-up hops.
+        let error = download_with_validator(&server.url("/original"), false, |target| {
+            if target.host_str() == Some("127.0.0.1") {
+                Ok(())
+            } else {
+                validate_download_target(target)
+            }
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("outside allowed upstream hosts"),
+            "unexpected redirect error: {error:#}"
+        );
     }
 }
 
@@ -1229,5 +1735,54 @@ exceptions:
         let empty = root.path().join("custom-rules/empty");
         fs::create_dir_all(&empty).unwrap();
         assert!(read_provider_rule_dir(root.path(), "custom-rules/empty").is_err());
+    }
+
+    #[cfg(feature = "refresh")]
+    #[test]
+    fn download_url_and_ip_validation_rejects_unsafe_targets() {
+        use std::net::IpAddr;
+
+        for allowed in [
+            "https://raw.githubusercontent.com/betterleaks/betterleaks/abc/config/betterleaks.toml",
+            "https://github.com/rust-bitcoin/rust-bip39/blob/abc/src/language/english.rs",
+            "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
+            "https://creativecommons.org/licenses/by-sa/4.0/legalcode.txt",
+        ] {
+            let parsed = reqwest::Url::parse(allowed).unwrap();
+            assert!(validate_download_url_syntax(&parsed).is_ok(), "{allowed}");
+        }
+
+        for rejected in [
+            "http://raw.githubusercontent.com/betterleaks/betterleaks/abc/file",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1/secret",
+            "https://attacker.example/file",
+            "https://raw.githubusercontent.com:8443/file",
+            "https://user:pass@raw.githubusercontent.com/file",
+            "https://raw.githubusercontent.com.attacker.example/file",
+        ] {
+            let parsed = reqwest::Url::parse(rejected).unwrap();
+            assert!(validate_download_url_syntax(&parsed).is_err(), "{rejected}");
+        }
+
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "::ffff:169.254.169.254",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!is_global_ip(ip), "{blocked}");
+        }
+        assert!(is_global_ip("140.82.112.4".parse().unwrap()));
+        assert!(is_global_ip("2606:50c0:8000::154".parse().unwrap()));
     }
 }

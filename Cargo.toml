@@ -21,8 +21,6 @@ publish = ["crates-io"]
 
 [workspace.dependencies]
 anyhow = "1.0"
-bip32 = { version = "0.6.0", default-features = false, features = ["secp256k1", "alloc"] }
-bip39 = { version = "3.0.0", default-features = false, features = ["std", "zeroize"] }
 thiserror = "2.0.21"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -32,7 +30,7 @@ regex = "1.13"
 regex-automata = { version = "0.4.19", default-features = false, features = ["std", "meta", "hybrid"] }
 regex-syntax = "0.8"
 bstr = { version = "1.14", features = ["serde"] }
-smallvec = { version = "1.16.6", features = ["const_generics", "const_new", "union"] }
+smallvec = { version = "1.16.6", features = ["const_generics", "const_new", "serde", "union"] }
 parking_lot = "0.13"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # Cache compatibility includes the exact binding/native crate build identity.
@@ -46,7 +44,6 @@ sha3 = { version = "0.12", default-features = false }
 hmac = "0.13"
 base64 = "0.23"
 percent-encoding = "2.3"
-time = "0.3"
 uuid = "1.29.3"
 rand = "0.10"
 hex = "0.4"
@@ -59,7 +56,7 @@ thread_local = "1.1.10"
 
 [package]
 name = "kingfisher-bin"
-version = "2.23.0"
+version = "2.24.0"
 description = "MongoDB's blazingly fast and accurate secret scanning, validation, blast radius mapping, and secret revocation tool"
 edition.workspace = true
 rust-version.workspace = true
@@ -118,9 +115,9 @@ kingfisher-bin = "= 2.11.0-1"
 
 [dependencies]
 # Library crates
-kingfisher-core = { version = "3.0.0", path = "crates/kingfisher-core" }
-kingfisher-rules = { version = "4.0.2", path = "crates/kingfisher-rules" }
-kingfisher-scanner = { version = "5.0.2", path = "crates/kingfisher-scanner", features = ["validation", "archives", "context", "extraction", "git", "__cli-internals"] }
+kingfisher-core = { version = "3.0.1", path = "crates/kingfisher-core" }
+kingfisher-rules = { version = "4.1.0", path = "crates/kingfisher-rules" }
+kingfisher-scanner = { version = "6.0.0", path = "crates/kingfisher-scanner", features = ["validation", "archives", "context", "extraction", "git", "__cli-internals"] }
 
 clap = { version = "4.6", default-features = false, features = [
     "derive",
@@ -135,10 +132,8 @@ anyhow = "1.0"
 bstr = { version = "1.14", features = ["serde"] }
 fixedbitset = "0.5.9"
 # Native repository access, clone/fetch, authentication, and checkout (no Git executable).
-gix = { version = "0.91", default-features = false, features = ["max-performance", "serde", "sha1", "revision", "revparse-regex", "blocking-http-transport-reqwest-rust-tls", "worktree-mutation"] }
+gix = { version = "0.91", default-features = false, features = ["max-performance", "sha1", "revision", "blocking-http-transport-reqwest-rust-tls", "worktree-mutation"] }
 ignore = "0.4"
-# Only the directed adjacency graph is used, not graphmap/stable/matrix graphs.
-petgraph = { version = "0.8", default-features = false, features = ["std"] }
 roaring = "0.12"
 same-file = "1.0"
 schemars = "1.2"
@@ -146,6 +141,7 @@ serde = { version = "1.0", features = ["derive", "rc"] }
 smallvec = { version = "1.16.6", features = [
     "const_generics",
     "const_new",
+    "serde",
     "union",
 ] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
@@ -154,7 +150,6 @@ rayon = "1.12"
 hex = "0.4.3"
 kingfisher-vectorscan.workspace = true
 regex = "1.13.2"
-regex-lite = "0.1.9"
 serde_json = "1.0.154"
 # Preserve the CLI 2.x TOON wire format; 0.7 changes folding and array layouts.
 toon-format = { version = "=0.5.0", default-features = false }
@@ -162,7 +157,6 @@ url = "2.5.9"
 reqwest = { version = "0.13.5", default-features = false, features = [
     "json",
     "gzip",
-    "brotli",
     "deflate",
     "form",
     "query",
@@ -170,15 +164,14 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "http2",
     "rustls",
     "blocking",
-    "multipart",
 ] }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 http-body-util = "0.1.5"
-hyper = { version = "1.13", features = ["http1", "server"] }
+hyper = { version = "1.13", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 
 
-chrono = "0.4.45"
+jiff = "1.1.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = [
     "fs",
@@ -197,27 +190,13 @@ tempfile = "3.27.0"
 http = "1.6.0"
 liquid = "0.26.11"
 flate2 = "1.1.11"
-tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
-mongodb = { version = "3.10.2", default-features = false, features = ["rustls-tls-aws-lc", "aws-auth", "compat-3-0-0", "dns-resolver"] }
-# Keep compression, AWS-LC and TLS 1.2; no custom FromRow/FromValue derives are used.
-mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "tls12", "aws-lc-rs"] }
-aws-config = { version = "1.13.4", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"] }
 aws-credential-types = "1.3.1"
-aws-sdk-sts = { version = "1.130.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-types = "1.7.0"
-aws-runtime = "1.10.4"
 parking_lot = "0.13"
 tracing-subscriber = "0.3.23"
-aws-smithy-http = "0.64.3"
-aws-smithy-json = "0.65.1"
-aws-smithy-query = "0.64.0"
-aws-smithy-runtime = { version = "1.16.4", features = ["client"] }
 aws-smithy-runtime-api = "1.22.1"
-aws-smithy-schema = "1.2.0"
 aws-smithy-types = "1.9.5"
-aws-smithy-xml = "0.64.1"
 tl = "0.7.8"
-tree_magic_mini = "3.2"
 rustc-hash = "2.1.4"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64"] }
 tar = { version = "0.4.46", default-features = false }
@@ -230,10 +209,9 @@ yaml_serde.workspace = true
 hmac = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
-quick-xml = { version = "0.42.0", features = ["serialize"] }
+quick-xml = "0.42.0"
 rustls = "0.23.48"
-webpki-roots = "1.0.12"
-tokio-postgres-rustls = "0.14.0"
+
 thread_local = "1.1.10"
 uuid = "1.29.3"
 rand = "0.10.4"
@@ -242,16 +220,7 @@ percent-encoding = "2.3.2"
 self-replace = "1.5.1"
 semver = "1.0.28"
 globset = "0.4.22"
-time = { workspace = true, features = ["serde-well-known"] }
-oci-client = { version = "0.18", default-features = false, features = ["rustls-tls"] }
-bollard = { version = "0.22.0", default-features = false, features = ["http", "pipe", "aws-lc-rs"] }
 walkdir = "2.5.1"
-aws-sdk-s3 = { version = "1.163.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-sdk-iam = { version = "1.141.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-# Keep maintained ADC/service-account discovery and token refresh, but use the
-# existing HTTP client for the three read-only GCS storage operations we need.
-gcloud-auth = { version = "1.5.0", default-features = false, features = ["rustls-tls", "jwt-aws-lc-rs"] }
-token-source = "1.0"
 bytes = "1.12.2"
 # Parse configured SSH executable/arguments without invoking a local shell.
 shlex = "2.0"
@@ -290,10 +259,11 @@ use-jemalloc = ["tikv-jemallocator"]
 system-alloc = [] # Darwin-only: force the system allocator
 
 [dev-dependencies]
-# Archive/SQLite/TLS implementations live in the scanner; the CLI only uses
-# these crates directly when constructing test fixtures.
+# Archive/SQLite/TLS/Docker-test-fixture implementations.
+bollard = { version = "0.22.0", default-features = false, features = ["http", "pipe", "aws-lc-rs"] }
 lzma-rs = "0.3.0"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "ffi-sqlite-wasm-rs"] }
+tokio = { version = "1.54.1", features = ["process"] }
 tokio-rustls = "0.26.6"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 wiremock = "0.6.5"
@@ -315,453 +285,186 @@ rsa = { version = "0.10", features = ["getrandom", "pkcs1v15", "hazmat"] }
 [profile.release]
 debug = false
 strip = true
-opt-level = 3            # Optimize scanning throughput; cold crates stay size-focused below
-lto = true              # Enable Link Time Optimization
-codegen-units = 1       # Enable whole-crate optimization at the cost of compile time
+opt-level = "z"          # Optimize workspace crates for size; hot core & deps stay at 3
+lto = true               # Enable Link Time Optimization
+codegen-units = 1        # Enable whole-crate optimization at the cost of compile time
 panic = "abort"          # Remove Rust panic unwinding; native unwind metadata may remain
-rpath = false           # Don't embed path dependencies
+rpath = false            # Don't embed path dependencies
 incremental = false
 
-
-
-# Keep throughput-sensitive scanner, matcher, crypto, and transport crates at
-# the global `3` level. The crates below are cold or infrequently used in the
-# common local-repository scan path, so `z` is a safer size trade-off.
-#
-# Hot-path crates kept at `3` include: kingfisher-vectorscan, regex, bstr, memmap2,
-# memchr, ignore, walkdir, rayon, xxhash-rust, rustc-hash, crossbeam-*, smallvec,
-# dashmap, globset, rusqlite, tree-magic-mini,
-# cssparser, tl, gix, petgraph, roaring, fixedbitset, serde_json,
-# yaml_serde, chrono, parking_lot, rustls, reqwest, tokio, hyper, lopdf, and the
-# kingfisher-* workspace crates. (`z` made lopdf PDF extraction 78% slower.)
-
-# ── CLI / startup-only ────────────────────────────────────────────────
-[profile.release.package.clap]
-opt-level = "z"
-
-[profile.release.package.clap_builder]
-opt-level = "z"
-
-[profile.release.package.semver]
-opt-level = "z"
-
-# ── Object metadata ─────────────────────────────────────────────────
-[profile.release.package.object]
-opt-level = "z"
-
-# ── Update / browser / collaboration-platform integrations ───────────
-[profile.release.package.self-replace]
-opt-level = "z"
-
-[profile.release.package.webbrowser]
-opt-level = "z"
-
-# ── AWS SDK and Smithy (credential validation and access mapping) ────
-# aws-lc-rs / aws-lc-sys are intentionally excluded — they are the
-# crypto/TLS backend for rustls and remain at the global `3` level.
-[profile.release.package.aws-config]
-opt-level = "z"
-
-[profile.release.package.aws-credential-types]
-opt-level = "z"
-
-[profile.release.package.aws-runtime]
-opt-level = "z"
-
-[profile.release.package.aws-sdk-iam]
-opt-level = "z"
-
-[profile.release.package.aws-sdk-s3]
-opt-level = "z"
-
-[profile.release.package.aws-sdk-sso]
-opt-level = "z"
-
-[profile.release.package.aws-sdk-ssooidc]
-opt-level = "z"
-
-[profile.release.package.aws-sdk-sts]
-opt-level = "z"
-
-[profile.release.package.aws-sigv4]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-async]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-checksums]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-eventstream]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-http]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-http-client]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-json]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-observability]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-query]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-runtime]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-runtime-api]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-schema]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-types]
-opt-level = "z"
-
-[profile.release.package.aws-smithy-xml]
-opt-level = "z"
-
-[profile.release.package.aws-types]
-opt-level = "z"
-
-# ── Database validation (MongoDB / MySQL / Postgres — I/O-bound) ─────
-[profile.release.package.mongodb]
-opt-level = "z"
-
-[profile.release.package.bson]
-opt-level = "z"
-
-[profile.release.package.mysql_async]
-opt-level = "z"
-
-[profile.release.package.mysql_common]
-opt-level = "z"
-
-[profile.release.package.tokio-postgres]
-opt-level = "z"
-
-[profile.release.package.tokio-postgres-rustls]
-opt-level = "z"
-
-[profile.release.package.rustc_version_runtime]
-opt-level = "z"
-
-# ── GCP validation ───────────────────────────────────────────────────
-[profile.release.package.gcloud-auth]
-opt-level = "z"
-
-[profile.release.package.gcloud-metadata]
-opt-level = "z"
-
-# ── Other validation: OCI / LDAP / DNS / TLS / HTTP2 ─────────────────
-[profile.release.package.oci-client]
-opt-level = "z"
-
-[profile.release.package.ldap3]
-opt-level = "z"
-
-[profile.release.package.lber]
-opt-level = "z"
-
-[profile.release.package.hickory-resolver]
-opt-level = "z"
-
-[profile.release.package.hickory-net]
-opt-level = "z"
-
-[profile.release.package.hickory-proto]
-opt-level = "z"
-
-[profile.release.package.tokio-rustls]
-opt-level = "z"
-
-[profile.release.package.hyper-rustls]
-opt-level = "z"
-
-[profile.release.package.h2]
+# Default all third-party crates to size optimization, then explicitly keep the
+# throughput-sensitive scanning, matching, Git object/pack, extraction, hashing,
+# compression, crypto, and allocator crates at `opt-level = 3`.
+[profile.release.package."*"]
 opt-level = "z"
 
-# JWT, RSA, and big-integer work in validation and authentication.
-[profile.release.package.jsonwebtoken]
-opt-level = "z"
-
-[profile.release.package.rsa]
-opt-level = "z"
-
-[profile.release.package.num-bigint]
-opt-level = "z"
-
-[profile.release.package.crypto-bigint]
-opt-level = "z"
-
-# ── Docker image enumeration ─────────────────────────────────────────
-[profile.release.package.bollard]
-opt-level = "z"
-
-[profile.release.package.bollard-stubs]
-opt-level = "z"
-
-[profile.release.package.oci-spec]
-opt-level = "z"
+[profile.release.package.kingfisher-core]
+opt-level = 3
 
-# ── Custom Betterleaks TOML rules (built-in rules are YAML) ──────────
-[profile.release.package.toml]
-opt-level = "z"
+# ── Pattern matching & regex engine ──────────────────────────────────
+[profile.release.package.kingfisher-vectorscan]
+opt-level = 3
 
-[profile.release.package.toml_parser]
-opt-level = "z"
+[profile.release.package.kingfisher-vectorscan-sys]
+opt-level = 3
 
-# ── Report / output formatting (not scan compute) ────────────────────
-[profile.release.package.liquid]
-opt-level = "z"
+[profile.release.package.regex]
+opt-level = 3
 
-[profile.release.package.liquid-core]
-opt-level = "z"
+[profile.release.package.regex-automata]
+opt-level = 3
 
-[profile.release.package.pest]
-opt-level = "z"
+[profile.release.package.aho-corasick]
+opt-level = 3
 
-[profile.release.package.jiff]
-opt-level = "z"
+[profile.release.package.memchr]
+opt-level = 3
 
-[profile.release.package.liquid-lib]
-opt-level = "z"
+[profile.release.package.bstr]
+opt-level = 3
 
-[profile.release.package.indicatif]
-opt-level = "z"
+# ── Allocator, hashing & fast decoding ───────────────────────────────
+# Note: `aws-lc-sys` stays on the default `opt-level = "z"` so its build script
+# automatically enables `OPENSSL_SMALL=1` and drops AVX-512 codegen for TLS.
+[profile.release.package.mimalloc]
+opt-level = 3
 
-[profile.release.package.console]
-opt-level = "z"
+[profile.release.package.libmimalloc-sys]
+opt-level = 3
 
-# ── Access map (not local-scan hot path) ─────────────────────────────
-[profile.release.package.quick-xml]
-opt-level = "z"
+[profile.release.package.blake3]
+opt-level = 3
 
-[profile.release.package.ipnet]
-opt-level = "z"
+[profile.release.package.xxhash-rust]
+opt-level = 3
 
-# ── HTTP middleware ────────────────────────────────────────────────
-[profile.release.package.tower]
-opt-level = "z"
+[profile.release.package.rustc-hash]
+opt-level = 3
 
-[profile.release.package.tower-layer]
-opt-level = "z"
+[profile.release.package.foldhash]
+opt-level = 3
 
-[profile.release.package.tower-service]
-opt-level = "z"
+[profile.release.package.hashbrown]
+opt-level = 3
 
-[profile.release.package.tower-http]
-opt-level = "z"
+[profile.release.package.sha1dc]
+opt-level = 3
 
-# ── Archive extraction (slow path: tar/gz/bz2/xz/zip/asar/cfb) ───────
-# SQLite is used for read-only extraction. Keep the amalgamation compact
-# without changing any SQLite features or the Rust extraction code.
-[profile.release.package.libsqlite3-sys]
-opt-level = "s"
+[profile.release.package.sha1]
+opt-level = 3
 
-[profile.release.package.cfb]
-opt-level = "z"
+[profile.release.package.crc32fast]
+opt-level = 3
 
-[profile.release.package.bzip2-rs]
-opt-level = "z"
+[profile.release.package.simd-adler32]
+opt-level = 3
 
-[profile.release.package.lzma-rs]
-opt-level = "z"
+[profile.release.package.adler2]
+opt-level = 3
 
-[profile.release.package.tar]
-opt-level = "z"
+[profile.release.package.zlib-rs]
+opt-level = 3
 
 [profile.release.package.flate2]
-opt-level = "z"
+opt-level = 3
 
-[profile.release.package.zip]
-opt-level = "z"
+[profile.release.package.simdutf8]
+opt-level = 3
 
-# ── Additional cold network, TLS, ASN.1/X.509, wallet, git-transport, and formatting crates ──
-# Note: lopdf, weezl, and miniz_oxide intentionally stay at opt-level = 3 so PDF/flate paths stay fast.
-[profile.release.package.asn1-rs]
-opt-level = "z"
+[profile.release.package.base64]
+opt-level = 3
 
-[profile.release.package.async-compression]
-opt-level = "z"
+[profile.release.package.faster-hex]
+opt-level = 3
 
-[profile.release.package.bip32]
-opt-level = "z"
+# ── Parallelism, lock-free queues, filesystem traversal & data structs ─
+[profile.release.package.rayon]
+opt-level = 3
 
-[profile.release.package.bip39]
-opt-level = "z"
+[profile.release.package.rayon-core]
+opt-level = 3
 
-[profile.release.package.brotli]
-opt-level = "z"
+[profile.release.package.crossbeam]
+opt-level = 3
 
-[profile.release.package.brotli-decompressor]
-opt-level = "z"
+[profile.release.package.crossbeam-channel]
+opt-level = 3
 
-[profile.release.package.compression-codecs]
-opt-level = "z"
+[profile.release.package.crossbeam-deque]
+opt-level = 3
 
-[profile.release.package.crypto-primes]
-opt-level = "z"
+[profile.release.package.crossbeam-epoch]
+opt-level = 3
 
-[profile.release.package.data-encoding]
-opt-level = "z"
+[profile.release.package.crossbeam-queue]
+opt-level = 3
 
-[profile.release.package.deflate64]
-opt-level = "z"
+[profile.release.package.crossbeam-utils]
+opt-level = 3
 
-[profile.release.package.der]
-opt-level = "z"
+[profile.release.package.parking_lot]
+opt-level = 3
 
-[profile.release.package.der-parser]
-opt-level = "z"
+[profile.release.package.parking_lot_core]
+opt-level = 3
 
-[profile.release.package.ecdsa]
-opt-level = "z"
+[profile.release.package.dashmap]
+opt-level = 3
 
-[profile.release.package.elliptic-curve]
-opt-level = "z"
+[profile.release.package.smallvec]
+opt-level = 3
 
-[profile.release.package.fancy-regex]
-opt-level = "z"
+[profile.release.package.memmap2]
+opt-level = 3
 
-[profile.release.package.gix-attributes]
-opt-level = "z"
+[profile.release.package.roaring]
+opt-level = 3
 
-[profile.release.package.gix-config]
-opt-level = "z"
+[profile.release.package.fixedbitset]
+opt-level = 3
 
-[profile.release.package.gix-credentials]
-opt-level = "z"
+# ── Git history object/pack/diff hot path ────────────────────────────
+# Keep cold gix protocol/transport/config/ref/worktree crates at `z`.
+[profile.release.package.gix-pack]
+opt-level = 3
 
-[profile.release.package.gix-discover]
-opt-level = "z"
+[profile.release.package.gix-odb]
+opt-level = 3
 
-[profile.release.package.gix-filter]
-opt-level = "z"
+[profile.release.package.gix-object]
+opt-level = 3
 
-[profile.release.package.gix-negotiate]
-opt-level = "z"
+[profile.release.package.gix-traverse]
+opt-level = 3
 
-[profile.release.package.gix-protocol]
-opt-level = "z"
+[profile.release.package.gix-revwalk]
+opt-level = 3
 
-[profile.release.package.gix-transport]
-opt-level = "z"
+[profile.release.package.gix-zlib]
+opt-level = 3
 
-[profile.release.package.gix-url]
-opt-level = "z"
+[profile.release.package.gix-hash]
+opt-level = 3
 
-[profile.release.package.http-auth]
-opt-level = "z"
+[profile.release.package.gix-hashtable]
+opt-level = 3
 
-[profile.release.package.hyper-util]
-opt-level = "z"
+[profile.release.package.gix-imara-diff]
+opt-level = 3
 
-[profile.release.package.hyperlocal]
-opt-level = "z"
+[profile.release.package.gix-diff]
+opt-level = 3
 
-[profile.release.package.icu_collections]
-opt-level = "z"
+[profile.release.package.gix-commitgraph]
+opt-level = 3
 
-[profile.release.package.icu_locale_core]
-opt-level = "z"
+[profile.release.package.gix-bitmap]
+opt-level = 3
 
-[profile.release.package.icu_normalizer]
-opt-level = "z"
+[profile.release.package.gix-chunk]
+opt-level = 3
 
-[profile.release.package.icu_properties]
-opt-level = "z"
-
-[profile.release.package.icu_provider]
-opt-level = "z"
-
-[profile.release.package.idna]
-opt-level = "z"
-
-[profile.release.package.jiff-core]
-opt-level = "z"
-
-[profile.release.package.k256]
-opt-level = "z"
-
-[profile.release.package.mime_guess]
-opt-level = "z"
-
-[profile.release.package.oid-registry]
-opt-level = "z"
-
-[profile.release.package.pem]
-opt-level = "z"
-
-[profile.release.package.pkcs1]
-opt-level = "z"
-
-[profile.release.package.pkcs8]
-opt-level = "z"
-
-[profile.release.package.postgres-protocol]
-opt-level = "z"
-
-[profile.release.package.postgres-types]
-opt-level = "z"
-
-[profile.release.package.primefield]
-opt-level = "z"
-
-[profile.release.package.primeorder]
-opt-level = "z"
-
-[profile.release.package.regex-lite]
-opt-level = "z"
-
-[profile.release.package.rustls-native-certs]
-opt-level = "z"
-
-[profile.release.package.rustls-platform-verifier]
-opt-level = "z"
-
-[profile.release.package.schemars]
-opt-level = "z"
-
-[profile.release.package.sec1]
-opt-level = "z"
-
-[profile.release.package.spki]
-opt-level = "z"
-
-[profile.release.package.tiktoken-rs]
-opt-level = "z"
-
-[profile.release.package.toml_writer]
-opt-level = "z"
-
-[profile.release.package.toon-format]
-opt-level = "z"
-
-[profile.release.package.tracing-log]
-opt-level = "z"
-
-[profile.release.package.tracing-subscriber]
-opt-level = "z"
-
-[profile.release.package.urlencoding]
-opt-level = "z"
-
-[profile.release.package.x509-cert]
-opt-level = "z"
-
-[profile.release.package.x509-parser]
-opt-level = "z"
-
-[profile.release.package.xmlparser]
-opt-level = "z"
-
-# Git pack ingestion checks every compressed object, so CRC is a hot path too.
-[profile.release.package.crc32fast]
+[profile.release.package.gix-parallel]
 opt-level = 3
 
 [profile.dev]

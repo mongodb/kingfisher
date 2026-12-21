@@ -178,6 +178,7 @@ fn run_skiplist(skip_regex: Vec<String>, skip_skipword: Vec<String>) -> Result<u
             no_limits: false,
             max_file_size_mb: 5.0,
             exclude: Vec::new(),
+            exclude_vendor: false,
             no_extract_archives: false,
             extraction_depth: 1,
             modified_after: None,

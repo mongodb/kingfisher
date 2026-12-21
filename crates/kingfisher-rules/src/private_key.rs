@@ -24,6 +24,10 @@ static ENVELOPE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+static PRIVATE_KEY_BEGIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)-----BEGIN [A-Z0-9 _-]*PRIVATE KEY(?: BLOCK)?-----").unwrap()
+});
+
 // Remove adjacent, concatenated or array string-literal boundaries, never
 // arbitrary punctuation. No source code is evaluated.
 static STRING_JOIN: LazyLock<Regex> =
@@ -95,13 +99,10 @@ fn strip_line_number(line: &str) -> Option<&str> {
 }
 
 fn malformed_container(parts: &regex::Captures<'_>) -> bool {
-    if parts["body"]
-        .as_bytes()
-        .windows(b"-----BEGIN ".len())
-        .any(|window| window.eq_ignore_ascii_case(b"-----BEGIN "))
-    {
+    if PRIVATE_KEY_BEGIN.is_match(&parts["body"]) {
         // A stub or outer source wrapper must not consume a later real key's
         // END marker and make its different label look like malformed material.
+        // Non-key PEM markers such as CERTIFICATE do not exempt a bogus body.
         return false;
     }
     let label = parts["label"].to_ascii_uppercase();
@@ -116,10 +117,9 @@ fn malformed_container(parts: &regex::Captures<'_>) -> bool {
     };
     let Ok(decoded) = STANDARD.decode(encoded.as_bytes()).map(Zeroizing::new) else {
         // Invalid padding alone can occur in a damaged real key. For known
-        // unencrypted ASN.1 containers, however, an intact first quartet that
-        // does not begin a SEQUENCE proves that this armor is not a key. This
-        // excludes repeated foo/bar fixtures even when their final quartet is
-        // incomplete, without rejecting a plausibly encoded partial container.
+        // unencrypted ASN.1 containers, however, fewer than four Base64 bytes
+        // cannot encode even a minimal DER SEQUENCE, and an intact first quartet
+        // that does not begin a SEQUENCE proves that this armor is not a key.
         // Supported source-line prefixes are rechecked before discarding it.
         return !encrypted
             && matches!(
@@ -130,7 +130,7 @@ fn malformed_container(parts: &regex::Captures<'_>) -> bool {
                     | "EC PRIVATE KEY"
                     | "DSA PRIVATE KEY"
             )
-            && encoded.as_bytes().get(..4).is_some_and(|prefix| {
+            && encoded.as_bytes().get(..4).is_none_or(|prefix| {
                 STANDARD
                     .decode(prefix)
                     .map(Zeroizing::new)
@@ -188,6 +188,12 @@ fn malformed_container(parts: &regex::Captures<'_>) -> bool {
 }
 
 fn has_plausible_payload(body: &str, label: &str) -> bool {
+    if matches!(label, "OPENSSH PRIVATE KEY" | "PGP PRIVATE KEY BLOCK") {
+        // Non-armor OpenSSH/OpenPGP wrappers still need at least one Base64
+        // quartet to distinguish wrapped key material from punctuation or regex
+        // stubs such as `....` or `.*' \ r'`.
+        return has_base64_quartet(body);
+    }
     if !matches!(
         label,
         "PRIVATE KEY"
@@ -196,7 +202,7 @@ fn has_plausible_payload(body: &str, label: &str) -> bool {
             | "EC PRIVATE KEY"
             | "DSA PRIVATE KEY"
     ) {
-        // Unknown encodings, OpenSSH and OpenPGP are not ASN.1 SEQUENCEs.
+        // Unknown encodings are not required to be ASN.1 SEQUENCEs.
         return true;
     }
     if matches!(label, "RSA PRIVATE KEY" | "EC PRIVATE KEY" | "DSA PRIVATE KEY") {
@@ -217,16 +223,72 @@ fn has_plausible_payload(body: &str, label: &str) -> bool {
     // This single byte pass allocates nothing and never parses source code.
     // A plausible partial payload stays a finding; clean armor is fully parsed
     // by the existing bounded container checks instead of a key-size heuristic.
+    let mut checked_until = 0;
     body.match_indices('M').any(|(start, _)| {
-        let mut prefix =
-            body.as_bytes()[start + 1..].iter().copied().filter(|byte| !byte.is_ascii_whitespace());
-        matches!(prefix.next(), Some(b'A'..=b'P'))
-            && (0..2).all(|_| {
-                prefix
-                    .next()
-                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
-            })
+        // Any later header inside a rejected run has the same terminating
+        // delimiter and a shorter payload. Do not rescan long wrapped runs.
+        if start < checked_until {
+            return false;
+        }
+        // An ASN.1 Base64 token cannot start mid-identifier (e.g. EXAMPLE_PRIVATE_KEY).
+        if start > 0 {
+            let prev = body.as_bytes()[start - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                return false;
+            }
+        }
+        let rest = &body.as_bytes()[start + 1..];
+        let mut iter = rest.iter().enumerate().filter(|(_, byte)| !byte.is_ascii_whitespace());
+        if !matches!(iter.next(), Some((_, b'A'..=b'P'))) {
+            return false;
+        }
+        let mut run_len = 2usize;
+        let mut next_non_b64 = None;
+        for (idx, &byte) in iter {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/') {
+                run_len += 1;
+            } else {
+                next_non_b64 = Some((idx, byte));
+                break;
+            }
+        }
+        checked_until = next_non_b64.map_or(body.len(), |(idx, _)| start + 1 + idx);
+        if run_len < 4 {
+            return false;
+        }
+        if let Some((idx, byte)) = next_non_b64 {
+            // Standard PEM Base64 never contains '_'; a trailing underscore marks
+            // an identifier such as MOCK_PRIVATE_KEY rather than encoded bytes.
+            if byte == b'_' {
+                return false;
+            }
+            // Reject short ASN.1 header stubs followed immediately by an ellipsis
+            // (e.g. `MIIE...`, `MIIE...EXAMPLE...KEY`), while retaining longer
+            // truncated real keys.
+            if run_len <= 8 {
+                let tail = &rest[idx..];
+                if tail.starts_with(b"...") || tail.starts_with("…".as_bytes()) {
+                    return false;
+                }
+            }
+        }
+        true
     })
+}
+
+fn has_base64_quartet(body: &str) -> bool {
+    let mut run = 0usize;
+    for byte in body.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/') {
+            run += 1;
+            if run >= 4 {
+                return true;
+            }
+        } else if !byte.is_ascii_whitespace() {
+            run = 0;
+        }
+    }
+    false
 }
 
 fn normalize(body: &str) -> Zeroizing<String> {
@@ -1253,6 +1315,54 @@ mod tests {
         }
         assert!(has_plausible_payload("M \t\r\nC 4 C", "PRIVATE KEY"));
         assert!(!has_plausible_payload("M?C4C", "PRIVATE KEY"));
+    }
+
+    #[test]
+    fn wrapped_identifier_runs_do_not_hide_a_following_payload() {
+        let mut wrapped = "MA ".repeat(16_384);
+        wrapped.push_str("_KEY");
+        assert!(!has_plausible_payload(&wrapped, "PRIVATE KEY"));
+        wrapped.push_str(" 'MIIEabcdef...'");
+        assert!(has_plausible_payload(&wrapped, "PRIVATE KEY"));
+    }
+
+    #[test]
+    fn rejects_short_tokens_identifier_stubs_ellipsis_headers_and_nested_certs() {
+        // Short non-quartet armor cannot encode a minimal ASN.1 SEQUENCE.
+        for candidate in [
+            "-----BEGIN RSA PRIVATE KEY-----\nxxx\n-----END RSA PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----",
+            // Mid-word `MPLE` / snake_case `MOCK_` are identifiers, not Base64 headers.
+            "-----BEGIN PRIVATE KEY-----\nEXAMPLE_PRIVATE_KEY\n-----END PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\nMOCK_PRIVATE_KEY\n-----END PRIVATE KEY-----",
+            // Abbreviated ASN.1 header stubs followed by an ellipsis.
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIE...\n-----END ENCRYPTED PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\nMIIE...EXAMPLE...KEY\n-----END PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\nMIIE…\n-----END PRIVATE KEY-----",
+            // Punctuation/regex stubs inside PGP and OpenSSH markers.
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n....\n-----END PGP PRIVATE KEY BLOCK-----",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----.*' \\\n        r'-----END PGP PRIVATE KEY BLOCK-----",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----",
+            // Non-key PEM markers like CERTIFICATE do not exempt a bogus body.
+            "-----BEGIN PRIVATE KEY-----\n2fcb195768c39e9a94cec2c2e32c59c0\n-----BEGIN CERTIFICATE-----\nfcb195768c39e9a94==\n-----END PRIVATE KEY-----",
+        ] {
+            assert!(is_malformed(candidate), "should reject: {candidate}");
+        }
+
+        // Longer truncated real keys and real key + certificate blocks remain findings.
+        let encoded = STANDARD.encode(pkcs8("1.3.101.112", &tlv(4, &[0x35; 32])));
+        assert!(!is_malformed(&format!(
+            "-----BEGIN PRIVATE KEY-----\n{}...\n-----END PRIVATE KEY-----",
+            &encoded[..24]
+        )));
+        assert!(!is_malformed(&format!(
+            "-----BEGIN PRIVATE KEY-----\n{encoded}\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END PRIVATE KEY-----"
+        )));
+        // Source-wrapped PGP material with Base64 runs remains a finding.
+        assert!(!is_malformed(
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\"lQOYBF123456\" + \"ABCDEF\"\n-----END PGP PRIVATE KEY BLOCK-----"
+        ));
     }
 
     #[test]

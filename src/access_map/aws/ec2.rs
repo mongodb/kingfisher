@@ -1,9 +1,11 @@
 //! EC2 DescribeInstances protocol fields consumed by access-map inventory.
 
 use aws_smithy_types::error::metadata::{Builder as ErrorMetadataBuilder, ErrorMetadata};
-use aws_smithy_xml::decode::{Document, ScopedDecoder, XmlDecodeError, try_data};
 
-use super::inventory::{EndpointRules, Operation, query_request};
+use super::inventory::{
+    EndpointRules, Operation, query_request,
+    xml_dom::{Document, ScopedDecoder, XmlDecodeError, try_data},
+};
 
 pub(super) const DESCRIBE_INSTANCES: Operation<Page> = Operation {
     service_id: "EC2",
@@ -143,7 +145,9 @@ mod tests {
             .await;
 
         let config = SdkConfig::builder()
-            .behavior_version(aws_config::BehaviorVersion::latest())
+            .behavior_version(
+                aws_smithy_runtime_api::client::behavior_version::BehaviorVersion::latest(),
+            )
             .region(Region::new("us-gov-west-1"))
             .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
                 "AKIAIOSFODNN7EXAMPLE",

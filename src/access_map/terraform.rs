@@ -1,141 +1,28 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, ensure};
-use chrono::{DateTime, SecondsFormat, Utc};
+use anyhow::{Result, ensure};
 use reqwest::{Client, header};
-use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, json_array, json_bool,
+    json_str, json_string, severity_to_str,
 };
 
 const TERRAFORM_API: &str = "https://app.terraform.io";
 const AUTH_TOKEN_PATH: &str = "/api/v2/authentication-tokens/";
 const LAST_USED_SOURCE: &str = "HCP Terraform token activity";
 
-#[derive(Deserialize)]
-struct TerraformAccountResponse {
-    #[serde(default)]
-    data: Option<TerraformAccountData>,
-}
-
-#[derive(Deserialize)]
-struct TerraformAccountData {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    attributes: Option<TerraformAccountAttributes>,
-    #[serde(default)]
-    links: Value,
-}
-
-#[derive(Deserialize)]
-struct TerraformAccountAttributes {
-    #[serde(default)]
-    username: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default, rename = "is-service-account")]
-    is_service_account: Option<bool>,
-}
-
-#[derive(Deserialize)]
-struct TerraformTokenResponse {
-    data: TerraformTokenData,
-}
-
-#[derive(Deserialize)]
-struct TerraformTokenData {
-    id: String,
-    attributes: TerraformTokenAttributes,
-}
-
-#[derive(Deserialize)]
-struct TerraformTokenAttributes {
-    #[serde(rename = "last-used-at")]
-    last_used_at: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct TerraformOrgsResponse {
-    #[serde(default)]
-    data: Vec<TerraformOrgData>,
-}
-
-#[derive(Deserialize)]
-struct TerraformOrgData {
-    #[expect(dead_code)]
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    attributes: Option<TerraformOrgAttributes>,
-}
-
-#[derive(Deserialize)]
-struct TerraformOrgAttributes {
-    #[serde(default)]
-    name: Option<String>,
-    #[expect(dead_code)]
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    permissions: Option<TerraformOrgPermissions>,
-}
-
-#[derive(Deserialize)]
-struct TerraformOrgPermissions {
-    #[serde(default, rename = "can-create-workspace")]
-    can_create_workspace: Option<bool>,
-    #[serde(default, rename = "can-manage-modules")]
-    can_manage_modules: Option<bool>,
-    #[serde(default, rename = "can-manage-providers")]
-    can_manage_providers: Option<bool>,
-    #[serde(default, rename = "can-update")]
-    can_update: Option<bool>,
-    #[serde(default, rename = "can-destroy")]
-    can_destroy: Option<bool>,
-    #[serde(default, rename = "can-access-via-teams")]
-    can_access_via_teams: Option<bool>,
-}
-
-#[derive(Deserialize)]
-struct TerraformWorkspacesResponse {
-    #[serde(default)]
-    data: Vec<TerraformWorkspaceData>,
-}
-
-#[derive(Deserialize)]
-struct TerraformWorkspaceData {
-    #[expect(dead_code)]
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    attributes: Option<TerraformWorkspaceAttributes>,
-}
-
-#[derive(Deserialize)]
-struct TerraformWorkspaceAttributes {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    locked: Option<bool>,
-    #[serde(default, rename = "auto-apply")]
-    auto_apply: Option<bool>,
-}
-
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read Terraform token from {}", path.display()))?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!("Terraform access-map requires a validated token from scan results"));
-    };
+    let token = super::read_credential_file(
+        args,
+        "Terraform token",
+        "Terraform access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
@@ -145,11 +32,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
 }
 
 async fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("Failed to build Terraform HTTP client")?;
+    let client = super::build_http_client("Terraform", None)?;
 
     map_access_with_client(&client, token, api_base).await
 }
@@ -161,11 +44,11 @@ async fn map_access_with_client(
 ) -> Result<AccessMapResult> {
     let account = fetch_account(client, token, api_base).await?;
 
-    let account_data = account.data.as_ref();
-    let attrs = account_data.and_then(|d| d.attributes.as_ref());
+    let account_data = account.get("data");
+    let attrs = account_data.and_then(|d| d.get("attributes"));
     let auth_token_id = account_data
-        .and_then(|data| data.links.get("auth-token"))
-        .and_then(Value::as_str)
+        .and_then(|data| data.get("links"))
+        .and_then(|links| json_str(links, "auth-token"))
         .and_then(auth_token_id_from_link);
     let last_used_at = if let Some(id) = auth_token_id {
         fetch_token_last_used(client, token, api_base, id).await.unwrap_or_else(|err| {
@@ -180,19 +63,22 @@ async fn map_access_with_client(
         ..ProviderMetadata::default()
     });
 
-    let username = attrs
-        .and_then(|a| a.username.clone())
-        .or_else(|| attrs.and_then(|a| a.email.clone()))
+    let attr_username = attrs.and_then(|a| json_string(a, "username"));
+    let attr_email = attrs.and_then(|a| json_string(a, "email"));
+    let username = attr_username
+        .clone()
+        .or_else(|| attr_email.clone())
         .unwrap_or_else(|| "terraform_user".to_string());
 
-    let is_service_account = attrs.and_then(|a| a.is_service_account).unwrap_or(false);
+    let is_service_account =
+        attrs.and_then(|a| json_bool(a, "is-service-account")).unwrap_or(false);
 
     let identity = AccessSummary {
         id: username.clone(),
         access_type: if is_service_account { "service_account".into() } else { "user".into() },
         project: None,
         tenant: None,
-        account_id: account_data.and_then(|d| d.id.clone()),
+        account_id: account_data.and_then(|d| json_string(d, "id")),
     };
 
     let mut risk_notes = Vec::new();
@@ -212,66 +98,46 @@ async fn map_access_with_client(
     for org in &orgs {
         let mut org_admin = false;
         let mut org_workspace_write = false;
-        let org_attrs = org.attributes.as_ref();
-        let org_name =
-            org_attrs.and_then(|a| a.name.clone()).unwrap_or_else(|| "unknown_org".to_string());
+        let org_attrs = org.get("attributes");
+        let org_name = org_attrs
+            .and_then(|a| json_string(a, "name"))
+            .unwrap_or_else(|| "unknown_org".to_string());
 
-        let org_perms = org_attrs.and_then(|a| a.permissions.as_ref());
+        let org_perms = org_attrs.and_then(|a| a.get("permissions"));
+        let mut org_perm_list = Vec::new();
 
-        // Classify org-level permissions.
         if let Some(perms) = org_perms {
-            if perms.can_manage_modules == Some(true) {
-                permissions.admin.push(format!("{org_name}:can-manage-modules"));
-                all_scopes.push(format!("{org_name}:can-manage-modules"));
-                org_admin = true;
+            let has = |k: &str| json_bool(perms, k) == Some(true);
+            for key in ["can-manage-modules", "can-manage-providers", "can-destroy"] {
+                if has(key) {
+                    permissions.admin.push(format!("{org_name}:{key}"));
+                    all_scopes.push(format!("{org_name}:{key}"));
+                    org_admin = true;
+                }
             }
-            if perms.can_manage_providers == Some(true) {
-                permissions.admin.push(format!("{org_name}:can-manage-providers"));
-                all_scopes.push(format!("{org_name}:can-manage-providers"));
-                org_admin = true;
+            for key in ["can-create-workspace", "can-update"] {
+                if has(key) {
+                    permissions.risky.push(format!("{org_name}:{key}"));
+                    all_scopes.push(format!("{org_name}:{key}"));
+                    org_workspace_write = true;
+                }
             }
-            if perms.can_destroy == Some(true) {
-                permissions.admin.push(format!("{org_name}:can-destroy"));
-                all_scopes.push(format!("{org_name}:can-destroy"));
-                org_admin = true;
-            }
-            if perms.can_create_workspace == Some(true) {
-                permissions.risky.push(format!("{org_name}:can-create-workspace"));
-                all_scopes.push(format!("{org_name}:can-create-workspace"));
-                org_workspace_write = true;
-            }
-            if perms.can_update == Some(true) {
-                permissions.risky.push(format!("{org_name}:can-update"));
-                all_scopes.push(format!("{org_name}:can-update"));
-                org_workspace_write = true;
-            }
-            if perms.can_access_via_teams == Some(true) {
+            if has("can-access-via-teams") {
                 permissions.read_only.push(format!("{org_name}:can-access-via-teams"));
                 all_scopes.push(format!("{org_name}:can-access-via-teams"));
             }
+            for key in [
+                "can-manage-modules",
+                "can-manage-providers",
+                "can-create-workspace",
+                "can-update",
+                "can-destroy",
+            ] {
+                if has(key) {
+                    org_perm_list.push(key.to_string());
+                }
+            }
         }
-
-        let org_perm_list: Vec<String> = org_perms
-            .map(|p| {
-                let mut v = Vec::new();
-                if p.can_manage_modules == Some(true) {
-                    v.push("can-manage-modules".to_string());
-                }
-                if p.can_manage_providers == Some(true) {
-                    v.push("can-manage-providers".to_string());
-                }
-                if p.can_create_workspace == Some(true) {
-                    v.push("can-create-workspace".to_string());
-                }
-                if p.can_update == Some(true) {
-                    v.push("can-update".to_string());
-                }
-                if p.can_destroy == Some(true) {
-                    v.push("can-destroy".to_string());
-                }
-                v
-            })
-            .unwrap_or_default();
 
         roles.push(RoleBinding {
             name: format!("org:{org_name}"),
@@ -297,7 +163,6 @@ async fn map_access_with_client(
         has_org_admin |= org_admin;
         has_workspace_write |= org_workspace_write;
 
-        // Enumerate workspaces.
         let workspaces =
             list_workspaces(client, token, &org_name, api_base).await.unwrap_or_else(|err| {
                 warn!("Terraform access-map: workspace enumeration for {org_name} failed: {err}");
@@ -305,13 +170,13 @@ async fn map_access_with_client(
             });
 
         for ws in &workspaces {
-            let ws_attrs = ws.attributes.as_ref();
+            let ws_attrs = ws.get("attributes");
             let ws_name = ws_attrs
-                .and_then(|a| a.name.clone())
+                .and_then(|a| json_string(a, "name"))
                 .unwrap_or_else(|| "unknown_workspace".to_string());
 
-            let is_auto_apply = ws_attrs.and_then(|a| a.auto_apply).unwrap_or(false);
-            let is_locked = ws_attrs.and_then(|a| a.locked).unwrap_or(false);
+            let is_auto_apply = ws_attrs.and_then(|a| json_bool(a, "auto-apply")).unwrap_or(false);
+            let is_locked = ws_attrs.and_then(|a| json_bool(a, "locked")).unwrap_or(false);
 
             let mut ws_notes = Vec::new();
             if is_auto_apply {
@@ -343,12 +208,7 @@ async fn map_access_with_client(
         }
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(has_org_admin, has_workspace_write, &orgs);
 
@@ -377,20 +237,20 @@ async fn map_access_with_client(
         recommendations: build_recommendations(severity),
         risk_notes,
         token_details: Some(AccessTokenDetails {
-            name: attrs.and_then(|a| a.username.clone()),
-            username: attrs.and_then(|a| a.username.clone()),
+            name: attr_username.clone(),
+            username: attr_username,
             account_type: Some(
                 if is_service_account { "service_account" } else { "user" }.to_string(),
             ),
             company: None,
             location: None,
-            email: attrs.and_then(|a| a.email.clone()),
+            email: attr_email,
             url: None,
             token_type: None,
             created_at: None,
             last_used_at,
             expires_at: None,
-            user_id: account_data.and_then(|d| d.id.clone()),
+            user_id: account_data.and_then(|d| json_string(d, "id")),
             scopes: all_scopes,
         }),
         provider_metadata,
@@ -398,27 +258,21 @@ async fn map_access_with_client(
     })
 }
 
-async fn fetch_account(
-    client: &Client,
-    token: &str,
-    api_base: &str,
-) -> Result<TerraformAccountResponse> {
-    let resp = client
-        .get(format!("{api_base}/api/v2/account/details"))
+fn terraform_get(client: &Client, url: String, token: &str) -> reqwest::RequestBuilder {
+    client
+        .get(url)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/vnd.api+json")
-        .send()
-        .await
-        .context("Terraform access-map: failed to fetch account details")?;
+}
 
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Terraform access-map: account lookup failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("Terraform access-map: invalid account JSON")
+async fn fetch_account(client: &Client, token: &str, api_base: &str) -> Result<Value> {
+    super::send_for_json(
+        terraform_get(client, format!("{api_base}/api/v2/account/details"), token),
+        "Terraform access-map: failed to fetch account details",
+        "Terraform access-map: account lookup failed with",
+        "Terraform access-map: invalid account JSON",
+    )
+    .await
 }
 
 fn auth_token_id_from_link(link: &str) -> Option<&str> {
@@ -437,51 +291,46 @@ async fn fetch_token_last_used(
     api_base: &str,
     id: &str,
 ) -> Result<Option<String>> {
-    let response = client
+    let req = client
         .get(format!("{api_base}{AUTH_TOKEN_PATH}{id}"))
         .bearer_auth(token)
         .header(header::ACCEPT, "application/vnd.api+json")
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .context("Terraform token activity request failed")?;
-    let status = response.status();
-    ensure!(status.is_success(), "Terraform token activity lookup returned HTTP {status}");
-
-    let body = response
-        .json::<TerraformTokenResponse>()
-        .await
-        .context("Invalid Terraform token activity JSON")?;
-    ensure!(body.data.id == id, "Terraform returned activity for a different token");
-    Ok(body
-        .data
-        .attributes
-        .last_used_at
-        .and_then(|timestamp| DateTime::parse_from_rfc3339(&timestamp).ok())
-        .map(|date| date.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::AutoSi, true)))
+        .timeout(Duration::from_secs(5));
+    let body = super::send_for_json(
+        req,
+        "Terraform token activity request failed",
+        "Terraform token activity lookup returned",
+        "Invalid Terraform token activity JSON",
+    )
+    .await?;
+    let data = body
+        .get("data")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| anyhow::anyhow!("Invalid Terraform token activity JSON"))?;
+    let returned_id = json_str(data, "id")
+        .ok_or_else(|| anyhow::anyhow!("Invalid Terraform token activity JSON"))?;
+    ensure!(returned_id == id, "Terraform returned activity for a different token");
+    let attrs = data
+        .get("attributes")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| anyhow::anyhow!("Invalid Terraform token activity JSON"))?;
+    Ok(json_str(attrs, "last-used-at")
+        .and_then(crate::util::parse_rfc3339_timestamp)
+        .map(crate::util::format_rfc3339_auto_si))
 }
 
-async fn list_organizations(
-    client: &Client,
-    token: &str,
-    api_base: &str,
-) -> Result<Vec<TerraformOrgData>> {
-    let resp = client
-        .get(format!("{api_base}/api/v2/organizations"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::CONTENT_TYPE, "application/vnd.api+json")
-        .send()
-        .await
-        .context("Terraform access-map: failed to list organizations")?;
-
-    if !resp.status().is_success() {
-        warn!("Terraform access-map: organization enumeration failed with HTTP {}", resp.status());
+async fn list_organizations(client: &Client, token: &str, api_base: &str) -> Result<Vec<Value>> {
+    let (status, _, bytes) = super::send_for_bytes(
+        terraform_get(client, format!("{api_base}/api/v2/organizations"), token),
+        "Terraform access-map: failed to list organizations",
+    )
+    .await?;
+    if !status.is_success() {
+        warn!("Terraform access-map: organization enumeration failed with HTTP {status}");
         return Ok(Vec::new());
     }
-
-    let body: TerraformOrgsResponse =
-        resp.json().await.context("Terraform access-map: invalid organizations JSON")?;
-    Ok(body.data)
+    let body = super::parse_json_value(&bytes, "Terraform access-map: invalid organizations JSON")?;
+    Ok(json_array(&body, "data").to_vec())
 }
 
 async fn list_workspaces(
@@ -489,45 +338,37 @@ async fn list_workspaces(
     token: &str,
     org_name: &str,
     api_base: &str,
-) -> Result<Vec<TerraformWorkspaceData>> {
+) -> Result<Vec<Value>> {
     let mut workspaces = Vec::new();
     let mut page = 1;
 
     loop {
-        let resp = client
-            .get(format!(
-                "{api_base}/api/v2/organizations/{org_name}/workspaces?page%5Bnumber%5D={page}&page%5Bsize%5D=100"
-            ))
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/vnd.api+json")
-            .send()
-            .await
-            .context("Terraform access-map: failed to list workspaces")?;
-
-        if !resp.status().is_success() {
-            warn!("Terraform access-map: workspace enumeration failed with HTTP {}", resp.status());
+        let url = format!(
+            "{api_base}/api/v2/organizations/{org_name}/workspaces?page%5Bnumber%5D={page}&page%5Bsize%5D=100"
+        );
+        let (status, _, bytes) = super::send_for_bytes(
+            terraform_get(client, url, token),
+            "Terraform access-map: failed to list workspaces",
+        )
+        .await?;
+        if !status.is_success() {
+            warn!("Terraform access-map: workspace enumeration failed with HTTP {status}");
             break;
         }
-
-        let body: TerraformWorkspacesResponse =
-            resp.json().await.context("Terraform access-map: invalid workspaces JSON")?;
-
-        if body.data.is_empty() {
+        let body =
+            super::parse_json_value(&bytes, "Terraform access-map: invalid workspaces JSON")?;
+        let data = json_array(&body, "data");
+        if data.is_empty() {
             break;
         }
-
-        workspaces.extend(body.data);
+        workspaces.extend_from_slice(data);
         page += 1;
     }
 
     Ok(workspaces)
 }
 
-fn derive_severity(
-    has_org_admin: bool,
-    has_workspace_write: bool,
-    orgs: &[TerraformOrgData],
-) -> Severity {
+fn derive_severity(has_org_admin: bool, has_workspace_write: bool, orgs: &[Value]) -> Severity {
     if has_org_admin {
         return Severity::Critical;
     }
@@ -541,16 +382,6 @@ fn derive_severity(
     }
 
     Severity::Low
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }
 
 #[cfg(test)]

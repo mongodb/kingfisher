@@ -128,7 +128,7 @@ impl FindingsSpill {
             if reader.read_line(&mut line)? == 0 {
                 break;
             }
-            let record: Record = serde_json::from_str(&line)?;
+            let record: Record = serde_json::from_slice(line.as_bytes())?;
             batch.push(record.into_message(&rules_by_id)?);
             count += 1;
             if batch.len() == 1024 {

@@ -43,7 +43,13 @@ fn main() -> anyhow::Result<()> {
                 for finding in findings.into_iter().filter(|finding| finding.rule.syntax().visible)
                 {
                     // Commit messages/emails are intentionally excluded from logs.
-                    println!("{}: {} {}", input.path, finding.rule_id, finding.secret);
+                    // Escape control and bidi formatting characters before printing repo paths.
+                    println!(
+                        "{}: {} {}",
+                        escape_terminal_display(&input.path),
+                        finding.rule_id,
+                        finding.secret
+                    );
                 }
             }
             GitEvent::Skipped { blob_id, reason, .. } => {
@@ -53,4 +59,24 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn escape_terminal_display(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let is_bidi = matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        );
+        if ch.is_control() || is_bidi {
+            out.extend(ch.escape_unicode());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

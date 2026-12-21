@@ -1,11 +1,11 @@
 //! AWS JSON inventory request and response fields used by the access map.
 
 use aws_smithy_runtime_api::box_error::BoxError;
-use serde::Deserialize;
 
 use super::inventory::{
-    EndpointRules, JsonObject, Operation, aws_json_request, json_1_0_error,
-    json_1_0_query_compatible_error, json_1_1_error, parse_json_object,
+    EndpointRules, Operation, aws_json_request, aws_opt_object_vec, aws_opt_string,
+    aws_opt_string_vec, json_1_0_error, json_1_0_query_compatible_error, json_1_1_error,
+    parse_aws_json_object,
 };
 
 const JSON_1_0: &str = "application/x-amz-json-1.0";
@@ -92,106 +92,56 @@ pub(super) struct KmsKey {
 }
 
 fn parse_tables(body: &[u8]) -> Result<Page<String>, BoxError> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Response {
-        table_names: Option<Vec<String>>,
-        last_evaluated_table_name: Option<String>,
-    }
-
-    let response: Response = parse_json_object(body)?;
+    let obj = parse_aws_json_object(body)?;
     Ok(Page {
-        items: response.table_names.unwrap_or_default(),
-        next_token: response.last_evaluated_table_name,
+        items: aws_opt_string_vec(&obj, "TableNames")?,
+        next_token: aws_opt_string(&obj, "LastEvaluatedTableName")?,
     })
 }
 
 fn parse_keys(body: &[u8]) -> Result<Page<KmsKey>, BoxError> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Key {
-        key_id: Option<String>,
-        key_arn: Option<String>,
+    let obj = parse_aws_json_object(body)?;
+    let mut items = Vec::new();
+    for key in aws_opt_object_vec(&obj, "Keys")? {
+        let id = aws_opt_string(key, "KeyId")?;
+        let arn = aws_opt_string(key, "KeyArn")?;
+        if let Some(id) = id {
+            items.push(KmsKey { id, arn });
+        }
     }
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Response {
-        keys: Option<Vec<JsonObject<Key>>>,
-        next_marker: Option<String>,
-    }
-
-    let response: Response = parse_json_object(body)?;
-    let items = response
-        .keys
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|JsonObject(key)| key.key_id.map(|id| KmsKey { id, arn: key.key_arn }))
-        .collect();
-    Ok(Page { items, next_token: response.next_marker })
+    Ok(Page { items, next_token: aws_opt_string(&obj, "NextMarker")? })
 }
 
 fn parse_secrets(body: &[u8]) -> Result<Page<String>, BoxError> {
-    #[derive(Deserialize)]
-    struct Secret {
-        #[serde(rename = "ARN")]
-        arn: Option<String>,
+    let obj = parse_aws_json_object(body)?;
+    let mut items = Vec::new();
+    for secret in aws_opt_object_vec(&obj, "SecretList")? {
+        if let Some(arn) = aws_opt_string(secret, "ARN")? {
+            items.push(arn);
+        }
     }
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Response {
-        secret_list: Option<Vec<JsonObject<Secret>>>,
-        next_token: Option<String>,
-    }
-
-    let response: Response = parse_json_object(body)?;
-    let items = response
-        .secret_list
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|JsonObject(secret)| secret.arn)
-        .collect();
-    Ok(Page { items, next_token: response.next_token })
+    Ok(Page { items, next_token: aws_opt_string(&obj, "NextToken")? })
 }
 
 fn parse_repositories(body: &[u8]) -> Result<Page<String>, BoxError> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Repository {
-        repository_arn: Option<String>,
-        repository_name: Option<String>,
+    let obj = parse_aws_json_object(body)?;
+    let mut items = Vec::new();
+    for repo in aws_opt_object_vec(&obj, "repositories")? {
+        let arn = aws_opt_string(repo, "repositoryArn")?;
+        let name = aws_opt_string(repo, "repositoryName")?;
+        if let Some(val) = arn.or(name) {
+            items.push(val);
+        }
     }
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Response {
-        repositories: Option<Vec<JsonObject<Repository>>>,
-        next_token: Option<String>,
-    }
-
-    let response: Response = parse_json_object(body)?;
-    let items = response
-        .repositories
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|JsonObject(repository)| {
-            repository.repository_arn.or(repository.repository_name)
-        })
-        .collect();
-    Ok(Page { items, next_token: response.next_token })
+    Ok(Page { items, next_token: aws_opt_string(&obj, "nextToken")? })
 }
 
 fn parse_queues(body: &[u8]) -> Result<Page<String>, BoxError> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Response {
-        queue_urls: Option<Vec<String>>,
-        next_token: Option<String>,
-    }
-
-    let response: Response = parse_json_object(body)?;
-    Ok(Page { items: response.queue_urls.unwrap_or_default(), next_token: response.next_token })
+    let obj = parse_aws_json_object(body)?;
+    Ok(Page {
+        items: aws_opt_string_vec(&obj, "QueueUrls")?,
+        next_token: aws_opt_string(&obj, "NextToken")?,
+    })
 }
 
 #[cfg(test)]

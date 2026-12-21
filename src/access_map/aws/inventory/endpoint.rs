@@ -5,8 +5,7 @@ use aws_smithy_runtime_api::client::endpoint::{
 };
 use aws_smithy_types::endpoint::Endpoint;
 use aws_types::{SdkConfig, service_config::ServiceConfigKey};
-use regex_lite::Regex;
-use serde::{Deserialize, Deserializer};
+use regex::Regex;
 
 #[derive(Debug)]
 pub(super) struct InventoryEndpoint(Result<Endpoint, String>);
@@ -19,6 +18,8 @@ pub(in super::super) enum EndpointRules {
     SecretsManager,
     Ecr,
     DynamoDb,
+    IamGlobal,
+    S3Global,
 }
 
 impl InventoryEndpoint {
@@ -98,8 +99,27 @@ fn resolve(
     }
 
     let missing_region = "Invalid Configuration: Missing Region";
-    let region = region.ok_or(missing_region)?;
+    let region = match rules {
+        EndpointRules::IamGlobal => region.unwrap_or("us-east-1"),
+        _ => region.ok_or(missing_region)?,
+    };
     let partition = partition(region)?;
+    if rules == EndpointRules::IamGlobal {
+        return resolve_iam_global(&partition, region, use_fips, use_dual_stack);
+    }
+    if rules == EndpointRules::S3Global {
+        partition.check_capabilities(use_fips, use_dual_stack)?;
+        let host = match (use_fips, use_dual_stack) {
+            (false, false) if region == "us-east-1" && partition.name == "aws" => {
+                "s3.amazonaws.com".to_owned()
+            }
+            (false, false) => format!("s3.{region}.{}", partition.dns_suffix),
+            (true, false) => format!("s3-fips.{region}.{}", partition.dns_suffix),
+            (false, true) => format!("s3.dualstack.{region}.{}", partition.dns_suffix),
+            (true, true) => format!("s3-fips.dualstack.{region}.{}", partition.dns_suffix),
+        };
+        return Ok(format!("https://{host}"));
+    }
     let standard_ecr_partition = rules == EndpointRules::Ecr
         && matches!(
             partition.name,
@@ -139,6 +159,57 @@ fn resolve(
     Ok(format!("https://{prefix}{service_name}{fips}.{region}.{suffix}"))
 }
 
+pub(super) fn iam_signing_region(config: &SdkConfig) -> Option<aws_types::region::Region> {
+    if endpoint_override(config, "IAM").is_some() {
+        return config.region().cloned();
+    }
+    let region = config.region().map(|r| r.as_ref()).unwrap_or("us-east-1");
+    let partition_name = partition(region).map(|p| p.name).unwrap_or("aws");
+    let signing = match partition_name {
+        "aws" => "us-east-1",
+        "aws-cn" => "cn-north-1",
+        "aws-us-gov" => "us-gov-west-1",
+        "aws-eusc" => "eusc-de-east-1",
+        "aws-iso" => "us-iso-east-1",
+        "aws-iso-b" => "us-isob-east-1",
+        "aws-iso-e" => "eu-isoe-west-1",
+        "aws-iso-f" => "us-isof-south-1",
+        _ => region,
+    };
+    Some(aws_types::region::Region::new(signing.to_owned()))
+}
+
+fn resolve_iam_global(
+    partition: &PartitionEndpoint<'_>,
+    region: &str,
+    use_fips: bool,
+    use_dual_stack: bool,
+) -> Result<String, String> {
+    partition.check_capabilities(use_fips, use_dual_stack)?;
+    let url = match (partition.name, use_fips, use_dual_stack) {
+        ("aws", false, false) => "https://iam.amazonaws.com".into(),
+        ("aws", true, false) => "https://iam-fips.amazonaws.com".into(),
+        ("aws", false, true) => "https://iam.global.api.aws".into(),
+        ("aws", true, true) => "https://iam-fips.global.api.aws".into(),
+        ("aws-cn", false, false) => "https://iam.cn-north-1.amazonaws.com.cn".into(),
+        ("aws-cn", false, true) => "https://iam.cn-north-1.api.amazonwebservices.com.cn".into(),
+        ("aws-us-gov", false, false) => "https://iam.us-gov.amazonaws.com".into(),
+        ("aws-us-gov", true, false) => "https://iam-fips.us-gov.amazonaws.com".into(),
+        ("aws-us-gov", false, true) => "https://iam.us-gov.api.aws".into(),
+        ("aws-us-gov", true, true) => "https://iam-fips.us-gov.api.aws".into(),
+        ("aws-eusc", false, false) => "https://iam.eusc-de-east-1.amazonaws.eu".into(),
+        ("aws-eusc", true, false) => "https://iam-fips.eusc-de-east-1.amazonaws.eu".into(),
+        ("aws-iso", false, false) => "https://iam.us-iso-east-1.c2s.ic.gov".into(),
+        ("aws-iso-b", false, false) => "https://iam.us-isob-east-1.sc2s.sgov.gov".into(),
+        ("aws-iso-e", false, false) => "https://iam.eu-isoe-west-1.cloud.adc-e.uk".into(),
+        ("aws-iso-f", false, false) => "https://iam.us-isof-south-1.csp.hci.ic.gov".into(),
+        (_, true, _) => format!("https://iam-fips.{region}.{}", partition.dns_suffix),
+        (_, false, true) => format!("https://iam.{region}.{}", partition.dual_stack_dns_suffix),
+        (_, false, false) => format!("https://iam.{region}.{}", partition.dns_suffix),
+    };
+    Ok(url)
+}
+
 pub(super) fn partition(region: &str) -> Result<PartitionEndpoint<'static>, String> {
     PARTITIONS
         .as_ref()
@@ -151,8 +222,10 @@ pub(super) fn partition(region: &str) -> Result<PartitionEndpoint<'static>, Stri
 // src/endpoint_lib.rs, reformatted as JSON. Copyright Amazon.com, Inc. or its
 // affiliates. SPDX-License-Identifier: Apache-2.0.
 static PARTITIONS: LazyLock<Result<Partitions, String>> = LazyLock::new(|| {
-    let parse = |data| {
-        serde_json::from_slice(data).map_err(|err| format!("invalid Smithy partition data: {err}"))
+    let parse = |data: &[u8]| -> Result<Partitions, String> {
+        let root: serde_json::Value = serde_json::from_slice(data)
+            .map_err(|err| format!("invalid Smithy partition data: {err}"))?;
+        parse_partitions(&root).ok_or_else(|| "invalid Smithy partition data".to_owned())
     };
     match std::env::var("SMITHY_CLIENT_SDK_CUSTOM_PARTITION") {
         Ok(path) => {
@@ -160,13 +233,63 @@ static PARTITIONS: LazyLock<Result<Partitions, String>> = LazyLock::new(|| {
                 .map_err(|err| format!("could not read the Smithy partition file: {err}"))?;
             parse(&contents)
         }
-        Err(_) => parse(include_bytes!("partitions.json")),
+        Err(_) => {
+            use std::io::Read as _;
+            let mut decoded = Vec::new();
+            flate2::read::GzDecoder::new(
+                include_bytes!(concat!(env!("OUT_DIR"), "/partitions.json.gz")).as_slice(),
+            )
+            .read_to_end(&mut decoded)
+            .map_err(|err| format!("failed to decompress Smithy partition data: {err}"))?;
+            parse(&decoded)
+        }
     }
 });
 
-#[derive(Deserialize)]
 struct Partitions {
     partitions: Vec<Partition>,
+}
+
+fn parse_partitions(root: &serde_json::Value) -> Option<Partitions> {
+    let arr = root.get("partitions")?.as_array()?;
+    let mut partitions = Vec::with_capacity(arr.len());
+    for p in arr {
+        let id = p.get("id")?.as_str()?.to_owned();
+        let region_regex = Regex::new(p.get("regionRegex")?.as_str()?).ok()?;
+        let mut regions = HashMap::new();
+        if let Some(map) = p.get("regions").and_then(serde_json::Value::as_object) {
+            for (k, v) in map {
+                regions.insert(
+                    k.clone(),
+                    RegionOverride {
+                        name: v.get("name").and_then(serde_json::Value::as_str).map(str::to_owned),
+                        dns_suffix: v
+                            .get("dnsSuffix")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        dual_stack_dns_suffix: v
+                            .get("dualStackDnsSuffix")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        supports_fips: v.get("supportsFIPS").and_then(serde_json::Value::as_bool),
+                        supports_dual_stack: v
+                            .get("supportsDualStack")
+                            .and_then(serde_json::Value::as_bool),
+                    },
+                );
+            }
+        }
+        let out = p.get("outputs")?;
+        let outputs = PartitionOutputs {
+            name: out.get("name")?.as_str()?.to_owned(),
+            dns_suffix: out.get("dnsSuffix")?.as_str()?.to_owned(),
+            dual_stack_dns_suffix: out.get("dualStackDnsSuffix")?.as_str()?.to_owned(),
+            supports_fips: out.get("supportsFIPS")?.as_bool()?,
+            supports_dual_stack: out.get("supportsDualStack")?.as_bool()?,
+        };
+        partitions.push(Partition { id, region_regex, regions, outputs });
+    }
+    Some(Partitions { partitions })
 }
 
 impl Partitions {
@@ -184,40 +307,25 @@ impl Partitions {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Partition {
     id: String,
-    #[serde(deserialize_with = "deserialize_regex")]
     region_regex: Regex,
-    #[serde(default)]
     regions: HashMap<String, RegionOverride>,
     outputs: PartitionOutputs,
 }
 
-fn deserialize_regex<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Regex, D::Error> {
-    let regex = String::deserialize(deserializer)?;
-    Regex::new(&regex).map_err(serde::de::Error::custom)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct PartitionOutputs {
     name: String,
     dns_suffix: String,
     dual_stack_dns_suffix: String,
-    #[serde(rename = "supportsFIPS")]
     supports_fips: bool,
     supports_dual_stack: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct RegionOverride {
     name: Option<String>,
     dns_suffix: Option<String>,
     dual_stack_dns_suffix: Option<String>,
-    #[serde(rename = "supportsFIPS")]
     supports_fips: Option<bool>,
     supports_dual_stack: Option<bool>,
 }

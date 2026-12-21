@@ -4,21 +4,77 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufReader, Write},
+    io::{BufReader, Read, Write},
     path::Path,
 };
 
+use crate::cli::commands::diff::{DiffArgs, DiffFormat};
 use anyhow::{Context, Result, bail, ensure};
-use kingfisher::cli::commands::diff::{DiffArgs, DiffFormat};
 use kingfisher_core::ValidationOutcome;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 const SCHEMA: &str = "kingfisher.diff.v1";
 
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
+fn parse_opt_str(obj: &Map<String, Value>, key: &str) -> Result<Option<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => bail!("expected string for `{key}`"),
+    }
+}
+
+fn parse_req_str(obj: &Map<String, Value>, key: &str) -> Result<String> {
+    match obj.get(key) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        _ => bail!("expected string for `{key}`"),
+    }
+}
+
+fn parse_bool(obj: &Map<String, Value>, key: &str, required: bool) -> Result<bool> {
+    match obj.get(key) {
+        Some(Value::Bool(b)) => Ok(*b),
+        None if !required => Ok(false),
+        _ => bail!("expected bool for `{key}`"),
+    }
+}
+
+fn parse_usize_default(obj: &Map<String, Value>, key: &str) -> Result<usize> {
+    match obj.get(key) {
+        None => Ok(0),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .with_context(|| format!("expected integer for `{key}`")),
+    }
+}
+
+fn parse_u32_default(obj: &Map<String, Value>, key: &str) -> Result<u32> {
+    match obj.get(key) {
+        None => Ok(0),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .with_context(|| format!("expected integer for `{key}`")),
+    }
+}
+
+fn parse_outcome(value: &Value) -> Result<ValidationOutcome> {
+    match value.as_str() {
+        Some("verified_active") => Ok(ValidationOutcome::VerifiedActive),
+        Some("assumed") => Ok(ValidationOutcome::Assumed),
+        Some("locally_derived") => Ok(ValidationOutcome::LocallyDerived),
+        Some("invalid_material") => Ok(ValidationOutcome::InvalidMaterial),
+        Some("verified_inactive") => Ok(ValidationOutcome::VerifiedInactive),
+        Some("unavailable") => Ok(ValidationOutcome::Unavailable),
+        Some("skipped") => Ok(ValidationOutcome::Skipped),
+        Some("not_attempted") => Ok(ValidationOutcome::NotAttempted),
+        _ => bail!("invalid validation outcome"),
+    }
+}
+
+#[derive(Default, Serialize)]
 struct Coverage {
     discovered: usize,
     scan_succeeded: usize,
@@ -29,6 +85,18 @@ struct Coverage {
 }
 
 impl Coverage {
+    fn from_json(value: &Value) -> Result<Self> {
+        let obj = value.as_object().context("expected object")?;
+        Ok(Self {
+            discovered: parse_usize_default(obj, "discovered")?,
+            scan_succeeded: parse_usize_default(obj, "scan_succeeded")?,
+            fetch_failed: parse_usize_default(obj, "fetch_failed")?,
+            scan_failed: parse_usize_default(obj, "scan_failed")?,
+            scan_partial: parse_usize_default(obj, "scan_partial")?,
+            pending: parse_usize_default(obj, "pending")?,
+        })
+    }
+
     fn incomplete(&self) -> bool {
         self.fetch_failed != 0
             || self.scan_failed != 0
@@ -38,7 +106,7 @@ impl Coverage {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize)]
 struct Snapshot {
     scan_timestamp: Option<String>,
     rule_ids: Option<BTreeSet<String>>,
@@ -47,8 +115,42 @@ struct Snapshot {
     filtered_results: bool,
     complete_audit: bool,
     // Hashed repository + Git scope. No fetch errors or source credentials.
-    #[serde(default)]
     repositories: BTreeMap<String, bool>,
+}
+
+fn parse_string_set(value: &Value) -> Result<BTreeSet<String>> {
+    let arr = value.as_array().context("expected array of strings")?;
+    arr.iter().map(|item| item.as_str().map(str::to_owned).context("expected string")).collect()
+}
+
+impl Snapshot {
+    fn from_json(value: &Value) -> Result<Self> {
+        let obj = value.as_object().context("expected snapshot object")?;
+        let rule_ids = match obj.get("rule_ids") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(parse_string_set(v)?),
+        };
+        let coverage = match obj.get("coverage") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(Coverage::from_json(v)?),
+        };
+        let mut repositories = BTreeMap::new();
+        if let Some(repos) = obj.get("repositories") {
+            let map = repos.as_object().context("expected repositories object")?;
+            for (k, v) in map {
+                repositories.insert(k.clone(), v.as_bool().context("expected bool")?);
+            }
+        }
+        Ok(Self {
+            scan_timestamp: parse_opt_str(obj, "scan_timestamp")?,
+            rule_ids,
+            scan_scope: parse_opt_str(obj, "scan_scope")?,
+            coverage,
+            filtered_results: parse_bool(obj, "filtered_results", true)?,
+            complete_audit: parse_bool(obj, "complete_audit", true)?,
+            repositories,
+        })
+    }
 }
 
 fn repo_name(raw: &str) -> String {
@@ -76,8 +178,8 @@ fn repository_scope(record: &Value) -> String {
 impl Snapshot {
     fn read_audit(&mut self, audit: &Value) -> Result<BTreeMap<String, String>> {
         let mut repo_keys = BTreeMap::new();
-        let mut coverage: Coverage = serde_json::from_value(audit["summary"].clone())
-            .context("invalid report audit summary")?;
+        let mut coverage =
+            Coverage::from_json(&audit["summary"]).context("invalid report audit summary")?;
         if let Some(timestamp) = audit["started_at"].as_str() {
             self.scan_timestamp = Some(timestamp.to_owned());
         }
@@ -136,7 +238,7 @@ impl Snapshot {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Change {
     #[default]
@@ -148,6 +250,17 @@ enum Change {
 }
 
 impl Change {
+    fn from_json(value: &Value) -> Result<Self> {
+        match value.as_str() {
+            Some("new") => Ok(Self::New),
+            Some("known") => Ok(Self::Known),
+            Some("reintroduced") => Ok(Self::Reintroduced),
+            Some("resolved") => Ok(Self::Resolved),
+            Some("unconfirmed") => Ok(Self::Unconfirmed),
+            _ => bail!("invalid change value"),
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::New => "new",
@@ -159,7 +272,7 @@ impl Change {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Serialize)]
 struct History {
     id: String,
     change: Change,
@@ -174,18 +287,34 @@ struct History {
     portfolio_scope: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+impl History {
+    fn from_json(value: &Value) -> Result<Self> {
+        let obj = value.as_object().context("expected comparison object")?;
+        Ok(Self {
+            id: parse_req_str(obj, "id")?,
+            change: Change::from_json(obj.get("change").context("missing change")?)?,
+            first_seen_at: parse_opt_str(obj, "first_seen_at")?,
+            last_seen_at: parse_opt_str(obj, "last_seen_at")?,
+            resolved_at: parse_opt_str(obj, "resolved_at")?,
+            last_outcome: parse_outcome(obj.get("last_outcome").context("missing last_outcome")?)?,
+            new_rule: parse_bool(obj, "new_rule", true)?,
+            newly_active: parse_bool(obj, "newly_active", true)?,
+            scan_scope: parse_opt_str(obj, "scan_scope")?,
+            repository_scope: parse_opt_str(obj, "repository_scope")?,
+            portfolio_scope: parse_opt_str(obj, "portfolio_scope")?,
+        })
+    }
+}
+
+#[derive(Serialize)]
 struct Rule {
     id: String,
-    #[serde(default)]
     name: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 struct Validation {
-    #[serde(default)]
     outcome: ValidationOutcome,
-    #[serde(default)]
     status: String,
 }
 
@@ -196,21 +325,17 @@ impl Default for Validation {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 struct Finding {
     fingerprint: String,
     path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     source_file: Option<String>,
-    #[serde(default)]
     line: u32,
-    #[serde(default)]
     column_start: u32,
-    #[serde(default)]
     confidence: String,
-    #[serde(default)]
     validation: Validation,
-    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     git_metadata: Option<Repository>,
 }
 
@@ -235,11 +360,10 @@ impl Repository {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 struct Row {
     rule: Rule,
     finding: Finding,
-    #[serde(default)]
     comparison: History,
 }
 
@@ -252,6 +376,56 @@ fn string_id(value: &Value) -> String {
 }
 
 impl Row {
+    fn from_json(value: &Value) -> Result<Self> {
+        let obj = value.as_object().context("expected row object")?;
+        let rule_obj = obj.get("rule").and_then(Value::as_object).context("missing rule")?;
+        let rule = Rule {
+            id: parse_req_str(rule_obj, "id")?,
+            name: match rule_obj.get("name") {
+                None => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => bail!("expected string for `rule.name`"),
+            },
+        };
+        let finding_obj =
+            obj.get("finding").and_then(Value::as_object).context("missing finding")?;
+        let validation = match finding_obj.get("validation") {
+            None => Validation::default(),
+            Some(v) => {
+                let vobj = v.as_object().context("expected validation object")?;
+                let outcome = match vobj.get("outcome") {
+                    None => ValidationOutcome::default(),
+                    Some(o) => parse_outcome(o)?,
+                };
+                let status = match vobj.get("status") {
+                    None => String::new(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(_) => bail!("expected string for `validation.status`"),
+                };
+                Validation { outcome, status }
+            }
+        };
+        let finding = Finding {
+            fingerprint: parse_req_str(finding_obj, "fingerprint")?,
+            path: parse_req_str(finding_obj, "path")?,
+            source_file: parse_opt_str(finding_obj, "source_file")?,
+            line: parse_u32_default(finding_obj, "line")?,
+            column_start: parse_u32_default(finding_obj, "column_start")?,
+            confidence: match finding_obj.get("confidence") {
+                None => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => bail!("expected string for `finding.confidence`"),
+            },
+            validation,
+            git_metadata: None,
+        };
+        let comparison = match obj.get("comparison") {
+            None => History::default(),
+            Some(v) => History::from_json(v)?,
+        };
+        Ok(Self { rule, finding, comparison })
+    }
+
     fn read(mut value: Value, history: bool) -> Result<Self> {
         let git = value
             .get_mut("finding")
@@ -266,7 +440,7 @@ impl Row {
         {
             *fp = Value::String(fp.to_string());
         }
-        let mut row: Self = serde_json::from_value(value).context("invalid Kingfisher finding")?;
+        let mut row = Self::from_json(&value).context("invalid Kingfisher finding")?;
         let finding = &mut row.finding;
         ensure!(
             !row.rule.id.is_empty() && !finding.fingerprint.is_empty(),
@@ -360,13 +534,14 @@ impl Report {
         .with_context(|| format!("reading {}", path.display()))
     }
 
-    fn parse(reader: impl std::io::Read) -> Result<Self> {
+    fn parse(reader: impl Read) -> Result<Self> {
         let mut report = Report::default();
         let mut seen = false;
         let mut run_id = None;
         let mut repo_keys = BTreeMap::new();
         // JSONL also accepts the per-repository envelopes and terminal audit
         // written to stdout by older parallel scans. Never skip malformed lines.
+        // Drop each JSONL record's snippets and responses before reading the next.
         for document in serde_json::Deserializer::from_reader(reader).into_iter::<Value>() {
             let mut doc = document?;
             ensure!(!report.history, "expected a single comparison document");
@@ -382,7 +557,7 @@ impl Report {
                 "expected an array of findings"
             );
             if let Some(ids) = doc.get("rule_ids") {
-                report.snapshot.rule_ids = Some(serde_json::from_value(ids.clone())?);
+                report.snapshot.rule_ids = Some(parse_string_set(ids)?);
             }
             if let Some(scope) = doc.get("scan_scope") {
                 report.snapshot.scan_scope =
@@ -395,7 +570,7 @@ impl Report {
             if let Some(comparison) = doc.get_mut("comparison") {
                 ensure!(!seen && comparison["schema"] == SCHEMA, "unsupported comparison report");
                 report.history = true;
-                report.snapshot = serde_json::from_value(comparison["current"].take())?;
+                report.snapshot = Snapshot::from_json(&comparison["current"])?;
                 ensure!(doc["findings"].is_array(), "missing comparison findings");
             }
             if doc["findings"].is_array() {
@@ -590,7 +765,7 @@ impl Diff {
         }
         for row in &self.findings {
             let state = &row.comparison;
-            let safe = |s: &str| s.replace(char::is_control, " ");
+            let safe = kingfisher_core::sanitize_terminal_line;
             write!(out, "\n{:<13} {}  ", state.change.label(), safe(&row.rule.id))?;
             if let Some(repo) = &row.finding.git_metadata {
                 write!(out, "{}  ", safe(&repo.repository_url))?;
@@ -629,10 +804,10 @@ pub(crate) fn run(args: DiffArgs) -> Result<()> {
     match args.output.format {
         DiffFormat::Pretty => diff.pretty(&mut out)?,
         DiffFormat::Json => {
-            serde_json::to_writer(&mut out, &diff)?;
+            serde_json::to_writer(&mut *out, &diff)?;
             writeln!(out)?;
         }
-        DiffFormat::Toon => writeln!(out, "{}", kingfisher::toon::encode_llm_friendly(&diff)?)?,
+        DiffFormat::Toon => writeln!(out, "{}", crate::toon::encode_llm_friendly(&diff)?)?,
     }
     out.flush()?;
     Ok(())
@@ -650,6 +825,13 @@ mod tests {
 
     fn finding() -> Value {
         json!({"rule": {"id": "custom.example"}, "finding": {"fingerprint": "11", "path": "one"}})
+    }
+
+    #[test]
+    fn invalid_record_stops_before_reading_the_rest_of_the_stream() {
+        let mut input = std::io::Cursor::new(b"{}\n{\"findings\":[]}");
+        assert!(Report::parse(&mut input).is_err());
+        assert!(input.position() < input.get_ref().len() as u64);
     }
 
     #[test]
@@ -739,5 +921,18 @@ mod tests {
         let mut doc = serde_json::to_value(diff).unwrap();
         doc["findings"] = json!([doc["findings"][0], doc["findings"][0]]);
         assert!(Report::parse(doc.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn pretty_diff_escapes_unicode_bidi_and_ansi_controls() {
+        let mut next = audited();
+        next["findings"][0]["finding"]["path"] = json!("dir/\u{202E}txt.exe\x1b[31m");
+        let diff = compare(read(&json!({"findings": []})), read(&next));
+        let mut out = Vec::new();
+        diff.pretty(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains('\u{202E}'), "got: {text:?}");
+        assert!(!text.contains('\x1b'), "got: {text:?}");
+        assert!(text.contains("\\u{202e}"), "got: {text:?}");
     }
 }

@@ -509,11 +509,13 @@ impl PyScanner {
         &self,
         path: &std::path::Path,
     ) -> anyhow::Result<kingfisher_scanner::Blob<'static>> {
-        let Some(limit) = self.max_input_bytes else {
-            return Ok(kingfisher_scanner::Blob::from_file(path)?);
-        };
         use std::io::Read;
-        let file = std::fs::File::open(path)?;
+        let mut file = inputs::open_regular_no_follow(path)?;
+        let Some(limit) = self.max_input_bytes else {
+            let mut data = Vec::new();
+            file.read_to_end(&mut data)?;
+            return Ok(kingfisher_scanner::Blob::from_bytes(data));
+        };
         if let Ok(meta) = file.metadata()
             && meta.is_file()
             && meta.len() > limit as u64

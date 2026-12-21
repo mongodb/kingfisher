@@ -31,11 +31,18 @@ unchanged; additions use the existing HTTP and expression engines.
 | GitLab PAT (`gitlab-pat`, routable variants) | Candidate self-revoke via `DELETE {{ GITLAB_API_BASE_URL }}/personal_access_tokens/self` with `PRIVATE-TOKEN` | 204 only; defaults to `https://gitlab.com/api/v4` unless `GITLAB_API_BASE_URL` is supplied. |
 | Doppler API token | Candidate self-revoke via `POST /v3/auth/revoke` with `{"token": ...}` and bearer token | 200 only. |
 | crates.io API token | Candidate self-revoke via `DELETE /api/v1/tokens/current` with `Authorization` token | 204 only. |
-| DigitalOcean OAuth / PAT (`digitalocean-access-token`, `veles.secrets/digitaloceanapikey`) | Candidate self-revoke via `POST /v1/oauth/revoke` with bearer token and form-encoded `token` | 200 only. |
-| Heroku API key / OAuth token (`heroku-api-key`, `heroku-api-key-v2`, `veles.secrets/herokuplatformkey`) | Two-step `GET /oauth/authorizations` exact-token match to extract `id`, then `DELETE /oauth/tokens/{id}` | 200 only; fails closed if the authorization list does not contain an exact match for the candidate token. |
+| DigitalOcean OAuth / PAT (`digitalocean-access-token`, `digitalocean-pat`) | Candidate self-revoke via `POST /v1/oauth/revoke` with bearer token and form-encoded `token` | 200 only. |
+| Heroku API key / OAuth token (`heroku-api-key`, `heroku-api-key-v2`) | Two-step `GET /oauth/authorizations` exact-token match to extract `id`, then `DELETE /oauth/tokens/{id}` | 200 only; fails closed if the authorization list does not contain an exact match for the candidate token. |
 | Twitch OAuth token (`twitch-api-token`) | Two-step `GET /oauth2/validate` to extract `client_id`, then `POST /oauth2/revoke` with `client_id` and `token` | 200 only. |
-| Cloudflare API token (`veles.secrets/cloudflareapitoken`) | Two-step `GET /client/v4/user/tokens/verify` to extract token `id`, then `DELETE /client/v4/user/tokens/{id}` | 200 with `"success":true`; requires a token permitted to delete itself. |
-| npm access token (`veles.secrets/npmjsaccesstoken`) | Two-step `GET /-/npm/v1/tokens` matching candidate prefix to extract token `key`, then `DELETE /-/npm/v1/tokens/token/{key}` | 200 or 204; requires a token permitted to list and delete its own token record. |
+| Cloudflare API token (`cloudflare-api-key.1`, `cloudflare-api-key.2`) | User tokens: `GET /client/v4/user/tokens/verify` then `DELETE /client/v4/user/tokens/{id}`. Account tokens (`cfat_`): requires 32-hex `CLOUDFLARE_ACCOUNT_ID` (from component `cloudflare-account-id.1` or `--var`), then `GET` + `DELETE` under `/client/v4/accounts/{account_id}/tokens/...` | 200 with `"success":true`; fails closed without a valid token ID or 32-hex account ID for `cfat_` tokens. |
+| npm access token (`npm-access-token`) | Two-step `GET /-/npm/v1/tokens` matching candidate prefix/suffix to extract token `key`, then `DELETE /-/npm/v1/tokens/token/{key}` | 200 or 204; requires a token permitted to list and delete its own token record. |
+| Aiven auth token (`aiven-auth-token`) | Candidate self-revoke via `DELETE /v1/access_token/{url_escaped_token}` with `Authorization: aivenv1 <token>` | 200 with empty `errors` array. |
+| Discord webhook URL (`discord-webhook-url`) | `DELETE https://discord.com/api/webhooks/{discord_webhook_id}/{token}` using captured `discord_webhook_id` or `--var DISCORD_WEBHOOK_ID` | 204 only; fails closed without a 17–19 digit webhook ID and 68-character token. |
+| Dropbox access token (`dropbox-long-lived-api-token`, `dropbox-short-lived-api-token`, `dropbox-short-lived-api-token.2`) | Candidate self-revoke via `POST https://api.dropboxapi.com/2/auth/token/revoke` with bearer token and JSON body `null` | 200 only. |
+| Fastly API token (`fastly-api-token`) | Candidate self-revoke via `DELETE https://api.fastly.com/tokens/self` with `Fastly-Key` header | 204 only. |
+| HCP Terraform / Terraform Cloud API token (`hashicorp-tf-api-token`) | Two-step `GET /api/v2/account/details` extracting exact `data.links["auth-token"]` (`/api/v2/authentication-tokens/at-...`), then `DELETE` on that path | 204 only; fails closed if the account response does not provide an exact self-token link. |
+| Lichess personal access token (`lichess-personal-access-token`) | Candidate self-revoke via `DELETE https://lichess.org/api/token` with bearer token | 204 only. |
+| Tailscale API key (`tailscale-api-key.1`) | Extracts exact `k...CNTRL` control-plane key ID from the token segments, then `DELETE /api/v2/tailnet/-/keys/{keyId}` | 200 or 204; fails closed without a valid `k...CNTRL` key ID segment. |
 
 For owner-ID flows, each `*_VALUE` must equal the current candidate **before any HTTP request**.
 This prevents a global ID/admin variable from deleting an unrelated key when several findings
@@ -126,10 +133,17 @@ semantics; requests/matchers above are independently authored, not copied implem
 - **DigitalOcean:** vendor OAuth documentation for [token revocation](https://docs.digitalocean.com/reference/api/oauth/#revoke-an-oauth-token).
 - **Heroku:** vendor Platform API documentation for [OAuth authorizations and token deletion](https://devcenter.heroku.com/articles/platform-api-reference#oauth-authorization).
 - **Twitch:** vendor Identity API documentation for [validate](https://dev.twitch.tv/docs/authentication/validate-tokens/) and [revoke OAuth tokens](https://dev.twitch.tv/docs/authentication/revoke-tokens/).
-- **Cloudflare:** vendor API documentation for [verify and delete user API tokens](https://developers.cloudflare.com/api/resources/user/subresources/tokens/).
+- **Cloudflare:** vendor API documentation for [verify and delete user API tokens](https://developers.cloudflare.com/api/resources/user/subresources/tokens/) and [account API tokens](https://developers.cloudflare.com/api/resources/accounts/subresources/tokens/).
 - **npm (CC-BY-4.0 / vendor docs):** [token API documentation](https://github.com/npm/api-documentation/blob/4a2650c2718193d6be1df4717a74a7e320b7068c/registry-tokens.md),
   [CC-BY-4.0 license](https://github.com/npm/api-documentation/blob/4a2650c2718193d6be1df4717a74a7e320b7068c/LICENSE),
   [npm token CLI docs](https://docs.npmjs.com/cli/v11/commands/npm-token).
+- **Aiven:** vendor REST API documentation for [revoke access token](https://api.aiven.io/doc/#tag/Users/operation/AccessTokenRevoke).
+- **Discord:** vendor API documentation for [delete webhook with token](https://discord.com/developers/docs/resources/webhook#delete-webhook-with-token).
+- **Dropbox:** vendor HTTP API documentation for [`auth/token/revoke`](https://www.dropbox.com/developers/documentation/http/documentation#auth-token-revoke).
+- **Fastly:** vendor REST API documentation for [revoke current API token](https://www.fastly.com/documentation/reference/api/auth-tokens/user/#revoke-token-current).
+- **HCP Terraform / Terraform Cloud:** vendor API documentation for [account details](https://developer.hashicorp.com/terraform/cloud-docs/api-docs/account) and [destroy user token](https://developer.hashicorp.com/terraform/cloud-docs/api-docs/user-tokens#destroy-a-user-token).
+- **Lichess:** vendor OpenAPI documentation for [`DELETE /api/token`](https://lichess.org/api#tag/OAuth/operation/apiTokenDelete).
+- **Tailscale:** vendor API documentation for [delete tailnet key](https://tailscale.com/api#tag/keys/DELETE/tailnet/{tailnet}/keys/{keyId}).
 
 ## Verification
 

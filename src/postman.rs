@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, bail};
 use kingfisher_scanner::validation::limits::{ResourceConnectTimeout, ResourceTimeout};
 use reqwest::{Client, StatusCode};
-use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::sleep;
@@ -26,46 +25,47 @@ impl PostmanSelectors {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct WorkspacesEnvelope {
-    #[serde(default)]
-    workspaces: Vec<WorkspaceSummary>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WorkspaceSummary {
-    id: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct WorkspaceDetailEnvelope {
-    workspace: WorkspaceDetail,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct WorkspaceDetail {
     id: String,
-    #[serde(default)]
     collections: Vec<RefItem>,
-    #[serde(default)]
     environments: Vec<RefItem>,
-    #[serde(default)]
     mocks: Vec<RefItem>,
-    #[serde(default)]
     monitors: Vec<RefItem>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct RefItem {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     uid: Option<String>,
 }
 
 impl RefItem {
+    fn from_value(value: &serde_json::Value) -> Result<Self> {
+        let obj = value.as_object().context("expected object")?;
+        let opt_str = |key: &str| -> Result<Option<String>> {
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+                Some(_) => bail!("expected string for `{key}`"),
+            }
+        };
+        Ok(Self { id: opt_str("id")?, uid: opt_str("uid")? })
+    }
+
     fn pick(&self) -> Option<&str> {
         self.uid.as_deref().or(self.id.as_deref())
+    }
+}
+
+fn parse_ref_items(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Vec<RefItem>> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => items.iter().map(RefItem::from_value).collect(),
+        Some(_) => bail!("expected array for `{key}`"),
     }
 }
 
@@ -198,11 +198,20 @@ async fn get_with_retries(
             return Ok(None);
         }
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body =
+                crate::util::read_response_text_prefix(resp, crate::util::ERROR_BODY_MAX_BYTES)
+                    .await;
             bail!("Postman API request to {} failed with status {}: {}", url, status, body);
         }
-        let value: serde_json::Value =
-            resp.json().await.with_context(|| format!("Failed to parse JSON from {}", url))?;
+        let value: serde_json::Value = serde_json::from_slice(
+            &crate::util::read_response_bytes_limited(
+                resp,
+                crate::util::ARTIFACT_RESPONSE_MAX_BYTES,
+            )
+            .await
+            .with_context(|| format!("Failed to read response from {}", url))?,
+        )
+        .with_context(|| format!("Failed to parse JSON from {}", url))?;
         return Ok(Some(value));
     }
 }
@@ -232,9 +241,20 @@ async fn fetch_workspace_ids(client: &Client, api_url: &Url, token: &str) -> Res
     let Some(value) = get_with_retries(client, url, token).await? else {
         return Ok(Vec::new());
     };
-    let envelope: WorkspacesEnvelope =
-        serde_json::from_value(value).context("Failed to parse Postman workspaces response")?;
-    Ok(envelope.workspaces.into_iter().map(|w| w.id).collect())
+    let obj = value.as_object().context("Failed to parse Postman workspaces response")?;
+    let Some(workspaces) = obj.get("workspaces") else {
+        return Ok(Vec::new());
+    };
+    let list = workspaces.as_array().context("Failed to parse Postman workspaces response")?;
+    list.iter()
+        .map(|entry| {
+            entry
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .context("Failed to parse Postman workspaces response")
+        })
+        .collect()
 }
 
 async fn fetch_workspace_detail(
@@ -249,9 +269,26 @@ async fn fetch_workspace_detail(
     let Some(value) = get_with_retries(client, url, token).await? else {
         return Ok(None);
     };
-    let envelope: WorkspaceDetailEnvelope = serde_json::from_value(value.clone())
+    let workspace = value
+        .get("workspace")
+        .and_then(serde_json::Value::as_object)
         .with_context(|| format!("Failed to parse workspace {} response", id))?;
-    Ok(Some((value, envelope.workspace)))
+    let detail = WorkspaceDetail {
+        id: workspace
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .with_context(|| format!("Failed to parse workspace {} response", id))?,
+        collections: parse_ref_items(workspace, "collections")
+            .with_context(|| format!("Failed to parse workspace {} response", id))?,
+        environments: parse_ref_items(workspace, "environments")
+            .with_context(|| format!("Failed to parse workspace {} response", id))?,
+        mocks: parse_ref_items(workspace, "mocks")
+            .with_context(|| format!("Failed to parse workspace {} response", id))?,
+        monitors: parse_ref_items(workspace, "monitors")
+            .with_context(|| format!("Failed to parse workspace {} response", id))?,
+    };
+    Ok(Some((value, detail)))
 }
 
 async fn fetch_resource(
@@ -287,6 +324,7 @@ pub async fn download_postman_to_dir(
     let token = token_from_env()?;
     let client = Client::builder()
         .danger_accept_invalid_certs(ignore_certs)
+        .redirect(reqwest::redirect::Policy::none())
         .resource_connect_timeout(Duration::from_secs(30))
         .resource_timeout(Duration::from_secs(30))
         .build()

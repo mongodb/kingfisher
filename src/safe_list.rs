@@ -11,8 +11,67 @@
 //   }
 
 use regex::bytes::Regex;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{
+    Arc, LazyLock, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tracing::debug;
+
+/// Scan-scoped user allow-list (skip-regexes and skip-words) avoiding global
+/// mutable state leakage and per-match mutex contention across scans.
+#[derive(Clone, Default)]
+pub struct UserSafeList {
+    regexes: Arc<Vec<Regex>>,
+    skipwords: Arc<Vec<String>>,
+}
+
+impl UserSafeList {
+    pub fn is_empty(&self) -> bool {
+        self.regexes.is_empty() && self.skipwords.is_empty()
+    }
+
+    pub fn from_compiled(regexes: Vec<Regex>, skipwords: &[String]) -> Self {
+        Self {
+            regexes: Arc::new(regexes),
+            skipwords: Arc::new(skipwords.iter().map(|w| w.to_lowercase()).collect()),
+        }
+    }
+
+    pub fn from_patterns(
+        regex_patterns: &[String],
+        skipwords: &[String],
+    ) -> std::result::Result<Self, regex::Error> {
+        let mut regexes = Vec::with_capacity(regex_patterns.len());
+        for pattern in regex_patterns {
+            regexes.push(Regex::new(pattern)?);
+        }
+        Ok(Self::from_compiled(regexes, skipwords))
+    }
+
+    pub fn is_match(&self, secret: &[u8], full_match: &[u8]) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if self.regexes.iter().any(|re| re.is_match(secret) || re.is_match(full_match)) {
+            debug!("Safe match: user skip-regex");
+            return true;
+        }
+        if !self.skipwords.is_empty() {
+            let contains_skipword = |bytes: &[u8]| -> bool {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    let lower = s.to_lowercase();
+                    return self.skipwords.iter().any(|w| lower.contains(w));
+                }
+                false
+            };
+            if contains_skipword(secret) || contains_skipword(full_match) {
+                debug!("Safe match: user skip-word");
+                return true;
+            }
+        }
+        false
+    }
+}
 
 /// A rule that describes *why* a match is considered safe/benign.
 #[derive(Debug)]
@@ -55,7 +114,7 @@ static SAFE_LIST_FILTER_RULES: LazyLock<Vec<SafeRule>> = LazyLock::new(|| {
         SafeRule {
             description: "Secret-like key + short value followed by another short assignment on same line (example-y)",
             regex: compile(
-                r"(?i)(password|pass|pwd|passwd|secret|cred|key|auth|authorization)[^=:?]{0,8}[=:?][^=:?]{0,8}\b\w{4,12}\s{0,6}=\s{0,6}\D{0,3}\w{1,12}",
+                r"(?i)^\s*(?:password|pass|pwd|passwd|secret|cred|key|auth|authorization)\s{0,4}[=:]\s{0,4}\w{4,12}\s{1,6}=\s{0,6}\D{0,3}\w{1,12}\s*$",
             ),
         },
         SafeRule {
@@ -133,8 +192,10 @@ static SAFE_LIST_FILTER_RULES: LazyLock<Vec<SafeRule>> = LazyLock::new(|| {
     ]
 });
 
-// User-supplied allow-list patterns (regexes) and skipwords. These are empty by
-// default and populated via CLI flags at runtime.
+// Legacy process-global allow-list patterns (regexes) and skipwords retained
+// for backward compatibility with direct API callers and tests. CLI scans use
+// scan-scoped `UserSafeList` instances instead.
+static HAS_GLOBAL_USER_FILTERS: AtomicBool = AtomicBool::new(false);
 static USER_SAFE_REGEXES: LazyLock<Mutex<Vec<Regex>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static USER_SAFE_SKIPWORDS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
@@ -148,12 +209,14 @@ pub fn add_user_regex(pattern: &str) -> std::result::Result<(), regex::Error> {
 
 pub(crate) fn register_user_regex(regex: Regex) {
     USER_SAFE_REGEXES.lock().unwrap().push(regex);
+    HAS_GLOBAL_USER_FILTERS.store(true, Ordering::Release);
 }
 
 /// Register an allow-list skipword provided by the user. Comparisons are
 /// case-insensitive.
 pub fn add_user_skipword(word: &str) {
     USER_SAFE_SKIPWORDS.lock().unwrap().push(word.to_lowercase());
+    HAS_GLOBAL_USER_FILTERS.store(true, Ordering::Release);
 }
 
 /// Returns `true` if the given input matches any user-supplied allow-list
@@ -163,6 +226,10 @@ pub fn add_user_skipword(word: &str) {
 /// while `full_match` includes the entire match, allowing regexes to target
 /// surrounding context such as variable names.
 pub fn is_user_match(secret: &[u8], full_match: &[u8]) -> bool {
+    if !HAS_GLOBAL_USER_FILTERS.load(Ordering::Acquire) {
+        return false;
+    }
+
     {
         let regexes = USER_SAFE_REGEXES.lock().unwrap();
         if regexes.iter().any(|re| re.is_match(secret) || re.is_match(full_match)) {
@@ -207,6 +274,7 @@ pub fn is_safe_match_reason(input: &[u8]) -> Option<&'static str> {
 pub fn clear_user_filters_for_tests() {
     USER_SAFE_REGEXES.lock().unwrap().clear();
     USER_SAFE_SKIPWORDS.lock().unwrap().clear();
+    HAS_GLOBAL_USER_FILTERS.store(false, Ordering::Release);
 }
 
 /// Returns true if the input likely contains *benign* placeholder/test strings,
@@ -217,5 +285,33 @@ pub fn is_safe_match(input: &[u8]) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_entropy_uri_password_containing_key_double_equals_is_not_safelisted() {
+        let uri = b"postgres://admin:key=9fK2mP8q=rT4vX7zL@prod.db.internal:5432/app";
+        assert_eq!(is_safe_match_reason(uri), None);
+        let password = b"key=9fK2mP8q=rT4vX7zL";
+        assert_eq!(is_safe_match_reason(password), None);
+    }
+
+    #[test]
+    fn user_safe_list_is_scoped_per_instance() {
+        let list_a = UserSafeList::from_patterns(&[r"allowed_token_[0-9]+".to_string()], &[])
+            .expect("valid regex");
+        let list_b =
+            UserSafeList::from_patterns(&[], &["placeholder".to_string()]).expect("valid skipword");
+        let empty = UserSafeList::default();
+
+        assert!(list_a.is_match(b"allowed_token_42", b"allowed_token_42"));
+        assert!(!list_b.is_match(b"allowed_token_42", b"allowed_token_42"));
+        assert!(list_b.is_match(b"my_PLACEHOLDER_key", b"my_PLACEHOLDER_key"));
+        assert!(!list_a.is_match(b"my_PLACEHOLDER_key", b"my_PLACEHOLDER_key"));
+        assert!(!empty.is_match(b"allowed_token_42", b"allowed_token_42"));
     }
 }

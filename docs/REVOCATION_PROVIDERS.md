@@ -6,13 +6,13 @@ the exact target and dependent workloads first. Some actions require a separate
 management credential or key ID. Others only report a leak for the provider
 to process.
 
-Kingfisher ships **47 direct revocation bindings** across **609 built-in rules**.
+Kingfisher ships **55 direct revocation bindings** across **603 built-in rules**.
 The [capability overlay](../crates/kingfisher-rules/data/imported-rules-capabilities.yml)
 maps imported detector IDs to reviewed actions. These take precedence over
-imported `revoke` expressions. The [bundled provider rules](../custom-rules/llm-providers/)
+imported Betterleaks v2 `revoke` expressions. The [bundled provider rules](../custom-rules/llm-providers/)
 define three actions directly, for Amp legacy access tokens, Convex CLI access
 tokens, and Turso platform API tokens. The [built-in catalog](../docs-site/docs/rules/builtin-rules.md)
-lists support by exact rule ID.
+lists validation, analysis, and revocation support by exact rule ID.
 
 An action may cover only some formats matched by a rule. Scanning and validation
 never trigger revocation. See [custom rules](#custom-rules) to define your own
@@ -49,9 +49,15 @@ The table highlights provider-specific requirements.
 | Anthropic | Ordinary API key: separate `ANTHROPIC_ADMIN_KEY`, `ANTHROPIC_API_KEY_ID`, `ANTHROPIC_API_KEY_VALUE`; set inactive. | Requires 200, `type: api_key`, exact ID, `status: inactive`. No documented raw-key-to-ID lookup. Admin-key revocation is unsupported and requires manual owner action. |
 | OpenAI | Project / service-account-owned key: separate `OPENAI_ADMIN_KEY`, `OPENAI_PROJECT_ID`, `OPENAI_API_KEY_ID`, `OPENAI_API_KEY_VALUE`. Admin key (`sk-admin-`): same inputs except project ID; separate admin-key endpoint. | Deletes only the attested key, never the service account. Requires 200, exact ID, boolean `deleted: true`, and the project/admin deletion object type. Legacy organization keys without a known project mapping need owner intervention. |
 | PostHog | The imported expression reports a personal API key to the US endpoint. It tries the EU endpoint only after a definitive no-match response from the US endpoint. | Requires HTTP 200, `found: true` and `type: personal_api_key`. An unconfirmed response yields `unknown`. |
+| Cloudflare | User tokens (`betterleaks.cloudflare-api-key.1`/`.2`) self-verify via `/user/tokens/verify` and delete by ID; `cfat_` account tokens require a 32-hex `CLOUDFLARE_ACCOUNT_ID` (nearby component or `--var`) and delete via `/accounts/{id}/tokens/{token_id}`. | Requires HTTP 200 and `"success": true`; account tokens fail closed without an exact 32-hex account ID. |
+| Discord webhook | `DELETE https://discord.com/api/webhooks/{id}/{token}` using the captured numeric webhook ID (or `--var DISCORD_WEBHOOK_ID`) and 68-character webhook token. | Requires HTTP 204; fails closed without a valid numeric webhook ID and 68-character token. |
+| HCP Terraform | `GET /api/v2/account/details` extracts the exact `data.links["auth-token"]` path (`/api/v2/authentication-tokens/at-...`), then deletes it. | Requires HTTP 204; fails closed if the response does not expose an exact self-token path. |
+| Tailscale | Extracts the `k...CNTRL` control-plane key ID from the token segments and calls `DELETE /api/v2/tailnet/-/keys/{keyId}`. | Requires HTTP 200 or 204; fails closed if the token does not contain an exact `k...CNTRL` control-plane key ID. |
 
-Other actions include AWS access keys, GitLab PAT formats, Buildkite, Cloudflare,
-crates.io, DigitalOcean, Doppler, Heroku, npm, and Twitch credentials.
+Other self-revocation actions cover Aiven (`DELETE /v1/access_token/{token}`), AWS access keys,
+Buildkite, crates.io, DigitalOcean (OAuth & PAT), Doppler, Dropbox (short- and long-lived tokens),
+Fastly (`DELETE /tokens/self`), GitLab PAT formats, Heroku, Lichess (`DELETE /api/token`), npm,
+and Twitch credentials.
 
 ### Owner-ID attestation and runtime variables
 

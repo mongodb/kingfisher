@@ -1,100 +1,49 @@
-use anyhow::{Context, Result, anyhow};
-use reqwest::{Client, header};
-use serde::Deserialize;
+use anyhow::Result;
+use reqwest::Client;
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const SENDGRID_API: &str = "https://api.sendgrid.com";
 
-#[derive(Deserialize)]
 struct SendGridAccount {
-    #[serde(rename = "type", default)]
     account_type: Option<String>,
-    #[serde(default)]
     reputation: Option<f64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
 struct SendGridProfile {
-    #[serde(default)]
-    #[expect(dead_code)]
-    address: Option<String>,
-    #[serde(default)]
     city: Option<String>,
-    #[serde(default)]
     company: Option<String>,
-    #[serde(default)]
     email: Option<String>,
-    #[serde(default)]
     first_name: Option<String>,
-    #[serde(default)]
     last_name: Option<String>,
-    #[serde(default)]
-    #[expect(dead_code)]
-    phone: Option<String>,
-    #[serde(default)]
     username: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct SendGridScopesResponse {
-    #[serde(default)]
-    scopes: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct SendGridApiKey {
-    #[serde(default)]
-    #[expect(dead_code)]
-    api_key_id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct SendGridApiKeysResponse {
-    #[serde(default)]
-    result: Vec<SendGridApiKey>,
-}
-
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read SendGrid token from {}", path.display()))?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!("SendGrid access-map requires a validated token from scan results"));
-    };
+    let token = super::read_credential_file(
+        args,
+        "SendGrid token",
+        "SendGrid access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build SendGrid HTTP client")?;
+    let client = super::build_http_client("SendGrid", None)?;
 
     let account = fetch_account(&client, token).await?;
 
     let profile = fetch_profile(&client, token).await.unwrap_or_else(|err| {
         warn!("SendGrid access-map: profile lookup failed: {err}");
-        SendGridProfile {
-            address: None,
-            city: None,
-            company: None,
-            email: None,
-            first_name: None,
-            last_name: None,
-            phone: None,
-            username: None,
-        }
+        SendGridProfile::default()
     });
 
     let username = profile
@@ -173,12 +122,10 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         });
     }
 
-    for api_key in &other_api_keys {
-        let key_name = api_key.name.clone().unwrap_or_else(|| "unnamed_key".to_string());
-
+    for key_name in &other_api_keys {
         resources.push(ResourceExposure {
             resource_type: "api_key".into(),
-            name: key_name,
+            name: key_name.clone(),
             permissions: vec!["api_keys.read".into()],
             risk: severity_to_str(Severity::Medium).to_string(),
             reason: "API key enumerable with this token".to_string(),
@@ -189,12 +136,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         risk_notes.push(format!("Sender reputation: {rep:.1}"));
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&scopes);
 
@@ -242,79 +184,74 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
 }
 
 async fn fetch_account(client: &Client, token: &str) -> Result<SendGridAccount> {
-    let resp = client
-        .get(format!("{SENDGRID_API}/v3/user/account"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("SendGrid access-map: failed to fetch account info")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "SendGrid access-map: account lookup failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("SendGrid access-map: invalid account JSON")
+    let v = super::bearer_get_json(
+        client,
+        &format!("{SENDGRID_API}/v3/user/account"),
+        token,
+        "SendGrid access-map: failed to fetch account info",
+        "SendGrid access-map: account lookup failed with",
+        "SendGrid access-map: invalid account JSON",
+    )
+    .await?;
+    Ok(SendGridAccount {
+        account_type: super::json_string(&v, "type"),
+        reputation: v.get("reputation").and_then(serde_json::Value::as_f64),
+    })
 }
 
 async fn fetch_profile(client: &Client, token: &str) -> Result<SendGridProfile> {
-    let resp = client
-        .get(format!("{SENDGRID_API}/v3/user/profile"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("SendGrid access-map: failed to fetch user profile")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "SendGrid access-map: profile lookup failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("SendGrid access-map: invalid profile JSON")
+    let v = super::bearer_get_json(
+        client,
+        &format!("{SENDGRID_API}/v3/user/profile"),
+        token,
+        "SendGrid access-map: failed to fetch user profile",
+        "SendGrid access-map: profile lookup failed with",
+        "SendGrid access-map: invalid profile JSON",
+    )
+    .await?;
+    Ok(SendGridProfile {
+        city: super::json_string(&v, "city"),
+        company: super::json_string(&v, "company"),
+        email: super::json_string(&v, "email"),
+        first_name: super::json_string(&v, "first_name"),
+        last_name: super::json_string(&v, "last_name"),
+        username: super::json_string(&v, "username"),
+    })
 }
 
 async fn fetch_scopes(client: &Client, token: &str) -> Result<Vec<String>> {
-    let resp = client
-        .get(format!("{SENDGRID_API}/v3/scopes"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("SendGrid access-map: failed to fetch scopes")?;
-
-    if !resp.status().is_success() {
-        warn!("SendGrid access-map: scopes lookup failed with HTTP {}", resp.status());
+    let Some(v) = super::bearer_get_optional_json(
+        client,
+        &format!("{SENDGRID_API}/v3/scopes"),
+        token,
+        "SendGrid access-map: failed to fetch scopes",
+        "SendGrid access-map: scopes lookup failed with",
+        "SendGrid access-map: invalid scopes JSON",
+    )
+    .await?
+    else {
         return Ok(Vec::new());
-    }
-
-    let body: SendGridScopesResponse =
-        resp.json().await.context("SendGrid access-map: invalid scopes JSON")?;
-    Ok(body.scopes)
+    };
+    Ok(super::json_string_vec(&v, "scopes"))
 }
 
-async fn fetch_api_keys(client: &Client, token: &str) -> Result<Vec<SendGridApiKey>> {
-    let resp = client
-        .get(format!("{SENDGRID_API}/v3/api_keys"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("SendGrid access-map: failed to list API keys")?;
-
-    if !resp.status().is_success() {
-        warn!("SendGrid access-map: API keys enumeration failed with HTTP {}", resp.status());
+async fn fetch_api_keys(client: &Client, token: &str) -> Result<Vec<String>> {
+    let Some(v) = super::bearer_get_optional_json(
+        client,
+        &format!("{SENDGRID_API}/v3/api_keys"),
+        token,
+        "SendGrid access-map: failed to list API keys",
+        "SendGrid access-map: API keys enumeration failed with",
+        "SendGrid access-map: invalid API keys JSON",
+    )
+    .await?
+    else {
         return Ok(Vec::new());
-    }
-
-    let body: SendGridApiKeysResponse =
-        resp.json().await.context("SendGrid access-map: invalid API keys JSON")?;
-    Ok(body.result)
+    };
+    Ok(super::json_array(&v, "result")
+        .iter()
+        .map(|k| super::json_string(k, "name").unwrap_or_else(|| "unnamed_key".to_string()))
+        .collect())
 }
 
 enum ScopeRisk {
@@ -368,14 +305,4 @@ fn derive_severity(scopes: &[String]) -> Severity {
     }
 
     Severity::Low
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }

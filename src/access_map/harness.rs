@@ -1,55 +1,47 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use reqwest::{Client, StatusCode, header};
-use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const HARNESS_API: &str = "https://app.harness.io";
 
-#[derive(Debug, Deserialize, Default, Clone)]
 struct HarnessOrg {
-    #[serde(default)]
     identifier: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default, rename = "accountIdentifier")]
     account_identifier: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
 struct HarnessProject {
-    #[serde(default)]
     identifier: Option<String>,
-    #[serde(default)]
     name: Option<String>,
 }
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read Harness token from {}", path.display()))?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!("Harness access-map requires a validated token from scan results"));
-    };
+    let token = super::read_credential_file(
+        args,
+        "Harness token",
+        "Harness access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Harness HTTP client")?;
+    map_access_from_token_at(token, HARNESS_API).await
+}
 
-    let aggregate = fetch_api_key_aggregate(&client, token).await?;
+async fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessMapResult> {
+    let client = super::build_http_client("Harness", None)?;
+    let api_base = api_base.trim_end_matches('/');
+
+    let aggregate = fetch_api_key_aggregate(&client, api_base, token).await?;
     let discovered_scopes = extract_first_string_vec(
         aggregate.as_ref(),
         &["data.scopes", "scopes", "data.permissions", "permissions"],
@@ -67,7 +59,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     );
 
     let mut risk_notes = Vec::new();
-    let orgs = list_organizations(&client, token).await.unwrap_or_else(|err| {
+    let orgs = list_organizations(&client, api_base, token).await.unwrap_or_else(|err| {
         warn!("Harness access-map: organization enumeration failed: {err}");
         risk_notes.push(format!("Organization enumeration failed: {err}"));
         Vec::new()
@@ -115,11 +107,12 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
             reason: "Organization visible to this API key".to_string(),
         });
 
-        let projects = list_projects(&client, token, &org_name).await.unwrap_or_else(|err| {
-            warn!("Harness access-map: project enumeration for {org_name} failed: {err}");
-            risk_notes.push(format!("Project enumeration for org {org_name} failed: {err}"));
-            Vec::new()
-        });
+        let projects =
+            list_projects(&client, api_base, token, &org_name).await.unwrap_or_else(|err| {
+                warn!("Harness access-map: project enumeration for {org_name} failed: {err}");
+                risk_notes.push(format!("Project enumeration for org {org_name} failed: {err}"));
+                Vec::new()
+            });
 
         total_projects += projects.len();
         for project in &projects {
@@ -153,12 +146,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         );
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&permissions, total_projects);
     let identity_label = token_name.unwrap_or_else(|| "harness_api_key".to_string());
@@ -199,21 +187,27 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     })
 }
 
-async fn fetch_api_key_aggregate(client: &Client, token: &str) -> Result<Option<Value>> {
-    let resp = client
-        .get(format!("{HARNESS_API}/ng/api/apikey/aggregate"))
+async fn fetch_api_key_aggregate(
+    client: &Client,
+    api_base: &str,
+    token: &str,
+) -> Result<Option<Value>> {
+    let req = client
+        .get(format!("{api_base}/ng/api/apikey/aggregate"))
         .header("x-api-key", token)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Harness access-map: failed to query API key aggregate endpoint")?;
+        .header(header::ACCEPT, "application/json");
+    let (status, _, body) = super::send_for_bytes(
+        req,
+        "Harness access-map: failed to query API key aggregate endpoint",
+    )
+    .await?;
 
-    match resp.status() {
+    match status {
         StatusCode::OK | StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN => {
-            let json = resp
-                .json::<Value>()
-                .await
-                .context("Harness access-map: invalid JSON from aggregate endpoint")?;
+            let json = super::parse_json_value(
+                &body,
+                "Harness access-map: invalid JSON from aggregate endpoint",
+            )?;
             Ok(Some(json))
         }
         StatusCode::UNAUTHORIZED => {
@@ -226,28 +220,39 @@ async fn fetch_api_key_aggregate(client: &Client, token: &str) -> Result<Option<
     }
 }
 
-async fn list_organizations(client: &Client, token: &str) -> Result<Vec<HarnessOrg>> {
+async fn list_organizations(
+    client: &Client,
+    api_base: &str,
+    token: &str,
+) -> Result<Vec<HarnessOrg>> {
     let mut orgs = Vec::new();
     let mut page = 1usize;
 
     loop {
-        let resp = client
-            .get(format!("{HARNESS_API}/v1/orgs?limit=100&page={page}"))
+        let req = client
+            .get(format!("{api_base}/v1/orgs?limit=100&page={page}"))
             .header("x-api-key", token)
-            .header(header::ACCEPT, "application/json")
-            .send()
-            .await
-            .context("Harness access-map: failed to list organizations")?;
+            .header(header::ACCEPT, "application/json");
+        let (status, _, body) =
+            super::send_for_bytes(req, "Harness access-map: failed to list organizations").await?;
 
-        match resp.status() {
+        match status {
             StatusCode::OK => {
-                let json: Value =
-                    resp.json().await.context("Harness access-map: invalid organizations JSON")?;
-                let batch: Vec<HarnessOrg> = parse_collection(json);
-                if batch.is_empty() {
+                let json = super::parse_json_value(
+                    &body,
+                    "Harness access-map: invalid organizations JSON",
+                )?;
+                let items = extract_collection_slice(&json);
+                if items.is_empty() {
                     break;
                 }
-                orgs.extend(batch);
+                for item in items {
+                    orgs.push(HarnessOrg {
+                        identifier: super::json_string(item, "identifier"),
+                        name: super::json_string(item, "name"),
+                        account_identifier: super::json_string(item, "accountIdentifier"),
+                    });
+                }
                 page += 1;
             }
             StatusCode::UNAUTHORIZED => {
@@ -264,28 +269,37 @@ async fn list_organizations(client: &Client, token: &str) -> Result<Vec<HarnessO
     Ok(orgs)
 }
 
-async fn list_projects(client: &Client, token: &str, org: &str) -> Result<Vec<HarnessProject>> {
+async fn list_projects(
+    client: &Client,
+    api_base: &str,
+    token: &str,
+    org: &str,
+) -> Result<Vec<HarnessProject>> {
     let mut projects = Vec::new();
     let mut page = 1usize;
 
     loop {
-        let resp = client
-            .get(format!("{HARNESS_API}/v1/orgs/{org}/projects?limit=100&page={page}"))
+        let req = client
+            .get(format!("{api_base}/v1/orgs/{org}/projects?limit=100&page={page}"))
             .header("x-api-key", token)
-            .header(header::ACCEPT, "application/json")
-            .send()
-            .await
-            .context("Harness access-map: failed to list projects")?;
+            .header(header::ACCEPT, "application/json");
+        let (status, _, body) =
+            super::send_for_bytes(req, "Harness access-map: failed to list projects").await?;
 
-        match resp.status() {
+        match status {
             StatusCode::OK => {
-                let json: Value =
-                    resp.json().await.context("Harness access-map: invalid projects JSON")?;
-                let batch: Vec<HarnessProject> = parse_collection(json);
-                if batch.is_empty() {
+                let json =
+                    super::parse_json_value(&body, "Harness access-map: invalid projects JSON")?;
+                let items = extract_collection_slice(&json);
+                if items.is_empty() {
                     break;
                 }
-                projects.extend(batch);
+                for item in items {
+                    projects.push(HarnessProject {
+                        identifier: super::json_string(item, "identifier"),
+                        name: super::json_string(item, "name"),
+                    });
+                }
                 page += 1;
             }
             StatusCode::UNAUTHORIZED => {
@@ -305,34 +319,25 @@ async fn list_projects(client: &Client, token: &str, org: &str) -> Result<Vec<Ha
     Ok(projects)
 }
 
-fn parse_collection<T: DeserializeOwned>(value: Value) -> Vec<T> {
-    if let Ok(items) = serde_json::from_value::<Vec<T>>(value.clone()) {
-        return items;
+fn extract_collection_slice(value: &Value) -> &[Value] {
+    if let Some(arr) = value.as_array() {
+        return arr;
     }
-
     if let Some(data) = value.get("data") {
-        if let Ok(items) = serde_json::from_value::<Vec<T>>(data.clone()) {
-            return items;
+        if let Some(arr) = data.as_array() {
+            return arr;
         }
-        if let Some(content) = data.get("content")
-            && let Ok(items) = serde_json::from_value::<Vec<T>>(content.clone())
-        {
-            return items;
+        if let Some(arr) = data.get("content").and_then(Value::as_array) {
+            return arr;
         }
-        if let Some(items) = data.get("items")
-            && let Ok(items) = serde_json::from_value::<Vec<T>>(items.clone())
-        {
-            return items;
+        if let Some(arr) = data.get("items").and_then(Value::as_array) {
+            return arr;
         }
     }
-
-    if let Some(content) = value.get("content")
-        && let Ok(items) = serde_json::from_value::<Vec<T>>(content.clone())
-    {
-        return items;
+    if let Some(arr) = value.get("content").and_then(Value::as_array) {
+        return arr;
     }
-
-    Vec::new()
+    &[]
 }
 
 fn extract_first_string(value: Option<&Value>, paths: &[&str]) -> Option<String> {
@@ -393,12 +398,34 @@ fn derive_severity(permissions: &PermissionSummary, total_projects: usize) -> Se
     Severity::Low
 }
 
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{any, header, method},
+    };
+
+    #[tokio::test]
+    async fn api_key_header_is_never_forwarded_to_cross_origin_redirect() {
+        let origin = MockServer::start().await;
+        let destination = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(header("x-api-key", "secret-harness-key"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/steal", destination.uri())),
+            )
+            .mount(&origin)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&destination)
+            .await;
+
+        let _ = map_access_from_token_at("secret-harness-key", &origin.uri()).await;
+        assert!(destination.received_requests().await.unwrap().is_empty());
     }
 }

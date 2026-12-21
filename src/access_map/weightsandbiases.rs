@@ -1,69 +1,36 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use reqwest::{Client, header};
-use serde::Deserialize;
 use serde_json::json;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const WANDB_API: &str = "https://api.wandb.ai/graphql";
 
-#[derive(Debug, Deserialize, Default, Clone)]
-struct GraphQlError {
-    #[serde(default)]
-    message: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Default, Clone)]
-struct GraphQlResponse<T> {
-    #[serde(default)]
-    data: Option<T>,
-    #[serde(default)]
-    errors: Vec<GraphQlError>,
-}
-
-#[derive(Debug, Deserialize, Default, Clone)]
-struct ViewerData {
-    #[serde(default)]
-    viewer: Option<Viewer>,
-}
-
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Default)]
 struct Viewer {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     username: Option<String>,
-    #[serde(default)]
     email: Option<String>,
-    #[serde(default)]
     name: Option<String>,
 }
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path).with_context(|| {
-            format!("Failed to read Weights & Biases token from {}", path.display())
-        })?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!(
-            "Weights & Biases access-map requires a validated token from scan results"
-        ));
-    };
+    let token = super::read_credential_file(
+        args,
+        "Weights & Biases token",
+        "Weights & Biases access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Weights & Biases HTTP client")?;
+    let client = super::build_http_client("Weights & Biases", None)?;
 
     let viewer = fetch_viewer(&client, token).await?;
     let token_kind = detect_token_type(token).to_string();
@@ -136,39 +103,40 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
 }
 
 async fn fetch_viewer(client: &Client, token: &str) -> Result<Viewer> {
-    let resp = client
-        .post(WANDB_API)
-        .basic_auth("api", Some(token))
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json")
-        .json(&json!({
-            "query": "query { viewer { id username email name } }"
-        }))
-        .send()
-        .await
-        .context("Weights & Biases access-map: failed to query viewer")?;
+    let body = super::send_for_json(
+        client
+            .post(WANDB_API)
+            .basic_auth("api", Some(token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json")
+            .json(&json!({
+                "query": "query { viewer { id username email name } }"
+            })),
+        "Weights & Biases access-map: failed to query viewer",
+        "Weights & Biases access-map: viewer lookup failed with",
+        "Weights & Biases access-map: invalid GraphQL response JSON",
+    )
+    .await?;
 
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Weights & Biases access-map: viewer lookup failed with HTTP {}",
-            resp.status()
-        ));
+    let viewer = body.get("data").and_then(|d| d.get("viewer")).filter(|v| v.is_object());
+    let errors = super::json_array(&body, "errors");
+    if !errors.is_empty() && viewer.is_none() {
+        let msg = errors
+            .iter()
+            .filter_map(|e| super::json_str(e, "message"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(anyhow!("Weights & Biases access-map: GraphQL returned errors: {msg}"));
     }
 
-    let body: GraphQlResponse<ViewerData> =
-        resp.json().await.context("Weights & Biases access-map: invalid GraphQL response JSON")?;
-
-    if !body.errors.is_empty() {
-        let msg =
-            body.errors.iter().filter_map(|e| e.message.as_deref()).collect::<Vec<_>>().join("; ");
-        if body.data.as_ref().and_then(|d| d.viewer.as_ref()).is_none() {
-            return Err(anyhow!("Weights & Biases access-map: GraphQL returned errors: {msg}"));
-        }
-    }
-
-    body.data
-        .and_then(|d| d.viewer)
-        .ok_or_else(|| anyhow!("Weights & Biases access-map: viewer data not present"))
+    let v =
+        viewer.ok_or_else(|| anyhow!("Weights & Biases access-map: viewer data not present"))?;
+    Ok(Viewer {
+        id: super::json_string(v, "id"),
+        username: super::json_string(v, "username"),
+        email: super::json_string(v, "email"),
+        name: super::json_string(v, "name"),
+    })
 }
 
 fn detect_token_type(token: &str) -> &'static str {
@@ -178,15 +146,5 @@ fn detect_token_type(token: &str) -> &'static str {
         "legacy_api_key"
     } else {
         "api_key"
-    }
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
     }
 }

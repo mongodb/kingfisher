@@ -1,7 +1,7 @@
 //! Explicit project configuration loading and CLI precedence.
 
+use crate::cli::{self, GlobalArgs};
 use anyhow::{Context, Result};
-use kingfisher::cli::{self, GlobalArgs};
 use tracing::info;
 
 /// Resolve and read a `kingfisher.yaml` project config.
@@ -14,12 +14,12 @@ use tracing::info;
 /// missing or fails to parse, that is a fatal error.
 pub(crate) fn load_project_config(
     explicit: Option<&std::path::Path>,
-) -> Result<Option<kingfisher::cli::config::KingfisherConfig>> {
+) -> Result<Option<crate::cli::config::KingfisherConfig>> {
     let Some(p) = explicit else { return Ok(None) };
     let bytes = std::fs::read(p).with_context(|| format!("read config {}", p.display()))?;
     let yaml =
         String::from_utf8(bytes).with_context(|| format!("config {} is not UTF-8", p.display()))?;
-    let cfg = kingfisher::cli::config::parse_str(&yaml)
+    let cfg = crate::cli::config::parse_str(&yaml)
         .with_context(|| format!("parse config {}", p.display()))?;
     info!("loaded config from {}", p.display());
     Ok(Some(cfg))
@@ -38,7 +38,7 @@ pub(crate) fn load_project_config(
 pub(crate) fn apply_config(
     scan_args: &mut cli::commands::scan::ScanArgs,
     global_args: &mut GlobalArgs,
-    cfg: &kingfisher::cli::config::KingfisherConfig,
+    cfg: &crate::cli::config::KingfisherConfig,
     scan_matches: Option<&clap::ArgMatches>,
 ) {
     use clap::parser::ValueSource;
@@ -219,6 +219,11 @@ pub(crate) fn apply_config(
     }
 
     // ---------- filters (v2 scalars + extra additive lists) ----------------
+    if let Some(v) = cfg.filters.exclude_vendor
+        && config_wins(scan_matches, "exclude_vendor")
+    {
+        scan_args.content_filtering_args.exclude_vendor = v;
+    }
     if let Some(mb) = cfg.filters.max_file_size_mb
         && config_wins(scan_matches, "max_file_size_mb")
     {
@@ -332,7 +337,7 @@ pub(crate) fn apply_config(
     for w in &cfg.alerts.webhooks {
         scan_args.alert_webhook.push(w.url.clone());
         scan_args.config_webhook_overrides.push(
-            kingfisher::cli::commands::scan::ConfigWebhookOverride {
+            crate::cli::commands::scan::ConfigWebhookOverride {
                 format: w.format,
                 on: w.on,
                 min_confidence: w.min_confidence.map(Into::into),

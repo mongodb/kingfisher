@@ -128,30 +128,30 @@ mise use --global github:mongodb/kingfisher@2.10.0
 
 ## Linux and macOS
 
-Use the bundled installer script to fetch the latest release and place it in
+Download the installer script from a pinned release tag, review it, and run it.
+The installer verifies the downloaded archive before extraction (fail-closed via
+SLSA build provenance with GitHub CLI `gh` by default, or with an explicit
+`--sha256 <64-hex>` / `KINGFISHER_SHA256` digest) and places the binary in
 `~/.local/bin` (or a directory of your choice):
 
 ```bash
 # Linux, macOS
-curl --silent --location \
-  https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.sh | \
-  bash
+curl -fsSL \
+  https://raw.githubusercontent.com/mongodb/kingfisher/v2.23.0/scripts/install-kingfisher.sh \
+  -o install-kingfisher.sh
+bash ./install-kingfisher.sh --tag v2.23.0
 ```
 
 To install into a custom location, pass the desired directory as an argument:
 
 ```bash
-curl --silent --location \
-  https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.sh | \
-  bash -s -- /opt/kingfisher
+bash ./install-kingfisher.sh --tag v2.23.0 /opt/kingfisher
 ```
 
-To install a specific tag:
+To verify against a pinned archive SHA-256 without GitHub CLI (`gh`):
 
 ```bash
-curl --silent --location \
-  https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.sh | \
-  bash -s -- --tag v2.10.0
+bash ./install-kingfisher.sh --tag v2.23.0 --sha256 "<64-hex-sha256>"
 ```
 
 ## Windows
@@ -165,16 +165,17 @@ with Git for Windows. They also need configured keys or an SSH agent and trusted
 `KF_GIT_BINARY` and `KF_GIT_SSL_BACKEND` are obsolete and ignored. Git is still
 needed to create commits or run Git hooks, but not to run Kingfisher scans.
 
-Download and run the PowerShell installer to place the binary in
-`$env:USERPROFILE\bin` (or another directory you specify):
+Download the PowerShell installer from a pinned release tag, inspect it, and run it
+to verify (via GitHub CLI `gh` SLSA attestation by default, or `-Sha256`) and place
+the binary in `$env:USERPROFILE\bin` (or another directory you specify):
 
 ```powershell
 # Windows
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 Invoke-WebRequest `
-  -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher.ps1' `
+  -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/v2.23.0/scripts/install-kingfisher.ps1' `
   -OutFile install-kingfisher.ps1
-./install-kingfisher.ps1
+./install-kingfisher.ps1 -Tag v2.23.0
 ```
 
 The installer auto-detects your Windows architecture and downloads the matching
@@ -183,19 +184,19 @@ release artifact (`windows-x64` or `windows-arm64`).
 You can provide a custom destination using the `-InstallDir` parameter:
 
 ```powershell
-./install-kingfisher.ps1 -InstallDir 'C:\Tools\Kingfisher'
+./install-kingfisher.ps1 -Tag v2.23.0 -InstallDir 'C:\Tools\Kingfisher'
 ```
 
-To install a specific tag:
+To verify against a pinned archive SHA-256 without GitHub CLI (`gh`):
 
 ```powershell
-./install-kingfisher.ps1 -Tag v2.10.0
+./install-kingfisher.ps1 -Tag v2.23.0 -Sha256 '<64-hex-sha256>'
 ```
 
 To explicitly override architecture selection:
 
 ```powershell
-./install-kingfisher.ps1 -Arch arm64
+./install-kingfisher.ps1 -Tag v2.23.0 -Arch arm64
 ```
 
 ## Pre-commit Hooks
@@ -210,46 +211,43 @@ The installer:
 
 ### macOS and Linux
 
-Install a **per-repository** hook from the root of the repo you want to protect:
+Download the hook installer from a pinned release tag and run it from the root of
+the repo you want to protect:
 
 ```bash
-curl --silent --location \
-  https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher-pre-commit.sh | \
-  bash
+curl -fsSL \
+  https://raw.githubusercontent.com/mongodb/kingfisher/v2.23.0/scripts/install-kingfisher-pre-commit.sh \
+  -o install-kingfisher-pre-commit.sh
+bash ./install-kingfisher-pre-commit.sh
 ```
 
 Uninstall from that repository:
 
 ```bash
-curl --silent --location \
-  https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher-pre-commit.sh | \
-  bash -s -- --uninstall
+bash ./install-kingfisher-pre-commit.sh --uninstall
 ```
 
-Install as a **global** pre-commit hook (using core.hooksPath):
+Install as a **global** pre-commit hook (using `core.hooksPath`):
 
 ```bash
-curl --silent --location \
-  https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher-pre-commit.sh | \
-  bash -s -- --global
+bash ./install-kingfisher-pre-commit.sh --global
 ```
 
 Uninstall the **global** hook:
 
 ```bash
-curl --silent --location \
-  https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher-pre-commit.sh | \
-  bash -s -- --global --uninstall
+bash ./install-kingfisher-pre-commit.sh --global --uninstall
 ```
 
 ### Windows PowerShell
 
-Install a **per-repository** hook from the root of the target repo:
+Download the hook installer from a pinned release tag and run it from the root of
+the target repo:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 Invoke-WebRequest `
-  -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-kingfisher-pre-commit.ps1' `
+  -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/v2.23.0/scripts/install-kingfisher-pre-commit.ps1' `
   -OutFile install-kingfisher-pre-commit.ps1
 ./install-kingfisher-pre-commit.ps1
 ```
@@ -284,7 +282,7 @@ to `.pre-commit-config.yaml`.
 ```yaml
 repos:
   - repo: https://github.com/mongodb/kingfisher
-    rev: v2.20.0
+    rev: v2.23.0
     hooks:
       - id: kingfisher-auto-files
 ```
@@ -293,8 +291,8 @@ Choose the hook that matches how you install Kingfisher.
 
 | Hook ID | How it runs | Requirements |
 | ------- | ----------- | ------------ |
-| `kingfisher-auto-files` | Downloads and caches the binary for your platform | Bash, curl, tar (or unzip on Windows) |
-| `kingfisher-docker-files` | Runs the published Kingfisher image | Docker and a Kingfisher image at version 2.20.0 or later |
+| `kingfisher-auto-files` | Downloads, verifies (SLSA attestation or `KINGFISHER_SHA256`), and caches the binary | Bash, curl, tar (or unzip on Windows), and `gh` (or `KINGFISHER_SHA256`) |
+| `kingfisher-docker-files` | Runs the digest-pinned Kingfisher image | Docker and a Kingfisher image at version 2.20.0 or later |
 | `kingfisher-files` | Uses the locally installed binary | Kingfisher 2.20.0 or later on `PATH` |
 
 The auto-download hook stores its binary in the `pre-commit-files` subdirectory
@@ -303,8 +301,8 @@ environment variable, use v2.20.0 or later. The `rev` in the hook configuration
 pins the hook definition. On Windows, the auto-download hook uses Bash, which
 comes with [Git for Windows](https://gitforwindows.org/).
 
-If Docker has an older cached image, refresh it with
-`docker pull ghcr.io/mongodb/kingfisher:latest`.
+To pre-pull the digest-pinned image for Docker hooks, run
+`docker pull ghcr.io/mongodb/kingfisher:2.23.0@sha256:2e8dd1e9e27f533401824f73626ffb142f405c38cd3977e068dfd48272c4f61d`.
 
 Run `pre-commit install` to enable the hook for commits. The hook scans only the
 files selected by the runner, with Git history disabled. During an ordinary
@@ -364,31 +362,29 @@ For Node.js projects using [Husky](https://typicode.github.io/husky/), you can a
 
 **Quick setup (recommended):**
 
+Copy the reviewed auto-download helper script from a pinned Kingfisher release tag into `.husky/` rather than piping a remote script from `main` on every commit:
+
 ```bash
 # Initialize Husky if you haven't already
 npx husky init
 
-# Add Kingfisher to the pre-commit hook (auto-downloads binary)
-echo \
-  'curl -fsSL https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/kingfisher-pre-commit-auto.sh | bash' \
-  >> .husky/pre-commit
-```
-
-**Or use the helper script:**
-
-```bash
+# Install the reviewed hook script from a pinned release tag into .husky/
 curl -fsSL \
-  https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/install-husky.sh \
-  | bash -s -- --auto-install
+  https://raw.githubusercontent.com/mongodb/kingfisher/v2.23.0/scripts/kingfisher-pre-commit-auto.sh \
+  -o .husky/kingfisher-pre-commit-auto.sh
+chmod +x .husky/kingfisher-pre-commit-auto.sh
+
+# Run the local verified helper on every pre-commit
+echo '"$(dirname -- "$0")/kingfisher-pre-commit-auto.sh"' >> .husky/pre-commit
 ```
 
-**Available options:**
+**Or use the helper script from a local Kingfisher checkout:**
 
 ```bash
-# Use auto-download (recommended - no pre-installation needed)
+# Copy the local helper script into .husky/ and register it
 ./scripts/install-husky.sh --auto-install
 
-# Use Docker (requires Docker, no binary installation)
+# Use Docker with a digest-pinned image and read-only mount (no binary installation)
 ./scripts/install-husky.sh --use-docker
 
 # Use local binary (requires kingfisher to be installed)
@@ -403,15 +399,14 @@ curl -fsSL \
 If you prefer to configure Husky manually, add one of these to your `.husky/pre-commit`:
 
 ```bash
-# Option 1: Auto-download binary (recommended)
-curl -fsSL \
-  https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/kingfisher-pre-commit-auto.sh \
-  | bash
+# Option 1: Local reviewed auto-download helper (recommended)
+"$(dirname -- "$0")/kingfisher-pre-commit-auto.sh"
 
-# Option 2: Use Docker
+# Option 2: Use digest-pinned Docker image (--staged needs write access to .git/objects)
 docker run --rm \
   -v "$(pwd)":/src \
-  ghcr.io/mongodb/kingfisher:latest scan /src \
+  ghcr.io/mongodb/kingfisher:2.23.0@sha256:2e8dd1e9e27f533401824f73626ffb142f405c38cd3977e068dfd48272c4f61d \
+  scan /src \
   --staged \
   --quiet \
   --no-update-check
@@ -438,20 +433,22 @@ kingfisher rules prune-cache
 
 **Windows with PowerShell:**
 
-For Windows users preferring native PowerShell over Git Bash, create a `.husky/pre-commit.ps1` or add to your hook:
+For Windows users preferring native PowerShell over Git Bash, download `kingfisher-pre-commit-auto.ps1` once from a pinned release tag into `.husky/` and invoke it from `.husky/pre-commit.ps1`:
 
 ```powershell
-# Download and run the PowerShell auto-install script
+# Save the verified auto-install script once from a pinned release tag
 Invoke-WebRequest `
-  -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/main/scripts/kingfisher-pre-commit-auto.ps1' `
-  -OutFile "$env:TEMP\kf-scan.ps1"
-& "$env:TEMP\kf-scan.ps1"
+  -Uri 'https://raw.githubusercontent.com/mongodb/kingfisher/v2.23.0/scripts/kingfisher-pre-commit-auto.ps1' `
+  -OutFile '.husky\kingfisher-pre-commit-auto.ps1'
+
+# Invoke the local script from your pre-commit hook
+& '.husky\kingfisher-pre-commit-auto.ps1'
 ```
 
 If needed, you can override architecture explicitly:
 
 ```powershell
-& "$env:TEMP\kf-scan.ps1" -Arch arm64
+& '.husky\kingfisher-pre-commit-auto.ps1' -Arch arm64
 ```
 
 Or if Kingfisher is already installed:
@@ -476,7 +473,7 @@ Betterleaks or Veles sources.
 
 ## Compile from Source
 
-Source builds embed the prepared 609-rule catalog. Cargo dependencies and native build
+Source builds embed the prepared 603-rule catalog. Cargo dependencies and native build
 prerequisites must be available.
 The repository preserves license texts, source headers, and provenance under
 `crates/kingfisher-rules/generated/`; the source archive includes those files.
@@ -527,38 +524,40 @@ make all # linux-all and darwin-all on macOS with Docker
 
 ## Run Kingfisher in Docker
 
-Run the dockerized Kingfisher container:
+Pin the container image by tag and digest (and mount scanned source directories read-only with `:ro`):
 
 ```bash
-# GitHub Container Registry 
-docker run --rm ghcr.io/mongodb/kingfisher:latest --version
+# GitHub Container Registry (pin tag + immutable digest)
+KINGFISHER_IMAGE="ghcr.io/mongodb/kingfisher:2.23.0@sha256:2e8dd1e9e27f533401824f73626ffb142f405c38cd3977e068dfd48272c4f61d"
+
+docker run --rm "$KINGFISHER_IMAGE" --version
 
 # Scan the current working directory
-# (mounts your code at /src and scans it)
+# (mounts your code read-only at /src and scans it)
 docker run --rm \
-  -v "$PWD":/src \
-  ghcr.io/mongodb/kingfisher:latest scan /src
+  -v "$PWD":/src:ro \
+  "$KINGFISHER_IMAGE" scan /src
 
 # Reuse the compiled rule cache across disposable containers:
 # mount a host cache directory and set KF_RULE_CACHE_DIR.
 docker run --rm \
-  -v "$PWD":/src \
+  -v "$PWD":/src:ro \
   -v "$HOME/.cache/kingfisher-rule-cache":/kf-cache \
   -e KF_RULE_CACHE_DIR=/kf-cache \
-  ghcr.io/mongodb/kingfisher:latest scan /src
+  "$KINGFISHER_IMAGE" scan /src
 
 # Optionally prune old mounted cache entries during the scan.
 docker run --rm \
-  -v "$PWD":/src \
+  -v "$PWD":/src:ro \
   -v "$HOME/.cache/kingfisher-rule-cache":/kf-cache \
   -e KF_RULE_CACHE_DIR=/kf-cache \
-  ghcr.io/mongodb/kingfisher:latest scan /src --prune-rule-cache
+  "$KINGFISHER_IMAGE" scan /src --prune-rule-cache
 
 
 # Scan a remote repository using an exported GitHub token
 docker run --rm \
   -e KF_GITHUB_TOKEN \
-  ghcr.io/mongodb/kingfisher:latest \
+  "$KINGFISHER_IMAGE" \
     scan https://github.com/org/private_repo.git
 
 # Scan an S3 bucket
@@ -566,32 +565,18 @@ docker run --rm \
 docker run --rm \
   -e KF_AWS_KEY=AKIA... \
   -e KF_AWS_SECRET=g5nYW... \
-  ghcr.io/mongodb/kingfisher:latest \
+  "$KINGFISHER_IMAGE" \
     scan s3 bucket-name
 
 
 # Scan and write a JSON report locally
-# Here we:
-#    1. Mount $PWD → /proj
-#    2. Tell Kingfisher to write findings.json inside /proj/reports
-#   3. Ensure ./reports exists on your host so Docker can mount it
+# Mount source read-only at /src and a dedicated writable ./reports directory at /out
 mkdir -p reports
 
-# run and output into host's ./reports directory
-docker run --rm \
-  -v "$PWD":/proj \
-  ghcr.io/mongodb/kingfisher:latest \
-    scan /proj \
-    --format json \
-    --output /proj/reports/findings.json
-
-
-# Tip: you can combine multiple mounts if you prefer separating source vs. output:
-# Here /src is read‑only, and /out holds your generated reports
 docker run --rm \
   -v "$PWD":/src:ro \
   -v "$PWD/reports":/out \
-  ghcr.io/mongodb/kingfisher:latest \
+  "$KINGFISHER_IMAGE" \
     scan /src \
     --format json \
     --output /out/findings.json
@@ -599,9 +584,9 @@ docker run --rm \
 # Open the interactive report viewer on the Docker host
 # Use --view-report-address 0.0.0.0 and -p to expose the report server to the host
 docker run --rm \
-  -v "$PWD":/src \
+  -v "$PWD":/src:ro \
   -p 127.0.0.1:7890:7890 \
-  ghcr.io/mongodb/kingfisher:latest \
+  "$KINGFISHER_IMAGE" \
   scan /src --redact --no-validate --view-report --view-report-address 0.0.0.0
 # Then open http://localhost:7890 in your browser
 ```

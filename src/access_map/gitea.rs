@@ -1,16 +1,14 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::{Client, Url, header};
-use serde::Deserialize;
 use tracing::{debug, warn};
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const DEFAULT_GITEA_API: &str = "https://gitea.com/api/v1/";
@@ -19,15 +17,9 @@ const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ACTIVITY_PAGES: u32 = 5;
 const ACTIVITY_PAGE_SIZE: usize = 50;
 const MAX_ACTIVITY_RESPONSE_BYTES: usize = 128 * 1024;
+const MAX_ENUMERATION_PAGES: u32 = 50;
+const ENUMERATION_PAGE_SIZE: u32 = 50;
 
-#[derive(Deserialize)]
-struct GiteaCredentialFile {
-    token: String,
-    api_endpoint: Option<String>,
-    activity: Option<GiteaActivityCredential>,
-}
-
-#[derive(Deserialize)]
 struct GiteaActivityCredential {
     username: String,
     token_id: u64,
@@ -35,7 +27,6 @@ struct GiteaActivityCredential {
     audit_password: String,
 }
 
-#[derive(Deserialize)]
 struct GiteaListedToken {
     id: u64,
     created_at: Option<String>,
@@ -43,44 +34,30 @@ struct GiteaListedToken {
     token_last_eight: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct GiteaUser {
     login: String,
-    #[serde(default)]
     full_name: Option<String>,
-    #[serde(default)]
     email: Option<String>,
-    #[serde(default)]
     avatar_url: Option<String>,
-    #[serde(default)]
     is_admin: bool,
-    #[serde(default)]
     created: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct GiteaRepo {
     full_name: String,
     private: bool,
-    #[serde(default)]
     permissions: Option<GiteaRepoPermissions>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone)]
 struct GiteaRepoPermissions {
-    #[serde(default)]
     admin: bool,
-    #[serde(default)]
     push: bool,
-    #[serde(default)]
     pull: bool,
 }
 
-#[derive(Deserialize)]
 struct GiteaOrg {
-    #[serde(default)]
     username: Option<String>,
-    #[serde(default)]
     full_name: Option<String>,
 }
 
@@ -96,19 +73,41 @@ pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
 }
 
 fn parse_gitea_credentials(raw: &str) -> Result<(String, Url, Option<GiteaActivityCredential>)> {
-    let credential: GiteaCredentialFile = if raw.starts_with('{') {
-        serde_json::from_str(raw).map_err(|_| {
+    let (token, api_endpoint, activity) = if raw.starts_with('{') {
+        let v: serde_json::Value = serde_json::from_slice(raw.as_bytes()).map_err(|_| {
             anyhow!("Invalid Gitea credential JSON; expected token and optional activity")
-        })?
+        })?;
+        let token = super::json_string(&v, "token").ok_or_else(|| {
+            anyhow!("Invalid Gitea credential JSON; expected token and optional activity")
+        })?;
+        let api_endpoint = super::json_string(&v, "api_endpoint");
+        let activity = match v.get("activity").filter(|a| !a.is_null()) {
+            Some(a) => Some(GiteaActivityCredential {
+                username: super::json_string(a, "username").ok_or_else(|| {
+                    anyhow!("Invalid Gitea credential JSON; expected token and optional activity")
+                })?,
+                token_id: super::json_u64(a, "token_id").ok_or_else(|| {
+                    anyhow!("Invalid Gitea credential JSON; expected token and optional activity")
+                })?,
+                audit_username: super::json_string(a, "audit_username").ok_or_else(|| {
+                    anyhow!("Invalid Gitea credential JSON; expected token and optional activity")
+                })?,
+                audit_password: super::json_string(a, "audit_password").ok_or_else(|| {
+                    anyhow!("Invalid Gitea credential JSON; expected token and optional activity")
+                })?,
+            }),
+            None => None,
+        };
+        (token, api_endpoint, activity)
     } else {
-        GiteaCredentialFile { token: raw.into(), api_endpoint: None, activity: None }
+        (raw.to_owned(), None, None)
     };
-    let endpoint = credential.api_endpoint.as_deref().filter(|value| !value.trim().is_empty());
+    let endpoint = api_endpoint.as_deref().filter(|value| !value.trim().is_empty());
     let api_url = crate::provider_endpoints::access_map_api_url(
         "gitea",
         endpoint.unwrap_or(DEFAULT_GITEA_API),
     )?;
-    if let Some(activity) = &credential.activity {
+    if let Some(activity) = &activity {
         ensure!(
             endpoint.is_some() && api_url.scheme() == "https",
             "Gitea activity requires an explicit HTTPS api_endpoint"
@@ -122,7 +121,7 @@ fn parse_gitea_credentials(raw: &str) -> Result<(String, Url, Option<GiteaActivi
             "Gitea activity requires username, a positive token_id, audit_username, and audit_password"
         );
     }
-    Ok((credential.token.trim().to_owned(), api_url, credential.activity))
+    Ok((token.trim().to_owned(), api_url, activity))
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
@@ -139,12 +138,16 @@ async fn map_access_with_options(
     api_url: &Url,
     activity: Option<&GiteaActivityCredential>,
 ) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Gitea HTTP client")?;
+    map_access_with_options_and_limit(token, api_url, activity, MAX_ENUMERATION_PAGES).await
+}
+
+async fn map_access_with_options_and_limit(
+    token: &str,
+    api_url: &Url,
+    activity: Option<&GiteaActivityCredential>,
+    max_pages: u32,
+) -> Result<AccessMapResult> {
+    let client = super::build_http_client("Gitea", Some(20))?;
 
     let observed_last_used =
         if let Some(config) = activity.filter(|config| config.audit_password != token) {
@@ -154,22 +157,25 @@ async fn map_access_with_options(
             None
         };
 
-    let user_resp = client
-        .get(api_url.join("user")?)
-        .header(header::AUTHORIZATION, format!("token {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Gitea access-map: failed to fetch user info")?;
-
-    if !user_resp.status().is_success() {
-        return Err(anyhow!(
-            "Gitea access-map: user lookup failed with HTTP {}",
-            user_resp.status()
-        ));
-    }
-
-    let user: GiteaUser = user_resp.json().await.context("Gitea access-map: invalid user JSON")?;
+    let user_val = super::send_for_json(
+        client
+            .get(api_url.join("user")?)
+            .header(header::AUTHORIZATION, format!("token {token}"))
+            .header(header::ACCEPT, "application/json"),
+        "Gitea access-map: failed to fetch user info",
+        "Gitea access-map: user lookup failed with",
+        "Gitea access-map: invalid user JSON",
+    )
+    .await?;
+    let user = GiteaUser {
+        login: super::json_string(&user_val, "login")
+            .ok_or_else(|| anyhow!("Gitea access-map: invalid user JSON"))?,
+        full_name: super::json_string(&user_val, "full_name"),
+        email: super::json_string(&user_val, "email"),
+        avatar_url: super::json_string(&user_val, "avatar_url"),
+        is_admin: super::json_bool(&user_val, "is_admin").unwrap_or(false),
+        created: super::json_string(&user_val, "created"),
+    };
     let last_used_at = observed_last_used.filter(|_| {
         activity.is_some_and(|config| user.login.eq_ignore_ascii_case(&config.username))
     });
@@ -202,10 +208,10 @@ async fn map_access_with_options(
     }
 
     // Enumerate organizations.
-    let orgs = list_user_orgs(&client, api_url, token).await.unwrap_or_else(|err| {
-        warn!("Gitea access-map: org enumeration failed: {err}");
-        Vec::new()
-    });
+    let (orgs, org_note) = list_user_orgs(&client, api_url, token, max_pages).await;
+    if let Some(note) = org_note {
+        risk_notes.push(note);
+    }
 
     for org in &orgs {
         let org_name = org
@@ -224,7 +230,10 @@ async fn map_access_with_options(
     }
 
     // Enumerate accessible repositories.
-    let repos = list_accessible_repos(&client, api_url, token).await?;
+    let (repos, repo_note) = list_accessible_repos(&client, api_url, token, max_pages).await;
+    if let Some(note) = repo_note {
+        risk_notes.push(note);
+    }
 
     for repo in &repos {
         let perms = repo.permissions.clone().unwrap_or(GiteaRepoPermissions {
@@ -275,12 +284,7 @@ async fn map_access_with_options(
         }
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&user, &repos);
 
@@ -398,8 +402,18 @@ async fn read_token_activity(
             );
             bytes.extend_from_slice(&chunk);
         }
-        let entries: Vec<GiteaListedToken> =
-            serde_json::from_slice(&bytes).context("Invalid Gitea token activity JSON")?;
+        let val = super::parse_json_value(&bytes, "Invalid Gitea token activity JSON")?;
+        let arr = val.as_array().ok_or_else(|| anyhow!("Invalid Gitea token activity JSON"))?;
+        let mut entries = Vec::with_capacity(arr.len());
+        for item in arr {
+            entries.push(GiteaListedToken {
+                id: super::json_u64(item, "id")
+                    .ok_or_else(|| anyhow!("Invalid Gitea token activity JSON"))?,
+                created_at: super::json_string(item, "created_at"),
+                last_used_at: super::json_string(item, "last_used_at"),
+                token_last_eight: super::json_string(item, "token_last_eight"),
+            });
+        }
         if let Some(entry) = entries.iter().find(|entry| entry.id == config.token_id) {
             return Ok(gitea_last_used(entry, token));
         }
@@ -423,94 +437,254 @@ fn gitea_last_used(entry: &GiteaListedToken, token: &str) -> Option<String> {
     {
         return None;
     }
-    let last_used = DateTime::parse_from_rfc3339(entry.last_used_at.as_deref()?).ok()?;
-    let created =
-        entry.created_at.as_deref().and_then(|date| DateTime::parse_from_rfc3339(date).ok());
+    let last_used = crate::util::parse_rfc3339_timestamp(entry.last_used_at.as_deref()?)?;
+    let created = entry.created_at.as_deref().and_then(crate::util::parse_rfc3339_timestamp);
     // Gitea initializes the token's updated time at creation, before any use.
-    if last_used.timestamp() <= 0 || created.is_some_and(|created| last_used <= created) {
+    if last_used.as_second() <= 0 || created.is_some_and(|created| last_used <= created) {
         return None;
     }
-    Some(last_used.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::AutoSi, true))
+    Some(crate::util::format_rfc3339_auto_si(last_used))
 }
 
 async fn list_accessible_repos(
     client: &Client,
     api_url: &Url,
     token: &str,
-) -> Result<Vec<GiteaRepo>> {
+    max_pages: u32,
+) -> (Vec<GiteaRepo>, Option<String>) {
     let mut repos = Vec::new();
-    let mut page = 1u32;
-    let per_page = 50u32;
+    let max_pages = max_pages.max(1);
 
-    loop {
-        let mut url = api_url.join("user/repos")?;
+    for page in 1..=max_pages {
+        let mut url = match api_url.join("user/repos") {
+            Ok(url) => url,
+            Err(err) => {
+                let note = format!("Gitea repository enumeration failed: invalid URL: {err}");
+                warn!("{note}");
+                return (repos, Some(note));
+            }
+        };
         url.query_pairs_mut()
-            .append_pair("limit", &per_page.to_string())
+            .append_pair("limit", &ENUMERATION_PAGE_SIZE.to_string())
             .append_pair("page", &page.to_string());
 
-        let resp = client
+        let req = client
             .get(url)
             .header(header::AUTHORIZATION, format!("token {token}"))
-            .header(header::ACCEPT, "application/json")
-            .send()
-            .await
-            .context("Gitea access-map: failed to list repositories")?;
-
-        if !resp.status().is_success() {
-            warn!("Gitea access-map: repo enumeration failed with HTTP {}", resp.status());
-            break;
+            .header(header::ACCEPT, "application/json");
+        let (status, headers, body) = match super::send_for_bytes(
+            req,
+            "Gitea access-map: failed to list repositories",
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let note = if page == 1 {
+                    format!("Gitea repository enumeration failed: {err}")
+                } else {
+                    format!(
+                        "Gitea repository enumeration stopped on page {page}: {err}; results are partial"
+                    )
+                };
+                warn!("{note}");
+                return (repos, Some(note));
+            }
+        };
+        if !status.is_success() {
+            let note = if page == 1 {
+                format!("Gitea repository enumeration failed with HTTP {status}")
+            } else {
+                format!(
+                    "Gitea repository enumeration stopped on page {page} with HTTP {status}; results are partial"
+                )
+            };
+            warn!("{note}");
+            return (repos, Some(note));
         }
 
-        let mut page_repos: Vec<GiteaRepo> =
-            resp.json().await.context("Gitea access-map: invalid repository JSON")?;
-        let count = page_repos.len();
-        repos.append(&mut page_repos);
+        let total = headers
+            .get("x-total-count")
+            .and_then(|value| value.to_str().ok().and_then(|value| value.parse::<usize>().ok()));
 
-        if count < per_page as usize {
-            break;
+        let val = match super::parse_json_value(&body, "Gitea access-map: invalid repository JSON")
+        {
+            Ok(val) => val,
+            Err(err) => {
+                let note = if page == 1 {
+                    format!("Gitea repository enumeration failed: {err}")
+                } else {
+                    format!(
+                        "Gitea repository enumeration stopped on page {page}: {err}; results are partial"
+                    )
+                };
+                warn!("{note}");
+                return (repos, Some(note));
+            }
+        };
+        let Some(arr) = val.as_array() else {
+            let note = if page == 1 {
+                "Gitea repository enumeration failed: invalid repository JSON".to_string()
+            } else {
+                format!(
+                    "Gitea repository enumeration stopped on page {page}: invalid repository JSON; results are partial"
+                )
+            };
+            warn!("{note}");
+            return (repos, Some(note));
+        };
+        let count = arr.len();
+        let mut page_repos = Vec::with_capacity(count);
+        for item in arr {
+            let (Some(full_name), Some(private)) =
+                (super::json_string(item, "full_name"), super::json_bool(item, "private"))
+            else {
+                let note = if page == 1 {
+                    "Gitea repository enumeration failed: invalid repository JSON".to_string()
+                } else {
+                    format!(
+                        "Gitea repository enumeration stopped on page {page}: invalid repository JSON; results are partial"
+                    )
+                };
+                warn!("{note}");
+                return (repos, Some(note));
+            };
+            let permissions =
+                item.get("permissions").filter(|p| p.is_object()).map(|p| GiteaRepoPermissions {
+                    admin: super::json_bool(p, "admin").unwrap_or(false),
+                    push: super::json_bool(p, "push").unwrap_or(false),
+                    pull: super::json_bool(p, "pull").unwrap_or(false),
+                });
+            page_repos.push(GiteaRepo { full_name, private, permissions });
         }
-        page += 1;
+        repos.extend(page_repos);
+
+        if count == 0
+            || total.map_or(count < ENUMERATION_PAGE_SIZE as usize, |total| repos.len() >= total)
+        {
+            return (repos, None);
+        }
+        if page == max_pages {
+            let note = format!(
+                "Gitea repository enumeration stopped after {max_pages} pages; results may be partial"
+            );
+            warn!("{note}");
+            return (repos, Some(note));
+        }
     }
 
-    Ok(repos)
+    (repos, None)
 }
 
-async fn list_user_orgs(client: &Client, api_url: &Url, token: &str) -> Result<Vec<GiteaOrg>> {
+async fn list_user_orgs(
+    client: &Client,
+    api_url: &Url,
+    token: &str,
+    max_pages: u32,
+) -> (Vec<GiteaOrg>, Option<String>) {
     let mut orgs = Vec::new();
-    let mut page = 1u32;
-    let per_page = 50u32;
+    let max_pages = max_pages.max(1);
 
-    loop {
-        let mut url = api_url.join("user/orgs")?;
+    for page in 1..=max_pages {
+        let mut url = match api_url.join("user/orgs") {
+            Ok(url) => url,
+            Err(err) => {
+                let note = format!("Gitea organization enumeration failed: invalid URL: {err}");
+                warn!("{note}");
+                return (orgs, Some(note));
+            }
+        };
         url.query_pairs_mut()
-            .append_pair("limit", &per_page.to_string())
+            .append_pair("limit", &ENUMERATION_PAGE_SIZE.to_string())
             .append_pair("page", &page.to_string());
 
-        let resp = client
+        let req = client
             .get(url)
             .header(header::AUTHORIZATION, format!("token {token}"))
-            .header(header::ACCEPT, "application/json")
-            .send()
-            .await
-            .context("Gitea access-map: failed to list organizations")?;
-
-        if !resp.status().is_success() {
-            warn!("Gitea access-map: org enumeration failed with HTTP {}", resp.status());
-            break;
+            .header(header::ACCEPT, "application/json");
+        let (status, headers, body) = match super::send_for_bytes(
+            req,
+            "Gitea access-map: failed to list organizations",
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let note = if page == 1 {
+                    format!("Gitea organization enumeration failed: {err}")
+                } else {
+                    format!(
+                        "Gitea organization enumeration stopped on page {page}: {err}; results are partial"
+                    )
+                };
+                warn!("{note}");
+                return (orgs, Some(note));
+            }
+        };
+        if !status.is_success() {
+            let note = if page == 1 {
+                format!("Gitea organization enumeration failed with HTTP {status}")
+            } else {
+                format!(
+                    "Gitea organization enumeration stopped on page {page} with HTTP {status}; results are partial"
+                )
+            };
+            warn!("{note}");
+            return (orgs, Some(note));
         }
 
-        let mut page_orgs: Vec<GiteaOrg> =
-            resp.json().await.context("Gitea access-map: invalid org JSON")?;
-        let count = page_orgs.len();
-        orgs.append(&mut page_orgs);
+        let total = headers
+            .get("x-total-count")
+            .and_then(|value| value.to_str().ok().and_then(|value| value.parse::<usize>().ok()));
 
-        if count < per_page as usize {
-            break;
+        let val = match super::parse_json_value(&body, "Gitea access-map: invalid org JSON") {
+            Ok(val) => val,
+            Err(err) => {
+                let note = if page == 1 {
+                    format!("Gitea organization enumeration failed: {err}")
+                } else {
+                    format!(
+                        "Gitea organization enumeration stopped on page {page}: {err}; results are partial"
+                    )
+                };
+                warn!("{note}");
+                return (orgs, Some(note));
+            }
+        };
+        let Some(arr) = val.as_array() else {
+            let note = if page == 1 {
+                "Gitea organization enumeration failed: invalid org JSON".to_string()
+            } else {
+                format!(
+                    "Gitea organization enumeration stopped on page {page}: invalid org JSON; results are partial"
+                )
+            };
+            warn!("{note}");
+            return (orgs, Some(note));
+        };
+        let count = arr.len();
+        for item in arr {
+            orgs.push(GiteaOrg {
+                username: super::json_string(item, "username"),
+                full_name: super::json_string(item, "full_name"),
+            });
         }
-        page += 1;
+
+        if count == 0
+            || total.map_or(count < ENUMERATION_PAGE_SIZE as usize, |total| orgs.len() >= total)
+        {
+            return (orgs, None);
+        }
+        if page == max_pages {
+            let note = format!(
+                "Gitea organization enumeration stopped after {max_pages} pages; results may be partial"
+            );
+            warn!("{note}");
+            return (orgs, Some(note));
+        }
     }
 
-    Ok(orgs)
+    (orgs, None)
 }
 
 fn derive_severity(user: &GiteaUser, repos: &[GiteaRepo]) -> Severity {
@@ -529,16 +703,6 @@ fn derive_severity(user: &GiteaUser, repos: &[GiteaRepo]) -> Severity {
         }
     }
     severity
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }
 
 #[cfg(test)]
@@ -679,5 +843,106 @@ mod endpoint_tests {
             assert_eq!(requests[0].url.path(), activity_path);
             assert_eq!(requests[1].url.path(), "/team/api/v1/user");
         }
+    }
+
+    #[tokio::test]
+    async fn records_org_and_repo_enumeration_failures_and_page_caps_in_risk_notes() {
+        // Case 1: Page 1 org (403) and repo (500) failures persist in risk_notes.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login": "alice"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user/orgs"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user/repos"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let api_url = Url::parse(&format!("{}/api/v1/", server.uri())).unwrap();
+        let failed =
+            map_access_with_options_and_limit("test-token", &api_url, None, 5).await.unwrap();
+        assert!(
+            failed.risk_notes.iter().any(|n| n.contains("organization enumeration failed")),
+            "risk_notes: {:?}",
+            failed.risk_notes
+        );
+        assert!(
+            failed.risk_notes.iter().any(|n| n.contains("repository enumeration failed")),
+            "risk_notes: {:?}",
+            failed.risk_notes
+        );
+        assert_eq!(super::super::assessment::assess_for_test(&failed).coverage, "partial");
+
+        // Case 2: Page 2 failure preserves page 1 repos; page cap stops cleanly.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login": "alice"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user/orgs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let full_page: Vec<serde_json::Value> = (0..ENUMERATION_PAGE_SIZE)
+            .map(|i| json!({"full_name": format!("acme/repo-{i}"), "private": false}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user/repos"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(full_page.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user/repos"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api_url = Url::parse(&format!("{}/api/v1/", server.uri())).unwrap();
+        let partial =
+            map_access_with_options_and_limit("test-token", &api_url, None, 5).await.unwrap();
+        assert_eq!(
+            partial.resources.iter().filter(|r| r.resource_type == "repository").count(),
+            ENUMERATION_PAGE_SIZE as usize
+        );
+        assert!(partial.risk_notes.iter().any(|n| n.contains("stopped on page 2")));
+
+        // Case 3: Page cap at 1 page stops with a cap note.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login": "alice"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user/orgs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user/repos"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(full_page))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api_url = Url::parse(&format!("{}/api/v1/", server.uri())).unwrap();
+        let capped =
+            map_access_with_options_and_limit("test-token", &api_url, None, 1).await.unwrap();
+        assert!(capped.risk_notes.iter().any(|n| n.contains("stopped after 1 pages")));
+        assert_eq!(super::super::assessment::assess_for_test(&capped).coverage, "partial");
     }
 }

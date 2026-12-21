@@ -27,7 +27,10 @@ use gix::{
     },
 };
 
-pub(super) type Connection = git::blocking_io::Connection<ChildStdout, ChildStdin>;
+use super::{FetchBudget, FetchBudgetReader};
+
+pub(super) type Connection =
+    git::blocking_io::Connection<FetchBudgetReader<ChildStdout>, ChildStdin>;
 
 /// Keep the returned guard alive until gix has finished consuming the transport.
 /// Dropping it always terminates and reaps the SSH child, including on errors.
@@ -37,6 +40,7 @@ pub(super) fn connect(
     version: Protocol,
     deadline: Option<Instant>,
     interrupt: Arc<AtomicBool>,
+    budget: Arc<FetchBudget>,
 ) -> Result<(Connection, ProcessGuard)> {
     ensure!(!interrupt.load(Ordering::Relaxed), "SSH operation interrupted");
     ensure!(deadline.is_none_or(|at| Instant::now() < at), "SSH operation timed out");
@@ -44,7 +48,8 @@ pub(super) fn connect(
     let mut command = prepare_command(&settings, &url, version)?;
     let mut child =
         ManagedChild::spawn(&mut command).map_err(|error| spawn_error(error, &settings.command))?;
-    let stdout = child.child.stdout.take().expect("SSH stdout is piped");
+    let stdout =
+        FetchBudgetReader::new(child.child.stdout.take().expect("SSH stdout is piped"), budget);
     let stdin = child.child.stdin.take().expect("SSH stdin is piped");
     let stderr = child.child.stderr.take().map(StderrTail::capture).transpose()?;
     let mut guard = ProcessGuard::new(child, deadline, interrupt)?;

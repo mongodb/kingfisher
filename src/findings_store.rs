@@ -428,8 +428,26 @@ impl FindingsStore {
     }
 
     pub fn clone_destination(&self, repo_url: &GitUrl) -> PathBuf {
-        let repo_identifier = repo_url.to_string().replace(['/', ':'], "_");
-        self.clone_dir.join(repo_identifier)
+        let raw = repo_url.as_str();
+        let hash = blake3::hash(raw.as_bytes()).to_hex();
+        let mut slug = String::with_capacity(48);
+        let mut prev_underscore = false;
+        for ch in raw.chars() {
+            if slug.len() >= 48 {
+                break;
+            }
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                slug.push(ch);
+                prev_underscore = false;
+            } else if !prev_underscore && !slug.is_empty() {
+                slug.push('_');
+                prev_underscore = true;
+            }
+        }
+        let slug = slug.trim_matches(['_', '-']);
+        let dir_name =
+            if slug.is_empty() { format!("repo-{hash}") } else { format!("{slug}-{hash}") };
+        self.clone_dir.join(dir_name)
     }
 
     /// Return the directory used to store cloned repositories and other
@@ -712,6 +730,31 @@ mod tests {
         first.merge_from(&streamed, false);
         assert!(Arc::ptr_eq(&first.confluence_links, &streamed.confluence_links));
         Ok(())
+    }
+
+    #[test]
+    fn clone_destination_is_injective_and_single_component() {
+        use std::path::Component;
+        let root = std::path::PathBuf::from("clones");
+        let store = FindingsStore::new(root.clone());
+        let a: crate::git_url::GitUrl = "https://example.com/a/b.git".parse().unwrap();
+        let b: crate::git_url::GitUrl = "https://example.com/a_b.git".parse().unwrap();
+        let win: crate::git_url::GitUrl =
+            "git@example.com:org/C:relative/repo\\nested/CON.git".parse().unwrap();
+
+        let dest_a = store.clone_destination(&a);
+        let dest_b = store.clone_destination(&b);
+        let dest_win = store.clone_destination(&win);
+
+        assert_ne!(dest_a, dest_b);
+        for dest in [&dest_a, &dest_b, &dest_win] {
+            let rel = dest.strip_prefix(&root).unwrap();
+            let mut comps = rel.components();
+            assert!(matches!(comps.next(), Some(Component::Normal(_))));
+            assert!(comps.next().is_none());
+            let name = rel.to_str().unwrap();
+            assert!(!name.contains(['/', '\\', ':']));
+        }
     }
 
     #[test]

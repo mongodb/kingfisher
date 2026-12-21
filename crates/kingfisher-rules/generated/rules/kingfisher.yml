@@ -39,10 +39,16 @@ rules:
           let r = http.get("https://ampcode.com/api/user",
             {"Authorization": "Bearer " + key, "Accept": "application/json"});
           r.status == 200 && type(r.json?.id) == "string" && r.json.id startsWith "user_"
-            ? {"result": "valid"}
+            ? {"result": "valid", "analysis": {"id": r.json.id,
+                "username": type(r.json?.username) == "string" ? r.json.username : "",
+                "name": type(r.json?.name) == "string" ? r.json.name : "",
+                "email": type(r.json?.email) == "string" ? r.json.email : ""}}
             : r.status == 401 && r.json?.status == 401 && r.json?.message == "unauthorized"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Amp token format"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"id": a.id, "username": a.username, "name": a.name, "email": a.email},
+          "capabilities": analysis.capabilities({"read": true})}
   revocation:
     type: Betterleaks
     content:
@@ -238,8 +244,13 @@ rules:
           let r = http.get("https://" + resource + ".openai.azure.com/openai/v1/models",
             {"api-key": token, "Accept": "application/json"});
           r.status == 200 && r.json.object == "list" && type(r.json.data) == "array" ?
-            {"result": "valid"} : validate.unknown(r)
+            {"result": "valid", "analysis": {"resource": resource, "model_count": len(r.json.data)}}
+            : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Azure OpenAI resource label or key format"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"id": a.resource, "name": a.resource + ".openai.azure.com"}},
+          "metadata": {"model_count": a.model_count},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Azure OpenAI Resource
   id: kingfisher.azure-openai.resource
   visible: false
@@ -347,10 +358,16 @@ rules:
         let key = finding.secret; let parts = split(key, ".", 3); key matches "^b10_[[:alnum:].]{41}$" && len(parts) == 2 && len(parts[0]) == 12 ? (
           let r = http.get("https://api.baseten.co/v1/api_keys?created_by_me=true",
             {"Authorization": "Bearer " + key, "Accept": "application/json"});
-          r.status == 200 && type(r.json?.keys) == "array" ? {"result": "valid"} :
+          r.status == 200 && type(r.json?.keys) == "array" ?
+            {"result": "valid", "analysis": {"key_count": len(r.json.keys),
+              "key_id": len(r.json.keys) > 0 && type(r.json.keys[0]?.id) == "string" ? r.json.keys[0].id : ""}} :
             r.status == 401 && r.json?.code == "UNAUTHENTICATED"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Baseten API key format"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"id": a.key_id},
+          "metadata": {"created_key_count": a.key_count},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Baseten Legacy API Key Assignment
   id: kingfisher.baseten-legacy-api-key
   confidence: medium
@@ -500,10 +517,16 @@ rules:
         opaque || dotted ? (
           let r = http.get("https://api.baseten.co/v1/api_keys?created_by_me=true",
             {"Authorization": "Bearer " + key, "Accept": "application/json"});
-          r.status == 200 && type(r.json?.keys) == "array" ? {"result": "valid"} :
+          r.status == 200 && type(r.json?.keys) == "array" ?
+            {"result": "valid", "analysis": {"key_count": len(r.json.keys),
+              "key_id": len(r.json.keys) > 0 && type(r.json.keys[0]?.id) == "string" ? r.json.keys[0].id : ""}} :
             r.status == 401 && r.json?.code == "UNAUTHENTICATED"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Baseten legacy API key format"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"id": a.key_id},
+          "metadata": {"created_key_count": a.key_count},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Blacksmith Organization API Key
   id: kingfisher.blacksmith-api-key
   confidence: medium
@@ -704,9 +727,16 @@ rules:
           {"X-BB-API-Key": finding.secret});
         r.status == 200 && type(r.json) == "array" &&
           all(r.json, type(#) == "map" && type(#.id) == "string" && type(#.concurrency) == "int")
-          ? {"result": "valid"}
+          ? {"result": "valid", "analysis": {
+              "project_ids": map(r.json, #.id),
+              "first_project_id": len(r.json) > 0 ? r.json[0].id : "",
+              "first_project_name": len(r.json) > 0 && type(r.json[0]?.name) == "string" ? r.json[0].name : ""}}
           : r.status == 401 && r.json?.statusCode == 401 && r.json?.message == "Unauthorized"
             ? {"result": "invalid"} : validate.unknown(r)
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"id": a.first_project_id, "name": a.first_project_name}},
+          "metadata": {"project_ids": a.project_ids, "project_count": len(a.project_ids)},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Database connection string password (double quoted)
   id: kingfisher.connection-string.password.double-quoted
   pattern: |
@@ -1072,9 +1102,12 @@ rules:
           let r = http.get("https://api.convex.dev/v1/list_personal_access_tokens?limit=1",
             {"Authorization": "Bearer " + key, "Accept": "application/json"});
           r.status == 200 && type(r.json?.items) == "array" && type(r.json?.pagination) == "map"
-            ? {"result": "valid"} : r.status == 401 && r.json?.code == "AccessTokenInvalid"
+            ? {"result": "valid", "analysis": {"token_count": len(r.json.items)}} : r.status == 401 && r.json?.code == "AccessTokenInvalid"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Convex access token format"}
+      analyze: |-
+        let a = validation.analysis; {"metadata": {"visible_token_count": a.token_count},
+          "capabilities": analysis.capabilities({"read": true})}
   revocation:
     type: Betterleaks
     content:
@@ -1116,10 +1149,15 @@ rules:
           let r = http.post("https://api.convex.dev/api/deployment/team_and_project_for_key",
             {"Authorization": "Bearer " + key, "Content-Type": "application/json"}, toJSON({"deployKey": key}));
           r.status == 200 && type(r.json?.team) == "string" && len(r.json.team) > 0 &&
-            type(r.json?.project) == "string" && len(r.json.project) > 0 ? {"result": "valid"} :
+            type(r.json?.project) == "string" && len(r.json.project) > 0
+            ? {"result": "valid", "analysis": {"team": r.json.team, "project": r.json.project}} :
             r.status == 401 && r.json?.code == "AuthenticationFailed" && r.json?.message == "Invalid Convex deploy key"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Convex cloud deploy key format"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"id": a.project, "account": {"name": a.team}},
+          "metadata": {"team": a.team, "project": a.project},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Convex Preview Deploy Key
   id: kingfisher.convex-preview-deploy-key
   confidence: high
@@ -1189,10 +1227,16 @@ rules:
           r.status == 200 && (type(r.json?.data?.org?.members) == "array" ||
             (type(r.json?.errors) == "array" &&
               any(r.json.errors, #?.message == "invalid API token type")))
-            ? {"result": "valid"}
+            ? {"result": "valid", "analysis": {"org": org,
+                "org_id": type(r.json?.data?.org?.id) == "string" ? r.json.data.org.id : "",
+                "members_visible": type(r.json?.data?.org?.members) == "array"}}
             : r.status == 401 && r.json?.message == "invalid API key"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "Dagger Cloud org-prefixed token required for validation"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"id": a.org_id, "name": a.org}},
+          "metadata": {"members_visible": a.members_visible},
+          "capabilities": analysis.capabilities({"read": a.members_visible})}
 - name: Dagger Cloud Prefixed Token
   id: kingfisher.dagger-cloud-token.prefixed
   pattern: |
@@ -1237,10 +1281,16 @@ rules:
           r.status == 200 && (type(r.json?.data?.org?.members) == "array" ||
             (type(r.json?.errors) == "array" &&
               any(r.json.errors, #?.message == "invalid API token type")))
-            ? {"result": "valid"}
+            ? {"result": "valid", "analysis": {"org": org,
+                "org_id": type(r.json?.data?.org?.id) == "string" ? r.json.data.org.id : "",
+                "members_visible": type(r.json?.data?.org?.members) == "array"}}
             : r.status == 401 && r.json?.message == "invalid API key"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "Dagger Cloud org-prefixed token required for validation"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"id": a.org_id, "name": a.org}},
+          "metadata": {"members_visible": a.members_visible},
+          "capabilities": analysis.capabilities({"read": a.members_visible})}
 - name: Exa API Key
   id: kingfisher.exa-api-key
   pattern: |
@@ -1393,11 +1443,18 @@ rules:
         let key = finding.secret; key matches "^fw_(?:[A-Za-z0-9]{24}|[1-9A-HJ-NP-Za-km-z]{42,44})$" ? (
           let r = http.get("https://api.fireworks.ai/v1/accounts?pageSize=1&readMask=name",
             {"Authorization": "Bearer " + key, "Accept": "application/json"});
-          r.status == 200 && type(r.json?.accounts) == "array" ? {"result": "valid"} :
+          r.status == 200 && type(r.json?.accounts) == "array" ?
+            {"result": "valid", "analysis": {
+              "account_name": len(r.json.accounts) > 0 && type(r.json.accounts[0]?.name) == "string" ? r.json.accounts[0].name : "",
+              "account_count": len(r.json.accounts)}} :
             r.status == 401 && r.json?.error?.code == "UNAUTHORIZED" &&
               r.json?.error?.message == "The API key you provided is invalid."
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Fireworks API key format"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"id": a.account_name, "name": a.account_name}},
+          "metadata": {"account_count": a.account_count},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Glean API Token
   id: kingfisher.glean-api-token
   pattern: |-
@@ -1463,6 +1520,7 @@ rules:
   depends_on_rule:
   - rule_id: kingfisher.glean-api-token.server-url
     variable: GLEAN_SERVER_URL
+    within: 15L
     optional: true
   validation:
     type: Betterleaks
@@ -1492,7 +1550,10 @@ rules:
         let payload_str = is_jwt ? string(base64url.decode(parts[1])) : ""; let jwt_claims = payload_str startsWith "{" && payload_str endsWith "}" &&
           (lower(payload_str) contains "-be.glean.com/oauth")
           ? fromJSON(payload_str) : nil;
-        let jwt_iss = type(jwt_claims?.iss) == "string" ? lower(trimSuffix(jwt_claims.iss, "/")) : ""; let is_glean_oauth_jwt = jwt_iss matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com/oauth$"; let jwt_origin = is_glean_oauth_jwt ? trimSuffix(jwt_iss, "/oauth") : ""; let origin = raw != "" ? comp_origin : jwt_origin; !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com$")
+        let jwt_iss = type(jwt_claims?.iss) == "string" ? lower(trimSuffix(jwt_claims.iss, "/")) : ""; let is_glean_oauth_jwt = jwt_iss matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com/oauth$"; let jwt_origin = is_glean_oauth_jwt ? trimSuffix(jwt_iss, "/oauth") : ""; let origin = is_glean_oauth_jwt
+          ? (raw == "" || comp_origin == jwt_origin ? jwt_origin : "")
+          : comp_origin;
+        !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com$")
           ? {"result": "skipped", "reason": "Glean backend server URL (https://<instance>-be.glean.com) required"} : (
             let r = http.post(origin + "/rest/api/v1/checkdatasourceauth",
               {"Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"},
@@ -1536,6 +1597,7 @@ rules:
   depends_on_rule:
   - rule_id: kingfisher.glean-api-token.server-url
     variable: GLEAN_SERVER_URL
+    within: 15L
     optional: true
   validation:
     type: Betterleaks
@@ -1565,7 +1627,10 @@ rules:
         let payload_str = is_jwt ? string(base64url.decode(parts[1])) : ""; let jwt_claims = payload_str startsWith "{" && payload_str endsWith "}" &&
           (lower(payload_str) contains "-be.glean.com/oauth")
           ? fromJSON(payload_str) : nil;
-        let jwt_iss = type(jwt_claims?.iss) == "string" ? lower(trimSuffix(jwt_claims.iss, "/")) : ""; let is_glean_oauth_jwt = jwt_iss matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com/oauth$"; let jwt_origin = is_glean_oauth_jwt ? trimSuffix(jwt_iss, "/oauth") : ""; let origin = raw != "" ? comp_origin : jwt_origin; !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com$")
+        let jwt_iss = type(jwt_claims?.iss) == "string" ? lower(trimSuffix(jwt_claims.iss, "/")) : ""; let is_glean_oauth_jwt = jwt_iss matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com/oauth$"; let jwt_origin = is_glean_oauth_jwt ? trimSuffix(jwt_iss, "/oauth") : ""; let origin = is_glean_oauth_jwt
+          ? (raw == "" || comp_origin == jwt_origin ? jwt_origin : "")
+          : comp_origin;
+        !(origin matches "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-be[.]glean[.]com$")
           ? {"result": "skipped", "reason": "Glean backend server URL (https://<instance>-be.glean.com) required"} : (
             let r = http.post(origin + "/rest/api/v1/checkdatasourceauth",
               {"Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"},
@@ -1672,9 +1737,15 @@ rules:
     content:
       expression: |-
         let r = http.get("https://app.hex.tech/api/v1/projects?limit=1", {"Authorization": "Bearer " + finding.secret}); r.status == 200 && type(r.json?.values) == "array" && type(r.json?.pagination) == "map"
-          ? {"result": "valid"}
+          ? {"result": "valid", "analysis": {
+              "token_scope": finding.secret startsWith "hxtw_" ? "workspace" : "personal",
+              "project_id": len(r.json.values) > 0 && type(r.json.values[0]?.id) == "string" ? r.json.values[0].id : ""}}
           : r.status == 401 && trim(r.body) == "Unauthorized"
             ? {"result": "invalid"} : validate.unknown(r)
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"id": a.project_id}},
+          "metadata": {"token_scope": a.token_scope},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Higgsfield API Secret in Combined Credentials
   id: kingfisher.higgsfield.combined
   pattern: |
@@ -2105,9 +2176,11 @@ rules:
   depends_on_rule:
   - rule_id: kingfisher.livekit-api-key-id
     variable: KEY_ID
+    within: 15L
     optional: true
   - rule_id: kingfisher.livekit-api-url
     variable: API_URL
+    within: 15L
     optional: true
   validation:
     type: Betterleaks
@@ -2131,9 +2204,14 @@ rules:
           let r = http.post(origin + "/twirp/livekit.RoomService/ListRooms",
             {"Authorization": "Bearer " + input + "." + signature, "Content-Type": "application/json"},
             toJSON({"names": ["kingfisher-validation-probe.invalid"]}));
-          r.status == 200 && type(r.json?.rooms) == "array" ? {"result": "valid"} :
+          r.status == 200 && type(r.json?.rooms) == "array"
+            ? {"result": "valid", "analysis": {"key_id": key, "origin": origin, "room_count": len(r.json.rooms)}} :
             r.status == 401 && r.json?.code == "unauthenticated" ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "LiveKit Cloud URL, API key ID, and secret required"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"id": a.key_id, "account": {"name": a.origin}},
+          "metadata": {"room_count": a.room_count},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: LiveKit CLI Config API Secret
   id: kingfisher.livekit-api-secret.cli-config
   confidence: medium
@@ -2223,10 +2301,17 @@ rules:
           let r = http.get("https://api.lovable.dev/v1/workspaces?limit=1",
             {"Lovable-API-Key": key, "Accept": "application/json"});
           r.status == 200 && type(r.json?.data) == "array" && type(r.json?.pagination) == "map"
-            ? {"result": "valid"}
+            ? {"result": "valid", "analysis": {
+                "workspace_id": len(r.json.data) > 0 && type(r.json.data[0]?.id) == "string" ? r.json.data[0].id : "",
+                "workspace_name": len(r.json.data) > 0 && type(r.json.data[0]?.name) == "string" ? r.json.data[0].name : "",
+                "workspace_count": len(r.json.data)}}
             : r.status == 401 && r.json?.type == "unauthorized"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Lovable workspace key format"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"id": a.workspace_id, "name": a.workspace_name}},
+          "metadata": {"visible_workspace_count": a.workspace_count},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Luma Agents API Key
   id: kingfisher.luma-agents-api-key
   pattern: |
@@ -2585,6 +2670,7 @@ rules:
   depends_on_rule:
   - rule_id: kingfisher.n8n-api-key.api-url
     variable: API_URL
+    within: 15L
     optional: true
   validation:
     type: Betterleaks
@@ -2756,10 +2842,15 @@ rules:
             {"Authorization": "Bearer " + key, "Content-Type": "application/json"});
           r.status == 200 && type(r.json?.availableBalance) == "string" &&
             r.json.availableBalance matches "^-?[0-9]+$" && type(r.json?.cashBalance) == "string" &&
-            r.json.cashBalance matches "^-?[0-9]+$" ? {"result": "valid"} :
+            r.json.cashBalance matches "^-?[0-9]+$"
+            ? {"result": "valid", "analysis": {"available_balance": r.json.availableBalance,
+                "cash_balance": r.json.cashBalance}} :
             r.status == 401 && r.json?.reason == "UNAUTHORIZED" && r.json?.message == "key not found"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Novita API key format"}
+      analyze: |-
+        let a = validation.analysis; {"metadata": {"available_balance": a.available_balance, "cash_balance": a.cash_balance},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: OpenCode Console / Go API Key
   id: kingfisher.opencode-api-key
   pattern: (?:\A|[^[:alnum:]_-])(oc_sk_[[:xdigit:]]{12}_[[:alnum:]-]{32})(?:\z|[^[:alnum:]_-])
@@ -2845,9 +2936,15 @@ rules:
           let r = http.get("https://api.primeintellect.ai/api/v1/user/whoami",
             {"Authorization": "Bearer " + key, "Accept": "application/json"});
           r.status == 200 && type(r.json?.data?.id) == "string" && len(r.json.data.id) > 0
-            ? {"result": "valid"} : r.status == 401 && r.json?.detail == "Invalid token"
+            ? {"result": "valid", "analysis": {"id": r.json.data.id,
+                "email": type(r.json.data?.email) == "string" ? r.json.data.email : "",
+                "name": type(r.json.data?.name) == "string" ? r.json.data.name : ""}}
+            : r.status == 401 && r.json?.detail == "Invalid token"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Prime Intellect API key format"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"id": a.id, "email": a.email, "name": a.name},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Prime Intellect CLI Config API Key
   id: kingfisher.prime-intellect-api-key.cli-config
   confidence: medium
@@ -2931,11 +3028,18 @@ rules:
               {"Authorization": "apikey " + finding.secret, "Accept": "application/json"});
             r.status == 200 && type(r.json?.items) == "array" && len(r.json.items) > 0 &&
               all(r.json.items, type(#) == "map" && type(#?.id) == "string" && #.id != "")
-              ? {"result": "valid"}
+              ? {"result": "valid", "analysis": {
+                  "account_ids": map(r.json.items, #.id),
+                  "first_account_id": r.json.items[0].id,
+                  "first_account_name": type(r.json.items[0]?.name) == "string" ? r.json.items[0].name : ""}}
               : r.status == 401 && r.json?.code == 401 &&
                   (r.json?.message == "PAK not found" || (r.json?.message ?? "") startsWith "invalid JWT format:")
                 ? {"result": "invalid"} : validate.unknown(r)
           )
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"id": a.first_account_id, "name": a.first_account_name}},
+          "metadata": {"account_ids": a.account_ids, "account_count": len(a.account_ids)},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Qdrant Cloud Management API Endpoint
   id: kingfisher.qdrant-cloud-management-key.endpoint
   visible: false
@@ -2996,6 +3100,7 @@ rules:
   depends_on_rule:
   - rule_id: kingfisher.qdrant-database-api-key.url
     variable: QDRANT_URL
+    within: 15L
     optional: true
   validation:
     type: Betterleaks
@@ -3015,12 +3120,16 @@ rules:
                 let r = http.get(url, {"api-key": finding.secret, "Accept": "application/json"});
                 r.status == 200 && r.json?.status == "ok" && type(r.json?.result?.collections) == "array" &&
                   all(r.json.result.collections, type(#) == "map" && type(#?.name) == "string")
-                  ? {"result": "valid"}
+                  ? {"result": "valid", "analysis": {"origin": origin, "collection_count": len(r.json.result.collections)}}
                   : (r.status == 401 && trim(r.body) == "Invalid API key or JWT") ||
                       (r.status == 403 && trim(r.body) in ["ExpiredSignature", "InvalidSignature"])
                     ? {"result": "invalid"} : validate.unknown(r)
               )
           )
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"name": a.origin}},
+          "metadata": {"collection_count": a.collection_count},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Qdrant Database URL
   id: kingfisher.qdrant-database-api-key.url
   visible: false
@@ -3088,10 +3197,16 @@ rules:
           {"Authorization": "Bearer " + finding.secret, "Content-Type": "application/json"},
           toJSON({"query": "query { apiToken { workspaces { id } } }"}));
         r.status == 200 && type(r.json?.data?.apiToken?.workspaces) == "array"
-          ? {"result": "valid"}
+          ? {"result": "valid", "analysis": {
+              "workspace_ids": filter(map(r.json.data.apiToken.workspaces, type(#?.id) == "string" ? #.id : ""), # != ""),
+              "first_workspace_id": len(r.json.data.apiToken.workspaces) > 0 && type(r.json.data.apiToken.workspaces[0]?.id) == "string" ? r.json.data.apiToken.workspaces[0].id : ""}}
           : r.status == 200 && r.json?.data == nil && type(r.json?.errors) == "array" &&
               any(r.json.errors, #?.message == "Not Authorized")
             ? {"result": "invalid"} : validate.unknown(r)
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"id": a.first_workspace_id}},
+          "metadata": {"workspace_ids": a.workspace_ids, "workspace_count": len(a.workspace_ids)},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Railway Account or Workspace API Token
   id: kingfisher.railway-api-token.prefixed
   pattern: |
@@ -3136,10 +3251,16 @@ rules:
           {"Authorization": "Bearer " + finding.secret, "Content-Type": "application/json"},
           toJSON({"query": "query { apiToken { workspaces { id } } }"}));
         r.status == 200 && type(r.json?.data?.apiToken?.workspaces) == "array"
-          ? {"result": "valid"}
+          ? {"result": "valid", "analysis": {
+              "workspace_ids": filter(map(r.json.data.apiToken.workspaces, type(#?.id) == "string" ? #.id : ""), # != ""),
+              "first_workspace_id": len(r.json.data.apiToken.workspaces) > 0 && type(r.json.data.apiToken.workspaces[0]?.id) == "string" ? r.json.data.apiToken.workspaces[0].id : ""}}
           : r.status == 200 && r.json?.data == nil && type(r.json?.errors) == "array" &&
               any(r.json.errors, #?.message == "Not Authorized")
             ? {"result": "invalid"} : validate.unknown(r)
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"id": a.first_workspace_id}},
+          "metadata": {"workspace_ids": a.workspace_ids, "workspace_count": len(a.workspace_ids)},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Railway Project Token
   id: kingfisher.railway-project-token
   pattern: |-
@@ -3369,9 +3490,14 @@ rules:
           let r = http.get("https://api.trigger.dev/api/v1/runs?page%5Bsize%5D=1",
             {"Authorization": "Bearer " + key, "Accept": "application/json"});
           r.status == 200 && type(r.json?.data) == "array" && type(r.json?.pagination) == "map"
-            ? {"result": "valid"}
+            ? {"result": "valid", "analysis": {
+                "environment": split(key, "_", 3)[1],
+                "visible_run_count": len(r.json.data)}}
             : r.status == 401 && r.json?.error == "Invalid API key" ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "Trigger.dev Cloud API URL and environment key required"}
+      analyze: |-
+        let a = validation.analysis; {"metadata": {"environment": a.environment, "visible_run_count": a.visible_run_count},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Trigger.dev Personal Access Token
   id: kingfisher.triggerdev-personal-access-token
   pattern: |
@@ -3417,9 +3543,13 @@ rules:
           r.status == 200 && type(r.json?.userId) == "string" && r.json.userId != "" &&
             type(r.json?.email) == "string" && r.json.email != "" &&
             r.json?.dashboardUrl in ["https://cloud.trigger.dev", "https://cloud.trigger.dev/"]
-            ? {"result": "valid"} : r.status == 401 && r.json?.error == "Invalid or Missing Access Token"
+            ? {"result": "valid", "analysis": {"user_id": r.json.userId, "email": r.json.email}}
+            : r.status == 401 && r.json?.error == "Invalid or Missing Access Token"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "Trigger.dev Cloud API URL and personal access token required"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"id": a.user_id, "email": a.email},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Turso Database Authorization Token
   id: kingfisher.turso-database-token
   pattern: |-
@@ -3452,6 +3582,7 @@ rules:
   depends_on_rule:
   - rule_id: kingfisher.turso-database-token.url
     variable: TURSO_DATABASE_URL
+    within: 15L
     optional: true
   validation:
     type: Betterleaks
@@ -3480,10 +3611,13 @@ rules:
                 results[0]?.response?.result?.rows == [[{"type": "integer", "value": "1"}]] &&
                 results[0]?.response?.result?.affected_row_count == 0 &&
                 results[1]?.type == "ok" && results[1]?.response?.type == "close"
-                ? {"result": "valid"}
+                ? {"result": "valid", "analysis": {"origin": origin}}
                 : r.status == 401 ? {"result": "invalid"} : validate.unknown(r)
             )
           )
+      analyze: |-
+        {"identity": {"account": {"name": validation.analysis.origin}},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Turso Database URL
   id: kingfisher.turso-database-token.url
   visible: false
@@ -3538,9 +3672,16 @@ rules:
     content:
       expression: |-
         let r = http.get("https://api.turso.tech/v1/organizations", {"Authorization": "Bearer " + finding.secret}); r.status == 200 && type(r.json) == "array" && all(r.json, type(#?.slug) == "string")
-          ? {"result": "valid"}
+          ? {"result": "valid", "analysis": {
+              "org_slugs": map(r.json, #.slug),
+              "first_org_slug": len(r.json) > 0 ? r.json[0].slug : "",
+              "first_org_name": len(r.json) > 0 && type(r.json[0]?.name) == "string" ? r.json[0].name : ""}}
           : r.status == 401 && r.json?.error == "invalid api token"
             ? {"result": "invalid"} : validate.unknown(r)
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"id": a.first_org_slug, "name": a.first_org_name}},
+          "metadata": {"organizations": a.org_slugs, "organization_count": len(a.org_slugs)},
+          "capabilities": analysis.capabilities({"read": true})}
   revocation:
     type: Betterleaks
     content:
@@ -3658,10 +3799,16 @@ rules:
         let key = finding.secret; key matches "^[A-Za-z0-9_-]{24,128}$" ? (
           let r = http.get("https://console.vast.ai/api/v0/users/current/",
             {"Authorization": "Bearer " + key, "Accept": "application/json"});
-          r.status == 200 && type(r.json?.id) == "int" && r.json.id > 0 ? {"result": "valid"} :
+          r.status == 200 && type(r.json?.id) == "int" && r.json.id > 0
+            ? {"result": "valid", "analysis": {"id": string(r.json.id),
+                "username": type(r.json?.username) == "string" ? r.json.username : "",
+                "email": type(r.json?.email) == "string" ? r.json.email : ""}} :
             r.status in [401, 404] && r.json?.error == "auth_error" && r.json?.msg == "Invalid user key"
               ? {"result": "invalid"} : validate.unknown(r)
         ) : {"result": "skipped", "reason": "invalid Vast.ai API key format"}
+      analyze: |-
+        let a = validation.analysis; {"identity": {"id": a.id, "username": a.username, "email": a.email},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Vast.ai CLI API Key Argument
   id: kingfisher.vast-ai-api-key.cli-argument
   confidence: medium
@@ -3756,10 +3903,19 @@ rules:
           {"Authorization": "Bearer " + finding.secret});
         r.status == 200 && type(r.json?.data?.accessPermitted) == "bool" &&
           type(r.json?.data?.apiTier?.id) == "string" && type(r.json?.data?.rateLimits) == "array"
-          ? {"result": "valid"}
+          ? {"result": "valid", "analysis": {
+              "api_tier": r.json.data.apiTier.id,
+              "access_permitted": r.json.data.accessPermitted,
+              "key_type": (finding.secret startsWith "VENICE_ADMIN_KEY_" || finding.secret startsWith "VENICE-ADMIN-KEY-")
+                ? "admin"
+                : (finding.secret startsWith "VENICE_INFERENCE_KEY_" || finding.secret startsWith "VENICE-INFERENCE-KEY-")
+                  ? "inference" : "legacy"}}
           : r.status == 401 && (r.json?.error == "Authentication failed" ||
               r.json?.code == "AUTHENTICATION_FAILED")
             ? {"result": "invalid"} : validate.unknown(r)
+      analyze: |-
+        let a = validation.analysis; {"metadata": {"api_tier": a.api_tier, "access_permitted": a.access_permitted, "key_type": a.key_type},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Venice.ai Prefixed API Key
   id: kingfisher.venice-api-key.prefixed
   pattern: |
@@ -3804,10 +3960,19 @@ rules:
           {"Authorization": "Bearer " + finding.secret});
         r.status == 200 && type(r.json?.data?.accessPermitted) == "bool" &&
           type(r.json?.data?.apiTier?.id) == "string" && type(r.json?.data?.rateLimits) == "array"
-          ? {"result": "valid"}
+          ? {"result": "valid", "analysis": {
+              "api_tier": r.json.data.apiTier.id,
+              "access_permitted": r.json.data.accessPermitted,
+              "key_type": (finding.secret startsWith "VENICE_ADMIN_KEY_" || finding.secret startsWith "VENICE-ADMIN-KEY-")
+                ? "admin"
+                : (finding.secret startsWith "VENICE_INFERENCE_KEY_" || finding.secret startsWith "VENICE-INFERENCE-KEY-")
+                  ? "inference" : "legacy"}}
           : r.status == 401 && (r.json?.error == "Authentication failed" ||
               r.json?.code == "AUTHENTICATION_FAILED")
             ? {"result": "invalid"} : validate.unknown(r)
+      analyze: |-
+        let a = validation.analysis; {"metadata": {"api_tier": a.api_tier, "access_permitted": a.access_permitted, "key_type": a.key_type},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Weaviate Database API Key
   id: kingfisher.weaviate-api-key
   pattern: |-
@@ -3850,6 +4015,7 @@ rules:
   depends_on_rule:
   - rule_id: kingfisher.weaviate-api-key.url
     variable: WEAVIATE_URL
+    within: 15L
     optional: true
   validation:
     type: Betterleaks
@@ -3871,12 +4037,17 @@ rules:
                 r.status == 200 && type(r.json) == "map" && "classes" in keys(r.json) &&
                   (r.json.classes == nil || (type(r.json.classes) == "array" &&
                     all(r.json.classes, type(#) == "map" && type(#?.class) == "string")))
-                  ? {"result": "valid"}
+                  ? {"result": "valid", "analysis": {"origin": origin,
+                      "class_count": type(r.json.classes) == "array" ? len(r.json.classes) : 0}}
                   : r.status == 401 && ((lower(r.json?.message ?? "") startsWith "unauthorized: invalid api key") ||
                     any(errors, type(#) == "map" && (lower(#?.message ?? "") startsWith "unauthorized: invalid api key")))
                     ? {"result": "invalid"} : validate.unknown(r)
               )
           )
+      analyze: |-
+        let a = validation.analysis; {"identity": {"account": {"name": a.origin}},
+          "metadata": {"class_count": a.class_count},
+          "capabilities": analysis.capabilities({"read": true})}
 - name: Weaviate Database URL
   id: kingfisher.weaviate-api-key.url
   visible: false

@@ -1,63 +1,44 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use reqwest::{Client, header};
-use serde::Deserialize;
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const STRIPE_API: &str = "https://api.stripe.com";
 
-#[derive(Deserialize)]
-struct StripeBusinessProfile {
-    #[serde(default)]
-    name: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct StripeAccount {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
-    business_profile: Option<StripeBusinessProfile>,
-    #[serde(default)]
+    business_name: Option<String>,
     email: Option<String>,
-    #[serde(default)]
     country: Option<String>,
-    #[serde(default)]
     charges_enabled: Option<bool>,
-    #[serde(default)]
     payouts_enabled: Option<bool>,
 }
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read Stripe token from {}", path.display()))?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!("Stripe access-map requires a validated token from scan results"));
-    };
+    let token = super::read_credential_file(
+        args,
+        "Stripe token",
+        "Stripe access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Stripe HTTP client")?;
+    let client = super::build_http_client("Stripe", None)?;
 
     let key_type = classify_key_prefix(token);
 
     let account = fetch_account(&client, token).await?;
 
     let account_id = account.id.clone().unwrap_or_else(|| "unknown".to_string());
-    let business_name = account.business_profile.as_ref().and_then(|bp| bp.name.clone());
+    let business_name = account.business_name.clone();
     let display_name = business_name
         .clone()
         .or_else(|| account.email.clone())
@@ -181,12 +162,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         });
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&key_type, &detected_scopes);
 
@@ -220,34 +196,33 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
 }
 
 async fn fetch_account(client: &Client, token: &str) -> Result<StripeAccount> {
-    let resp = client
-        .get(format!("{STRIPE_API}/v1/account"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Stripe access-map: failed to fetch account info")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Stripe access-map: account lookup failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("Stripe access-map: invalid account JSON")
+    let v = super::bearer_get_json(
+        client,
+        &format!("{STRIPE_API}/v1/account"),
+        token,
+        "Stripe access-map: failed to fetch account info",
+        "Stripe access-map: account lookup failed with",
+        "Stripe access-map: invalid account JSON",
+    )
+    .await?;
+    Ok(StripeAccount {
+        id: super::json_string(&v, "id"),
+        business_name: v.get("business_profile").and_then(|bp| super::json_string(bp, "name")),
+        email: super::json_string(&v, "email"),
+        country: super::json_string(&v, "country"),
+        charges_enabled: super::json_bool(&v, "charges_enabled"),
+        payouts_enabled: super::json_bool(&v, "payouts_enabled"),
+    })
 }
 
 async fn probe_endpoint(client: &Client, token: &str, endpoint: &str) -> Result<bool> {
-    let resp = client
+    let req = client
         .get(format!("{STRIPE_API}{endpoint}"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Stripe access-map: probe request failed")?;
-
-    Ok(resp.status().is_success())
+        .header(header::ACCEPT, "application/json");
+    let (status, _, _) =
+        super::send_for_bytes(req, "Stripe access-map: probe request failed").await?;
+    Ok(status.is_success())
 }
 
 struct KeyType {
@@ -342,14 +317,4 @@ fn derive_severity(key_type: &KeyType, scopes: &[String]) -> Severity {
 
     // Test keys and publishable keys are low severity.
     Severity::Low
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }

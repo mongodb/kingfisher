@@ -32,10 +32,17 @@ rules:
             let r = http.get("https://ampcode.com/api/user",
               {"Authorization": "Bearer " + key, "Accept": "application/json"});
             r.status == 200 && type(r.json?.id) == "string" && r.json.id startsWith "user_"
-              ? {"result": "valid"}
+              ? {"result": "valid", "analysis": {"id": r.json.id,
+                  "username": type(r.json?.username) == "string" ? r.json.username : "",
+                  "name": type(r.json?.name) == "string" ? r.json.name : "",
+                  "email": type(r.json?.email) == "string" ? r.json.email : ""}}
               : r.status == 401 && r.json?.status == 401 && r.json?.message == "unauthorized"
                 ? {"result": "invalid"} : validate.unknown(r)
           ) : {"result": "skipped", "reason": "invalid Amp token format"}
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"id": a.id, "username": a.username, "name": a.name, "email": a.email},
+            "capabilities": analysis.capabilities({"read": true})}
     revocation:
       type: Betterleaks
       content:

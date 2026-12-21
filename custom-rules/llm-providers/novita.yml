@@ -47,7 +47,13 @@ rules:
               {"Authorization": "Bearer " + key, "Content-Type": "application/json"});
             r.status == 200 && type(r.json?.availableBalance) == "string" &&
               r.json.availableBalance matches "^-?[0-9]+$" && type(r.json?.cashBalance) == "string" &&
-              r.json.cashBalance matches "^-?[0-9]+$" ? {"result": "valid"} :
+              r.json.cashBalance matches "^-?[0-9]+$"
+              ? {"result": "valid", "analysis": {"available_balance": r.json.availableBalance,
+                  "cash_balance": r.json.cashBalance}} :
               r.status == 401 && r.json?.reason == "UNAUTHORIZED" && r.json?.message == "key not found"
                 ? {"result": "invalid"} : validate.unknown(r)
           ) : {"result": "skipped", "reason": "invalid Novita API key format"}
+        analyze: >-
+          let a = validation.analysis;
+          {"metadata": {"available_balance": a.available_balance, "cash_balance": a.cash_balance},
+            "capabilities": analysis.capabilities({"read": true})}

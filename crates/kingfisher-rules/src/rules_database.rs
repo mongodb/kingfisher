@@ -21,6 +21,7 @@ use crate::{
         BetterleaksFilterLineCache, BetterleaksFilterOutcome, BetterleaksFilterPrefix,
         evaluate_filter_with_engine, evaluate_filter_with_engine_and_fragment,
         evaluate_filter_with_engine_and_line_cache,
+        evaluate_path_independent_with_engine_and_fragment, expr_uses_fragment_raw,
     },
     native_pattern_variants::{split_pattern, widen_nested_repetitions},
     rule::{BetterleaksExpr, RULE_COMMENTS_PATTERN, Rule},
@@ -41,6 +42,12 @@ mod cache_security_macos;
 mod path_only_tests;
 
 /// Compiled detection rules, source-path prefilters, and finding-filter helpers.
+struct DependencyMetadata {
+    deferred_hidden_helpers: Vec<bool>,
+    transitive_hidden_dependencies: Vec<Vec<usize>>,
+    required_windowed_dependencies: Vec<Vec<Vec<usize>>>,
+}
+
 ///
 /// Reuse one database across scans and threads. Compile a loaded [`Rules`]
 /// collection with [`Self::from_rule_collection`] to retain its source prefilter.
@@ -58,6 +65,14 @@ pub struct RulesDatabase {
     vectorscan_prefilter_flags: Vec<bool>,
     chunked_prefilter_scanners: OnceLock<Option<Arc<ScannerPool>>>,
     path_only_rule_indices: Vec<usize>,
+    deferred_hidden_helpers: Vec<bool>,
+    transitive_hidden_dependencies: Vec<Vec<usize>>,
+    /// For each rule, its required windowed (`!optional && within.is_some()`) dependency groups
+    /// that can be satisfied only by non-path-only rules. Each inner `Vec<usize>` lists all
+    /// rule indices whose exact `rule.id()` satisfies that dependency; an empty inner `Vec`
+    /// means the required dependency is not loaded and can never be satisfied.
+    required_windowed_dependencies: Vec<Vec<Vec<usize>>>,
+    betterleaks_filter_uses_fragment_raw: Vec<bool>,
     betterleaks_rule_flags: Vec<bool>,
     has_non_betterleaks_rules: bool,
     betterleaks_prefilter: Option<BetterleaksPathPrefilter>,
@@ -562,6 +577,13 @@ impl RulesDatabase {
         let betterleaks_rule_flags = Self::build_betterleaks_rule_flags(&rules);
         let has_non_betterleaks_rules = betterleaks_rule_flags.contains(&false);
         let path_only_rule_indices = Self::collect_path_only_rule_indices(&rules);
+        let DependencyMetadata {
+            deferred_hidden_helpers,
+            transitive_hidden_dependencies,
+            required_windowed_dependencies,
+        } = Self::build_dependency_metadata(&rules);
+        let betterleaks_filter_uses_fragment_raw =
+            Self::build_betterleaks_filter_uses_fragment_raw(&rules);
         debug!("Compiled {} rules: vectorscan {}s; regex {}s", rules.len(), d1, d2);
         Ok(RulesDatabase {
             endpoint_regexes: (0..rules.len()).map(|_| OnceLock::new()).collect(),
@@ -576,6 +598,10 @@ impl RulesDatabase {
             vectorscan_prefilter_flags,
             chunked_prefilter_scanners: OnceLock::new(),
             path_only_rule_indices,
+            deferred_hidden_helpers,
+            transitive_hidden_dependencies,
+            required_windowed_dependencies,
+            betterleaks_filter_uses_fragment_raw,
             betterleaks_rule_flags,
             has_non_betterleaks_rules,
             betterleaks_prefilter,
@@ -632,6 +658,13 @@ impl RulesDatabase {
             let betterleaks_rule_flags = Self::build_betterleaks_rule_flags(&rules);
             let has_non_betterleaks_rules = betterleaks_rule_flags.contains(&false);
             let path_only_rule_indices = Self::collect_path_only_rule_indices(&rules);
+            let DependencyMetadata {
+                deferred_hidden_helpers,
+                transitive_hidden_dependencies,
+                required_windowed_dependencies,
+            } = Self::build_dependency_metadata(&rules);
+            let betterleaks_filter_uses_fragment_raw =
+                Self::build_betterleaks_filter_uses_fragment_raw(&rules);
             let mut vectorscan_prefilter_flags = vec![false; rules.len()];
             for index in cached_header.prefilter_rule_indices {
                 let flag = vectorscan_prefilter_flags
@@ -658,6 +691,10 @@ impl RulesDatabase {
                 vectorscan_prefilter_flags,
                 chunked_prefilter_scanners: OnceLock::new(),
                 path_only_rule_indices,
+                deferred_hidden_helpers,
+                transitive_hidden_dependencies,
+                required_windowed_dependencies,
+                betterleaks_filter_uses_fragment_raw,
                 betterleaks_rule_flags,
                 has_non_betterleaks_rules,
                 betterleaks_prefilter,
@@ -683,6 +720,22 @@ impl RulesDatabase {
         let t2 = Instant::now();
         let mut anchored_regexes = Vec::with_capacity(rules.len());
         for rule in rules {
+            if let Some(path) = rule.syntax().path.as_deref() {
+                crate::rule::RuleSyntax::build_path_regex(path).map_err(|e| {
+                    error!(
+                        "Failed to compile path Regex for rule '{}' (ID: {}): {}",
+                        rule.name(),
+                        rule.id(),
+                        e
+                    );
+                    anyhow!(
+                        "Failed to compile path Regex for rule '{}' (ID: {}): {}",
+                        rule.name(),
+                        rule.id(),
+                        e
+                    )
+                })?;
+            }
             match rule.syntax().as_regex() {
                 Ok(regex) => anchored_regexes.push(regex),
                 Err(e) => {
@@ -711,6 +764,138 @@ impl RulesDatabase {
             .enumerate()
             .filter_map(|(index, rule)| rule.syntax().betterleaks_path_only.then_some(index))
             .collect()
+    }
+
+    fn build_dependency_metadata(rules: &[Arc<Rule>]) -> DependencyMetadata {
+        let mut id_to_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut exact_id_to_indices: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (index, rule) in rules.iter().enumerate() {
+            id_to_indices.entry(rule.id().to_ascii_lowercase()).or_default().push(index);
+            exact_id_to_indices.entry(rule.id()).or_default().push(index);
+        }
+
+        let mut direct_deps: Vec<Vec<usize>> = vec![Vec::new(); rules.len()];
+        let mut has_dependents = vec![false; rules.len()];
+        let mut required_windowed_dependencies: Vec<Vec<Vec<usize>>> =
+            vec![Vec::new(); rules.len()];
+        for (index, rule) in rules.iter().enumerate() {
+            for dep in rule.syntax().depends_on_rule.iter().flatten() {
+                if let Some(dep_indices) = id_to_indices.get(&dep.rule_id.to_ascii_lowercase()) {
+                    for &dep_index in dep_indices {
+                        if dep_index != index {
+                            direct_deps[index].push(dep_index);
+                            has_dependents[dep_index] = true;
+                        }
+                    }
+                }
+                if !dep.optional && dep.within.is_some() {
+                    let matching =
+                        exact_id_to_indices.get(dep.rule_id.as_str()).cloned().unwrap_or_default();
+                    // Path-only rules match without a raw Vectorscan hit, so never prune based on
+                    // raw hits if any matching dependency rule is path-only.
+                    if !matching
+                        .iter()
+                        .any(|&dep_idx| rules[dep_idx].syntax().betterleaks_path_only)
+                    {
+                        required_windowed_dependencies[index].push(matching);
+                    }
+                }
+            }
+        }
+
+        // Only defer hidden rules that exist solely as same-blob dependencies and
+        // cannot independently suppress visible rules via specificity.
+        let deferred_hidden_helpers: Vec<bool> = rules
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| {
+                !rule.visible() && rule.syntax().specificity == 0 && has_dependents[index]
+            })
+            .collect();
+
+        let mut transitive_hidden_dependencies = vec![Vec::new(); rules.len()];
+        for start in 0..rules.len() {
+            if direct_deps[start].is_empty() {
+                continue;
+            }
+            let mut visited = vec![false; rules.len()];
+            let mut stack = direct_deps[start].clone();
+            let mut deps = Vec::new();
+            while let Some(dep) = stack.pop() {
+                if visited[dep] {
+                    continue;
+                }
+                visited[dep] = true;
+                if deferred_hidden_helpers[dep] {
+                    deps.push(dep);
+                }
+                for &next in &direct_deps[dep] {
+                    if !visited[next] {
+                        stack.push(next);
+                    }
+                }
+            }
+            deps.sort_unstable();
+            transitive_hidden_dependencies[start] = deps;
+        }
+
+        DependencyMetadata {
+            deferred_hidden_helpers,
+            transitive_hidden_dependencies,
+            required_windowed_dependencies,
+        }
+    }
+
+    fn build_betterleaks_filter_uses_fragment_raw(rules: &[Arc<Rule>]) -> Vec<bool> {
+        rules
+            .iter()
+            .map(|rule| rule.betterleaks_filter().is_some_and(expr_uses_fragment_raw))
+            .collect()
+    }
+
+    /// Whether `index` has any non-path-only required windowed `depends_on_rule` entries.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_required_windowed_dependencies(&self, index: usize) -> bool {
+        self.required_windowed_dependencies.get(index).is_some_and(|groups| !groups.is_empty())
+    }
+
+    /// Whether `index` has a required windowed `depends_on_rule` that cannot be satisfied by
+    /// any rule for which `is_present(dep_index)` returns true.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_unsatisfied_required_windowed_dependency(
+        &self,
+        index: usize,
+        mut is_present: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let Some(groups) = self.required_windowed_dependencies.get(index) else {
+            return false;
+        };
+        groups.iter().any(|dep_indices| !dep_indices.iter().any(|&dep_idx| is_present(dep_idx)))
+    }
+
+    /// Whether the rule at `index` has a Betterleaks filter that may inspect `finding.fragment_raw`
+    /// or fragment-relative match offsets.
+    #[doc(hidden)]
+    #[inline]
+    pub fn betterleaks_filter_uses_fragment_raw(&self, index: usize) -> bool {
+        self.betterleaks_filter_uses_fragment_raw.get(index).copied().unwrap_or(false)
+    }
+
+    /// Whether a rule is a hidden dependency helper that can only contribute when a
+    /// dependent rule matches the same blob.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_deferred_hidden_helper(&self, index: usize) -> bool {
+        self.deferred_hidden_helpers.get(index).copied().unwrap_or(false)
+    }
+
+    /// Transitive hidden dependency helper rule indices required by `index`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn transitive_hidden_dependencies(&self, index: usize) -> &[usize] {
+        self.transitive_hidden_dependencies.get(index).map_or(&[], Vec::as_slice)
     }
 
     /// Whether a rule can match a source without a native content candidate.
@@ -883,6 +1068,23 @@ impl RulesDatabase {
             .get(index)?
             .get_or_init(|| confirmation_maximum_lengths(regex))
             .full_match
+    }
+
+    /// Cheap AST-derived structural pre-check for confirmation windows and whole-buffer replays.
+    ///
+    /// Returns `false` only when `haystack` provably cannot contain any match of the rule's
+    /// confirmation regex.
+    #[cfg(feature = "__scanner-internals")]
+    #[doc(hidden)]
+    #[inline]
+    pub fn confirmation_guard_matches(&self, index: usize, haystack: &[u8]) -> bool {
+        let Some(regex) = self.anchored_regexes.get(index) else {
+            return true;
+        };
+        let Some(metadata) = self.confirmation_maximum_lengths.get(index) else {
+            return true;
+        };
+        metadata.get_or_init(|| confirmation_maximum_lengths(regex)).guard.matches(haystack)
     }
 
     /// Original regexes for full-content searches. The historical method name is
@@ -1125,6 +1327,29 @@ impl RulesDatabase {
         fragment: &BetterleaksFilterFragment<'_>,
     ) -> Result<BetterleaksFilterOutcome> {
         evaluate_filter_with_engine_and_fragment(
+            expression,
+            context,
+            &self.betterleaks_filter_engine,
+            line_range,
+            Some(cache),
+            fragment,
+        )
+    }
+
+    /// Evaluate the path-independent prefix of a Betterleaks finding filter during content prepass.
+    ///
+    /// Returns `Ok(true)` only when the candidate is provably discarded regardless of path or
+    /// other source `attributes`.
+    #[doc(hidden)]
+    pub fn evaluate_betterleaks_filter_path_independent_with_caches(
+        &self,
+        expression: &BetterleaksExpr,
+        context: &BetterleaksFilterContext<'_>,
+        line_range: std::ops::Range<usize>,
+        cache: &mut BetterleaksFilterLineCache,
+        fragment: &BetterleaksFilterFragment<'_>,
+    ) -> Result<bool> {
+        evaluate_path_independent_with_engine_and_fragment(
             expression,
             context,
             &self.betterleaks_filter_engine,
@@ -1748,13 +1973,464 @@ fn has_self_identifying_shape(normalized_pattern: &str) -> bool {
 }
 
 #[cfg(any(feature = "__scanner-internals", test))]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GuardAtom {
+    ExactBytes(Box<[u8]>),
+    /// Lowercase ASCII needle (length >= 3, at least one ASCII letter) and preferred anchor index.
+    AsciiCaseInsensitive {
+        needle: Box<[u8]>,
+        anchor_idx: usize,
+    },
+    /// 1..=3 distinct non-alphanumeric ASCII bytes where at least one must occur.
+    AnyOfBytes {
+        bytes: [u8; 3],
+        len: u8,
+    },
+}
+
+#[cfg(any(feature = "__scanner-internals", test))]
+impl GuardAtom {
+    fn from_ascii_ci(lower: Vec<u8>) -> Self {
+        // Anchor on a non-alphanumeric punctuation byte if present, otherwise the rarest ASCII
+        // letter to maximize SIMD skip distance.
+        let anchor_idx = lower
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &b)| ascii_byte_frequency_rank(b))
+            .map_or(0, |(idx, _)| idx);
+        Self::AsciiCaseInsensitive { needle: lower.into_boxed_slice(), anchor_idx }
+    }
+
+    fn selectivity_rank(&self) -> (u8, usize) {
+        match self {
+            Self::ExactBytes(bytes) if bytes.len() >= 2 => (0, usize::MAX - bytes.len()),
+            Self::AsciiCaseInsensitive { needle, .. } => (1, usize::MAX - needle.len()),
+            Self::ExactBytes(_) => (2, 0),
+            Self::AnyOfBytes { len, .. } => (3, usize::from(*len)),
+        }
+    }
+
+    fn is_useful(&self) -> bool {
+        match self {
+            Self::ExactBytes(bytes) => {
+                bytes.len() >= 2
+                    || bytes
+                        .first()
+                        .is_some_and(|b| !b.is_ascii_alphanumeric() && !b.is_ascii_whitespace())
+            }
+            Self::AsciiCaseInsensitive { needle, .. } => {
+                needle.len() >= 3 && needle.iter().any(u8::is_ascii_alphabetic)
+            }
+            Self::AnyOfBytes { bytes, len } => {
+                *len >= 1
+                    && *len <= 3
+                    && bytes[..usize::from(*len)].iter().all(|b| {
+                        b.is_ascii() && !b.is_ascii_alphanumeric() && !b.is_ascii_whitespace()
+                    })
+            }
+        }
+    }
+
+    #[cfg(feature = "__scanner-internals")]
+    #[inline]
+    fn matches(&self, haystack: &[u8]) -> bool {
+        match self {
+            Self::ExactBytes(needle) => match needle.len() {
+                0 => true,
+                1 => memchr::memchr(needle[0], haystack).is_some(),
+                _ => memchr::memmem::find(haystack, needle).is_some(),
+            },
+            Self::AsciiCaseInsensitive { needle, anchor_idx } => {
+                let len = needle.len();
+                if haystack.len() < len {
+                    return false;
+                }
+                let anchor_idx = *anchor_idx;
+                let anchor = needle[anchor_idx];
+                let end_limit = haystack.len() - (len - 1 - anchor_idx);
+                let search = &haystack[anchor_idx..end_limit];
+                if anchor.is_ascii_lowercase() {
+                    let upper = anchor.to_ascii_uppercase();
+                    let mut offset = 0;
+                    while let Some(rel) = memchr::memchr2(anchor, upper, &search[offset..]) {
+                        let start = offset + rel;
+                        if haystack[start..start + len].eq_ignore_ascii_case(needle) {
+                            return true;
+                        }
+                        offset = start + 1;
+                    }
+                    false
+                } else {
+                    let mut offset = 0;
+                    while let Some(rel) = memchr::memchr(anchor, &search[offset..]) {
+                        let start = offset + rel;
+                        if haystack[start..start + len].eq_ignore_ascii_case(needle) {
+                            return true;
+                        }
+                        offset = start + 1;
+                    }
+                    false
+                }
+            }
+            Self::AnyOfBytes { bytes, len } => match *len {
+                1 => memchr::memchr(bytes[0], haystack).is_some(),
+                2 => memchr::memchr2(bytes[0], bytes[1], haystack).is_some(),
+                3 => memchr::memchr3(bytes[0], bytes[1], bytes[2], haystack).is_some(),
+                _ => true,
+            },
+        }
+    }
+
+    #[cfg(all(test, not(feature = "__scanner-internals")))]
+    fn matches(&self, haystack: &[u8]) -> bool {
+        match self {
+            Self::ExactBytes(needle) => {
+                needle.is_empty() || haystack.windows(needle.len()).any(|w| w == &**needle)
+            }
+            Self::AsciiCaseInsensitive { needle, .. } => {
+                needle.is_empty()
+                    || haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+            }
+            Self::AnyOfBytes { bytes, len } => {
+                let set = &bytes[..usize::from(*len)];
+                haystack.iter().any(|b| set.contains(b))
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "__scanner-internals", test))]
+fn ascii_byte_frequency_rank(byte: u8) -> u8 {
+    if !byte.is_ascii_alphanumeric() {
+        return 0;
+    }
+    match byte {
+        b'q' | b'z' | b'x' | b'j' => 1,
+        b'v' | b'k' | b'w' | b'y' | b'f' | b'b' => 2,
+        b'g' | b'h' | b'm' | b'p' | b'u' | b'c' | b'd' => 3,
+        b'0'..=b'9' => 4,
+        _ => 5,
+    }
+}
+
+#[cfg(any(feature = "__scanner-internals", test))]
+#[derive(Clone, Default, Debug)]
+struct ConfirmationGuard {
+    atoms: Box<[GuardAtom]>,
+}
+
+#[cfg(any(feature = "__scanner-internals", test))]
+impl ConfirmationGuard {
+    #[inline]
+    fn matches(&self, haystack: &[u8]) -> bool {
+        self.atoms.iter().all(|atom| atom.matches(haystack))
+    }
+}
+
+#[cfg(any(feature = "__scanner-internals", test))]
+fn extract_confirmation_guard(hir: &regex_syntax::hir::Hir) -> ConfirmationGuard {
+    use regex_syntax::hir::{Class, Hir, HirKind};
+
+    #[derive(Clone, Copy)]
+    enum SingleByteToken {
+        Exact(u8),
+        AsciiCi(u8), // lowercase ASCII letter b'a'..=b'z'
+        AnyOf([u8; 3], u8),
+    }
+
+    fn classify_class(class: &Class) -> Option<SingleByteToken> {
+        let mut bytes = [0u8; 3];
+        let mut len = 0usize;
+        match class {
+            Class::Bytes(cls) => {
+                for range in cls.iter() {
+                    let count = usize::from(range.end() - range.start()) + 1;
+                    if len + count > 3 {
+                        return None;
+                    }
+                    for b in range.start()..=range.end() {
+                        bytes[len] = b;
+                        len += 1;
+                    }
+                }
+            }
+            Class::Unicode(cls) => {
+                // Only pure-ASCII classes are eligible; Unicode folding can include non-ASCII
+                // code points (e.g. U+212A Kelvin K or U+017F long-s) which must never be pruned.
+                for range in cls.iter() {
+                    if range.end() > '\x7f' {
+                        return None;
+                    }
+                    let start = range.start() as u8;
+                    let end = range.end() as u8;
+                    let count = usize::from(end - start) + 1;
+                    if len + count > 3 {
+                        return None;
+                    }
+                    for b in start..=end {
+                        bytes[len] = b;
+                        len += 1;
+                    }
+                }
+            }
+        }
+        match len {
+            1 => Some(SingleByteToken::Exact(bytes[0])),
+            2 => {
+                if bytes[0].is_ascii_uppercase() && bytes[1] == bytes[0].to_ascii_lowercase() {
+                    Some(SingleByteToken::AsciiCi(bytes[1]))
+                } else {
+                    Some(SingleByteToken::AnyOf(bytes, 2))
+                }
+            }
+            3 => Some(SingleByteToken::AnyOf(bytes, 3)),
+            _ => None,
+        }
+    }
+
+    fn flatten_concat<'a>(hir: &'a Hir, out: &mut Vec<&'a Hir>) {
+        match hir.kind() {
+            HirKind::Empty | HirKind::Look(_) => {}
+            HirKind::Capture(cap) => flatten_concat(&cap.sub, out),
+            HirKind::Concat(parts) => {
+                for part in parts {
+                    flatten_concat(part, out);
+                }
+            }
+            HirKind::Repetition(rep) if rep.min == 1 && rep.max == Some(1) => {
+                flatten_concat(&rep.sub, out);
+            }
+            _ => out.push(hir),
+        }
+    }
+
+    fn atom_implied_by(needle: &GuardAtom, haystack_atom: &GuardAtom) -> bool {
+        if needle == haystack_atom {
+            return true;
+        }
+        match (needle, haystack_atom) {
+            (GuardAtom::ExactBytes(n), GuardAtom::ExactBytes(h)) => {
+                !n.is_empty() && h.windows(n.len()).any(|w| w == &**n)
+            }
+            (GuardAtom::AsciiCaseInsensitive { needle: n, .. }, GuardAtom::ExactBytes(h)) => {
+                !n.is_empty() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+            }
+            (
+                GuardAtom::AsciiCaseInsensitive { needle: n, .. },
+                GuardAtom::AsciiCaseInsensitive { needle: h, .. },
+            ) => !n.is_empty() && h.windows(n.len()).any(|w| w == &**n),
+            _ => false,
+        }
+    }
+
+    fn extract_small_punct_set(atoms: &[GuardAtom]) -> Option<Vec<u8>> {
+        let mut best: Option<Vec<u8>> = None;
+        for atom in atoms {
+            let candidate = match atom {
+                GuardAtom::ExactBytes(bytes) => bytes
+                    .iter()
+                    .copied()
+                    .find(|b| {
+                        b.is_ascii() && !b.is_ascii_alphanumeric() && !b.is_ascii_whitespace()
+                    })
+                    .map(|b| vec![b]),
+                GuardAtom::AnyOfBytes { bytes, len } => {
+                    let slice = &bytes[..usize::from(*len)];
+                    slice
+                        .iter()
+                        .all(|b| {
+                            b.is_ascii() && !b.is_ascii_alphanumeric() && !b.is_ascii_whitespace()
+                        })
+                        .then(|| slice.to_vec())
+                }
+                GuardAtom::AsciiCaseInsensitive { needle, .. } => needle
+                    .iter()
+                    .copied()
+                    .find(|b| {
+                        b.is_ascii() && !b.is_ascii_alphanumeric() && !b.is_ascii_whitespace()
+                    })
+                    .map(|b| vec![b]),
+            };
+            if let Some(set) = candidate
+                && best.as_ref().is_none_or(|prev| set.len() < prev.len())
+            {
+                best = Some(set);
+            }
+        }
+        best
+    }
+
+    fn extract_atoms(hir: &Hir) -> Vec<GuardAtom> {
+        match hir.kind() {
+            HirKind::Empty | HirKind::Look(_) => Vec::new(),
+            HirKind::Literal(lit) => {
+                if lit.0.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![GuardAtom::ExactBytes(lit.0.clone())]
+                }
+            }
+            HirKind::Class(cls) => match classify_class(cls) {
+                Some(SingleByteToken::Exact(b)) => vec![GuardAtom::ExactBytes(Box::new([b]))],
+                Some(SingleByteToken::AnyOf(bytes, len)) => {
+                    vec![GuardAtom::AnyOfBytes { bytes, len }]
+                }
+                Some(SingleByteToken::AsciiCi(_)) | None => Vec::new(),
+            },
+            HirKind::Capture(cap) => extract_atoms(&cap.sub),
+            HirKind::Repetition(rep) => {
+                if rep.min >= 1 {
+                    extract_atoms(&rep.sub)
+                } else {
+                    Vec::new()
+                }
+            }
+            HirKind::Concat(_) => {
+                let mut flat = Vec::new();
+                flatten_concat(hir, &mut flat);
+                let mut atoms = Vec::new();
+                let mut exact_run: Vec<u8> = Vec::new();
+                let mut ci_run: Vec<u8> = Vec::new();
+                let mut ci_has_folded = false;
+
+                let flush_exact = |exact_run: &mut Vec<u8>, atoms: &mut Vec<GuardAtom>| {
+                    if !exact_run.is_empty() {
+                        atoms.push(GuardAtom::ExactBytes(
+                            std::mem::take(exact_run).into_boxed_slice(),
+                        ));
+                    }
+                };
+                let flush_ci =
+                    |ci_run: &mut Vec<u8>, ci_has_folded: &mut bool, atoms: &mut Vec<GuardAtom>| {
+                        if *ci_has_folded && ci_run.len() >= 3 {
+                            atoms.push(GuardAtom::from_ascii_ci(std::mem::take(ci_run)));
+                        } else {
+                            ci_run.clear();
+                        }
+                        *ci_has_folded = false;
+                    };
+
+                for part in flat {
+                    match part.kind() {
+                        HirKind::Literal(lit) => {
+                            exact_run.extend_from_slice(&lit.0);
+                            if lit.0.is_ascii() {
+                                for &b in &lit.0 {
+                                    ci_run.push(b.to_ascii_lowercase());
+                                }
+                            } else {
+                                flush_ci(&mut ci_run, &mut ci_has_folded, &mut atoms);
+                            }
+                        }
+                        HirKind::Class(cls) => match classify_class(cls) {
+                            Some(SingleByteToken::Exact(b)) => {
+                                exact_run.push(b);
+                                if b.is_ascii() {
+                                    ci_run.push(b.to_ascii_lowercase());
+                                } else {
+                                    flush_ci(&mut ci_run, &mut ci_has_folded, &mut atoms);
+                                }
+                            }
+                            Some(SingleByteToken::AsciiCi(lower)) => {
+                                flush_exact(&mut exact_run, &mut atoms);
+                                ci_run.push(lower);
+                                ci_has_folded = true;
+                            }
+                            Some(SingleByteToken::AnyOf(bytes, len)) => {
+                                flush_exact(&mut exact_run, &mut atoms);
+                                flush_ci(&mut ci_run, &mut ci_has_folded, &mut atoms);
+                                atoms.push(GuardAtom::AnyOfBytes { bytes, len });
+                            }
+                            None => {
+                                flush_exact(&mut exact_run, &mut atoms);
+                                flush_ci(&mut ci_run, &mut ci_has_folded, &mut atoms);
+                            }
+                        },
+                        _ => {
+                            flush_exact(&mut exact_run, &mut atoms);
+                            flush_ci(&mut ci_run, &mut ci_has_folded, &mut atoms);
+                            atoms.extend(extract_atoms(part));
+                        }
+                    }
+                }
+                flush_exact(&mut exact_run, &mut atoms);
+                flush_ci(&mut ci_run, &mut ci_has_folded, &mut atoms);
+                atoms
+            }
+            HirKind::Alternation(alts) => {
+                if alts.is_empty() {
+                    return Vec::new();
+                }
+                let branch_atoms: Vec<Vec<GuardAtom>> = alts.iter().map(extract_atoms).collect();
+                if branch_atoms.iter().any(Vec::is_empty) {
+                    return Vec::new();
+                }
+                let mut common = Vec::new();
+                for atom in &branch_atoms[0] {
+                    if branch_atoms[1..]
+                        .iter()
+                        .all(|other| other.iter().any(|cand| atom_implied_by(atom, cand)))
+                    {
+                        common.push(atom.clone());
+                    }
+                }
+                // Check common non-alphanumeric ASCII byte set union (<= 3 bytes) across branches,
+                // e.g. `(?:=|:=|:)` -> `{b':', b'='}`.
+                let mut union_bytes = Vec::new();
+                let mut all_have_punct = true;
+                for atoms in &branch_atoms {
+                    let Some(set) = extract_small_punct_set(atoms) else {
+                        all_have_punct = false;
+                        break;
+                    };
+                    for b in set {
+                        if !union_bytes.contains(&b) {
+                            union_bytes.push(b);
+                        }
+                    }
+                    if union_bytes.len() > 3 {
+                        all_have_punct = false;
+                        break;
+                    }
+                }
+                if all_have_punct && !union_bytes.is_empty() && union_bytes.len() <= 3 {
+                    union_bytes.sort_unstable();
+                    let mut buf = [0u8; 3];
+                    for (i, &b) in union_bytes.iter().enumerate() {
+                        buf[i] = b;
+                    }
+                    common.push(GuardAtom::AnyOfBytes { bytes: buf, len: union_bytes.len() as u8 });
+                }
+                common
+            }
+        }
+    }
+
+    let mut atoms: Vec<GuardAtom> =
+        extract_atoms(hir).into_iter().filter(GuardAtom::is_useful).collect();
+    atoms.sort_by_key(GuardAtom::selectivity_rank);
+    let mut selected: Vec<GuardAtom> = Vec::with_capacity(3);
+    for atom in atoms {
+        if selected.iter().any(|existing| atom_implied_by(&atom, existing)) {
+            continue;
+        }
+        selected.push(atom);
+        if selected.len() == 3 {
+            break;
+        }
+    }
+    ConfirmationGuard { atoms: selected.into_boxed_slice() }
+}
+
+#[cfg(any(feature = "__scanner-internals", test))]
+#[derive(Clone, Default)]
 struct ConfirmationLengths {
     prefix_stable: bool,
     /// When true, no match consumes a newline and then any further byte.
     line_restart_safe: bool,
     safe_tail: Option<usize>,
     full_match: Option<usize>,
+    guard: ConfirmationGuard,
 }
 
 #[cfg(any(feature = "__scanner-internals", test))]
@@ -1843,12 +2519,14 @@ fn confirmation_maximum_lengths(regex: &Regex) -> ConfirmationLengths {
         // remain in regex.as_str() and are interpreted by this parser.
         let prefix_stable = hir.properties().look_set().is_empty();
         let line_restart_safe = !newline_shape(&hir).newline_has_suffix;
+        let guard = extract_confirmation_guard(&hir);
         if let Some(maximum_len) = hir.properties().maximum_len() {
             return Some(ConfirmationLengths {
                 prefix_stable,
                 line_restart_safe,
                 safe_tail: Some(maximum_len),
                 full_match: Some(maximum_len),
+                guard,
             });
         }
         // A delimiter-terminated character run cannot grow across its literal
@@ -1900,10 +2578,11 @@ fn confirmation_maximum_lengths(regex: &Regex) -> ConfirmationLengths {
                     line_restart_safe,
                     safe_tail: Some(maximum_len),
                     full_match: None,
+                    guard,
                 });
             }
         }
-        Some(ConfirmationLengths { prefix_stable, line_restart_safe, ..Default::default() })
+        Some(ConfirmationLengths { prefix_stable, line_restart_safe, guard, ..Default::default() })
     }
     compute(regex).unwrap_or_default()
 }
@@ -3236,5 +3915,79 @@ mod confirmation_bounds {
                 "{pattern}"
             );
         }
+    }
+
+    #[test]
+    fn confirmation_guard_extracts_safe_atoms_and_respects_unicode_case_folding() {
+        let exact = RuleSyntax::new("acme.guard.exact", "Exact", r"\b(mongodb(?:\+srv)?://\S+)")
+            .as_regex()
+            .unwrap();
+        let exact_guard = confirmation_maximum_lengths(&exact).guard;
+        assert!(!exact_guard.atoms.is_empty());
+        assert!(exact_guard.matches(b"uri = mongodb://user:pass@host"));
+        assert!(!exact_guard.matches(b"uri = postgres://user:pass@host"));
+
+        let ci =
+            RuleSyntax::new("acme.guard.ci", "CI", r"(?i)\b(?:beamer)\s*[:=]\s*([a-z0-9]{16})")
+                .as_regex()
+                .unwrap();
+        let ci_guard = confirmation_maximum_lengths(&ci).guard;
+        assert!(ci_guard.matches(b"BEAMER = abcdef0123456789"));
+        assert!(!ci_guard.matches(b"other = abcdef0123456789"));
+
+        let alt =
+            RuleSyntax::new("acme.guard.alt", "Alt", r"(?:foo_token|bar_token)[=:]([0-9]{8})")
+                .as_regex()
+                .unwrap();
+        let alt_guard = confirmation_maximum_lengths(&alt).guard;
+        assert!(alt_guard.matches(b"foo_token=12345678"));
+        assert!(alt_guard.matches(b"bar_token:12345678"));
+        assert!(!alt_guard.matches(b"baz_other 12345678"));
+
+        // Unicode case folding matches Kelvin sign (K) and long s (ſ) for ASCII 'k'/'s'.
+        let unicode_ci = RuleSyntax::new("acme.guard.unicode", "UnicodeCI", r"(?ui)(key|secret)")
+            .as_regex()
+            .unwrap();
+        let unicode_guard = confirmation_maximum_lengths(&unicode_ci).guard;
+        assert!(unicode_guard.matches("Key".as_bytes()));
+        assert!(unicode_guard.matches("ſecret".as_bytes()));
+    }
+
+    #[test]
+    fn required_windowed_dependencies_exclude_optional_and_path_only_rules() {
+        let mut primary = RuleSyntax::new("acme.primary", "Primary", r"\b(primary_[0-9]{8})\b");
+        primary.depends_on_rule = vec![
+            Some(crate::rule::DependsOnRule {
+                rule_id: "acme.req".to_string(),
+                variable: "REQ".to_string(),
+                within: Some("200c".to_string()),
+                optional: false,
+                verify_candidates: false,
+            }),
+            Some(crate::rule::DependsOnRule {
+                rule_id: "acme.opt".to_string(),
+                variable: "OPT".to_string(),
+                within: Some("200c".to_string()),
+                optional: true,
+                verify_candidates: false,
+            }),
+        ];
+        let req = RuleSyntax::new("acme.req", "Required", r"\b(req_[0-9]{8})\b");
+        let opt = RuleSyntax::new("acme.opt", "Optional", r"\b(opt_[0-9]{8})\b");
+        let db = RulesDatabase::from_rules(vec![
+            crate::rule::Rule::new(primary),
+            crate::rule::Rule::new(req),
+            crate::rule::Rule::new(opt),
+        ])
+        .unwrap();
+
+        let primary_idx = db.rules().iter().position(|r| r.id() == "acme.primary").unwrap();
+        let req_idx = db.rules().iter().position(|r| r.id() == "acme.req").unwrap();
+        let opt_idx = db.rules().iter().position(|r| r.id() == "acme.opt").unwrap();
+
+        assert!(db.has_required_windowed_dependencies(primary_idx));
+        assert!(!db.has_required_windowed_dependencies(req_idx));
+        assert!(db.has_unsatisfied_required_windowed_dependency(primary_idx, |i| i == opt_idx));
+        assert!(!db.has_unsatisfied_required_windowed_dependency(primary_idx, |i| i == req_idx));
     }
 }

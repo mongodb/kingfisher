@@ -9,7 +9,7 @@
 - id: kingfisher-docker
   name: kingfisher (docker)
   description: Run Kingfisher in Docker against staged changes at the repository root. Requires Docker but no local install.
-  entry: ghcr.io/mongodb/kingfisher:latest
+  entry: ghcr.io/mongodb/kingfisher:2.23.0@sha256:2e8dd1e9e27f533401824f73626ffb142f405c38cd3977e068dfd48272c4f61d
   language: docker
   args: ["scan", ".", "--staged", "--quiet", "--no-update-check"]
   pass_filenames: false
@@ -39,7 +39,7 @@
 - id: kingfisher-docker-files
   name: kingfisher (docker, selected files)
   description: Scan files selected by the hook runner using the published Kingfisher image.
-  entry: ghcr.io/mongodb/kingfisher:latest scan --pre-commit-files --quiet --no-update-check
+  entry: ghcr.io/mongodb/kingfisher:2.23.0@sha256:2e8dd1e9e27f533401824f73626ffb142f405c38cd3977e068dfd48272c4f61d scan --pre-commit-files --quiet --no-update-check
   language: docker_image
   args: ['']
   pass_filenames: true

@@ -10,7 +10,7 @@ secrets are detected without changing the Rust API.
 
 ```toml
 [dependencies]
-kingfisher-rules = "4.0.0"
+kingfisher-rules = "4.1.0"
 anyhow = "1"
 ```
 
@@ -109,13 +109,13 @@ load five medium-confidence, detection-only `kingfisher.connection-string.passwo
 by default. They restore connection-string and JDBC password coverage lost in 2.x. See the
 [exception rationale and coverage](data/kingfisher-rules.md).
 
-The complete bundled catalog contains 609 built-in rules (504 Betterleaks, 22 Veles, and 83
+The complete bundled catalog contains 603 built-in rules (504 Betterleaks, 16 Veles, and 83
 first-party `kingfisher.*` rules — including the 5 connection-string password rules and 78 AI and
 developer-infrastructure provider rules bundled by default). Betterleaks `generic-api-key` is bundled at
 static low confidence, with its rejection filters retained and confidence-only branch removed
 during import, and `brave-search-api-key` is also lowered to static low confidence. Default minimum
 medium confidence excludes low-confidence rules before native compilation,
-selecting 607 built-ins. Opt in with `get_builtin_rules(Some(Confidence::Low))`, CLI
+selecting 601 built-ins. Opt in with `get_builtin_rules(Some(Confidence::Low))`, CLI
 `--confidence low`, Python `Rules(confidence="low")`, or Node
 `Rules.load({ confidence: 'low' })`. `generic-credential-uri` stays medium; `generic-password`
 and `generic-username` remain excluded from the catalog. Generic rules are not all low confidence.

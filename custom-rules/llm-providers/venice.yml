@@ -42,10 +42,20 @@ rules:
             {"Authorization": "Bearer " + finding.secret});
           r.status == 200 && type(r.json?.data?.accessPermitted) == "bool" &&
             type(r.json?.data?.apiTier?.id) == "string" && type(r.json?.data?.rateLimits) == "array"
-            ? {"result": "valid"}
+            ? {"result": "valid", "analysis": {
+                "api_tier": r.json.data.apiTier.id,
+                "access_permitted": r.json.data.accessPermitted,
+                "key_type": (finding.secret startsWith "VENICE_ADMIN_KEY_" || finding.secret startsWith "VENICE-ADMIN-KEY-")
+                  ? "admin"
+                  : (finding.secret startsWith "VENICE_INFERENCE_KEY_" || finding.secret startsWith "VENICE-INFERENCE-KEY-")
+                    ? "inference" : "legacy"}}
             : r.status == 401 && (r.json?.error == "Authentication failed" ||
                 r.json?.code == "AUTHENTICATION_FAILED")
               ? {"result": "invalid"} : validate.unknown(r)
+        analyze: >-
+          let a = validation.analysis;
+          {"metadata": {"api_tier": a.api_tier, "access_permitted": a.access_permitted, "key_type": a.key_type},
+            "capabilities": analysis.capabilities({"read": true})}
 
   - name: Venice.ai Legacy API Key
     id: kingfisher.venice-api-key.legacy

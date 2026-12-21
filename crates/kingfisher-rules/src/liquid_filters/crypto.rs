@@ -14,59 +14,192 @@ use rustc_hash::FxHashMap;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
 use liquid_core::{
-    Error, Expression, Filter, FilterParameters, FilterReflection, ParseFilter, Result, Runtime,
-    Value, ValueView,
+    Error, Expression, Filter, FilterReflection, ParseFilter, Result, Runtime, Value, ValueView,
+    parser::ParameterReflection,
 };
 use sha2::{Digest, Sha384, Sha512};
 use zeroize::Zeroizing;
 
+use super::{eval_int_arg, eval_opt_str_arg, eval_str_arg, parse_positional_args};
 use crate::crypto;
+
+const PARAM_CURVE: ParameterReflection = ParameterReflection {
+    name: "curve",
+    description: "Curve: P-256, P-384, or X25519",
+    is_optional: false,
+};
+const PARAM_KEY: ParameterReflection =
+    ParameterReflection { name: "key", description: "Key material", is_optional: false };
+const PARAM_SIG: ParameterReflection =
+    ParameterReflection { name: "signature", description: "Base64 signature", is_optional: false };
+const PARAM_FORMAT: ParameterReflection = ParameterReflection {
+    name: "format",
+    description: "Signature format: p1363 (default) or der",
+    is_optional: true,
+};
+const PARAM_NONCE: ParameterReflection = ParameterReflection {
+    name: "nonce",
+    description: "Base64 nonce (12 bytes)",
+    is_optional: false,
+};
+const PARAM_AAD: ParameterReflection = ParameterReflection {
+    name: "aad",
+    description: "Base64 associated data (default empty)",
+    is_optional: true,
+};
+const PARAM_SALT: ParameterReflection =
+    ParameterReflection { name: "salt", description: "Base64 salt", is_optional: false };
+const PARAM_INFO: ParameterReflection =
+    ParameterReflection { name: "info", description: "Base64 info", is_optional: false };
+const PARAM_LENGTH: ParameterReflection = ParameterReflection {
+    name: "length",
+    description: "Output length in bytes",
+    is_optional: false,
+};
+const PARAM_ITERS: ParameterReflection = ParameterReflection {
+    name: "iterations",
+    description: "Iteration count (1..1000000)",
+    is_optional: false,
+};
+const PARAM_OTHER: ParameterReflection = ParameterReflection {
+    name: "other",
+    description: "Base64 value to compare",
+    is_optional: false,
+};
+
+const PARAMS_CURVE: &[ParameterReflection] = &[PARAM_CURVE];
+const PARAMS_ECDH: &[ParameterReflection] = &[PARAM_KEY, PARAM_CURVE];
+const PARAMS_ECDSA_SIGN: &[ParameterReflection] = &[PARAM_KEY, PARAM_CURVE, PARAM_FORMAT];
+const PARAMS_ECDSA_VERIFY: &[ParameterReflection] =
+    &[PARAM_KEY, PARAM_SIG, PARAM_CURVE, PARAM_FORMAT];
+const PARAMS_AES_GCM: &[ParameterReflection] = &[PARAM_KEY, PARAM_NONCE, PARAM_AAD];
+const PARAMS_HKDF: &[ParameterReflection] = &[PARAM_SALT, PARAM_INFO, PARAM_LENGTH];
+const PARAMS_PBKDF2: &[ParameterReflection] = &[PARAM_SALT, PARAM_ITERS, PARAM_LENGTH];
+const PARAMS_KEY: &[ParameterReflection] = &[PARAM_KEY];
+const PARAMS_ED25519_VERIFY: &[ParameterReflection] = &[PARAM_KEY, PARAM_SIG];
+const PARAMS_LENGTH: &[ParameterReflection] = &[PARAM_LENGTH];
+const PARAMS_OTHER: &[ParameterReflection] = &[PARAM_OTHER];
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CryptoFilterKind {
+    EcPublicKey,
+    Ecdh,
+    EcdsaSign,
+    EcdsaVerify,
+    AesGcmEncrypt,
+    AesGcmDecrypt,
+    HkdfSha256,
+    Pbkdf2Sha256,
+    Ed25519PublicKey,
+    Ed25519Sign,
+    Ed25519Verify,
+    RandomBytes,
+    ConstantTimeEq,
+    Sha384Hex,
+    Sha512Hex,
+    HmacSha512,
+}
+
+impl CryptoFilterKind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::EcPublicKey => "ec_public_key",
+            Self::Ecdh => "ecdh",
+            Self::EcdsaSign => "ecdsa_sign",
+            Self::EcdsaVerify => "ecdsa_verify",
+            Self::AesGcmEncrypt => "aes_gcm_encrypt",
+            Self::AesGcmDecrypt => "aes_gcm_decrypt",
+            Self::HkdfSha256 => "hkdf_sha256",
+            Self::Pbkdf2Sha256 => "pbkdf2_sha256",
+            Self::Ed25519PublicKey => "ed25519_public_key",
+            Self::Ed25519Sign => "ed25519_sign",
+            Self::Ed25519Verify => "ed25519_verify",
+            Self::RandomBytes => "random_bytes",
+            Self::ConstantTimeEq => "constant_time_eq",
+            Self::Sha384Hex => "sha384",
+            Self::Sha512Hex => "sha512",
+            Self::HmacSha512 => "hmac_sha512",
+        }
+    }
+
+    const fn arity(self) -> (usize, usize) {
+        match self {
+            Self::Ed25519PublicKey | Self::Sha384Hex | Self::Sha512Hex => (0, 0),
+            Self::EcPublicKey
+            | Self::Ed25519Sign
+            | Self::RandomBytes
+            | Self::ConstantTimeEq
+            | Self::HmacSha512 => (1, 1),
+            Self::Ecdh | Self::Ed25519Verify => (2, 2),
+            Self::EcdsaSign | Self::AesGcmEncrypt | Self::AesGcmDecrypt => (2, 3),
+            Self::HkdfSha256 | Self::Pbkdf2Sha256 => (3, 3),
+            Self::EcdsaVerify => (3, 4),
+        }
+    }
+
+    const fn params(self) -> &'static [ParameterReflection] {
+        match self {
+            Self::Ed25519PublicKey | Self::Sha384Hex | Self::Sha512Hex => &[],
+            Self::EcPublicKey => PARAMS_CURVE,
+            Self::Ecdh => PARAMS_ECDH,
+            Self::EcdsaSign => PARAMS_ECDSA_SIGN,
+            Self::EcdsaVerify => PARAMS_ECDSA_VERIFY,
+            Self::AesGcmEncrypt | Self::AesGcmDecrypt => PARAMS_AES_GCM,
+            Self::HkdfSha256 => PARAMS_HKDF,
+            Self::Pbkdf2Sha256 => PARAMS_PBKDF2,
+            Self::Ed25519Sign | Self::HmacSha512 => PARAMS_KEY,
+            Self::Ed25519Verify => PARAMS_ED25519_VERIFY,
+            Self::RandomBytes => PARAMS_LENGTH,
+            Self::ConstantTimeEq => PARAMS_OTHER,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct CryptoFilterParser(pub(super) CryptoFilterKind);
+
+impl FilterReflection for CryptoFilterParser {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn description(&self) -> &str {
+        self.0.name()
+    }
+
+    fn positional_parameters(&self) -> &'static [ParameterReflection] {
+        self.0.params()
+    }
+
+    fn keyword_parameters(&self) -> &'static [ParameterReflection] {
+        &[]
+    }
+}
+
+impl ParseFilter for CryptoFilterParser {
+    fn parse(&self, args: liquid_core::parser::FilterArguments<'_>) -> Result<Box<dyn Filter>> {
+        let (min, max) = self.0.arity();
+        let parsed = parse_positional_args(args, self.0.name(), min, max)?;
+        Ok(Box::new(CryptoFilter { kind: self.0, args: parsed }))
+    }
+
+    fn reflection(&self) -> &dyn FilterReflection {
+        self
+    }
+}
+
+#[derive(Debug)]
+struct CryptoFilter {
+    kind: CryptoFilterKind,
+    args: Vec<Expression>,
+}
 
 // Deliberately omit argument expressions from Display: Liquid adds this to error traces,
 // and a literal expression may contain a private key or other sensitive input.
-macro_rules! crypto_filter {
-    ($name:ident, $parsed:ident, $args:ident, $display:literal) => {
-        #[derive(Clone, FilterReflection, Default)]
-        #[filter(name = $display, description = $display, parameters($args), parsed($parsed))]
-        pub(super) struct $name;
-
-        #[derive(Debug)]
-        struct $parsed {
-            args: $args,
-        }
-
-        // Implement this directly: liquid-derive's ParseFilter spans its generated `args`
-        // identifier differently when parameters are supplied through a declarative macro.
-        impl ParseFilter for $name {
-            fn parse(
-                &self,
-                args: liquid_core::parser::FilterArguments<'_>,
-            ) -> Result<Box<dyn Filter>> {
-                Ok(Box::new($parsed { args: $args::from_args(args)? }))
-            }
-
-            fn reflection(&self) -> &dyn FilterReflection {
-                self
-            }
-        }
-
-        impl std::fmt::Display for $parsed {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str($display)
-            }
-        }
-    };
-    ($name:ident, $display:literal) => {
-        #[derive(Debug, Clone, ParseFilter, FilterReflection, Default)]
-        #[filter(name = $display, description = $display, parsed($name))]
-        pub(super) struct $name;
-
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str($display)
-            }
-        }
-    };
+impl std::fmt::Display for CryptoFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind.name())
+    }
 }
 
 fn error(filter: &str, reason: &str) -> Error {
@@ -161,350 +294,221 @@ fn bool_result(result: anyhow::Result<bool>, filter: &str) -> Result<Value> {
     result.map(Value::scalar).map_err(|_| error(filter, "cryptographic operation failed"))
 }
 
-#[derive(Debug, FilterParameters)]
-struct CurveArgs {
-    #[parameter(description = "Curve: P-256, P-384, or X25519", arg_type = "str")]
-    curve: Expression,
-}
-
-crypto_filter!(EcPublicKey, EcPublicKeyFilter, CurveArgs, "ec_public_key");
-
-impl Filter for EcPublicKeyFilter {
+impl Filter for CryptoFilter {
     fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "ec_public_key";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let private = key(&input.to_kstr(), filter)?;
-        charge(runtime, filter, private.len(), crypto::ec_extra_work(&args.curve))?;
-        binary_result(crypto::ec_public_key(&args.curve, &private), filter)
+        let filter = self.kind.name();
+        let arg_str = |idx: usize| -> Result<String> {
+            eval_str_arg(&self.args[idx], runtime).map_err(|_| argument_error(filter))
+        };
+        let arg_opt_str = |idx: usize| -> Result<Option<String>> {
+            eval_opt_str_arg(self.args.get(idx), runtime).map_err(|_| argument_error(filter))
+        };
+        let arg_int = |idx: usize| -> Result<i64> {
+            eval_int_arg(&self.args[idx], runtime, filter).map_err(|_| argument_error(filter))
+        };
+
+        match self.kind {
+            CryptoFilterKind::EcPublicKey => {
+                let curve = arg_str(0)?;
+                let private = key(&input.to_kstr(), filter)?;
+                charge(runtime, filter, private.len(), crypto::ec_extra_work(&curve))?;
+                binary_result(crypto::ec_public_key(&curve, &private), filter)
+            }
+            CryptoFilterKind::Ecdh => {
+                let private_str = arg_str(0)?;
+                let curve = arg_str(1)?;
+                let public = key(&input.to_kstr(), filter)?;
+                let private = key(&private_str, filter)?;
+                charge(
+                    runtime,
+                    filter,
+                    public.len() + private.len(),
+                    crypto::ec_extra_work(&curve),
+                )?;
+                binary_result(crypto::ecdh(&curve, &private, &public), filter)
+            }
+            CryptoFilterKind::EcdsaSign => {
+                let private_str = arg_str(0)?;
+                let curve = arg_str(1)?;
+                let format = arg_opt_str(2)?;
+                let message = decode(&input.to_kstr(), filter)?;
+                let private = key(&private_str, filter)?;
+                charge(
+                    runtime,
+                    filter,
+                    message.len() + private.len(),
+                    crypto::ec_extra_work(&curve),
+                )?;
+                binary_result(
+                    crypto::ecdsa_sign(
+                        &curve,
+                        &private,
+                        &message,
+                        format.as_deref().unwrap_or("p1363"),
+                    ),
+                    filter,
+                )
+            }
+            CryptoFilterKind::EcdsaVerify => {
+                let public_str = arg_str(0)?;
+                let signature_str = arg_str(1)?;
+                let curve = arg_str(2)?;
+                let format = arg_opt_str(3)?;
+                let message = decode(&input.to_kstr(), filter)?;
+                let public = key(&public_str, filter)?;
+                let signature = decode(&signature_str, filter)?;
+                charge(
+                    runtime,
+                    filter,
+                    message.len() + public.len() + signature.len(),
+                    crypto::ec_extra_work(&curve),
+                )?;
+                bool_result(
+                    crypto::ecdsa_verify(
+                        &curve,
+                        &public,
+                        &message,
+                        &signature,
+                        format.as_deref().unwrap_or("p1363"),
+                    ),
+                    filter,
+                )
+            }
+            CryptoFilterKind::AesGcmEncrypt | CryptoFilterKind::AesGcmDecrypt => {
+                let key_str = arg_str(0)?;
+                let nonce_str = arg_str(1)?;
+                let aad_str = arg_opt_str(2)?;
+                let payload = decode(&input.to_kstr(), filter)?;
+                let key_bytes = decode(&key_str, filter)?;
+                let nonce = decode(&nonce_str, filter)?;
+                let aad = decode(aad_str.as_deref().unwrap_or(""), filter)?;
+                charge(runtime, filter, payload.len() + aad.len(), 0)?;
+                let res = if matches!(self.kind, CryptoFilterKind::AesGcmEncrypt) {
+                    crypto::aes_gcm_encrypt(&key_bytes, &nonce, &payload, &aad)
+                } else {
+                    crypto::aes_gcm_decrypt(&key_bytes, &nonce, &payload, &aad)
+                };
+                binary_result(res, filter)
+            }
+            CryptoFilterKind::HkdfSha256 => {
+                let salt_str = arg_str(0)?;
+                let info_str = arg_str(1)?;
+                let out_len = arg_int(2)?;
+                let ikm = decode(&input.to_kstr(), filter)?;
+                let salt = decode(&salt_str, filter)?;
+                let info = decode(&info_str, filter)?;
+                let output = length(out_len, filter)?;
+                charge(
+                    runtime,
+                    filter,
+                    ikm.len()
+                        .saturating_add(salt.len())
+                        .saturating_add(info.len())
+                        .saturating_add(output),
+                    crypto::hkdf_extra_work(info.len() as u64, output as u64),
+                )?;
+                binary_result(crypto::hkdf_sha256(&ikm, &salt, &info, output), filter)
+            }
+            CryptoFilterKind::Pbkdf2Sha256 => {
+                let salt_str = arg_str(0)?;
+                let iters = arg_int(1)?;
+                let out_len = arg_int(2)?;
+                let password = decode(&input.to_kstr(), filter)?;
+                let salt = decode(&salt_str, filter)?;
+                let iterations = u32::try_from(iters).map_err(|_| argument_error(filter))?;
+                let output = length(out_len, filter)?;
+                let work = crypto::pbkdf2_extra_work(
+                    salt.len() as u64,
+                    u64::from(iterations),
+                    output as u64,
+                );
+                charge(
+                    runtime,
+                    filter,
+                    password.len().saturating_add(salt.len()).saturating_add(output),
+                    work,
+                )?;
+                binary_result(crypto::pbkdf2_sha256(&password, &salt, iterations, output), filter)
+            }
+            CryptoFilterKind::Ed25519PublicKey => {
+                let seed = decode(&input.to_kstr(), filter)?;
+                charge(runtime, filter, seed.len(), crypto::ED25519_EXTRA_WORK)?;
+                binary_result(crypto::ed25519_public_key(&seed), filter)
+            }
+            CryptoFilterKind::Ed25519Sign => {
+                let seed_str = arg_str(0)?;
+                let message = decode(&input.to_kstr(), filter)?;
+                let seed = decode(&seed_str, filter)?;
+                charge(runtime, filter, message.len() + seed.len(), crypto::ED25519_EXTRA_WORK)?;
+                binary_result(crypto::ed25519_sign(&seed, &message), filter)
+            }
+            CryptoFilterKind::Ed25519Verify => {
+                let public_str = arg_str(0)?;
+                let signature_str = arg_str(1)?;
+                let message = decode(&input.to_kstr(), filter)?;
+                let public = decode(&public_str, filter)?;
+                let signature = decode(&signature_str, filter)?;
+                charge(
+                    runtime,
+                    filter,
+                    message.len() + public.len() + signature.len(),
+                    crypto::ED25519_EXTRA_WORK,
+                )?;
+                bool_result(crypto::ed25519_verify(&public, &message, &signature), filter)
+            }
+            CryptoFilterKind::RandomBytes => {
+                let output = length(arg_int(0)?, filter)?;
+                charge(runtime, filter, output, 0)?;
+                binary_result(crypto::random_bytes(output), filter)
+            }
+            CryptoFilterKind::ConstantTimeEq => {
+                let other_str = arg_str(0)?;
+                let left = decode(&input.to_kstr(), filter)?;
+                let right = decode(&other_str, filter)?;
+                charge(runtime, filter, left.len() + right.len(), 0)?;
+                Ok(Value::scalar(crypto::constant_time_eq(&left, &right)))
+            }
+            CryptoFilterKind::Sha384Hex => {
+                let input = input.to_kstr();
+                charge(runtime, filter, input.len(), 0)?;
+                Ok(Value::scalar(hex::encode(Sha384::digest(input.as_bytes()))))
+            }
+            CryptoFilterKind::Sha512Hex => {
+                let input = input.to_kstr();
+                charge(runtime, filter, input.len(), 0)?;
+                Ok(Value::scalar(hex::encode(Sha512::digest(input.as_bytes()))))
+            }
+            CryptoFilterKind::HmacSha512 => {
+                let key_str = arg_str(0)?;
+                let input = input.to_kstr();
+                charge(runtime, filter, key_str.len() + input.len(), 0)?;
+                let mut mac = Hmac::<Sha512>::new_from_slice(key_str.as_bytes())
+                    .map_err(|_| argument_error(filter))?;
+                mac.update(input.as_bytes());
+                Ok(Value::scalar(STANDARD.encode(mac.finalize().into_bytes())))
+            }
+        }
     }
 }
 
-#[derive(Debug, FilterParameters)]
-struct EcdhArgs {
-    #[parameter(description = "Base64 private key", arg_type = "str")]
-    private_key: Expression,
-    #[parameter(description = "Curve: P-256, P-384, or X25519", arg_type = "str")]
-    curve: Expression,
-}
+pub(super) const CHECKSUM_CRYPTO_FILTERS: &[CryptoFilterKind] =
+    &[CryptoFilterKind::Sha384Hex, CryptoFilterKind::Sha512Hex, CryptoFilterKind::HmacSha512];
 
-crypto_filter!(Ecdh, EcdhFilter, EcdhArgs, "ecdh");
-
-impl Filter for EcdhFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "ecdh";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let public = key(&input.to_kstr(), filter)?;
-        let private = key(&args.private_key, filter)?;
-        charge(runtime, filter, public.len() + private.len(), crypto::ec_extra_work(&args.curve))?;
-        binary_result(crypto::ecdh(&args.curve, &private, &public), filter)
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct EcdsaSignArgs {
-    #[parameter(description = "Base64 private key", arg_type = "str")]
-    private_key: Expression,
-    #[parameter(description = "Curve: P-256 or P-384", arg_type = "str")]
-    curve: Expression,
-    #[parameter(description = "Signature format: p1363 (default) or der", arg_type = "str")]
-    format: Option<Expression>,
-}
-
-crypto_filter!(EcdsaSign, EcdsaSignFilter, EcdsaSignArgs, "ecdsa_sign");
-
-impl Filter for EcdsaSignFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "ecdsa_sign";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let message = decode(&input.to_kstr(), filter)?;
-        let private = key(&args.private_key, filter)?;
-        charge(runtime, filter, message.len() + private.len(), crypto::ec_extra_work(&args.curve))?;
-        binary_result(
-            crypto::ecdsa_sign(
-                &args.curve,
-                &private,
-                &message,
-                args.format.as_deref().unwrap_or("p1363"),
-            ),
-            filter,
-        )
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct EcdsaVerifyArgs {
-    #[parameter(description = "Base64 public key", arg_type = "str")]
-    public_key: Expression,
-    #[parameter(description = "Base64 signature", arg_type = "str")]
-    signature: Expression,
-    #[parameter(description = "Curve: P-256 or P-384", arg_type = "str")]
-    curve: Expression,
-    #[parameter(description = "Signature format: p1363 (default) or der", arg_type = "str")]
-    format: Option<Expression>,
-}
-
-crypto_filter!(EcdsaVerify, EcdsaVerifyFilter, EcdsaVerifyArgs, "ecdsa_verify");
-
-impl Filter for EcdsaVerifyFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "ecdsa_verify";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let message = decode(&input.to_kstr(), filter)?;
-        let public = key(&args.public_key, filter)?;
-        let signature = decode(&args.signature, filter)?;
-        charge(
-            runtime,
-            filter,
-            message.len() + public.len() + signature.len(),
-            crypto::ec_extra_work(&args.curve),
-        )?;
-        bool_result(
-            crypto::ecdsa_verify(
-                &args.curve,
-                &public,
-                &message,
-                &signature,
-                args.format.as_deref().unwrap_or("p1363"),
-            ),
-            filter,
-        )
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct AesGcmArgs {
-    #[parameter(description = "Base64 AES key (16 or 32 bytes)", arg_type = "str")]
-    key: Expression,
-    #[parameter(description = "Base64 nonce (12 bytes)", arg_type = "str")]
-    nonce: Expression,
-    #[parameter(description = "Base64 associated data (default empty)", arg_type = "str")]
-    aad: Option<Expression>,
-}
-
-crypto_filter!(AesGcmEncrypt, AesGcmEncryptFilter, AesGcmArgs, "aes_gcm_encrypt");
-crypto_filter!(AesGcmDecrypt, AesGcmDecryptFilter, AesGcmArgs, "aes_gcm_decrypt");
-
-impl Filter for AesGcmEncryptFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "aes_gcm_encrypt";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let plaintext = decode(&input.to_kstr(), filter)?;
-        let key = decode(&args.key, filter)?;
-        let nonce = decode(&args.nonce, filter)?;
-        let aad = decode(args.aad.as_deref().unwrap_or(""), filter)?;
-        charge(runtime, filter, plaintext.len() + aad.len(), 0)?;
-        binary_result(crypto::aes_gcm_encrypt(&key, &nonce, &plaintext, &aad), filter)
-    }
-}
-
-impl Filter for AesGcmDecryptFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "aes_gcm_decrypt";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let ciphertext = decode(&input.to_kstr(), filter)?;
-        let key = decode(&args.key, filter)?;
-        let nonce = decode(&args.nonce, filter)?;
-        let aad = decode(args.aad.as_deref().unwrap_or(""), filter)?;
-        charge(runtime, filter, ciphertext.len() + aad.len(), 0)?;
-        binary_result(crypto::aes_gcm_decrypt(&key, &nonce, &ciphertext, &aad), filter)
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct HkdfArgs {
-    #[parameter(description = "Base64 salt", arg_type = "str")]
-    salt: Expression,
-    #[parameter(description = "Base64 info", arg_type = "str")]
-    info: Expression,
-    #[parameter(description = "Output length in bytes (1..8160)", arg_type = "integer")]
-    length: Expression,
-}
-
-crypto_filter!(HkdfSha256, HkdfSha256Filter, HkdfArgs, "hkdf_sha256");
-
-impl Filter for HkdfSha256Filter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "hkdf_sha256";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let ikm = decode(&input.to_kstr(), filter)?;
-        let salt = decode(&args.salt, filter)?;
-        let info = decode(&args.info, filter)?;
-        let output = length(args.length, filter)?;
-        charge(
-            runtime,
-            filter,
-            ikm.len().saturating_add(salt.len()).saturating_add(info.len()).saturating_add(output),
-            crypto::hkdf_extra_work(info.len() as u64, output as u64),
-        )?;
-        binary_result(crypto::hkdf_sha256(&ikm, &salt, &info, output), filter)
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct Pbkdf2Args {
-    #[parameter(description = "Base64 salt", arg_type = "str")]
-    salt: Expression,
-    #[parameter(description = "Iteration count (1..1000000)", arg_type = "integer")]
-    iterations: Expression,
-    #[parameter(description = "Output length in bytes (1..65536)", arg_type = "integer")]
-    length: Expression,
-}
-
-crypto_filter!(Pbkdf2Sha256, Pbkdf2Sha256Filter, Pbkdf2Args, "pbkdf2_sha256");
-
-impl Filter for Pbkdf2Sha256Filter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "pbkdf2_sha256";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let password = decode(&input.to_kstr(), filter)?;
-        let salt = decode(&args.salt, filter)?;
-        let iterations = u32::try_from(args.iterations).map_err(|_| argument_error(filter))?;
-        let output = length(args.length, filter)?;
-        let work =
-            crypto::pbkdf2_extra_work(salt.len() as u64, u64::from(iterations), output as u64);
-        charge(
-            runtime,
-            filter,
-            password.len().saturating_add(salt.len()).saturating_add(output),
-            work,
-        )?;
-        binary_result(crypto::pbkdf2_sha256(&password, &salt, iterations, output), filter)
-    }
-}
-
-crypto_filter!(Ed25519PublicKey, "ed25519_public_key");
-
-impl Filter for Ed25519PublicKey {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "ed25519_public_key";
-        let seed = decode(&input.to_kstr(), filter)?;
-        charge(runtime, filter, seed.len(), crypto::ED25519_EXTRA_WORK)?;
-        binary_result(crypto::ed25519_public_key(&seed), filter)
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct Ed25519SignArgs {
-    #[parameter(description = "Base64 Ed25519 seed (32 bytes)", arg_type = "str")]
-    seed: Expression,
-}
-
-crypto_filter!(Ed25519Sign, Ed25519SignFilter, Ed25519SignArgs, "ed25519_sign");
-
-impl Filter for Ed25519SignFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "ed25519_sign";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let message = decode(&input.to_kstr(), filter)?;
-        let seed = decode(&args.seed, filter)?;
-        charge(runtime, filter, message.len() + seed.len(), crypto::ED25519_EXTRA_WORK)?;
-        binary_result(crypto::ed25519_sign(&seed, &message), filter)
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct Ed25519VerifyArgs {
-    #[parameter(description = "Base64 Ed25519 public key (32 bytes)", arg_type = "str")]
-    public_key: Expression,
-    #[parameter(description = "Base64 Ed25519 signature (64 bytes)", arg_type = "str")]
-    signature: Expression,
-}
-
-crypto_filter!(Ed25519Verify, Ed25519VerifyFilter, Ed25519VerifyArgs, "ed25519_verify");
-
-impl Filter for Ed25519VerifyFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "ed25519_verify";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let message = decode(&input.to_kstr(), filter)?;
-        let public = decode(&args.public_key, filter)?;
-        let signature = decode(&args.signature, filter)?;
-        charge(
-            runtime,
-            filter,
-            message.len() + public.len() + signature.len(),
-            crypto::ED25519_EXTRA_WORK,
-        )?;
-        bool_result(crypto::ed25519_verify(&public, &message, &signature), filter)
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct RandomBytesArgs {
-    #[parameter(description = "Output length in bytes (1..65536)", arg_type = "integer")]
-    length: Expression,
-}
-
-crypto_filter!(RandomBytes, RandomBytesFilter, RandomBytesArgs, "random_bytes");
-
-impl Filter for RandomBytesFilter {
-    fn evaluate(&self, _input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "random_bytes";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let output = length(args.length, filter)?;
-        charge(runtime, filter, output, 0)?;
-        binary_result(crypto::random_bytes(output), filter)
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct ConstantTimeEqArgs {
-    #[parameter(description = "Base64 value to compare", arg_type = "str")]
-    other: Expression,
-}
-
-crypto_filter!(ConstantTimeEq, ConstantTimeEqFilter, ConstantTimeEqArgs, "constant_time_eq");
-
-impl Filter for ConstantTimeEqFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "constant_time_eq";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let left = decode(&input.to_kstr(), filter)?;
-        let right = decode(&args.other, filter)?;
-        charge(runtime, filter, left.len() + right.len(), 0)?;
-        Ok(Value::scalar(crypto::constant_time_eq(&left, &right)))
-    }
-}
-
-crypto_filter!(Sha384Hex, "sha384");
-crypto_filter!(Sha512Hex, "sha512");
-
-impl Filter for Sha384Hex {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let input = input.to_kstr();
-        charge(runtime, "sha384", input.len(), 0)?;
-        Ok(Value::scalar(hex::encode(Sha384::digest(input.as_bytes()))))
-    }
-}
-
-impl Filter for Sha512Hex {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let input = input.to_kstr();
-        charge(runtime, "sha512", input.len(), 0)?;
-        Ok(Value::scalar(hex::encode(Sha512::digest(input.as_bytes()))))
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct HmacSha512Args {
-    #[parameter(description = "HMAC text key", arg_type = "str")]
-    key: Expression,
-}
-
-crypto_filter!(HmacSha512, HmacSha512Filter, HmacSha512Args, "hmac_sha512");
-
-impl Filter for HmacSha512Filter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let filter = "hmac_sha512";
-        let args = self.args.evaluate(runtime).map_err(|_| argument_error(filter))?;
-        let input = input.to_kstr();
-        charge(runtime, filter, args.key.len() + input.len(), 0)?;
-        let mut mac = Hmac::<Sha512>::new_from_slice(args.key.as_bytes())
-            .map_err(|_| argument_error(filter))?;
-        mac.update(input.as_bytes());
-        Ok(Value::scalar(STANDARD.encode(mac.finalize().into_bytes())))
-    }
-}
+const STRICT_CRYPTO_FILTERS: &[CryptoFilterKind] = &[
+    CryptoFilterKind::Ecdh,
+    CryptoFilterKind::EcPublicKey,
+    CryptoFilterKind::EcdsaSign,
+    CryptoFilterKind::EcdsaVerify,
+    CryptoFilterKind::AesGcmEncrypt,
+    CryptoFilterKind::AesGcmDecrypt,
+    CryptoFilterKind::HkdfSha256,
+    CryptoFilterKind::Pbkdf2Sha256,
+    CryptoFilterKind::Ed25519PublicKey,
+    CryptoFilterKind::Ed25519Sign,
+    CryptoFilterKind::Ed25519Verify,
+    CryptoFilterKind::RandomBytes,
+    CryptoFilterKind::ConstantTimeEq,
+];
 
 /// Names of the filters that use the cumulative budget and require strict rendering.
 const FILTER_NAMES: &[&str] = &[
@@ -686,21 +690,11 @@ fn filter_application_in(element: &str) -> bool {
     false
 }
 
-pub(super) fn register_all(builder: liquid::ParserBuilder) -> liquid::ParserBuilder {
+pub(super) fn register_all(mut builder: liquid::ParserBuilder) -> liquid::ParserBuilder {
+    for &kind in STRICT_CRYPTO_FILTERS {
+        builder = builder.filter(CryptoFilterParser(kind));
+    }
     builder
-        .filter(Ecdh)
-        .filter(EcPublicKey)
-        .filter(EcdsaSign)
-        .filter(EcdsaVerify)
-        .filter(AesGcmEncrypt)
-        .filter(AesGcmDecrypt)
-        .filter(HkdfSha256)
-        .filter(Pbkdf2Sha256)
-        .filter(Ed25519PublicKey)
-        .filter(Ed25519Sign)
-        .filter(Ed25519Verify)
-        .filter(RandomBytes)
-        .filter(ConstantTimeEq)
 }
 
 #[cfg(test)]
@@ -938,60 +932,55 @@ mod tests {
         let nonce = STANDARD.encode([2; 12]);
         let text = |value: &str| Expression::with_literal(value.to_owned());
         let cases: Vec<Box<dyn Filter>> = vec![
-            Box::new(EcPublicKeyFilter { args: CurveArgs { curve: text("P-256") } }),
-            Box::new(EcdhFilter {
-                args: EcdhArgs { private_key: text(key.as_str()), curve: text("X25519") },
+            Box::new(CryptoFilter {
+                kind: CryptoFilterKind::EcPublicKey,
+                args: vec![text("P-256")],
             }),
-            Box::new(EcdsaSignFilter {
-                args: EcdsaSignArgs {
-                    private_key: text(encoded.as_str()),
-                    curve: text("P-256"),
-                    format: None,
-                },
+            Box::new(CryptoFilter {
+                kind: CryptoFilterKind::Ecdh,
+                args: vec![text(key.as_str()), text("X25519")],
             }),
-            Box::new(EcdsaVerifyFilter {
-                args: EcdsaVerifyArgs {
-                    public_key: text(encoded.as_str()),
-                    signature: text(""),
-                    curve: text("P-256"),
-                    format: None,
-                },
+            Box::new(CryptoFilter {
+                kind: CryptoFilterKind::EcdsaSign,
+                args: vec![text(encoded.as_str()), text("P-256")],
             }),
-            Box::new(AesGcmEncryptFilter {
-                args: AesGcmArgs {
-                    key: text(encoded.as_str()),
-                    nonce: text(nonce.as_str()),
-                    aad: None,
-                },
+            Box::new(CryptoFilter {
+                kind: CryptoFilterKind::EcdsaVerify,
+                args: vec![text(encoded.as_str()), text(""), text("P-256")],
             }),
-            Box::new(AesGcmDecryptFilter {
-                args: AesGcmArgs {
-                    key: text(key.as_str()),
-                    nonce: text(nonce.as_str()),
-                    aad: None,
-                },
+            Box::new(CryptoFilter {
+                kind: CryptoFilterKind::AesGcmEncrypt,
+                args: vec![text(encoded.as_str()), text(nonce.as_str())],
             }),
-            Box::new(HkdfSha256Filter {
-                args: HkdfArgs {
-                    salt: text(""),
-                    info: text(""),
-                    length: Expression::with_literal(0),
-                },
+            Box::new(CryptoFilter {
+                kind: CryptoFilterKind::AesGcmDecrypt,
+                args: vec![text(key.as_str()), text(nonce.as_str())],
             }),
-            Box::new(Pbkdf2Sha256Filter {
-                args: Pbkdf2Args {
-                    salt: text(""),
-                    iterations: Expression::with_literal(0),
-                    length: Expression::with_literal(32),
-                },
+            Box::new(CryptoFilter {
+                kind: CryptoFilterKind::HkdfSha256,
+                args: vec![text(""), text(""), Expression::with_literal(0)],
             }),
-            Box::new(Ed25519PublicKey),
-            Box::new(Ed25519SignFilter { args: Ed25519SignArgs { seed: text(encoded.as_str()) } }),
-            Box::new(Ed25519VerifyFilter {
-                args: Ed25519VerifyArgs { public_key: text(encoded.as_str()), signature: text("") },
+            Box::new(CryptoFilter {
+                kind: CryptoFilterKind::Pbkdf2Sha256,
+                args: vec![text(""), Expression::with_literal(0), Expression::with_literal(32)],
             }),
-            Box::new(RandomBytesFilter { args: RandomBytesArgs { length: text(marker) } }),
-            Box::new(ConstantTimeEqFilter { args: ConstantTimeEqArgs { other: text(marker) } }),
+            Box::new(CryptoFilter { kind: CryptoFilterKind::Ed25519PublicKey, args: Vec::new() }),
+            Box::new(CryptoFilter {
+                kind: CryptoFilterKind::Ed25519Sign,
+                args: vec![text(encoded.as_str())],
+            }),
+            Box::new(CryptoFilter {
+                kind: CryptoFilterKind::Ed25519Verify,
+                args: vec![text(encoded.as_str()), text("")],
+            }),
+            Box::new(CryptoFilter {
+                kind: CryptoFilterKind::RandomBytes,
+                args: vec![text(marker)],
+            }),
+            Box::new(CryptoFilter {
+                kind: CryptoFilterKind::ConstantTimeEq,
+                args: vec![text(marker)],
+            }),
         ];
         let runtime = liquid_core::runtime::RuntimeBuilder::new().build();
         for filter in cases {

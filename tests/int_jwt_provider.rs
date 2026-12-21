@@ -201,10 +201,10 @@ async fn legacy_and_strong_rsa_have_identical_claims_policy() {
     for offset in [-1, 0, 1] {
         let mut stable = false;
         for _ in 0..10 {
-            let now = chrono::Utc::now().timestamp();
+            let now = jiff::Timestamp::now().as_second();
             let claims = json!({ "exp": now + offset });
             let outcomes = claims_outcomes(&claims).await;
-            if chrono::Utc::now().timestamp() == now {
+            if jiff::Timestamp::now().as_second() == now {
                 assert_eq!(outcomes.0, outcomes.1, "expiration boundary {offset}");
                 stable = true;
                 break;

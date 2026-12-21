@@ -175,6 +175,7 @@ pub struct FiltersConfig {
     pub exclude: Vec<String>,
 
     // v2 additions.
+    pub exclude_vendor: Option<bool>,
     pub max_file_size_mb: Option<f64>,
     pub no_binary: Option<bool>,
     pub no_extract_archives: Option<bool>,
@@ -414,7 +415,7 @@ impl From<ReportOutputFormat> for ConfigReportFormat {
 /// surface at the `--config` site rather than mid-scan.
 pub fn parse_str(yaml: &str) -> Result<KingfisherConfig> {
     let cfg: KingfisherConfig =
-        yaml_serde::from_str(yaml).context("failed to parse kingfisher.yaml")?;
+        crate::cli_yaml::parse(yaml.as_bytes()).context("failed to parse kingfisher.yaml")?;
     validate(&cfg)?;
     Ok(cfg)
 }
@@ -513,6 +514,57 @@ alerts:
         assert_eq!(cfg.alerts.webhooks[0].url, "https://example.com/hook");
         assert_eq!(cfg.alerts.webhooks[0].format, Some(AlertFormat::Slack));
         assert_eq!(cfg.alerts.webhooks[0].on, Some(AlertOn::Findings));
+    }
+
+    #[test]
+    fn unquoted_yaml_strings_preserve_config_values_and_types() {
+        let yaml = r#"
+filters:
+  skip_aws_accounts: [111122223333]
+  skip_words: [true, 0xABC]
+  exclude_vendor: false
+rules:
+  enabled: [123]
+"#;
+        let cfg = parse_str(yaml).unwrap();
+        assert_eq!(cfg.filters.skip_aws_accounts, ["111122223333"]);
+        assert_eq!(cfg.filters.skip_words, ["true", "0xABC"]);
+        assert_eq!(cfg.filters.exclude_vendor, Some(false));
+        assert_eq!(cfg.rules.enabled, ["123"]);
+        assert!(parse_str(&format!("{yaml}scan: {{jobs: false}}")).is_err());
+        assert!(parse_str(&format!("{yaml}filters: {{}}")).is_err());
+    }
+
+    #[test]
+    fn empty_or_commented_yaml_sections_and_null_output_path_parse_cleanly() {
+        let yaml = r#"
+scan:
+  # jobs: 4
+rules:
+  paths:
+  enabled:
+validation:
+  rps_per_rule:
+filters:
+output:
+  path: null
+baseline:
+alerts:
+  defaults:
+  webhooks:
+global:
+git:
+"#;
+        let cfg = parse_str(yaml).unwrap();
+        assert!(cfg.rules.paths.is_empty());
+        assert!(cfg.rules.enabled.is_empty());
+        assert!(cfg.validation.rps_per_rule.is_empty());
+        assert!(cfg.output.path.is_none());
+        assert!(cfg.alerts.webhooks.is_empty());
+
+        // Comment-only / empty configs remain valid defaults.
+        let empty = parse_str("# empty config\n").unwrap();
+        assert!(empty.rules.enabled.is_empty());
     }
 
     #[test]

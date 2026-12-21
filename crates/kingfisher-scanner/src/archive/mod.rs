@@ -7,6 +7,9 @@ pub mod scan_tar;
 #[doc(hidden)]
 pub mod scan_zip;
 
+#[doc(hidden)]
+pub use asar::{MAX_HEADER_BYTES as ASAR_MAX_HEADER_BYTES, looks_like_asar};
+
 use std::{
     fs::File,
     io::{self, Seek, SeekFrom, Write},

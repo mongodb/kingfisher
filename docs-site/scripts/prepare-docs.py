@@ -154,7 +154,7 @@ DOC_MAP = {
     "JAVASCRIPT.md": (
         "reference/javascript-bindings.md",
         "JavaScript and TypeScript SDK",
-        "Explore Kingfisher's stable Node SDK (1.1.3) with native Node-API detection, validation, revocation, and VS Code workspace extensions.",
+        "Explore Kingfisher's stable Node SDK (1.1.4) with native Node-API detection, validation, revocation, and VS Code workspace extensions.",
     ),
     "COMPARISON.md": (
         "reference/comparison.md",
@@ -244,8 +244,13 @@ def rewrite_links(content: str, *, root_level: bool = False) -> str:
             content,
         )
     # Rewrite image references from docs/ relative paths (markdown and HTML src=)
-    content = content.replace("](./runtime-comparison.png", f"]({site_prefix}assets/images/runtime-comparison.png")
-    content = content.replace('src="./runtime-comparison.png"', f'src="{site_prefix}assets/images/runtime-comparison.png"')
+    for image_name in ("runtime-comparison.png", "binary-size-comparison.png"):
+        content = content.replace(
+            f"](./{image_name}", f"]({site_prefix}assets/images/{image_name}"
+        )
+        content = content.replace(
+            f'src="./{image_name}"', f'src="{site_prefix}assets/images/{image_name}"'
+        )
     content = content.replace("](./assets/icons/", f"]({site_prefix}assets/icons/")
     content = content.replace("](assets/screenshots/", f"]({site_prefix}assets/screenshots/")
     content = content.replace("](viewer/investigation-demo.json)", f"]({site_prefix}viewer/investigation-demo.json)")
@@ -430,10 +435,11 @@ def main():
 
     copy_changelog()
     copy_llms_index()
-    shutil.copy2(
-        os.path.join(DOCS_SRC, "runtime-comparison.png"),
-        os.path.join(DOCS_DST, "assets", "images", "runtime-comparison.png"),
-    )
+    for image_name in ("runtime-comparison.png", "binary-size-comparison.png"):
+        shutil.copy2(
+            os.path.join(DOCS_SRC, image_name),
+            os.path.join(DOCS_DST, "assets", "images", image_name),
+        )
     copy_report_viewer()
     print("Done.")
 

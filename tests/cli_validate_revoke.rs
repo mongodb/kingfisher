@@ -19,15 +19,18 @@ const LEGACY_REVOCATION_RULES: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/legacy_custom_revocation.yml");
 
 fn local_revocation_url() -> String {
+    local_revocation_url_with_body(r#"{"revoked":true}"#)
+}
+
+fn local_revocation_url_with_body(body: &'static str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = [0_u8; 4096];
         let _ = stream.read(&mut request);
-        let body = r#"{"revoked":true}"#;
         let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
@@ -1527,6 +1530,56 @@ rules:
             ])
             .assert()
             .code(predicates::function::function(|code: &i32| *code == 0 || *code == 1));
+    }
+
+    #[test]
+    fn revoke_verbose_logs_omit_sensitive_response_body() {
+        const SENSITIVE_MARKER: &str = "SENSITIVE-CLI-REVOKE-RESPONSE-TOKEN-998877";
+        let url = local_revocation_url_with_body(
+            r#"{"revoked":true,"rotated_token":"SENSITIVE-CLI-REVOKE-RESPONSE-TOKEN-998877"}"#,
+        );
+        let output = Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
+            .args([
+                "-v",
+                "revoke",
+                "--rule",
+                "slack",
+                "xoxb-fake-token",
+                "--rules-path",
+                LEGACY_REVOCATION_RULES,
+                "--no-builtins",
+                "--var",
+                &format!("REVOCATION_URL={url}"),
+                "--allow-internal-ips",
+                "--format",
+                "json",
+                "--no-update-check",
+            ])
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "expected revocation success, stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(
+                "Revocation response: status=200 OK, content_type=application/json, body_len="
+            ),
+            "expected metadata-only revocation debug log in stderr, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains(SENSITIVE_MARKER),
+            "verbose stderr must never include raw revocation response bodies:\n{stderr}"
+        );
+        let stdout: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(stdout["revoked"], Value::Bool(true));
+        assert!(
+            stdout["message"].as_str().is_some_and(|msg| msg.contains(SENSITIVE_MARKER)),
+            "explicit command result should still retain the documented response message"
+        );
     }
 
     #[test]

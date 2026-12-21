@@ -8,7 +8,7 @@ snapshots, diffs, and staged changes directly from the repository.
 
 ```toml
 [dependencies]
-kingfisher-scanner = "5.0.0"
+kingfisher-scanner = "6.0.0"
 anyhow = "1"
 ```
 
@@ -67,6 +67,14 @@ custom filters can use `Scanner::scan_blob_with_attributes` with caller-supplied
 `path`, `git.sha`, or other metadata. See the [library guide](../../docs/LIBRARY.md)
 and [rule format guide](../../docs/RULES.md).
 
+## Migrating to 6.0
+
+With the `validation` feature, `validation::mysql::parse_mysql_url` now returns
+`Result<MysqlUrl>` and `validation::postgres::parse_postgres_url` returns
+`Result<PostgresConfig>`. Update explicit type annotations and use the fields
+on these structs in place of the previous database driver accessors. Scanner 6.x
+continues to use core 3.x and rules 4.x.
+
 ## Migrating to 5.0
 
 Use core `3.0.0`, rules `4.0.0`, and scanner `5.0.0` together when depending on
@@ -119,7 +127,7 @@ Core uses the compatible 1.0.4 patch release; Python SDK 1.5.0 remains compatibl
 
 ## Custom rules and configuration
 
-To load rule files, add `kingfisher-rules = "4.0.0"` and use
+To load rule files, add `kingfisher-rules = "4.1.0"` and use
 `Rules::from_paths` with `RulesDatabase::from_rule_collection` as in
 [scan_custom_rules.rs](examples/scan_custom_rules.rs). A directory may mix
 Kingfisher YAML and Betterleaks TOML. YAML IDs are preserved and TOML IDs gain
@@ -250,7 +258,7 @@ scratch allocation or reentrant borrowing errors; prefer `try_with`.
 Validation is disabled by default. Enable all supported validators and revocation:
 
 ```toml
-kingfisher-scanner = { version = "5.0.0", features = ["validation"] }
+kingfisher-scanner = { version = "6.0.0", features = ["validation"] }
 ```
 
 `validation` enables every supported family and its dependencies. Legacy
@@ -622,11 +630,10 @@ further); Windows inherits the parent DACL. See
 
 The same `extraction` feature provides
 `extraction::pdf::extract_pdf_text_from_bytes_with_budget(bytes, max_bytes, &control)`.
-It returns `(page-N.txt, UTF-8 bytes)` pairs with separate input/aggregate-output
-caps, `min(max_bytes, 32 MiB)` per decoded page/font stream, and a 10,000-page
-cap. Loading divides the byte budget across a conservative count of literal stream
-markers, at most 32 MiB each, bounding aggregate eager decompression before allocation.
-Overcounted markers can cause valid large streams to be rejected.
+It returns `(page-N.txt, UTF-8 bytes)` pairs. The reader applies `max_bytes`
+separately to input, extracted text, decoded cross-reference and object streams,
+and decoded page and font streams. Individual streams are capped at
+`min(max_bytes, 32 MiB)`, with at most 10,000 pages per PDF.
 Errors return no partial pages. Controls run around parsing and between pages;
 individual parser calls cannot be preempted, and caps are not a process-memory
 bound. CLI-policy variants accept file paths or resident bytes with `ResourceLimits`.

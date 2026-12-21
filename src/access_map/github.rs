@@ -3,18 +3,19 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{DateTime, SecondsFormat, Utc};
 use futures::future::join_all;
+use jiff::Timestamp;
 use reqwest::{Client, Url, header};
-use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, json_bool, json_string,
+    json_u64, severity_to_str,
 };
 
 const DEFAULT_GITHUB_API: &str = "https://api.github.com";
@@ -38,97 +39,152 @@ const USER_LEVEL_PERMISSIONS: &[&str] = &[
     "watching",
 ];
 
-#[derive(Deserialize)]
 struct GitHubUser {
     login: String,
-    #[expect(dead_code)]
-    id: u64,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     email: Option<String>,
-    #[serde(default)]
     company: Option<String>,
-    #[serde(default)]
     location: Option<String>,
-    #[serde(default)]
     html_url: Option<String>,
-    #[serde(default)]
     r#type: String,
 }
 
-#[derive(Deserialize)]
+impl GitHubUser {
+    fn from_value(v: &Value) -> Result<Self> {
+        let login = json_string(v, "login").ok_or_else(|| anyhow!("missing login"))?;
+        let _id = json_u64(v, "id").ok_or_else(|| anyhow!("missing id"))?;
+        Ok(Self {
+            login,
+            name: json_string(v, "name"),
+            email: json_string(v, "email"),
+            company: json_string(v, "company"),
+            location: json_string(v, "location"),
+            html_url: json_string(v, "html_url"),
+            r#type: json_string(v, "type").unwrap_or_default(),
+        })
+    }
+}
+
 struct GitHubRepo {
     full_name: String,
     private: bool,
     permissions: Option<GitHubRepoPermissions>,
 }
 
-#[derive(Deserialize)]
+impl GitHubRepo {
+    fn from_value(v: &Value) -> Result<Self> {
+        let full_name = json_string(v, "full_name").ok_or_else(|| anyhow!("missing full_name"))?;
+        let private = json_bool(v, "private").ok_or_else(|| anyhow!("missing private"))?;
+        let permissions = match v.get("permissions") {
+            None | Some(Value::Null) => None,
+            Some(p) => Some(GitHubRepoPermissions {
+                admin: json_bool(p, "admin").ok_or_else(|| anyhow!("missing admin"))?,
+                push: json_bool(p, "push").ok_or_else(|| anyhow!("missing push"))?,
+                pull: json_bool(p, "pull").ok_or_else(|| anyhow!("missing pull"))?,
+            }),
+        };
+        Ok(Self { full_name, private, permissions })
+    }
+}
+
 struct GitHubOrg {
     login: String,
 }
 
-#[derive(Deserialize)]
 struct GitHubOrgMembership {
     organization: GitHubOrg,
-    #[serde(default)]
     role: String,
-    #[serde(default)]
     state: String,
 }
 
-#[derive(Clone, Deserialize)]
+impl GitHubOrgMembership {
+    fn from_value(v: &Value) -> Result<Self> {
+        let org = v.get("organization").ok_or_else(|| anyhow!("missing organization"))?;
+        let login = json_string(org, "login").ok_or_else(|| anyhow!("missing org login"))?;
+        Ok(Self {
+            organization: GitHubOrg { login },
+            role: json_string(v, "role").unwrap_or_default(),
+            state: json_string(v, "state").unwrap_or_default(),
+        })
+    }
+}
+
+#[derive(Clone)]
 struct GitHubRepoPermissions {
     admin: bool,
     push: bool,
     pull: bool,
 }
 
-/// Response from `GET /user/installations`.
-#[derive(Deserialize)]
-struct GitHubInstallationsResponse {
-    installations: Vec<GitHubInstallation>,
-}
-
 /// A single GitHub App installation.
-#[derive(Deserialize)]
 struct GitHubInstallation {
     id: u64,
-    #[serde(default)]
     app_slug: Option<String>,
-    #[serde(default)]
     permissions: BTreeMap<String, String>,
-    #[serde(default)]
-    #[expect(dead_code)]
-    repository_selection: Option<String>,
-    #[serde(default)]
     account: Option<GitHubInstallationAccount>,
 }
 
-#[derive(Deserialize)]
+impl GitHubInstallation {
+    fn from_value(v: &Value) -> Result<Self> {
+        let id = json_u64(v, "id").ok_or_else(|| anyhow!("missing installation id"))?;
+        let permissions = v
+            .get("permissions")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let account = v
+            .get("account")
+            .and_then(|a| json_string(a, "login"))
+            .map(|login| GitHubInstallationAccount { login });
+        Ok(Self { id, app_slug: json_string(v, "app_slug"), permissions, account })
+    }
+}
+
 struct GitHubInstallationAccount {
     login: String,
 }
 
-/// Response from `GET /user/installations/{id}/repositories`.
-#[derive(Deserialize)]
-struct GitHubInstallationReposResponse {
-    repositories: Vec<GitHubRepo>,
-}
-
-#[derive(Deserialize)]
 struct GitHubCredentialFile {
     token: String,
-    #[serde(alias = "base_url")]
     api_endpoint: Option<String>,
     activity: Option<GitHubAuditCredentials>,
 }
 
-#[derive(Deserialize)]
 struct GitHubAuditCredentials {
     audit_token: String,
     organizations: Vec<String>,
+}
+
+impl GitHubCredentialFile {
+    fn from_value(v: &Value) -> Result<Self> {
+        let token = json_string(v, "token").ok_or_else(|| anyhow!("missing token"))?;
+        let api_endpoint = json_string(v, "api_endpoint").or_else(|| json_string(v, "base_url"));
+        let activity = match v.get("activity") {
+            None | Some(Value::Null) => None,
+            Some(a) => {
+                let audit_token =
+                    json_string(a, "audit_token").ok_or_else(|| anyhow!("missing audit_token"))?;
+                let orgs_val = a
+                    .get("organizations")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow!("missing organizations"))?;
+                let organizations = orgs_val
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| anyhow!("invalid organization slug"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Some(GitHubAuditCredentials { audit_token, organizations })
+            }
+        };
+        Ok(Self { token, api_endpoint, activity })
+    }
 }
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
@@ -143,9 +199,11 @@ pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
         return map_access_from_token(raw).await;
     }
 
-    let mut credential: GitHubCredentialFile = serde_json::from_str(raw).map_err(|_| {
-        anyhow!("Invalid GitHub credential JSON; expected token and optional activity")
-    })?;
+    let mut credential = super::parse_json_value(raw.as_bytes(), "")
+        .and_then(|v| GitHubCredentialFile::from_value(&v))
+        .map_err(|_| {
+            anyhow!("Invalid GitHub credential JSON; expected token and optional activity")
+        })?;
     let token = credential.token.trim();
     if token.is_empty() {
         return Err(anyhow!("GitHub credential JSON requires a non-empty token"));
@@ -167,16 +225,16 @@ pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
             ));
         }
     }
-    map_access_with_auditor(token, api_url, Utc::now(), credential.activity.as_ref()).await
+    map_access_with_auditor(token, api_url, Timestamp::now(), credential.activity.as_ref()).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_before(token, Utc::now()).await
+    map_access_from_token_before(token, Timestamp::now()).await
 }
 
 pub(crate) async fn map_access_from_token_before(
     token: &str,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
 ) -> Result<AccessMapResult> {
     map_access_from_token_at_before(token, DEFAULT_GITHUB_API, activity_before).await
 }
@@ -184,7 +242,7 @@ pub(crate) async fn map_access_from_token_before(
 pub(crate) async fn map_access_from_token_at_before(
     token: &str,
     api_endpoint: &str,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
 ) -> Result<AccessMapResult> {
     let api_url = crate::provider_endpoints::access_map_api_url("github", api_endpoint)?;
     map_access_with_auditor(token, api_url, activity_before, None).await
@@ -193,15 +251,10 @@ pub(crate) async fn map_access_from_token_at_before(
 async fn map_access_with_auditor(
     token: &str,
     api_url: Url,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
     auditor: Option<&GitHubAuditCredentials>,
 ) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build GitHub HTTP client")?;
+    let client = super::build_http_client("GitHub", Some(20))?;
 
     let audited_at = if let Some(audit) = auditor {
         search_token_audit(
@@ -216,37 +269,33 @@ async fn map_access_with_auditor(
     } else {
         None
     };
-    let user_resp = client
-        .get(api_url.join("user")?)
-        .header(header::AUTHORIZATION, format!("token {token}"))
-        .header(header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .context("GitHub access-map: failed to fetch user info")?;
+    let (status, headers, body) = super::send_for_bytes(
+        client
+            .get(api_url.join("user")?)
+            .header(header::AUTHORIZATION, format!("token {token}"))
+            .header(header::ACCEPT, "application/vnd.github+json"),
+        "GitHub access-map: failed to fetch user info",
+    )
+    .await?;
 
-    if !user_resp.status().is_success() {
-        return Err(anyhow!(
-            "GitHub access-map: user lookup failed with HTTP {}",
-            user_resp.status()
-        ));
+    if !status.is_success() {
+        return Err(anyhow!("GitHub access-map: user lookup failed with HTTP {status}"));
     }
 
-    let oauth_scopes = parse_csv_header(user_resp.headers().get("x-oauth-scopes"));
-    let token_expiration = user_resp
-        .headers()
+    let oauth_scopes = parse_csv_header(headers.get("x-oauth-scopes"));
+    let token_expiration = headers
         .get("github-authentication-token-expiration")
         .and_then(|val| val.to_str().ok())
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    let token_type = user_resp
-        .headers()
+    let token_type = headers
         .get("github-authentication-token-type")
         .and_then(|val| val.to_str().ok())
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
-    let user: GitHubUser =
-        user_resp.json().await.context("GitHub access-map: invalid user JSON")?;
+    let user_val = super::parse_json_value(&body, "GitHub access-map: invalid user JSON")?;
+    let user = GitHubUser::from_value(&user_val).context("GitHub access-map: invalid user JSON")?;
 
     let identity = AccessSummary {
         id: user.login.clone(),
@@ -371,7 +420,7 @@ async fn map_access_with_auditor(
         )
         .await
     }
-    .map(|timestamp| timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+    .map(crate::util::format_rfc3339_auto_si);
     let provider_metadata = last_used_at.as_ref().map(|_| ProviderMetadata {
         credential_last_used_source: Some(
             "GitHub organization audit log (latest audited event)".into(),
@@ -456,12 +505,7 @@ async fn map_access_with_auditor(
         }
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&repos);
 
@@ -537,8 +581,8 @@ async fn find_token_activity(
     token: &str,
     oauth_scopes: &[String],
     memberships: &[GitHubOrgMembership],
-    activity_before: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+    activity_before: Timestamp,
+) -> Option<Timestamp> {
     // Classic PATs and OAuth app tokens need read:audit_log. Fine-grained credentials
     // omit X-OAuth-Scopes, and GitHub checks the organization Administration permission.
     if !oauth_scopes.iter().any(|scope| scope == "read:audit_log")
@@ -566,11 +610,11 @@ async fn search_token_audit<'a>(
     target_token: &str,
     audit_token: &str,
     organizations: impl Iterator<Item = &'a str>,
-    activity_before: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+    activity_before: Timestamp,
+) -> Option<Timestamp> {
     let mut seen = BTreeSet::new();
     let token_hash = STANDARD.encode(Sha256::digest(target_token.as_bytes()));
-    let cutoff = activity_before.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let cutoff = crate::util::format_rfc3339_secs(activity_before);
     // The documented hashed-token search covers web audit events. Git events require an export.
     let filter = format!("hashed_token:\"{token_hash}\" created:<{cutoff}");
     let requests = organizations
@@ -598,8 +642,8 @@ async fn query_org_token_activity(
     slug: &str,
     token_hash: &str,
     filter: &str,
-    activity_before: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+    activity_before: Timestamp,
+) -> Option<Timestamp> {
     let url = api_url.join(&format!("orgs/{slug}/audit-log")).ok()?;
     let mut response = client
         .get(url)
@@ -632,9 +676,9 @@ async fn query_org_token_activity(
         .filter_map(|event| {
             let milliseconds =
                 event["@timestamp"].as_i64().or_else(|| event["created_at"].as_i64())?;
-            DateTime::from_timestamp_millis(milliseconds)
+            Timestamp::from_millisecond(milliseconds).ok()
         })
-        .filter(|timestamp| timestamp.timestamp() < activity_before.timestamp())
+        .filter(|timestamp| timestamp.as_second() < activity_before.as_second())
         .max()
 }
 
@@ -651,6 +695,41 @@ fn parse_csv_header(value: Option<&header::HeaderValue>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn github_get_page_json(
+    client: &Client,
+    api_url: &Url,
+    rel_path: &str,
+    page: u32,
+    per_page: u32,
+    token: &str,
+    fetch_err: &str,
+    warn_prefix: &str,
+    parse_err: &str,
+) -> Result<Option<Value>> {
+    let mut url = api_url.join(rel_path)?;
+    url.query_pairs_mut()
+        .append_pair("per_page", &per_page.to_string())
+        .append_pair("page", &page.to_string());
+
+    let (status, _, body) = super::send_for_bytes(
+        client
+            .get(url)
+            .header(header::AUTHORIZATION, format!("token {token}"))
+            .header(header::ACCEPT, "application/vnd.github+json"),
+        fetch_err,
+    )
+    .await?;
+
+    if !status.is_success() {
+        warn!("{warn_prefix} failed with HTTP {status}");
+        return Ok(None);
+    }
+
+    super::parse_json_value(&body, parse_err).map(Some)
+}
+
 async fn list_accessible_repos(
     client: &Client,
     api_url: &Url,
@@ -661,28 +740,31 @@ async fn list_accessible_repos(
     let per_page = 100u32;
 
     loop {
-        let mut url = api_url.join("user/repos")?;
-        url.query_pairs_mut()
-            .append_pair("per_page", &per_page.to_string())
-            .append_pair("page", &page.to_string());
-
-        let resp = client
-            .get(url)
-            .header(header::AUTHORIZATION, format!("token {token}"))
-            .header(header::ACCEPT, "application/vnd.github+json")
-            .send()
-            .await
-            .context("GitHub access-map: failed to list repositories")?;
-
-        if !resp.status().is_success() {
-            warn!("GitHub access-map: repo enumeration failed with HTTP {}", resp.status());
+        let Some(val) = github_get_page_json(
+            client,
+            api_url,
+            "user/repos",
+            page,
+            per_page,
+            token,
+            "GitHub access-map: failed to list repositories",
+            "GitHub access-map: repo enumeration",
+            "GitHub access-map: invalid repository JSON",
+        )
+        .await?
+        else {
             break;
-        }
+        };
 
-        let mut page_repos: Vec<GitHubRepo> =
-            resp.json().await.context("GitHub access-map: invalid repository JSON")?;
-        let count = page_repos.len();
-        repos.append(&mut page_repos);
+        let items =
+            val.as_array().ok_or_else(|| anyhow!("GitHub access-map: invalid repository JSON"))?;
+        let count = items.len();
+        for item in items {
+            repos.push(
+                GitHubRepo::from_value(item)
+                    .context("GitHub access-map: invalid repository JSON")?,
+            );
+        }
 
         if count < per_page as usize {
             break;
@@ -703,31 +785,30 @@ async fn list_org_memberships(
     let per_page = 100u32;
 
     loop {
-        let mut url = api_url.join("user/memberships/orgs")?;
-        url.query_pairs_mut()
-            .append_pair("per_page", &per_page.to_string())
-            .append_pair("page", &page.to_string());
-
-        let resp = client
-            .get(url)
-            .header(header::AUTHORIZATION, format!("token {token}"))
-            .header(header::ACCEPT, "application/vnd.github+json")
-            .send()
-            .await
-            .context("GitHub access-map: failed to list org memberships")?;
-
-        if !resp.status().is_success() {
-            warn!(
-                "GitHub access-map: org membership enumeration failed with HTTP {}",
-                resp.status()
-            );
+        let Some(val) = github_get_page_json(
+            client,
+            api_url,
+            "user/memberships/orgs",
+            page,
+            per_page,
+            token,
+            "GitHub access-map: failed to list org memberships",
+            "GitHub access-map: org membership enumeration",
+            "GitHub access-map: invalid org JSON",
+        )
+        .await?
+        else {
             break;
-        }
+        };
 
-        let mut page_orgs: Vec<GitHubOrgMembership> =
-            resp.json().await.context("GitHub access-map: invalid org JSON")?;
-        let count = page_orgs.len();
-        orgs.append(&mut page_orgs);
+        let items = val.as_array().ok_or_else(|| anyhow!("GitHub access-map: invalid org JSON"))?;
+        let count = items.len();
+        for item in items {
+            orgs.push(
+                GitHubOrgMembership::from_value(item)
+                    .context("GitHub access-map: invalid org JSON")?,
+            );
+        }
 
         if count < per_page as usize {
             break;
@@ -774,28 +855,33 @@ async fn list_user_installations(
     let per_page = 100u32;
 
     loop {
-        let mut url = api_url.join("user/installations")?;
-        url.query_pairs_mut()
-            .append_pair("per_page", &per_page.to_string())
-            .append_pair("page", &page.to_string());
-
-        let resp = client
-            .get(url)
-            .header(header::AUTHORIZATION, format!("token {token}"))
-            .header(header::ACCEPT, "application/vnd.github+json")
-            .send()
-            .await
-            .context("GitHub access-map: failed to list installations")?;
-
-        if !resp.status().is_success() {
-            warn!("GitHub access-map: installation enumeration failed with HTTP {}", resp.status());
+        let Some(val) = github_get_page_json(
+            client,
+            api_url,
+            "user/installations",
+            page,
+            per_page,
+            token,
+            "GitHub access-map: failed to list installations",
+            "GitHub access-map: installation enumeration",
+            "GitHub access-map: invalid installations JSON",
+        )
+        .await?
+        else {
             break;
-        }
+        };
 
-        let body: GitHubInstallationsResponse =
-            resp.json().await.context("GitHub access-map: invalid installations JSON")?;
-        let count = body.installations.len();
-        installations.extend(body.installations);
+        let items = val
+            .get("installations")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("GitHub access-map: invalid installations JSON"))?;
+        let count = items.len();
+        for item in items {
+            installations.push(
+                GitHubInstallation::from_value(item)
+                    .context("GitHub access-map: invalid installations JSON")?,
+            );
+        }
 
         if count < per_page as usize {
             break;
@@ -816,34 +902,36 @@ async fn list_installation_repos(
     let mut repos = Vec::new();
     let mut page = 1u32;
     let per_page = 100u32;
+    let rel_path = format!("user/installations/{installation_id}/repositories");
 
     loop {
-        let mut url =
-            api_url.join(&format!("user/installations/{installation_id}/repositories"))?;
-        url.query_pairs_mut()
-            .append_pair("per_page", &per_page.to_string())
-            .append_pair("page", &page.to_string());
-
-        let resp = client
-            .get(url)
-            .header(header::AUTHORIZATION, format!("token {token}"))
-            .header(header::ACCEPT, "application/vnd.github+json")
-            .send()
-            .await
-            .context("GitHub access-map: failed to list installation repositories")?;
-
-        if !resp.status().is_success() {
-            warn!(
-                "GitHub access-map: installation repo enumeration failed with HTTP {}",
-                resp.status()
-            );
+        let Some(val) = github_get_page_json(
+            client,
+            api_url,
+            &rel_path,
+            page,
+            per_page,
+            token,
+            "GitHub access-map: failed to list installation repositories",
+            "GitHub access-map: installation repo enumeration",
+            "GitHub access-map: invalid installation repos JSON",
+        )
+        .await?
+        else {
             break;
-        }
+        };
 
-        let body: GitHubInstallationReposResponse =
-            resp.json().await.context("GitHub access-map: invalid installation repos JSON")?;
-        let count = body.repositories.len();
-        repos.extend(body.repositories);
+        let items = val
+            .get("repositories")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("GitHub access-map: invalid installation repos JSON"))?;
+        let count = items.len();
+        for item in items {
+            repos.push(
+                GitHubRepo::from_value(item)
+                    .context("GitHub access-map: invalid installation repos JSON")?,
+            );
+        }
 
         if count < per_page as usize {
             break;
@@ -888,16 +976,6 @@ fn permission_to_label(level: &str) -> &str {
     }
 }
 
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
-}
-
 #[cfg(test)]
 mod endpoint_tests {
     use super::*;
@@ -926,7 +1004,7 @@ mod endpoint_tests {
         let result = map_access_from_token_at_before(
             "test-token",
             &format!("{}/team/api/v3", server.uri()),
-            Utc::now(),
+            Timestamp::now(),
         )
         .await
         .unwrap();
@@ -950,7 +1028,7 @@ mod endpoint_tests {
             map_access_from_token_at_before(
                 "test-token",
                 &format!("{}/api/v3", server.uri()),
-                Utc::now()
+                Timestamp::now()
             )
             .await
             .is_err()
@@ -962,10 +1040,10 @@ mod endpoint_tests {
     async fn organization_audit_reports_the_latest_exact_pre_scan_event() {
         const HASH: &str = "TF3Jt3CJBfd/Xl0WMWtd+0JeaMsybc1VqGDpCncHAx4";
         let server = MockServer::start().await;
-        let cutoff = "2026-11-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let before = cutoff.timestamp_millis() - 1_000;
+        let cutoff = "2026-11-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        let before = cutoff.as_millisecond() - 1_000;
         let audit_body = json!([
-            { "hashed_token": HASH, "@timestamp": cutoff.timestamp_millis() },
+            { "hashed_token": HASH, "@timestamp": cutoff.as_millisecond() },
             { "@timestamp": before + 2 },
             { "hashed_token": "other", "@timestamp": before + 1 },
             { "hashed_token": format!("{HASH}="), "@timestamp": before },
@@ -1044,7 +1122,7 @@ mod endpoint_tests {
             organizations: vec!["external-org".into()],
         };
         let hash = STANDARD.encode(Sha256::digest(b"target"));
-        let cutoff = "2026-11-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let cutoff = "2026-11-01T00:00:00Z".parse::<Timestamp>().unwrap();
         Mock::given(method("GET"))
             .and(path("/orgs/external-org/audit-log"))
             .and(header("authorization", "Bearer auditor"))
@@ -1053,7 +1131,7 @@ mod endpoint_tests {
                 format!("hashed_token:\"{hash}\" created:<2026-11-01T00:00:00Z"),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"hashed_token": hash, "@timestamp": cutoff.timestamp_millis() - 1000},
+                {"hashed_token": hash, "@timestamp": cutoff.as_millisecond() - 1000},
             ])))
             .expect(1)
             .mount(&server)

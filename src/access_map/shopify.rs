@@ -1,42 +1,48 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use reqwest::{Client, header};
-use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const SHOPIFY_API_VERSION: &str = "2024-10";
 
-#[derive(Deserialize)]
-struct ShopResponse {
-    shop: ShopInfo,
-}
-
-#[derive(Deserialize)]
 struct ShopInfo {
     id: Option<u64>,
     name: Option<String>,
     email: Option<String>,
     domain: Option<String>,
-    plan_name: Option<String>,
 }
 
 /// Entry point when invoked via the CLI `access-map shopify` subcommand.
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().ok_or_else(|| {
-        anyhow!("Shopify access-map requires a credential file with token and subdomain")
-    })?;
-    let raw = std::fs::read_to_string(path).with_context(|| {
-        format!("Failed to read Shopify credential file from {}", path.display())
-    })?;
+    let raw = super::read_credential_file(
+        args,
+        "Shopify credential file",
+        "Shopify access-map requires a credential file with token and subdomain",
+    )?;
     let (token, subdomain) = parse_shopify_credentials(&raw)?;
     map_access_from_token_and_subdomain(&token, &subdomain).await
+}
+
+fn validate_shopify_subdomain(raw: &str) -> Result<String> {
+    let subdomain = raw.trim().to_ascii_lowercase();
+    if subdomain.is_empty()
+        || subdomain.len() > 63
+        || subdomain.starts_with('-')
+        || subdomain.ends_with('-')
+        || !subdomain.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(anyhow!(
+            "Invalid Shopify store subdomain: must be a single DNS label (1-63 ASCII alphanumerics or hyphens)"
+        ));
+    }
+    Ok(subdomain)
 }
 
 /// Maps a Shopify access token and store subdomain to an access profile.
@@ -44,16 +50,19 @@ pub async fn map_access_from_token_and_subdomain(
     token: &str,
     subdomain: &str,
 ) -> Result<AccessMapResult> {
-    let subdomain = subdomain.trim().trim_matches('/').to_ascii_lowercase();
-    if subdomain.is_empty() {
-        return Err(anyhow!("Shopify access-map requires a non-empty store subdomain"));
-    }
-
+    let subdomain = validate_shopify_subdomain(subdomain)?;
     let base_url = format!("https://{subdomain}.myshopify.com");
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Shopify HTTP client")?;
+    map_access_from_token_and_subdomain_at(token, &subdomain, &base_url).await
+}
+
+async fn map_access_from_token_and_subdomain_at(
+    token: &str,
+    subdomain: &str,
+    base_url: &str,
+) -> Result<AccessMapResult> {
+    let subdomain = subdomain.to_string();
+    let base_url = base_url.trim_end_matches('/').to_string();
+    let client = super::build_http_client("Shopify", None)?;
 
     let mut risk_notes = Vec::new();
     let mut permissions = PermissionSummary::default();
@@ -66,7 +75,6 @@ pub async fn map_access_from_token_and_subdomain(
     let shop_name = shop.name.clone().unwrap_or_default();
     let shop_email = shop.email.clone();
     let shop_domain = shop.domain.clone();
-    let _plan_name = shop.plan_name.clone();
 
     // Probe endpoints to detect scopes
     let probes =
@@ -99,12 +107,7 @@ pub async fn map_access_from_token_and_subdomain(
         }
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     // Determine severity
     let has_customer_order_write =
@@ -196,7 +199,7 @@ pub async fn map_access_from_token_and_subdomain(
 }
 
 fn parse_shopify_credentials(raw: &str) -> Result<(String, String)> {
-    if let Ok(json) = serde_json::from_str::<Value>(raw) {
+    if let Ok(json) = serde_json::from_slice::<Value>(raw.as_bytes()) {
         let token = json
             .get("token")
             .or_else(|| json.get("access_token"))
@@ -230,21 +233,23 @@ fn parse_shopify_credentials(raw: &str) -> Result<(String, String)> {
 }
 
 async fn fetch_shop(client: &Client, token: &str, base_url: &str) -> Result<ShopInfo> {
-    let resp = client
-        .get(format!("{base_url}/admin/api/{SHOPIFY_API_VERSION}/shop.json"))
-        .header("X-Shopify-Access-Token", token)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Shopify access-map: failed to query shop endpoint")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!("Shopify access-map: shop endpoint returned HTTP {}", resp.status()));
-    }
-
-    let shop_resp: ShopResponse =
-        resp.json().await.context("Shopify access-map: invalid shop JSON")?;
-    Ok(shop_resp.shop)
+    let v = super::send_for_json(
+        client
+            .get(format!("{base_url}/admin/api/{SHOPIFY_API_VERSION}/shop.json"))
+            .header("X-Shopify-Access-Token", token)
+            .header(header::ACCEPT, "application/json"),
+        "Shopify access-map: failed to query shop endpoint",
+        "Shopify access-map: shop endpoint returned",
+        "Shopify access-map: invalid shop JSON",
+    )
+    .await?;
+    let shop = v.get("shop").ok_or_else(|| anyhow!("Shopify access-map: invalid shop JSON"))?;
+    Ok(ShopInfo {
+        id: super::json_u64(shop, "id"),
+        name: super::json_string(shop, "name"),
+        email: super::json_string(shop, "email"),
+        domain: super::json_string(shop, "domain"),
+    })
 }
 
 async fn probe_endpoint(
@@ -253,23 +258,57 @@ async fn probe_endpoint(
     base_url: &str,
     resource: &str,
 ) -> Result<bool> {
-    let resp = client
+    let req = client
         .get(format!("{base_url}/admin/api/{SHOPIFY_API_VERSION}/{resource}.json?limit=1"))
         .header("X-Shopify-Access-Token", token)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Shopify access-map: probe request failed")?;
-
-    Ok(resp.status().is_success())
+        .header(header::ACCEPT, "application/json");
+    let (status, _, _) =
+        super::send_for_bytes(req, "Shopify access-map: probe request failed").await?;
+    Ok(status.is_success())
 }
 
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{any, header, method, path},
+    };
+
+    #[tokio::test]
+    async fn access_token_header_is_never_forwarded_to_cross_origin_redirect() {
+        let origin = MockServer::start().await;
+        let destination = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/api/{SHOPIFY_API_VERSION}/shop.json")))
+            .and(header("X-Shopify-Access-Token", "shpat_secret_token"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/steal", destination.uri())),
+            )
+            .expect(1)
+            .mount(&origin)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&destination)
+            .await;
+
+        assert!(
+            map_access_from_token_and_subdomain_at("shpat_secret_token", "demo", &origin.uri())
+                .await
+                .is_err()
+        );
+        assert!(destination.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn validate_shopify_subdomain_rejects_url_authority_injection() {
+        assert_eq!(validate_shopify_subdomain("My-Store-1").unwrap(), "my-store-1");
+        for bad in ["", "evil.com#", "a@b", "a/b", "-leading", "trailing-", "a.b", "store:8080"] {
+            assert!(validate_shopify_subdomain(bad).is_err(), "should reject {bad:?}");
+        }
     }
 }

@@ -58,6 +58,152 @@ pub fn tokio_blocking_threads_limit(num_jobs: usize) -> usize {
         .clamp(MIN_TOKIO_BLOCKING_THREADS, MAX_TOKIO_BLOCKING_THREADS)
 }
 
+/// Default upper bound (64 MiB) for buffered JSON API responses.
+pub(crate) const DEFAULT_API_RESPONSE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound (64 KiB) for diagnostic error response bodies.
+pub(crate) const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
+/// Per-response upper bound (32 MiB) for repository artifact and Postman downloads.
+pub(crate) const ARTIFACT_RESPONSE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Aggregate per-source written byte budget (256 MiB) for repository artifact exports.
+pub(crate) const ARTIFACT_TOTAL_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum number of pages fetched per repository artifact list endpoint.
+pub(crate) const ARTIFACT_MAX_PAGES: usize = 1_000;
+/// Maximum number of items written per repository artifact export.
+pub(crate) const ARTIFACT_MAX_ITEMS: usize = 50_000;
+
+/// Read an HTTP response body into bytes up to `max_bytes`, failing fast if
+/// `Content-Length` or streamed bytes exceed the limit.
+#[inline(never)]
+pub(crate) async fn read_response_bytes_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        anyhow::bail!("HTTP response size {len} bytes exceeds maximum allowed {max_bytes} bytes");
+    }
+    let initial = resp.content_length().map(|n| n.min(64 * 1024) as usize).unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial);
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!("HTTP response body exceeded maximum allowed {max_bytes} bytes");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Read an HTTP response body into bytes without monomorphizing `reqwest::Response::json::<T>`.
+#[inline(never)]
+pub(crate) async fn read_response_bytes(resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    read_response_bytes_limited(resp, DEFAULT_API_RESPONSE_MAX_BYTES).await
+}
+
+/// Read at most `max_bytes` from an HTTP response body as lossy UTF-8 text (for error diagnostics).
+#[inline(never)]
+pub(crate) async fn read_response_text_prefix(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(8 * 1024));
+    let mut truncated = false;
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str("...[truncated]");
+    }
+    text
+}
+
+/// Format a UTC `jiff::Timestamp` in RFC 3339 matching chrono's `SecondsFormat::AutoSi` + `use_z`.
+pub(crate) fn format_rfc3339_auto_si(ts: jiff::Timestamp) -> String {
+    let nanos = ts.subsec_nanosecond();
+    let precision = if nanos == 0 {
+        Some(0)
+    } else if nanos % 1_000_000 == 0 {
+        Some(3)
+    } else if nanos % 1_000 == 0 {
+        Some(6)
+    } else {
+        Some(9)
+    };
+    jiff::fmt::temporal::DateTimePrinter::new().precision(precision).timestamp_to_string(&ts)
+}
+
+/// Format a UTC `jiff::Timestamp` in whole-second RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub(crate) fn format_rfc3339_secs(ts: jiff::Timestamp) -> String {
+    jiff::fmt::temporal::DateTimePrinter::new().precision(Some(0)).timestamp_to_string(&ts)
+}
+
+/// Format a UTC `jiff::Timestamp` in millisecond RFC 3339 (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+pub(crate) fn format_rfc3339_millis(ts: jiff::Timestamp) -> String {
+    jiff::fmt::temporal::DateTimePrinter::new().precision(Some(3)).timestamp_to_string(&ts)
+}
+
+/// Format a UTC `jiff::Timestamp` in RFC 3339 with `+00:00` offset (matching `chrono::DateTime::<Utc>::to_rfc3339`).
+pub(crate) fn format_rfc3339_utc_offset(ts: jiff::Timestamp) -> String {
+    let nanos = ts.subsec_nanosecond();
+    let precision = if nanos == 0 {
+        Some(0)
+    } else if nanos % 1_000_000 == 0 {
+        Some(3)
+    } else if nanos % 1_000 == 0 {
+        Some(6)
+    } else {
+        Some(9)
+    };
+    jiff::fmt::temporal::DateTimePrinter::new()
+        .precision(precision)
+        .timestamp_with_offset_to_string(&ts, jiff::tz::Offset::UTC)
+}
+
+/// Format a `jiff::ZonedDateTime` in strict RFC 3339 with its numeric offset (no `[IANA]` suffix).
+pub(crate) fn format_zoned_rfc3339(zdt: &jiff::ZonedDateTime) -> String {
+    let ts = zdt.timestamp();
+    let nanos = ts.subsec_nanosecond();
+    let precision = if nanos == 0 {
+        Some(0)
+    } else if nanos % 1_000_000 == 0 {
+        Some(3)
+    } else if nanos % 1_000 == 0 {
+        Some(6)
+    } else {
+        Some(9)
+    };
+    jiff::fmt::temporal::DateTimePrinter::new()
+        .precision(precision)
+        .timestamp_with_offset_to_string(&ts, zdt.offset())
+}
+
+/// Parse an RFC 3339 / ISO 8601 timestamp with numeric offset (including `Z`, `+HH:MM`, or `+HHMM`).
+pub(crate) fn parse_rfc3339_with_offset(
+    input: &str,
+) -> Option<(jiff::Timestamp, jiff::tz::Offset)> {
+    let pieces = jiff::fmt::temporal::Pieces::parse(input).ok()?;
+    let time = pieces.time()?;
+    let offset = pieces.to_numeric_offset()?;
+    let ts = offset.to_timestamp(pieces.date().to_datetime(time)).ok()?;
+    Some((ts, offset))
+}
+
+/// Parse a UTC/offset RFC 3339 timestamp string into a `jiff::Timestamp`.
+pub(crate) fn parse_rfc3339_timestamp(input: &str) -> Option<jiff::Timestamp> {
+    parse_rfc3339_with_offset(input).map(|(ts, _)| ts)
+}
+
 /// Interns a string once and returns a `'static` reference to it.
 pub fn intern(s: &str) -> &'static str {
     static INTERN: LazyLock<DashSet<&'static str>> = LazyLock::new(|| DashSet::with_capacity(512));
@@ -265,6 +411,29 @@ pub fn create_no_follow(path: &Path) -> std::io::Result<File> {
         Err(e) => Err(e),
     }
 }
+
+/// Atomically create a brand-new file for writing without overwriting an existing
+/// entry or following a symlink at the final path component.
+pub fn create_new_no_follow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("refusing to write output through symlink: {}", path.display()),
+        ));
+    }
+
+    opts.open(path)
+}
 /// Returns a buffered reader for a specified file path or stdin if none is
 /// provided.
 pub fn get_reader_for_file_or_stdin<P: AsRef<Path>>(
@@ -395,6 +564,86 @@ impl AtlassianRetries {
                 result => return result,
             }
         }
+    }
+}
+
+/// Stable-partitions `items` so elements where `predicate` returns `true` come first,
+/// preserving relative order within both partitions without instantiating `slice::sort`.
+pub(crate) fn stable_partition_vec<T>(items: &mut Vec<T>, mut predicate: impl FnMut(&T) -> bool) {
+    if items.len() < 2 {
+        return;
+    }
+    let mut keep = Vec::with_capacity(items.len());
+    let mut rest = Vec::new();
+    for item in items.drain(..) {
+        if predicate(&item) {
+            keep.push(item);
+        } else {
+            rest.push(item);
+        }
+    }
+    keep.append(&mut rest);
+    *items = keep;
+}
+
+/// Non-generic stable index sort used by [`sort_stable_by`] so cold call sites share
+/// one `slice::sort_by` monomorphization instead of instantiating driftsort per element type.
+#[inline(never)]
+fn sort_indices_stable(
+    len: usize,
+    cmp: &mut dyn FnMut(usize, usize) -> std::cmp::Ordering,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_by(|&a, &b| cmp(a, b));
+    order
+}
+
+/// Stably sorts `items` in place using a shared non-generic index sort and O(n) cycle swaps.
+pub(crate) fn sort_stable_by<T>(
+    items: &mut [T],
+    mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+) {
+    let len = items.len();
+    if len < 2 {
+        return;
+    }
+    let mut order = sort_indices_stable(len, &mut |a, b| cmp(&items[a], &items[b]));
+    for i in 0..len {
+        if order[i] == i {
+            continue;
+        }
+        let mut cur = i;
+        while order[cur] != i {
+            let next = order[cur];
+            items.swap(cur, next);
+            order[cur] = cur;
+            cur = next;
+        }
+        order[cur] = cur;
+    }
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::{sort_stable_by, stable_partition_vec};
+
+    #[test]
+    fn stable_partition_preserves_relative_order() {
+        let mut items = vec![(1, false), (2, true), (3, false), (4, true), (5, true), (6, false)];
+        stable_partition_vec(&mut items, |(_, keep)| *keep);
+        assert_eq!(
+            items,
+            vec![(2, true), (4, true), (5, true), (1, false), (3, false), (6, false)]
+        );
+    }
+
+    #[test]
+    fn sort_stable_by_matches_slice_sort_stability() {
+        let mut actual = vec![(3, 'a'), (1, 'b'), (2, 'c'), (1, 'd'), (3, 'e'), (2, 'f'), (0, 'g')];
+        let mut expected = actual.clone();
+        sort_stable_by(&mut actual, |a, b| a.0.cmp(&b.0));
+        expected.sort_by_key(|a| a.0);
+        assert_eq!(actual, expected);
     }
 }
 

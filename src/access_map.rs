@@ -1,10 +1,8 @@
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::io::Write;
-use std::pin::Pin;
 
-use anyhow::Result;
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use anyhow::{Context, Result};
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use kingfisher_scanner::validation::betterleaks::BetterleaksAnalysisEvidence;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -22,7 +20,7 @@ mod anthropic;
 mod artifactory;
 mod asana;
 mod auth0;
-mod aws;
+pub(crate) mod aws;
 mod azure;
 mod azure_devops;
 pub(crate) mod betterleaks;
@@ -82,12 +80,21 @@ pub trait TokenAccessMapper: Send + Sync {
 
 /// Run the identity mapping workflow for the selected cloud provider.
 pub async fn run(args: AccessMapArgs) -> Result<()> {
-    let result = map_credential(&args).await?;
+    run_with_policy(args, crate::cli::global::TlsMode::Strict, false).await
+}
+
+/// Run the identity mapping workflow with explicit CLI TLS and SSRF policy.
+pub async fn run_with_policy(
+    args: AccessMapArgs,
+    tls_mode: crate::cli::global::TlsMode,
+    allow_internal_ips: bool,
+) -> Result<()> {
+    let result = map_credential_with_policy(&args, tls_mode, allow_internal_ips).await?;
 
     let mut writer = args.output_args.get_writer()?;
     match args.output_args.format {
         AccessMapOutputFormat::Json => {
-            serde_json::to_writer_pretty(&mut writer, &result)?;
+            serde_json::to_writer_pretty(&mut *writer, &serde_json::to_value(&result)?)?;
             writeln!(writer)?;
         }
         AccessMapOutputFormat::Html => {
@@ -99,62 +106,67 @@ pub async fn run(args: AccessMapArgs) -> Result<()> {
     Ok(())
 }
 
-type AccessMapResultFuture<'a> = Pin<Box<dyn Future<Output = Result<AccessMapResult>> + Send + 'a>>;
-type MappedRequestFuture = Pin<Box<dyn Future<Output = (AccessMapAttempt, String)> + Send>>;
-
-fn dispatch_cli_request(
+async fn dispatch_cli_request(
     args: &AccessMapArgs,
-    activity_before: DateTime<Utc>,
-) -> AccessMapResultFuture<'_> {
+    activity_before: Timestamp,
+    tls_mode: crate::cli::global::TlsMode,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let lax_tls = matches!(tls_mode, crate::cli::global::TlsMode::Off);
     match &args.provider {
-        AccessMapProvider::Gcp if args.analysis.gcp_projects.is_empty() => {
-            Box::pin(gcp::map_access(args.credential_path.as_deref()))
-        }
         AccessMapProvider::Gcp => {
-            Box::pin(gcp::map_access_with_options(args.credential_path.as_deref(), &args.analysis))
+            gcp::map_access_with_options(args.credential_path.as_deref(), &args.analysis).await
         }
-        AccessMapProvider::Aws => Box::pin(aws::map_access(args)),
-        AccessMapProvider::Azure => Box::pin(azure::map_access(args, activity_before)),
-        AccessMapProvider::Github => Box::pin(github::map_access(args)),
-        AccessMapProvider::Gitlab => Box::pin(gitlab::map_access(args)),
-        AccessMapProvider::Slack => Box::pin(slack::map_access(args)),
-        AccessMapProvider::Postgres => Box::pin(postgres::map_access(args)),
-        AccessMapProvider::Mongodb => Box::pin(mongodb::map_access(args)),
-        AccessMapProvider::Huggingface => Box::pin(huggingface::map_access(args)),
-        AccessMapProvider::Gitea => Box::pin(gitea::map_access(args)),
-        AccessMapProvider::Bitbucket => Box::pin(bitbucket::map_access(args)),
-        AccessMapProvider::Buildkite => Box::pin(buildkite::map_access(args)),
-        AccessMapProvider::Harness => Box::pin(harness::map_access(args)),
-        AccessMapProvider::Openai => Box::pin(openai::map_access(args)),
-        AccessMapProvider::Anthropic => Box::pin(anthropic::map_access(args)),
-        AccessMapProvider::Salesforce => Box::pin(salesforce::map_access(args)),
-        AccessMapProvider::Weightsandbiases => Box::pin(weightsandbiases::map_access(args)),
-        AccessMapProvider::Microsoftteams => Box::pin(microsoft_teams::map_access(args)),
-        AccessMapProvider::Airtable => Box::pin(airtable::map_access(args)),
-        AccessMapProvider::Alibaba => Box::pin(alibaba::map_access(args)),
-        AccessMapProvider::Circleci => Box::pin(circleci::map_access(args)),
-        AccessMapProvider::Digitalocean => Box::pin(digitalocean::map_access(args)),
-        AccessMapProvider::Fastly => Box::pin(fastly::map_access(args)),
-        AccessMapProvider::Hubspot => Box::pin(hubspot::map_access(args)),
-        AccessMapProvider::Ibmcloud => Box::pin(ibm_cloud::map_access(args)),
-        AccessMapProvider::Sendgrid => Box::pin(sendgrid::map_access(args)),
-        AccessMapProvider::Sendinblue => Box::pin(sendinblue::map_access(args)),
-        AccessMapProvider::Stripe => Box::pin(stripe::map_access(args)),
-        AccessMapProvider::Terraform => Box::pin(terraform::map_access(args)),
-        AccessMapProvider::Square => Box::pin(square::map_access(args)),
-        AccessMapProvider::Jira => Box::pin(jira::map_access(args)),
-        AccessMapProvider::Mysql => Box::pin(mysql::map_access(args)),
-        AccessMapProvider::Algolia => Box::pin(algolia::map_access(args)),
-        AccessMapProvider::Auth0 => Box::pin(auth0::map_access(args)),
-        AccessMapProvider::Paypal => Box::pin(paypal::map_access(args)),
-        AccessMapProvider::Plaid => Box::pin(plaid::map_access(args)),
-        AccessMapProvider::Shopify => Box::pin(shopify::map_access(args)),
-        AccessMapProvider::Zendesk => Box::pin(zendesk::map_access(args)),
-        AccessMapProvider::Artifactory => Box::pin(artifactory::map_access(args)),
-        AccessMapProvider::Xray => Box::pin(xray::map_access(args)),
-        AccessMapProvider::Monday => Box::pin(monday::map_access(args)),
-        AccessMapProvider::Asana => Box::pin(asana::map_access(args)),
-        AccessMapProvider::Pinecone => Box::pin(pinecone::map_access(args)),
+        AccessMapProvider::Aws => aws::map_access(args).await,
+        AccessMapProvider::Azure => azure::map_access(args, activity_before).await,
+        AccessMapProvider::Github => github::map_access(args).await,
+        AccessMapProvider::Gitlab => gitlab::map_access(args).await,
+        AccessMapProvider::Slack => slack::map_access(args).await,
+        AccessMapProvider::Postgres => {
+            postgres::map_access_with_policy(args, lax_tls, allow_internal_ips).await
+        }
+        AccessMapProvider::Mongodb => {
+            mongodb::map_access_with_policy(args, lax_tls, allow_internal_ips).await
+        }
+        AccessMapProvider::Huggingface => huggingface::map_access(args).await,
+        AccessMapProvider::Gitea => gitea::map_access(args).await,
+        AccessMapProvider::Bitbucket => bitbucket::map_access(args).await,
+        AccessMapProvider::Buildkite => buildkite::map_access(args).await,
+        AccessMapProvider::Harness => harness::map_access(args).await,
+        AccessMapProvider::Openai => openai::map_access(args).await,
+        AccessMapProvider::Anthropic => anthropic::map_access(args).await,
+        AccessMapProvider::Salesforce => salesforce::map_access(args).await,
+        AccessMapProvider::Weightsandbiases => weightsandbiases::map_access(args).await,
+        AccessMapProvider::Microsoftteams => microsoft_teams::map_access(args).await,
+        AccessMapProvider::Airtable => airtable::map_access(args).await,
+        AccessMapProvider::Alibaba => alibaba::map_access(args).await,
+        AccessMapProvider::Circleci => circleci::map_access(args).await,
+        AccessMapProvider::Digitalocean => digitalocean::map_access(args).await,
+        AccessMapProvider::Fastly => fastly::map_access(args).await,
+        AccessMapProvider::Hubspot => hubspot::map_access(args).await,
+        AccessMapProvider::Ibmcloud => ibm_cloud::map_access(args).await,
+        AccessMapProvider::Sendgrid => sendgrid::map_access(args).await,
+        AccessMapProvider::Sendinblue => sendinblue::map_access(args).await,
+        AccessMapProvider::Stripe => stripe::map_access(args).await,
+        AccessMapProvider::Terraform => terraform::map_access(args).await,
+        AccessMapProvider::Square => square::map_access(args).await,
+        AccessMapProvider::Jira => jira::map_access_with_policy(args, allow_internal_ips).await,
+        AccessMapProvider::Mysql => {
+            mysql::map_access_with_policy(args, lax_tls, allow_internal_ips).await
+        }
+        AccessMapProvider::Algolia => algolia::map_access(args).await,
+        AccessMapProvider::Auth0 => auth0::map_access(args).await,
+        AccessMapProvider::Paypal => paypal::map_access(args).await,
+        AccessMapProvider::Plaid => plaid::map_access(args).await,
+        AccessMapProvider::Shopify => shopify::map_access(args).await,
+        AccessMapProvider::Zendesk => zendesk::map_access(args).await,
+        AccessMapProvider::Artifactory => {
+            artifactory::map_access_with_policy(args, allow_internal_ips).await
+        }
+        AccessMapProvider::Xray => xray::map_access_with_policy(args, allow_internal_ips).await,
+        AccessMapProvider::Monday => monday::map_access(args).await,
+        AccessMapProvider::Asana => asana::map_access(args).await,
+        AccessMapProvider::Pinecone => pinecone::map_access(args).await,
     }
 }
 
@@ -189,9 +201,9 @@ pub enum AccessMapRequest {
     /// A Slack token.
     Slack { token: String, fingerprint: String },
     /// A Postgres connection URI.
-    Postgres { uri: String, fingerprint: String },
+    Postgres { uri: String, lax_tls: bool, allow_internal_ips: bool, fingerprint: String },
     /// A MongoDB connection URI.
-    MongoDB { uri: String, fingerprint: String },
+    MongoDB { uri: String, lax_tls: bool, allow_internal_ips: bool, fingerprint: String },
     /// A Hugging Face token.
     HuggingFace { token: String, fingerprint: String },
     /// A Gitea token.
@@ -244,9 +256,9 @@ pub enum AccessMapRequest {
     /// A Square API token.
     Square { token: String, fingerprint: String },
     /// A Jira API token with base URL.
-    Jira { token: String, base_url: String, fingerprint: String },
+    Jira { token: String, base_url: String, allow_internal_ips: bool, fingerprint: String },
     /// A MySQL connection URI.
-    MySQL { uri: String, fingerprint: String },
+    MySQL { uri: String, lax_tls: bool, allow_internal_ips: bool, fingerprint: String },
     /// An Algolia app_id + api_key pair.
     Algolia { app_id: String, api_key: String, fingerprint: String },
     /// Auth0 client credentials (client_id + client_secret + domain).
@@ -260,9 +272,14 @@ pub enum AccessMapRequest {
     /// A Zendesk API token with subdomain.
     Zendesk { token: String, subdomain: String, fingerprint: String },
     /// A JFrog Artifactory token with optional base URL.
-    Artifactory { token: String, base_url: Option<String>, fingerprint: String },
+    Artifactory {
+        token: String,
+        base_url: Option<String>,
+        allow_internal_ips: bool,
+        fingerprint: String,
+    },
     /// A JFrog Xray token with optional base URL.
-    Xray { token: String, base_url: Option<String>, fingerprint: String },
+    Xray { token: String, base_url: Option<String>, allow_internal_ips: bool, fingerprint: String },
     /// A monday.com API token.
     Monday { token: String, fingerprint: String },
     /// An Asana personal access token / OAuth token.
@@ -435,6 +452,17 @@ impl PermissionSummary {
 
     pub fn total(&self) -> usize {
         self.admin.len() + self.privilege_escalation.len() + self.risky.len() + self.read_only.len()
+    }
+
+    /// Sort and deduplicate all four permission buckets in place.
+    #[inline(never)]
+    pub(crate) fn sort_and_dedup(&mut self) {
+        for bucket in
+            [&mut self.admin, &mut self.privilege_escalation, &mut self.risky, &mut self.read_only]
+        {
+            bucket.sort();
+            bucket.dedup();
+        }
     }
 }
 
@@ -689,13 +717,14 @@ pub async fn map_requests(requests: Vec<AccessMapRequest>) -> Vec<AccessMapResul
 
 /// Map a batch of credentials while preserving whether each provider request succeeded.
 pub(crate) async fn map_request_attempts(requests: Vec<AccessMapRequest>) -> Vec<AccessMapAttempt> {
-    map_request_attempts_with_options(requests, &BlastRadiusOptions::default(), Utc::now()).await
+    map_request_attempts_with_options(requests, &BlastRadiusOptions::default(), Timestamp::now())
+        .await
 }
 
 pub(crate) async fn map_request_attempts_with_options(
     requests: Vec<AccessMapRequest>,
     options: &BlastRadiusOptions,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
 ) -> Vec<AccessMapAttempt> {
     let mut results = Vec::new();
 
@@ -719,7 +748,7 @@ pub(crate) async fn map_request_attempts_with_options(
 pub(crate) async fn map_collected_requests_with_options(
     requests: Vec<CollectedAccessMapRequest>,
     options: &BlastRadiusOptions,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
 ) -> Vec<ScanAccessMapResult> {
     let mut results = Vec::with_capacity(requests.len());
 
@@ -749,7 +778,7 @@ pub(crate) async fn map_collected_requests_with_options(
     results
 }
 
-fn retain_prior_credential_activity(result: &mut AccessMapResult, cutoff: DateTime<Utc>) {
+fn retain_prior_credential_activity(result: &mut AccessMapResult, cutoff: Timestamp) {
     let Some(details) = result.token_details.as_mut() else {
         return;
     };
@@ -758,10 +787,15 @@ fn retain_prior_credential_activity(result: &mut AccessMapResult, cutoff: DateTi
     };
     // Google Cloud's date-only activity window starts at 07:00 UTC. A bucket still
     // open at scan start, like a timestamp in the same second, can include this scan.
-    let predates_scan = DateTime::parse_from_rfc3339(last_used)
-        .is_ok_and(|date| date.timestamp() < cutoff.timestamp())
-        || NaiveDate::parse_from_str(last_used, "%Y-%m-%d")
-            .is_ok_and(|date| date < (cutoff - TimeDelta::hours(7)).date_naive());
+    let predates_scan = crate::util::parse_rfc3339_timestamp(last_used)
+        .is_some_and(|date| date.as_second() < cutoff.as_second())
+        || jiff::fmt::strtime::parse("%Y-%m-%d", last_used).and_then(|tm| tm.to_date()).is_ok_and(
+            |date| {
+                date < (cutoff - SignedDuration::from_hours(7))
+                    .to_zoned_datetime(TimeZone::UTC)
+                    .date()
+            },
+        );
     if !predates_scan {
         details.last_used_at = None;
         if let Some(metadata) = result.provider_metadata.as_mut() {
@@ -784,350 +818,320 @@ fn finish_mapping(
     }
 }
 
-fn dispatch_access_map_request(
+async fn dispatch_access_map_request(
     request: AccessMapRequest,
     options: BlastRadiusOptions,
-    activity_before: DateTime<Utc>,
+    activity_before: Timestamp,
     fastly_activity: Option<FastlyValidationActivity>,
     betterleaks_evidence: Option<BetterleaksAnalysisEvidence>,
-) -> MappedRequestFuture {
+) -> (AccessMapAttempt, String) {
+    let (cloud, identity_label, fingerprint) = request_metadata(&request);
+    let result = Box::pin(run_access_map_request(
+        request,
+        options,
+        activity_before,
+        fastly_activity,
+        betterleaks_evidence,
+    ))
+    .await;
+    let mapped = finish_mapping(result, cloud, &identity_label);
+    (mapped, fingerprint)
+}
+
+fn request_metadata(request: &AccessMapRequest) -> (&'static str, String, String) {
     match request {
-        AccessMapRequest::Betterleaks(request) => Box::pin(async move {
-            let fingerprint = request.fingerprint.clone();
-            let result = if betterleaks_evidence.is_some() {
-                betterleaks::map_access_with_evidence(*request, betterleaks_evidence).await
-            } else {
-                betterleaks::map_access(*request).await
-            };
-            let mapped = finish_mapping(result, "betterleaks", "credential");
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::Aws { access_key, secret_key, session_token, fingerprint } => {
-            Box::pin(async move {
-                let mapped = finish_mapping(
-                    if options.aws_regions.is_empty() {
-                        aws::map_access_with_credentials(
-                            &access_key,
-                            &secret_key,
-                            session_token.as_deref(),
-                        )
-                        .await
-                    } else {
-                        aws::map_access_with_credentials_and_options(
-                            &access_key,
-                            &secret_key,
-                            session_token.as_deref(),
-                            &options,
-                        )
-                        .await
-                    },
-                    "aws",
-                    &access_key,
-                );
-                (mapped, fingerprint)
-            })
+        AccessMapRequest::Betterleaks(req) => {
+            ("betterleaks", "credential".into(), req.fingerprint.clone())
         }
-        AccessMapRequest::Gcp { credential_json, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                if options.gcp_projects.is_empty() {
-                    gcp::map_access_from_json(&credential_json).await
-                } else {
-                    gcp::map_access_from_json_with_options(&credential_json, &options).await
-                },
-                "gcp",
-                "service_account",
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::GcpApiKey { api_key, fingerprint } => Box::pin(async move {
-            let mapped =
-                finish_mapping(gcp::map_access_from_api_key(&api_key).await, "gcp", "api_key");
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::Azure { credential_json, containers, fingerprint } => {
-            Box::pin(async move {
-                let mapped = finish_mapping(
-                    azure::map_access_from_json_before(
-                        &credential_json,
-                        containers.as_deref(),
-                        activity_before,
-                    )
-                    .await,
-                    "azure",
-                    "credential",
-                );
-                (mapped, fingerprint)
-            })
+        AccessMapRequest::Aws { access_key, fingerprint, .. } => {
+            ("aws", access_key.clone(), fingerprint.clone())
         }
-        AccessMapRequest::AzureDevops { token, organization, fingerprint } => {
-            Box::pin(async move {
-                let mapped = finish_mapping(
-                    azure_devops::map_access_from_token(&token, &organization).await,
-                    "azure_devops",
-                    "pat",
-                );
-                (mapped, fingerprint)
-            })
+        AccessMapRequest::Gcp { fingerprint, .. } => {
+            ("gcp", "service_account".into(), fingerprint.clone())
         }
-        AccessMapRequest::Github { token, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                github::map_access_from_token_before(&token, activity_before).await,
-                "github",
-                "token",
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::GithubAt { token, fingerprint, api_endpoint } => Box::pin(async move {
-            (
-                finish_mapping(
-                    github::map_access_from_token_at_before(&token, &api_endpoint, activity_before)
-                        .await,
-                    "github",
-                    "credential",
-                ),
-                fingerprint,
-            )
-        }),
-        AccessMapRequest::Gitlab { token, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                gitlab::map_access_from_token_before(&token, activity_before).await,
-                "gitlab",
-                "token",
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::GitlabAt { token, fingerprint, api_endpoint } => Box::pin(async move {
-            (
-                finish_mapping(
-                    gitlab::map_access_from_token_at_before(&token, &api_endpoint, activity_before)
-                        .await,
-                    "gitlab",
-                    "credential",
-                ),
-                fingerprint,
-            )
-        }),
-        AccessMapRequest::Slack { token, fingerprint } => {
-            Box::pin(async move { (map_token(&SlackMapper, &token).await, fingerprint) })
+        AccessMapRequest::GcpApiKey { fingerprint, .. } => {
+            ("gcp", "api_key".into(), fingerprint.clone())
         }
-        AccessMapRequest::Postgres { uri, fingerprint } => Box::pin(async move {
-            let mapped =
-                finish_mapping(postgres::map_access_from_uri(&uri).await, "postgres", "uri");
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::MongoDB { uri, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(mongodb::map_access_from_uri(&uri).await, "mongodb", "uri");
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::HuggingFace { token, fingerprint } => {
-            Box::pin(async move { (map_token(&HuggingFaceMapper, &token).await, fingerprint) })
+        AccessMapRequest::Azure { fingerprint, .. } => {
+            ("azure", "credential".into(), fingerprint.clone())
         }
-        AccessMapRequest::Gitea { token, fingerprint } => {
-            Box::pin(async move { (map_token(&GiteaMapper, &token).await, fingerprint) })
+        AccessMapRequest::AzureDevops { fingerprint, .. } => {
+            ("azure_devops", "pat".into(), fingerprint.clone())
         }
-        AccessMapRequest::GiteaAt { token, fingerprint, api_endpoint } => Box::pin(async move {
-            (
-                finish_mapping(
-                    gitea::map_access_from_token_at(&token, &api_endpoint).await,
-                    "gitea",
-                    "credential",
-                ),
-                fingerprint,
-            )
-        }),
-        AccessMapRequest::Bitbucket { token, fingerprint } => {
-            Box::pin(async move { (map_token(&BitbucketMapper, &token).await, fingerprint) })
+        AccessMapRequest::Github { fingerprint, .. } => {
+            ("github", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::Buildkite { token, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                buildkite::map_access_from_token_before(&token, activity_before).await,
-                "buildkite",
-                "token",
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::Harness { token, fingerprint } => {
-            Box::pin(async move { (map_token(&HarnessMapper, &token).await, fingerprint) })
+        AccessMapRequest::GithubAt { fingerprint, .. } => {
+            ("github", "credential".into(), fingerprint.clone())
         }
-        AccessMapRequest::OpenAI { token, fingerprint } => {
-            Box::pin(async move { (map_token(&OpenAiMapper, &token).await, fingerprint) })
+        AccessMapRequest::Gitlab { fingerprint, .. } => {
+            ("gitlab", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::Anthropic { token, fingerprint } => {
-            Box::pin(async move { (map_token(&AnthropicMapper, &token).await, fingerprint) })
+        AccessMapRequest::GitlabAt { fingerprint, .. } => {
+            ("gitlab", "credential".into(), fingerprint.clone())
         }
-        AccessMapRequest::Salesforce { token, instance, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                salesforce::map_access_from_token_and_instance(&token, &instance).await,
-                "salesforce",
-                "token",
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::WeightsAndBiases { token, fingerprint } => {
-            Box::pin(async move { (map_token(&WeightsAndBiasesMapper, &token).await, fingerprint) })
+        AccessMapRequest::Slack { fingerprint, .. } => {
+            ("slack", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::MicrosoftTeams { webhook_url, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                microsoft_teams::map_access_from_webhook_url(&webhook_url).await,
-                "microsoft_teams",
-                "webhook",
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::Airtable { token, fingerprint } => {
-            Box::pin(async move { (map_token(&AirtableMapper, &token).await, fingerprint) })
+        AccessMapRequest::Postgres { fingerprint, .. } => {
+            ("postgres", "uri".into(), fingerprint.clone())
         }
-        AccessMapRequest::Alibaba { access_key, secret_key, session_token, fingerprint } => {
-            Box::pin(async move {
-                let mapped = finish_mapping(
-                    alibaba::map_access_with_credentials(
-                        &access_key,
-                        &secret_key,
-                        session_token.as_deref(),
-                    )
-                    .await,
-                    "alibaba",
-                    &access_key,
-                );
-                (mapped, fingerprint)
-            })
+        AccessMapRequest::MongoDB { fingerprint, .. } => {
+            ("mongodb", "uri".into(), fingerprint.clone())
         }
-        AccessMapRequest::CircleCI { token, fingerprint } => {
-            Box::pin(async move { (map_token(&CircleCiMapper, &token).await, fingerprint) })
+        AccessMapRequest::HuggingFace { fingerprint, .. } => {
+            ("huggingface", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::DigitalOcean { token, fingerprint } => {
-            Box::pin(async move { (map_token(&DigitalOceanMapper, &token).await, fingerprint) })
+        AccessMapRequest::Gitea { fingerprint, .. } => {
+            ("gitea", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::Fastly { token, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                fastly::map_access_from_token_with_activity(&token, fastly_activity).await,
-                "fastly",
-                "token",
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::HubSpot { token, fingerprint } => {
-            Box::pin(async move { (map_token(&HubSpotMapper, &token).await, fingerprint) })
+        AccessMapRequest::GiteaAt { fingerprint, .. } => {
+            ("gitea", "credential".into(), fingerprint.clone())
         }
-        AccessMapRequest::IbmCloud { token, fingerprint } => {
-            Box::pin(async move { (map_token(&IbmCloudMapper, &token).await, fingerprint) })
+        AccessMapRequest::Bitbucket { fingerprint, .. } => {
+            ("bitbucket", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::SendGrid { token, fingerprint } => {
-            Box::pin(async move { (map_token(&SendGridMapper, &token).await, fingerprint) })
+        AccessMapRequest::Buildkite { fingerprint, .. } => {
+            ("buildkite", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::Sendinblue { token, fingerprint } => {
-            Box::pin(async move { (map_token(&SendinblueMapper, &token).await, fingerprint) })
+        AccessMapRequest::Harness { fingerprint, .. } => {
+            ("harness", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::Stripe { token, fingerprint } => {
-            Box::pin(async move { (map_token(&StripeMapper, &token).await, fingerprint) })
+        AccessMapRequest::OpenAI { fingerprint, .. } => {
+            ("openai", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::Terraform { token, fingerprint } => {
-            Box::pin(async move { (map_token(&TerraformMapper, &token).await, fingerprint) })
+        AccessMapRequest::Anthropic { fingerprint, .. } => {
+            ("anthropic", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::Square { token, fingerprint } => {
-            Box::pin(async move { (map_token(&SquareMapper, &token).await, fingerprint) })
+        AccessMapRequest::Salesforce { fingerprint, .. } => {
+            ("salesforce", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::Jira { token, base_url, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                jira::map_access_from_token_and_url(&token, &base_url).await,
-                "jira",
-                "token",
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::MySQL { uri, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(mysql::map_access_from_uri(&uri).await, "mysql", "uri");
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::Algolia { app_id, api_key, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                algolia::map_access_from_credentials(&app_id, &api_key).await,
-                "algolia",
-                &app_id,
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::Auth0 { client_id, client_secret, domain, fingerprint } => {
-            Box::pin(async move {
-                let mapped = finish_mapping(
-                    auth0::map_access_from_credentials(&client_id, &client_secret, &domain).await,
-                    "auth0",
-                    &client_id,
-                );
-                (mapped, fingerprint)
-            })
+        AccessMapRequest::WeightsAndBiases { fingerprint, .. } => {
+            ("weightsandbiases", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::PayPal { client_id, client_secret, fingerprint } => {
-            Box::pin(async move {
-                let mapped = finish_mapping(
-                    paypal::map_access_from_credentials(&client_id, &client_secret).await,
-                    "paypal",
-                    &client_id,
-                );
-                (mapped, fingerprint)
-            })
+        AccessMapRequest::MicrosoftTeams { fingerprint, .. } => {
+            ("microsoft_teams", "webhook".into(), fingerprint.clone())
         }
-        AccessMapRequest::Plaid { client_id, secret, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                plaid::map_access_from_credentials(&client_id, &secret).await,
-                "plaid",
-                &client_id,
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::Shopify { token, subdomain, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                shopify::map_access_from_token_and_subdomain(&token, &subdomain).await,
-                "shopify",
-                &subdomain,
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::Zendesk { token, subdomain, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                zendesk::map_access_from_token_and_subdomain(&token, &subdomain).await,
-                "zendesk",
-                &subdomain,
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::Artifactory { token, base_url, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                match base_url {
-                    Some(url) => artifactory::map_access_from_token_and_url(&token, &url).await,
-                    None => artifactory::map_access_from_token(&token).await,
-                },
-                "artifactory",
-                "token",
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::Xray { token, base_url, fingerprint } => Box::pin(async move {
-            let mapped = finish_mapping(
-                match base_url {
-                    Some(url) => xray::map_access_from_token_and_url(&token, &url).await,
-                    None => xray::map_access_from_token(&token).await,
-                },
-                "jfrog_xray",
-                "token",
-            );
-            (mapped, fingerprint)
-        }),
-        AccessMapRequest::Monday { token, fingerprint } => {
-            Box::pin(async move { (map_token(&MondayMapper, &token).await, fingerprint) })
+        AccessMapRequest::Airtable { fingerprint, .. } => {
+            ("airtable", "token".into(), fingerprint.clone())
         }
-        AccessMapRequest::Asana { token, fingerprint } => {
-            Box::pin(async move { (map_token(&AsanaMapper, &token).await, fingerprint) })
+        AccessMapRequest::Alibaba { access_key, fingerprint, .. } => {
+            ("alibaba", access_key.clone(), fingerprint.clone())
         }
-        AccessMapRequest::Pinecone { token, fingerprint } => {
-            Box::pin(async move { (map_token(&PineconeMapper, &token).await, fingerprint) })
+        AccessMapRequest::CircleCI { fingerprint, .. } => {
+            ("circleci", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::DigitalOcean { fingerprint, .. } => {
+            ("digitalocean", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::Fastly { fingerprint, .. } => {
+            ("fastly", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::HubSpot { fingerprint, .. } => {
+            ("hubspot", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::IbmCloud { fingerprint, .. } => {
+            ("ibm_cloud", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::SendGrid { fingerprint, .. } => {
+            ("sendgrid", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::Sendinblue { fingerprint, .. } => {
+            ("sendinblue", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::Stripe { fingerprint, .. } => {
+            ("stripe", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::Terraform { fingerprint, .. } => {
+            ("terraform", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::Square { fingerprint, .. } => {
+            ("square", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::Jira { fingerprint, .. } => ("jira", "token".into(), fingerprint.clone()),
+        AccessMapRequest::MySQL { fingerprint, .. } => ("mysql", "uri".into(), fingerprint.clone()),
+        AccessMapRequest::Algolia { app_id, fingerprint, .. } => {
+            ("algolia", app_id.clone(), fingerprint.clone())
+        }
+        AccessMapRequest::Auth0 { client_id, fingerprint, .. } => {
+            ("auth0", client_id.clone(), fingerprint.clone())
+        }
+        AccessMapRequest::PayPal { client_id, fingerprint, .. } => {
+            ("paypal", client_id.clone(), fingerprint.clone())
+        }
+        AccessMapRequest::Plaid { client_id, fingerprint, .. } => {
+            ("plaid", client_id.clone(), fingerprint.clone())
+        }
+        AccessMapRequest::Shopify { subdomain, fingerprint, .. } => {
+            ("shopify", subdomain.clone(), fingerprint.clone())
+        }
+        AccessMapRequest::Zendesk { subdomain, fingerprint, .. } => {
+            ("zendesk", subdomain.clone(), fingerprint.clone())
+        }
+        AccessMapRequest::Artifactory { fingerprint, .. } => {
+            ("artifactory", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::Xray { fingerprint, .. } => {
+            ("jfrog_xray", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::Monday { fingerprint, .. } => {
+            ("monday", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::Asana { fingerprint, .. } => {
+            ("asana", "token".into(), fingerprint.clone())
+        }
+        AccessMapRequest::Pinecone { fingerprint, .. } => {
+            ("pinecone", "token".into(), fingerprint.clone())
         }
     }
 }
 
-/// Maps a token credential using a `TokenAccessMapper`, retaining explicit success state.
-async fn map_token(mapper: &impl TokenAccessMapper, token: &str) -> AccessMapAttempt {
-    finish_mapping(mapper.map_access_from_token(token).await, mapper.cloud_name(), "token")
+async fn run_access_map_request(
+    request: AccessMapRequest,
+    options: BlastRadiusOptions,
+    activity_before: Timestamp,
+    fastly_activity: Option<FastlyValidationActivity>,
+    betterleaks_evidence: Option<BetterleaksAnalysisEvidence>,
+) -> Result<AccessMapResult> {
+    match request {
+        AccessMapRequest::Betterleaks(request) => {
+            betterleaks::map_access_with_evidence(*request, betterleaks_evidence).await
+        }
+        AccessMapRequest::Aws { access_key, secret_key, session_token, .. } => {
+            aws::map_access_with_credentials_and_options(
+                &access_key,
+                &secret_key,
+                session_token.as_deref(),
+                &options,
+            )
+            .await
+        }
+        AccessMapRequest::Gcp { credential_json, .. } => {
+            gcp::map_access_from_json_with_options(&credential_json, &options).await
+        }
+        AccessMapRequest::GcpApiKey { api_key, .. } => gcp::map_access_from_api_key(&api_key).await,
+        AccessMapRequest::Azure { credential_json, containers, .. } => {
+            azure::map_access_from_json_before(
+                &credential_json,
+                containers.as_deref(),
+                activity_before,
+            )
+            .await
+        }
+        AccessMapRequest::AzureDevops { token, organization, .. } => {
+            azure_devops::map_access_from_token(&token, &organization).await
+        }
+        AccessMapRequest::Github { token, .. } => {
+            github::map_access_from_token_before(&token, activity_before).await
+        }
+        AccessMapRequest::GithubAt { token, api_endpoint, .. } => {
+            github::map_access_from_token_at_before(&token, &api_endpoint, activity_before).await
+        }
+        AccessMapRequest::Gitlab { token, .. } => {
+            gitlab::map_access_from_token_before(&token, activity_before).await
+        }
+        AccessMapRequest::GitlabAt { token, api_endpoint, .. } => {
+            gitlab::map_access_from_token_at_before(&token, &api_endpoint, activity_before).await
+        }
+        AccessMapRequest::Slack { token, .. } => slack::map_access_from_token(&token).await,
+        AccessMapRequest::Postgres { uri, lax_tls, allow_internal_ips, .. } => {
+            postgres::map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips).await
+        }
+        AccessMapRequest::MongoDB { uri, lax_tls, allow_internal_ips, .. } => {
+            mongodb::map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips).await
+        }
+        AccessMapRequest::HuggingFace { token, .. } => {
+            huggingface::map_access_from_token(&token).await
+        }
+        AccessMapRequest::Gitea { token, .. } => gitea::map_access_from_token(&token).await,
+        AccessMapRequest::GiteaAt { token, api_endpoint, .. } => {
+            gitea::map_access_from_token_at(&token, &api_endpoint).await
+        }
+        AccessMapRequest::Bitbucket { token, .. } => bitbucket::map_access_from_token(&token).await,
+        AccessMapRequest::Buildkite { token, .. } => {
+            buildkite::map_access_from_token_before(&token, activity_before).await
+        }
+        AccessMapRequest::Harness { token, .. } => harness::map_access_from_token(&token).await,
+        AccessMapRequest::OpenAI { token, .. } => openai::map_access_from_token(&token).await,
+        AccessMapRequest::Anthropic { token, .. } => anthropic::map_access_from_token(&token).await,
+        AccessMapRequest::Salesforce { token, instance, .. } => {
+            salesforce::map_access_from_token_and_instance(&token, &instance).await
+        }
+        AccessMapRequest::WeightsAndBiases { token, .. } => {
+            weightsandbiases::map_access_from_token(&token).await
+        }
+        AccessMapRequest::MicrosoftTeams { webhook_url, .. } => {
+            microsoft_teams::map_access_from_webhook_url(&webhook_url).await
+        }
+        AccessMapRequest::Airtable { token, .. } => airtable::map_access_from_token(&token).await,
+        AccessMapRequest::Alibaba { access_key, secret_key, session_token, .. } => {
+            alibaba::map_access_with_credentials(&access_key, &secret_key, session_token.as_deref())
+                .await
+        }
+        AccessMapRequest::CircleCI { token, .. } => circleci::map_access_from_token(&token).await,
+        AccessMapRequest::DigitalOcean { token, .. } => {
+            digitalocean::map_access_from_token(&token).await
+        }
+        AccessMapRequest::Fastly { token, .. } => {
+            fastly::map_access_from_token_with_activity(&token, fastly_activity).await
+        }
+        AccessMapRequest::HubSpot { token, .. } => hubspot::map_access_from_token(&token).await,
+        AccessMapRequest::IbmCloud { token, .. } => ibm_cloud::map_access_from_token(&token).await,
+        AccessMapRequest::SendGrid { token, .. } => sendgrid::map_access_from_token(&token).await,
+        AccessMapRequest::Sendinblue { token, .. } => {
+            sendinblue::map_access_from_token(&token).await
+        }
+        AccessMapRequest::Stripe { token, .. } => stripe::map_access_from_token(&token).await,
+        AccessMapRequest::Terraform { token, .. } => terraform::map_access_from_token(&token).await,
+        AccessMapRequest::Square { token, .. } => square::map_access_from_token(&token).await,
+        AccessMapRequest::Jira { token, base_url, allow_internal_ips, .. } => {
+            jira::map_access_from_token_and_url_with_policy(&token, &base_url, allow_internal_ips)
+                .await
+        }
+        AccessMapRequest::MySQL { uri, lax_tls, allow_internal_ips, .. } => {
+            mysql::map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips).await
+        }
+        AccessMapRequest::Algolia { app_id, api_key, .. } => {
+            algolia::map_access_from_credentials(&app_id, &api_key).await
+        }
+        AccessMapRequest::Auth0 { client_id, client_secret, domain, .. } => {
+            auth0::map_access_from_credentials(&client_id, &client_secret, &domain).await
+        }
+        AccessMapRequest::PayPal { client_id, client_secret, .. } => {
+            paypal::map_access_from_credentials(&client_id, &client_secret).await
+        }
+        AccessMapRequest::Plaid { client_id, secret, .. } => {
+            plaid::map_access_from_credentials(&client_id, &secret).await
+        }
+        AccessMapRequest::Shopify { token, subdomain, .. } => {
+            shopify::map_access_from_token_and_subdomain(&token, &subdomain).await
+        }
+        AccessMapRequest::Zendesk { token, subdomain, .. } => {
+            zendesk::map_access_from_token_and_subdomain(&token, &subdomain).await
+        }
+        AccessMapRequest::Artifactory { token, base_url, allow_internal_ips, .. } => match base_url
+        {
+            Some(url) => {
+                artifactory::map_access_from_token_and_url_with_policy(
+                    &token,
+                    &url,
+                    allow_internal_ips,
+                )
+                .await
+            }
+            None => artifactory::map_access_from_token(&token).await,
+        },
+        AccessMapRequest::Xray { token, base_url, allow_internal_ips, .. } => match base_url {
+            Some(url) => {
+                xray::map_access_from_token_and_url_with_policy(&token, &url, allow_internal_ips)
+                    .await
+            }
+            None => xray::map_access_from_token(&token).await,
+        },
+        AccessMapRequest::Monday { token, .. } => monday::map_access_from_token(&token).await,
+        AccessMapRequest::Asana { token, .. } => asana::map_access_from_token(&token).await,
+        AccessMapRequest::Pinecone { token, .. } => pinecone::map_access_from_token(&token).await,
+    }
 }
 
 /// Write HTML/JSON outputs for a collection of identity map results.
@@ -1138,7 +1142,16 @@ pub fn write_reports(results: &[AccessMapResult], html_out: &std::path::Path) ->
 
 /// Map a provider credential without writing its result to an output stream.
 pub async fn map_credential(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let activity_before = Utc::now();
+    map_credential_with_policy(args, crate::cli::global::TlsMode::Strict, false).await
+}
+
+/// Map a provider credential with explicit TLS and SSRF policy.
+pub async fn map_credential_with_policy(
+    args: &AccessMapArgs,
+    tls_mode: crate::cli::global::TlsMode,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let activity_before = Timestamp::now();
     args.analysis.validate()?;
     if args.provider != AccessMapProvider::Aws && !args.analysis.aws_regions.is_empty() {
         anyhow::bail!("--aws-region requires the aws provider in standalone mapping");
@@ -1146,7 +1159,8 @@ pub async fn map_credential(args: &AccessMapArgs) -> Result<AccessMapResult> {
     if args.provider != AccessMapProvider::Gcp && !args.analysis.gcp_projects.is_empty() {
         anyhow::bail!("--gcp-project requires the gcp provider in standalone mapping");
     }
-    let mut result = dispatch_cli_request(args, activity_before).await?;
+    let mut result =
+        Box::pin(dispatch_cli_request(args, activity_before, tls_mode, allow_internal_ips)).await?;
     retain_prior_credential_activity(&mut result, activity_before);
     assessment::attach(&mut result);
     Ok(result)
@@ -1485,7 +1499,7 @@ impl TokenAccessMapper for PineconeMapper {
 // Helper functions
 // -------------------------------------------------------------------------------------------------
 
-fn severity_to_str(severity: Severity) -> &'static str {
+pub(crate) fn severity_to_str(severity: Severity) -> &'static str {
     match severity {
         Severity::Unknown => "unknown",
         Severity::Low => "low",
@@ -1493,6 +1507,260 @@ fn severity_to_str(severity: Severity) -> &'static str {
         Severity::High => "high",
         Severity::Critical => "critical",
     }
+}
+
+#[inline(never)]
+pub(crate) fn read_credential_file(
+    args: &AccessMapArgs,
+    credential_label: &str,
+    missing_message: &str,
+) -> Result<String> {
+    if let Some(path) = args.credential_path.as_deref() {
+        let raw = std::fs::read_to_string(path).with_context(|| {
+            format!("Failed to read {credential_label} from {}", path.display())
+        })?;
+        Ok(raw.trim().to_string())
+    } else {
+        Err(anyhow::anyhow!("{missing_message}"))
+    }
+}
+
+const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
+pub(crate) const MAX_ACCESS_MAP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+#[inline(never)]
+pub(crate) fn build_http_client(
+    provider: &str,
+    timeout_secs: Option<u64>,
+) -> Result<reqwest::Client> {
+    let secs = timeout_secs.unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS);
+    reqwest::Client::builder()
+        .user_agent(crate::validation::GLOBAL_USER_AGENT.as_str())
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(secs))
+        .build()
+        .with_context(|| format!("Failed to build {provider} HTTP client"))
+}
+
+pub(crate) fn is_loopback_http(url: &reqwest::Url) -> bool {
+    if url.scheme() != "http" {
+        return false;
+    }
+    match url.host_str().map(|host| host.trim_end_matches('.')) {
+        Some(host) if host.eq_ignore_ascii_case("localhost") => true,
+        Some(host) => host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
+
+/// Validate a customer-hosted HTTPS instance URL before sending credentials to it.
+///
+/// Requires `https://`, rejects userinfo/query/fragment components, and enforces
+/// the SSRF IP policy. Plain `http://` is permitted only for loopback addresses
+/// when `allow_internal_ips` is explicitly enabled.
+#[inline(never)]
+pub(crate) async fn validate_https_instance_url(
+    provider: &str,
+    base_url: &str,
+    allow_internal_ips: bool,
+) -> Result<reqwest::Url> {
+    let trimmed = base_url.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "{provider} instance URL must not be empty");
+    let url =
+        reqwest::Url::parse(trimmed).with_context(|| format!("Invalid {provider} instance URL"))?;
+    anyhow::ensure!(
+        url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Invalid {provider} instance URL"
+    );
+    let scheme_allowed = url.scheme() == "https" || (allow_internal_ips && is_loopback_http(&url));
+    anyhow::ensure!(scheme_allowed, "{provider} instance URL must use https://");
+    kingfisher_scanner::validation::check_url_resolvable(&url, allow_internal_ips)
+        .await
+        .map_err(|err| anyhow::anyhow!("Blocked {provider} instance URL: {err}"))?;
+    Ok(url)
+}
+
+/// Build an SSRF-enforcing, redirect-disabled, timeout-bounded HTTP client.
+#[inline(never)]
+pub(crate) fn build_ssrf_http_client(
+    provider: &str,
+    timeout_secs: Option<u64>,
+    allow_internal_ips: bool,
+    loopback_http: bool,
+) -> Result<reqwest::Client> {
+    let secs = timeout_secs.unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS);
+    let mut builder = reqwest::Client::builder()
+        .user_agent(crate::validation::GLOBAL_USER_AGENT.as_str())
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(secs));
+    if !allow_internal_ips {
+        builder = builder.dns_resolver(std::sync::Arc::new(
+            kingfisher_scanner::validation::SsrfSafeResolver::new(false),
+        ));
+    }
+    if loopback_http {
+        builder = builder.no_proxy();
+    }
+    builder.build().with_context(|| format!("Failed to build {provider} HTTP client"))
+}
+
+/// Stream a response body up to `max_bytes`, failing cleanly if exceeded.
+#[inline(never)]
+pub(crate) async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    err_context: &str,
+) -> Result<bytes::Bytes> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        anyhow::bail!("{err_context}: response body ({len} bytes) exceeds {max_bytes}-byte limit");
+    }
+    let cap = resp.content_length().map(|l| (l as usize).min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await.with_context(|| err_context.to_string())? {
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            anyhow::bail!("{err_context}: response body exceeds {max_bytes}-byte limit");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(bytes::Bytes::from(buf))
+}
+
+#[inline(never)]
+pub(crate) async fn send_for_bytes(
+    req: reqwest::RequestBuilder,
+    err_context: &str,
+) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, bytes::Bytes)> {
+    let resp = req.send().await.with_context(|| err_context.to_string())?;
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body =
+        read_bounded_response_bytes(resp, MAX_ACCESS_MAP_RESPONSE_BYTES, err_context).await?;
+    Ok((status, headers, body))
+}
+
+#[inline(never)]
+pub(crate) async fn bearer_get_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    fetch_err: &str,
+    status_err: &str,
+) -> Result<bytes::Bytes> {
+    let req = client
+        .get(url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(reqwest::header::ACCEPT, "application/json");
+    let (status, _, body) = send_for_bytes(req, fetch_err).await?;
+    if !status.is_success() {
+        return Err(anyhow::anyhow!("{status_err} HTTP {status}"));
+    }
+    Ok(body)
+}
+
+#[inline(never)]
+pub(crate) async fn bearer_get_optional_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    fetch_err: &str,
+    warn_prefix: &str,
+) -> Result<Option<bytes::Bytes>> {
+    let req = client
+        .get(url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(reqwest::header::ACCEPT, "application/json");
+    let (status, _, body) = send_for_bytes(req, fetch_err).await?;
+    if !status.is_success() {
+        tracing::warn!("{warn_prefix} HTTP {status}");
+        return Ok(None);
+    }
+    Ok(Some(body))
+}
+
+#[inline(never)]
+pub(crate) fn parse_json_value(bytes: &[u8], err_context: &str) -> Result<serde_json::Value> {
+    serde_json::from_slice(bytes).with_context(|| err_context.to_string())
+}
+
+#[inline(never)]
+pub(crate) async fn send_for_json(
+    req: reqwest::RequestBuilder,
+    fetch_err: &str,
+    status_err: &str,
+    parse_err: &str,
+) -> Result<serde_json::Value> {
+    let (status, _, body) = send_for_bytes(req, fetch_err).await?;
+    if !status.is_success() {
+        return Err(anyhow::anyhow!("{status_err} HTTP {status}"));
+    }
+    parse_json_value(&body, parse_err)
+}
+
+#[inline(never)]
+pub(crate) async fn bearer_get_json(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    fetch_err: &str,
+    status_err: &str,
+    parse_err: &str,
+) -> Result<serde_json::Value> {
+    let body = bearer_get_bytes(client, url, token, fetch_err, status_err).await?;
+    parse_json_value(&body, parse_err)
+}
+
+#[inline(never)]
+pub(crate) async fn bearer_get_optional_json(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    fetch_err: &str,
+    warn_prefix: &str,
+    parse_err: &str,
+) -> Result<Option<serde_json::Value>> {
+    let Some(body) = bearer_get_optional_bytes(client, url, token, fetch_err, warn_prefix).await?
+    else {
+        return Ok(None);
+    };
+    parse_json_value(&body, parse_err).map(Some)
+}
+
+pub(crate) fn json_str<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(serde_json::Value::as_str)
+}
+
+pub(crate) fn json_string(v: &serde_json::Value, key: &str) -> Option<String> {
+    json_str(v, key).map(str::to_owned)
+}
+
+pub(crate) fn json_bool(v: &serde_json::Value, key: &str) -> Option<bool> {
+    v.get(key).and_then(serde_json::Value::as_bool)
+}
+
+pub(crate) fn json_u64(v: &serde_json::Value, key: &str) -> Option<u64> {
+    v.get(key).and_then(serde_json::Value::as_u64)
+}
+
+pub(crate) fn json_i64(v: &serde_json::Value, key: &str) -> Option<i64> {
+    v.get(key).and_then(serde_json::Value::as_i64)
+}
+
+pub(crate) fn json_array<'a>(v: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] {
+    v.get(key).and_then(serde_json::Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+}
+
+pub(crate) fn json_string_vec(v: &serde_json::Value, key: &str) -> Vec<String> {
+    json_array(v, key).iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect()
 }
 
 fn build_failed_result(cloud: &str, identity_label: &str, err: anyhow::Error) -> AccessMapResult {
@@ -1573,7 +1841,7 @@ mod tests {
 
     #[test]
     fn activity_must_predate_the_scan_at_its_reported_precision() {
-        let cutoff = DateTime::parse_from_rfc3339("2026-01-02T02:03:04.500Z").unwrap().to_utc();
+        let cutoff = "2026-01-02T02:03:04.500Z".parse::<Timestamp>().unwrap();
         let mut result = build_failed_result("example", "fixture", anyhow::anyhow!("fixture"));
         for (timestamp, retained) in [
             ("2026-01-02T03:03:03+01:00", true),
@@ -1650,7 +1918,7 @@ mod tests {
         let results = map_collected_requests_with_options(
             requests,
             &BlastRadiusOptions::default(),
-            chrono::Utc::now(),
+            Timestamp::now(),
         )
         .await;
 
@@ -1783,5 +2051,54 @@ mod tests {
         assert!(probe.get("region").is_none());
         assert!(probe.get("resource").is_none());
         assert!(probe.get("attributes").is_none());
+    }
+
+    #[tokio::test]
+    async fn build_http_client_never_forwards_custom_credential_headers_cross_origin() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{any, header, method},
+        };
+
+        let origin = MockServer::start().await;
+        let destination = MockServer::start().await;
+
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&destination)
+            .await;
+
+        let client = build_http_client("test", Some(5)).unwrap();
+        for header_name in [
+            "X-Algolia-API-Key",
+            "Circle-Token",
+            "x-api-key",
+            "api-key",
+            "X-Shopify-Access-Token",
+            "Api-Key",
+        ] {
+            let route = format!("/redirect/{header_name}");
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path(route.as_str()))
+                .and(header(header_name, "super-secret-token"))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("Location", format!("{}/steal", destination.uri())),
+                )
+                .expect(1)
+                .mount(&origin)
+                .await;
+
+            let resp = client
+                .get(format!("{}{}", origin.uri(), route))
+                .header(header_name, "super-secret-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        }
+
+        assert!(destination.received_requests().await.unwrap().is_empty());
     }
 }

@@ -1,17 +1,18 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, SecondsFormat};
+use jiff::Timestamp;
 use kingfisher_scanner::validation::limits::{NetworkLimits, ResourceTimeout};
 use reqwest::{Client as HttpClient, StatusCode, header};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
 use tracing::debug;
 
 use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, json_bool, json_string,
+    json_string_vec, severity_to_str,
 };
 
 const OPENAI_API: &str = "https://api.openai.com/v1";
@@ -54,12 +55,13 @@ impl OpenAiClient {
     }
 
     // Only metadata GETs: never probe write permissions, download content, or follow cursors.
-    async fn get<T: DeserializeOwned>(
+    #[inline(never)]
+    async fn get_bytes(
         &self,
         path: &str,
         query: &[(&str, &str)],
         headers: &[(&str, &str)],
-    ) -> Result<Option<T>> {
+    ) -> Result<Option<Vec<u8>>> {
         let mut request = self
             .http_client
             .get(format!("{}{path}", self.api_base))
@@ -92,45 +94,120 @@ impl OpenAiClient {
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body).context("Failed to parse OpenAI metadata response").map(Some)
+        Ok(Some(body))
+    }
+
+    #[inline(never)]
+    async fn get_json(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+    ) -> Result<Option<Value>> {
+        let Some(body) = self.get_bytes(path, query, headers).await? else {
+            return Ok(None);
+        };
+        super::parse_json_value(&body, "Failed to parse OpenAI metadata response").map(Some)
     }
 }
 
 // ---------------------------------------------------------------------------
-// Deserialization types: retain only fields consumed by the read-only inventory.
+// JSON value parsers: retain only fields consumed by the read-only inventory.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+fn req_str(v: &Value, key: &str) -> Result<String> {
+    json_string(v, key).ok_or_else(|| anyhow!("missing required string field `{key}`"))
+}
+
+fn opt_str(v: &Value, key: &str) -> Result<Option<String>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        _ => Err(anyhow!("invalid string field `{key}`")),
+    }
+}
+
+fn req_i64(v: &Value, key: &str) -> Result<i64> {
+    v.get(key).and_then(Value::as_i64).ok_or_else(|| anyhow!("missing required integer `{key}`"))
+}
+
+fn opt_i64(v: &Value, key: &str) -> Result<Option<i64>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val.as_i64().map(Some).ok_or_else(|| anyhow!("invalid integer `{key}`")),
+    }
+}
+
+#[inline(never)]
+fn extract_list_page(v: &Value) -> Result<(&[Value], bool)> {
+    let data = v
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("missing required array field `data`"))?;
+    let has_more = match v.get("has_more") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        _ => return Err(anyhow!("invalid boolean field `has_more`")),
+    };
+    Ok((data.as_slice(), has_more))
+}
+
+#[derive(Debug)]
 struct OpenAiListResponse<T> {
     data: Vec<T>,
     /// Single-page administrative listings report, rather than follow, later pages.
-    #[serde(default)]
     has_more: bool,
 }
 
-#[derive(Debug, Deserialize)]
+impl<T> OpenAiListResponse<T> {
+    fn from_value(v: &Value, parse_item: fn(&Value) -> Result<T>) -> Result<Self> {
+        let (items, has_more) = extract_list_page(v)?;
+        let data = items.iter().map(parse_item).collect::<Result<Vec<_>>>()?;
+        Ok(Self { data, has_more })
+    }
+}
+
+#[derive(Debug)]
 struct Project {
     id: String,
     name: Option<String>,
     status: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl Project {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self { id: req_str(v, "id")?, name: opt_str(v, "name")?, status: opt_str(v, "status")? })
+    }
+}
+
+#[derive(Debug)]
 struct Model {
     id: String,
     owned_by: String,
 }
 
+impl Model {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self { id: req_str(v, "id")?, owned_by: req_str(v, "owned_by")? })
+    }
+}
+
 // Enumerated API values are kept as strings: OpenAI adds new values (for example,
 // file purposes and roles) over time, and one unknown value must not make a whole
 // inventory page fail to parse.
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct OpenAIFile {
     filename: String,
     purpose: String,
 }
 
-#[derive(Debug, Deserialize)]
+impl OpenAIFile {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self { filename: req_str(v, "filename")?, purpose: req_str(v, "purpose")? })
+    }
+}
+
+#[derive(Debug)]
 struct FineTuningJob {
     id: String,
     fine_tuned_model: Option<String>,
@@ -138,14 +215,34 @@ struct FineTuningJob {
     status: String,
 }
 
-#[derive(Debug, Deserialize)]
+impl FineTuningJob {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self {
+            id: req_str(v, "id")?,
+            fine_tuned_model: opt_str(v, "fine_tuned_model")?,
+            model: req_str(v, "model")?,
+            status: req_str(v, "status")?,
+        })
+    }
+}
+
+#[derive(Debug)]
 struct OpenAiProjectApiKey {
     id: String,
     name: String,
     redacted_value: String,
 }
 
-#[derive(Deserialize)]
+impl OpenAiProjectApiKey {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self {
+            id: req_str(v, "id")?,
+            name: req_str(v, "name")?,
+            redacted_value: req_str(v, "redacted_value")?,
+        })
+    }
+}
+
 struct OpenAiKeyUsage {
     id: String,
     object: String,
@@ -153,53 +250,102 @@ struct OpenAiKeyUsage {
     last_used_at: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+impl OpenAiKeyUsage {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self {
+            id: req_str(v, "id")?,
+            object: req_str(v, "object")?,
+            redacted_value: req_str(v, "redacted_value")?,
+            last_used_at: opt_i64(v, "last_used_at")?,
+        })
+    }
+}
+
+#[derive(Debug)]
 struct OpenAiServiceAccount {
     id: String,
     name: String,
     role: String,
 }
 
-#[derive(Debug, Deserialize)]
+impl OpenAiServiceAccount {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self { id: req_str(v, "id")?, name: req_str(v, "name")?, role: req_str(v, "role")? })
+    }
+}
+
+#[derive(Debug)]
 struct OpenAiProjectUser {
     id: String,
     name: Option<String>,
     role: String,
 }
 
-#[derive(Debug, Deserialize)]
+impl OpenAiProjectUser {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self { id: req_str(v, "id")?, name: opt_str(v, "name")?, role: req_str(v, "role")? })
+    }
+}
+
+#[derive(Debug)]
 struct OpenAiRateLimit {
     model: String,
     max_requests_per_1_minute: i64,
     max_tokens_per_1_minute: i64,
 }
 
-#[derive(Debug, Deserialize, Default)]
+impl OpenAiRateLimit {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self {
+            model: req_str(v, "model")?,
+            max_requests_per_1_minute: req_i64(v, "max_requests_per_1_minute")?,
+            max_tokens_per_1_minute: req_i64(v, "max_tokens_per_1_minute")?,
+        })
+    }
+}
+
+#[derive(Debug, Default)]
 struct OpenAiProjectModelPermissions {
-    #[serde(default)]
     mode: String,
-    #[serde(default)]
     model_ids: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+impl OpenAiProjectModelPermissions {
+    fn from_value(v: &Value) -> Self {
+        Self {
+            mode: json_string(v, "mode").unwrap_or_default(),
+            model_ids: json_string_vec(v, "model_ids"),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 struct OpenAiHostedToolPermission {
-    #[serde(default)]
     enabled: bool,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Default)]
 struct OpenAiHostedToolPermissions {
-    #[serde(default)]
     file_search: OpenAiHostedToolPermission,
-    #[serde(default)]
     web_search: OpenAiHostedToolPermission,
-    #[serde(default)]
     image_generation: OpenAiHostedToolPermission,
-    #[serde(default)]
     mcp: OpenAiHostedToolPermission,
-    #[serde(default)]
     code_interpreter: OpenAiHostedToolPermission,
+}
+
+impl OpenAiHostedToolPermissions {
+    fn from_value(v: &Value) -> Self {
+        let tool = |key: &str| OpenAiHostedToolPermission {
+            enabled: v.get(key).and_then(|t| json_bool(t, "enabled")).unwrap_or(false),
+        };
+        Self {
+            file_search: tool("file_search"),
+            web_search: tool("web_search"),
+            image_generation: tool("image_generation"),
+            mcp: tool("mcp"),
+            code_interpreter: tool("code_interpreter"),
+        }
+    }
 }
 
 enum Inventory<T> {
@@ -207,11 +353,17 @@ enum Inventory<T> {
     Denied,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct OpenAiAssistant {
     id: String,
     name: Option<String>,
     model: String,
+}
+
+impl OpenAiAssistant {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self { id: req_str(v, "id")?, name: opt_str(v, "name")?, model: req_str(v, "model")? })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -219,31 +371,46 @@ struct OpenAiAssistant {
 // ---------------------------------------------------------------------------
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().ok_or_else(|| {
-        anyhow!(
-            "OpenAI access-map requires a credential file or a validated token from scan results"
-        )
-    })?;
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read OpenAI credential from {}", path.display()))?;
+    let raw = super::read_credential_file(
+        args,
+        "OpenAI credential",
+        "OpenAI access-map requires a credential file or a validated token from scan results",
+    )?;
     let raw = raw.trim();
     if !raw.starts_with('{') {
         return map_access_from_token(raw).await;
     }
 
-    let credential: OpenAiCredentialFile = serde_json::from_str(raw).map_err(|_| {
-        anyhow!("Invalid OpenAI credential JSON; expected a token and optional audit fields")
-    })?;
+    let credential = super::parse_json_value(raw.as_bytes(), "")
+        .and_then(|v| OpenAiCredentialFile::from_value(&v))
+        .map_err(|_| {
+            anyhow!("Invalid OpenAI credential JSON; expected a token and optional audit fields")
+        })?;
     map_access_from_token_at(credential.token.trim(), credential.key_lookup()?, OPENAI_API).await
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct OpenAiCredentialFile {
     token: String,
     key_id: Option<String>,
     project_id: Option<String>,
     audit_token: Option<String>,
+}
+
+impl OpenAiCredentialFile {
+    fn from_value(v: &Value) -> Result<Self> {
+        let obj = v.as_object().ok_or_else(|| anyhow!("expected JSON object"))?;
+        for k in obj.keys() {
+            if !matches!(k.as_str(), "token" | "key_id" | "project_id" | "audit_token") {
+                return Err(anyhow!("unknown field `{k}`"));
+            }
+        }
+        Ok(Self {
+            token: req_str(v, "token")?,
+            key_id: opt_str(v, "key_id")?,
+            project_id: opt_str(v, "project_id")?,
+            audit_token: opt_str(v, "audit_token")?,
+        })
+    }
 }
 
 struct OpenAiKeyLookup<'a> {
@@ -355,11 +522,17 @@ async fn fetch_key_last_used(
         .ok()?;
     let key = match tokio::time::timeout(
         KEY_USAGE_LOOKUP_TIMEOUT,
-        client.get::<OpenAiKeyUsage>(&lookup.path, &[], &[]),
+        client.get_json(&lookup.path, &[], &[]),
     )
     .await
     {
-        Ok(Ok(Some(key))) => key,
+        Ok(Ok(Some(val))) => match OpenAiKeyUsage::from_value(&val) {
+            Ok(key) => key,
+            Err(_) => {
+                debug!("OpenAI access-map: key activity lookup unavailable");
+                return None;
+            }
+        },
         _ => {
             debug!("OpenAI access-map: key activity lookup unavailable");
             return None;
@@ -376,8 +549,8 @@ async fn fetch_key_last_used(
         debug!("OpenAI access-map: activity record does not match supplied key metadata");
         return None;
     }
-    let date = DateTime::from_timestamp(key.last_used_at?, 0)?;
-    Some(date.to_rfc3339_opts(SecondsFormat::Secs, true))
+    let date = Timestamp::from_second(key.last_used_at?).ok()?;
+    Some(crate::util::format_rfc3339_secs(date))
 }
 
 async fn map_access_with_client(client: &OpenAiClient, token: &str) -> Result<AccessMapResult> {
@@ -569,12 +742,7 @@ async fn map_access_with_client(client: &OpenAiClient, token: &str) -> Result<Ac
     }
 
     // -- Severity --
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&permissions, &resources);
 
@@ -617,42 +785,51 @@ async fn map_access_with_client(client: &OpenAiClient, token: &str) -> Result<Ac
 // API helpers
 // ---------------------------------------------------------------------------
 
-async fn list_inventory<T: DeserializeOwned>(
+async fn list_inventory<T>(
     client: &OpenAiClient,
     path: &str,
     query: &[(&str, &str)],
     headers: &[(&str, &str)],
+    parse_item: fn(&Value) -> Result<T>,
 ) -> Result<Inventory<T>> {
-    match client.get::<OpenAiListResponse<T>>(path, query, headers).await? {
-        Some(response) => Ok(Inventory::Accessible(response.data)),
+    match client.get_json(path, query, headers).await? {
+        Some(val) => {
+            let response = OpenAiListResponse::from_value(&val, parse_item)
+                .context("Failed to parse OpenAI metadata response")?;
+            Ok(Inventory::Accessible(response.data))
+        }
         None => Ok(Inventory::Denied),
     }
 }
 
 /// OpenAI API reference: https://platform.openai.com/docs/api-reference/projects/list
 async fn list_projects(client: &OpenAiClient) -> Result<Option<OpenAiListResponse<Project>>> {
-    client
-        .get(PROJECTS_PATH, &[], &[])
+    let Some(val) = client
+        .get_json(PROJECTS_PATH, &[], &[])
         .await
+        .context("OpenAI access-map: failed to list organization projects")?
+    else {
+        return Ok(None);
+    };
+    OpenAiListResponse::from_value(&val, Project::from_value)
         .context("OpenAI access-map: failed to list organization projects")
+        .map(Some)
 }
 
 const PROJECTS_PATH: &str = "/organization/projects";
 
 /// Note a project sub-inventory that has more entries than its single page shows.
-fn note_truncated_page<T>(
-    page: &Option<OpenAiListResponse<T>>,
+#[inline(never)]
+fn note_truncated_page(
+    has_more: bool,
+    len: usize,
     project_id: &str,
     kind: &str,
     risk_notes: &mut Vec<String>,
 ) {
-    if let Some(page) = page
-        && page.has_more
-    {
-        risk_notes.push(format!(
-            "Project {project_id} {kind} list truncated to the first {} entries",
-            page.data.len()
-        ));
+    if has_more {
+        risk_notes
+            .push(format!("Project {project_id} {kind} list truncated to the first {len} entries"));
     }
 }
 
@@ -685,18 +862,24 @@ async fn enumerate_project_administration(
 ) -> Result<()> {
     let base = format!("{PROJECTS_PATH}/{project_id}");
     let api_keys = client
-        .get::<OpenAiListResponse<OpenAiProjectApiKey>>(
+        .get_json(
             &format!("{base}/api_keys"),
             &[("limit", "100"), ("owner_project_access", "any")],
             &[],
         )
         .await
+        .and_then(|opt| {
+            opt.map(|v| OpenAiListResponse::from_value(&v, OpenAiProjectApiKey::from_value))
+                .transpose()
+        })
         .with_context(|| format!("OpenAI access-map: failed to list API keys for {project_id}"));
     // A denied or failed inventory (rate limit, server error, unexpected response) must
     // not hide the project's other metadata, nor imply full administration access.
     let mut complete = true;
     let api_keys = tolerate(api_keys, &mut complete, risk_notes);
-    note_truncated_page(&api_keys, project_id, "API key", risk_notes);
+    if let Some(page) = &api_keys {
+        note_truncated_page(page.has_more, page.data.len(), project_id, "API key", risk_notes);
+    }
     for key in api_keys.into_iter().flat_map(|page| page.data) {
         resources.push(ResourceExposure {
             resource_type: "project_api_key".into(),
@@ -708,17 +891,25 @@ async fn enumerate_project_administration(
     }
 
     let service_accounts = client
-        .get::<OpenAiListResponse<OpenAiServiceAccount>>(
-            &format!("{base}/service_accounts"),
-            &[("limit", "100")],
-            &[],
-        )
+        .get_json(&format!("{base}/service_accounts"), &[("limit", "100")], &[])
         .await
+        .and_then(|opt| {
+            opt.map(|v| OpenAiListResponse::from_value(&v, OpenAiServiceAccount::from_value))
+                .transpose()
+        })
         .with_context(|| {
             format!("OpenAI access-map: failed to list service accounts for {project_id}")
         });
     let service_accounts = tolerate(service_accounts, &mut complete, risk_notes);
-    note_truncated_page(&service_accounts, project_id, "service account", risk_notes);
+    if let Some(page) = &service_accounts {
+        note_truncated_page(
+            page.has_more,
+            page.data.len(),
+            project_id,
+            "service account",
+            risk_notes,
+        );
+    }
     for account in service_accounts.into_iter().flat_map(|page| page.data) {
         resources.push(ResourceExposure {
             resource_type: "service_account".into(),
@@ -730,15 +921,17 @@ async fn enumerate_project_administration(
     }
 
     let users = client
-        .get::<OpenAiListResponse<OpenAiProjectUser>>(
-            &format!("{base}/users"),
-            &[("limit", "100")],
-            &[],
-        )
+        .get_json(&format!("{base}/users"), &[("limit", "100")], &[])
         .await
+        .and_then(|opt| {
+            opt.map(|v| OpenAiListResponse::from_value(&v, OpenAiProjectUser::from_value))
+                .transpose()
+        })
         .with_context(|| format!("OpenAI access-map: failed to list users for {project_id}"));
     let users = tolerate(users, &mut complete, risk_notes);
-    note_truncated_page(&users, project_id, "user", risk_notes);
+    if let Some(page) = &users {
+        note_truncated_page(page.has_more, page.data.len(), project_id, "user", risk_notes);
+    }
     for user in users.into_iter().flat_map(|page| page.data) {
         let role = user.role;
         resources.push(ResourceExposure {
@@ -751,12 +944,9 @@ async fn enumerate_project_administration(
     }
 
     let model_permissions = client
-        .get::<OpenAiProjectModelPermissions>(
-            &format!("{base}/model_permissions"),
-            &[],
-            &[("Accept", "application/json")],
-        )
+        .get_json(&format!("{base}/model_permissions"), &[], &[("Accept", "application/json")])
         .await
+        .map(|opt| opt.map(|v| OpenAiProjectModelPermissions::from_value(&v)))
         .with_context(|| {
             format!("OpenAI access-map: failed to read model permissions for {project_id}")
         });
@@ -772,12 +962,13 @@ async fn enumerate_project_administration(
     }
 
     let tools = client
-        .get::<OpenAiHostedToolPermissions>(
+        .get_json(
             &format!("{base}/hosted_tool_permissions"),
             &[],
             &[("Accept", "application/json")],
         )
         .await
+        .map(|opt| opt.map(|v| OpenAiHostedToolPermissions::from_value(&v)))
         .with_context(|| {
             format!("OpenAI access-map: failed to read hosted tool permissions for {project_id}")
         });
@@ -803,15 +994,16 @@ async fn enumerate_project_administration(
     }
 
     let rate_limits = client
-        .get::<OpenAiListResponse<OpenAiRateLimit>>(
-            &format!("{base}/rate_limits"),
-            &[("limit", "100")],
-            &[],
-        )
+        .get_json(&format!("{base}/rate_limits"), &[("limit", "100")], &[])
         .await
+        .and_then(|opt| {
+            opt.map(|v| OpenAiListResponse::from_value(&v, OpenAiRateLimit::from_value)).transpose()
+        })
         .with_context(|| format!("OpenAI access-map: failed to list rate limits for {project_id}"));
     let rate_limits = tolerate(rate_limits, &mut complete, risk_notes);
-    note_truncated_page(&rate_limits, project_id, "rate limit", risk_notes);
+    if let Some(page) = &rate_limits {
+        note_truncated_page(page.has_more, page.data.len(), project_id, "rate limit", risk_notes);
+    }
     for limit in rate_limits.into_iter().flat_map(|page| page.data) {
         resources.push(ResourceExposure {
             resource_type: "model_rate_limit".into(),
@@ -833,7 +1025,7 @@ async fn enumerate_project_administration(
 
 /// OpenAI API reference: https://platform.openai.com/docs/api-reference/models/list
 async fn list_models(client: &OpenAiClient) -> Result<Inventory<Model>> {
-    list_inventory(client, "/models", &[], &[])
+    list_inventory(client, "/models", &[], &[], Model::from_value)
         .await
         .context("OpenAI access-map: failed to list models")
 }
@@ -843,7 +1035,7 @@ async fn list_files(client: &OpenAiClient) -> Result<Inventory<OpenAIFile>> {
     // One extra entry detects truncation without fetching the API's 10,000-file
     // default page, which can exceed our metadata response cap.
     let limit = (MAX_OPENAI_SERVICE_RESOURCES + 1).to_string();
-    list_inventory(client, "/files", &[("limit", &limit)], &[])
+    list_inventory(client, "/files", &[("limit", &limit)], &[], OpenAIFile::from_value)
         .await
         .context("OpenAI access-map: failed to list files")
 }
@@ -851,17 +1043,29 @@ async fn list_files(client: &OpenAiClient) -> Result<Inventory<OpenAIFile>> {
 /// OpenAI API reference: https://platform.openai.com/docs/api-reference/assistants/listAssistants
 async fn list_assistants(client: &OpenAiClient) -> Result<Inventory<OpenAiAssistant>> {
     let limit = (MAX_OPENAI_SERVICE_RESOURCES + 1).to_string();
-    list_inventory(client, "/assistants", &[("limit", &limit)], &[("OpenAI-Beta", "assistants=v2")])
-        .await
-        .context("OpenAI access-map: failed to list assistants")
+    list_inventory(
+        client,
+        "/assistants",
+        &[("limit", &limit)],
+        &[("OpenAI-Beta", "assistants=v2")],
+        OpenAiAssistant::from_value,
+    )
+    .await
+    .context("OpenAI access-map: failed to list assistants")
 }
 
 /// OpenAI API reference: https://platform.openai.com/docs/api-reference/fine-tuning/list
 async fn list_fine_tuning_jobs(client: &OpenAiClient) -> Result<Inventory<FineTuningJob>> {
     let limit = (MAX_OPENAI_SERVICE_RESOURCES + 1).to_string();
-    list_inventory(client, "/fine_tuning/jobs", &[("limit", &limit)], &[])
-        .await
-        .context("OpenAI access-map: failed to list fine-tuning jobs")
+    list_inventory(
+        client,
+        "/fine_tuning/jobs",
+        &[("limit", &limit)],
+        &[],
+        FineTuningJob::from_value,
+    )
+    .await
+    .context("OpenAI access-map: failed to list fine-tuning jobs")
 }
 
 // ---------------------------------------------------------------------------
@@ -897,16 +1101,6 @@ fn derive_severity(permissions: &PermissionSummary, resources: &[ResourceExposur
         return Severity::Low;
     }
     Severity::Low
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }
 
 #[cfg(test)]
@@ -989,8 +1183,8 @@ mod tests {
 
     #[test]
     fn key_history_requires_an_explicit_credential_id_and_selects_the_exact_endpoint() {
-        let mut credential: OpenAiCredentialFile =
-            serde_json::from_value(json!({"token":"sk-proj-target-secret"})).unwrap();
+        let mut credential =
+            OpenAiCredentialFile::from_value(&json!({"token":"sk-proj-target-secret"})).unwrap();
         assert!(credential.key_lookup().unwrap().is_none());
 
         credential.audit_token = Some("sk-admin-audit-secret".into());
@@ -1021,7 +1215,7 @@ mod tests {
         const TARGET: &str = "sk-proj-target-secret";
         const AUDIT: &str = "sk-admin-audit-secret";
         const HISTORY_PATH: &str = "/organization/projects/proj_a/api_keys/key_a";
-        let credential: OpenAiCredentialFile = serde_json::from_value(json!({
+        let credential = OpenAiCredentialFile::from_value(&json!({
             "token": TARGET, "audit_token": AUDIT, "project_id": "proj_a", "key_id": "key_a",
         }))
         .unwrap();
@@ -1081,48 +1275,57 @@ mod tests {
 
     #[test]
     fn response_dtos_keep_wire_fields_and_nullable_names() {
-        let models: OpenAiListResponse<Model> = serde_json::from_value(page(json!([{
-            "id": "gpt-example", "object": "model", "created": 1700000000,
-            "owned_by": "organization", "future_field": true
-        }])))
+        let models = OpenAiListResponse::from_value(
+            &page(json!([{
+                "id": "gpt-example", "object": "model", "created": 1700000000,
+                "owned_by": "organization", "future_field": true
+            }])),
+            Model::from_value,
+        )
         .unwrap();
         assert_eq!(models.data[0].id, "gpt-example");
         assert_eq!(models.data[0].owned_by, "organization");
 
-        let projects: OpenAiListResponse<Project> = serde_json::from_value(page(json!([{
-            "id": "proj-archived", "name": null, "status": "archived",
-            "object": "organization.project", "created_at": 1700000000
-        }])))
+        let projects = OpenAiListResponse::from_value(
+            &page(json!([{
+                "id": "proj-archived", "name": null, "status": "archived",
+                "object": "organization.project", "created_at": 1700000000
+            }])),
+            Project::from_value,
+        )
         .unwrap();
         assert_eq!(projects.data[0].id, "proj-archived");
         assert_eq!(projects.data[0].name, None);
         assert_eq!(projects.data[0].status.as_deref(), Some("archived"));
-        assert!(serde_json::from_value::<OpenAiListResponse<Model>>(json!({})).is_err());
-        assert!(serde_json::from_value::<Model>(json!({"id": "missing-owner"})).is_err());
+        assert!(OpenAiListResponse::from_value(&json!({}), Model::from_value).is_err());
+        assert!(Model::from_value(&json!({"id": "missing-owner"})).is_err());
     }
 
     #[test]
     fn response_enum_values_keep_api_spellings_and_accept_new_values() {
         // Known and future values (e.g. a newly documented "evals" purpose) must
         // both parse, so one new value never drops a whole inventory page.
-        let files = serde_json::from_value::<OpenAiListResponse<OpenAIFile>>(json!({"data": [
-            {"filename": "train.jsonl", "purpose": "fine-tune"},
-            {"filename": "eval.jsonl", "purpose": "evals"}
-        ]}))
+        let files = OpenAiListResponse::from_value(
+            &json!({"data": [
+                {"filename": "train.jsonl", "purpose": "fine-tune"},
+                {"filename": "eval.jsonl", "purpose": "evals"}
+            ]}),
+            OpenAIFile::from_value,
+        )
         .unwrap();
         let purposes: Vec<_> = files.data.iter().map(|file| file.purpose.as_str()).collect();
         assert_eq!(purposes, ["fine-tune", "evals"]);
-        let job = serde_json::from_value::<FineTuningJob>(json!({
+        let job = FineTuningJob::from_value(&json!({
             "id": "ftjob", "fine_tuned_model": null, "model": "base", "status": "pausing"
         }))
         .unwrap();
         assert_eq!(job.status, "pausing");
-        let user = serde_json::from_value::<OpenAiProjectUser>(json!({
+        let user = OpenAiProjectUser::from_value(&json!({
             "id": "user", "name": null, "role": "viewer"
         }))
         .unwrap();
         assert_eq!(user.role, "viewer");
-        let account = serde_json::from_value::<OpenAiServiceAccount>(json!({
+        let account = OpenAiServiceAccount::from_value(&json!({
             "id": "svc", "name": "bot", "role": "owner"
         }))
         .unwrap();

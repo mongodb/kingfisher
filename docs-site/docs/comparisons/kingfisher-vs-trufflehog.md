@@ -30,6 +30,11 @@ Each row shows the median of five detection-only trials on the same machine.
 
 [Full timings and methodology](../reference/comparison.md#runtime-comparison-seconds)
 
+Kingfisher 2.24.0 also ships **83–91% smaller uncompressed executables** across Linux,
+macOS, and Windows (`15.8–22.9 MB` vs. `119.3–189.3 MB` for TruffleHog v3.100.2)
+without relying on UPX packing.
+[Binary size comparison and UPX trade-offs](../reference/comparison.md#binary-size-comparison)
+
 ## Build your own scanner
 
 Embed the native engine and build the scanner your team needs. Choose the

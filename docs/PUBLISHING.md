@@ -22,18 +22,23 @@ The manifests currently prepare these releases; a Git tag does not override Carg
 
 | Package | Version | Published targets |
 | ------- | ------- | ----------------- |
-| `kingfisher-core` | `3.0.0` | `kingfisher_core` library |
-| `kingfisher-rules` | `4.0.2` | `kingfisher_rules` library |
-| `kingfisher-scanner` | `5.0.2` | `kingfisher_scanner` library |
-| `kingfisher-bin` | `2.23.0` | `kingfisher` executable and library |
+| `kingfisher-core` | `3.0.1` | `kingfisher_core` library |
+| `kingfisher-rules` | `4.1.0` | `kingfisher_rules` library |
+| `kingfisher-scanner` | `6.0.0` | `kingfisher_scanner` library |
+| `kingfisher-bin` | `2.24.0` | `kingfisher` executable and library |
 
 The Python SDK (`kingfisher-secret-scanner`) is independently versioned at
-`1.7.3` in `crates/kingfisher-python/Cargo.toml`. Python modules share that version.
-The prepared npm SDK uses **1.1.3** in `crates/kingfisher-node/Cargo.toml` and
+`1.7.4` in `crates/kingfisher-python/Cargo.toml`. Python modules share that version.
+The prepared npm SDK uses **1.1.4** in `crates/kingfisher-node/Cargo.toml` and
 `javascript/package.json`, with six same-version native packages. Versions remain
 independent, but release triggers share the coordinated build gate below.
 
 The libraries follow semantic versioning and do not inherit the CLI version.
+Scanner 6.0.0 changes the public return types of the MySQL and PostgreSQL URL
+parsers under the `validation` feature. See the [migration guide](LIBRARY.md#dependency-modernization-migration).
+Rules 4.1.0 adds public helpers for dependency checks and candidate filtering.
+Core 3.0.1 reduces the enabled Git features and remains compatible with 3.0.0.
+
 Core 3.0.0 and scanner 5.0.0 migrate public Git types (`gix::ObjectId`, `gix::date::Time`,
 and `gix::Error`) to `gix` 0.91. Rules 4.0.0 adds a public `expr_semantics` field to
 `BetterleaksValidation`, and scanner 5.0.0 exposes the updated core and rule types.
@@ -95,7 +100,7 @@ Makefile targets mount this directory read-only; source builds remain explicit.
 After publishing, consumers can install the CLI with:
 
 ```sh
-cargo install --locked kingfisher-bin --version 2.23.0
+cargo install --locked kingfisher-bin --version 2.24.0
 ```
 
 This installs the `kingfisher` command. See [library usage](LIBRARY.md#quick-start)
@@ -243,24 +248,24 @@ cargo test --locked -p kingfisher-core -p kingfisher-rules -p kingfisher-scanner
 cargo test --locked -p kingfisher-scanner --all-features
 ```
 
-Before compatible releases, compare each library against its last published version
-in the same major, both without optional features and with all features. Baselines
-are independent: after the releases above are published, for example:
+Compare each library against its last published version with and without optional
+features. For the 2.24.0 release, use these baselines with a version of
+`cargo-semver-checks` compatible with the workspace toolchain.
 
 ```sh
 for feature_set in --only-explicit-features --all-features; do
-  cargo semver-checks -p kingfisher-core --baseline-version 2.0.0 "$feature_set"
-  cargo semver-checks -p kingfisher-rules --baseline-version 3.2.1 "$feature_set"
-  cargo semver-checks -p kingfisher-scanner --baseline-version 4.0.0 "$feature_set"
+  cargo semver-checks -p kingfisher-core --baseline-version 3.0.0 "$feature_set"
+  cargo semver-checks -p kingfisher-rules --baseline-version 4.0.2 "$feature_set"
+  cargo semver-checks -p kingfisher-scanner --baseline-version 5.0.2 "$feature_set"
 done
 ```
 
-Use an installed `cargo-semver-checks` release compatible with the Rust toolchain.
-Before the releases above are published, compare core against 1.0.6, rules against
-3.2.0, and scanner against 3.0.3. Review the intentional core/scanner dependency-type
-breaks and the root library's changes against `kingfisher-bin` 2.18.1 using the
+Core and rules must remain compatible with their respective baselines. Review the
+changed database parser return types in scanner 6.0 and the application library's
+new CLI fields and `jiff` timestamp signature changes against 2.23.0 using the
 [dependency migration notes](LIBRARY.md#dependency-modernization-migration).
-Rules 3.2.1 must remain compatible with its published 3.2.0 baseline.
+After publication, use the newly published versions as the next baselines.
+
 For the earlier rules/scanner 3.0.0 release, the intentional break was against
 the published 2.0.0 releases; retain the [3.0 migration notes](LIBRARY.md#migrating-to-rules-and-scanner-30).
 Do not treat a major bump as permission for unrelated breaks. The historical
@@ -549,7 +554,7 @@ OIDC or tag-write permission. Build runners remain read-only. Use those exact
 publisher pins for local publishing setup as well; consumer runtime support is
 separate. Self-hosted publishers are unsupported.
 
-The prepared SDK version is **1.1.3**. Synchronize the Node crate, all seven npm
+The prepared SDK version is **1.1.4**. Synchronize the Node crate, all seven npm
 manifests, `Cargo.lock` and `javascript/package-lock.json`, then regenerate rule
 provenance after lockfile changes. Merge the reviewed version bump into upstream
 `main`. **An npm release tag is required**; merging alone does not authorize npm
@@ -685,7 +690,7 @@ Python 3.11+ is required for the publishing helper. From a clean checkout contai
 only tracked inputs, build fresh verified archives and inspect the plan without publishing:
 
 ```sh
-python3 scripts/publish-crates.py --package --tag v2.23.0
+python3 scripts/publish-crates.py --package --tag v2.24.0
 python3 -m unittest discover -s scripts/tests -v
 ```
 

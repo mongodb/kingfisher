@@ -113,6 +113,7 @@ struct MarshalReader<'a> {
     refs: Vec<()>,
     strings: Vec<u8>,
     total_extracted: usize,
+    truncated: bool,
     depth: usize,
     resources: crate::archive::limits::ResourceLimits,
     max_output_bytes: Option<usize>,
@@ -127,6 +128,7 @@ impl<'a> MarshalReader<'a> {
             refs: Vec::new(),
             strings: Vec::new(),
             total_extracted: 0,
+            truncated: false,
             depth: 0,
             resources: crate::archive::limits::ResourceLimits::default(),
             max_output_bytes: None,
@@ -184,10 +186,11 @@ impl<'a> MarshalReader<'a> {
                 return Err(ExtractionLimitExceeded::Bytes.into());
             }
         }
-        if self.resources.reached(self.total_extracted, MAX_TOTAL_BYTES) {
+        if data.is_empty() {
             return Ok(());
         }
-        if data.is_empty() {
+        if self.resources.reached(self.total_extracted, MAX_TOTAL_BYTES) {
+            self.truncated = true;
             return Ok(());
         }
         if !self.strings.is_empty() {
@@ -196,6 +199,9 @@ impl<'a> MarshalReader<'a> {
         }
         let allowed = MAX_TOTAL_BYTES.saturating_sub(self.total_extracted);
         let take = self.resources.cap(data.len(), allowed);
+        if take < data.len() {
+            self.truncated = true;
+        }
         self.strings.extend_from_slice(&data[..take]);
         self.total_extracted += take;
         Ok(())
@@ -208,6 +214,7 @@ impl<'a> MarshalReader<'a> {
             if self.max_output_bytes.is_none()
                 && self.resources.reached(self.total_extracted, MAX_TOTAL_BYTES)
             {
+                self.truncated = true;
                 break;
             }
             match next {
@@ -413,6 +420,18 @@ pub fn extract_pyc_strings_with_limits(
     path: &Path,
     resources: crate::archive::limits::ResourceLimits,
 ) -> Result<Vec<u8>> {
+    extract_pyc_strings_with_limits_status(path, resources).map(|(strings, _)| strings)
+}
+
+/// Extract string constants from a `.pyc` file together with whether the entire
+/// marshal payload was consumed without parse errors or trailing bytes.
+///
+/// When the returned boolean is `false`, callers should also scan the raw file
+/// bytes so polyglot or partially corrupt `.pyc` files cannot hide secrets.
+pub fn extract_pyc_strings_with_limits_status(
+    path: &Path,
+    resources: crate::archive::limits::ResourceLimits,
+) -> Result<(Vec<u8>, bool)> {
     let data = std::fs::read(path)
         .with_context(|| format!("failed to read .pyc file: {}", path.display()))?;
 
@@ -442,6 +461,7 @@ pub fn extract_pyc_strings_from_bytes_with_budget(
         control,
         true,
     )
+    .map(|(strings, _)| strings)
 }
 
 fn extract_pyc_data(
@@ -451,7 +471,7 @@ fn extract_pyc_data(
     max_bytes: Option<usize>,
     control: &ScanControl,
     strict: bool,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, bool)> {
     if data.len() < 8 {
         bail!("file too small to be a valid .pyc: {} bytes", data.len());
     }
@@ -466,7 +486,7 @@ fn extract_pyc_data(
         Some(info) => info,
         None => {
             debug!("unsupported .pyc magic number {magic} in {}, skipping", label);
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
     };
 
@@ -476,15 +496,35 @@ fn extract_pyc_data(
 
     let marshal_data = &data[header_size..];
     if marshal_data.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), true));
     }
 
     let mut reader = MarshalReader::new(marshal_data, code_format);
     reader.resources = resources;
     reader.max_output_bytes = max_bytes;
     reader.control = control.clone();
+    let mut complete = true;
     match reader.read_object() {
-        Ok(()) => {}
+        Ok(()) => {
+            if reader.truncated {
+                complete = false;
+            }
+            let consumed = reader.cursor.position() as usize;
+            if consumed < marshal_data.len() {
+                if strict {
+                    bail!(
+                        "trailing unparsed bytes after .pyc marshal object ({} remaining)",
+                        marshal_data.len() - consumed
+                    );
+                }
+                debug!(
+                    "trailing unparsed bytes in {} ({} bytes after marshal object)",
+                    label,
+                    marshal_data.len() - consumed
+                );
+                complete = false;
+            }
+        }
         Err(e) => {
             control.check()?;
             if strict || e.downcast_ref::<ExtractionLimitExceeded>().is_some() {
@@ -495,10 +535,11 @@ fn extract_pyc_data(
                 label,
                 reader.strings.len()
             );
+            complete = false;
         }
     }
 
-    Ok(reader.strings)
+    Ok((reader.strings, complete))
 }
 
 #[cfg(test)]
@@ -949,5 +990,34 @@ mod controlled_tests {
             extract_pyc_strings_from_bytes_with_budget(&data, 1024, &ScanControl::default())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn trailing_polyglot_bytes_fail_strict_and_mark_status_incomplete() -> Result<()> {
+        let data = bytecode(b"z\x05decoyTRAILING_SECRET_PAYLOAD");
+        assert!(
+            extract_pyc_strings_from_bytes_with_budget(&data, 1024, &ScanControl::default())
+                .is_err(),
+            "strict mode must reject trailing unparsed bytes"
+        );
+        let tmp = tempfile::NamedTempFile::new()?;
+        std::fs::write(tmp.path(), &data)?;
+        let (strings, complete) = extract_pyc_strings_with_limits_status(
+            tmp.path(),
+            crate::archive::limits::ResourceLimits::default(),
+        )?;
+        assert_eq!(strings, b"decoy");
+        assert!(!complete, "non-strict mode must signal incomplete parse on trailing bytes");
+
+        // Partial marshal error after valid decoy string also reports complete = false.
+        let corrupt = bytecode(b")\x02z\x05decoy?");
+        std::fs::write(tmp.path(), &corrupt)?;
+        let (strings, complete) = extract_pyc_strings_with_limits_status(
+            tmp.path(),
+            crate::archive::limits::ResourceLimits::default(),
+        )?;
+        assert_eq!(strings, b"decoy");
+        assert!(!complete, "partial marshal parse must signal incomplete status");
+        Ok(())
     }
 }

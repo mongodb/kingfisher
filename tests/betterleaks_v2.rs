@@ -71,29 +71,23 @@ fn rc7_mapbox_builtins_scan_bare_tokens_and_apply_payload_filters() {
 }
 
 #[test]
-fn veles_precedence_preserves_heroku_tokens_outside_veles_boundaries() {
+fn heroku_v2_betterleaks_rule_matches_all_suffixes_and_resolves_legacy_veles_alias() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("heroku.txt");
     let report = directory.path().join("report.json");
     let body: String = "Ab3DeF9gHk2mNp6Qr8St0Vw1".chars().cycle().take(57).collect();
     let mut tokens = Vec::new();
     let mut expected = Vec::new();
-    for (last, id) in [
-        ("A", "veles.secrets/herokuplatformkey"),
-        ("_", "veles.secrets/herokuplatformkey"),
-        ("-", "betterleaks.heroku-api-key-v2"),
-    ] {
+    for last in ["A", "_", "-"] {
         let token = format!("HRKU-AA{body}{last}");
         tokens.push(token.clone());
-        expected.push((id.to_string(), token));
+        expected.push(("betterleaks.heroku-api-key-v2".to_string(), token));
     }
     fs::write(&input, tokens.join("\n")).unwrap();
     Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
         .arg("scan")
         .arg(&input)
         .args([
-            "--rule",
-            "betterleaks.heroku-api-key-v2",
             "--rule",
             "veles.secrets/herokuplatformkey",
             "--git-history=none",

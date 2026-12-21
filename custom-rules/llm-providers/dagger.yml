@@ -44,10 +44,17 @@ rules:
             r.status == 200 && (type(r.json?.data?.org?.members) == "array" ||
               (type(r.json?.errors) == "array" &&
                 any(r.json.errors, #?.message == "invalid API token type")))
-              ? {"result": "valid"}
+              ? {"result": "valid", "analysis": {"org": org,
+                  "org_id": type(r.json?.data?.org?.id) == "string" ? r.json.data.org.id : "",
+                  "members_visible": type(r.json?.data?.org?.members) == "array"}}
               : r.status == 401 && r.json?.message == "invalid API key"
                 ? {"result": "invalid"} : validate.unknown(r)
           ) : {"result": "skipped", "reason": "Dagger Cloud org-prefixed token required for validation"}
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"account": {"id": a.org_id, "name": a.org}},
+            "metadata": {"members_visible": a.members_visible},
+            "capabilities": analysis.capabilities({"read": a.members_visible})}
 
   - name: Dagger Cloud Token
     id: kingfisher.dagger-cloud-token

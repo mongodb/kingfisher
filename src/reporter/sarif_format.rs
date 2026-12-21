@@ -178,9 +178,9 @@ impl DetailsReporter {
         })
     }
 
-    pub fn sarif_format<W: std::io::Write>(
+    pub(super) fn sarif_format_dyn(
         &self,
-        mut writer: W,
+        writer: &mut dyn std::io::Write,
         _no_dedup: bool,
         args: &cli::commands::scan::ScanArgs,
     ) -> Result<()> {
@@ -236,9 +236,18 @@ impl DetailsReporter {
             "$schema": SARIF_SCHEMA_URL,
             "runs": [run]
         });
-        serde_json::to_writer_pretty(&mut writer, &sarif)?;
+        serde_json::to_writer_pretty(&mut *writer, &sarif)?;
         writeln!(writer)?;
         Ok(())
+    }
+
+    pub fn sarif_format<W: std::io::Write>(
+        &self,
+        mut writer: W,
+        no_dedup: bool,
+        args: &cli::commands::scan::ScanArgs,
+    ) -> Result<()> {
+        self.sarif_format_dyn(&mut writer, no_dedup, args)
     }
 }
 

@@ -2,6 +2,85 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v2.24.0]
+
+### Security
+
+- Enforce connect-time DNS-rebinding SSRF checks, bounded response reads, and strict
+  redirect, scheme, and endpoint validation across HTTP/gRPC/OAuth2/JWT/database
+  validators, access-map modules, cloud and provider connectors (AWS, Azure, GCS, S3,
+  Confluence, Jira, Hugging Face, Slack, Teams, Postman, Bitbucket, GitHub, GitLab,
+  Gitea, OCI/Docker), alert webhooks, and rule-bundle downloads; block untrusted
+  captures and dependencies from overriding reserved provider endpoint variables, and
+  redact credentials across logs, URLs, and error messages.
+- Harden archive, OCI layer, gist, and document extractors (ZIP, TAR, PDF, SQLite, PYC)
+  against path traversal, Windows backslash/ADS/reserved-device paths, symlink TOCTOU
+  (`O_NOFOLLOW` on Unix and `FILE_FLAG_OPEN_REPARSE_POINT` on Windows across the CLI and
+  Python/Node SDKs), and decompression bombs; propagate truncation markers on partial
+  SQLite/PYC extractions, and restrict private temp, cache, baseline, and config files
+  to owner-only permissions.
+- Bound parser, rule-engine, and Git pack DFS resource usage by capping recursive and
+  iterative Betterleaks expression nesting depth, multiline lexer buffers, and per-stack
+  plus global DFS frame memory, and harden Git, Docker/OCI digest, and AWS region/SSO
+  inputs with strict validation and `--` option terminators.
+- Harden `kingfisher view` loopback serving against DNS-rebinding `Host` headers and
+  sanitize terminal control/ANSI escape sequences in pretty output and formatted
+  commands.
+- Harden installer, Husky, pre-commit, Docker, Makefile, and CI/release workflows
+  against shell, PowerShell, and expression injection while enforcing HTTPS and SHA-256
+  checksum verification.
+
+### Added
+
+- Add `scan --exclude-vendor` (`filters.exclude_vendor`) to exclude common dependency
+  directories, lockfiles, and static assets early in the scan pipeline while keeping
+  default scans exhaustive.
+
+### Changed
+
+- Prepare `kingfisher-scanner` 6.0.0 with new public return types for
+  `parse_mysql_url` and `parse_postgres_url` under the `validation` feature.
+  See the [Rust migration guide](docs/LIBRARY.md#dependency-modernization-migration).
+  `kingfisher-rules` 4.1.0 adds dependency and candidate filtering helpers.
+  `kingfisher-core` 3.0.1 disables an unused Git dependency feature.
+- Speed up Git history scanning without reducing default coverage via a shared
+  GreedyDual-Size pack delta-base cache with single-flight coalescing, top-down pack
+  delta-tree DFS with lazy piece-table reconstruction, tightened prepass archive
+  heuristics with in-place confirmation, AST-derived pre-regex guards and tight
+  confirmation windows, and early excluded-blob skipping when `--exclude` or
+  `--exclude-vendor` is set.
+- Speed up live credential validation and cut its memory overhead via a short-TTL
+  SSRF-safe DNS cache with single-flight coalescing, per-host concurrency caps and
+  dead-host fast-fail circuit breaking, cached native TLS configs and lazy HTTP
+  client initialization, bounded 5s TCP connect timeouts, non-head-of-line-blocking
+  SDK batch validation, and concurrent CLI Phase 1/Phase 2 validation with streaming
+  per-blob write-back.
+- Reduce stripped binary size with pure-Rust read-only SQLite and PDF extractors,
+  smaller database and cloud clients, compressed assets, and platform-specific
+  linker settings. Release build measurements include Linux x64
+  (`36.96 MB` → `21.99 MB`), macOS arm64 (`26.25 MB` → `15.82 MB`),
+  Windows x64 (`22.88 MB`), and Windows arm64 (`18.74 MB`).
+- Tighten false-positive filtering across eight bundled Betterleaks rules via
+  `filter_override` entries in `crates/kingfisher-rules/data/imported-rules-capabilities.yml`:
+  `curl-auth-user` and `curl-auth-header` (placeholders, single-sided `<...>`/`{...}`
+  templates, escaped shell variables, string concatenation, mock tokens),
+  `generic-credential-uri` and `mongodb-connection-string` (unresolved template/variable
+  passwords, masked/dummy passwords, `SCREAMING_SNAKE` secret constants, unencoded syntax
+  delimiters, regex wildcards), `apollo-api-key.1` (lowercase multi-segment `snake_case`
+  identifiers), `slack-webhook-url` (repeated single-character placeholder segments), and
+  `datadog-api-key` / `datadog-application-key` (require hexadecimal characters).
+
+### Fixed
+
+- Tighten offline structural `private-key` validation (`malformedPrivateKey`) to reject
+  short (`<4`-byte) ASN.1 stubs, non-key nested PEM markers (such as `CERTIFICATE`),
+  punctuation/regex-only OpenSSH and PGP stubs lacking a Base64 quartet, mid-identifier
+  ASN.1 placeholder names (`EXAMPLE_PRIVATE_KEY`, `MOCK_PRIVATE_KEY`), and abbreviated
+  ellipsis header stubs (`MIIE...`) while preserving valid and truncated keys.
+- Accept valid non-Rust MongoDB driver query options (such as `uuidRepresentation`,
+  `compressors=snappy`, and `waitQueueMultiple`) when parsing `mongodb://` and
+  `mongodb+srv://` findings instead of discarding them as malformed URIs.
+
 ## [v2.23.0]
 
 ### Added

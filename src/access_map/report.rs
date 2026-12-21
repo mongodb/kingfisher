@@ -17,7 +17,7 @@ pub fn generate_html_report_multi(results: &[AccessMapResult], path: &Path) -> R
 
 /// Render a standalone HTML report for a collection of access-map results.
 pub fn render_html_report_multi(results: &[AccessMapResult]) -> Result<String> {
-    let json = serde_json::to_string(results)?;
+    let json = serde_json::to_string(&serde_json::to_value(results)?)?;
     let compressed = gzip_base64(&json)?;
     Ok(build_html(&json, &compressed))
 }

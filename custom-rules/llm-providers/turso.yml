@@ -37,9 +37,17 @@ rules:
         expression: >-
           let r = http.get("https://api.turso.tech/v1/organizations", {"Authorization": "Bearer " + finding.secret});
           r.status == 200 && type(r.json) == "array" && all(r.json, type(#?.slug) == "string")
-            ? {"result": "valid"}
+            ? {"result": "valid", "analysis": {
+                "org_slugs": map(r.json, #.slug),
+                "first_org_slug": len(r.json) > 0 ? r.json[0].slug : "",
+                "first_org_name": len(r.json) > 0 && type(r.json[0]?.name) == "string" ? r.json[0].name : ""}}
             : r.status == 401 && r.json?.error == "invalid api token"
               ? {"result": "invalid"} : validate.unknown(r)
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"account": {"id": a.first_org_slug, "name": a.first_org_name}},
+            "metadata": {"organizations": a.org_slugs, "organization_count": len(a.org_slugs)},
+            "capabilities": analysis.capabilities({"read": true})}
     revocation:
       type: Betterleaks
       content:
@@ -98,6 +106,7 @@ rules:
     depends_on_rule:
       - rule_id: kingfisher.turso-database-token.url
         variable: TURSO_DATABASE_URL
+        within: 15L
         optional: true
     validation:
       type: Betterleaks
@@ -128,10 +137,13 @@ rules:
                   results[0]?.response?.result?.rows == [[{"type": "integer", "value": "1"}]] &&
                   results[0]?.response?.result?.affected_row_count == 0 &&
                   results[1]?.type == "ok" && results[1]?.response?.type == "close"
-                  ? {"result": "valid"}
+                  ? {"result": "valid", "analysis": {"origin": origin}}
                   : r.status == 401 ? {"result": "invalid"} : validate.unknown(r)
               )
             )
+        analyze: >-
+          {"identity": {"account": {"name": validation.analysis.origin}},
+            "capabilities": analysis.capabilities({"read": true})}
 
   - name: Turso Database URL
     id: kingfisher.turso-database-token.url

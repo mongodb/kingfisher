@@ -12,7 +12,8 @@ pub use rule_loading::load_and_record_rules;
 pub use runner::run_scan_with_pre_commit_files;
 pub use runner::{run_async_scan, run_scan};
 pub(crate) use validation::{
-    AccessMapCollector, direct_access_map_requests_with_options, run_secret_validation,
+    AccessMapCollector, StreamingValidator, direct_access_map_requests_with_options,
+    effective_validation_concurrency, run_secret_validation, run_secret_validation_with_permits,
 };
 
 /// Input discovery completed without finding any scan targets.

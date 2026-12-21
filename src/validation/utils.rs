@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use tl::{HTMLTag, Node, Parser, ParserOptions};
+use tl::{Node, ParserOptions};
 
 use crate::validation::SerializableCaptures;
 
@@ -50,53 +50,51 @@ fn decode_common_html_entities(input: &str) -> String {
     decoded
 }
 
-fn collect_visible_text_from_tag(tag: &HTMLTag<'_>, parser: &Parser<'_>, out: &mut String) {
-    for handle in tag.children().top().iter() {
-        let Some(node) = handle.get(parser) else {
-            continue;
-        };
-
-        collect_visible_text(node, parser, out);
-    }
-}
-
-fn collect_visible_text(node: &Node<'_>, parser: &Parser<'_>, out: &mut String) {
-    match node {
-        Node::Raw(raw) => {
-            let chunk = raw.as_utf8_str();
-            let chunk = chunk.trim();
-            if !chunk.is_empty() {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push_str(chunk);
-            }
-        }
-        Node::Comment(_) => {}
-        Node::Tag(tag) => {
-            let name = tag.name().as_utf8_str();
-            if name.eq_ignore_ascii_case("script")
-                || name.eq_ignore_ascii_case("style")
-                || name.eq_ignore_ascii_case("noscript")
-                || name.eq_ignore_ascii_case("template")
-            {
-                return;
-            }
-            collect_visible_text_from_tag(tag, parser, out);
-        }
-    }
-}
+const MAX_HTML_TRAVERSAL_DEPTH: usize = 128;
 
 fn extract_visible_text_from_html(input: &str) -> Option<String> {
     let dom = tl::parse(input, *HTML_PARSER_OPTIONS).ok()?;
     let parser = dom.parser();
 
     let mut out = String::new();
-    for handle in dom.children() {
+    let mut stack: Vec<(tl::NodeHandle, usize)> =
+        dom.children().iter().rev().map(|&h| (h, 0usize)).collect();
+
+    while let Some((handle, depth)) = stack.pop() {
         let Some(node) = handle.get(parser) else {
             continue;
         };
-        collect_visible_text(node, parser, &mut out);
+        match node {
+            Node::Raw(raw) => {
+                let chunk = raw.as_utf8_str();
+                let chunk = chunk.trim();
+                if !chunk.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(chunk);
+                }
+            }
+            Node::Comment(_) => {}
+            Node::Tag(tag) => {
+                let name = tag.name().as_utf8_str();
+                if name.eq_ignore_ascii_case("script")
+                    || name.eq_ignore_ascii_case("style")
+                    || name.eq_ignore_ascii_case("noscript")
+                    || name.eq_ignore_ascii_case("template")
+                {
+                    continue;
+                }
+                if depth >= MAX_HTML_TRAVERSAL_DEPTH {
+                    continue;
+                }
+                let start = stack.len();
+                for child in tag.children().top().iter() {
+                    stack.push((*child, depth + 1));
+                }
+                stack[start..].reverse();
+            }
+        }
     }
 
     Some(collapse_whitespace(&decode_common_html_entities(&out)))
@@ -333,6 +331,19 @@ mod tests {
         assert!(is_ssrf_safe_ip(&"8.8.8.8".parse().unwrap()));
         assert!(is_ssrf_safe_ip(&"1.1.1.1".parse().unwrap()));
         assert!(is_ssrf_safe_ip(&"2606:4700::1111".parse().unwrap()));
+        assert!(is_ssrf_safe_ip(&"64:ff9b::1.1.1.1".parse().unwrap()));
+        assert!(is_ssrf_safe_ip(&"2002:0101:0101::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn ssrf_rejects_ipv6_transition_and_discard_ranges() {
+        assert!(!is_ssrf_safe_ip(&"64:ff9b::169.254.169.254".parse().unwrap()));
+        assert!(!is_ssrf_safe_ip(&"64:ff9b::127.0.0.1".parse().unwrap()));
+        assert!(!is_ssrf_safe_ip(&"64:ff9b:1::1".parse().unwrap()));
+        assert!(!is_ssrf_safe_ip(&"::ffff:0:127.0.0.1".parse().unwrap()));
+        assert!(!is_ssrf_safe_ip(&"100::1".parse().unwrap()));
+        assert!(!is_ssrf_safe_ip(&"2002:7f00:0001::1".parse().unwrap()));
+        assert!(!is_ssrf_safe_ip(&"2002:a9fe:a9fe::1".parse().unwrap()));
     }
 
     #[test]
@@ -348,6 +359,14 @@ mod tests {
         let rendered = format_response_body_for_display(html, 0, true);
 
         assert_eq!(rendered, "Hello & goodbye World");
+    }
+
+    #[test]
+    fn format_response_body_for_display_handles_deeply_nested_html() {
+        let depth = 5000;
+        let html = format!("{}leaf{}", "<div>".repeat(depth), "</div>".repeat(depth));
+        let rendered = format_response_body_for_display(&html, 0, true);
+        assert!(rendered.is_empty() || rendered == "leaf");
     }
 
     #[test]

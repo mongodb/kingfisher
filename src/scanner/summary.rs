@@ -3,8 +3,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use chrono::Local;
 use indicatif::HumanBytes;
+use jiff::ZonedDateTime;
 use serde_json::json;
 use tokio::time::Instant;
 use tracing::debug;
@@ -187,7 +187,7 @@ pub fn compute_scan_totals(
 #[allow(clippy::too_many_arguments)]
 pub fn print_scan_summary(
     start_time: Instant,
-    scan_started_at: chrono::DateTime<Local>,
+    scan_started_at: &ZonedDateTime,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
     global_args: &global::GlobalArgs,
     args: &scan::ScanArgs,
@@ -210,7 +210,7 @@ pub fn print_scan_summary(
         let num_rules = rules_db.num_rules();
         let findings_by_rule = ds.get_summary(args.include_hidden_findings);
         let mut sorted: Vec<_> = findings_by_rule.into_iter().collect();
-        sorted.sort_by_key(|b| std::cmp::Reverse(b.1));
+        crate::util::sort_stable_by(&mut sorted, |a, b| b.1.cmp(&a.1));
         (num_rules, sorted)
     };
     let duration = start_time.elapsed();
@@ -238,7 +238,7 @@ pub fn print_scan_summary(
                 "blobs_scanned": totals.blobs_scanned,
                 "bytes_scanned": totals.bytes_scanned,
                 "scan_duration": duration.as_secs_f64(),
-                "scan_date": scan_started_at.to_rfc3339(),
+                "scan_date": crate::util::format_zoned_rfc3339(scan_started_at),
                 "kingfisher": {
                     "version_used": update_status.running_version.clone(),
                     "latest_version": update_status.latest_version.clone(),
@@ -252,7 +252,7 @@ pub fn print_scan_summary(
     } else if args.output_args.format == ReportOutputFormat::Pretty
         || args.output_args.output.is_some()
     {
-        let scan_date = scan_started_at.format("%Y-%m-%d %H:%M:%S %Z");
+        let scan_date = scan_started_at.strftime("%Y-%m-%d %H:%M:%S %:z");
         let latest_version = match update_status.check_status {
             UpdateCheckStatus::Disabled => "Update check disabled (--no-update-check)".to_string(),
             UpdateCheckStatus::Failed => "Unknown (update check failed)".to_string(),

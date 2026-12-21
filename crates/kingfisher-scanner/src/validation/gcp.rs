@@ -1,10 +1,11 @@
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use aws_lc_rs::signature::KeyPair;
 use aws_lc_rs::{rand, signature};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{Duration as ChronoDuration, Utc};
+use jiff::Timestamp;
 use pem::parse;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Client, Proxy};
@@ -12,7 +13,10 @@ use serde_json::Value as JsonValue;
 use tokio::sync::Semaphore;
 use tracing::debug;
 
-use super::GLOBAL_USER_AGENT;
+use super::{GLOBAL_USER_AGENT, limits::ResourceTimeout};
+
+const GCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const GCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 static GLOBAL_VALIDATOR: OnceLock<GcpValidator> = OnceLock::new();
 
@@ -29,6 +33,7 @@ fn allowed_token_uri(token_uri: &str) -> Result<&'static str> {
 pub struct GcpValidator {
     semaphore: Arc<Semaphore>,
     client: Client,
+    no_timeout_client: OnceLock<Client>,
 }
 
 /// Context returned after exchanging a service account key for an access token.
@@ -58,6 +63,14 @@ impl GcpValidator {
 
     /// Retrieve a reference to the underlying HTTP client.
     pub fn client(&self) -> &Client {
+        if super::limits::NetworkLimits::current().no_timeouts {
+            if let Some(client) = self.no_timeout_client.get() {
+                return client;
+            }
+            if let Ok(client) = Self::build_client(None) {
+                return self.no_timeout_client.get_or_init(|| client);
+            }
+        }
         &self.client
     }
 
@@ -65,7 +78,7 @@ impl GcpValidator {
     /// the token alongside basic identity details.
     pub async fn get_access_token_from_sa_json(&self, gcp_json: &str) -> Result<GcpTokenContext> {
         let _permit = self.semaphore.acquire().await?;
-        let token_info: JsonValue = serde_json::from_str(gcp_json)?;
+        let token_info: JsonValue = serde_json::from_slice(gcp_json.as_bytes())?;
 
         let project_id = token_info["project_id"].as_str().unwrap_or("").to_string();
         let client_email = token_info["client_email"].as_str().unwrap_or("").to_string();
@@ -87,8 +100,9 @@ impl GcpValidator {
         let token_uri = allowed_token_uri(token_uri)?;
         let jwt = self.create_jwt(&client_email, &private_key, token_uri)?;
         let response = self
-            .client
+            .client()
             .post(token_uri)
+            .resource_timeout(GCP_REQUEST_TIMEOUT)
             .form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
                 ("assertion", &jwt),
@@ -113,7 +127,7 @@ pub async fn revoke_gcp_service_account_key(
     key_id_override: Option<&str>,
 ) -> Result<GcpRevocationOutcome> {
     let validator = GcpValidator::global()?;
-    let token_info: JsonValue = serde_json::from_str(gcp_json)?;
+    let token_info: JsonValue = serde_json::from_slice(gcp_json.as_bytes())?;
 
     let project_id = token_info["project_id"].as_str().unwrap_or("").to_string();
     let client_email = token_info["client_email"].as_str().unwrap_or("").to_string();
@@ -140,6 +154,7 @@ pub async fn revoke_gcp_service_account_key(
     let response = validator
         .client()
         .delete(url)
+        .resource_timeout(GCP_REQUEST_TIMEOUT)
         .bearer_auth(&ctx.access_token)
         .send()
         .await
@@ -166,17 +181,22 @@ pub fn generate_gcp_cache_key(gcp_json: &str) -> String {
 }
 
 impl GcpValidator {
-    pub fn new() -> Result<Self> {
-        const MAX_CONCURRENT_VALIDATIONS: usize = 500;
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_VALIDATIONS));
-        let mut builder = Client::builder();
-
+    fn build_client(connect_timeout: Option<Duration>) -> Result<Client> {
+        let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
+        if let Some(timeout) = connect_timeout {
+            builder = builder.connect_timeout(timeout);
+        }
         if let Ok(proxy) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
             builder = builder.proxy(Proxy::all(&proxy)?);
         }
+        Ok(builder.user_agent(GLOBAL_USER_AGENT.as_str()).build()?)
+    }
 
-        let client = builder.user_agent(GLOBAL_USER_AGENT.as_str()).build()?;
-        Ok(Self { semaphore, client })
+    pub fn new() -> Result<Self> {
+        const MAX_CONCURRENT_VALIDATIONS: usize = 500;
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_VALIDATIONS));
+        let client = Self::build_client(Some(GCP_CONNECT_TIMEOUT))?;
+        Ok(Self { semaphore, client, no_timeout_client: OnceLock::new() })
     }
 
     pub async fn validate_gcp_credentials(&self, gcp_json: &[u8]) -> Result<(bool, Vec<String>)> {
@@ -204,9 +224,8 @@ impl GcpValidator {
         private_key_pem: &str,
         token_uri: &str,
     ) -> Result<String> {
-        let now = Utc::now();
-        let iat = now.timestamp();
-        let exp = (now + ChronoDuration::hours(1)).timestamp();
+        let iat = Timestamp::now().as_second();
+        let exp = iat + 3600;
 
         let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
         let claims = format!(

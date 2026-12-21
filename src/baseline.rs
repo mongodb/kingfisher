@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use bstr::ByteSlice;
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
 use tracing::debug;
@@ -86,8 +86,8 @@ pub struct BaselineFinding {
 }
 
 pub fn load_baseline(path: &Path) -> Result<BaselineFile> {
-    let data = fs::read_to_string(path).context("read baseline file")?;
-    let baseline: BaselineFile = yaml_serde::from_str(&data).context("parse baseline yaml")?;
+    let data = fs::read(path).context("read baseline file")?;
+    let baseline: BaselineFile = crate::cli_yaml::parse(&data).context("parse baseline yaml")?;
     validate_baseline(&baseline)?;
     Ok(baseline)
 }
@@ -157,7 +157,8 @@ fn parse_fingerprint(s: &str) -> FingerprintForms {
 /// Atomically writes a baseline in the same directory as its destination.
 pub fn save_baseline(path: &Path, baseline: &BaselineFile) -> Result<()> {
     validate_baseline(baseline)?;
-    let data = yaml_serde::to_string(baseline).context("serialize baseline")?;
+    let value = serde_json::to_value(baseline).context("serialize baseline")?;
+    let data = yaml_serde::to_string(&value).context("serialize baseline")?;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -200,7 +201,7 @@ impl ScopeResolver {
             })
             .collect();
         // Prefer the narrowest matching root when roots are nested.
-        scopes.sort_by(|a, b| {
+        crate::util::sort_stable_by(&mut scopes, |a, b| {
             b.root
                 .components()
                 .count()
@@ -215,28 +216,25 @@ impl ScopeResolver {
         self.scopes.iter().map(|scope| scope.repository_id.clone()).collect()
     }
 
-    fn contexts(&self, origins: &OriginSet, worktree_root: Option<&Path>) -> Vec<FindingContext> {
-        let mut by_repository = BTreeMap::<String, String>::new();
+    fn all_contexts(
+        &self,
+        origins: &OriginSet,
+        worktree_root: Option<&Path>,
+    ) -> Vec<FindingContext> {
+        let mut unique = BTreeSet::<(String, String)>::new();
         for origin in origins.iter() {
             if let Some(context) = self.context_for_origin(origin, worktree_root) {
-                by_repository
-                    .entry(context.repository_id)
-                    .and_modify(|path| {
-                        if context.path < *path {
-                            *path = context.path.clone();
-                        }
-                    })
-                    .or_insert(context.path);
+                unique.insert((context.repository_id, context.path));
             }
         }
 
-        if by_repository.is_empty()
+        if unique.is_empty()
             && let Some(scope) = self.scopes.first()
         {
-            by_repository.insert(scope.repository_id.clone(), String::new());
+            unique.insert((scope.repository_id.clone(), String::new()));
         }
 
-        by_repository
+        unique
             .into_iter()
             .map(|(repository_id, path)| FindingContext { repository_id, path })
             .collect()
@@ -346,17 +344,23 @@ fn legacy_fingerprints(baseline: &BaselineFile) -> HashSet<u64> {
         .collect()
 }
 
-fn repository_fingerprints(baseline: &BaselineFile) -> BTreeMap<&str, HashSet<u64>> {
+fn repository_finding_keys(
+    baseline: &BaselineFile,
+) -> BTreeMap<&str, HashSet<(u64, &str, &str, usize)>> {
     baseline
         .repositories
         .iter()
         .map(|repository| {
-            let fingerprints = repository
+            let entries = repository
                 .findings
                 .iter()
-                .flat_map(|finding| parse_fingerprint(&finding.fingerprint))
+                .flat_map(|finding| {
+                    parse_fingerprint(&finding.fingerprint).into_iter().map(|fingerprint| {
+                        (fingerprint, finding.path.as_str(), finding.rule_id.as_str(), finding.line)
+                    })
+                })
                 .collect();
-            (repository.id.as_str(), fingerprints)
+            (repository.id.as_str(), entries)
         })
         .collect()
 }
@@ -444,7 +448,7 @@ pub(crate) fn apply_loaded_baseline_for_scan(
 ) -> Result<()> {
     validate_baseline(baseline)?;
     let legacy_known = legacy_fingerprints(baseline);
-    let repository_known = repository_fingerprints(baseline);
+    let repository_known = repository_finding_keys(baseline);
     if legacy_known.is_empty() && repository_known.is_empty() {
         return Ok(());
     }
@@ -459,17 +463,27 @@ pub(crate) fn apply_loaded_baseline_for_scan(
         }
         let (origins, blob, finding) = Arc::make_mut(arc_msg);
         let fingerprint = finding.finding_fingerprint;
+        let finding_rule_id = finding.rule.id();
+        let finding_line = finding.location.resolved_source_span().start.line;
         // The old staged hook records Git origins. The file hook records checkout
         // origins, while still accepting baselines created by the staged hook.
         let git_fingerprint = (pre_commit_files && matches!(origins.first(), Origin::File(_)))
             .then(|| finding.fingerprint_for_origin("git"));
-        let contexts = resolver.contexts(origins, worktree_root);
+        let contexts = resolver.all_contexts(origins, worktree_root);
         let baseline_contains = |fingerprints: &[u64]| {
-            let contains = |known: &HashSet<u64>| fingerprints.iter().any(|id| known.contains(id));
-            contains(&legacy_known)
+            fingerprints.iter().any(|id| legacy_known.contains(id))
                 || (!contexts.is_empty()
                     && contexts.iter().all(|context| {
-                        repository_known.get(context.repository_id.as_str()).is_some_and(contains)
+                        repository_known.get(context.repository_id.as_str()).is_some_and(|known| {
+                            fingerprints.iter().any(|&id| {
+                                known.contains(&(
+                                    id,
+                                    context.path.as_str(),
+                                    finding_rule_id,
+                                    finding_line,
+                                ))
+                            })
+                        })
                     }))
         };
         let mut fingerprints: SmallVec<[u64; 3]> = smallvec![fingerprint];
@@ -513,15 +527,22 @@ pub fn build_managed_baseline(
     validate_baseline(baseline)?;
     let resolver = ScopeResolver::new(store, roots);
     let mut scanned = resolver.scanned_repository_ids();
-    let mut observations = BTreeMap::<(String, u64), RepositoryBaselineFinding>::new();
-    let now = Utc::now().to_rfc3339();
+    type ObservationKey = (String, String, String, usize, u64);
+    let mut observations = BTreeMap::<ObservationKey, RepositoryBaselineFinding>::new();
+    let now = crate::util::format_rfc3339_utc_offset(Timestamp::now());
 
-    let mut existing = BTreeMap::<(String, u64), RepositoryBaselineFinding>::new();
+    let mut existing = BTreeMap::<ObservationKey, RepositoryBaselineFinding>::new();
     for repository in &baseline.repositories {
         for finding in &repository.findings {
             for fingerprint in parse_fingerprint(&finding.fingerprint) {
                 existing
-                    .entry((repository.id.clone(), fingerprint))
+                    .entry((
+                        repository.id.clone(),
+                        finding.path.clone(),
+                        finding.rule_id.clone(),
+                        finding.line,
+                        fingerprint,
+                    ))
                     .or_insert_with(|| finding.clone());
             }
         }
@@ -529,39 +550,33 @@ pub fn build_managed_baseline(
 
     for message in store.get_matches() {
         let (origins, _blob, finding) = message.as_ref();
-        for context in resolver.contexts(origins, None) {
+        let rule_id = finding.rule.id().to_string();
+        let line = finding.location.resolved_source_span().start.line;
+        for context in resolver.all_contexts(origins, None) {
             scanned.insert(context.repository_id.clone());
-            let key = (context.repository_id, finding.finding_fingerprint);
+            let key = (
+                context.repository_id,
+                context.path.clone(),
+                rule_id.clone(),
+                line,
+                finding.finding_fingerprint,
+            );
             let candidate = RepositoryBaselineFinding {
                 path: context.path,
                 fingerprint: finding.finding_fingerprint.to_string(),
-                rule_id: finding.rule.id().to_string(),
-                line: finding.location.resolved_source_span().start.line,
+                rule_id: rule_id.clone(),
+                line,
                 first_seen_at: now.clone(),
                 last_updated_at: now.clone(),
             };
 
-            observations
-                .entry(key.clone())
-                .and_modify(|current| {
-                    if (&candidate.path, candidate.line, &candidate.rule_id)
-                        < (&current.path, current.line, &current.rule_id)
-                    {
-                        *current = candidate.clone();
-                    }
-                })
-                .or_insert(candidate);
+            observations.entry(key.clone()).or_insert(candidate);
 
             if let Some(previous) = existing.get(&key)
                 && let Some(current) = observations.get_mut(&key)
             {
                 current.first_seen_at = previous.first_seen_at.clone();
-                if current.path == previous.path
-                    && current.rule_id == previous.rule_id
-                    && current.line == previous.line
-                {
-                    current.last_updated_at = previous.last_updated_at.clone();
-                }
+                current.last_updated_at = previous.last_updated_at.clone();
             }
         }
     }
@@ -572,21 +587,26 @@ pub fn build_managed_baseline(
             repositories.insert(repository.id.clone(), repository.findings.clone());
         }
     }
-    for ((repository_id, _fingerprint), finding) in observations {
+    for ((repository_id, _, _, _, _), finding) in observations {
         repositories.entry(repository_id).or_default().push(finding);
     }
 
     let repositories = repositories
         .into_iter()
         .filter_map(|(id, mut findings)| {
-            findings.sort_by(|a, b| {
+            crate::util::sort_stable_by(&mut findings, |a, b| {
                 a.path
                     .cmp(&b.path)
                     .then_with(|| a.line.cmp(&b.line))
                     .then_with(|| a.rule_id.cmp(&b.rule_id))
                     .then_with(|| a.fingerprint.cmp(&b.fingerprint))
             });
-            findings.dedup_by(|a, b| a.fingerprint == b.fingerprint);
+            findings.dedup_by(|a, b| {
+                a.path == b.path
+                    && a.line == b.line
+                    && a.rule_id == b.rule_id
+                    && a.fingerprint == b.fingerprint
+            });
             (!findings.is_empty()).then_some(RepositoryBaseline { id, findings })
         })
         .collect();
@@ -637,6 +657,39 @@ mod tests {
     use smallvec::SmallVec;
     use std::{path::Path, sync::Arc};
     use tempfile::TempDir;
+
+    #[test]
+    fn unquoted_yaml_strings_keep_legacy_fingerprint_spelling() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("baseline.yml");
+        fs::write(
+            &path,
+            r#"
+ExactFindings:
+  matches:
+    - filepath: 123
+      fingerprint: 0x1234567890123456
+      linenum: 1
+      lastupdated: 2026-01-01
+version: 2
+fingerprint_algorithm: kingfisher-v1
+repositories:
+  - id: 42
+    findings:
+      - path: 456
+        fingerprint: 1234567890123456
+        rule_id: 1234
+        line: 5
+        first_seen_at: 2026-01-01
+        last_updated_at: 2026-01-01
+"#,
+        )?;
+        let baseline = load_baseline(&path)?;
+        assert_eq!(baseline.exact_findings.matches[0].fingerprint, "0x1234567890123456");
+        assert_eq!(baseline.repositories[0].findings[0].fingerprint, "1234567890123456");
+        assert_eq!(baseline.repositories[0].id, "42");
+        Ok(())
+    }
 
     fn test_rule() -> Arc<Rule> {
         Arc::new(Rule::new(RuleSyntax {
@@ -980,5 +1033,50 @@ mod tests {
             ..BaselineFile::default()
         };
         assert!(validate_baseline(&unknown).is_err());
+    }
+
+    #[test]
+    fn v2_baseline_binds_suppression_to_path_rule_and_line() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path().to_path_buf();
+        let fingerprint = 0x55aa_u64;
+        let baseline = BaselineFile {
+            version: Some(BASELINE_VERSION),
+            fingerprint_algorithm: Some(FINGERPRINT_ALGORITHM.into()),
+            repositories: vec![RepositoryBaseline {
+                id: repository_id("https://example.com/team/repo.git"),
+                findings: vec![RepositoryBaselineFinding {
+                    path: "legacy.txt".into(),
+                    fingerprint: fingerprint.to_string(),
+                    rule_id: "test.rule".into(),
+                    line: 1,
+                    first_seen_at: "now".into(),
+                    last_updated_at: "now".into(),
+                }],
+            }],
+            exact_findings: ExactFindings::default(),
+        };
+
+        // Different path with the same fingerprint & rule must remain visible.
+        let mut diff_path = make_store_with_match(fingerprint, &root.join("prod.env"));
+        diff_path.register_repo_link(root.clone(), "https://example.com/team/repo.git".into());
+        apply_loaded_baseline(&mut diff_path, &baseline, std::slice::from_ref(&root))?;
+        assert!(diff_path.get_matches()[0].as_ref().2.visible);
+
+        // Same path and fingerprint under a different rule must remain visible.
+        let mut diff_rule = make_store_with_match(fingerprint, &root.join("legacy.txt"));
+        diff_rule.register_repo_link(root.clone(), "https://example.com/team/repo.git".into());
+        let mut alt_syntax = test_rule().syntax().clone();
+        alt_syntax.id = "other.rule".into();
+        Arc::make_mut(&mut diff_rule.get_matches_mut()[0]).2.rule = Arc::new(Rule::new(alt_syntax));
+        apply_loaded_baseline(&mut diff_rule, &baseline, std::slice::from_ref(&root))?;
+        assert!(diff_rule.get_matches()[0].as_ref().2.visible);
+
+        // Exact (repository, path, rule_id, line, fingerprint) match is suppressed.
+        let mut exact = make_store_with_match(fingerprint, &root.join("legacy.txt"));
+        exact.register_repo_link(root.clone(), "https://example.com/team/repo.git".into());
+        apply_loaded_baseline(&mut exact, &baseline, std::slice::from_ref(&root))?;
+        assert!(!exact.get_matches()[0].as_ref().2.visible);
+        Ok(())
     }
 }

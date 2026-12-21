@@ -52,8 +52,16 @@ rules:
           key matches "^fw_(?:[A-Za-z0-9]{24}|[1-9A-HJ-NP-Za-km-z]{42,44})$" ? (
             let r = http.get("https://api.fireworks.ai/v1/accounts?pageSize=1&readMask=name",
               {"Authorization": "Bearer " + key, "Accept": "application/json"});
-            r.status == 200 && type(r.json?.accounts) == "array" ? {"result": "valid"} :
+            r.status == 200 && type(r.json?.accounts) == "array" ?
+              {"result": "valid", "analysis": {
+                "account_name": len(r.json.accounts) > 0 && type(r.json.accounts[0]?.name) == "string" ? r.json.accounts[0].name : "",
+                "account_count": len(r.json.accounts)}} :
               r.status == 401 && r.json?.error?.code == "UNAUTHORIZED" &&
                 r.json?.error?.message == "The API key you provided is invalid."
                 ? {"result": "invalid"} : validate.unknown(r)
           ) : {"result": "skipped", "reason": "invalid Fireworks API key format"}
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"account": {"id": a.account_name, "name": a.account_name}},
+            "metadata": {"account_count": a.account_count},
+            "capabilities": analysis.capabilities({"read": true})}

@@ -16,13 +16,13 @@ use kingfisher_core::ValidationOutcome;
 use liquid::Parser;
 use reqwest::StatusCode;
 use rustc_hash::{FxHashMap, FxHashSet};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tracing::{info, trace, warn};
 
 use crate::{
     access_map::{AccessMapRequest, CollectedAccessMapRequest, FastlyValidationActivity},
     blob::BlobId,
-    findings_store::{FindingsStore, FindingsStoreMessage},
+    findings_store::FindingsStore,
     location::OffsetSpan,
     matcher::{OwnedBlobMatch, SerializableCaptures},
     provider_endpoints::ProviderEndpointOverrides,
@@ -48,6 +48,8 @@ pub struct AccessMapCollector {
     finding_fingerprints: Arc<DashMap<u64, FxHashSet<String>>>,
     fastly_activity: Arc<DashMap<u64, FastlyValidationActivity>>,
     internal_ip_policy: RuleInternalIpPolicy,
+    tls_mode: crate::cli::global::TlsMode,
+    provider_endpoints: Arc<ProviderEndpointOverrides>,
 }
 
 struct ValidationInFlight {
@@ -67,6 +69,7 @@ pub(crate) fn direct_access_map_requests(
         secret,
         dependent_captures,
         RuleInternalIpPolicy::default(),
+        crate::cli::global::TlsMode::Strict,
     )
 }
 
@@ -75,8 +78,11 @@ pub(crate) fn direct_access_map_requests_with_options(
     secret: &str,
     dependent_captures: BTreeMap<String, String>,
     internal_ip_policy: RuleInternalIpPolicy,
+    tls_mode: crate::cli::global::TlsMode,
 ) -> Vec<AccessMapRequest> {
-    let collector = AccessMapCollector::default().with_internal_ip_policy(internal_ip_policy);
+    let collector = AccessMapCollector::default()
+        .with_internal_ip_policy(internal_ip_policy)
+        .with_tls_mode(tls_mode);
     let mut synthetic_captures = smallvec::smallvec![crate::matcher::SerializableCapture {
         name: Some(crate::util::intern("TOKEN")),
         match_number: 0,
@@ -124,6 +130,29 @@ impl AccessMapCollector {
     pub(crate) fn with_internal_ip_policy(mut self, policy: RuleInternalIpPolicy) -> Self {
         self.internal_ip_policy = policy;
         self
+    }
+
+    pub(crate) fn with_tls_mode(mut self, tls_mode: crate::cli::global::TlsMode) -> Self {
+        self.tls_mode = tls_mode;
+        self
+    }
+
+    pub(crate) fn with_provider_endpoints(
+        mut self,
+        provider_endpoints: Arc<ProviderEndpointOverrides>,
+    ) -> Self {
+        self.provider_endpoints = provider_endpoints;
+        self
+    }
+
+    fn lax_tls_for_rule(&self, rule: &Rule) -> bool {
+        match self.tls_mode {
+            crate::cli::global::TlsMode::Strict => false,
+            crate::cli::global::TlsMode::Lax => {
+                rule.tls_mode() == Some(kingfisher_rules::TlsMode::Lax)
+            }
+            crate::cli::global::TlsMode::Off => true,
+        }
     }
     fn record_request(&self, key: u64, request: AccessMapRequest) {
         self.record_request_with_evidence(key, request, None);
@@ -259,14 +288,42 @@ impl AccessMapCollector {
         self.record_request(key, AccessMapRequest::Slack { token: token.to_string(), fingerprint });
     }
 
-    pub fn record_postgres(&self, uri: &str, fingerprint: String) {
+    pub fn record_postgres(
+        &self,
+        uri: &str,
+        lax_tls: bool,
+        allow_internal_ips: bool,
+        fingerprint: String,
+    ) {
         let key = xxhash_rust::xxh3::xxh3_64(format!("postgres|{uri}").as_bytes());
-        self.record_request(key, AccessMapRequest::Postgres { uri: uri.to_string(), fingerprint });
+        self.record_request(
+            key,
+            AccessMapRequest::Postgres {
+                uri: uri.to_string(),
+                lax_tls,
+                allow_internal_ips,
+                fingerprint,
+            },
+        );
     }
 
-    pub fn record_mongodb(&self, uri: &str, fingerprint: String) {
+    pub fn record_mongodb(
+        &self,
+        uri: &str,
+        lax_tls: bool,
+        allow_internal_ips: bool,
+        fingerprint: String,
+    ) {
         let key = xxhash_rust::xxh3::xxh3_64(format!("mongodb|{uri}").as_bytes());
-        self.record_request(key, AccessMapRequest::MongoDB { uri: uri.to_string(), fingerprint });
+        self.record_request(
+            key,
+            AccessMapRequest::MongoDB {
+                uri: uri.to_string(),
+                lax_tls,
+                allow_internal_ips,
+                fingerprint,
+            },
+        );
     }
 
     pub fn record_huggingface(&self, token: &str, fingerprint: String) {
@@ -408,13 +465,20 @@ impl AccessMapCollector {
         );
     }
 
-    pub fn record_artifactory(&self, token: &str, base_url: Option<&str>, fingerprint: String) {
+    pub fn record_artifactory(
+        &self,
+        token: &str,
+        base_url: Option<&str>,
+        allow_internal_ips: bool,
+        fingerprint: String,
+    ) {
         let key = xxhash_rust::xxh3::xxh3_64(format!("artifactory|{token}").as_bytes());
         self.record_request(
             key,
             AccessMapRequest::Artifactory {
                 token: token.to_string(),
                 base_url: base_url.map(|s| s.to_string()),
+                allow_internal_ips,
                 fingerprint,
             },
         );
@@ -493,21 +557,42 @@ impl AccessMapCollector {
         );
     }
 
-    pub fn record_jira(&self, token: &str, base_url: &str, fingerprint: String) {
+    pub fn record_jira(
+        &self,
+        token: &str,
+        base_url: &str,
+        allow_internal_ips: bool,
+        fingerprint: String,
+    ) {
         let key = xxhash_rust::xxh3::xxh3_64(format!("jira|{base_url}|{token}").as_bytes());
         self.record_request(
             key,
             AccessMapRequest::Jira {
                 token: token.to_string(),
                 base_url: base_url.to_string(),
+                allow_internal_ips,
                 fingerprint,
             },
         );
     }
 
-    pub fn record_mysql(&self, uri: &str, fingerprint: String) {
+    pub fn record_mysql(
+        &self,
+        uri: &str,
+        lax_tls: bool,
+        allow_internal_ips: bool,
+        fingerprint: String,
+    ) {
         let key = xxhash_rust::xxh3::xxh3_64(format!("mysql|{uri}").as_bytes());
-        self.record_request(key, AccessMapRequest::MySQL { uri: uri.to_string(), fingerprint });
+        self.record_request(
+            key,
+            AccessMapRequest::MySQL {
+                uri: uri.to_string(),
+                lax_tls,
+                allow_internal_ips,
+                fingerprint,
+            },
+        );
     }
 
     pub fn record_paypal(&self, client_id: &str, client_secret: &str, fingerprint: String) {
@@ -587,13 +672,20 @@ impl AccessMapCollector {
         );
     }
 
-    pub fn record_xray(&self, token: &str, base_url: Option<&str>, fingerprint: String) {
+    pub fn record_xray(
+        &self,
+        token: &str,
+        base_url: Option<&str>,
+        allow_internal_ips: bool,
+        fingerprint: String,
+    ) {
         let key = xxhash_rust::xxh3::xxh3_64(format!("xray|{token}").as_bytes());
         self.record_request(
             key,
             AccessMapRequest::Xray {
                 token: token.to_string(),
                 base_url: base_url.map(|s| s.to_string()),
+                allow_internal_ips,
                 fingerprint,
             },
         );
@@ -660,7 +752,7 @@ impl AccessMapCollector {
                 }
             })
             .collect();
-        requests.sort_unstable_by(|a, b| {
+        crate::util::sort_stable_by(&mut requests, |a, b| {
             a.finding_fingerprints.first().cmp(&b.finding_fingerprints.first())
         });
         requests
@@ -684,6 +776,272 @@ fn group_reportable_for_validation<T>(
     by_key.into_values().map(|(mut group, checked)| (group.remove(0), group, checked)).collect()
 }
 
+/// Computes the effective async validation concurrency limit for a scan.
+///
+/// Validation is network I/O bound rather than CPU bound. Preserve serial
+/// execution for explicit `--jobs 1`, while decoupling multi-job scans from
+/// the CPU worker count (64..=128 global slots paired with `HostScheduler`
+/// per-host concurrency caps so slow/dead endpoints do not starve healthy ones).
+pub(crate) fn effective_validation_concurrency(num_jobs: usize) -> usize {
+    let cpu_jobs = if num_jobs > 0 {
+        num_jobs
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    };
+    if cpu_jobs <= 1 { 1 } else { cpu_jobs.saturating_mul(8).clamp(64, 128) }
+}
+
+const STREAMING_VALIDATION_QUEUE_CAPACITY: usize = 2048;
+const STREAMING_VALIDATION_SEEN_LIMIT: usize = 65_536;
+
+fn is_streaming_validation_eligible(m: &crate::matcher::Match) -> bool {
+    let syntax = m.rule.syntax();
+    m.visible
+        && syntax.is_authoritative()
+        && syntax.depends_on_rule.is_empty()
+        && syntax.validation.is_some()
+        && !matches!(syntax.validation, Some(Validation::Assumed))
+        && m.ambiguous_dependencies.is_empty()
+        && m.dependency_candidates.is_empty()
+}
+
+/// Non-blocking sender passed to the datastore writer thread so simple,
+/// non-dependent findings begin async validation while scanning continues.
+#[derive(Clone)]
+pub(crate) struct StreamingValidationSender {
+    tx: tokio::sync::mpsc::Sender<OwnedBlobMatch>,
+    seen: Arc<Mutex<FxHashSet<String>>>,
+    stop_accepting: Arc<AtomicBool>,
+}
+
+impl StreamingValidationSender {
+    /// Queues an eligible finding for background validation without blocking
+    /// scan workers. Queue-full drops are harmless because the post-scan
+    /// validation phase still processes every finding in the datastore.
+    pub(crate) fn try_submit_match(&self, m: &crate::matcher::Match) {
+        if self.stop_accepting.load(Ordering::Relaxed) || !is_streaming_validation_eligible(m) {
+            return;
+        }
+        let secret = validation_input(&m.rule, &m.groups);
+        let key = validation_group_key(m.rule.id(), secret, &m.groups);
+        {
+            let seen = self.seen.lock().unwrap();
+            if seen.len() >= STREAMING_VALIDATION_SEEN_LIMIT || seen.contains(&key) {
+                return;
+            }
+        }
+        let om = OwnedBlobMatch::convert_match_to_owned_blobmatch(m, Arc::clone(&m.rule));
+        if self.tx.try_send(om).is_ok() {
+            let mut seen = self.seen.lock().unwrap();
+            if seen.len() < STREAMING_VALIDATION_SEEN_LIMIT {
+                seen.insert(key);
+            }
+        }
+    }
+}
+
+/// Runs async validation for simple findings concurrently with scanning,
+/// warming `VALIDATION_CACHE` and coalescing in-flight work with
+/// `run_secret_validation`.
+pub(crate) struct StreamingValidator {
+    tx: Option<tokio::sync::mpsc::Sender<OwnedBlobMatch>>,
+    seen: Arc<Mutex<FxHashSet<String>>>,
+    stop_accepting: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+    cancel_in_flight: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    permits: Arc<Semaphore>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl StreamingValidator {
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn spawn(
+        rt_handle: &tokio::runtime::Handle,
+        parser: Parser,
+        clients: crate::validation::ValidationClients,
+        permits: Arc<Semaphore>,
+        rate_limiter: Option<Arc<ValidationRateLimiter>>,
+        provider_endpoints: Arc<ProviderEndpointOverrides>,
+        validation_timeout: Duration,
+        validation_retries: u32,
+        max_body_len: usize,
+        network_limits: kingfisher_scanner::validation::limits::NetworkLimits,
+    ) -> Self {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<OwnedBlobMatch>(STREAMING_VALIDATION_QUEUE_CAPACITY);
+        let seen = Arc::new(Mutex::new(FxHashSet::default()));
+        let stop_accepting = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+        let cancel_in_flight = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+
+        let stop_flag = Arc::clone(&stop_accepting);
+        let notify = Arc::clone(&stop_notify);
+        let cancel_flag = Arc::clone(&cancel_in_flight);
+        let cancel_sig = Arc::clone(&cancel_notify);
+        let worker_permits = Arc::clone(&permits);
+        let clients = clients.ensure_scan_run();
+
+        let handle = rt_handle.spawn(network_limits.scope(async move {
+            let empty_missing: Arc<FxHashMap<String, Vec<String>>> = Arc::new(FxHashMap::default());
+            let mut in_flight_tasks = tokio::task::JoinSet::new();
+
+            async fn wait_for_flag(flag: &AtomicBool, notify: &Notify) {
+                loop {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    notified.await;
+                }
+            }
+
+            loop {
+                let maybe_om = tokio::select! {
+                    biased;
+                    () = wait_for_flag(&stop_flag, &notify) => None,
+                    res = rx.recv() => res,
+                };
+                let Some(mut om) = maybe_om else {
+                    break;
+                };
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                while in_flight_tasks.try_join_next().is_some() {}
+
+                let permit = tokio::select! {
+                    biased;
+                    () = wait_for_flag(&stop_flag, &notify) => None,
+                    res = Arc::clone(&worker_permits).acquire_owned() => res.ok(),
+                };
+                let Some(permit) = permit else {
+                    break;
+                };
+                if stop_flag.load(Ordering::Acquire) {
+                    drop(permit);
+                    break;
+                }
+                if crate::validation::is_validation_cached_or_in_flight(&om, clients.http_fallbacks)
+                {
+                    drop(permit);
+                    continue;
+                }
+
+                let parser = parser.clone();
+                let clients = clients.clone();
+                let rate_limiter = rate_limiter.clone();
+                let provider_endpoints = provider_endpoints.clone();
+                let empty_missing = Arc::clone(&empty_missing);
+                in_flight_tasks.spawn(network_limits.scope(async move {
+                    let _permit = permit;
+                    validate_scan_match(
+                        &mut om,
+                        &parser,
+                        &clients,
+                        &empty_missing,
+                        validation_timeout,
+                        validation_retries,
+                        rate_limiter.as_deref(),
+                        &provider_endpoints,
+                        max_body_len,
+                    )
+                    .await;
+                }));
+            }
+
+            drop(rx);
+            loop {
+                if cancel_flag.load(Ordering::Acquire) {
+                    in_flight_tasks.shutdown().await;
+                    break;
+                }
+                let next = tokio::select! {
+                    biased;
+                    () = wait_for_flag(&cancel_flag, &cancel_sig) => {
+                        in_flight_tasks.shutdown().await;
+                        break;
+                    }
+                    res = in_flight_tasks.join_next() => res,
+                };
+                if next.is_none() {
+                    break;
+                }
+            }
+        }));
+
+        Self {
+            tx: Some(tx),
+            seen,
+            stop_accepting,
+            stop_notify,
+            cancel_in_flight,
+            cancel_notify,
+            permits,
+            handle: Some(handle),
+        }
+    }
+
+    pub(crate) fn sender(&self) -> StreamingValidationSender {
+        StreamingValidationSender {
+            tx: self.tx.clone().expect("StreamingValidator::sender called after finish_submission"),
+            seen: Arc::clone(&self.seen),
+            stop_accepting: Arc::clone(&self.stop_accepting),
+        }
+    }
+
+    pub(crate) fn permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.permits)
+    }
+
+    /// Stops starting new background validations once scanning finishes while
+    /// allowing already-started requests to complete and coalesce with
+    /// `run_secret_validation`.
+    pub(crate) fn finish_submission(&mut self) {
+        self.stop_accepting.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
+        self.tx.take();
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.clear();
+            seen.shrink_to_fit();
+        }
+    }
+
+    /// Waits for any remaining in-flight background validations to finish so no
+    /// task outlives the scan's validation cache lifetime.
+    pub(crate) async fn join(mut self) {
+        self.finish_submission();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+
+    /// Aborts any in-flight background validations and awaits their shutdown so
+    /// no task can access or mutate global validation caches after returning.
+    pub(crate) async fn cancel_and_join(mut self) {
+        self.cancel_in_flight.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
+        self.finish_submission();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for StreamingValidator {
+    fn drop(&mut self) {
+        self.cancel_in_flight.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
+        self.finish_submission();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 pub async fn run_secret_validation(
     datastore: Arc<Mutex<FindingsStore>>,
@@ -698,406 +1056,395 @@ pub async fn run_secret_validation(
     validation_retries: u32,
     max_body_len: usize,
 ) -> Result<()> {
-    let profiled_clients = clients.profiled_for_scan();
-    let clients = profiled_clients.as_ref().unwrap_or(clients);
+    run_secret_validation_with_permits(
+        datastore,
+        parser,
+        clients,
+        num_jobs,
+        range,
+        access_map,
+        rate_limiter,
+        provider_endpoints,
+        validation_timeout,
+        validation_retries,
+        max_body_len,
+        None,
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn run_secret_validation_with_permits(
+    datastore: Arc<Mutex<FindingsStore>>,
+    parser: &Parser,
+    clients: &crate::validation::ValidationClients,
+    num_jobs: usize,
+    range: Option<std::ops::Range<usize>>,
+    access_map: Option<AccessMapCollector>,
+    rate_limiter: Option<Arc<ValidationRateLimiter>>,
+    provider_endpoints: Arc<ProviderEndpointOverrides>,
+    validation_timeout: Duration,
+    validation_retries: u32,
+    max_body_len: usize,
+    shared_permits: Option<Arc<Semaphore>>,
+) -> Result<()> {
+    let scan_clients = clients.ensure_scan_run();
+    let clients = &scan_clients;
 
     // ── 1. Concurrency & counters ───────────────────────────────────────────
-    let concurrency = if num_jobs > 0 {
-        num_jobs
-    } else {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
-    };
-    let chunk_size = std::cmp::max(concurrency * 50, 200);
+    let validation_concurrency = effective_validation_concurrency(num_jobs);
+    let validation_permits =
+        shared_permits.unwrap_or_else(|| Arc::new(Semaphore::new(validation_concurrency)));
     let success_count = Arc::new(AtomicUsize::new(0));
     let fail_count = Arc::new(AtomicUsize::new(0));
 
-    // ── 2. Fetch matches & partition ──────────────────────────────────────
-    //  • simple_matches: Vec of Arcs for rules without dependencies
-    //  • dependent_blob_ids: just the blob IDs — we re-fetch in Phase 2
-    //    so we don't hold two full copies of the match set simultaneously
-    let (simple_matches, dependent_blob_ids, reportable_total) = {
+    // ── 2. Partition matches into disjoint index sets in a single pass ──────
+    //  • simple_indices + simple_reps: blobs where no rule has dependencies
+    //  • dependent_blobs: exact match indices per blob needing dependency context
+    //  Never clone Arc<FindingsStoreMessage> here so Arc::make_mut updates in-place.
+    let start = range.as_ref().map_or(0, |r| r.start);
+    let (simple_indices, simple_reps, dependent_blobs, reportable_total) = {
         let ds = datastore.lock().unwrap();
-        let matches = if let Some(r) = range.clone() {
-            ds.get_matches()[r].to_vec()
-        } else {
-            ds.get_matches().to_vec()
-        };
+        let all = ds.get_matches();
+        let slice = if let Some(ref r) = range { &all[r.clone()] } else { all };
 
-        let reportable_total = matches
+        let reportable_total = slice
             .iter()
             .filter(|message| crate::scan_progress::reportable(message.2.visible))
             .count() as u64;
-        let mut by_blob: FxHashMap<BlobId, Vec<Arc<FindingsStoreMessage>>> = FxHashMap::default();
-        for arc_msg in matches {
-            by_blob.entry(arc_msg.1.id).or_default().push(arc_msg);
+        let mut by_blob: FxHashMap<BlobId, Vec<usize>> = FxHashMap::default();
+        for (offset, arc_msg) in slice.iter().enumerate() {
+            by_blob.entry(arc_msg.1.id).or_default().push(start + offset);
         }
 
-        let mut simple = Vec::new();
-        let mut dep_ids = FxHashSet::default();
-        for (blob_id, blob_matches) in by_blob {
-            if blob_matches.iter().any(|m| !m.2.rule.syntax().depends_on_rule.is_empty()) {
-                dep_ids.insert(blob_id);
-                // Arcs dropped here — not held during Phase 1
+        let mut simple_indices = Vec::new();
+        let mut representatives: FxHashMap<String, (OwnedBlobMatch, u64)> = FxHashMap::default();
+        let mut dep_blobs: FxHashMap<BlobId, Vec<usize>> = FxHashMap::default();
+        for (blob_id, indices) in by_blob {
+            if indices.iter().any(|&idx| !all[idx].2.rule.syntax().depends_on_rule.is_empty()) {
+                dep_blobs.insert(blob_id, indices);
             } else {
-                simple.extend(blob_matches);
+                for idx in indices {
+                    simple_indices.push(idx);
+                    let arc_msg = &all[idx];
+                    // Group by the actual validator input: CredentialUri uses the full URI;
+                    // other rules use their primary capture. External fingerprint compatibility
+                    // is handled separately by reporting and must not select validator inputs.
+                    let secret = validation_input(&arc_msg.2.rule, &arc_msg.2.groups);
+                    let group_key =
+                        validation_group_key(arc_msg.2.rule.id(), secret, &arc_msg.2.groups);
+                    trace!(
+                        rule_id = %arc_msg.2.rule.id(),
+                        external_fingerprint = arc_msg.2.finding_fingerprint,
+                        validation_group_key = %group_key,
+                        "Grouping finding for validation"
+                    );
+                    // Validate one representative, but advance all reportable findings resolved
+                    // by that check. Hidden helpers still validate without entering the counters.
+                    let checked = u64::from(crate::scan_progress::reportable(arc_msg.2.visible));
+                    representatives
+                        .entry(group_key)
+                        .and_modify(|(_, count)| *count += checked)
+                        .or_insert_with(|| {
+                            (
+                                OwnedBlobMatch::convert_match_to_owned_blobmatch(
+                                    &arc_msg.2,
+                                    arc_msg.2.rule.clone(),
+                                ),
+                                checked,
+                            )
+                        });
+                }
             }
         }
-        (simple, dep_ids, reportable_total)
+        (simple_indices, representatives, dep_blobs, reportable_total)
     };
     let validation_progress = crate::scan_progress::validating(reportable_total);
 
-    if !simple_matches.is_empty() || !dependent_blob_ids.is_empty() {
+    if !simple_reps.is_empty() || !dependent_blobs.is_empty() {
         info!("Starting secret validation phase...");
     }
 
-    // ── Phase 1: simple, global de-dupe ──────────────────────────────────────
-    if !simple_matches.is_empty() {
-        // Retain one representative per rule, validation input, and capture context
-        // so duplicate occurrences do not hold extra Arcs throughout validation.
-        let total_simple = simple_matches.len();
-        let mut representatives: FxHashMap<String, (Arc<FindingsStoreMessage>, u64)> =
-            FxHashMap::default();
-        for arc_msg in simple_matches {
-            // Group by the actual validator input: CredentialUri uses the full URI;
-            // other rules use their primary capture. External fingerprint compatibility
-            // is handled separately by reporting and must not select validator inputs.
-            let secret = validation_input(&arc_msg.2.rule, &arc_msg.2.groups);
-            let group_key = validation_group_key(arc_msg.2.rule.id(), secret, &arc_msg.2.groups);
-            trace!(
-                rule_id = %arc_msg.2.rule.id(),
-                external_fingerprint = arc_msg.2.finding_fingerprint,
-                validation_group_key = %group_key,
-                "Grouping finding for validation"
-            );
-            // Validate one representative, but advance all reportable findings resolved
-            // by that check. Hidden helpers still validate without entering the counters.
-            let checked = u64::from(crate::scan_progress::reportable(arc_msg.2.visible));
-            representatives
-                .entry(group_key)
-                .and_modify(|(_, count)| *count += checked)
-                .or_insert((arc_msg, checked));
+    // Run Phase 1 (simple globally-deduplicated rules) and Phase 2 (dependent blobs)
+    // concurrently, sharing `validation_permits` so total active validations remain
+    // strictly bounded while neither phase blocks behind the other's tail stragglers.
+    let phase1 = async {
+        if simple_reps.is_empty() {
+            return;
         }
-
         trace!(
-            total_findings = total_simple,
-            unique_validation_groups = representatives.len(),
+            total_findings = simple_indices.len(),
+            unique_validation_groups = simple_reps.len(),
             "Validation grouping complete (internal dedup)"
         );
 
         let validation_results = DashMap::<String, CachedResponse>::new();
-
-        // Shared empty maps — avoids allocating throwaway DashMaps per task
         let empty_missing: FxHashMap<String, Vec<String>> = FxHashMap::default();
         let empty_cache: Arc<DashMap<String, CachedResponse>> = Arc::new(DashMap::new());
         let empty_inflight: Arc<DashMap<String, Arc<ValidationInFlight>>> =
             Arc::new(DashMap::new());
 
-        stream::iter(
-            representatives.into_values(), // consumes map, dropping keys
-        )
-        .for_each_concurrent(concurrency, |(rep_arc, checked)| {
-            let parser = parser.clone();
-            let clients = clients.clone();
-            let val_res = &validation_results;
-            let success = success_count.clone();
-            let fail = fail_count.clone();
-            let progress = &validation_progress;
-            let access_map = access_map.clone();
-            let rate_limiter = rate_limiter.clone();
-            let provider_endpoints = provider_endpoints.clone();
-            let empty_missing = &empty_missing;
-            let empty_cache = empty_cache.clone();
-            let empty_inflight = empty_inflight.clone();
+        stream::iter(simple_reps)
+            .for_each_concurrent(validation_concurrency, |(key, (mut om, checked))| {
+                let parser = parser.clone();
+                let clients = clients.clone();
+                let val_res = &validation_results;
+                let permits = validation_permits.clone();
+                let success = success_count.clone();
+                let fail = fail_count.clone();
+                let progress = &validation_progress;
+                let access_map = access_map.clone();
+                let rate_limiter = rate_limiter.clone();
+                let provider_endpoints = provider_endpoints.clone();
+                let empty_missing = &empty_missing;
+                let empty_cache = empty_cache.clone();
+                let empty_inflight = empty_inflight.clone();
 
-            async move {
-                // VALIDATION DEDUP: Use the primary validation input (the full URI for
-                // CredentialUri, otherwise the first capture).
-                // See comment above for why this differs from fingerprint/reporting code.
-                let secret = validation_input(&rep_arc.2.rule, &rep_arc.2.groups);
-                let key = validation_group_key(rep_arc.2.rule.id(), secret, &rep_arc.2.groups);
+                async move {
+                    let _permit = if crate::validation::is_validation_cached_or_in_flight(
+                        &om,
+                        clients.http_fallbacks,
+                    ) {
+                        None
+                    } else {
+                        permits.acquire_owned().await.ok()
+                    };
+                    validate_single(
+                        &mut om,
+                        &parser,
+                        &clients,
+                        empty_missing,
+                        &empty_cache,
+                        &empty_inflight,
+                        &success,
+                        &fail,
+                        access_map.as_ref(),
+                        rate_limiter.as_deref(),
+                        &provider_endpoints,
+                        validation_timeout,
+                        validation_retries,
+                        max_body_len,
+                    )
+                    .await;
 
-                match val_res.entry(key.clone()) {
-                    dashmap::mapref::entry::Entry::Occupied(_) => return,
-                    dashmap::mapref::entry::Entry::Vacant(entry) => {
-                        entry.insert(CachedResponse {
-                            body: validation_body::from_string(String::new()),
-                            status: StatusCode::ACCEPTED,
-                            is_valid: false,
-                            outcome: ValidationOutcome::NotAttempted,
-                            endpoint_variables: BTreeMap::new(),
-                            timestamp: Instant::now(),
-                        });
-                    }
+                    let cr = CachedResponse {
+                        body: om.validation_response_body.clone(),
+                        status: om.validation_response_status,
+                        is_valid: om.validation_success,
+                        outcome: om.validation_outcome,
+                        endpoint_variables: crate::validation::endpoint_variables(
+                            &om.dependent_captures,
+                        ),
+                        timestamp: Instant::now(),
+                    };
+                    val_res.insert(key, cr);
+                    progress.advance(checked);
                 }
+                .boxed()
+            })
+            .await;
 
-                let mut om = OwnedBlobMatch::convert_match_to_owned_blobmatch(
-                    &rep_arc.2,
-                    rep_arc.2.rule.clone(),
+        // Apply Phase 1 results in-place to the disjoint simple index set.
+        let mut ds = datastore.lock().unwrap();
+        let matches = ds.get_matches_mut();
+        for index in simple_indices {
+            let match_arc = &mut matches[index];
+            let secret = validation_input(&match_arc.2.rule, &match_arc.2.groups);
+            let key = validation_group_key(match_arc.2.rule.id(), secret, &match_arc.2.groups);
+            if let Some(cr) = validation_results.get(&key) {
+                let (_, _, existing) = Arc::make_mut(match_arc);
+                existing.validation_success = cr.is_valid;
+                existing.validation_response_status = cr.status.as_u16();
+                existing.validation_response_body = cr.body.clone();
+                existing.validation_outcome = cr.outcome;
+                crate::validation::apply_endpoint_variables(
+                    &existing.rule,
+                    &mut existing.dependent_captures,
+                    cr.endpoint_variables.clone(),
                 );
-
-                validate_single(
-                    &mut om,
-                    &parser,
-                    &clients,
-                    empty_missing,
-                    &empty_cache,
-                    &empty_inflight,
-                    &success,
-                    &fail,
-                    access_map.as_ref(),
-                    rate_limiter.as_deref(),
-                    &provider_endpoints,
-                    validation_timeout,
-                    validation_retries,
-                    max_body_len,
-                )
-                .await;
-
-                let cr = CachedResponse {
-                    body: om.validation_response_body.clone(),
-                    status: om.validation_response_status,
-                    is_valid: om.validation_success,
-                    outcome: om.validation_outcome,
-                    endpoint_variables: crate::validation::endpoint_variables(
-                        &om.dependent_captures,
-                    ),
-                    timestamp: Instant::now(),
-                };
-                val_res.insert(key, cr);
-
-                progress.advance(checked);
-            }
-            .boxed()
-        })
-        .await;
-        // Apply Phase 1 results in-place — avoids cloning every Match
-        {
-            let mut ds = datastore.lock().unwrap();
-            let matches = ds.get_matches_mut();
-            let slice: &mut [Arc<FindingsStoreMessage>] = if let Some(ref r) = range {
-                &mut matches[r.clone()]
-            } else {
-                matches.as_mut_slice()
-            };
-            for match_arc in slice.iter_mut() {
-                // Skip dependent matches — handled in Phase 2
-                if !match_arc.2.rule.syntax().depends_on_rule.is_empty() {
-                    continue;
-                }
-                let secret = validation_input(&match_arc.2.rule, &match_arc.2.groups);
-                let key = validation_group_key(match_arc.2.rule.id(), secret, &match_arc.2.groups);
-                if let Some(cr) = validation_results.get(&key) {
-                    let (_, _, existing) = Arc::make_mut(match_arc);
-                    existing.validation_success = cr.is_valid;
-                    existing.validation_response_status = cr.status.as_u16();
-                    existing.validation_response_body = cr.body.clone();
-                    existing.validation_outcome = cr.outcome;
-                    crate::validation::apply_endpoint_variables(
-                        &existing.rule,
-                        &mut existing.dependent_captures,
-                        cr.endpoint_variables.clone(),
-                    );
-                }
             }
         }
-    }
+    };
 
-    // ── Phase 2: blobs with dependencies ─────────────────────────────────────
-    //  Re-fetch dependent matches from the datastore so we don't hold two
-    //  copies of the full match set in memory simultaneously.
-    if !dependent_blob_ids.is_empty() {
-        let dependent_blobs: FxHashMap<BlobId, Vec<usize>> = {
-            let ds = datastore.lock().unwrap();
-            let slice = if let Some(ref r) = range {
-                &ds.get_matches()[r.clone()]
-            } else {
-                ds.get_matches()
-            };
-            let mut map: FxHashMap<BlobId, Vec<usize>> = FxHashMap::default();
-            let start = range.as_ref().map_or(0, |r| r.start);
-            for (index, arc_msg) in slice.iter().enumerate() {
-                if dependent_blob_ids.contains(&arc_msg.1.id) {
-                    map.entry(arc_msg.1.id).or_default().push(start + index);
-                }
-            }
-            map
-        };
-
-        let blob_ids: Vec<_> = {
-            let mut v: Vec<_> = dependent_blobs.keys().cloned().collect();
-            v.sort_unstable();
-            v
-        };
+    let phase2 = async {
+        if dependent_blobs.is_empty() {
+            return;
+        }
+        let mut blob_ids: Vec<_> = dependent_blobs.keys().cloned().collect();
+        blob_ids.sort_unstable();
 
         let val_cache = Arc::new(DashMap::<String, CachedResponse>::new());
         let in_flight = Arc::new(DashMap::<String, Arc<ValidationInFlight>>::new());
 
-        // Collect validation results by occurrence; the same secret can have different
-        // dependency values in different blobs or at different offsets.
-        // (validation_success, response_body, response_status_u16, dependent_captures)
-        type DepUpdate = (
-            bool,
-            crate::validation_body::ValidationResponseBody,
-            u16,
-            kingfisher_core::ValidationOutcome,
-            std::collections::BTreeMap<String, String>,
-            std::collections::BTreeMap<String, usize>,
-        );
-        for chunk in blob_ids.chunks(chunk_size) {
-            let mut dep_updates: FxHashMap<(BlobId, OffsetSpan, String), DepUpdate> =
-                FxHashMap::default();
-            // Lazy iterator — futures are created on-demand by buffer_unordered,
-            // not all at once via .collect().
-            let validated_blobs: Vec<Vec<OwnedBlobMatch>> =
-                stream::iter(chunk.iter().map(|blob_id| {
-                    let matches_for_blob: Vec<_> = {
+        // Stream dependent blobs without chunk barriers: each blob commits its
+        // disjoint match indices and releases response bodies as soon as it finishes.
+        stream::iter(blob_ids)
+            .for_each_concurrent(validation_concurrency, |blob_id| {
+                let indices = &dependent_blobs[&blob_id];
+                let datastore = datastore.clone();
+                let parser = parser.clone();
+                let clients = clients.clone();
+                let permits = validation_permits.clone();
+                let val_cache = val_cache.clone();
+                let in_flight = in_flight.clone();
+                let success = success_count.clone();
+                let fail = fail_count.clone();
+                let access_map = access_map.clone();
+                let rate_limiter = rate_limiter.clone();
+                let provider_endpoints = provider_endpoints.clone();
+                let progress = &validation_progress;
+                async move {
+                    let (owned, visibility) = {
                         let ds = datastore.lock().unwrap();
-                        dependent_blobs[blob_id]
-                            .iter()
-                            .map(|&index| Arc::clone(&ds.get_matches()[index]))
-                            .collect()
+                        let all = ds.get_matches();
+                        let mut owned = Vec::with_capacity(indices.len());
+                        let mut visibility = Vec::with_capacity(indices.len());
+                        for &index in indices {
+                            let arc_msg = &all[index];
+                            owned.push(OwnedBlobMatch::convert_match_to_owned_blobmatch(
+                                &arc_msg.2,
+                                arc_msg.2.rule.clone(),
+                            ));
+                            visibility.push(arc_msg.2.visible);
+                        }
+                        (owned, visibility)
                     };
-                    let parser = parser.clone();
-                    let clients = clients.clone();
-                    let val_cache = val_cache.clone();
-                    let in_flight = in_flight.clone();
-                    let success = success_count.clone();
-                    let fail = fail_count.clone();
-                    let access_map = access_map.clone();
-                    let rate_limiter = rate_limiter.clone();
-                    let provider_endpoints = provider_endpoints.clone();
-                    let progress = &validation_progress;
-                    async move {
-                        let owned = matches_for_blob
-                            .iter()
-                            .map(|arc_msg| {
-                                OwnedBlobMatch::convert_match_to_owned_blobmatch(
-                                    &arc_msg.2,
-                                    arc_msg.2.rule.clone(),
-                                )
-                            })
-                            .collect::<Vec<_>>();
 
-                        let missing_deps = Arc::new(collect_missing_dependencies(&owned, None));
-
-                        // Baseline suppression changes the stored occurrence's visibility,
-                        // not the rule's. Keep its reportable count through grouping and
-                        // drop the Arc clones before starting validation.
-                        let visibility: Vec<bool> =
-                            matches_for_blob.iter().map(|message| message.2.visible).collect();
-                        drop(matches_for_blob);
-                        let reps = group_reportable_for_validation(
-                            owned.into_iter().zip(visibility),
-                            |om| build_cache_key_with_policy(om, clients.http_fallbacks),
-                            crate::scan_progress::reportable,
-                        );
-
-                        let validated: Vec<_> =
-                            stream::iter(reps.into_iter().map(|(mut rep, mut dups, checked)| {
-                                let parser = parser.clone();
-                                let clients = clients.clone();
-                                let miss_deps = missing_deps.clone();
-                                let val_cache = val_cache.clone();
-                                let in_flight = in_flight.clone();
-                                let success = success.clone();
-                                let fail = fail.clone();
-                                let access_map = access_map.clone();
-                                let rate_limiter = rate_limiter.clone();
-                                let provider_endpoints = provider_endpoints.clone();
-                                async move {
-                                    validate_single(
-                                        &mut rep,
-                                        &parser,
-                                        &clients,
-                                        &miss_deps,
-                                        &val_cache,
-                                        &in_flight,
-                                        &success,
-                                        &fail,
-                                        access_map.as_ref(),
-                                        rate_limiter.as_deref(),
-                                        &provider_endpoints,
-                                        validation_timeout,
-                                        validation_retries,
-                                        max_body_len,
-                                    )
-                                    .await;
-                                    for d in &mut dups {
-                                        d.validation_success = rep.validation_success;
-                                        d.validation_response_body =
-                                            rep.validation_response_body.clone();
-                                        d.validation_response_status =
-                                            rep.validation_response_status;
-                                        d.validation_outcome = rep.validation_outcome;
-                                        d.dependent_captures = rep.dependent_captures.clone();
-                                        d.ambiguous_dependencies =
-                                            rep.ambiguous_dependencies.clone();
-                                        d.dependency_candidates = rep.dependency_candidates.clone();
-                                    }
-                                    // Advance per resolved reportable group, not per blob or
-                                    // chunk: a blob can contain many slow independent checks.
-                                    progress.advance(checked);
-                                    let mut out = vec![rep];
-                                    out.extend(dups);
-                                    out
-                                }
-                                .boxed()
-                            }))
-                            .buffer_unordered(concurrency)
-                            .collect()
-                            .await;
-
-                        validated.into_iter().flatten().collect::<Vec<_>>()
-                    }
-                    .boxed()
-                }))
-                .buffer_unordered(concurrency)
-                .collect()
-                .await;
-
-            for blob_vec in validated_blobs {
-                for om in blob_vec {
-                    dep_updates.insert(
-                        (om.blob_id, om.matching_input_offset_span, om.rule.id().to_string()),
-                        (
-                            om.validation_success,
-                            om.validation_response_body,
-                            om.validation_response_status.as_u16(),
-                            om.validation_outcome,
-                            om.dependent_captures,
-                            om.ambiguous_dependencies,
-                        ),
+                    let missing_deps = Arc::new(collect_missing_dependencies(&owned, None));
+                    let reps = group_reportable_for_validation(
+                        owned.into_iter().zip(visibility),
+                        |om| build_cache_key_with_policy(om, clients.http_fallbacks),
+                        crate::scan_progress::reportable,
                     );
-                }
-            }
 
-            // Indices remain stable during validation. Update only this chunk's
-            // occurrences and release its response bodies before starting the next.
-            let mut ds = datastore.lock().unwrap();
-            let matches = ds.get_matches_mut();
-            for &index in chunk.iter().flat_map(|blob_id| &dependent_blobs[blob_id]) {
-                let match_arc = &mut matches[index];
-                if let Some((success, body, status, outcome, dep_caps, ambiguity)) = dep_updates
-                    .get(&(
-                        match_arc.2.blob_id,
-                        match_arc.2.location.offset_span,
-                        match_arc.2.rule.id().to_string(),
-                    ))
-                {
-                    let (_, _, existing) = Arc::make_mut(match_arc);
-                    existing.validation_success = *success;
-                    existing.validation_response_status = *status;
-                    existing.validation_response_body = body.clone();
-                    existing.validation_outcome = *outcome;
-                    existing.dependent_captures = dep_caps.clone();
-                    existing.ambiguous_dependencies = ambiguity.clone();
-                    if outcome.is_verified_active() {
-                        existing.dependency_candidates.clear();
+                    let validated: Vec<_> =
+                        stream::iter(reps.into_iter().map(|(mut rep, mut dups, checked)| {
+                            let parser = parser.clone();
+                            let clients = clients.clone();
+                            let permits = permits.clone();
+                            let miss_deps = missing_deps.clone();
+                            let val_cache = val_cache.clone();
+                            let in_flight = in_flight.clone();
+                            let success = success.clone();
+                            let fail = fail.clone();
+                            let access_map = access_map.clone();
+                            let rate_limiter = rate_limiter.clone();
+                            let provider_endpoints = provider_endpoints.clone();
+                            async move {
+                                let _permit =
+                                    if !crate::validation::candidates::ready_with_fallbacks(
+                                        &rep,
+                                        clients.http_fallbacks,
+                                    ) && crate::validation::is_validation_cached_or_in_flight(
+                                        &rep,
+                                        clients.http_fallbacks,
+                                    ) {
+                                        None
+                                    } else {
+                                        permits.acquire_owned().await.ok()
+                                    };
+                                validate_single(
+                                    &mut rep,
+                                    &parser,
+                                    &clients,
+                                    &miss_deps,
+                                    &val_cache,
+                                    &in_flight,
+                                    &success,
+                                    &fail,
+                                    access_map.as_ref(),
+                                    rate_limiter.as_deref(),
+                                    &provider_endpoints,
+                                    validation_timeout,
+                                    validation_retries,
+                                    max_body_len,
+                                )
+                                .await;
+                                for d in &mut dups {
+                                    d.validation_success = rep.validation_success;
+                                    d.validation_response_body =
+                                        rep.validation_response_body.clone();
+                                    d.validation_response_status = rep.validation_response_status;
+                                    d.validation_outcome = rep.validation_outcome;
+                                    d.dependent_captures = rep.dependent_captures.clone();
+                                    d.ambiguous_dependencies = rep.ambiguous_dependencies.clone();
+                                    d.dependency_candidates = rep.dependency_candidates.clone();
+                                }
+                                // Advance per resolved reportable group, not per blob:
+                                // a blob can contain many slow independent checks.
+                                progress.advance(checked);
+                                let mut out = vec![rep];
+                                out.extend(dups);
+                                out
+                            }
+                            .boxed()
+                        }))
+                        .buffer_unordered(validation_concurrency)
+                        .collect()
+                        .await;
+
+                    type DepUpdate = (
+                        bool,
+                        crate::validation_body::ValidationResponseBody,
+                        u16,
+                        kingfisher_core::ValidationOutcome,
+                        std::collections::BTreeMap<String, String>,
+                        std::collections::BTreeMap<String, usize>,
+                    );
+                    let mut dep_updates: FxHashMap<(BlobId, OffsetSpan, String), DepUpdate> =
+                        FxHashMap::default();
+                    for group in validated {
+                        for om in group {
+                            dep_updates.insert(
+                                (
+                                    om.blob_id,
+                                    om.matching_input_offset_span,
+                                    om.rule.id().to_string(),
+                                ),
+                                (
+                                    om.validation_success,
+                                    om.validation_response_body,
+                                    om.validation_response_status.as_u16(),
+                                    om.validation_outcome,
+                                    om.dependent_captures,
+                                    om.ambiguous_dependencies,
+                                ),
+                            );
+                        }
+                    }
+
+                    // Indices remain stable during validation. Commit this blob's
+                    // occurrences immediately so response bodies are freed right away.
+                    let mut ds = datastore.lock().unwrap();
+                    let matches = ds.get_matches_mut();
+                    for &index in indices {
+                        let match_arc = &mut matches[index];
+                        if let Some((success, body, status, outcome, dep_caps, ambiguity)) =
+                            dep_updates.get(&(
+                                match_arc.2.blob_id,
+                                match_arc.2.location.offset_span,
+                                match_arc.2.rule.id().to_string(),
+                            ))
+                        {
+                            let (_, _, existing) = Arc::make_mut(match_arc);
+                            existing.validation_success = *success;
+                            existing.validation_response_status = *status;
+                            existing.validation_response_body = body.clone();
+                            existing.validation_outcome = *outcome;
+                            existing.dependent_captures = dep_caps.clone();
+                            existing.ambiguous_dependencies = ambiguity.clone();
+                            if outcome.is_verified_active() {
+                                existing.dependency_candidates.clear();
+                            }
+                        }
                     }
                 }
-            }
-        }
-    }
+                .boxed()
+            })
+            .await;
+    };
+
+    tokio::join!(phase1, phase2);
 
     clients.log_phase_profile();
 
@@ -1556,21 +1903,27 @@ fn maybe_record_access_map(om: &OwnedBlobMatch, collector: Option<&AccessMapColl
             if let Some((_, value, ..)) = captures.iter().find(|(name, ..)| name == "TOKEN")
                 && !value.is_empty()
             {
-                collector.record_postgres(value, fp.clone());
+                let lax_tls = collector.lax_tls_for_rule(&om.rule);
+                let allow_internal_ips = collector.internal_ip_policy.allows(&om.rule);
+                collector.record_postgres(value, lax_tls, allow_internal_ips, fp.clone());
             }
         }
         Some(Validation::MongoDB) => {
             if let Some((_, value, ..)) = captures.iter().find(|(name, ..)| name == "TOKEN")
                 && !value.is_empty()
             {
-                collector.record_mongodb(value, fp.clone());
+                let lax_tls = collector.lax_tls_for_rule(&om.rule);
+                let allow_internal_ips = collector.internal_ip_policy.allows(&om.rule);
+                collector.record_mongodb(value, lax_tls, allow_internal_ips, fp.clone());
             }
         }
         Some(Validation::MySQL) => {
             if let Some((_, value, ..)) = captures.iter().find(|(name, ..)| name == "TOKEN")
                 && !value.is_empty()
             {
-                collector.record_mysql(value, fp.clone());
+                let lax_tls = collector.lax_tls_for_rule(&om.rule);
+                let allow_internal_ips = collector.internal_ip_policy.allows(&om.rule);
+                collector.record_mysql(value, lax_tls, allow_internal_ips, fp.clone());
             }
         }
         Some(Validation::CredentialUri) => {
@@ -1584,10 +1937,18 @@ fn maybe_record_access_map(om: &OwnedBlobMatch, collector: Option<&AccessMapColl
                 .iter()
                 .find(|(name, ..)| name.eq_ignore_ascii_case("SCHEME"))
                 .map(|(_, value, ..)| value.as_str());
+            let lax_tls = collector.lax_tls_for_rule(&om.rule);
+            let allow_internal_ips = collector.internal_ip_policy.allows(&om.rule);
             match classify_credential_uri(uri, scheme) {
-                CredentialUriTarget::Postgres(uri) => collector.record_postgres(&uri, fp.clone()),
-                CredentialUriTarget::MongoDB(uri) => collector.record_mongodb(&uri, fp.clone()),
-                CredentialUriTarget::MySQL(uri) => collector.record_mysql(&uri, fp.clone()),
+                CredentialUriTarget::Postgres(uri) => {
+                    collector.record_postgres(&uri, lax_tls, allow_internal_ips, fp.clone())
+                }
+                CredentialUriTarget::MongoDB(uri) => {
+                    collector.record_mongodb(&uri, lax_tls, allow_internal_ips, fp.clone())
+                }
+                CredentialUriTarget::MySQL(uri) => {
+                    collector.record_mysql(&uri, lax_tls, allow_internal_ips, fp.clone())
+                }
                 CredentialUriTarget::Http(_)
                 | CredentialUriTarget::Jdbc(_)
                 | CredentialUriTarget::Unsupported(_) => {}
@@ -1656,18 +2017,20 @@ fn record_veles_access_map(
     }
     let fp = || fingerprint.to_string();
 
-    match id {
-        "veles.secrets/slackappleveltoken"
-        | "veles.secrets/slackappconfigaccesstoken"
-        | "veles.secrets/slackappconfigrefreshtoken" => {
+    match kingfisher_rules::rule::veles_access_map_handler(id) {
+        Some("circleci") => {
+            collector.record_circleci(token, fp());
+            true
+        }
+        Some("slack") => {
             collector.record_slack(token, fp());
             true
         }
-        "veles.secrets/digitaloceanapikey" => {
+        Some("digitalocean") => {
             collector.record_digitalocean(token, fp());
             true
         }
-        "veles.secrets/sendgrid" => {
+        Some("sendgrid") => {
             collector.record_sendgrid(token, fp());
             true
         }
@@ -1707,6 +2070,15 @@ fn record_legacy_access_map(
     };
     let token = capture(&["TOKEN"]);
     let fp = || fingerprint.to_string();
+    let allow_internal_ips = collector.internal_ip_policy.allows(&om.rule);
+    let is_direct = om.blob_id == BlobId::new(b"direct-access-map");
+    let validation_uses_any = |names: &[&str]| match om.rule.syntax().validation.as_ref() {
+        Some(Validation::Http(http)) => names.iter().any(|n| http.request.url.contains(n)),
+        Some(Validation::Betterleaks(bl)) => {
+            names.iter().any(|n| bl.components.values().any(|v| v == n))
+        }
+        _ => false,
+    };
 
     if id == "kingfisher.azure.10" && matches!(&om.rule.syntax().validation, Some(Validation::JWT))
     {
@@ -1843,8 +2215,24 @@ fn record_legacy_access_map(
             collector.record_algolia(&app_id, &token, fp());
         }
     } else if id.starts_with("kingfisher.artifactory.") && !token.is_empty() {
-        let host = capture_or_dependency(&["HOST", "URL"], "HOST");
-        collector.record_artifactory(&token, (!host.is_empty()).then_some(host.as_str()), fp());
+        let host = collector
+            .provider_endpoints
+            .override_value("ARTIFACTORY_BASE_URL")
+            .map(str::to_string)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                (is_direct
+                    || validation_uses_any(&["HOST", "URL", "JFROGURL", "ARTIFACTORY_BASE_URL"]))
+                .then(|| {
+                    om.dependent_captures
+                        .get("ARTIFACTORY_BASE_URL")
+                        .cloned()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| capture_or_dependency(&["HOST", "URL"], "HOST"))
+                })
+                .filter(|v| !v.is_empty())
+            });
+        collector.record_artifactory(&token, host.as_deref(), allow_internal_ips, fp());
     } else if id.starts_with("kingfisher.auth0.") {
         let client_id = capture_or_dependency(&["CLIENTID"], "CLIENTID");
         let domain = capture_or_dependency(&["DOMAIN"], "DOMAIN");
@@ -1852,11 +2240,37 @@ fn record_legacy_access_map(
             collector.record_auth0(&client_id, &token, &domain, fp());
         }
     } else if id.starts_with("kingfisher.jira.") {
-        let domain = capture_or_dependency(&["DOMAIN", "URL"], "DOMAIN");
-        if !token.is_empty() && !domain.is_empty() {
+        let domain = collector
+            .provider_endpoints
+            .override_value("JIRA_CLOUD_BASE_URL")
+            .or_else(|| collector.provider_endpoints.override_value("JIRA_BASE_URL"))
+            .map(str::to_string)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                (is_direct
+                    || validation_uses_any(&[
+                        "DOMAIN",
+                        "URL",
+                        "JIRADCDOMAIN",
+                        "JIRA_CLOUD_BASE_URL",
+                        "JIRA_BASE_URL",
+                    ]))
+                .then(|| {
+                    om.dependent_captures
+                        .get("JIRA_CLOUD_BASE_URL")
+                        .or_else(|| om.dependent_captures.get("JIRA_BASE_URL"))
+                        .cloned()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| capture_or_dependency(&["DOMAIN", "URL"], "DOMAIN"))
+                })
+                .filter(|v| !v.is_empty())
+            });
+        if !token.is_empty()
+            && let Some(domain) = domain
+        {
             let base_url =
                 if domain.starts_with("http") { domain } else { format!("https://{domain}") };
-            collector.record_jira(&token, &base_url, fp());
+            collector.record_jira(&token, &base_url, allow_internal_ips, fp());
         }
     } else if id.starts_with("kingfisher.paypal.") {
         let client_id = capture_or_dependency(&["CLIENTID"], "CLIENTID");
@@ -1875,8 +2289,32 @@ fn record_legacy_access_map(
         }
     } else if id.starts_with("kingfisher.jfrog.") || id.starts_with("kingfisher.xray.") {
         if !token.is_empty() {
-            let host = capture_or_dependency(&["HOST", "URL"], "HOST");
-            collector.record_xray(&token, (!host.is_empty()).then_some(host.as_str()), fp());
+            // Only send a bearer token to a captured JFrog/Xray host when it came from an
+            // operator endpoint override, explicit direct mapping, or a host variable that
+            // actually participated in successful validation.
+            let host = collector
+                .provider_endpoints
+                .override_value("ARTIFACTORY_BASE_URL")
+                .map(str::to_string)
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    (is_direct
+                        || validation_uses_any(&[
+                            "HOST",
+                            "URL",
+                            "JFROGURL",
+                            "ARTIFACTORY_BASE_URL",
+                        ]))
+                    .then(|| {
+                        om.dependent_captures
+                            .get("ARTIFACTORY_BASE_URL")
+                            .cloned()
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| capture_or_dependency(&["HOST", "URL"], "HOST"))
+                    })
+                    .filter(|v| !v.is_empty())
+                });
+            collector.record_xray(&token, host.as_deref(), allow_internal_ips, fp());
         }
     } else if id.starts_with("kingfisher.zendesk.") {
         let subdomain = capture_or_dependency(&["SUBDOMAIN", "DOMAIN"], "SUBDOMAIN");
@@ -2016,7 +2454,12 @@ fn record_betterleaks_access_map(
             } else {
                 Some(format!("https://{host}"))
             };
-            collector.record_artifactory(token, base_url.as_deref(), fp());
+            collector.record_artifactory(
+                token,
+                base_url.as_deref(),
+                collector.internal_ip_policy.allows(&om.rule),
+                fp(),
+            );
         }
         BetterleaksAccessMapHandler::Salesforce => {
             let instance = value("instance");
@@ -2035,6 +2478,7 @@ fn record_betterleaks_access_map(
         }
         BetterleaksAccessMapHandler::Buildkite => collector.record_buildkite(token, fp()),
         BetterleaksAccessMapHandler::Circleci => collector.record_circleci(token, fp()),
+        BetterleaksAccessMapHandler::Digitalocean => collector.record_digitalocean(token, fp()),
         BetterleaksAccessMapHandler::Fastly => {
             let activity = crate::validation::cached_fastly_token_usage(om)
                 .map(|last_used_at| FastlyValidationActivity { last_used_at });
@@ -2065,6 +2509,7 @@ fn record_betterleaks_access_map(
         BetterleaksAccessMapHandler::Sendgrid => collector.record_sendgrid(token, fp()),
         BetterleaksAccessMapHandler::Sendinblue => collector.record_sendinblue(token, fp()),
         BetterleaksAccessMapHandler::Stripe => collector.record_stripe(token, fp()),
+        BetterleaksAccessMapHandler::Terraform => collector.record_terraform(token, fp()),
         BetterleaksAccessMapHandler::WeightsAndBiases => {
             collector.record_weightsandbiases(token, fp());
         }
@@ -2105,7 +2550,7 @@ fn extract_azure_storage_containers_from_body(
     let capture = CONTAINERS_RE
         .captures(&text)
         .and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()))?;
-    serde_json::from_str::<Vec<String>>(&capture).ok()
+    serde_json::from_slice::<Vec<String>>(capture.as_bytes()).ok()
 }
 
 #[allow(dead_code)] // Retained with the Azure DevOps access-map collector above.
@@ -2443,6 +2888,7 @@ mod tests {
                 "credential-fixture",
                 dependencies,
                 RuleInternalIpPolicy::default(),
+                crate::cli::global::TlsMode::Strict,
             );
             assert_eq!(requests.len(), 1, "{id}");
             assert!(
@@ -2593,12 +3039,14 @@ mod tests {
         type AccessMapCase<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
 
         let mut rules = kingfisher_rules::get_betterleaks_rules(Some(Confidence::Low)).unwrap();
-        let cases: [AccessMapCase<'_>; 4] = [
+        let cases: [AccessMapCase<'_>; 6] = [
             (
                 "betterleaks.auth0-client-secret.1",
                 "auth0-client-secret",
                 &[("AUTH0_CLIENT_ID_1", "auth0-client-id"), ("AUTH0_DOMAIN_1", "tenant.auth0.com")],
             ),
+            ("betterleaks.digitalocean-pat", "dop_v1_fixturetoken", &[]),
+            ("betterleaks.hashicorp-tf-api-token", "fixture.atlasv1.tokenvalue", &[]),
             ("betterleaks.monday-api-token.1", "monday-api-token", &[]),
             (
                 "betterleaks.paypal-client-secret.1",
@@ -2626,6 +3074,14 @@ mod tests {
                 if client_id == "auth0-client-id"
                     && client_secret == "auth0-client-secret"
                     && domain == "tenant.auth0.com"
+        )));
+        assert!(requests.iter().any(|request| matches!(
+            request,
+            AccessMapRequest::DigitalOcean { token, .. } if token == "dop_v1_fixturetoken"
+        )));
+        assert!(requests.iter().any(|request| matches!(
+            request,
+            AccessMapRequest::Terraform { token, .. } if token == "fixture.atlasv1.tokenvalue"
         )));
         assert!(requests.iter().any(|request| matches!(
             request,
@@ -2696,6 +3152,8 @@ mod tests {
         let collector = AccessMapCollector::default();
 
         for (id, token) in [
+            ("veles.secrets/circleciproject", "circleci-project-token"),
+            ("veles.secrets/slackappconfigrefreshtoken", "xoxe-refresh-token"),
             ("veles.secrets/slackappleveltoken", "xapp-token"),
             ("veles.secrets/digitaloceanapikey", "dop_v1_token"),
             ("veles.secrets/sendgrid", "SG.token"),
@@ -2704,6 +3162,12 @@ mod tests {
         }
 
         let requests = collector.into_requests();
+        assert!(requests.iter().any(
+            |request| matches!(request, AccessMapRequest::CircleCI { token, .. } if token == "circleci-project-token")
+        ));
+        assert!(requests.iter().any(
+            |request| matches!(request, AccessMapRequest::Slack { token, .. } if token == "xoxe-refresh-token")
+        ));
         assert!(requests.iter().any(
             |request| matches!(request, AccessMapRequest::Slack { token, .. } if token == "xapp-token")
         ));
@@ -2876,6 +3340,425 @@ mod tests {
         assert!(cached_body.contains("Validation panicked for rule test.panic"));
         // The cached body must not retain the raw panic payload either.
         assert!(!cached_body.contains("validator blew up"));
+    }
+
+    #[test]
+    fn effective_validation_concurrency_scales_and_honors_serial_jobs() {
+        assert_eq!(effective_validation_concurrency(1), 1);
+        assert_eq!(effective_validation_concurrency(2), 64);
+        assert_eq!(effective_validation_concurrency(8), 64);
+        assert_eq!(effective_validation_concurrency(12), 96);
+        assert_eq!(effective_validation_concurrency(32), 128);
+    }
+
+    #[tokio::test]
+    async fn streaming_cancellation_clears_in_flight_without_poisoning_cache() -> Result<()> {
+        use crate::{
+            blob::BlobMetadata,
+            matcher::Match,
+            origin::{Origin, OriginSet},
+        };
+        use http::Response;
+        use http_body_util::Full;
+        use kingfisher_rules::rule::{HttpRequest, HttpValidation, ResponseMatcher};
+
+        let _cache_lock = crate::validation::VALIDATION_CACHE_TEST_LOCK.read().await;
+        let request_seen = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let hit_count = Arc::new(AtomicUsize::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let seen_clone = Arc::clone(&request_seen);
+        let release_clone = Arc::clone(&release_first);
+        let hits_clone = Arc::clone(&hit_count);
+        let server = crate::http_test_fixture::serve(listener, move |_req| {
+            let seen = Arc::clone(&seen_clone);
+            let release = Arc::clone(&release_clone);
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                let n = hits.fetch_add(1, Ordering::SeqCst);
+                seen.notify_one();
+                if n == 0 {
+                    // Hold the first request open until the caller aborts StreamingValidator.
+                    release.notified().await;
+                }
+                Response::builder().status(StatusCode::OK).body(Full::new("ok".into())).unwrap()
+            }
+        });
+
+        let mut owned = make_owned_blob_match();
+        let mut syntax = owned.rule.syntax().clone();
+        syntax.id = format!("test.streaming.cancel.{}", addr.port());
+        syntax.name = "Streaming Cancel Test".into();
+        syntax.validation = Some(Validation::Http(HttpValidation {
+            request: HttpRequest {
+                method: "GET".into(),
+                url: format!("http://{addr}/check?tok={{{{ TOKEN }}}}"),
+                headers: std::collections::BTreeMap::new(),
+                body: None,
+                multipart: None,
+                response_matcher: Some(vec![ResponseMatcher::StatusMatch {
+                    r#type: "StatusMatch".into(),
+                    status: vec![200],
+                    match_all_status: false,
+                    negative: false,
+                }]),
+                response_is_html: false,
+                fallback_urls: Vec::new(),
+            },
+            multipart: None,
+            auth: None,
+        }));
+        owned.rule = Arc::new(Rule::new(syntax));
+        owned.captures = SerializableCaptures {
+            captures: smallvec![SerializableCapture {
+                name: Some(intern("TOKEN")),
+                match_number: 1,
+                start: 0,
+                end: 16,
+                value: format!("cancel_tok_{:05}", addr.port()).into(),
+            }],
+        };
+
+        let parser = liquid::ParserBuilder::with_stdlib().build()?;
+        let clients = crate::validation::ValidationClients::with_timeout(
+            crate::cli::global::TlsMode::Strict,
+            true,
+            Duration::from_secs(5),
+            false,
+        )?
+        .for_scan_run();
+        let permits = Arc::new(Semaphore::new(4));
+
+        let streaming = StreamingValidator::spawn(
+            &tokio::runtime::Handle::current(),
+            parser.clone(),
+            clients.clone(),
+            Arc::clone(&permits),
+            None,
+            Arc::new(ProviderEndpointOverrides::default()),
+            Duration::from_secs(5),
+            0,
+            2048,
+            kingfisher_scanner::validation::limits::NetworkLimits::current(),
+        );
+        let m = Match::convert_owned_blobmatch_to_match(None, &owned, "file");
+        streaming.sender().try_submit_match(&m);
+
+        // Wait until the background streaming task actually enters the HTTP request.
+        tokio::time::timeout(Duration::from_secs(5), request_seen.notified()).await?;
+
+        // Drop StreamingValidator without calling join() — aborts the in-flight task!
+        drop(streaming);
+        // Yield briefly so the aborted task runs its Drop (InFlightOwnerGuard).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release_first.notify_waiters();
+
+        // A follow-up validation for the exact same credential must NOT see a poisoned
+        // cache entry or wedge on a leaked IN_FLIGHT waiter.
+        let origin = Arc::new(OriginSet::single(Origin::from_file("cancel-fixture.txt".into())));
+        let metadata = Arc::new(BlobMetadata {
+            id: m.blob_id,
+            num_bytes: 16,
+            mime_essence: None,
+            language: None,
+        });
+        let mut store = FindingsStore::new(std::env::temp_dir());
+        store.record_rules(&[Arc::clone(&owned.rule)]);
+        store.record(vec![(origin, metadata, m)], false);
+        let store = Arc::new(Mutex::new(store));
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_secret_validation(
+                Arc::clone(&store),
+                &parser,
+                &clients,
+                2,
+                None,
+                None,
+                None,
+                Arc::new(ProviderEndpointOverrides::default()),
+                Duration::from_secs(5),
+                0,
+                2048,
+            ),
+        )
+        .await??;
+
+        let store = store.lock().unwrap();
+        let validated = &store.get_matches()[0].2;
+        assert!(
+            validated.validation_success,
+            "follow-up validation after aborted streaming task must succeed cleanly"
+        );
+        assert_eq!(validated.validation_response_status, StatusCode::OK);
+        assert!(
+            hit_count.load(Ordering::SeqCst) >= 2,
+            "aborted first attempt must not poison cache; second attempt must execute"
+        );
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_validation_executes_before_scan_finishes_and_coalesces() -> Result<()> {
+        use crate::{
+            blob::BlobMetadata,
+            matcher::Match,
+            origin::{Origin, OriginSet},
+        };
+        use http::Response;
+        use http_body_util::Full;
+        use kingfisher_rules::rule::{HttpRequest, HttpValidation, ResponseMatcher};
+
+        let _cache_lock = crate::validation::VALIDATION_CACHE_TEST_LOCK.read().await;
+        let request_seen = Arc::new(tokio::sync::Notify::new());
+        let hit_count = Arc::new(AtomicUsize::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let seen_clone = Arc::clone(&request_seen);
+        let hits_clone = Arc::clone(&hit_count);
+        let server = crate::http_test_fixture::serve(listener, move |_req| {
+            let seen = Arc::clone(&seen_clone);
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                seen.notify_one();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new("streamed-ok".into()))
+                    .unwrap()
+            }
+        });
+
+        let mut owned = make_owned_blob_match();
+        let mut syntax = owned.rule.syntax().clone();
+        syntax.id = format!("test.streaming.overlap.{}", addr.port());
+        syntax.name = "Streaming Overlap Test".into();
+        syntax.validation = Some(Validation::Http(HttpValidation {
+            request: HttpRequest {
+                method: "GET".into(),
+                url: format!("http://{addr}/overlap?tok={{{{ TOKEN }}}}"),
+                headers: std::collections::BTreeMap::new(),
+                body: None,
+                multipart: None,
+                response_matcher: Some(vec![ResponseMatcher::StatusMatch {
+                    r#type: "StatusMatch".into(),
+                    status: vec![200],
+                    match_all_status: false,
+                    negative: false,
+                }]),
+                response_is_html: false,
+                fallback_urls: Vec::new(),
+            },
+            multipart: None,
+            auth: None,
+        }));
+        owned.rule = Arc::new(Rule::new(syntax));
+        owned.captures = SerializableCaptures {
+            captures: smallvec![SerializableCapture {
+                name: Some(intern("TOKEN")),
+                match_number: 1,
+                start: 0,
+                end: 17,
+                value: format!("overlap_tok_{:05}", addr.port()).into(),
+            }],
+        };
+
+        let parser = liquid::ParserBuilder::with_stdlib().build()?;
+        let clients = crate::validation::ValidationClients::with_timeout(
+            crate::cli::global::TlsMode::Strict,
+            true,
+            Duration::from_secs(5),
+            false,
+        )?
+        .for_scan_run();
+        let permits = Arc::new(Semaphore::new(4));
+
+        let mut streaming = StreamingValidator::spawn(
+            &tokio::runtime::Handle::current(),
+            parser.clone(),
+            clients.clone(),
+            Arc::clone(&permits),
+            None,
+            Arc::new(ProviderEndpointOverrides::default()),
+            Duration::from_secs(5),
+            0,
+            2048,
+            kingfisher_scanner::validation::limits::NetworkLimits::current(),
+        );
+        let m = Match::convert_owned_blobmatch_to_match(None, &owned, "file");
+        // Submit duplicate matches while scanning is still active.
+        streaming.sender().try_submit_match(&m);
+        streaming.sender().try_submit_match(&m);
+
+        // Proof of real overlap: the HTTP request arrives BEFORE finish_submission()
+        // or run_secret_validation_with_permits() is even invoked.
+        tokio::time::timeout(Duration::from_secs(5), request_seen.notified()).await?;
+
+        streaming.finish_submission();
+        let origin = Arc::new(OriginSet::single(Origin::from_file("overlap-fixture.txt".into())));
+        let metadata = Arc::new(BlobMetadata {
+            id: m.blob_id,
+            num_bytes: 17,
+            mime_essence: None,
+            language: None,
+        });
+        let mut store = FindingsStore::new(std::env::temp_dir());
+        store.record_rules(&[Arc::clone(&owned.rule)]);
+        store.record(
+            vec![(Arc::clone(&origin), Arc::clone(&metadata), m.clone()), (origin, metadata, m)],
+            false,
+        );
+        let store = Arc::new(Mutex::new(store));
+
+        run_secret_validation_with_permits(
+            Arc::clone(&store),
+            &parser,
+            &clients,
+            4,
+            None,
+            None,
+            None,
+            Arc::new(ProviderEndpointOverrides::default()),
+            Duration::from_secs(5),
+            0,
+            2048,
+            Some(streaming.permits()),
+        )
+        .await?;
+        streaming.join().await;
+
+        assert_eq!(
+            hit_count.load(Ordering::SeqCst),
+            1,
+            "streaming and final validation must coalesce duplicates to exactly 1 HTTP request"
+        );
+        let store = store.lock().unwrap();
+        assert_eq!(store.get_matches().len(), 2);
+        assert!(store.get_matches().iter().all(|entry| entry.2.validation_success));
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_validator_join_does_not_deadlock_with_live_sender_clone() -> Result<()> {
+        let parser = liquid::ParserBuilder::with_stdlib().build()?;
+        let clients =
+            crate::validation::ValidationClients::new(crate::cli::global::TlsMode::Strict, true)?;
+        let permits = Arc::new(Semaphore::new(4));
+        let streaming = StreamingValidator::spawn(
+            &tokio::runtime::Handle::current(),
+            parser,
+            clients,
+            permits,
+            None,
+            Arc::new(ProviderEndpointOverrides::default()),
+            Duration::from_secs(5),
+            0,
+            1024,
+            kingfisher_scanner::validation::limits::NetworkLimits::default(),
+        );
+        // Intentionally retain a sender clone across join(); previously rx.recv()
+        // waited indefinitely for channel closure and deadlocked.
+        let _leaked_sender = streaming.sender();
+        tokio::time::timeout(Duration::from_secs(2), streaming.join())
+            .await
+            .expect("StreamingValidator::join must not deadlock when a sender clone stays alive");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_validator_cancel_and_join_aborts_in_flight_tasks() -> Result<()> {
+        use http::Response;
+        use http_body_util::Full;
+
+        let _cache_lock = crate::validation::VALIDATION_CACHE_TEST_LOCK.read().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let started = Arc::new(Notify::new());
+        let started_srv = Arc::clone(&started);
+        let server = crate::http_test_fixture::serve(listener, move |_request| {
+            let started_srv = Arc::clone(&started_srv);
+            async move {
+                started_srv.notify_waiters();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Response::builder().status(StatusCode::OK).body(Full::default()).unwrap()
+            }
+        });
+
+        let parser = liquid::ParserBuilder::with_stdlib().build()?;
+        let clients =
+            crate::validation::ValidationClients::new(crate::cli::global::TlsMode::Strict, true)?;
+        let permits = Arc::new(Semaphore::new(4));
+        let streaming = StreamingValidator::spawn(
+            &tokio::runtime::Handle::current(),
+            parser,
+            clients,
+            permits,
+            None,
+            Arc::new(ProviderEndpointOverrides::default()),
+            Duration::from_secs(30),
+            0,
+            1024,
+            kingfisher_scanner::validation::limits::NetworkLimits::default(),
+        );
+
+        let yaml = format!(
+            r#"
+rules:
+  - id: custom.streaming.cancel
+    name: Streaming Cancel Test
+    pattern: '(tok_cancel_[A-Za-z0-9]+)'
+    validation:
+      type: Http
+      content:
+        request:
+          method: GET
+          url: "http://{address}/slow"
+          response_matcher:
+            - type: StatusMatch
+              status: [200]
+"#
+        );
+        let rules = kingfisher_rules::Rules::from_paths_and_contents(
+            [(std::path::Path::new("streaming-cancel.yml"), yaml.as_bytes())],
+            kingfisher_rules::Confidence::Low,
+        )?;
+        let rule = Arc::new(Rule::new(rules.into_iter().next().unwrap()));
+        let mut om = make_owned_blob_match();
+        om.rule = rule;
+        om.captures = SerializableCaptures {
+            captures: smallvec![SerializableCapture {
+                name: Some(intern("TOKEN")),
+                match_number: 1,
+                start: 0,
+                end: 14,
+                value: "tok_cancel_123".into(),
+            }],
+        };
+
+        let sender = streaming.sender();
+        let notified = started.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        sender.tx.try_send(om).expect("queue should accept finding");
+        tokio::time::timeout(Duration::from_secs(5), notified)
+            .await
+            .expect("streaming task should start the mock HTTP request");
+
+        // Cancelling must abort the 30s request immediately and return promptly.
+        tokio::time::timeout(Duration::from_secs(2), streaming.cancel_and_join())
+            .await
+            .expect("cancel_and_join must abort and drain in-flight tasks promptly");
+
+        server.abort();
+        Ok(())
     }
 }
 

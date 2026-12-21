@@ -25,7 +25,7 @@ use crate::{
         global,
     },
     confluence, findings_store, gcs,
-    git_binary::{CloneMode, Git, ProviderHosts},
+    git_binary::{CloneMode, Git, GitError, ProviderHosts},
     git_url::GitUrl,
     gitea, github,
     github_auth::GitHubAuth,
@@ -244,6 +244,7 @@ fn single_clone_branch(input: &crate::cli::commands::inputs::InputSpecifierArgs)
         || input.branch_root
         || input.branch_root_commit.is_some()
         || input.staged
+        || !input.github_event_user.is_empty()
     {
         return None;
     }
@@ -270,6 +271,17 @@ fn branch_clone_destination(root: &std::path::Path, repo_url: &GitUrl, branch: &
     hash.update(&[0]);
     hash.update(branch.as_bytes());
     root.join(".branch-clones").join(hash.finalize().to_hex().as_str())
+}
+
+pub(super) fn effective_clone_destination(
+    datastore: &findings_store::FindingsStore,
+    input: &crate::cli::commands::inputs::InputSpecifierArgs,
+    repo_url: &GitUrl,
+) -> PathBuf {
+    match single_clone_branch(input) {
+        Some(branch) => branch_clone_destination(&datastore.clone_root(), repo_url, branch),
+        None => datastore.clone_destination(repo_url),
+    }
 }
 
 pub fn clone_or_update_git_repos_streaming<F>(
@@ -301,6 +313,7 @@ where
     let network_limits = kingfisher_scanner::validation::limits::NetworkLimits::current();
     let clone_concurrency = std::cmp::max(1, args.num_jobs);
     let no_timeouts = args.no_timeouts;
+    let no_limits = args.content_filtering_args.no_limits;
     let ignore_certs = global_args.ignore_certs;
     let provider_hosts = provider_hosts(args, global_args);
     let github_auth =
@@ -359,7 +372,8 @@ where
                     &scoped_provider_hosts(&provider_hosts, &repo_url, github_token.is_some()),
                     github_token,
                 )
-                .without_timeouts(no_timeouts))
+                .without_timeouts(no_timeouts)
+                .without_fetch_limit(no_limits))
             };
             let output_dir = {
                 let datastore = datastore.lock().unwrap();
@@ -397,19 +411,35 @@ where
                         return Some(output_dir);
                     }
                     Err(e) => {
+                        let non_retryable = matches!(
+                            e,
+                            GitError::FetchLimitExceeded { .. } | GitError::Timeout { .. }
+                        );
                         worker_progress.suspend(|| {
-                            debug!(
-                                "Failed to update clone of {repo_url} at {}: {e}",
-                                output_dir.display()
-                            )
+                            if non_retryable {
+                                error!(
+                                    "Failed to update clone of {repo_url} at {}: {e}",
+                                    output_dir.display()
+                                );
+                            } else {
+                                debug!(
+                                    "Failed to update clone of {repo_url} at {}: {e}",
+                                    output_dir.display()
+                                );
+                            }
                         });
-                        if let Err(e) = std::fs::remove_dir_all(&output_dir) {
+                        if let Err(remove_err) = std::fs::remove_dir_all(&output_dir) {
                             worker_progress.suspend(|| {
                                 debug!(
-                                    "Failed to remove clone directory at {}: {e}",
+                                    "Failed to remove clone directory at {}: {remove_err}",
                                     output_dir.display()
                                 )
                             });
+                        }
+                        if non_retryable {
+                            audit.lock().unwrap().fetch_failed(repo_url.as_str(), &e.to_string());
+                            worker_progress.inc(1);
+                            return None;
                         }
                     }
                 }
@@ -702,13 +732,8 @@ pub async fn enumerate_github_repos(
         }
     }
     if !repo_specifiers.is_empty() {
-        let mut progress = if global_args.use_progress() && !crate::scan_progress::enabled() {
-            let pb = ProgressBar::new_spinner().with_message("Enumerating GitHub repositories...");
-            pb.enable_steady_tick(Duration::from_millis(500));
-            pb
-        } else {
-            ProgressBar::hidden()
-        };
+        let mut progress =
+            make_enumeration_spinner(global_args, "Enumerating GitHub repositories...", None);
         github::enumerate_repo_urls_with_metadata(
             &repo_specifiers,
             args.input_specifier_args.github_api_url.clone(),
@@ -836,13 +861,8 @@ pub async fn enumerate_gitlab_repos(
         }
     }
     if !repo_specifiers.is_empty() {
-        let progress = if global_args.use_progress() && !crate::scan_progress::enabled() {
-            let pb = ProgressBar::new_spinner().with_message("Enumerating GitLab repositories...");
-            pb.enable_steady_tick(Duration::from_millis(500));
-            pb
-        } else {
-            ProgressBar::hidden()
-        };
+        let progress =
+            make_enumeration_spinner(global_args, "Enumerating GitLab repositories...", None);
         gitlab::enumerate_repo_urls_with_metadata(
             &repo_specifiers,
             args.input_specifier_args.gitlab_api_url.clone(),
@@ -855,6 +875,54 @@ pub async fn enumerate_gitlab_repos(
         progress.finish_and_clear();
     }
     Ok(repo_urls)
+}
+
+#[inline(never)]
+fn make_enumeration_spinner(
+    global_args: &global::GlobalArgs,
+    message: &'static str,
+    template: Option<&'static str>,
+) -> ProgressBar {
+    if global_args.use_progress() && !crate::scan_progress::enabled() {
+        let mut pb = ProgressBar::new_spinner();
+        if let Some(tpl) = template {
+            let style = ProgressStyle::with_template(tpl)
+                .expect("progress bar style template should compile");
+            pb = pb.with_style(style);
+        }
+        let pb = pb.with_message(message);
+        pb.enable_steady_tick(Duration::from_millis(500));
+        pb
+    } else {
+        ProgressBar::hidden()
+    }
+}
+
+#[inline(never)]
+fn collect_enumerated_repo_urls(
+    repo_strings: Vec<String>,
+    repo_urls: &mut Vec<GitUrl>,
+    progress: &ProgressBar,
+    provider_label: &str,
+) {
+    let mut num_found: u64 = 0;
+    for repo_string in repo_strings {
+        match GitUrl::from_str(&repo_string) {
+            Ok(repo_url) => {
+                repo_urls.push(repo_url);
+                num_found += 1;
+            }
+            Err(e) => {
+                progress.suspend(|| {
+                    error!("Failed to parse repo URL from {repo_string}: {e}");
+                });
+            }
+        }
+    }
+    progress.finish_with_message(format!(
+        "Found {} repositories from {provider_label}",
+        HumanCount(num_found)
+    ));
 }
 
 pub async fn enumerate_gitea_repos(
@@ -872,20 +940,12 @@ pub async fn enumerate_gitea_repos(
 
     let mut repo_urls = args.input_specifier_args.git_url.clone();
     if !repo_specifiers.is_empty() {
-        let mut progress = if global_args.use_progress() && !crate::scan_progress::enabled() {
-            let style =
-                ProgressStyle::with_template("{spinner} {msg} {human_len} [{elapsed_precise}]")
-                    .expect("progress bar style template should compile");
-            let pb = ProgressBar::new_spinner()
-                .with_style(style)
-                .with_message("Enumerating Gitea repositories...");
-            pb.enable_steady_tick(Duration::from_millis(500));
-            pb
-        } else {
-            ProgressBar::hidden()
-        };
+        let mut progress = make_enumeration_spinner(
+            global_args,
+            "Enumerating Gitea repositories...",
+            Some("{spinner} {msg} {human_len} [{elapsed_precise}]"),
+        );
 
-        let mut num_found: u64 = 0;
         let api_url = args.input_specifier_args.gitea_api_url.clone();
         let repo_strings = gitea::enumerate_repo_urls_with_metadata(
             &repo_specifiers,
@@ -902,24 +962,7 @@ pub async fn enumerate_gitea_repos(
         .await
         .context("Failed to enumerate Gitea repositories")?;
 
-        for repo_string in repo_strings {
-            match GitUrl::from_str(&repo_string) {
-                Ok(repo_url) => {
-                    repo_urls.push(repo_url);
-                    num_found += 1;
-                }
-                Err(e) => {
-                    progress.suspend(|| {
-                        error!("Failed to parse repo URL from {repo_string}: {e}");
-                    });
-                }
-            }
-        }
-
-        progress.finish_with_message(format!(
-            "Found {} repositories from Gitea",
-            HumanCount(num_found)
-        ));
+        collect_enumerated_repo_urls(repo_strings, &mut repo_urls, &progress, "Gitea");
     }
     repo_urls.sort();
     repo_urls.dedup();
@@ -935,18 +978,11 @@ pub async fn enumerate_huggingface_repos(
 
     let mut repo_urls = args.input_specifier_args.git_url.clone();
     if !repo_specifiers.is_empty() {
-        let mut progress = if global_args.use_progress() && !crate::scan_progress::enabled() {
-            let style =
-                ProgressStyle::with_template("{spinner} {msg} {human_len} [{elapsed_precise}]")
-                    .expect("progress bar style template should compile");
-            let pb = ProgressBar::new_spinner()
-                .with_style(style)
-                .with_message("Enumerating Hugging Face repositories...");
-            pb.enable_steady_tick(Duration::from_millis(500));
-            pb
-        } else {
-            ProgressBar::hidden()
-        };
+        let mut progress = make_enumeration_spinner(
+            global_args,
+            "Enumerating Hugging Face repositories...",
+            Some("{spinner} {msg} {human_len} [{elapsed_precise}]"),
+        );
 
         let mut num_found: u64 = 0;
         let auth = huggingface::AuthConfig::from_env();
@@ -1037,17 +1073,11 @@ pub async fn enumerate_huggingface_buckets(
         return Ok(Vec::new());
     }
 
-    let mut progress = if global_args.use_progress() && !crate::scan_progress::enabled() {
-        let style = ProgressStyle::with_template("{spinner} {msg} [{elapsed_precise}]")
-            .expect("progress bar style template should compile");
-        let pb = ProgressBar::new_spinner()
-            .with_style(style)
-            .with_message("Enumerating Hugging Face buckets...");
-        pb.enable_steady_tick(Duration::from_millis(500));
-        pb
-    } else {
-        ProgressBar::hidden()
-    };
+    let mut progress = make_enumeration_spinner(
+        global_args,
+        "Enumerating Hugging Face buckets...",
+        Some("{spinner} {msg} [{elapsed_precise}]"),
+    );
 
     let auth = huggingface::AuthConfig::from_env();
     let buckets = huggingface::enumerate_bucket_targets(
@@ -1082,19 +1112,11 @@ pub async fn enumerate_bitbucket_repos(
     };
     let mut repo_urls = args.input_specifier_args.git_url.clone();
     if !repo_specifiers.is_empty() {
-        let mut progress = if global_args.use_progress() && !crate::scan_progress::enabled() {
-            let style =
-                ProgressStyle::with_template("{spinner} {msg} {human_len} [{elapsed_precise}]")
-                    .expect("progress bar style template should compile");
-            let pb = ProgressBar::new_spinner()
-                .with_style(style)
-                .with_message("Enumerating Bitbucket repositories...");
-            pb.enable_steady_tick(Duration::from_millis(500));
-            pb
-        } else {
-            ProgressBar::hidden()
-        };
-        let mut num_found: u64 = 0;
+        let mut progress = make_enumeration_spinner(
+            global_args,
+            "Enumerating Bitbucket repositories...",
+            Some("{spinner} {msg} {human_len} [{elapsed_precise}]"),
+        );
         let api_url = args.input_specifier_args.bitbucket_api_url.clone();
         let auth = bitbucket::AuthConfig::from_env();
         let repo_strings = bitbucket::enumerate_repo_urls_with_metadata(
@@ -1112,23 +1134,7 @@ pub async fn enumerate_bitbucket_repos(
         )
         .await
         .context("Failed to enumerate Bitbucket repositories")?;
-        for repo_string in repo_strings {
-            match GitUrl::from_str(&repo_string) {
-                Ok(repo_url) => {
-                    repo_urls.push(repo_url);
-                    num_found += 1;
-                }
-                Err(e) => {
-                    progress.suspend(|| {
-                        error!("Failed to parse repo URL from {repo_string}: {e}");
-                    });
-                }
-            }
-        }
-        progress.finish_with_message(format!(
-            "Found {} repositories from Bitbucket",
-            HumanCount(num_found)
-        ));
+        collect_enumerated_repo_urls(repo_strings, &mut repo_urls, &progress, "Bitbucket");
     }
     repo_urls.sort();
     repo_urls.dedup();
@@ -1150,20 +1156,12 @@ pub async fn enumerate_azure_repos(
 
     let mut repo_urls = args.input_specifier_args.git_url.clone();
     if !repo_specifiers.is_empty() {
-        let mut progress = if global_args.use_progress() && !crate::scan_progress::enabled() {
-            let style =
-                ProgressStyle::with_template("{spinner} {msg} {human_len} [{elapsed_precise}]")
-                    .expect("progress bar style template should compile");
-            let pb = ProgressBar::new_spinner()
-                .with_style(style)
-                .with_message("Enumerating Azure Repos repositories...");
-            pb.enable_steady_tick(Duration::from_millis(500));
-            pb
-        } else {
-            ProgressBar::hidden()
-        };
+        let mut progress = make_enumeration_spinner(
+            global_args,
+            "Enumerating Azure Repos repositories...",
+            Some("{spinner} {msg} {human_len} [{elapsed_precise}]"),
+        );
 
-        let mut num_found: u64 = 0;
         let base_url = args.input_specifier_args.azure_base_url.clone();
         let repo_strings = azure::enumerate_repo_urls_with_metadata(
             &repo_specifiers,
@@ -1180,24 +1178,7 @@ pub async fn enumerate_azure_repos(
         .await
         .context("Failed to enumerate Azure repositories")?;
 
-        for repo_string in repo_strings {
-            match GitUrl::from_str(&repo_string) {
-                Ok(repo_url) => {
-                    repo_urls.push(repo_url);
-                    num_found += 1;
-                }
-                Err(e) => {
-                    progress.suspend(|| {
-                        error!("Failed to parse repo URL from {repo_string}: {e}");
-                    });
-                }
-            }
-        }
-
-        progress.finish_with_message(format!(
-            "Found {} repositories from Azure Repos",
-            HumanCount(num_found)
-        ));
+        collect_enumerated_repo_urls(repo_strings, &mut repo_urls, &progress, "Azure Repos");
     }
 
     repo_urls.sort();
@@ -1400,6 +1381,7 @@ pub async fn fetch_teams_messages(
 pub async fn fetch_git_host_artifacts(
     repo_urls: &[GitUrl],
     github_api_url: &Url,
+    gitlab_api_url: &Url,
     bitbucket_api_url: &Url,
     bitbucket_auth: &bitbucket::AuthConfig,
     bitbucket_host: Option<String>,
@@ -1423,6 +1405,7 @@ pub async fn fetch_git_host_artifacts(
     let mut stream = stream::iter(repo_urls.iter().cloned())
         .map(|repo_url| {
             let github_api_url = github_api_url.clone();
+            let gitlab_api_url = gitlab_api_url.clone();
             let bitbucket_api_url = bitbucket_api_url.clone();
             let bitbucket_auth = bitbucket_auth.clone();
             let bitbucket_host = bitbucket_host.clone();
@@ -1441,9 +1424,22 @@ pub async fn fetch_git_host_artifacts(
                         &datastore,
                     )
                     .await
-                } else if host.contains("gitlab") {
-                    gitlab::fetch_repo_items(&repo_url, ignore_certs, &output_root, &datastore)
-                        .await
+                } else if crate::git_host::repository_path(
+                    &repo_url,
+                    &gitlab_api_url,
+                    "gitlab.com",
+                    "/api/v4",
+                )
+                .is_some()
+                {
+                    gitlab::fetch_repo_items(
+                        &repo_url,
+                        &gitlab_api_url,
+                        ignore_certs,
+                        &output_root,
+                        &datastore,
+                    )
+                    .await
                 } else if host.contains("bitbucket")
                     || bitbucket_host
                         .as_deref()
@@ -1483,6 +1479,68 @@ pub async fn fetch_git_host_artifacts(
     Ok(())
 }
 
+#[inline(never)]
+fn build_object_blob_processor<'a>(
+    args: &'a scan::ScanArgs,
+    rules_db: &'a RulesDatabase,
+    seen_blobs: &'a BlobIdMap<bool>,
+    matcher_stats: &'a Mutex<MatcherStats>,
+    enable_profiling: bool,
+    shared_profiler: Arc<crate::rule_profiling::ConcurrentRuleProfiler>,
+) -> Result<BlobProcessor<'a>> {
+    let scanner_pool = Arc::new(ScannerPool::new(Arc::new(rules_db.vectorscan_db().clone())));
+    let user_safe_list =
+        crate::safe_list::UserSafeList::from_patterns(&args.skip_regex, &args.skip_word)?;
+    let matcher = Matcher::new(
+        rules_db,
+        scanner_pool,
+        seen_blobs,
+        Some(matcher_stats),
+        enable_profiling,
+        if enable_profiling { Some(shared_profiler) } else { None },
+        &args.extra_ignore_comments,
+        args.no_inline_ignore,
+        !args.no_ignore_if_contains,
+    )?
+    .with_builtin_safe_list(!args.no_safe_list)
+    .with_user_safe_list(user_safe_list)
+    .with_hidden_findings(args.include_hidden_findings)
+    .with_resource_limits(args.content_filtering_args.resource_limits());
+    Ok(BlobProcessor { matcher })
+}
+
+#[inline(never)]
+fn scan_and_record_object_blob(
+    processor: &mut BlobProcessor<'_>,
+    datastore: &Arc<Mutex<findings_store::FindingsStore>>,
+    path: String,
+    bytes: Vec<u8>,
+    args: &scan::ScanArgs,
+    provider_label: &str,
+) -> Result<()> {
+    let origin =
+        OriginSet::new(Origin::from_extended(serde_json::json!({ "path": path })), Vec::new());
+    let blob = crate::blob::Blob::from_bytes(bytes);
+
+    if let Some(processed) =
+        processor.run(origin, blob, args.no_dedup, args.redact, args.no_base64, args.turbo)?
+    {
+        processed.count_observations();
+        let (origin, blob_md, scored_matches) = processed.into_message();
+        let origin_arc = Arc::new(origin);
+        let blob_arc = Arc::new(blob_md);
+
+        let mut batch = Vec::with_capacity(scored_matches.len());
+        for (_score, m) in scored_matches {
+            batch.push((origin_arc.clone(), blob_arc.clone(), m));
+        }
+
+        let added = datastore.lock().unwrap().record(batch, !args.no_dedup);
+        debug!("Added {} new {provider_label}", added);
+    }
+    Ok(())
+}
+
 pub async fn fetch_s3_objects(
     args: &scan::ScanArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -1504,64 +1562,38 @@ pub async fn fetch_s3_objects(
     let role_arn = args.input_specifier_args.role_arn.as_deref();
     let profile = args.input_specifier_args.aws_local_profile.as_deref();
 
-    let scanner_pool = Arc::new(ScannerPool::new(Arc::new(rules_db.vectorscan_db().clone())));
     let seen_blobs = BlobIdMap::new();
-    let matcher = Matcher::new(
+    let mut processor = build_object_blob_processor(
+        args,
         rules_db,
-        scanner_pool,
         &seen_blobs,
-        Some(matcher_stats),
+        matcher_stats,
         enable_profiling,
-        if enable_profiling { Some(shared_profiler.clone()) } else { None },
-        &args.extra_ignore_comments,
-        args.no_inline_ignore,
-        !args.no_ignore_if_contains,
-    )?
-    .with_builtin_safe_list(!args.no_safe_list)
-    .with_resource_limits(args.content_filtering_args.resource_limits());
-    let mut processor = BlobProcessor { matcher };
+        shared_profiler,
+    )?;
     let _scanning_progress = crate::scan_progress::scanning();
 
     let bucket_name = bucket.to_string();
 
-    s3::visit_bucket_objects_cached(
+    s3::visit_bucket_objects_with_options(
         bucket,
         &filters,
         role_arn,
         profile,
-        args.input_specifier_args.object_cache_dir.as_deref(),
-        args.content_filtering_args.max_file_size_bytes(),
-        move |key, bytes| {
-            let origin = OriginSet::new(
-                Origin::from_extended(serde_json::json!({
-                    "path": format!("s3://{}/{}", bucket_name, key)
-                })),
-                Vec::new(),
-            );
-            let blob = crate::blob::Blob::from_bytes(bytes);
-
-            if let Some(processed) = processor.run(
-                origin,
-                blob,
-                args.no_dedup,
-                args.redact,
-                args.no_base64,
-                args.turbo,
-            )? {
-                processed.count_observations();
-                let (origin, blob_md, scored_matches) = processed.into_message();
-                let origin_arc = Arc::new(origin);
-                let blob_arc = Arc::new(blob_md);
-
-                let mut batch = Vec::with_capacity(scored_matches.len());
-                for (_score, m) in scored_matches {
-                    batch.push((origin_arc.clone(), blob_arc.clone(), m));
-                }
-
-                let added = datastore.lock().unwrap().record(batch, !args.no_dedup);
-                debug!("Added {} new S3 blobs", added);
-            }
-            Ok(())
+        crate::object_cache::ObjectScanOptions {
+            cache_dir: args.input_specifier_args.object_cache_dir.as_deref(),
+            max_object_bytes: args.content_filtering_args.max_file_size_bytes(),
+            exclusions: &args.content_filtering_args.effective_exclude_patterns(),
+        },
+        &mut move |key, bytes| {
+            scan_and_record_object_blob(
+                &mut processor,
+                datastore,
+                format!("s3://{}/{}", bucket_name, key),
+                bytes,
+                args,
+                "S3 blobs",
+            )
         },
     )
     .await?;
@@ -1584,32 +1616,26 @@ pub async fn fetch_huggingface_objects(
         return Ok(());
     }
 
-    let scanner_pool = Arc::new(ScannerPool::new(Arc::new(rules_db.vectorscan_db().clone())));
     let seen_blobs = BlobIdMap::new();
-    let matcher = Matcher::new(
+    let mut processor = build_object_blob_processor(
+        args,
         rules_db,
-        scanner_pool,
         &seen_blobs,
-        Some(matcher_stats),
+        matcher_stats,
         enable_profiling,
-        if enable_profiling { Some(shared_profiler.clone()) } else { None },
-        &args.extra_ignore_comments,
-        args.no_inline_ignore,
-        !args.no_ignore_if_contains,
-    )?
-    .with_builtin_safe_list(!args.no_safe_list)
-    .with_resource_limits(args.content_filtering_args.resource_limits());
-    let mut processor = BlobProcessor { matcher };
+        shared_profiler,
+    )?;
     let _scanning_progress = crate::scan_progress::scanning();
 
     let auth = huggingface::AuthConfig::from_env();
+    let effective_excludes = args.content_filtering_args.effective_exclude_patterns();
 
     huggingface::visit_bucket_objects_selected(
         buckets,
         &auth,
         global_args.ignore_certs,
         args.content_filtering_args.max_file_size_bytes(),
-        &args.content_filtering_args.exclude,
+        &effective_excludes,
         &args.content_filtering_args.path_selection,
         args.input_specifier_args.object_cache_dir.as_deref(),
         move |bucket, key, bytes| {
@@ -1618,35 +1644,14 @@ pub async fn fetch_huggingface_objects(
                 return Ok(());
             }
 
-            let origin = OriginSet::new(
-                Origin::from_extended(serde_json::json!({
-                    "path": bucket.object_uri(&key)
-                })),
-                Vec::new(),
-            );
-            let blob = crate::blob::Blob::from_bytes(bytes);
-
-            if let Some(processed) = processor.run(
-                origin,
-                blob,
-                args.no_dedup,
-                args.redact,
-                args.no_base64,
-                args.turbo,
-            )? {
-                processed.count_observations();
-                let (origin, blob_md, scored_matches) = processed.into_message();
-                let origin_arc = Arc::new(origin);
-                let blob_arc = Arc::new(blob_md);
-                let mut batch = Vec::with_capacity(scored_matches.len());
-                for (_score, m) in scored_matches {
-                    batch.push((origin_arc.clone(), blob_arc.clone(), m));
-                }
-
-                let added = datastore.lock().unwrap().record(batch, !args.no_dedup);
-                debug!("Added {} new Hugging Face bucket blobs", added);
-            }
-            Ok(())
+            scan_and_record_object_blob(
+                &mut processor,
+                datastore,
+                bucket.object_uri(&key),
+                bytes,
+                args,
+                "Hugging Face bucket blobs",
+            )
         },
     )
     .await?;
@@ -1668,64 +1673,38 @@ pub async fn fetch_gcs_objects(
     let prefix = args.input_specifier_args.gcs_prefix.as_deref();
     let service_account = args.input_specifier_args.gcs_service_account.as_deref();
 
-    let scanner_pool = Arc::new(ScannerPool::new(Arc::new(rules_db.vectorscan_db().clone())));
     let seen_blobs = BlobIdMap::new();
-    let matcher = Matcher::new(
+    let mut processor = build_object_blob_processor(
+        args,
         rules_db,
-        scanner_pool,
         &seen_blobs,
-        Some(matcher_stats),
+        matcher_stats,
         enable_profiling,
-        if enable_profiling { Some(shared_profiler.clone()) } else { None },
-        &args.extra_ignore_comments,
-        args.no_inline_ignore,
-        !args.no_ignore_if_contains,
-    )?
-    .with_builtin_safe_list(!args.no_safe_list)
-    .with_resource_limits(args.content_filtering_args.resource_limits());
-    let mut processor = BlobProcessor { matcher };
+        shared_profiler,
+    )?;
     let _scanning_progress = crate::scan_progress::scanning();
 
     let bucket_name = bucket.to_string();
 
-    gcs::visit_bucket_objects_selected(
+    gcs::visit_bucket_objects_with_options(
         bucket,
         prefix,
         service_account,
         &args.content_filtering_args.path_selection,
-        args.input_specifier_args.object_cache_dir.as_deref(),
-        args.content_filtering_args.max_file_size_bytes(),
+        crate::object_cache::ObjectScanOptions {
+            cache_dir: args.input_specifier_args.object_cache_dir.as_deref(),
+            max_object_bytes: args.content_filtering_args.max_file_size_bytes(),
+            exclusions: &args.content_filtering_args.effective_exclude_patterns(),
+        },
         move |key, bytes| {
-            let origin = OriginSet::new(
-                Origin::from_extended(serde_json::json!({
-                    "path": format!("gs://{}/{}", bucket_name, key)
-                })),
-                Vec::new(),
-            );
-            let blob = crate::blob::Blob::from_bytes(bytes);
-
-            if let Some(processed) = processor.run(
-                origin,
-                blob,
-                args.no_dedup,
-                args.redact,
-                args.no_base64,
-                args.turbo,
-            )? {
-                processed.count_observations();
-                let (origin, blob_md, scored_matches) = processed.into_message();
-                let origin_arc = Arc::new(origin);
-                let blob_arc = Arc::new(blob_md);
-
-                let mut batch = Vec::with_capacity(scored_matches.len());
-                for (_score, m) in scored_matches {
-                    batch.push((origin_arc.clone(), blob_arc.clone(), m));
-                }
-
-                let added = datastore.lock().unwrap().record(batch, !args.no_dedup);
-                debug!("Added {} new GCS blobs", added);
-            }
-            Ok(())
+            scan_and_record_object_blob(
+                &mut processor,
+                datastore,
+                format!("gs://{}/{}", bucket_name, key),
+                bytes,
+                args,
+                "GCS blobs",
+            )
         },
     )
     .await?;
@@ -1747,27 +1726,20 @@ pub async fn fetch_azure_blobs(
         return Ok(());
     };
 
-    let scanner_pool = Arc::new(ScannerPool::new(Arc::new(rules_db.vectorscan_db().clone())));
     let seen_blobs = BlobIdMap::new();
-    let matcher = Matcher::new(
+    let mut processor = build_object_blob_processor(
+        args,
         rules_db,
-        scanner_pool,
         &seen_blobs,
-        Some(matcher_stats),
+        matcher_stats,
         enable_profiling,
-        if enable_profiling { Some(shared_profiler.clone()) } else { None },
-        &args.extra_ignore_comments,
-        args.no_inline_ignore,
-        !args.no_ignore_if_contains,
-    )?
-    .with_builtin_safe_list(!args.no_safe_list)
-    .with_resource_limits(args.content_filtering_args.resource_limits());
-    let mut processor = BlobProcessor { matcher };
+        shared_profiler,
+    )?;
     let _scanning_progress = crate::scan_progress::scanning();
 
     let container_url = container.clone();
 
-    crate::azure_blob::visit_container_blobs(
+    crate::azure_blob::visit_container_blobs_excluding(
         container,
         crate::azure_blob::AzureBlobOptions {
             selection: &args.content_filtering_args.path_selection,
@@ -1776,37 +1748,17 @@ pub async fn fetch_azure_blobs(
             ignore_certs: global_args.ignore_certs,
             no_timeouts: args.no_timeouts,
         },
+        &args.content_filtering_args.effective_exclude_patterns(),
         move |key, bytes| {
-            let origin = OriginSet::new(
-                Origin::from_extended(serde_json::json!({
-                    "path": crate::azure_blob::blob_url(&container_url, &key)?.as_str()
-                })),
-                Vec::new(),
-            );
-            let blob = crate::blob::Blob::from_bytes(bytes);
-
-            if let Some(processed) = processor.run(
-                origin,
-                blob,
-                args.no_dedup,
-                args.redact,
-                args.no_base64,
-                args.turbo,
-            )? {
-                processed.count_observations();
-                let (origin, blob_md, scored_matches) = processed.into_message();
-                let origin_arc = Arc::new(origin);
-                let blob_arc = Arc::new(blob_md);
-
-                let mut batch = Vec::with_capacity(scored_matches.len());
-                for (_score, m) in scored_matches {
-                    batch.push((origin_arc.clone(), blob_arc.clone(), m));
-                }
-
-                let added = datastore.lock().unwrap().record(batch, !args.no_dedup);
-                debug!("Added {} new Azure Blob findings", added);
-            }
-            Ok(())
+            let path = crate::azure_blob::blob_url(&container_url, &key)?.to_string();
+            scan_and_record_object_blob(
+                &mut processor,
+                datastore,
+                path,
+                bytes,
+                args,
+                "Azure Blob findings",
+            )
         },
     )
     .await?;

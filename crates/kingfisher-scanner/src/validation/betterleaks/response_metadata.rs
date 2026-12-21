@@ -88,7 +88,7 @@ pub(super) fn include(
     if metadata.is_empty() {
         return;
     }
-    let Ok(JsonValue::Object(mut body)) = serde_json::from_str(&result.body) else {
+    let Ok(JsonValue::Object(mut body)) = serde_json::from_slice(result.body.as_bytes()) else {
         return;
     };
     let Some(reported) = body

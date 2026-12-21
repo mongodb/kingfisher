@@ -42,7 +42,15 @@ rules:
             let r = http.get("https://api.lovable.dev/v1/workspaces?limit=1",
               {"Lovable-API-Key": key, "Accept": "application/json"});
             r.status == 200 && type(r.json?.data) == "array" && type(r.json?.pagination) == "map"
-              ? {"result": "valid"}
+              ? {"result": "valid", "analysis": {
+                  "workspace_id": len(r.json.data) > 0 && type(r.json.data[0]?.id) == "string" ? r.json.data[0].id : "",
+                  "workspace_name": len(r.json.data) > 0 && type(r.json.data[0]?.name) == "string" ? r.json.data[0].name : "",
+                  "workspace_count": len(r.json.data)}}
               : r.status == 401 && r.json?.type == "unauthorized"
                 ? {"result": "invalid"} : validate.unknown(r)
           ) : {"result": "skipped", "reason": "invalid Lovable workspace key format"}
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"account": {"id": a.workspace_id, "name": a.workspace_name}},
+            "metadata": {"visible_workspace_count": a.workspace_count},
+            "capabilities": analysis.capabilities({"read": true})}

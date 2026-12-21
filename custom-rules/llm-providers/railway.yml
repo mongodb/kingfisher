@@ -42,10 +42,17 @@ rules:
             {"Authorization": "Bearer " + finding.secret, "Content-Type": "application/json"},
             toJSON({"query": "query { apiToken { workspaces { id } } }"}));
           r.status == 200 && type(r.json?.data?.apiToken?.workspaces) == "array"
-            ? {"result": "valid"}
+            ? {"result": "valid", "analysis": {
+                "workspace_ids": filter(map(r.json.data.apiToken.workspaces, type(#?.id) == "string" ? #.id : ""), # != ""),
+                "first_workspace_id": len(r.json.data.apiToken.workspaces) > 0 && type(r.json.data.apiToken.workspaces[0]?.id) == "string" ? r.json.data.apiToken.workspaces[0].id : ""}}
             : r.status == 200 && r.json?.data == nil && type(r.json?.errors) == "array" &&
                 any(r.json.errors, #?.message == "Not Authorized")
               ? {"result": "invalid"} : validate.unknown(r)
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"account": {"id": a.first_workspace_id}},
+            "metadata": {"workspace_ids": a.workspace_ids, "workspace_count": len(a.workspace_ids)},
+            "capabilities": analysis.capabilities({"read": true})}
 
   - name: Railway Legacy Account or Workspace API Token
     id: kingfisher.railway-api-token

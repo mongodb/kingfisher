@@ -2,7 +2,8 @@
 
 mod smtp;
 pub(crate) use smtp::{
-    is_parseable_uri as is_parseable_smtp_uri, validate_uri as validate_smtp_uri,
+    is_parseable_uri as is_parseable_smtp_uri,
+    validate_uri_with_scheduler as validate_smtp_uri_with_scheduler,
 };
 
 use super::limits::timeout;
@@ -14,10 +15,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac, digest::KeyInit};
 use http::StatusCode;
-use ldap3::LdapConnSettings;
+use jiff::Timestamp;
 use liquid::{Object, ValueView};
 use percent_encoding::percent_decode_str;
 use reqwest::Client;
@@ -88,6 +88,58 @@ impl ServerCertVerifier for LaxCertVerifier {
     }
 }
 
+/// Verifies server certificates against trusted roots (chain, EKU, validity,
+/// path constraints, and signatures) while intentionally skipping hostname
+/// identity checks. Used for MySQL `VERIFY_CA` / `verify_identity=false`.
+#[derive(Debug)]
+struct CaOnlyCertVerifier {
+    roots: Arc<RootCertStore>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for CaOnlyCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let cert = rustls::server::ParsedCertificate::try_from(end_entity)?;
+        rustls::client::verify_server_cert_signed_by_trust_anchor(
+            &cert,
+            &self.roots,
+            intermediates,
+            now,
+            self.provider.signature_verification_algorithms.all,
+        )?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
 pub fn required_vars(kind: &str) -> BTreeSet<String> {
     let mut vars = BTreeSet::new();
     vars.insert("TOKEN".to_string());
@@ -119,9 +171,55 @@ pub async fn validate_raw(
     use_lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<RawValidationOutcome> {
-    if let Some(url) = raw_validation_target_url(kind, globals)? {
-        let resolvable = check_url_resolvable(&url, allow_internal_ips).await;
+    validate_raw_with_scheduler(kind, globals, client, use_lax_tls, allow_internal_ips, None).await
+}
+
+#[derive(Debug)]
+struct RawTcpConnectError(String);
+
+impl std::fmt::Display for RawTcpConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RawTcpConnectError {}
+
+fn raw_target_host_port(kind: &str, url: &Url) -> Option<(String, u16)> {
+    let host = url.host_str()?.trim_matches(|c| c == '[' || c == ']').to_string();
+    let scheme = url.scheme().to_ascii_lowercase();
+    let port = url.port().or_else(|| match (kind, scheme.as_str()) {
+        ("ftp", "ftps") => Some(990),
+        ("ftp", _) => Some(21),
+        ("ldap", "ldaps") => Some(636),
+        ("ldap", _) => Some(389),
+        ("rabbitmq", "amqps") => Some(5671),
+        ("rabbitmq", _) => Some(5672),
+        ("redis", "rediss") => Some(6380),
+        ("redis", _) => Some(6379),
+        _ => url.port_or_known_default(),
+    })?;
+    Some((host, port))
+}
+
+pub(crate) async fn validate_raw_with_scheduler(
+    kind: &str,
+    globals: &Object,
+    client: &Client,
+    use_lax_tls: bool,
+    allow_internal_ips: bool,
+    host_scheduler: Option<&super::host_scheduler::HostScheduler>,
+) -> Result<RawValidationOutcome> {
+    let target_url = raw_validation_target_url(kind, globals)?;
+    let target_host_port = target_url.as_ref().and_then(|url| raw_target_host_port(kind, url));
+    if let Some(url) = &target_url {
+        let resolvable = check_url_resolvable(url, allow_internal_ips).await;
         if let Err(e) = resolvable {
+            if let (Some(scheduler), Some((host, port))) = (host_scheduler, &target_host_port)
+                && e.downcast_ref::<super::http_validation::PermanentDnsError>().is_some()
+            {
+                scheduler.record_host_port_connect_failure(host, *port);
+            }
             return Ok(RawValidationOutcome {
                 valid: false,
                 status: StatusCode::PRECONDITION_REQUIRED,
@@ -130,25 +228,83 @@ pub async fn validate_raw(
                 ),
             });
         }
+        if let (Some(scheduler), Some((host, port))) = (host_scheduler, &target_host_port)
+            && !scheduler.check_host_port(host, *port)
+        {
+            return Ok(RawValidationOutcome {
+                valid: false,
+                status: StatusCode::BAD_GATEWAY,
+                body: "Validation skipped - host circuit breaker is open".to_string(),
+            });
+        }
     }
 
-    match kind {
-        "azurebatch" => validate_azure_batch(globals, client).await,
-        "ftp" => validate_ftp(globals, use_lax_tls).await,
-        "gcp_adc" => validate_gcp_adc(globals, client).await,
-        "gcp_api_key" => validate_gcp_api_key(globals, client).await,
-        "gcs_hmac" => validate_gcs_hmac(globals, client).await,
-        "kraken" => validate_kraken(globals, client).await,
-        "ldap" => validate_ldap(globals, use_lax_tls).await,
-        "rabbitmq" => validate_rabbitmq(globals, use_lax_tls).await,
-        "redis" => validate_redis(globals, use_lax_tls).await,
-        "smtp" => smtp::validate_components(globals, use_lax_tls, allow_internal_ips).await,
+    let _host_permit = match (host_scheduler, &target_host_port) {
+        (Some(scheduler), Some((host, port))) => {
+            match scheduler.acquire_host_port_if_healthy(host, *port).await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    return Ok(RawValidationOutcome {
+                        valid: false,
+                        status: StatusCode::BAD_GATEWAY,
+                        body: format!("Validation skipped - {}", err.skip_reason()),
+                    });
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let outcome = match kind {
+        "azurebatch" => Box::pin(validate_azure_batch(globals, client)).await,
+        "ftp" => Box::pin(validate_ftp(globals, use_lax_tls, allow_internal_ips)).await,
+        "gcp_adc" => Box::pin(validate_gcp_adc(globals, client)).await,
+        "gcp_api_key" => {
+            Box::pin(validate_gcp_api_key(globals, client, allow_internal_ips, host_scheduler))
+                .await
+        }
+        "gcs_hmac" => Box::pin(validate_gcs_hmac(globals, client)).await,
+        "kraken" => Box::pin(validate_kraken(globals, client)).await,
+        "ldap" => Box::pin(validate_ldap(globals, use_lax_tls, allow_internal_ips)).await,
+        "rabbitmq" => Box::pin(validate_rabbitmq(globals, use_lax_tls, allow_internal_ips)).await,
+        "redis" => Box::pin(validate_redis(globals, use_lax_tls, allow_internal_ips)).await,
+        "smtp" => {
+            Box::pin(smtp::validate_components(
+                globals,
+                use_lax_tls,
+                allow_internal_ips,
+                host_scheduler,
+            ))
+            .await
+        }
         other => Ok(RawValidationOutcome {
             valid: false,
             status: StatusCode::NOT_IMPLEMENTED,
             body: format!("Raw validator `{other}` is not implemented."),
         }),
+    };
+
+    if let (Some(scheduler), Some((host, port))) = (host_scheduler, &target_host_port) {
+        match &outcome {
+            Ok(_) => scheduler.record_host_port_success(host, *port),
+            Err(err) => {
+                if let Some(req_err) =
+                    err.chain().find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+                {
+                    if let Some(url) = &target_url {
+                        scheduler.record_reqwest_error(url, req_err);
+                    }
+                } else if err
+                    .chain()
+                    .any(|cause| cause.downcast_ref::<RawTcpConnectError>().is_some())
+                {
+                    scheduler.record_host_port_connect_failure(host, *port);
+                }
+            }
+        }
     }
+
+    outcome
 }
 
 fn raw_validation_target_url(kind: &str, globals: &Object) -> Result<Option<Url>> {
@@ -156,22 +312,20 @@ fn raw_validation_target_url(kind: &str, globals: &Object) -> Result<Option<Url>
         "azurebatch" => string_var(globals, "BATCH_URL")
             .map(|s| Url::parse(&s).context("invalid BATCH_URL"))
             .transpose(),
-        "gcp_api_key" => Ok(Some(
-            Url::parse(
-                "https://www.googleapis.com/identitytoolkit/v3/relyingparty/getProjectConfig",
-            )
-            .expect("static GCP validation URL must parse"),
-        )),
         "gcp_adc" => {
             let token = string_var(globals, "TOKEN").ok_or_else(|| anyhow!("missing TOKEN"))?;
             let value: serde_json::Value =
-                serde_json::from_str(&token).context("GCP ADC is not valid JSON")?;
+                serde_json::from_slice(token.as_bytes()).context("GCP ADC is not valid JSON")?;
             let endpoint = allowed_gcp_token_endpoint(value["token_uri"].as_str())?;
             Ok(Some(Url::parse(endpoint).expect("allowed GCP validation URL must parse")))
         }
         "gcs_hmac" => Ok(Some(
             Url::parse("https://storage.googleapis.com/")
                 .expect("static GCS validation URL must parse"),
+        )),
+        "kraken" => Ok(Some(
+            Url::parse("https://api.kraken.com/0/private/Balance")
+                .expect("static Kraken validation URL must parse"),
         )),
         "ftp" | "ldap" | "rabbitmq" | "redis" => string_var(globals, "TOKEN")
             .map(|s| Url::parse(&s).context("invalid raw validation URI"))
@@ -197,15 +351,13 @@ fn current_unix_millis() -> String {
 }
 
 fn rfc1123_now() -> String {
-    chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+    Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
 fn build_root_store() -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        roots.add(cert).map_err(|e| anyhow!("failed to add native root cert: {e:?}"))?;
-    }
+    let _ = roots.add_parsable_certificates(native.certs);
     Ok(roots)
 }
 
@@ -213,38 +365,119 @@ fn lax_provider() -> Arc<CryptoProvider> {
     LAX_PROVIDER.get_or_init(|| Arc::new(aws_lc_rs::default_provider())).clone()
 }
 
-fn tls_connector(use_lax_tls: bool) -> Result<TlsConnector> {
+static STRICT_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+static STRICT_NO_ROOTS_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+static CA_ONLY_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+static CA_ONLY_NO_ROOTS_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+static LAX_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
+const RAW_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) fn tls_connector(use_lax_tls: bool) -> Result<TlsConnector> {
+    tls_connector_with_options(use_lax_tls, true, true)
+}
+
+pub(super) fn tls_connector_with_options(
+    use_lax_tls: bool,
+    verify_hostname: bool,
+    built_in_roots: bool,
+) -> Result<TlsConnector> {
     ensure_crypto_provider();
     let cfg = if use_lax_tls {
-        ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(LaxCertVerifier(lax_provider())))
-            .with_no_client_auth()
+        LAX_TLS_CONFIG.get_or_init(|| {
+            Arc::new(
+                ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(LaxCertVerifier(lax_provider())))
+                    .with_no_client_auth(),
+            )
+        })
+    } else if verify_hostname && built_in_roots {
+        if let Some(cfg) = STRICT_TLS_CONFIG.get() {
+            cfg
+        } else {
+            let roots = build_root_store()?;
+            STRICT_TLS_CONFIG.get_or_init(|| {
+                Arc::new(
+                    ClientConfig::builder().with_root_certificates(roots).with_no_client_auth(),
+                )
+            })
+        }
+    } else if verify_hostname {
+        STRICT_NO_ROOTS_TLS_CONFIG.get_or_init(|| {
+            Arc::new(
+                ClientConfig::builder()
+                    .with_root_certificates(RootCertStore::empty())
+                    .with_no_client_auth(),
+            )
+        })
+    } else if built_in_roots {
+        if let Some(cfg) = CA_ONLY_TLS_CONFIG.get() {
+            cfg
+        } else {
+            let roots = Arc::new(build_root_store()?);
+            CA_ONLY_TLS_CONFIG.get_or_init(|| {
+                Arc::new(
+                    ClientConfig::builder()
+                        .dangerous()
+                        .with_custom_certificate_verifier(Arc::new(CaOnlyCertVerifier {
+                            roots,
+                            provider: lax_provider(),
+                        }))
+                        .with_no_client_auth(),
+                )
+            })
+        }
     } else {
-        ClientConfig::builder().with_root_certificates(build_root_store()?).with_no_client_auth()
+        CA_ONLY_NO_ROOTS_TLS_CONFIG.get_or_init(|| {
+            Arc::new(
+                ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(CaOnlyCertVerifier {
+                        roots: Arc::new(RootCertStore::empty()),
+                        provider: lax_provider(),
+                    }))
+                    .with_no_client_auth(),
+            )
+        })
     };
-    Ok(TlsConnector::from(Arc::new(cfg)))
+    Ok(TlsConnector::from(Arc::clone(cfg)))
 }
 
 trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 type DynStream = Box<dyn AsyncStream>;
 
-async fn connect_plain(host: &str, port: u16) -> Result<DynStream> {
-    let stream = timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
+async fn connect_tcp_raw(host: &str, port: u16, allow_internal_ips: bool) -> Result<TcpStream> {
+    let pinned = timeout(
+        RAW_CONNECT_TIMEOUT,
+        super::http_validation::resolve_host_addresses(host, port, allow_internal_ips),
+    )
+    .await
+    .map_err(|_| anyhow::Error::new(RawTcpConnectError("DNS resolution timed out".to_string())))?
+    .map_err(|err| anyhow!("{err}"))?;
+    let stream = timeout(RAW_CONNECT_TIMEOUT, TcpStream::connect(pinned.as_slice()))
         .await
-        .context("connection timed out")??;
-    Ok(Box::new(stream))
+        .map_err(|_| anyhow::Error::new(RawTcpConnectError("connection timed out".to_string())))?
+        .map_err(|err| anyhow::Error::new(RawTcpConnectError(err.to_string())))?;
+    Ok(stream)
 }
 
-async fn connect_tls(host: &str, port: u16, use_lax_tls: bool) -> Result<DynStream> {
-    let stream = timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
-        .await
-        .context("connection timed out")??;
+async fn connect_plain(host: &str, port: u16, allow_internal_ips: bool) -> Result<DynStream> {
+    Ok(Box::new(connect_tcp_raw(host, port, allow_internal_ips).await?))
+}
+
+async fn connect_tls(
+    host: &str,
+    port: u16,
+    use_lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<DynStream> {
+    let stream = connect_tcp_raw(host, port, allow_internal_ips).await?;
     let server_name =
         ServerName::try_from(host.to_string()).map_err(|_| anyhow!("invalid TLS host: {host}"))?;
     let tls =
-        timeout(Duration::from_secs(10), tls_connector(use_lax_tls)?.connect(server_name, stream))
+        timeout(RAW_CONNECT_TIMEOUT, tls_connector(use_lax_tls)?.connect(server_name, stream))
             .await
             .context("TLS handshake timed out")??;
     Ok(Box::new(tls))
@@ -255,11 +488,19 @@ async fn connect_from_url(
     tls_default_port: u16,
     plain_default_port: u16,
     use_lax_tls: bool,
+    allow_internal_ips: bool,
 ) -> Result<DynStream> {
-    let host = url.host_str().ok_or_else(|| anyhow!("URL is missing host"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("URL is missing host"))?
+        .trim_matches(|c| c == '[' || c == ']');
     let tls = matches!(url.scheme(), "ftps" | "amqps" | "rediss" | "ldaps");
     let port = url.port().unwrap_or(if tls { tls_default_port } else { plain_default_port });
-    if tls { connect_tls(host, port, use_lax_tls).await } else { connect_plain(host, port).await }
+    if tls {
+        connect_tls(host, port, use_lax_tls, allow_internal_ips).await
+    } else {
+        connect_plain(host, port, allow_internal_ips).await
+    }
 }
 
 async fn validate_azure_batch(globals: &Object, client: &Client) -> Result<RawValidationOutcome> {
@@ -366,19 +607,76 @@ fn build_gcp_api_key_probe_request(
     request.build().context("failed to build GCP API-key validation request")
 }
 
+enum GcpApiKeyProbeOutcome {
+    Response(StatusCode, String),
+    Skipped(RawValidationOutcome),
+}
+
 async fn run_gcp_api_key_probe(
     client: &Client,
-    url: &str,
+    url_str: &str,
     token: &str,
     auth: GcpApiKeyProbeAuth,
-) -> Result<(StatusCode, String)> {
-    let response = client
-        .execute(build_gcp_api_key_probe_request(client, url, token, auth)?)
+    allow_internal_ips: bool,
+    host_scheduler: Option<&super::host_scheduler::HostScheduler>,
+) -> Result<GcpApiKeyProbeOutcome> {
+    let url = Url::parse(url_str).context("invalid GCP API-key validation URL")?;
+    if let Err(e) = check_url_resolvable(&url, allow_internal_ips).await {
+        if let Some(scheduler) = host_scheduler
+            && e.downcast_ref::<super::http_validation::PermanentDnsError>().is_some()
+        {
+            scheduler.record_connect_failure(&url);
+        }
+        return Ok(GcpApiKeyProbeOutcome::Skipped(RawValidationOutcome {
+            valid: false,
+            status: StatusCode::PRECONDITION_REQUIRED,
+            body: format!(
+                "Validation skipped - raw validation target blocked or not resolvable: {e}"
+            ),
+        }));
+    }
+    if let Some(scheduler) = host_scheduler
+        && !scheduler.check_host(&url)
+    {
+        return Ok(GcpApiKeyProbeOutcome::Skipped(RawValidationOutcome {
+            valid: false,
+            status: StatusCode::BAD_GATEWAY,
+            body: "Validation skipped - host circuit breaker is open".to_string(),
+        }));
+    }
+    let _host_permit = match host_scheduler {
+        Some(scheduler) => match scheduler.acquire_if_healthy(&url).await {
+            Ok(permit) => permit,
+            Err(err) => {
+                return Ok(GcpApiKeyProbeOutcome::Skipped(RawValidationOutcome {
+                    valid: false,
+                    status: StatusCode::BAD_GATEWAY,
+                    body: format!("Validation skipped - {}", err.skip_reason()),
+                }));
+            }
+        },
+        None => None,
+    };
+    let response = match client
+        .execute(build_gcp_api_key_probe_request(client, url_str, token, auth)?)
         .await
-        .context("GCP API-key validation request failed")?;
+    {
+        Ok(resp) => {
+            if let Some(scheduler) = host_scheduler {
+                scheduler.record_success(&url);
+            }
+            resp
+        }
+        Err(err) => {
+            if let Some(scheduler) = host_scheduler {
+                scheduler.record_reqwest_error(&url, &err);
+            }
+            return Err(anyhow::Error::new(err).context("GCP API-key validation request failed"));
+        }
+    };
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    Ok((status, body))
+    Ok(GcpApiKeyProbeOutcome::Response(status, body))
 }
 
 fn gcp_api_key_active_summary(
@@ -411,19 +709,30 @@ fn gcp_api_key_inactive_summary(
     summary
 }
 
-async fn validate_gcp_api_key(globals: &Object, client: &Client) -> Result<RawValidationOutcome> {
+async fn validate_gcp_api_key(
+    globals: &Object,
+    client: &Client,
+    allow_internal_ips: bool,
+    host_scheduler: Option<&super::host_scheduler::HostScheduler>,
+) -> Result<RawValidationOutcome> {
     const PROJECT_CONFIG_URL: &str =
         "https://www.googleapis.com/identitytoolkit/v3/relyingparty/getProjectConfig";
     const GEMINI_MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
     let token = string_var(globals, "TOKEN").ok_or_else(|| anyhow!("missing TOKEN"))?;
-    let (project_status, project_body) = run_gcp_api_key_probe(
+    let (project_status, project_body) = match run_gcp_api_key_probe(
         client,
         PROJECT_CONFIG_URL,
         &token,
         GcpApiKeyProbeAuth::QueryParameter,
+        allow_internal_ips,
+        host_scheduler,
     )
-    .await?;
+    .await?
+    {
+        GcpApiKeyProbeOutcome::Response(status, body) => (status, body),
+        GcpApiKeyProbeOutcome::Skipped(outcome) => return Ok(outcome),
+    };
     match classify_gcp_api_key_probe(project_status, &project_body) {
         GcpApiKeyProbeVerdict::Active => {
             return Ok(RawValidationOutcome {
@@ -447,9 +756,19 @@ async fn validate_gcp_api_key(globals: &Object, client: &Client) -> Result<RawVa
     // either liveness or revocation. The Generative Language API documents the
     // x-goog-api-key header; keep this probe out of the URL so the token is not
     // unnecessarily exposed in request-target logging.
-    let (gemini_status, gemini_body) =
-        run_gcp_api_key_probe(client, GEMINI_MODELS_URL, &token, GcpApiKeyProbeAuth::GeminiHeader)
-            .await?;
+    let (gemini_status, gemini_body) = match run_gcp_api_key_probe(
+        client,
+        GEMINI_MODELS_URL,
+        &token,
+        GcpApiKeyProbeAuth::GeminiHeader,
+        allow_internal_ips,
+        host_scheduler,
+    )
+    .await?
+    {
+        GcpApiKeyProbeOutcome::Response(status, body) => (status, body),
+        GcpApiKeyProbeOutcome::Skipped(outcome) => return Ok(outcome),
+    };
     match classify_gcp_api_key_probe(gemini_status, &gemini_body) {
         GcpApiKeyProbeVerdict::Active => Ok(RawValidationOutcome {
             valid: true,
@@ -492,7 +811,7 @@ fn allowed_gcp_token_endpoint(value: Option<&str>) -> Result<&'static str> {
 async fn validate_gcp_adc(globals: &Object, client: &Client) -> Result<RawValidationOutcome> {
     let token = string_var(globals, "TOKEN").ok_or_else(|| anyhow!("missing TOKEN"))?;
     let value: serde_json::Value =
-        serde_json::from_str(&token).context("GCP ADC is not valid JSON")?;
+        serde_json::from_slice(token.as_bytes()).context("GCP ADC is not valid JSON")?;
     let client_id = value["client_id"]
         .as_str()
         .filter(|v| !v.is_empty())
@@ -526,7 +845,7 @@ async fn validate_gcp_adc(globals: &Object, client: &Client) -> Result<RawValida
 
 fn classify_gcp_adc_response(remote_status: StatusCode, body: &str) -> RawValidationOutcome {
     if remote_status == StatusCode::OK {
-        let valid = serde_json::from_str::<serde_json::Value>(body)
+        let valid = serde_json::from_slice::<serde_json::Value>(body.as_bytes())
             .ok()
             .and_then(|v| v["access_token"].as_str().map(|s| !s.is_empty()))
             .unwrap_or(false);
@@ -570,14 +889,14 @@ fn hmac_sha256(key: &[u8], data: &str) -> Result<Vec<u8>> {
     Ok(mac.finalize().into_bytes().to_vec())
 }
 
-fn gcs_sigv4_headers(access_id: &str, secret: &str, now: DateTime<Utc>) -> Result<GcsSigV4Headers> {
+fn gcs_sigv4_headers(access_id: &str, secret: &str, now: Timestamp) -> Result<GcsSigV4Headers> {
     const HOST: &str = "storage.googleapis.com";
     const REGION: &str = "auto";
     const SERVICE: &str = "s3";
     const SIGNED_HEADERS: &str = "host;x-amz-content-sha256;x-amz-date";
 
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date = now.format("%Y%m%d").to_string();
+    let amz_date = now.strftime("%Y%m%dT%H%M%SZ").to_string();
+    let date = now.strftime("%Y%m%d").to_string();
     let payload_hash = hex::encode(Sha256::digest([]));
     let canonical_headers =
         format!("host:{HOST}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
@@ -640,7 +959,7 @@ async fn validate_gcs_hmac(globals: &Object, client: &Client) -> Result<RawValid
     let access_id =
         string_var(globals, "GCS_ACCESS_ID").ok_or_else(|| anyhow!("missing GCS_ACCESS_ID"))?;
     let secret = string_var(globals, "TOKEN").ok_or_else(|| anyhow!("missing TOKEN"))?;
-    let headers = gcs_sigv4_headers(&access_id, &secret, Utc::now())?;
+    let headers = gcs_sigv4_headers(&access_id, &secret, Timestamp::now())?;
 
     let response = client
         .get("https://storage.googleapis.com/")
@@ -655,25 +974,33 @@ async fn validate_gcs_hmac(globals: &Object, client: &Client) -> Result<RawValid
     Ok(classify_gcs_hmac_response(status, &body))
 }
 
-async fn validate_ftp(globals: &Object, use_lax_tls: bool) -> Result<RawValidationOutcome> {
+async fn validate_ftp(
+    globals: &Object,
+    use_lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<RawValidationOutcome> {
     let token = string_var(globals, "TOKEN").ok_or_else(|| anyhow!("missing TOKEN"))?;
     let url = Url::parse(&token).context("invalid FTP URI")?;
-    let host = url.host_str().ok_or_else(|| anyhow!("FTP URI is missing host"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("FTP URI is missing host"))?
+        .trim_matches(|c| c == '[' || c == ']');
     let username = decode_userinfo(url.username());
     let password =
         decode_userinfo(url.password().ok_or_else(|| anyhow!("FTP URI is missing password"))?);
+    if username.contains(['\r', '\n']) || password.contains(['\r', '\n']) {
+        return Err(anyhow!("FTP credentials contain forbidden control characters"));
+    }
     let scheme = url.scheme().to_ascii_lowercase();
 
     let mut stream = if scheme == "ftp" {
-        BufStream::new(connect_plain(host, url.port().unwrap_or(21)).await?)
+        BufStream::new(connect_plain(host, url.port().unwrap_or(21), allow_internal_ips).await?)
     } else {
         let port = url.port().unwrap_or(990);
         if url.port().unwrap_or(990) == 990 {
-            BufStream::new(connect_tls(host, port, use_lax_tls).await?)
+            BufStream::new(connect_tls(host, port, use_lax_tls, allow_internal_ips).await?)
         } else {
-            let tcp = timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
-                .await
-                .context("connection timed out")??;
+            let tcp = connect_tcp_raw(host, port, allow_internal_ips).await?;
             let mut plain = BufStream::new(tcp);
             let _ = read_ftp_reply(&mut plain).await?;
             plain.write_all(b"AUTH TLS\r\n").await?;
@@ -689,12 +1016,10 @@ async fn validate_ftp(globals: &Object, use_lax_tls: bool) -> Result<RawValidati
             let tcp = plain.into_inner();
             let server_name = ServerName::try_from(host.to_string())
                 .map_err(|_| anyhow!("invalid TLS host: {host}"))?;
-            let tls = timeout(
-                Duration::from_secs(10),
-                tls_connector(use_lax_tls)?.connect(server_name, tcp),
-            )
-            .await
-            .context("TLS handshake timed out")??;
+            let tls =
+                timeout(RAW_CONNECT_TIMEOUT, tls_connector(use_lax_tls)?.connect(server_name, tcp))
+                    .await
+                    .context("TLS handshake timed out")??;
             BufStream::new(Box::new(tls) as DynStream)
         }
     };
@@ -727,48 +1052,104 @@ async fn validate_ftp(globals: &Object, use_lax_tls: bool) -> Result<RawValidati
     })
 }
 
+const MAX_RAW_LINE_BYTES: usize = 64 * 1024;
+const MAX_FTP_REPLY_LINES: usize = 512;
+const MAX_FTP_REPLY_BYTES: usize = 128 * 1024;
+
+async fn read_bounded_line<S>(
+    stream: &mut BufStream<S>,
+    max_bytes: usize,
+    timeout_msg: &'static str,
+) -> Result<Option<String>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut buf = Vec::new();
+    let deadline = Duration::from_secs(10);
+    timeout(deadline, async {
+        loop {
+            let available = stream.fill_buf().await?;
+            if available.is_empty() {
+                return Ok::<_, std::io::Error>(());
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if buf.len().saturating_add(take) > max_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("line exceeded {max_bytes} byte limit"),
+                    ));
+                }
+                buf.extend_from_slice(&available[..take]);
+                stream.consume(take);
+                return Ok(());
+            }
+            let take = available.len();
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("line exceeded {max_bytes} byte limit"),
+                ));
+            }
+            buf.extend_from_slice(available);
+            stream.consume(take);
+        }
+    })
+    .await
+    .context(timeout_msg)??;
+
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 async fn read_ftp_reply<S>(stream: &mut BufStream<S>) -> Result<(u16, String)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut body = String::new();
-    let mut code_prefix: Option<String> = None;
+    let mut code_prefix: Option<[u8; 3]> = None;
 
-    loop {
-        let mut line = String::new();
-        let read = timeout(Duration::from_secs(10), stream.read_line(&mut line))
-            .await
-            .context("FTP server did not reply in time")??;
-        if read == 0 {
+    for _ in 0..MAX_FTP_REPLY_LINES {
+        let Some(line) =
+            read_bounded_line(stream, MAX_RAW_LINE_BYTES, "FTP server did not reply in time")
+                .await?
+        else {
             return Err(anyhow!("FTP server closed the connection"));
-        }
+        };
 
+        if body.len().saturating_add(line.len()) > MAX_FTP_REPLY_BYTES {
+            return Err(anyhow!("FTP reply exceeded {MAX_FTP_REPLY_BYTES} byte limit"));
+        }
         body.push_str(&line);
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_end_matches(['\r', '\n']).as_bytes();
         if trimmed.len() < 4 {
             continue;
         }
 
-        let code = &trimmed[0..3];
-        if !code.chars().all(|c| c.is_ascii_digit()) {
+        let code_bytes: [u8; 3] = [trimmed[0], trimmed[1], trimmed[2]];
+        if !code_bytes.iter().all(|b| b.is_ascii_digit()) {
             continue;
         }
+        let parsed_code = u16::from(code_bytes[0] - b'0') * 100
+            + u16::from(code_bytes[1] - b'0') * 10
+            + u16::from(code_bytes[2] - b'0');
 
-        match trimmed.as_bytes()[3] {
-            b' ' => return Ok((code.parse().unwrap_or(0), body)),
-            b'-' => {
-                code_prefix = Some(code.to_string());
+        match trimmed[3] {
+            b' ' => match code_prefix {
+                None => return Ok((parsed_code, body)),
+                Some(prefix) if prefix == code_bytes => return Ok((parsed_code, body)),
+                Some(_) => {}
+            },
+            b'-' if code_prefix.is_none() => {
+                code_prefix = Some(code_bytes);
             }
             _ => {}
         }
-
-        if let Some(prefix) = &code_prefix
-            && trimmed.starts_with(prefix)
-            && trimmed.as_bytes()[3] == b' '
-        {
-            return Ok((code.parse().unwrap_or(0), body));
-        }
     }
+
+    Err(anyhow!("FTP reply exceeded {MAX_FTP_REPLY_LINES} line limit"))
 }
 
 async fn validate_kraken(globals: &Object, client: &Client) -> Result<RawValidationOutcome> {
@@ -809,7 +1190,176 @@ async fn validate_kraken(globals: &Object, client: &Client) -> Result<RawValidat
     Ok(RawValidationOutcome { valid, status, body })
 }
 
-async fn validate_ldap(globals: &Object, use_lax_tls: bool) -> Result<RawValidationOutcome> {
+fn ber_push_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes = len.to_be_bytes();
+        let first_nonzero = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len() - 1);
+        let slice = &bytes[first_nonzero..];
+        out.push(0x80 | (slice.len() as u8));
+        out.extend_from_slice(slice);
+    }
+}
+
+fn ber_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 5 + value.len());
+    out.push(tag);
+    ber_push_len(&mut out, value.len());
+    out.extend_from_slice(value);
+    out
+}
+
+fn encode_ldap_simple_bind(message_id: u8, bind_dn: &str, password: &str) -> Vec<u8> {
+    let mut bind_body = Vec::with_capacity(16 + bind_dn.len() + password.len());
+    // version = 3 (INTEGER)
+    bind_body.extend_from_slice(&[0x02, 0x01, 0x03]);
+    // name = bind_dn (OCTET STRING)
+    bind_body.extend_from_slice(&ber_tlv(0x04, bind_dn.as_bytes()));
+    // authentication = simple [CONTEXT 0] PRIMITIVE OCTET STRING
+    bind_body.extend_from_slice(&ber_tlv(0x80, password.as_bytes()));
+
+    let bind_req = ber_tlv(0x60, &bind_body);
+    let mut msg_body = Vec::with_capacity(3 + bind_req.len());
+    msg_body.extend_from_slice(&[0x02, 0x01, message_id]);
+    msg_body.extend_from_slice(&bind_req);
+    ber_tlv(0x30, &msg_body)
+}
+
+fn decode_ber_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
+    let &tag = input.first().ok_or_else(|| anyhow!("unexpected EOF in BER TLV"))?;
+    let mut pos = 1usize;
+    if (tag & 0x1f) == 0x1f {
+        // High-tag-number form (unlikely in LDAP BindResponse, skip continuation bytes safely).
+        loop {
+            let b = *input.get(pos).ok_or_else(|| anyhow!("truncated BER high tag"))?;
+            pos += 1;
+            if (b & 0x80) == 0 {
+                break;
+            }
+        }
+    }
+    let len_byte = *input.get(pos).ok_or_else(|| anyhow!("truncated BER length"))?;
+    pos += 1;
+    let len = if (len_byte & 0x80) == 0 {
+        len_byte as usize
+    } else {
+        let count = (len_byte & 0x7f) as usize;
+        if count == 0 || count > 4 {
+            return Err(anyhow!("unsupported BER length encoding: 0x{len_byte:02x}"));
+        }
+        let len_bytes =
+            input.get(pos..pos + count).ok_or_else(|| anyhow!("truncated BER length"))?;
+        pos += count;
+        len_bytes.iter().fold(0usize, |acc, &b| (acc << 8) | b as usize)
+    };
+    let end = pos.checked_add(len).ok_or_else(|| anyhow!("BER length overflow"))?;
+    let value = input.get(pos..end).ok_or_else(|| anyhow!("truncated BER value"))?;
+    Ok((tag, value, &input[end..]))
+}
+
+fn decode_ber_int(bytes: &[u8]) -> Result<i64> {
+    if bytes.is_empty() || bytes.len() > 8 {
+        return Err(anyhow!("invalid BER integer length {}", bytes.len()));
+    }
+    let mut acc: i64 = if (bytes[0] & 0x80) != 0 { -1 } else { 0 };
+    for &b in bytes {
+        acc = (acc << 8) | (b as i64);
+    }
+    Ok(acc)
+}
+
+async fn read_ldap_message<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
+    const MAX_LDAP_MESSAGE_BYTES: usize = 64 * 1024;
+    let mut header = [0u8; 2];
+    stream.read_exact(&mut header).await.context("failed to read LDAP message header")?;
+    if header[0] != 0x30 {
+        return Err(anyhow!("unexpected LDAP message tag 0x{:02x}", header[0]));
+    }
+    let len = if (header[1] & 0x80) == 0 {
+        header[1] as usize
+    } else {
+        let count = (header[1] & 0x7f) as usize;
+        if count == 0 || count > 4 {
+            return Err(anyhow!("unsupported LDAP message length byte 0x{:02x}", header[1]));
+        }
+        let mut len_buf = [0u8; 4];
+        stream
+            .read_exact(&mut len_buf[..count])
+            .await
+            .context("failed to read LDAP message length")?;
+        len_buf[..count].iter().fold(0usize, |acc, &b| (acc << 8) | b as usize)
+    };
+    if len > MAX_LDAP_MESSAGE_BYTES {
+        return Err(anyhow!("LDAP response exceeds maximum size ({len} bytes)"));
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).await.context("failed to read LDAP message body")?;
+    Ok(body)
+}
+
+fn parse_ldap_bind_response(msg_body: &[u8]) -> Result<(i64, Option<(i64, String)>)> {
+    let (id_tag, id_val, rest) = decode_ber_tlv(msg_body)?;
+    if id_tag != 0x02 {
+        return Err(anyhow!("expected INTEGER messageID, got tag 0x{id_tag:02x}"));
+    }
+    let msg_id = decode_ber_int(id_val)?;
+    if msg_id == 0 {
+        // Unsolicited notification (RFC 4511 §4.4); ignore and keep reading for messageID 1.
+        return Ok((0, None));
+    }
+    let (op_tag, op_val, _) = decode_ber_tlv(rest)?;
+    if op_tag != 0x61 {
+        return Err(anyhow!("expected BindResponse (0x61), got tag 0x{op_tag:02x}"));
+    }
+    let (rc_tag, rc_val, rest) = decode_ber_tlv(op_val)?;
+    if rc_tag != 0x0a {
+        return Err(anyhow!("expected ENUMERATED resultCode (0x0a), got tag 0x{rc_tag:02x}"));
+    }
+    let result_code = decode_ber_int(rc_val)?;
+    let (dn_tag, _, rest) = decode_ber_tlv(rest)?;
+    if dn_tag != 0x04 {
+        return Err(anyhow!("expected OCTET STRING matchedDN (0x04), got tag 0x{dn_tag:02x}"));
+    }
+    let (diag_tag, diag_val, _) = decode_ber_tlv(rest)?;
+    if diag_tag != 0x04 {
+        return Err(anyhow!(
+            "expected OCTET STRING diagnosticMessage (0x04), got tag 0x{diag_tag:02x}"
+        ));
+    }
+    let diagnostic = String::from_utf8_lossy(diag_val).into_owned();
+    Ok((msg_id, Some((result_code, diagnostic))))
+}
+
+async fn ldap_simple_bind_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    bind_dn: &str,
+    password: &str,
+) -> Result<(i64, String)> {
+    let req = encode_ldap_simple_bind(1, bind_dn, password);
+    timeout(Duration::from_secs(10), async {
+        stream.write_all(&req).await.context("failed to write LDAP BindRequest")?;
+        stream.flush().await.context("failed to flush LDAP BindRequest")?;
+        for _ in 0..4 {
+            let msg_body = read_ldap_message(stream).await?;
+            let (msg_id, bind_resp) = parse_ldap_bind_response(&msg_body)?;
+            if msg_id == 1
+                && let Some(result) = bind_resp
+            {
+                return Ok(result);
+            }
+        }
+        Err(anyhow!("LDAP server did not return BindResponse for messageID 1"))
+    })
+    .await
+    .context("LDAP bind timed out")?
+}
+
+async fn validate_ldap(
+    globals: &Object,
+    use_lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<RawValidationOutcome> {
     let token = string_var(globals, "TOKEN").ok_or_else(|| anyhow!("missing TOKEN"))?;
     let url = Url::parse(&token).context("invalid LDAP URI")?;
     let scheme = url.scheme().to_ascii_lowercase();
@@ -827,27 +1377,29 @@ async fn validate_ldap(globals: &Object, use_lax_tls: bool) -> Result<RawValidat
     };
 
     let ldap_url = format!("{scheme}://{host}:{port}");
-    let settings = LdapConnSettings::new().set_no_tls_verify(use_lax_tls);
-    let (conn, mut ldap) = ldap3::LdapConnAsync::with_settings(settings, &ldap_url)
+    let mut stream = connect_from_url(&url, 636, 389, use_lax_tls, allow_internal_ips)
         .await
         .with_context(|| format!("failed to connect to LDAP server {ldap_url}"))?;
-    ldap3::drive!(conn);
-    let bind_result = ldap.simple_bind(&bind_dn, &password).await;
-    let _ = ldap.unbind().await;
+
+    let bind_result = ldap_simple_bind_on_stream(&mut stream, &bind_dn, &password).await;
+    // Best-effort RFC 4511 UnbindRequest (messageID = 2, [APPLICATION 2] NULL).
+    let _ = stream.write_all(&[0x30, 0x05, 0x02, 0x01, 0x02, 0x42, 0x00]).await;
+    let _ = stream.shutdown().await;
 
     match bind_result {
-        Ok(res) => match res.success() {
-            Ok(_) => Ok(RawValidationOutcome {
-                valid: true,
-                status: StatusCode::OK,
-                body: "LDAP bind succeeded.".to_string(),
-            }),
-            Err(err) => Ok(RawValidationOutcome {
-                valid: false,
-                status: StatusCode::UNAUTHORIZED,
-                body: err.to_string(),
-            }),
-        },
+        Ok((0, _)) => Ok(RawValidationOutcome {
+            valid: true,
+            status: StatusCode::OK,
+            body: "LDAP bind succeeded.".to_string(),
+        }),
+        Ok((result_code, diagnostic)) => {
+            let body = if diagnostic.is_empty() {
+                format!("LDAP bind failed (resultCode={result_code})")
+            } else {
+                format!("LDAP bind failed (resultCode={result_code}): {diagnostic}")
+            };
+            Ok(RawValidationOutcome { valid: false, status: StatusCode::UNAUTHORIZED, body })
+        }
         Err(err) => Ok(RawValidationOutcome {
             valid: false,
             status: StatusCode::BAD_GATEWAY,
@@ -856,7 +1408,11 @@ async fn validate_ldap(globals: &Object, use_lax_tls: bool) -> Result<RawValidat
     }
 }
 
-async fn validate_rabbitmq(globals: &Object, use_lax_tls: bool) -> Result<RawValidationOutcome> {
+async fn validate_rabbitmq(
+    globals: &Object,
+    use_lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<RawValidationOutcome> {
     let token = string_var(globals, "TOKEN").ok_or_else(|| anyhow!("missing TOKEN"))?;
     let url = Url::parse(&token).context("invalid AMQP URI")?;
     let _host = url.host_str().ok_or_else(|| anyhow!("AMQP URI is missing host"))?;
@@ -864,7 +1420,7 @@ async fn validate_rabbitmq(globals: &Object, use_lax_tls: bool) -> Result<RawVal
     let password =
         decode_userinfo(url.password().ok_or_else(|| anyhow!("AMQP URI is missing password"))?);
 
-    let mut stream = connect_from_url(&url, 5671, 5672, use_lax_tls).await?;
+    let mut stream = connect_from_url(&url, 5671, 5672, use_lax_tls, allow_internal_ips).await?;
     timeout(Duration::from_secs(10), stream.write_all(b"AMQP\x00\x00\x09\x01"))
         .await
         .context("failed to write AMQP protocol header")??;
@@ -925,6 +1481,8 @@ fn build_amqp_start_ok_frame(username: &str, password: &str) -> Vec<u8> {
     frame
 }
 
+const MAX_AMQP_FRAME_SIZE: usize = 1024 * 1024;
+
 async fn read_amqp_frame(stream: &mut DynStream) -> Result<(u8, u16, Vec<u8>)> {
     let mut header = [0u8; 7];
     timeout(Duration::from_secs(10), stream.read_exact(&mut header))
@@ -933,6 +1491,9 @@ async fn read_amqp_frame(stream: &mut DynStream) -> Result<(u8, u16, Vec<u8>)> {
     let frame_type = header[0];
     let channel = u16::from_be_bytes([header[1], header[2]]);
     let size = u32::from_be_bytes([header[3], header[4], header[5], header[6]]) as usize;
+    if size > MAX_AMQP_FRAME_SIZE {
+        return Err(anyhow!("AMQP frame size {size} exceeds limit ({MAX_AMQP_FRAME_SIZE} bytes)"));
+    }
     let mut payload = vec![0u8; size];
     timeout(Duration::from_secs(10), stream.read_exact(&mut payload))
         .await
@@ -954,7 +1515,11 @@ fn amqp_method_ids(payload: &[u8]) -> Result<(u16, u16)> {
     Ok((u16::from_be_bytes([payload[0], payload[1]]), u16::from_be_bytes([payload[2], payload[3]])))
 }
 
-async fn validate_redis(globals: &Object, use_lax_tls: bool) -> Result<RawValidationOutcome> {
+async fn validate_redis(
+    globals: &Object,
+    use_lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<RawValidationOutcome> {
     let token = string_var(globals, "TOKEN").ok_or_else(|| anyhow!("missing TOKEN"))?;
     let url = Url::parse(&token).context("invalid Redis URI")?;
     let username = if let Some(username) = string_var(globals, "USERNAME") {
@@ -970,7 +1535,8 @@ async fn validate_redis(globals: &Object, use_lax_tls: bool) -> Result<RawValida
         decode_userinfo(url.password().ok_or_else(|| anyhow!("Redis URI is missing password"))?)
     };
 
-    let mut stream = BufStream::new(connect_from_url(&url, 6380, 6379, use_lax_tls).await?);
+    let mut stream =
+        BufStream::new(connect_from_url(&url, 6380, 6379, use_lax_tls, allow_internal_ips).await?);
     let auth_cmd = if username.is_empty() {
         format!("*2\r\n$4\r\nAUTH\r\n${}\r\n{}\r\n", password.len(), password)
     } else {
@@ -1011,17 +1577,13 @@ async fn read_resp_line<S>(stream: &mut BufStream<S>) -> Result<String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut line = String::new();
-    timeout(Duration::from_secs(10), stream.read_line(&mut line))
-        .await
-        .context("Redis server did not reply in time")??;
-    Ok(line)
+    Ok(read_bounded_line(stream, MAX_RAW_LINE_BYTES, "Redis server did not reply in time")
+        .await?
+        .unwrap_or_default())
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
-
     use super::*;
 
     #[test]
@@ -1131,6 +1693,53 @@ mod tests {
     }
 
     #[test]
+    fn ca_only_verifier_checks_ca_chain_without_requiring_hostname_match() {
+        // Synthetic P-256 test CA and leaf certificates (SAN: good.example.test, valid 2026..2095).
+        const TEST_CA_B64: &str = "MIIBoTCCAUegAwIBAgIUb9RswSpmYdkue6EuEvPgbbgtnG8wCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSS2luZ2Zpc2hlciBUZXN0IENBMCAXDTI2MTIyMDA2NTQzM1oYDzIwOTUwNjAxMDY1NDMzWjAdMRswGQYDVQQDDBJLaW5nZmlzaGVyIFRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQ50bxRhzPn62wS/DTpkm32rfL44l+Ip8vSZrX734N71+68GgNz0cLqIoSXC48p/lfOwA9OpSfqoDFWtteCaWKQo2MwYTAdBgNVHQ4EFgQUfXCXGxzEXXClozgQNRB02RtDNj4wHwYDVR0jBBgwFoAUfXCXGxzEXXClozgQNRB02RtDNj4wDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAgQwCgYIKoZIzj0EAwIDSAAwRQIgPK/S0xdzeohYGDcZn3WEEmof1ns/TlwQAk4Mwyb2q38CIQDYB1BHvVUaQWUygkdD1U5in1v6KJFp5A5kY5nDxp1CQg==";
+        const TEST_LEAF_B64: &str = "MIIB0zCCAXigAwIBAgIUIBL2jFdT3gxhWMJuaPnlfdUAirkwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSS2luZ2Zpc2hlciBUZXN0IENBMCAXDTI2MTIyMDA2NTQzM1oYDzIwOTUwNjAxMDY1NDMzWjAcMRowGAYDVQQDDBFnb29kLmV4YW1wbGUudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABN3iShy92rvvCe+XUDVJwg70UwKkBDZkNkxtBv0Un/YUrd2uX5krl+N3IYNLV3+6VQh3DvNlmACbYFS96uy240SjgZQwgZEwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHAYDVR0RBBUwE4IRZ29vZC5leGFtcGxlLnRlc3QwHQYDVR0OBBYEFNwgLoPZV+dGz0txIpip+EuhOha5MB8GA1UdIwQYMBaAFH1wlxscxF1wpaM4EDUQdNkbQzY+MAoGCCqGSM49BAMCA0kAMEYCIQCUt30llYi5l1SsADI8UaAHGoS0PuUt2oGD/O7yEgDfIQIhANQoFv2pugfyTDky7x55WRfP5VFW5wyNsgyK12fuYfzZ";
+        const TEST_UNTRUSTED_B64: &str = "MIIBrTCCAVOgAwIBAgIUZ0tPfB8IEnOGgEsu8DPhhcDuoMwwCgYIKoZIzj0EAwIwHDEaMBgGA1UEAwwRZ29vZC5leGFtcGxlLnRlc3QwIBcNMjYxMjIwMDY1NDMzWhgPMjA5NTA2MDEwNjU0MzNaMBwxGjAYBgNVBAMMEWdvb2QuZXhhbXBsZS50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE3eJKHL3au+8J75dQNUnCDvRTAqQENmQ2TG0G/RSf9hSt3a5fmSuX43chg0tXf7pVCHcO82WYAJtgVL3q7LbjRKNxMG8wHQYDVR0OBBYEFNwgLoPZV+dGz0txIpip+EuhOha5MB8GA1UdIwQYMBaAFNwgLoPZV+dGz0txIpip+EuhOha5MA8GA1UdEwEB/wQFMAMBAf8wHAYDVR0RBBUwE4IRZ29vZC5leGFtcGxlLnRlc3QwCgYIKoZIzj0EAwIDSAAwRQIgEialpy4bb7CQtoEyNMJ+ciK6erZc/g6vT9a3jUpe8CoCIQCO3JAYzhyuNZ3u2v3Ce00TGcYB7ZLxlk2001V5hNlhtw==";
+
+        let ca_der = CertificateDer::from(B64.decode(TEST_CA_B64).unwrap());
+        let leaf_der = CertificateDer::from(B64.decode(TEST_LEAF_B64).unwrap());
+        let untrusted_der = CertificateDer::from(B64.decode(TEST_UNTRUSTED_B64).unwrap());
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        let roots = Arc::new(roots);
+        let provider = lax_provider();
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
+        let wrong_host = ServerName::try_from("other.example.test").unwrap();
+
+        let ca_only =
+            CaOnlyCertVerifier { roots: Arc::clone(&roots), provider: Arc::clone(&provider) };
+        assert!(
+            ca_only.verify_server_cert(&leaf_der, &[], &wrong_host, &[], now).is_ok(),
+            "VERIFY_CA must accept a CA-signed certificate even when hostname differs"
+        );
+        assert!(
+            ca_only.verify_server_cert(&untrusted_der, &[], &wrong_host, &[], now).is_err(),
+            "VERIFY_CA must reject certificates not signed by a trusted CA"
+        );
+
+        let no_roots = CaOnlyCertVerifier {
+            roots: Arc::new(RootCertStore::empty()),
+            provider: Arc::clone(&provider),
+        };
+        assert!(
+            no_roots.verify_server_cert(&leaf_der, &[], &wrong_host, &[], now).is_err(),
+            "built_in_roots=false with no custom roots must reject certificates"
+        );
+
+        let strict = rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider)
+            .build()
+            .unwrap();
+        assert!(
+            strict.verify_server_cert(&leaf_der, &[], &wrong_host, &[], now).is_err(),
+            "VERIFY_IDENTITY must reject mismatched hostnames"
+        );
+    }
+
+    #[test]
     fn gcs_hmac_response_classification_matches_gcs_error_semantics() {
         let list_buckets = classify_gcs_hmac_response(
             StatusCode::OK,
@@ -1163,7 +1772,7 @@ mod tests {
 
     #[test]
     fn gcs_sigv4_headers_are_deterministic_and_scoped_to_gcs() {
-        let now = Utc.with_ymd_and_hms(2025, 11, 7, 18, 17, 14).unwrap();
+        let now: Timestamp = "2025-11-07T18:17:14Z".parse().unwrap();
         let headers = gcs_sigv4_headers(
             "GOOG1EXAMPLEACCESSID",
             "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
@@ -1192,5 +1801,115 @@ mod tests {
             required_vars("gcs_hmac"),
             BTreeSet::from(["GCS_ACCESS_ID".to_string(), "TOKEN".to_string()])
         );
+    }
+
+    fn build_mock_ldap_bind_response(msg_id: u8, result_code: u8, diagnostic: &str) -> Vec<u8> {
+        let mut resp_body = Vec::new();
+        resp_body.extend_from_slice(&[0x0a, 0x01, result_code]);
+        resp_body.extend_from_slice(&ber_tlv(0x04, b""));
+        resp_body.extend_from_slice(&ber_tlv(0x04, diagnostic.as_bytes()));
+        let bind_resp = ber_tlv(0x61, &resp_body);
+        let mut msg_body = vec![0x02, 0x01, msg_id];
+        msg_body.extend_from_slice(&bind_resp);
+        ber_tlv(0x30, &msg_body)
+    }
+
+    #[tokio::test]
+    async fn ldap_simple_bind_ber_roundtrip_success_and_invalid_creds() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let long_dn = format!("cn={},dc=example,dc=com", "a".repeat(160));
+        let expected_dn = long_dn.clone();
+
+        let server = tokio::spawn(async move {
+            for (expected_pass, rc, diag) in
+                [("correct-secret", 0u8, ""), ("wrong-secret", 49u8, "Invalid credentials")]
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let body = read_ldap_message(&mut sock).await.unwrap();
+                let (id_tag, id_val, rest) = decode_ber_tlv(&body).unwrap();
+                assert_eq!(id_tag, 0x02);
+                assert_eq!(decode_ber_int(id_val).unwrap(), 1);
+                let (op_tag, op_val, _) = decode_ber_tlv(rest).unwrap();
+                assert_eq!(op_tag, 0x60);
+                let (ver_tag, ver_val, rest) = decode_ber_tlv(op_val).unwrap();
+                assert_eq!(ver_tag, 0x02);
+                assert_eq!(decode_ber_int(ver_val).unwrap(), 3);
+                let (dn_tag, dn_val, rest) = decode_ber_tlv(rest).unwrap();
+                assert_eq!(dn_tag, 0x04);
+                assert_eq!(std::str::from_utf8(dn_val).unwrap(), expected_dn);
+                let (auth_tag, auth_val, _) = decode_ber_tlv(rest).unwrap();
+                assert_eq!(auth_tag, 0x80);
+                assert_eq!(std::str::from_utf8(auth_val).unwrap(), expected_pass);
+
+                let resp = build_mock_ldap_bind_response(1, rc, diag);
+                sock.write_all(&resp).await.unwrap();
+            }
+        });
+
+        let mut ok_globals = Object::new();
+        ok_globals.insert(
+            "TOKEN".into(),
+            liquid::model::Value::scalar(format!("ldap://127.0.0.1:{}", addr.port())),
+        );
+        ok_globals.insert("LDAP_BIND_DN".into(), liquid::model::Value::scalar(long_dn.clone()));
+        ok_globals.insert("LDAP_PASSWORD".into(), liquid::model::Value::scalar("correct-secret"));
+        let ok_outcome = validate_ldap(&ok_globals, false, true).await.unwrap();
+        assert!(ok_outcome.valid);
+        assert_eq!(ok_outcome.status, StatusCode::OK);
+
+        let mut bad_globals = Object::new();
+        bad_globals.insert(
+            "TOKEN".into(),
+            liquid::model::Value::scalar(format!("ldap://127.0.0.1:{}", addr.port())),
+        );
+        bad_globals.insert("LDAP_BIND_DN".into(), liquid::model::Value::scalar(long_dn));
+        bad_globals.insert("LDAP_PASSWORD".into(), liquid::model::Value::scalar("wrong-secret"));
+        let bad_outcome = validate_ldap(&bad_globals, false, true).await.unwrap();
+        assert!(!bad_outcome.valid);
+        assert_eq!(bad_outcome.status, StatusCode::UNAUTHORIZED);
+        assert!(bad_outcome.body.contains("Invalid credentials"));
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn raw_target_host_port_uses_rediss_tls_default_port_and_defers_gcp_api_key() {
+        let rediss_url = Url::parse("rediss://:pass@cache.example.test").unwrap();
+        assert_eq!(
+            raw_target_host_port("redis", &rediss_url),
+            Some(("cache.example.test".to_string(), 6380))
+        );
+        let redis_url = Url::parse("redis://:pass@cache.example.test").unwrap();
+        assert_eq!(
+            raw_target_host_port("redis", &redis_url),
+            Some(("cache.example.test".to_string(), 6379))
+        );
+
+        let globals = Object::new();
+        assert!(raw_validation_target_url("gcp_api_key", &globals).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ftp_rejects_crlf_injection_and_blocks_internal_ips() {
+        let mut globals = Object::new();
+        globals.insert(
+            "TOKEN".into(),
+            liquid::model::Value::scalar("ftp://user%0d%0aQUIT:pass@127.0.0.1:21"),
+        );
+        let Err(err) = validate_ftp(&globals, false, true).await else {
+            panic!("expected CRLF rejection");
+        };
+        assert!(err.to_string().contains("control characters"), "unexpected err: {err}");
+
+        let mut internal_globals = Object::new();
+        internal_globals
+            .insert("TOKEN".into(), liquid::model::Value::scalar("ftp://user:pass@127.0.0.1:21"));
+        let Err(err) = validate_ftp(&internal_globals, false, false).await else {
+            panic!("expected SSRF rejection");
+        };
+        assert!(err.to_string().contains("SSRF protection"), "unexpected err: {err}");
     }
 }

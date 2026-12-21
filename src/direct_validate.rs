@@ -277,6 +277,38 @@ pub(crate) fn build_globals(
     Ok(globals)
 }
 
+/// Extract missing named captures from `secret` using `rule`'s compiled regex so direct
+/// validation still works for rules whose validation URLs reference named captures inside
+/// `TOKEN` (such as Veles Git Basic Auth rules).
+pub(crate) fn backfill_named_captures_from_secret(
+    rule: &kingfisher_rules::Rule,
+    secret: &str,
+    globals: &mut Object,
+) {
+    let Ok(regex) = rule.syntax().as_regex() else {
+        return;
+    };
+    let Some(captures) = regex.captures(secret.as_bytes()) else {
+        return;
+    };
+    for name in regex.capture_names().flatten() {
+        if name.eq_ignore_ascii_case("TOKEN") {
+            continue;
+        }
+        let upper = name.to_uppercase();
+        if crate::provider_endpoints::is_reserved_trusted_endpoint_var(&upper)
+            || globals.contains_key(upper.as_str())
+        {
+            continue;
+        }
+        if let Some(matched) = captures.name(name)
+            && let Ok(value) = std::str::from_utf8(matched.as_bytes())
+        {
+            globals.insert(upper.into(), Value::scalar(value.to_string()));
+        }
+    }
+}
+
 /// Read the secret value from the provided argument or stdin.
 pub(crate) fn read_secret(secret_arg: Option<&str>) -> Result<String> {
     match secret_arg {
@@ -408,7 +440,7 @@ pub async fn run_direct_validation(
             );
         }
 
-        let globals = build_globals(
+        let mut globals = build_globals(
             &rule_id,
             &secret,
             &args.args,
@@ -416,6 +448,7 @@ pub async fn run_direct_validation(
             &template_vars,
             &endpoint_overrides,
         )?;
+        backfill_named_captures_from_secret(rule, &secret, &mut globals);
 
         // Log auto-assignment info for debugging
         if !non_token_vars.is_empty() && !args.args.is_empty() {
@@ -519,7 +552,7 @@ pub async fn run_direct_validation(
 
         if let Some(limiter) = rate_limiter.as_deref()
             && should_rate_limit_validation(validation)
-            && !matches!(validation, Validation::Http(_))
+            && !matches!(validation, Validation::Http(_) | Validation::Betterleaks(_))
         {
             limiter.wait_for_rule(&rule_id).await;
         }
@@ -705,6 +738,7 @@ pub(crate) fn create_minimal_scan_args() -> crate::cli::commands::scan::ScanArgs
             no_extract_archives: true,
             extraction_depth: 2,
             exclude: Vec::new(),
+            exclude_vendor: false,
             modified_after: None,
             no_binary: true,
         },
@@ -762,11 +796,12 @@ pub(crate) fn create_minimal_scan_args() -> crate::cli::commands::scan::ScanArgs
 pub fn print_results(results: &[DirectValidationResult], format: &str, use_color: bool) {
     match format {
         "json" => {
-            if results.len() == 1 {
-                println!("{}", serde_json::to_string_pretty(&results[0]).unwrap());
+            let value = if results.len() == 1 {
+                serde_json::to_value(&results[0]).unwrap()
             } else {
-                println!("{}", serde_json::to_string_pretty(results).unwrap());
-            }
+                serde_json::to_value(results).unwrap()
+            };
+            println!("{}", serde_json::to_string_pretty(&value).unwrap());
         }
         "toon" => {
             let value = if results.len() == 1 {
@@ -804,13 +839,20 @@ pub fn print_results(results: &[DirectValidationResult], format: &str, use_color
                     "INVALID"
                 };
 
-                println!("Rule:     {} ({})", result.rule_name, result.rule_id);
+                println!(
+                    "Rule:     {} ({})",
+                    kingfisher_core::sanitize_terminal_line(&result.rule_name),
+                    kingfisher_core::sanitize_terminal_line(&result.rule_id),
+                );
                 println!("Result:   {}", valid_str);
                 if let Some(status) = result.status_code {
                     println!("Status:   {}", status);
                 }
                 if !result.message.is_empty() {
-                    println!("Response: {}", result.message);
+                    println!(
+                        "Response: {}",
+                        kingfisher_core::sanitize_terminal_line(&result.message)
+                    );
                 }
             }
         }
@@ -833,8 +875,7 @@ fn build_direct_http_client(
         .user_agent(GLOBAL_USER_AGENT.as_str())
         .redirect(reqwest::redirect::Policy::none())
         .gzip(true)
-        .deflate(true)
-        .brotli(true);
+        .deflate(true);
     if !allow_internal_ips {
         builder = builder
             .dns_resolver(Arc::new(kingfisher_scanner::validation::SsrfSafeResolver::new(false)));
@@ -991,5 +1032,37 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].validation_outcome, ValidationOutcome::Skipped);
         assert!(results[0].message.contains("(skip list entry)"));
+    }
+
+    #[test]
+    fn backfill_named_captures_populates_veles_rule_named_groups() {
+        let loaded =
+            RuleLoader::new().load_builtins(true).load(&create_minimal_scan_args()).unwrap();
+        let rule = loaded.id_to_rule().get("veles.secrets/bitbucketcredentials").unwrap();
+        let mut globals = liquid::Object::new();
+        backfill_named_captures_from_secret(
+            rule,
+            "https://alice:ATBB12345678901234567890123456789012@bitbucket.org/org/repo.git",
+            &mut globals,
+        );
+        assert_eq!(
+            globals.get("GIT_USERNAME").map(|v| v.to_kstr().to_string()).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            globals.get("GIT_PATH").map(|v| v.to_kstr().to_string()).as_deref(),
+            Some("org/repo.git")
+        );
+        // Explicit user-provided variable must not be overwritten.
+        globals.insert("GIT_USERNAME".into(), liquid::model::Value::scalar("custom_user"));
+        backfill_named_captures_from_secret(
+            rule,
+            "https://alice:ATBB12345678901234567890123456789012@bitbucket.org/org/repo.git",
+            &mut globals,
+        );
+        assert_eq!(
+            globals.get("GIT_USERNAME").map(|v| v.to_kstr().to_string()).as_deref(),
+            Some("custom_user")
+        );
     }
 }

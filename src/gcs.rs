@@ -1,12 +1,11 @@
 use std::{collections::HashSet, path::Path};
 
 use crate::{
-    object_cache::{ObjectCache, ObjectVersion},
+    object_cache::{ObjectScanOptions, ObjectVersion},
     path_selection::PathSelection,
 };
 use anyhow::{Context, Result};
 use futures::TryStreamExt;
-use gcloud_auth::credentials::CredentialsFile;
 use tracing::{debug, warn};
 
 mod client;
@@ -14,6 +13,7 @@ use client::{
     Client, ClientConfig, Error as StorageError, GetObjectRequest, ListObjectsRequest,
     ListObjectsResponse, Object,
 };
+pub use client::{CredentialsFile, TokenProvider};
 
 fn object_version(object: &Object) -> ObjectVersion {
     ObjectVersion {
@@ -128,6 +128,28 @@ pub async fn visit_bucket_objects_selected<F>(
 where
     F: FnMut(String, Vec<u8>) -> Result<()>,
 {
+    visit_bucket_objects_with_options(
+        bucket,
+        prefix,
+        service_account_path,
+        selection,
+        ObjectScanOptions { cache_dir, max_object_bytes, ..Default::default() },
+        visitor,
+    )
+    .await
+}
+
+pub(crate) async fn visit_bucket_objects_with_options<F>(
+    bucket: &str,
+    prefix: Option<&str>,
+    service_account_path: Option<&Path>,
+    selection: &PathSelection,
+    options: ObjectScanOptions<'_>,
+    visitor: F,
+) -> Result<()>
+where
+    F: FnMut(String, Vec<u8>) -> Result<()>,
+{
     selection.check()?;
     let Some(selection) = selection.within_prefix(prefix) else { return Ok(()) };
     let config_result = if let Some(path) = service_account_path {
@@ -157,43 +179,55 @@ where
         }
     };
 
-    visit_with_client(
-        &Client::new(config),
-        bucket,
-        &selection,
-        cache_dir,
-        max_object_bytes,
-        visitor,
-    )
-    .await
+    visit_with_client_options(&Client::new(config), bucket, &selection, options, visitor).await
 }
 
+#[cfg(test)]
 async fn visit_with_client<F>(
     client: &Client,
     bucket: &str,
     selection: &PathSelection,
     cache_dir: Option<&Path>,
     max_object_bytes: Option<u64>,
+    visitor: F,
+) -> Result<()>
+where
+    F: FnMut(String, Vec<u8>) -> Result<()>,
+{
+    visit_with_client_options(
+        client,
+        bucket,
+        selection,
+        ObjectScanOptions { cache_dir, max_object_bytes, ..Default::default() },
+        visitor,
+    )
+    .await
+}
+
+async fn visit_with_client_options<F>(
+    client: &Client,
+    bucket: &str,
+    selection: &PathSelection,
+    options: ObjectScanOptions<'_>,
     mut visitor: F,
 ) -> Result<()>
 where
     F: FnMut(String, Vec<u8>) -> Result<()>,
 {
-    let mut cache = cache_dir
-        .map(|dir| {
-            ObjectCache::open(dir, &format!("gs://{bucket}"), &(selection, max_object_bytes))
-        })
-        .transpose()?;
-    if let Some(cache) = &cache {
-        for key in cache.completed_objects() {
-            visitor(key.clone(), cache.read(&key)?)?;
-        }
-    }
-    for prefix in selection.listing_prefixes(None) {
-        if cache.as_ref().is_some_and(|cache| cache.scope_complete(&prefix)) {
+    let max_object_bytes = options.max_object_bytes;
+    let excludes = crate::build_exclude_globset(options.exclusions)?;
+    let mut cache =
+        options.open_cache(&client.cache_source(bucket), &client.cache_auth_scope(), selection)?;
+    // Defer replaying previously checkpointed objects until the current credentials
+    // have successfully listed the bucket.
+    let mut pending_replay =
+        cache.as_ref().map(|cache| cache.completed_objects()).unwrap_or_default();
+    let prefixes = selection.listing_prefixes(None);
+    for prefix in &prefixes {
+        if cache.as_ref().is_some_and(|cache| cache.scope_complete(prefix)) {
             continue;
         }
-        let mut page_token = cache.as_ref().and_then(|cache| cache.continuation_token(&prefix));
+        let mut page_token = cache.as_ref().and_then(|cache| cache.continuation_token(prefix));
         let mut tokens = HashSet::new();
         if let Some(token) = &page_token {
             tokens.insert(token.clone());
@@ -211,9 +245,18 @@ where
                 .await
                 .with_context(|| format!("Failed to list objects in bucket {bucket}"))?;
 
+            if !pending_replay.is_empty()
+                && let Some(cache) = &cache
+            {
+                for key in std::mem::take(&mut pending_replay) {
+                    visitor(key.clone(), cache.read(&key)?)?;
+                }
+            }
+
             if let Some(items) = response.items.take() {
                 for object in items.into_iter().filter(|o| !o.name.is_empty()) {
                     if !selection.matches(&object.name)
+                        || excludes.as_ref().is_some_and(|set| set.is_match(&object.name))
                         || (object.name.ends_with('/') && object.size == 0)
                         || max_object_bytes.is_some_and(|limit| {
                             object_version(&object).size.is_some_and(|size| size > limit)
@@ -260,16 +303,33 @@ where
                     );
                     page_token = Some(token);
                     if let Some(cache) = &mut cache {
-                        cache.finish_page(&prefix, page_token.clone())?;
+                        cache.finish_page(prefix, page_token.clone())?;
                     }
                 }
                 _ => {
                     if let Some(cache) = &mut cache {
-                        cache.finish_page(&prefix, None)?;
+                        cache.finish_page(prefix, None)?;
                     }
                     break;
                 }
             }
+        }
+    }
+    if !pending_replay.is_empty()
+        && let Some(cache) = &cache
+    {
+        let probe_prefix = prefixes.first().filter(|p| !p.is_empty()).cloned();
+        let request = ListObjectsRequest {
+            bucket: bucket.to_string(),
+            prefix: probe_prefix,
+            page_token: None,
+        };
+        client
+            .list_objects(&request)
+            .await
+            .with_context(|| format!("Failed to verify access to bucket {bucket}"))?;
+        for key in std::mem::take(&mut pending_replay) {
+            visitor(key.clone(), cache.read(&key)?)?;
         }
     }
     if let Some(cache) = &mut cache {
@@ -300,12 +360,21 @@ mod tests {
     }
 
     #[test]
+    fn debug_omits_nested_credentials() {
+        let creds = CredentialsFile::new_from_str(
+            r#"{"type":"impersonated_service_account","source_credentials":{"type":"authorized_user","refresh_token":"synthetic-secret"}}"#,
+        )
+        .unwrap();
+        assert!(!format!("{creds:?}").contains("synthetic-secret"));
+    }
+
+    #[test]
     fn metadata_preserves_cache_generation_etag_time_and_size_semantics() {
         let mut metadata = object("secret.env", i64::MAX);
         metadata["etag"] = json!("fixture-etag");
         metadata["updated"] = json!("2024-01-01T00:00:00Z");
         let parsed: Object = serde_json::from_value(metadata.clone()).unwrap();
-        assert_eq!(parsed.updated.unwrap().unix_timestamp(), 1_704_067_200);
+        assert_eq!(parsed.updated.unwrap().as_second(), 1_704_067_200);
         let version = object_version(&parsed);
         assert_eq!(version.identity.as_deref(), Some("9223372036854775807"));
         assert_eq!(version.size, Some(6));
@@ -332,7 +401,7 @@ mod tests {
             .and(query_param("prefix", prefix))
             .and(query_param_is_missing("pageToken"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "items": [object(&key, 23)], "nextPageToken": token,
+                "items": [object(&key, 23), object(&format!("{prefix}vendor/dependency.env"), 24)], "nextPageToken": token,
             })))
             .expect(1)
             .mount(&server)
@@ -354,12 +423,11 @@ mod tests {
             .mount(&server)
             .await;
         let mut seen = Vec::new();
-        visit_with_client(
+        visit_with_client_options(
             &client(&server),
             "bucket",
             &PathSelection { include_prefixes: vec![prefix.into()], ..Default::default() },
-            None,
-            None,
+            ObjectScanOptions { exclusions: &["vendor/".into()], ..Default::default() },
             |name, data| {
                 seen.push((name, data));
                 Ok(())
@@ -422,7 +490,6 @@ mod tests {
                 })
                 .to_string(),
             )
-            .await
             .unwrap();
             let config = ClientConfig::default().with_credentials(credentials).await.unwrap();
             let client = Client::new(ClientConfig { storage_endpoint: server.uri(), ..config });
@@ -475,7 +542,6 @@ mod tests {
             })
             .to_string(),
         )
-        .await
         .unwrap();
         let config = ClientConfig::default().with_credentials(credentials).await.unwrap();
         let client = Client::new(ClientConfig { storage_endpoint: server.uri(), ..config });
@@ -859,5 +925,118 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn different_credentials_and_anonymous_do_not_share_or_replay_cached_objects() {
+        let server = MockServer::start().await;
+        let root = tempfile::tempdir().unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "tok-a",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            })))
+            .mount(&server)
+            .await;
+        let creds_a = CredentialsFile::new_from_str(
+            &json!({
+                "type": "authorized_user",
+                "client_id": "client-a",
+                "client_secret": "secret-a",
+                "refresh_token": "refresh-a",
+                "token_uri": format!("{}/token", server.uri()),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let config_a = ClientConfig::default().with_credentials(creds_a).await.unwrap();
+        let client_a = Client::new(ClientConfig { storage_endpoint: server.uri(), ..config_a });
+
+        Mock::given(path("/storage/v1/b/bucket/o"))
+            .and(query_param_is_missing("pageToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [object("secret.env", 1)],
+                "nextPageToken": "p2"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(query_param("alt", "media"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("secret-a"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/storage/v1/b/bucket/o"))
+            .and(query_param("pageToken", "p2"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        assert!(
+            visit_with_client(
+                &client_a,
+                "bucket",
+                &PathSelection::default(),
+                Some(root.path()),
+                None,
+                |_, _| Ok(()),
+            )
+            .await
+            .is_err()
+        );
+        server.verify().await;
+        server.reset().await;
+
+        // 1) Principal A gets 403 on resume -> must not replay cached objects.
+        Mock::given(path("/storage/v1/b/bucket/o"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut replayed = Vec::new();
+        assert!(
+            visit_with_client(
+                &client_a,
+                "bucket",
+                &PathSelection::default(),
+                Some(root.path()),
+                None,
+                |k, _| {
+                    replayed.push(k);
+                    Ok(())
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert!(replayed.is_empty());
+        server.verify().await;
+        server.reset().await;
+
+        // 2) Anonymous caller gets isolated cache namespace and does not see principal A's objects.
+        Mock::given(path("/storage/v1/b/bucket/o"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut anon_seen = Vec::new();
+        visit_with_client(
+            &client(&server),
+            "bucket",
+            &PathSelection::default(),
+            Some(root.path()),
+            None,
+            |k, _| {
+                anon_seen.push(k);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(anon_seen.is_empty());
     }
 }

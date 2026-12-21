@@ -1,22 +1,21 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD as b64};
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::{Client, Method, Url, header};
-use serde::Deserialize;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const STS_API: &str = "https://sts.aliyuncs.com/";
@@ -46,41 +45,21 @@ const ALIBABA_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
-#[derive(Debug, Deserialize)]
 struct CallerIdentity {
-    #[serde(rename = "IdentityType", default)]
     identity_type: Option<String>,
-    #[serde(rename = "AccountId", default)]
     account_id: Option<String>,
-    #[serde(rename = "Arn", default)]
     arn: Option<String>,
-    #[serde(rename = "UserId", default)]
     user_id: Option<String>,
-    #[serde(rename = "PrincipalId", default)]
     principal_id: Option<String>,
-    #[serde(rename = "RoleId", default)]
     role_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct KeyUsageResponse {
-    access_key_last_used: Option<KeyUsage>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct KeyUsage {
-    last_used_date: Option<String>,
-}
-
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().ok_or_else(|| {
-        anyhow!("Alibaba access-map requires a credential file with an access key pair")
-    })?;
-    let raw = std::fs::read_to_string(path).with_context(|| {
-        format!("Failed to read Alibaba credential file from {}", path.display())
-    })?;
+    let raw = super::read_credential_file(
+        args,
+        "Alibaba credential file",
+        "Alibaba access-map requires a credential file with an access key pair",
+    )?;
     let (access_key, secret_key, session_token) = parse_alibaba_credentials(&raw)?;
     map_access_with_credentials(&access_key, &secret_key, session_token.as_deref()).await
 }
@@ -90,10 +69,7 @@ pub async fn map_access_with_credentials(
     secret_key: &str,
     session_token: Option<&str>,
 ) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Alibaba HTTP client")?;
+    let client = super::build_http_client("Alibaba", None)?;
 
     let last_used_at = if session_token.is_none() {
         // Read activity before making the mapper's other requests with this key.
@@ -247,21 +223,21 @@ async fn fetch_caller_identity(
         params.insert("SecurityToken".to_string(), token.to_string());
     }
     let url = signed_rpc_url(STS_API, Method::GET, access_key, secret_key, params);
-    let resp = client
-        .get(url)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Alibaba access-map: failed to call STS GetCallerIdentity")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Alibaba access-map: STS GetCallerIdentity failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("Alibaba access-map: invalid STS GetCallerIdentity JSON")
+    let v = super::send_for_json(
+        client.get(url).header(header::ACCEPT, "application/json"),
+        "Alibaba access-map: failed to call STS GetCallerIdentity",
+        "Alibaba access-map: STS GetCallerIdentity failed with",
+        "Alibaba access-map: invalid STS GetCallerIdentity JSON",
+    )
+    .await?;
+    Ok(CallerIdentity {
+        identity_type: super::json_string(&v, "IdentityType"),
+        account_id: super::json_string(&v, "AccountId"),
+        arn: super::json_string(&v, "Arn"),
+        user_id: super::json_string(&v, "UserId"),
+        principal_id: super::json_string(&v, "PrincipalId"),
+        role_id: super::json_string(&v, "RoleId"),
+    })
 }
 
 async fn fetch_key_last_used(
@@ -284,13 +260,15 @@ async fn fetch_key_last_used(
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(reqwest::Error::without_url)?;
-    let usage: KeyUsageResponse = response.json().await.map_err(reqwest::Error::without_url)?;
+    let bytes = response.bytes().await.map_err(reqwest::Error::without_url)?;
+    let usage =
+        super::parse_json_value(&bytes, "Alibaba access-map: invalid GetAccessKeyLastUsed JSON")?;
 
     Ok(usage
-        .access_key_last_used
-        .and_then(|usage| usage.last_used_date)
-        .and_then(|date| DateTime::parse_from_rfc3339(&date).ok())
-        .map(|date| date.to_utc().to_rfc3339_opts(SecondsFormat::AutoSi, true)))
+        .get("AccessKeyLastUsed")
+        .and_then(|u| super::json_str(u, "LastUsedDate"))
+        .and_then(crate::util::parse_rfc3339_timestamp)
+        .map(crate::util::format_rfc3339_auto_si))
 }
 
 fn signed_rpc_url(
@@ -306,7 +284,7 @@ fn signed_rpc_url(
         ("SignatureMethod".to_string(), "HMAC-SHA1".to_string()),
         ("SignatureNonce".to_string(), Uuid::new_v4().to_string().to_uppercase()),
         ("SignatureVersion".to_string(), "1.0".to_string()),
-        ("Timestamp".to_string(), Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        ("Timestamp".to_string(), crate::util::format_rfc3339_secs(Timestamp::now())),
     ]);
 
     let canonical_query = canonical_query_string(&params);
@@ -360,7 +338,7 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> Vec<u8> {
 }
 
 fn parse_alibaba_credentials(raw: &str) -> Result<(String, String, Option<String>)> {
-    if let Ok(json) = serde_json::from_str::<Value>(raw) {
+    if let Ok(json) = serde_json::from_slice::<Value>(raw.as_bytes()) {
         let access_key = value_as_string(
             &json,
             &[
@@ -515,16 +493,6 @@ fn classify_principal_resource(arn: &str) -> (&'static str, String) {
 fn extract_principal_name(arn: &str) -> Option<String> {
     let (_, name) = classify_principal_resource(arn);
     (!name.is_empty()).then_some(name)
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }
 
 #[cfg(test)]

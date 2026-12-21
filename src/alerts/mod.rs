@@ -249,7 +249,7 @@ impl AlertSummary {
             }
         }
         let mut by_rule: Vec<(String, usize)> = by_rule_map.into_iter().collect();
-        by_rule.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        crate::util::sort_stable_by(&mut by_rule, |a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         by_rule.truncate(5);
 
         Self {
@@ -577,12 +577,10 @@ async fn post(client: &Client, url: &str, payload: &serde_json::Value) -> Result
         .with_context(|| format!("POST to {} failed", redact_webhook(url)))?;
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!(
-            "webhook returned HTTP {}: {}",
-            status,
-            body.chars().take(200).collect::<String>()
-        );
+        let raw = crate::util::read_response_text_prefix(resp, 1024).await;
+        let sanitized = kingfisher_core::sanitize_terminal_line(&raw);
+        let preview: String = sanitized.chars().take(200).collect();
+        anyhow::bail!("webhook returned HTTP {}: {}", status, preview);
     }
     Ok(())
 }

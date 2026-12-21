@@ -110,6 +110,39 @@ and the [rule authoring checklist](#rule-authoring) before choosing where to edi
   Legacy provider feature names enable the full feature.
 - Validation modules live primarily in `crates/kingfisher-scanner/src/validation/` and `src/validation.rs`.
 
+## Binary Size, Performance, And Memory
+
+Keep release binaries small across all six targets (`linux-x64`, `linux-arm64`, `darwin-x64`,
+`darwin-arm64`, `windows-x64`, `windows-arm64`) without removing features, meaningfully regressing
+scan throughput, or meaningfully expanding peak memory usage.
+
+- **Stable Rust only:** Release builds must use the workspace stable Rust toolchain (`rust-version`
+  in `Cargo.toml`). Do not require nightly `-Z build-std` or binary packers such as UPX.
+- **Release profile split (`Cargo.toml`):** Keep `[profile.release]` at `opt-level = "z"`,
+  `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, and `strip = "symbols"`. Pin
+  `[profile.release.package.*]` `opt-level = 3` only for proven hot scan-loop crates
+  (`aho-corasick`, `blake3`, `flate2`, `memchr`, `regex-automata`, `zstd`, `bzip2`, and similar
+  inner loops); keep cold rule loaders, validators, revokers, and `access_map` code at `"z"`.
+- **Dependency hygiene:** Prefer minimal feature sets (`default-features = false`) and avoid
+  pulling duplicate or heavyweight stacks when existing crates or compact pure-Rust implementations
+  suffice. Do not reintroduce AWS SDK/Smithy (`aws-config`, `aws-sdk-*`), full database or directory
+  client stacks (`mongodb`, `hickory-*`, `mysql_async`, `tokio-postgres`, `ldap3`, `gcloud-auth`),
+  `libsqlite3`/`rusqlite`, `lopdf`, `tree_magic_mini`/`petgraph`/`nom`, duplicate datetime crates
+  (`chrono`/`time` alongside `jiff`), or duplicate TLS/ASN.1/crypto stacks. Audit dependency and
+  size impact (`cargo tree`, `cargo bloat --release --crates`) before adding crates.
+- **Codegen and async footprint:** Avoid oversized `async fn` state machines and redundant generic
+  serde monomorphization on cold paths—share non-generic HTTP/JSON/error helpers, box large cold
+  futures, keep `schemars` derives opt-in, and transcode cold YAML through `yaml_serde::Value` to
+  `serde_json` instead of monomorphizing `yaml_serde` across large schemas.
+- **Embedded assets and ABI-safe linker flags:** Store embedded catalogs, wordlists, and static
+  assets compressed and deduplicated (such as hoisted rule filters). Keep release builds on
+  `lld --icf=safe` (`safe_thunks` on macOS arm64) and pass `--remap-path-prefix` via
+  `CARGO_ENCODED_RUSTFLAGS`. Strip Rust and C unwind tables on Linux/macOS while preserving
+  Vectorscan C++ exceptions (`CXXFLAGS`), and always preserve Windows SEH unwind tables in both
+  Rust and C objects on Windows x64/arm64.
+- **Measure before finishing:** For changes that affect dependencies, build flags, allocators, or
+  hot scan paths, verify stripped release binary size alongside scan throughput and memory usage.
+
 ## Validation And Revocation Policy
 
 - Default to YAML validation (`validation:`), especially `Http` or `Grpc`; do not add Rust validation unless YAML cannot express the flow reliably.
@@ -187,7 +220,7 @@ provenance, notices, and verification pipeline as imported rules.
 - A rule's regex produces candidate matches. The selected capture becomes the reported secret; entropy, pattern requirements, and filters remove candidates before reporting.
 - Components attach nearby supporting values to a primary rule. They can be required or optional and are made available to validation as named variables.
 - Validation checks credentials live through Betterleaks expressions, Kingfisher YAML HTTP/gRPC definitions, or Kingfisher's typed/raw validator families. A successful response is not proof unless the provider-specific matcher or expression makes it so.
-- Revocation, access-map metadata, and narrow false-positive filters are operational capabilities kept separate from the Betterleaks detection catalog.
+- Revocation, access-map metadata, and narrow false-positive filters are operational capabilities kept separate from the Betterleaks detection catalog. Review and renew `filter_override` entries in `crates/kingfisher-rules/data/imported-rules-capabilities.yml` whenever new rules are added or the Betterleaks import is updated.
 
 ## Rule Verification
 
@@ -219,7 +252,11 @@ for focused checks and `cargo test --workspace --all-targets` when practical.
 2. For new Veles coverage, update `crates/kingfisher-rules/data/veles-rules.yml` with a full
    commit and selected plugin IDs. Add an explicit adapter and tests in
    `build_support/veles.rs` if the detector family is not supported already.
-3. Update operational overlays and focused importer/runtime tests as needed. A rare direct
+3. Update operational overlays and focused importer/runtime tests as needed. Review and renew
+   `filter_override` entries in `crates/kingfisher-rules/data/imported-rules-capabilities.yml`
+   whenever new rules are added or the pinned Betterleaks import is updated: retire overrides
+   that upstream Betterleaks now covers, update overrides affected by upstream regex/capture/filter
+   changes, and check newly added rules for narrow false-positive exclusions. A rare direct
    first-party exception also requires the reason, provenance, and retirement condition in
    `crates/kingfisher-rules/data/kingfisher-rules.md`; follow the rule-authoring policy above. Run
    `cargo fmt --all` before generating; formatting changes provenance input hashes.
@@ -257,6 +294,6 @@ does not regenerate the catalog. See [publishing guidance](docs/PUBLISHING.md) f
 - Deployment/install: `docs/INSTALLATION.md`, `docs/DEPLOYMENT.md`, `docs/PYPI.md`, [Node SDK guide](docs/JAVASCRIPT.md)
 - Rust embedding: [library guide](docs/LIBRARY.md), [runnable examples](crates/kingfisher-scanner/examples) (`kingfisher-scanner`; validation and revocation via `validation`)
 - Python embedding: [SDK guide](docs/PYPI.md), [runnable examples](python/examples) (install `kingfisher-secret-scanner`, import `kingfisher_sdk`)
-- JavaScript/TypeScript embedding: [Node SDK guide](docs/JAVASCRIPT.md), [runnable examples](javascript/examples) (`kingfisher-secret-scanner` on npm, with the independent stable **1.1.3** release prepared in this checkout)
+- JavaScript/TypeScript embedding: [Node SDK guide](docs/JAVASCRIPT.md), [runnable examples](javascript/examples) (`kingfisher-secret-scanner` on npm, with the independent stable **1.1.4** release prepared in this checkout)
 - Python SDK development: read [SDK contributor guidance](python/AGENTS.md) when changing Python-facing behavior, including changes implemented in shared Rust crates; [native binding guidance](crates/kingfisher-python/AGENTS.md) applies to the PyO3 bridge.
 - Node SDK development: read [SDK contributor guidance](javascript/AGENTS.md) when changing Node-facing behavior, including changes implemented in shared Rust crates or the [Node-API bridge](crates/kingfisher-node).

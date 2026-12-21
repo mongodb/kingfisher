@@ -1,7 +1,8 @@
 //! SMTP AUTH only: never create a mail transaction or send message data.
 use super::{B64, DynStream, RawValidationOutcome, string_var, tls_connector};
 use crate::validation::{
-    http_validation::{SsrfBlockedError, resolve_host_addresses},
+    host_scheduler::HostScheduler,
+    http_validation::{PermanentDnsError, SsrfBlockedError, resolve_host_addresses},
     limits::timeout,
 };
 use anyhow::{Result, anyhow, ensure};
@@ -10,7 +11,11 @@ use http::StatusCode;
 use liquid::Object;
 use percent_encoding::percent_decode_str;
 use rustls::pki_types::ServerName;
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufStream};
 use tokio::net::TcpStream;
 use url::Url;
@@ -56,18 +61,20 @@ pub(crate) fn is_parseable_uri(uri: &str) -> bool {
     uri_credentials(uri).is_ok()
 }
 
-pub(crate) async fn validate_uri(
+pub(crate) async fn validate_uri_with_scheduler(
     uri: &str,
     use_lax_tls: bool,
     allow_internal_ips: bool,
+    host_scheduler: Option<&HostScheduler>,
 ) -> Result<RawValidationOutcome> {
-    validate(uri_credentials(uri)?, use_lax_tls, allow_internal_ips).await
+    validate(uri_credentials(uri)?, use_lax_tls, allow_internal_ips, host_scheduler).await
 }
 
 pub(super) async fn validate_components(
     globals: &Object,
     use_lax_tls: bool,
     allow_internal_ips: bool,
+    host_scheduler: Option<&HostScheduler>,
 ) -> Result<RawValidationOutcome> {
     let host = string_var(globals, "SMTP_HOST").ok_or_else(|| anyhow!("Missing SMTP_HOST"))?;
     let mut target = Url::parse("smtp://placeholder.invalid").expect("static URL");
@@ -94,7 +101,7 @@ pub(super) async fn validate_components(
         password: string_var(globals, "TOKEN").ok_or_else(|| anyhow!("Missing TOKEN"))?,
     };
     check_credentials(&credentials)?;
-    validate(credentials, use_lax_tls, allow_internal_ips).await
+    validate(credentials, use_lax_tls, allow_internal_ips, host_scheduler).await
 }
 
 fn ports(target: &Url) -> Vec<(u16, bool)> {
@@ -111,6 +118,7 @@ async fn validate(
     credentials: Credentials,
     use_lax_tls: bool,
     allow_internal_ips: bool,
+    host_scheduler: Option<&HostScheduler>,
 ) -> Result<RawValidationOutcome> {
     let host = match credentials.target.host().expect("checked SMTP host") {
         // URL display brackets IPv6; socket lookup and TLS server names need the bare address.
@@ -121,6 +129,13 @@ async fn validate(
     let addresses = match resolve_host_addresses(&host, probes[0].0, allow_internal_ips).await {
         Ok(addresses) => addresses,
         Err(error) => {
+            if let Some(scheduler) = host_scheduler
+                && error.downcast_ref::<PermanentDnsError>().is_some()
+            {
+                for (port, _) in &probes {
+                    scheduler.record_host_port_connect_failure(&host, *port);
+                }
+            }
             let blocked = error.downcast_ref::<SsrfBlockedError>().is_some();
             return Ok(RawValidationOutcome {
                 valid: false,
@@ -137,10 +152,34 @@ async fn validate(
             });
         }
     };
+    if let Some(scheduler) = host_scheduler
+        && probes.iter().all(|(port, _)| !scheduler.check_host_port(&host, *port))
+    {
+        return Ok(RawValidationOutcome {
+            valid: false,
+            status: StatusCode::BAD_GATEWAY,
+            body: "SMTP authentication skipped: host circuit breaker is open".into(),
+        });
+    }
     // Leave time for all common ports within the engine's default ten-second deadline.
     // An explicit port gets a longer budget. The enclosing engine deadline still applies.
     let budget = Duration::from_secs(if probes.len() == 1 { 10 } else { 3 });
-    probe(&host, &addresses, &credentials, probes, budget, use_lax_tls).await
+    probe(&host, &addresses, &credentials, probes, budget, use_lax_tls, host_scheduler).await
+}
+
+#[derive(Debug)]
+struct SmtpTcpConnectError(std::io::Error);
+
+impl std::fmt::Display for SmtpTcpConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SMTP TCP connect failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for SmtpTcpConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
 }
 
 async fn probe(
@@ -150,8 +189,23 @@ async fn probe(
     probes: Vec<(u16, bool)>,
     budget: Duration,
     use_lax_tls: bool,
+    host_scheduler: Option<&HostScheduler>,
 ) -> Result<RawValidationOutcome> {
+    let mut last_skip_reason: Option<&'static str> = None;
+    let mut attempted = false;
+
     for (port, implicit_tls) in probes {
+        let _host_permit = match host_scheduler {
+            Some(scheduler) => match scheduler.acquire_host_port_if_healthy(host, port).await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    last_skip_reason = Some(err.skip_reason());
+                    continue;
+                }
+            },
+            None => None,
+        };
+        attempted = true;
         // Reuse the checked DNS snapshot across all fallback ports. Only the port changes.
         let addresses: Vec<_> = addresses
             .iter()
@@ -161,24 +215,56 @@ async fn probe(
                 address
             })
             .collect();
-        if let Ok(Ok(code)) =
-            timeout(budget, authenticate(host, &addresses, implicit_tls, credentials, use_lax_tls))
-                .await
+        let tcp_connected = AtomicBool::new(false);
+        match timeout(
+            budget,
+            authenticate(host, &addresses, implicit_tls, credentials, use_lax_tls, &tcp_connected),
+        )
+        .await
         {
-            // RFC 4954: only these AUTH replies establish acceptance or rejection.
-            // Policy errors (534/538), temporary failures (454), and syntax/mechanism
-            // errors are inconclusive. Stop after a definitive reply to avoid retries.
-            if matches!(code, 235 | 535) {
-                return Ok(RawValidationOutcome {
-                    valid: code == 235,
-                    status: if code == 235 { StatusCode::OK } else { StatusCode::UNAUTHORIZED },
-                    body: format!(
-                        "SMTP authentication {} (SMTP {code}, port {port})",
-                        if code == 235 { "accepted" } else { "rejected" }
-                    ),
-                });
+            Ok(Ok(code)) => {
+                if let Some(scheduler) = host_scheduler {
+                    scheduler.record_host_port_success(host, port);
+                }
+                // RFC 4954: only these AUTH replies establish acceptance or rejection.
+                // Policy errors (534/538), temporary failures (454), and syntax/mechanism
+                // errors are inconclusive. Stop after a definitive reply to avoid retries.
+                if matches!(code, 235 | 535) {
+                    return Ok(RawValidationOutcome {
+                        valid: code == 235,
+                        status: if code == 235 { StatusCode::OK } else { StatusCode::UNAUTHORIZED },
+                        body: format!(
+                            "SMTP authentication {} (SMTP {code}, port {port})",
+                            if code == 235 { "accepted" } else { "rejected" }
+                        ),
+                    });
+                }
+            }
+            Ok(Err(err)) => {
+                if let Some(scheduler) = host_scheduler
+                    && err.downcast_ref::<SmtpTcpConnectError>().is_some()
+                {
+                    scheduler.record_host_port_connect_failure(host, port);
+                }
+            }
+            Err(_) => {
+                // Only count timeouts as dead-host failures if TCP connect itself never
+                // completed; slow TLS handshakes, greetpause banners, or AUTH tarpits mean
+                // the host is reachable.
+                if let Some(scheduler) = host_scheduler
+                    && !tcp_connected.load(Ordering::Acquire)
+                {
+                    scheduler.record_host_port_connect_failure(host, port);
+                }
             }
         }
+    }
+    if !attempted && let Some(reason) = last_skip_reason {
+        return Ok(RawValidationOutcome {
+            valid: false,
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: format!("SMTP validation skipped: {reason}"),
+        });
     }
     Ok(RawValidationOutcome {
         valid: false,
@@ -241,9 +327,11 @@ async fn authenticate(
     implicit_tls: bool,
     credentials: &Credentials,
     use_lax_tls: bool,
+    tcp_connected: &AtomicBool,
 ) -> Result<u16> {
     // Connecting to socket addresses prevents a second DNS lookup. TLS still verifies the host.
-    let tcp = TcpStream::connect(addresses).await?;
+    let tcp = TcpStream::connect(addresses).await.map_err(SmtpTcpConnectError)?;
+    tcp_connected.store(true, Ordering::Release);
     let socket: DynStream = if implicit_tls {
         let server_name = ServerName::try_from(host.to_string())?;
         Box::new(tls_connector(use_lax_tls)?.connect(server_name, tcp).await?)
@@ -420,6 +508,7 @@ mod tests {
             vec![(closed_port, false), (stalled_port, false), (next_port, false)],
             Duration::from_millis(200),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -477,6 +566,7 @@ mod tests {
                 vec![(address.port(), implicit_tls)],
                 Duration::from_secs(5),
                 true,
+                None,
             )
             .await
             .unwrap();
@@ -489,7 +579,7 @@ mod tests {
     async fn smtp_blocks_internal_targets_before_connecting() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let uri = format!("smtp://user:password@{}", listener.local_addr().unwrap());
-        let result = validate_uri(&uri, true, false).await.unwrap();
+        let result = validate_uri_with_scheduler(&uri, true, false, None).await.unwrap();
         assert_eq!(result.status, StatusCode::PRECONDITION_REQUIRED);
         assert_eq!(result.body, "SMTP validation skipped: target blocked");
         assert!(!result.valid);
@@ -511,5 +601,44 @@ mod tests {
             let mut stream = BufStream::new(Box::new(reader) as DynStream);
             assert!(reply(&mut stream).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn smtp_post_connect_timeout_does_not_trip_host_scheduler() {
+        let stalled = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = stalled.local_addr().unwrap();
+        // Hold accepted sockets open without sending a 220 banner so TCP connect
+        // succeeds and the outer per-port timeout expires post-connect.
+        let accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..3 {
+                if let Ok((sock, _)) = stalled.accept().await {
+                    held.push(sock);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+
+        let scheduler = HostScheduler::new();
+        let credentials = uri_credentials("smtp://u:p@stalled.invalid").unwrap();
+        for _ in 0..3 {
+            let outcome = probe(
+                "stalled.invalid",
+                &[addr],
+                &credentials,
+                vec![(addr.port(), false)],
+                Duration::from_millis(60),
+                false,
+                Some(&scheduler),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.status, StatusCode::BAD_GATEWAY);
+            assert!(
+                scheduler.check_host_port("stalled.invalid", addr.port()),
+                "post-connect SMTP timeouts must not trip the dead-host circuit breaker"
+            );
+        }
+        accept_task.abort();
     }
 }

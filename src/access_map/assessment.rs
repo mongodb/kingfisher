@@ -59,8 +59,13 @@ pub(super) fn attach(result: &mut AccessMapResult) {
     evidence.assessment = Some(assessment);
 }
 
+#[cfg(test)]
+pub(super) fn assess_for_test(result: &AccessMapResult) -> AccessAssessment {
+    assess(result)
+}
+
 fn assess(result: &AccessMapResult) -> AccessAssessment {
-    assess_at(result, chrono::Utc::now().to_rfc3339())
+    assess_at(result, crate::util::format_rfc3339_auto_si(jiff::Timestamp::now()))
 }
 
 fn assess_at(result: &AccessMapResult, observed_at: String) -> AccessAssessment {

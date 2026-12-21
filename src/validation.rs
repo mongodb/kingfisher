@@ -1,6 +1,6 @@
 use kingfisher_scanner::validation::{
     betterleaks::BetterleaksAnalysisEvidence,
-    limits::{NetworkLimits, ResourceTimeout},
+    limits::{NetworkLimits, ResourceConnectTimeout, ResourceTimeout},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,6 +37,7 @@ use crate::{
     matcher::{OwnedBlobMatch, SerializableCaptures},
     provider_endpoints::{
         ProviderEndpointOverrides, endpoint_var_names, hydrate_endpoint_globals_for_rule,
+        is_reserved_trusted_endpoint_var,
     },
     rules::rule::{Rule, RuleSyntax, Validation},
     validation_body::{self},
@@ -138,7 +139,7 @@ impl ValidationPhaseProfile {
             elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0,
             "Secret validation phase timing"
         );
-        by_rule.sort_by_key(|(_, timing)| std::cmp::Reverse(timing.total));
+        crate::util::sort_stable_by(&mut by_rule, |(_, a), (_, b)| b.total.cmp(&a.total));
         for (rule_id, timing) in by_rule {
             // Concurrent checks overlap. The total sums individual check durations.
             debug!(
@@ -182,30 +183,95 @@ impl Drop for ValidationCheckTimer<'_> {
     }
 }
 
+struct ValidationClientPool {
+    timeout: Duration,
+    strict: OnceLock<Client>,
+    strict_internal: OnceLock<Client>,
+    credential_uri: OnceLock<Client>,
+    credential_uri_internal: OnceLock<Client>,
+    credential_uri_lax: OnceLock<Client>,
+    credential_uri_lax_internal: OnceLock<Client>,
+    lax: OnceLock<Client>,
+    lax_internal: OnceLock<Client>,
+}
+
+impl ValidationClientPool {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            strict: OnceLock::new(),
+            strict_internal: OnceLock::new(),
+            credential_uri: OnceLock::new(),
+            credential_uri_internal: OnceLock::new(),
+            credential_uri_lax: OnceLock::new(),
+            credential_uri_lax_internal: OnceLock::new(),
+            lax: OnceLock::new(),
+            lax_internal: OnceLock::new(),
+        }
+    }
+
+    fn build_http(&self, use_lax_tls: bool, allow_internal_ips: bool) -> Result<Client> {
+        NetworkLimits { no_timeouts: self.timeout.is_zero(), ..NetworkLimits::current() }
+            .sync_scope(|| {
+                build_validation_http_client(
+                    Client::builder().user_agent(GLOBAL_USER_AGENT.as_str()),
+                    self.timeout,
+                    use_lax_tls,
+                    allow_internal_ips,
+                )
+            })
+    }
+
+    fn build_uri(&self, use_lax_tls: bool, allow_internal_ips: bool) -> Result<Client> {
+        NetworkLimits { no_timeouts: self.timeout.is_zero(), ..NetworkLimits::current() }
+            .sync_scope(|| {
+                build_credential_uri_client_with_ssrf(self.timeout, use_lax_tls, allow_internal_ips)
+            })
+    }
+
+    fn http_slot(&self, use_lax_tls: bool, allow_internal_ips: bool) -> &OnceLock<Client> {
+        match (use_lax_tls, allow_internal_ips) {
+            (true, true) => &self.lax_internal,
+            (true, false) => &self.lax,
+            (false, true) => &self.strict_internal,
+            (false, false) => &self.strict,
+        }
+    }
+
+    fn uri_slot(&self, use_lax_tls: bool, allow_internal_ips: bool) -> &OnceLock<Client> {
+        match (use_lax_tls, allow_internal_ips) {
+            (true, true) => &self.credential_uri_lax_internal,
+            (true, false) => &self.credential_uri_lax,
+            (false, true) => &self.credential_uri_internal,
+            (false, false) => &self.credential_uri,
+        }
+    }
+
+    fn get_http(&self, use_lax_tls: bool, allow_internal_ips: bool) -> &Client {
+        self.http_slot(use_lax_tls, allow_internal_ips).get_or_init(|| {
+            self.build_http(use_lax_tls, allow_internal_ips)
+                .expect("failed to build HTTP validation client")
+        })
+    }
+
+    fn get_uri(&self, use_lax_tls: bool, allow_internal_ips: bool) -> &Client {
+        self.uri_slot(use_lax_tls, allow_internal_ips).get_or_init(|| {
+            self.build_uri(use_lax_tls, allow_internal_ips)
+                .expect("failed to build credential URI validation client")
+        })
+    }
+}
+
 /// Holds HTTP clients for different TLS validation modes.
 ///
 /// This struct is created once at scan startup and passed through the validation chain.
 /// The appropriate client is selected based on the global TLS mode and each rule's
-/// declared `tls_mode` setting.
+/// declared `tls_mode` setting. Only the primary default client is initialized eagerly;
+/// secondary TLS/internal-IP/URI client variants are built lazily on first use.
 #[derive(Clone)]
 pub struct ValidationClients {
     oauth2_tokens: kingfisher_scanner::validation::OAuth2TokenCache,
-    /// Client with full TLS certificate validation (WebPKI chain, hostname, expiry) and
-    /// connect-time SSRF DNS enforcement.
-    strict: Client,
-    /// Strict-TLS client allowing internal IPs when explicitly opted in globally or per rule.
-    strict_internal: Client,
-    /// Strict-TLS client that never follows redirects, used when sending URI credentials.
-    credential_uri: Client,
-    credential_uri_internal: Client,
-    credential_uri_lax: Client,
-    credential_uri_lax_internal: Client,
-    /// Client that accepts self-signed or invalid certificates, with connect-time SSRF
-    /// DNS enforcement. Used when `--tls-mode=lax` AND the rule opts into lax validation,
-    /// or when `--tls-mode=off`.
-    lax: Client,
-    /// Lax-TLS client allowing internal IPs when explicitly opted in globally or per rule.
-    lax_internal: Client,
+    pool: Arc<ValidationClientPool>,
     /// The global TLS mode from CLI arguments.
     pub global_mode: TlsMode,
     /// When true, every validator may reach internal/private addresses (`--allow-internal-ips`).
@@ -219,6 +285,7 @@ pub struct ValidationClients {
     /// Candidate budgets are independent of response body caps.
     pub unlimited_results: bool,
     phase_profile: Option<Arc<ValidationPhaseProfile>>,
+    host_scheduler: Option<Arc<kingfisher_scanner::__cli_internals::HostScheduler>>,
 }
 
 impl ValidationClients {
@@ -235,51 +302,41 @@ impl ValidationClients {
         unlimited_response: bool,
     ) -> anyhow::Result<Self> {
         // Acquisition may be unlimited, but validation has its own explicit
-        // deadline. Configure its clients under that policy as well.
-        NetworkLimits { no_timeouts: timeout.is_zero(), ..NetworkLimits::current() }.sync_scope(
-            || {
-                let build_client = |tls_mode, allow_internal_ips| {
-                    build_validation_http_client(
-                        Client::builder().user_agent(GLOBAL_USER_AGENT.as_str()),
-                        timeout,
-                        tls_mode != TlsMode::Strict,
-                        allow_internal_ips,
-                    )
-                };
-                let build_uri_client = |tls_mode, allow_internal_ips| {
-                    build_credential_uri_client_with_ssrf(
-                        timeout,
-                        tls_mode != TlsMode::Strict,
-                        allow_internal_ips,
-                    )
-                };
-                Ok(Self {
-                    oauth2_tokens: Default::default(),
-                    strict: build_client(TlsMode::Strict, false)?,
-                    strict_internal: build_client(TlsMode::Strict, true)?,
-                    credential_uri: build_uri_client(TlsMode::Strict, false)?,
-                    credential_uri_internal: build_uri_client(TlsMode::Strict, true)?,
-                    credential_uri_lax: build_uri_client(TlsMode::Lax, false)?,
-                    credential_uri_lax_internal: build_uri_client(TlsMode::Lax, true)?,
-                    lax: build_client(TlsMode::Lax, false)?,
-                    lax_internal: build_client(TlsMode::Lax, true)?,
-                    global_mode,
-                    allow_internal_ips,
-                    rule_internal_ip_policy: RuleInternalIpPolicy::default(),
-                    http_fallbacks: false,
-                    unlimited_response,
-                    unlimited_results: false,
-                    phase_profile: None,
-                })
-            },
-        )
+        // deadline. Initialize only the primary active client eagerly so
+        // startup errors still surface without building unused TLS pools.
+        let pool = Arc::new(ValidationClientPool::new(timeout));
+        let default_lax = global_mode == TlsMode::Off;
+        let primary = pool.build_http(default_lax, allow_internal_ips)?;
+        let _ = pool.http_slot(default_lax, allow_internal_ips).set(primary);
+        Ok(Self {
+            oauth2_tokens: Default::default(),
+            pool,
+            global_mode,
+            allow_internal_ips,
+            rule_internal_ip_policy: RuleInternalIpPolicy::default(),
+            http_fallbacks: false,
+            unlimited_response,
+            unlimited_results: false,
+            phase_profile: None,
+            host_scheduler: None,
+        })
     }
 
-    pub(crate) fn profiled_for_scan(&self) -> Option<Self> {
-        tracing::enabled!(target: VALIDATION_TIMING_TARGET, tracing::Level::DEBUG).then(|| Self {
-            phase_profile: Some(Arc::new(ValidationPhaseProfile::new())),
+    pub(crate) fn for_scan_run(&self) -> Self {
+        let phase_profile =
+            tracing::enabled!(target: VALIDATION_TIMING_TARGET, tracing::Level::DEBUG)
+                .then(|| Arc::new(ValidationPhaseProfile::new()));
+        Self {
+            phase_profile,
+            host_scheduler: Some(Arc::new(
+                kingfisher_scanner::__cli_internals::HostScheduler::new(),
+            )),
             ..self.clone()
-        })
+        }
+    }
+
+    pub(crate) fn ensure_scan_run(&self) -> Self {
+        if self.host_scheduler.is_some() { self.clone() } else { self.for_scan_run() }
     }
 
     pub(crate) fn log_phase_profile(&self) {
@@ -332,12 +389,7 @@ impl ValidationClients {
         rule_tls_mode: Option<kingfisher_rules::TlsMode>,
         allow_internal_ips: bool,
     ) -> &Client {
-        match (self.should_use_lax(rule_tls_mode), allow_internal_ips) {
-            (true, true) => &self.lax_internal,
-            (true, false) => &self.lax,
-            (false, true) => &self.strict_internal,
-            (false, false) => &self.strict,
-        }
+        self.pool.get_http(self.should_use_lax(rule_tls_mode), allow_internal_ips)
     }
 
     /// Get a redirect-disabled URI client using the same TLS policy as other validators.
@@ -353,12 +405,7 @@ impl ValidationClients {
         rule_tls_mode: Option<kingfisher_rules::TlsMode>,
         allow_internal_ips: bool,
     ) -> &Client {
-        match (self.should_use_lax(rule_tls_mode), allow_internal_ips) {
-            (true, true) => &self.credential_uri_lax_internal,
-            (true, false) => &self.credential_uri_lax,
-            (false, true) => &self.credential_uri_internal,
-            (false, false) => &self.credential_uri,
-        }
+        self.pool.get_uri(self.should_use_lax(rule_tls_mode), allow_internal_ips)
     }
 
     /// Check if lax TLS should be used for a rule.
@@ -387,15 +434,16 @@ fn build_validation_http_client(
     use_lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<Client> {
-    let mut builder = builder
+    let connect_timeout = timeout.min(Duration::from_secs(5));
+    Ok(builder
         .danger_accept_invalid_certs(use_lax_tls)
         .redirect(reqwest::redirect::Policy::none())
-        .resource_timeout(timeout);
-    if !allow_internal_ips {
-        builder = builder
-            .dns_resolver(Arc::new(kingfisher_scanner::validation::SsrfSafeResolver::new(false)));
-    }
-    Ok(builder.build()?)
+        .resource_connect_timeout(connect_timeout)
+        .resource_timeout(timeout)
+        .dns_resolver(Arc::new(kingfisher_scanner::validation::SsrfSafeResolver::new(
+            allow_internal_ips,
+        )))
+        .build()?)
 }
 
 #[cfg(test)]
@@ -488,7 +536,7 @@ pub(crate) fn parse_betterleaks_context_globals(globals: &mut Object) -> Result<
             if value.as_object().is_some() {
                 continue;
             }
-            let parsed = serde_json::from_str::<serde_json::Value>(&value.to_kstr())
+            let parsed = serde_json::from_slice::<serde_json::Value>(value.to_kstr().as_bytes())
                 .ok()
                 .filter(serde_json::Value::is_object)
                 .ok_or_else(|| {
@@ -509,7 +557,7 @@ pub(crate) fn populate_betterleaks_globals(m: &OwnedBlobMatch, globals: &mut Obj
     if let Some(components) = m
         .dependent_captures
         .get("__BETTERLEAKS_COMPONENTS")
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|json| serde_json::from_slice::<serde_json::Value>(json.as_bytes()).ok())
         .and_then(|value| liquid::model::to_value(&value).ok())
     {
         globals.insert("__BETTERLEAKS_COMPONENTS".into(), components);
@@ -649,12 +697,69 @@ pub(crate) fn apply_endpoint_variables(
     captures.extend(variables);
 }
 
+pub(crate) fn is_validation_cached_or_in_flight(m: &OwnedBlobMatch, http_fallbacks: bool) -> bool {
+    if !m.rule.syntax().is_authoritative() || !m.ambiguous_dependencies.is_empty() {
+        return true;
+    }
+    let fp = validation_dedup_key_with_policy(m, http_fallbacks);
+    VALIDATION_CACHE.get().is_some_and(|cache| cache.contains_key(&fp))
+        || IN_FLIGHT.get().is_some_and(|in_flight| in_flight.contains_key(&fp))
+}
+
 struct InFlightValidation {
     notify: Notify,
     completed: AtomicBool,
 }
 
+#[cfg(test)]
+pub(crate) static VALIDATION_CACHE_TEST_LOCK: std::sync::LazyLock<tokio::sync::RwLock<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::RwLock::new(()));
+
 static IN_FLIGHT: OnceLock<DashMap<[u8; 32], Arc<InFlightValidation>>> = OnceLock::new();
+
+/// Ensures an owned `IN_FLIGHT` entry is always removed and waiters notified even
+/// if the validation future is dropped/aborted externally before completion.
+struct InFlightOwnerGuard {
+    fp: [u8; 32],
+    state: Option<Arc<InFlightValidation>>,
+}
+
+impl InFlightOwnerGuard {
+    fn new(fp: [u8; 32]) -> Self {
+        Self { fp, state: None }
+    }
+
+    fn claim(&mut self, state: Arc<InFlightValidation>) {
+        self.state = Some(state);
+    }
+
+    fn is_active(&self) -> bool {
+        self.state.is_some()
+    }
+
+    fn commit_and_clear(&mut self, m: &OwnedBlobMatch) {
+        if let Some(state) = self.state.take() {
+            cache_validation_result(self.fp, m);
+            clear_in_flight_validation(self.fp, &state);
+        }
+    }
+
+    fn clear_without_caching(&mut self) {
+        if let Some(state) = self.state.take() {
+            clear_in_flight_validation(self.fp, &state);
+        }
+    }
+}
+
+impl Drop for InFlightOwnerGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            // Cancelled before producing a result: wake waiters without caching
+            // a bogus failure so they can claim ownership and validate normally.
+            clear_in_flight_validation(self.fp, &state);
+        }
+    }
+}
 
 fn cache_validation_result(fp: [u8; 32], m: &OwnedBlobMatch) {
     VALIDATION_CACHE.get_or_init(DashMap::new).insert(
@@ -670,11 +775,14 @@ fn cache_validation_result(fp: [u8; 32], m: &OwnedBlobMatch) {
     );
 }
 
-fn clear_in_flight_validation(fp: [u8; 32]) {
-    if let Some((_, in_flight)) = IN_FLIGHT.get_or_init(DashMap::new).remove(&fp) {
-        in_flight.completed.store(true, Ordering::Release);
-        in_flight.notify.notify_waiters();
+fn clear_in_flight_validation(fp: [u8; 32], state: &Arc<InFlightValidation>) {
+    if let Some(in_flight) = IN_FLIGHT.get() {
+        in_flight.remove_if(&fp, |_, current| Arc::ptr_eq(current, state));
     }
+    // Always mark our own state completed and wake waiters even if the map
+    // entry was already evicted by `clear_validation_caches()`.
+    state.completed.store(true, Ordering::Release);
+    state.notify.notify_waiters();
 }
 
 /// Call this once near program start (e.g. in `main()`)
@@ -700,9 +808,14 @@ pub fn clear_validation_caches() {
         c.shrink_to_fit();
     }
     if let Some(c) = IN_FLIGHT.get() {
-        c.clear();
+        c.retain(|_, in_flight| {
+            in_flight.completed.store(true, Ordering::Release);
+            in_flight.notify.notify_waiters();
+            false
+        });
         c.shrink_to_fit();
     }
+    kingfisher_scanner::__cli_internals::clear_dns_cache();
 }
 
 pub fn set_skip_aws_account_ids<I, S>(ids: I)
@@ -935,13 +1048,14 @@ async fn validate_resolved_match(
     // validation de-dupe state is cleared before the caller observes a panic.
     // The panic branch below overwrites the match with a deterministic failure.
     // A waiter can time out before the owner; only the owner may publish a failure
-    // and remove the shared entry. Keep ownership outside the canceled future.
-    let mut owns_in_flight = false;
+    // and remove the shared entry. Keep the RAII guard outside the canceled future
+    // so even external cancellation/abort clears IN_FLIGHT cleanly.
+    let mut in_flight_guard = InFlightOwnerGuard::new(fp);
     let timeout_result = kingfisher_scanner::validation::limits::timeout(
         validation_timeout,
         AssertUnwindSafe(
             timed_validate_single_match(
-                &mut owns_in_flight,
+                &mut in_flight_guard,
                 fp,
                 m,
                 parser,
@@ -973,9 +1087,8 @@ async fn validate_resolved_match(
             ));
             m.validation_response_status = StatusCode::INTERNAL_SERVER_ERROR;
             m.validation_outcome = ValidationOutcome::Unavailable;
-            if owns_in_flight {
-                cache_validation_result(fp, m);
-                clear_in_flight_validation(fp);
+            if in_flight_guard.is_active() {
+                in_flight_guard.commit_and_clear(m);
             }
         }
         Err(_) => {
@@ -986,9 +1099,8 @@ async fn validate_resolved_match(
             ));
             m.validation_response_status = StatusCode::REQUEST_TIMEOUT;
             m.validation_outcome = ValidationOutcome::Unavailable;
-            if owns_in_flight {
-                cache_validation_result(fp, m);
-                clear_in_flight_validation(fp);
+            if in_flight_guard.is_active() {
+                in_flight_guard.commit_and_clear(m);
             }
         }
     }
@@ -999,7 +1111,7 @@ async fn validate_resolved_match(
 /// and resolved capture context, including when `--no-dedup` is enabled.
 #[allow(clippy::too_many_arguments)]
 async fn timed_validate_single_match(
-    owns_in_flight: &mut bool,
+    in_flight_guard: &mut InFlightOwnerGuard,
     fp: [u8; 32],
     m: &mut OwnedBlobMatch,
     parser: &liquid::Parser,
@@ -1025,31 +1137,53 @@ async fn timed_validate_single_match(
     // This cache is cleared at the start and end of every scan, so entries
     // remain valid for the full scan even when a large scan runs longer than
     // the provider-specific cache TTL.
-    if let Some(entry) = VALIDATION_CACHE.get_or_init(DashMap::new).get(&fp) {
-        m.validation_success = entry.is_valid;
-        m.validation_response_body = entry.body.clone();
-        m.validation_response_status = entry.status;
-        m.validation_outcome = entry.outcome;
-        apply_endpoint_variables(
-            &m.rule,
-            &mut m.dependent_captures,
-            entry.endpoint_variables.clone(),
-        );
-        return;
-    }
-    // Claim the key atomically. A separate get followed by insert allows two
-    // parallel repository phases to observe a miss and both hit the provider.
-    let in_flight =
-        Arc::new(InFlightValidation { notify: Notify::new(), completed: AtomicBool::new(false) });
-    let wait = match IN_FLIGHT.get_or_init(DashMap::new).entry(fp) {
-        dashmap::mapref::entry::Entry::Occupied(entry) => Some(entry.get().clone()),
-        dashmap::mapref::entry::Entry::Vacant(entry) => {
-            entry.insert(Arc::clone(&in_flight));
-            *owns_in_flight = true;
-            None
+    loop {
+        if let Some(entry) = VALIDATION_CACHE.get_or_init(DashMap::new).get(&fp) {
+            m.validation_success = entry.is_valid;
+            m.validation_response_body = entry.body.clone();
+            m.validation_response_status = entry.status;
+            m.validation_outcome = entry.outcome;
+            apply_endpoint_variables(
+                &m.rule,
+                &mut m.dependent_captures,
+                entry.endpoint_variables.clone(),
+            );
+            return;
         }
-    };
-    if let Some(wait) = wait {
+        // Claim the key atomically. A separate get followed by insert allows two
+        // parallel repository phases to observe a miss and both hit the provider.
+        let in_flight = Arc::new(InFlightValidation {
+            notify: Notify::new(),
+            completed: AtomicBool::new(false),
+        });
+        let wait = match IN_FLIGHT.get_or_init(DashMap::new).entry(fp) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => Some(entry.get().clone()),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(Arc::clone(&in_flight));
+                in_flight_guard.claim(in_flight);
+                None
+            }
+        };
+        let Some(wait) = wait else {
+            // Re-check VALIDATION_CACHE after claiming IN_FLIGHT to close the
+            // TOCTOU window where an owner inserts into VALIDATION_CACHE and
+            // removes IN_FLIGHT between our initial miss and entry(fp).
+            if let Some(entry) = VALIDATION_CACHE.get_or_init(DashMap::new).get(&fp) {
+                m.validation_success = entry.is_valid;
+                m.validation_response_body = entry.body.clone();
+                m.validation_response_status = entry.status;
+                m.validation_outcome = entry.outcome;
+                apply_endpoint_variables(
+                    &m.rule,
+                    &mut m.dependent_captures,
+                    entry.endpoint_variables.clone(),
+                );
+                drop(entry);
+                in_flight_guard.clear_without_caching();
+                return;
+            }
+            break;
+        };
         // `Notify::notify_waiters` does not retain a permit when nobody is
         // waiting yet. Track completion separately and enable the Notified
         // future before checking it so an owner finishing concurrently cannot
@@ -1063,26 +1197,10 @@ async fn timed_validate_single_match(
             }
             notified.await;
         }
-        if let Some(entry) = VALIDATION_CACHE.get().unwrap().get(&fp) {
-            m.validation_success = entry.is_valid;
-            m.validation_response_body = entry.body.clone();
-            m.validation_response_status = entry.status;
-            m.validation_outcome = entry.outcome;
-            apply_endpoint_variables(
-                &m.rule,
-                &mut m.dependent_captures,
-                entry.endpoint_variables.clone(),
-            );
-        }
-        return;
+        // Owner finished. Re-check VALIDATION_CACHE on the next iteration; if
+        // the prior owner was cancelled before caching a result, we will claim
+        // ownership and validate normally.
     }
-
-    // helper to persist result + notify waiters
-    let commit_and_return = |m: &OwnedBlobMatch| {
-        cache_validation_result(fp, m);
-        clear_in_flight_validation(fp);
-    };
-    // ──────────────────────────────────────────────────────────
 
     // 2. dependency check
     if let Some(missing) = missing_dependencies.get(&m.rule.syntax().id)
@@ -1100,7 +1218,7 @@ async fn timed_validate_single_match(
         ));
         m.validation_response_status = StatusCode::PRECONDITION_REQUIRED;
         m.validation_outcome = ValidationOutcome::Skipped;
-        commit_and_return(m);
+        in_flight_guard.commit_and_clear(m);
         return;
     }
 
@@ -1113,7 +1231,7 @@ async fn timed_validate_single_match(
         m.validation_response_body = validation_body::from_string(format!("Regex error: {error}"));
         m.validation_response_status = StatusCode::INTERNAL_SERVER_ERROR;
         m.validation_outcome = ValidationOutcome::Unavailable;
-        commit_and_return(m);
+        in_flight_guard.commit_and_clear(m);
         return;
     }
     let mut captured_values = utils::process_captures(&m.captures);
@@ -1147,13 +1265,22 @@ async fn timed_validate_single_match(
         if k.eq_ignore_ascii_case("TOKEN") {
             continue;
         }
-        m.dependent_captures.entry(k.to_uppercase()).or_insert_with(|| v.clone());
+        let upper = k.to_uppercase();
+        if is_reserved_trusted_endpoint_var(&upper) {
+            continue;
+        }
+        m.dependent_captures.entry(upper).or_insert_with(|| v.clone());
     }
     for endpoint_var in endpoint_var_names() {
-        if let Some(value) = globals.get(*endpoint_var).and_then(|v| v.as_scalar()) {
-            m.dependent_captures
-                .entry((*endpoint_var).to_string())
-                .or_insert_with(|| value.to_kstr().to_string());
+        if let Some(value) = provider_endpoints.override_value(endpoint_var) {
+            m.dependent_captures.insert((*endpoint_var).to_string(), value.to_string());
+        } else if let Some(value) = globals.get(*endpoint_var).and_then(|v| v.as_scalar()) {
+            let value = value.to_kstr().to_string();
+            if is_reserved_trusted_endpoint_var(endpoint_var) {
+                m.dependent_captures.insert((*endpoint_var).to_string(), value);
+            } else {
+                m.dependent_captures.entry((*endpoint_var).to_string()).or_insert(value);
+            }
         }
     }
 
@@ -1170,7 +1297,7 @@ async fn timed_validate_single_match(
         let rule_syntax = m.rule.syntax();
         if let (Some(limiter), Some(validation)) = (rate_limiter, rule_syntax.validation.as_ref())
             && should_rate_limit_validation(validation)
-            && !matches!(validation, Validation::Http(_))
+            && !matches!(validation, Validation::Http(_) | Validation::Betterleaks(_))
         {
             limiter.wait_for_rule(m.rule.id()).await;
         }
@@ -1179,6 +1306,7 @@ async fn timed_validate_single_match(
     let http_gate = rate_limiter.map(|limiter| limiter.http_gate(m.rule.id()));
     let mut result = kingfisher_scanner::validation::ValidationEngine::new(client, parser)
         .oauth2_token_cache(clients.oauth2_tokens.clone())
+        .host_scheduler(clients.host_scheduler.clone())
         .credential_uri_client(
             clients.credential_uri_client_policy(rule_tls_mode, allow_internal_ips),
         )
@@ -1225,7 +1353,7 @@ async fn timed_validate_single_match(
     );
 
     // 5. persist result for success path
-    commit_and_return(m);
+    in_flight_guard.commit_and_clear(m);
 }
 
 pub(crate) use kingfisher_scanner::validation::engine::is_aws_session_token_rule;
@@ -1242,7 +1370,11 @@ fn populate_globals_from_captures(
                 best_token = Some(v);
             }
         } else {
-            globals.insert(k.to_uppercase().into(), Value::scalar(v.clone()));
+            let upper = k.to_uppercase();
+            if is_reserved_trusted_endpoint_var(&upper) {
+                continue;
+            }
+            globals.insert(upper.into(), Value::scalar(v.clone()));
         }
     }
 
@@ -1783,9 +1915,12 @@ mod tests {
             ValidationClients::with_timeout(TlsMode::Strict, true, Duration::from_millis(100), true)
                 .unwrap()
         });
-        for client in
-            [&clients.strict, &clients.lax, &clients.credential_uri, &clients.credential_uri_lax]
-        {
+        for client in [
+            clients.pool.get_http(false, false),
+            clients.pool.get_http(true, false),
+            clients.pool.get_uri(false, false),
+            clients.pool.get_uri(true, false),
+        ] {
             let response =
                 tokio::time::timeout(Duration::from_secs(2), client.get(server.uri()).send())
                     .await
@@ -1814,6 +1949,7 @@ mod tests {
             ambiguous_dependencies: Default::default(),
             dependency_candidates: Default::default(),
         };
+        let _cache_lock = VALIDATION_CACHE_TEST_LOCK.read().await;
         let variables = FxHashMap::default();
         let fp = validation_dedup_key(&matched);
         let owner = Arc::new(InFlightValidation {
@@ -1851,7 +1987,7 @@ mod tests {
         matched.validation_response_status = StatusCode::OK;
         matched.refresh_validation_outcome();
         cache_validation_result(fp, &matched);
-        clear_in_flight_validation(fp);
+        clear_in_flight_validation(fp, &owner);
         matched.validation_success = false;
         validate_single_match(
             &mut matched,
@@ -2159,6 +2295,77 @@ mod tests {
             assert!(!clients.should_use_lax(None));
             assert!(!clients.should_use_lax(Some(kingfisher_rules::TlsMode::Strict)));
             assert!(clients.should_use_lax(Some(kingfisher_rules::TlsMode::Lax)));
+        }
+
+        #[test]
+        fn validation_clients_initializes_secondary_slots_lazily() {
+            let clients = ValidationClients::new(TlsMode::Strict, false).unwrap();
+            // Primary strict client is eagerly built; other 7 slots stay uninitialized.
+            assert!(clients.pool.strict.get().is_some());
+            assert!(clients.pool.strict_internal.get().is_none());
+            assert!(clients.pool.lax.get().is_none());
+            assert!(clients.pool.lax_internal.get().is_none());
+            assert!(clients.pool.credential_uri.get().is_none());
+            assert!(clients.pool.credential_uri_internal.get().is_none());
+            assert!(clients.pool.credential_uri_lax.get().is_none());
+            assert!(clients.pool.credential_uri_lax_internal.get().is_none());
+
+            // Accessing credential_uri initializes only that slot.
+            let _ = clients.credential_uri_client(None);
+            assert!(clients.pool.credential_uri.get().is_some());
+            assert!(clients.pool.lax.get().is_none());
+
+            // Each scan run attaches its own HostScheduler without mutating base clients.
+            assert!(clients.host_scheduler.is_none());
+            let run1 = clients.for_scan_run();
+            let run2 = clients.for_scan_run();
+            assert!(run1.host_scheduler.is_some());
+            assert!(run2.host_scheduler.is_some());
+            assert!(!Arc::ptr_eq(
+                run1.host_scheduler.as_ref().unwrap(),
+                run2.host_scheduler.as_ref().unwrap()
+            ));
+        }
+
+        #[tokio::test]
+        async fn in_flight_owner_guard_preserves_newer_entry_and_clear_wakes_waiters() {
+            let _cache_lock = VALIDATION_CACHE_TEST_LOCK.write().await;
+            let fp = *blake3::hash(b"in-flight-identity-isolation-test").as_bytes();
+            let old_state = Arc::new(InFlightValidation {
+                notify: Notify::new(),
+                completed: AtomicBool::new(false),
+            });
+            let new_state = Arc::new(InFlightValidation {
+                notify: Notify::new(),
+                completed: AtomicBool::new(false),
+            });
+
+            let mut old_guard = InFlightOwnerGuard::new(fp);
+            IN_FLIGHT.get_or_init(DashMap::new).insert(fp, Arc::clone(&old_state));
+            old_guard.claim(Arc::clone(&old_state));
+
+            // Simulate a scan-boundary cache clear while a waiter is listening on old_state.
+            let old_wait = old_state.notify.notified();
+            tokio::pin!(old_wait);
+            old_wait.as_mut().enable();
+            clear_validation_caches();
+            assert!(old_state.completed.load(Ordering::Acquire));
+            tokio::time::timeout(Duration::from_secs(1), old_wait)
+                .await
+                .expect("clear_validation_caches must wake waiters on removed IN_FLIGHT entries");
+
+            // A newer scan inserts its own entry for the same fingerprint; dropping
+            // the stale owner guard must NOT remove the newer entry.
+            IN_FLIGHT.get_or_init(DashMap::new).insert(fp, Arc::clone(&new_state));
+            drop(old_guard);
+            let current = IN_FLIGHT
+                .get()
+                .unwrap()
+                .get(&fp)
+                .expect("dropping stale guard must not remove newer scan's IN_FLIGHT entry");
+            assert!(Arc::ptr_eq(current.value(), &new_state));
+            drop(current);
+            clear_in_flight_validation(fp, &new_state);
         }
     }
 }

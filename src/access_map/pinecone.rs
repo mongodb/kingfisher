@@ -1,116 +1,47 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use kingfisher_scanner::validation::limits::{ResourceConnectTimeout, ResourceTimeout};
 use reqwest::{Client, header};
-use serde::Deserialize;
+use serde_json::Value;
 use tracing::warn;
 
 use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, json_array, json_bool, json_str, json_string,
+    json_u64, severity_to_str,
 };
 
 const PINECONE_API: &str = "https://api.pinecone.io";
 
-#[derive(Deserialize, Default)]
-struct PineconeIndexList {
-    #[serde(default)]
-    indexes: Vec<PineconeIndex>,
-}
-
-#[derive(Deserialize, Default, Clone)]
-struct PineconeIndex {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    host: Option<String>,
-    #[serde(default)]
-    dimension: Option<u64>,
-    #[serde(default)]
-    metric: Option<String>,
-    #[serde(default)]
-    status: Option<PineconeIndexStatus>,
-    #[serde(default)]
-    spec: Option<PineconeIndexSpec>,
-    #[serde(default)]
-    deletion_protection: Option<String>,
-}
-
-#[derive(Deserialize, Default, Clone)]
-struct PineconeIndexStatus {
-    #[serde(default)]
-    ready: Option<bool>,
-    #[serde(default)]
-    state: Option<String>,
-}
-
-#[derive(Deserialize, Default, Clone)]
-struct PineconeIndexSpec {
-    #[serde(default)]
-    serverless: Option<PineconeServerless>,
-    #[serde(default)]
-    pod: Option<PineconePod>,
-}
-
-#[derive(Deserialize, Default, Clone)]
-struct PineconeServerless {
-    #[serde(default)]
-    cloud: Option<String>,
-    #[serde(default)]
-    region: Option<String>,
-}
-
-#[derive(Deserialize, Default, Clone)]
-struct PineconePod {
-    #[serde(default)]
-    environment: Option<String>,
-    #[serde(default)]
-    pod_type: Option<String>,
-    #[serde(default)]
-    pods: Option<u64>,
-}
-
-#[derive(Deserialize, Default)]
-struct PineconeCollectionList {
-    #[serde(default)]
-    collections: Vec<PineconeCollection>,
-}
-
-#[derive(Deserialize, Default)]
-struct PineconeCollection {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    environment: Option<String>,
-    #[serde(default)]
-    status: Option<String>,
-}
-
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read Pinecone token from {}", path.display()))?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!("Pinecone access-map requires a validated API key from scan results"));
-    };
+    let token = super::read_credential_file(
+        args,
+        "Pinecone token",
+        "Pinecone access-map requires a validated API key from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+    map_access_from_token_at(token, PINECONE_API).await
+}
+
+async fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessMapResult> {
     let client = Client::builder()
         .user_agent(GLOBAL_USER_AGENT.as_str())
+        .redirect(reqwest::redirect::Policy::none())
         .resource_connect_timeout(Duration::from_secs(10))
         .resource_timeout(Duration::from_secs(30))
         .build()
         .context("Failed to build Pinecone HTTP client")?;
+    let api_base = api_base.trim_end_matches('/');
 
-    let indexes = fetch_indexes(&client, token).await?;
-    let collections = fetch_collections(&client, token).await.unwrap_or_else(|err| {
+    let indexes = fetch_indexes(&client, api_base, token).await?;
+    let collections = fetch_collections(&client, api_base, token).await.unwrap_or_else(|err| {
         warn!("Pinecone access-map: collection enumeration failed: {err}");
         Vec::new()
     });
@@ -141,17 +72,14 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     let mut pod_count = 0usize;
 
     for index in &indexes {
-        let name = index.name.clone().unwrap_or_else(|| "unknown".to_string());
-        let metric = index.metric.as_deref().unwrap_or("unknown");
+        let name = json_string(index, "name").unwrap_or_else(|| "unknown".to_string());
+        let metric = json_str(index, "metric").unwrap_or("unknown");
         let dimension =
-            index.dimension.map(|d| d.to_string()).unwrap_or_else(|| "unknown".to_string());
-        let ready = index.status.as_ref().and_then(|s| s.ready).unwrap_or(false);
-        let state = index
-            .status
-            .as_ref()
-            .and_then(|s| s.state.clone())
-            .unwrap_or_else(|| "unknown".to_string());
-        let deletion_protection = index.deletion_protection.as_deref().unwrap_or("disabled");
+            json_u64(index, "dimension").map(|d| d.to_string()).unwrap_or_else(|| "unknown".into());
+        let status = index.get("status");
+        let ready = status.and_then(|s| json_bool(s, "ready")).unwrap_or(false);
+        let state = status.and_then(|s| json_str(s, "state")).unwrap_or("unknown");
+        let deletion_protection = json_str(index, "deletion_protection").unwrap_or("disabled");
 
         let mut perm_labels = vec![
             format!("metric:{metric}"),
@@ -161,24 +89,25 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         ];
 
         let mut location = String::new();
-        if let Some(spec) = &index.spec {
-            if let Some(serverless) = &spec.serverless {
+        if let Some(spec) = index.get("spec") {
+            if let Some(serverless) = spec.get("serverless").filter(|v| v.is_object()) {
                 serverless_count += 1;
-                let cloud = serverless.cloud.as_deref().unwrap_or("unknown");
-                let region = serverless.region.as_deref().unwrap_or("unknown");
+                let cloud = json_str(serverless, "cloud").unwrap_or("unknown");
+                let region = json_str(serverless, "region").unwrap_or("unknown");
                 perm_labels.push(format!("serverless:{cloud}/{region}"));
                 location = format!("serverless {cloud}/{region}");
-            } else if let Some(pod) = &spec.pod {
+            } else if let Some(pod) = spec.get("pod").filter(|v| v.is_object()) {
                 pod_count += 1;
-                let env = pod.environment.as_deref().unwrap_or("unknown");
-                let pod_type = pod.pod_type.as_deref().unwrap_or("unknown");
-                let pods = pod.pods.map(|p| p.to_string()).unwrap_or_else(|| "?".into());
+                let env = json_str(pod, "environment").unwrap_or("unknown");
+                let pod_type = json_str(pod, "pod_type").unwrap_or("unknown");
+                let pods =
+                    json_u64(pod, "pods").map(|p| p.to_string()).unwrap_or_else(|| "?".into());
                 perm_labels.push(format!("pod:{env}/{pod_type}/{pods}"));
                 location = format!("pod {env}/{pod_type}");
             }
         }
 
-        let host_suffix = index.host.as_ref().map(|h| format!(" ({h})")).unwrap_or_default();
+        let host_suffix = json_str(index, "host").map(|h| format!(" ({h})")).unwrap_or_default();
         let location_suffix =
             if location.is_empty() { String::new() } else { format!(" — {location}") };
         let ready_marker = if ready { "ready" } else { "not ready" };
@@ -195,9 +124,9 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     }
 
     for collection in &collections {
-        let name = collection.name.clone().unwrap_or_else(|| "unknown".to_string());
-        let env = collection.environment.as_deref().unwrap_or("unknown");
-        let status = collection.status.as_deref().unwrap_or("unknown");
+        let name = json_string(collection, "name").unwrap_or_else(|| "unknown".to_string());
+        let env = json_str(collection, "environment").unwrap_or("unknown");
+        let status = json_str(collection, "status").unwrap_or("unknown");
         resources.push(ResourceExposure {
             resource_type: "collection".into(),
             name: name.clone(),
@@ -221,12 +150,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         risk_notes.push("Token did not enumerate any indexes or collections".into());
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&indexes, &collections);
 
@@ -271,56 +195,45 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     })
 }
 
-async fn fetch_indexes(client: &Client, token: &str) -> Result<Vec<PineconeIndex>> {
-    let url = format!("{PINECONE_API}/indexes");
-    let resp = client
-        .get(url)
+async fn fetch_indexes(client: &Client, api_base: &str, token: &str) -> Result<Vec<Value>> {
+    let req = client
+        .get(format!("{api_base}/indexes"))
         .header("Api-Key", token)
         .header(header::ACCEPT, "application/json")
-        .header("X-Pinecone-API-Version", "2025-10")
-        .send()
-        .await
-        .context("Pinecone access-map: failed to GET /indexes")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Pinecone access-map: /indexes lookup failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    let list: PineconeIndexList =
-        resp.json().await.context("Pinecone access-map: invalid /indexes JSON")?;
-    Ok(list.indexes)
+        .header("X-Pinecone-API-Version", "2025-10");
+    let body = super::send_for_json(
+        req,
+        "Pinecone access-map: failed to GET /indexes",
+        "Pinecone access-map: /indexes lookup failed with",
+        "Pinecone access-map: invalid /indexes JSON",
+    )
+    .await?;
+    Ok(json_array(&body, "indexes").to_vec())
 }
 
-async fn fetch_collections(client: &Client, token: &str) -> Result<Vec<PineconeCollection>> {
-    let url = format!("{PINECONE_API}/collections");
-    let resp = client
-        .get(url)
+async fn fetch_collections(client: &Client, api_base: &str, token: &str) -> Result<Vec<Value>> {
+    let req = client
+        .get(format!("{api_base}/collections"))
         .header("Api-Key", token)
         .header(header::ACCEPT, "application/json")
-        .header("X-Pinecone-API-Version", "2025-10")
-        .send()
-        .await
-        .context("Pinecone access-map: failed to GET /collections")?;
-
-    if !resp.status().is_success() {
-        warn!("Pinecone access-map: /collections returned HTTP {}", resp.status());
+        .header("X-Pinecone-API-Version", "2025-10");
+    let (status, _, bytes) =
+        super::send_for_bytes(req, "Pinecone access-map: failed to GET /collections").await?;
+    if !status.is_success() {
+        warn!("Pinecone access-map: /collections returned HTTP {status}");
         return Ok(Vec::new());
     }
-
-    let list: PineconeCollectionList =
-        resp.json().await.context("Pinecone access-map: invalid /collections JSON")?;
-    Ok(list.collections)
+    let body = super::parse_json_value(&bytes, "Pinecone access-map: invalid /collections JSON")?;
+    Ok(json_array(&body, "collections").to_vec())
 }
 
-fn derive_severity(indexes: &[PineconeIndex], collections: &[PineconeCollection]) -> Severity {
+fn derive_severity(indexes: &[Value], collections: &[Value]) -> Severity {
     let index_count = indexes.len();
     let collection_count = collections.len();
     let total = index_count + collection_count;
-    let any_unprotected =
-        indexes.iter().any(|i| i.deletion_protection.as_deref().unwrap_or("disabled") != "enabled");
+    let any_unprotected = indexes
+        .iter()
+        .any(|i| json_str(i, "deletion_protection").unwrap_or("disabled") != "enabled");
 
     if index_count > 10 {
         return Severity::High;
@@ -334,12 +247,36 @@ fn derive_severity(indexes: &[PineconeIndex], collections: &[PineconeCollection]
     Severity::Low
 }
 
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{any, header, method, path},
+    };
+
+    #[tokio::test]
+    async fn api_key_header_is_never_forwarded_to_cross_origin_redirect() {
+        let origin = MockServer::start().await;
+        let destination = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/indexes"))
+            .and(header("Api-Key", "pcsk_secret_key"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/steal", destination.uri())),
+            )
+            .expect(1)
+            .mount(&origin)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&destination)
+            .await;
+
+        assert!(map_access_from_token_at("pcsk_secret_key", &origin.uri()).await.is_err());
+        assert!(destination.received_requests().await.unwrap().is_empty());
     }
 }

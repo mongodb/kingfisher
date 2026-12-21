@@ -188,6 +188,8 @@ def train(binary, directory, env):
 
 def smoke(binary, stage, env):
     rules = stage / "rules.yml"
+    if not rules.exists():
+        rules.write_text(RULES, encoding="ascii")
     sample = stage / "smoke.txt"
     sample.write_text("fixture_sk_g4m6x2p8k9j1n7q3s5a0v8r2e6c4t9\n", encoding="ascii")
     result = subprocess.run(

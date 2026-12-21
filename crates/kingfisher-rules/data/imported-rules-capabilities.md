@@ -61,11 +61,14 @@ version: 1
 betterleaks:
   upstream-rule-id:
     verify_candidates: [AWS_SECRET_ACCESS_KEY] # dependency variable names, Betterleaks only
+    component_within_overrides:
+      component-rule-id: 15L # tighten whole-blob component proximity windows, Betterleaks only
     bare: true | false
     confidence: low | medium | high
     authoritative: true | false
     validation: Assumed | JWT | MongoDB | CredentialUri | { type: Ethereum, content: private_key | public_key | mnemonic }
     validation_override: 'Betterleaks validation expression'
+    analyze_override: 'Betterleaks analyze expression'
     references: [https://vendor.example/api-contract]
     filter_override: 'Betterleaks filter expression'
     tls_mode: strict | lax | off
@@ -93,6 +96,9 @@ veles:
   imported detector's `references`. Generated Betterleaks rules also link to their exact rule
   block in the pinned MIT-licensed catalog. Veles retains its pinned detector and validator source
   links. Add a reference for each supplied validation, revocation, or access-map contract.
+- `component_within_overrides` tightens the proximity window (`within`) for specific upstream
+  Betterleaks components (for example, narrowing a whole-blob `0` tenant-host dependency to
+  `15L`). Keys must match an existing component ID on the rule and use valid `within` syntax.
 - `bare` derives a context-free token pattern from the upstream Betterleaks capture. It defaults
   to `false` and is accepted only for supported single-capture layouts; unsupported upstream
   changes fail the build.
@@ -110,6 +116,10 @@ veles:
 - `validation_override` supplies the effective Betterleaks validation expression for an
   imported detector. Keep the binding limited to an existing upstream detector and retire it
   when the pinned upstream version provides the same authentication and result classification.
+- `analyze_override` supplies the effective Betterleaks v2 `analyze` expression for an
+  imported detector, typically consuming private `validation.analysis` data populated by the
+  validation expression (zero extra API calls) or a read-only identity endpoint. Reviewed native
+  `access_map` handlers take precedence when both are configured.
 - `filter_override` adds a filter to the upstream Betterleaks filter expression. A filter returning
   true discards the finding.
 - `tls_mode` declares how strictly the rule's validator should verify TLS certificates. Valid
@@ -136,12 +146,16 @@ silently replacing an earlier capability.
 
 Veles source-precedence filters suppress only matching credential formats. Git credential
 suppression also requires a Veles-covered path and complete HTTPS URL; unrelated host suffixes,
-HTTP URLs, explicit ports, and empty usernames keep their Betterleaks coverage. Heroku tokens
-ending in `-` also remain with Betterleaks because Veles requires a trailing word boundary. When
-Betterleaks adds equivalent or stronger live validation for an overlapping provider, the
-corresponding Veles selection and suppression filter are retired (for example,
-`secrets/grokxaiapikey`, `secrets/openrouter`, `secrets/postmanapikey`, and `secrets/sendgrid`,
-with SendGrid access-map dispatch carried on `betterleaks.sendgrid-api-token`).
+HTTP URLs, explicit ports, and empty usernames keep their Betterleaks coverage. When
+Betterleaks covers a provider format cleanly with equivalent validation (or an overlay adds
+equivalent validation, analysis, and revocation without truncating tokens), the corresponding
+Veles selection and suppression filter are retired and preserved as legacy selector aliases
+in `legacy-rule-aliases.yml` (including `secrets/cloudflareapitoken`, `secrets/digitaloceanapikey`,
+`secrets/grokxaiapikey`, `secrets/herokuplatformkey`, `secrets/npmjsaccesstoken`,
+`secrets/openrouter`, `secrets/postmanapikey`, `secrets/sendgrid`,
+`secrets/slackappconfigaccesstoken`, and `secrets/slackappleveltoken`). Twelve Veles detectors
+remain where Betterleaks lacks format coverage or truncates prefixes (such as
+`secrets/slackappconfigrefreshtoken`, where Betterleaks omits `xoxe-`).
 
 ## Bare token detection (Betterleaks only)
 
@@ -182,12 +196,17 @@ pattern. This is a source-controlled build overlay, not a runtime custom-rule op
 The `private-key` overlay explicitly opts into Kingfisher's offline
 `malformedPrivateKey(secret)` finding-filter helper. It checks matching PEM labels, Base64,
 and decoded container structure rather than a minimum text length. Empty containers, explicit
-`PRIVATE_KEY` placeholders, and cleanly decoded malformed containers are rejected. Known ASN.1
-containers whose intact first Base64 quartet cannot begin a SEQUENCE are also rejected when
-the remaining encoding is malformed, excluding repeated `foo`/`bar` fixtures. Unrecognized
-source syntax and plausibly encoded undecodable armor remain findings. The helper is an
-additive Kingfisher extension, not an upstream Betterleaks function; existing custom YAML/TOML
-rules are unchanged unless they explicitly use it.
+`PRIVATE_KEY` placeholders, cleanly decoded malformed containers, and non-key nested PEM
+markers such as `CERTIFICATE` with bogus bodies are rejected. Known unencrypted ASN.1
+containers with fewer than four Base64 bytes or an intact first quartet that cannot begin a
+SEQUENCE are rejected when the remaining encoding is malformed, excluding short tokens (`xxx`,
+`key`) and repeated `foo`/`bar` fixtures. Non-armor ASN.1 checks also reject mid-identifier
+matches (`EXAMPLE_PRIVATE_KEY`, `MOCK_PRIVATE_KEY`) and abbreviated `MIIE...` header stubs,
+while non-armor OpenSSH/OpenPGP checks require at least one Base64 quartet (excluding
+punctuation/regex stubs such as `....`). Unrecognized source syntax, longer truncated keys,
+and plausibly encoded undecodable armor remain findings. The helper is an additive Kingfisher
+extension, not an upstream Betterleaks function; existing custom YAML/TOML rules are unchanged
+unless they explicitly use it.
 
 For the built-in `private-key` rule with this filter, the importer derives an explicit END
 marker from the pinned upstream BEGIN pattern and removes its minimum body length. Short
@@ -218,12 +237,43 @@ Rust/Python SDK scans. No network, decryption, signing, key derivation or expens
 key-consistency tests are performed. Retained candidates still use `Assumed`, not proof of active
 access; compact Ed25519 PKCS#8 keys remain detectable.
 
-The `mongodb-connection-string` filter excludes passwords consisting entirely of a variable
-reference: `$(NAME)`, `${NAME}`, `$NAME`, or `{{ NAME }}` (including dotted template names).
-This additional filter does not exclude literal passwords merely because usernames or hosts
-are templated, or passwords that mix literal text with variable-like syntax. Existing upstream
-filters remain in effect. Filtering occurs before live validation and
-also applies to detection-only scans.
+Additional narrow `filter_override` exclusions reduce placeholder and non-credential noise
+without hiding real secrets. Review and renew these overrides whenever new rules are added or
+the pinned Betterleaks import is updated:
+
+- `jwt` opts into Kingfisher's offline `malformedJwt(secret)` finding-filter helper, rejecting
+  structurally invalid Base64URL/JSON tokens, unsigned (`alg: "none"`) tokens, short or
+  placeholder signatures, and canonical `jwt.io` sample payloads while preserving real signed
+  JWTs.
+- `mongodb-connection-string` excludes wholly unresolved variable/template passwords
+  (`$(NAME)`, `${NAME}`, `$NAME`, `{{ NAME }}`, `{name}`, `&lt;...&gt;`), masked placeholders
+  (`****`, `XXXX`, `...`, `REDACTED`), `SCREAMING_SNAKE`/`SCREAMING-KEBAB` secret constants,
+  unencoded JSON/code delimiters (`"`, `'`, `{`, `}`, `/`, `?`) in the password slot,
+  and common dummy/leetspeak password literals. Literal passwords paired with templated
+  usernames/hosts or mixed literal text remain findings.
+- `generic-credential-uri` combines Veles Git-credential precedence with narrow exclusions for
+  placeholder/dummy/leetspeak passwords, `SCREAMING_SNAKE`/`SCREAMING-KEBAB` secret variable
+  names, escaped/composite angle-bracket placeholders, regex wildcards (`.*`), and trailing
+  template-closing syntax.
+- `aws-access-token` excludes obvious English-word placeholder access key IDs (such as
+  `AKIASOMEAWSACCESSKEY` or `AKIAFAKE...`).
+- `gitlab-pat`, `gitlab-rrt`, `gitlab-runner-authentication-token`, and
+  `gitlab-incoming-mail-address-token` exclude documented fixture placeholders (`JUST20LETTERS`,
+  `nonexistenttoken`, `00112233445566778899`, `abc123_x-yzABCDEF`, `token12345678`).
+- `ibm-cloud-user-api-key` rejects accidental `bx` keyword matches embedded inside longer
+  alphanumeric identifiers.
+- `vercel-api-token` excludes non-secret Vercel resource/user identifier assignments (such as
+  `vercelUserId` or `vercel_team_id`).
+- `curl-auth-user` and `curl-auth-header` exclude case-insensitive placeholder credentials,
+  single-sided `<...>` and `{...}` templates, backslash-escaped shell variables, string
+  concatenation, and mock/dummy header tokens.
+- `apollo-api-key.1` excludes lowercase multi-segment `snake_case` identifiers (such as C symbol
+  names).
+- `slack-webhook-url` excludes placeholder webhooks with repeated single-character segments
+  (such as `T00000000/B00000000/XXXX...`).
+- `datadog-api-key` and `datadog-application-key` require hexadecimal characters (`[0-9a-fA-F]`).
+
+All `filter_override` checks run before live validation and apply to detection-only scans.
 
 ## Candidate verification (Betterleaks only)
 

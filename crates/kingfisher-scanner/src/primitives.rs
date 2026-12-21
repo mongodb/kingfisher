@@ -431,6 +431,59 @@ pub struct CandidateMatchCache {
 
 const MAX_UTF8_CHAR_LEN: usize = 4;
 
+#[inline]
+fn find_newline(haystack: &[u8]) -> Option<usize> {
+    #[cfg(feature = "context")]
+    {
+        memchr::memchr(b'\n', haystack)
+    }
+    #[cfg(not(feature = "context"))]
+    {
+        haystack.iter().position(|&b| b == b'\n')
+    }
+}
+
+#[inline]
+fn rfind_newline(haystack: &[u8]) -> Option<usize> {
+    #[cfg(feature = "context")]
+    {
+        memchr::memrchr(b'\n', haystack)
+    }
+    #[cfg(not(feature = "context"))]
+    {
+        haystack.iter().rposition(|&b| b == b'\n')
+    }
+}
+
+/// Compute a tight initial left bound for bounded confirmation when the rule cannot cross a
+/// newline (`confirmation_line_restart_safe`) and its Betterleaks filter does not inspect
+/// `finding.fragment_raw` or fragment-relative offsets.
+///
+/// The returned offset points *at* the preceding `\n` byte (not `\n + 1`) so `haystack[0] == b'\n'`
+/// preserves `(?m)^`, `\b`, `\B`, and `\A` semantics while keeping column-0 matches at
+/// `full_capture.start() >= 1` (never rejected by the `start > 0 && full_capture.start() == 0`
+/// boundary check).
+#[inline]
+pub(crate) fn confirmation_line_floor(
+    rules_db: &kingfisher_rules::RulesDatabase,
+    rule_id: usize,
+    bytes: &[u8],
+    default_start: usize,
+    scan_end: usize,
+) -> usize {
+    if !rules_db.confirmation_line_restart_safe(rule_id)
+        || rules_db.betterleaks_filter_uses_fragment_raw(rule_id)
+        || scan_end <= default_start + 1
+    {
+        return default_start;
+    }
+    let search_end = scan_end - 1;
+    match rfind_newline(&bytes[default_start..search_end]) {
+        Some(rel) => default_start + rel,
+        None => default_start,
+    }
+}
+
 /// Return whether a failed exact candidate confirmation needs a wider search window.
 ///
 /// A finite match bound alone cannot certify failure: moving the window's left edge can
@@ -452,6 +505,12 @@ pub(crate) fn confirmation_needs_wider_window(
     endpoint_match: &mut Option<bool>,
 ) -> bool {
     if confirmed || window_start == 0 {
+        return false;
+    }
+    if rules_db.confirmation_line_restart_safe(rule_id)
+        && haystack.len() > 1
+        && find_newline(&haystack[..haystack.len() - 1]).is_some()
+    {
         return false;
     }
     let Some(maximum) = rules_db.confirmation_match_maximum_len(rule_id) else {
@@ -1820,6 +1879,55 @@ mod tests {
         let captures = regex.captures(b"ab").unwrap();
 
         assert_eq!(find_secret_capture_with_group(&regex, &captures, Some(2)).as_bytes(), b"b");
+    }
+
+    #[test]
+    fn confirmation_line_floor_preserves_preceding_newline_and_respects_fragment_raw() {
+        let plain =
+            kingfisher_rules::RuleSyntax::new("acme.line", "Line", r"(?m)^secret_([a-z0-9]{8})");
+        let mut with_frag =
+            kingfisher_rules::RuleSyntax::new("acme.frag", "Frag", r"secret_([a-z0-9]{8})");
+        with_frag.betterleaks_filter = Some(kingfisher_rules::BetterleaksExpr::Binary {
+            operator: "==".into(),
+            left: Box::new(kingfisher_rules::BetterleaksExpr::Member {
+                node: Box::new(kingfisher_rules::BetterleaksExpr::Identifier {
+                    value: "finding".into(),
+                }),
+                property: Box::new(kingfisher_rules::BetterleaksExpr::String {
+                    value: "fragment_raw".into(),
+                }),
+                optional: false,
+                method: false,
+            }),
+            right: Box::new(kingfisher_rules::BetterleaksExpr::String { value: "skip".into() }),
+        });
+        let db = kingfisher_rules::RulesDatabase::from_rules(vec![
+            kingfisher_rules::Rule::new(plain),
+            kingfisher_rules::Rule::new(with_frag),
+        ])
+        .unwrap();
+        let plain_idx = db.rules().iter().position(|r| r.id() == "acme.line").unwrap();
+        let frag_idx = db.rules().iter().position(|r| r.id() == "acme.frag").unwrap();
+
+        let input = b"line one\nsecret_abcd1234\n";
+        let end = b"line one\nsecret_abcd1234".len();
+        // Returns the offset of `\n` (index 8) so column-0 matches start at index 1 in haystack.
+        assert_eq!(confirmation_line_floor(&db, plain_idx, input, 0, end), 8);
+        // Trailing newline right at scan_end - 1 still anchors on the previous newline.
+        assert_eq!(confirmation_line_floor(&db, plain_idx, input, 0, input.len()), 8);
+        // Rules inspecting fragment_raw keep default_start unchanged.
+        assert_eq!(confirmation_line_floor(&db, frag_idx, input, 0, end), 0);
+
+        // Newline inside haystack prevents unnecessary widening for line-restart-safe rules.
+        let mut endpoint_match = None;
+        assert!(!confirmation_needs_wider_window(
+            &db,
+            plain_idx,
+            false,
+            8,
+            &input[8..end],
+            &mut endpoint_match,
+        ));
     }
 }
 

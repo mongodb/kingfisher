@@ -519,7 +519,7 @@ mod tests {
             "betterleaks.firecrawl-api-key",
             "betterleaks.postman-api-token",
             "betterleaks.sendgrid-api-token",
-            "veles.secrets/slackappleveltoken",
+            "veles.secrets/slackappconfigrefreshtoken",
             "betterleaks.slack-bot-token",
         ] {
             id_to_rule.insert(id.to_string(), test_rule(id));
@@ -552,7 +552,10 @@ mod tests {
             loaded.resolve_enabled_rules().unwrap().into_iter().map(Rule::id).collect();
         ids.sort();
 
-        assert_eq!(ids, vec!["betterleaks.slack-bot-token", "veles.secrets/slackappleveltoken"]);
+        assert_eq!(
+            ids,
+            vec!["betterleaks.slack-bot-token", "veles.secrets/slackappconfigrefreshtoken"]
+        );
     }
 
     #[test]

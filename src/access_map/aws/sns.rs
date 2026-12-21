@@ -1,9 +1,11 @@
 //! SNS ListTopics protocol fields consumed by access-map inventory.
 
 use aws_smithy_runtime_api::{box_error::BoxError, client::orchestrator::HttpRequest};
-use aws_smithy_xml::decode::{Document, ScopedDecoder, XmlDecodeError, try_data};
 
-use super::inventory::{EndpointRules, Operation, query_request, wrapped_xml_error};
+use super::inventory::{
+    EndpointRules, Operation, query_request, wrapped_xml_error,
+    xml_dom::{Document, ScopedDecoder, XmlDecodeError, try_data},
+};
 
 const ACTION: &str = "ListTopics";
 

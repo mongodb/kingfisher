@@ -8,12 +8,12 @@
 
 use std::path::PathBuf;
 
+use crate::cli::CommandLineArgs;
+use crate::cli::commands::output::ReportOutputFormat;
+use crate::cli::commands::scan::{ConfidenceLevel, ScanOperation};
+use crate::cli::config::{KingfisherConfig, parse_str};
+use crate::cli::global::Command;
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
-use kingfisher::cli::CommandLineArgs;
-use kingfisher::cli::commands::output::ReportOutputFormat;
-use kingfisher::cli::commands::scan::{ConfidenceLevel, ScanOperation};
-use kingfisher::cli::config::{KingfisherConfig, parse_str};
-use kingfisher::cli::global::Command;
 
 fn parse(argv: &[&str]) -> (CommandLineArgs, ArgMatches) {
     let matches = CommandLineArgs::command().try_get_matches_from(argv).expect("argv should parse");
@@ -21,7 +21,7 @@ fn parse(argv: &[&str]) -> (CommandLineArgs, ArgMatches) {
     (args, matches)
 }
 
-fn into_scan(args: CommandLineArgs) -> kingfisher::cli::commands::scan::ScanArgs {
+fn into_scan(args: CommandLineArgs) -> crate::cli::commands::scan::ScanArgs {
     let cmd = match args.command {
         Command::Scan(c) => c,
         _ => panic!("expected scan subcommand"),
@@ -261,8 +261,7 @@ fn audit_log_tilde_path_is_expanded_for_collision_checks() {
     // HOME/USERPROFILE the platform resolves first. The scan input stays
     // outside the working directory so only the tilde expansion can
     // produce the collision.
-    let expanded =
-        kingfisher::util::expand_tilde(std::path::Path::new("~/kf-audit-collision.jsonl"));
+    let expanded = crate::util::expand_tilde(std::path::Path::new("~/kf-audit-collision.jsonl"));
     let input = tempfile::tempdir().unwrap();
     let (args, _) = parse(&[
         "kingfisher",
@@ -426,7 +425,7 @@ fn cli_rule_and_exclude_rule_flags_are_repeated_and_preserved() {
     super::apply_config(
         &mut scan_args,
         &mut global_args,
-        &kingfisher::cli::config::KingfisherConfig::default(),
+        &crate::cli::config::KingfisherConfig::default(),
         matches.subcommand_matches("scan"),
     );
 
@@ -520,8 +519,8 @@ alerts:
     super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
     assert_eq!(scan_args.alert_min_confidence, ConfidenceLevel::High);
     assert!(scan_args.alert_include_secret);
-    assert_eq!(scan_args.alert_detail, kingfisher::alerts::AlertDetail::Summary);
-    assert_eq!(scan_args.alert_finding_filter, kingfisher::alerts::AlertFindingFilter::OnlyActive);
+    assert_eq!(scan_args.alert_detail, crate::alerts::AlertDetail::Summary);
+    assert_eq!(scan_args.alert_finding_filter, crate::alerts::AlertFindingFilter::OnlyActive);
     assert!(scan_args.alert_prevent_empty);
 }
 
@@ -547,10 +546,7 @@ alerts:
     let mut scan_args = into_scan(args);
     super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
     assert_eq!(scan_args.alert_min_confidence, ConfidenceLevel::Low);
-    assert_eq!(
-        scan_args.alert_finding_filter,
-        kingfisher::alerts::AlertFindingFilter::ExcludeInactive
-    );
+    assert_eq!(scan_args.alert_finding_filter, crate::alerts::AlertFindingFilter::ExcludeInactive);
 }
 
 #[test]
@@ -559,7 +555,7 @@ fn config_init_round_trips_supplied_flags_only() {
     // check that the resulting KingfisherConfig has *only* what we passed
     // (CLI defaults must not be reified into the config — that would
     // freeze an arbitrary moment in time as a "user choice").
-    use kingfisher::cli::config::{ConfigConfidence, ConfigReportFormat, parse_str};
+    use crate::cli::config::{ConfigConfidence, ConfigReportFormat, parse_str};
 
     let argv = &[
         "kingfisher",
@@ -599,9 +595,7 @@ fn config_init_round_trips_supplied_flags_only() {
     // Recover the ScanArgs from the parsed `Config(Init(...))` branch.
     let scan_args = match parsed.command {
         Command::Config(c) => match c.command {
-            kingfisher::cli::commands::config_command::ConfigSubcommand::Init(args) => {
-                args.scan_args
-            }
+            crate::cli::commands::config_command::ConfigSubcommand::Init(args) => args.scan_args,
         },
         _ => panic!("expected config init"),
     };
@@ -628,7 +622,7 @@ fn config_init_round_trips_supplied_flags_only() {
     assert_eq!(cfg.alerts.webhooks.len(), 1);
     assert_eq!(cfg.alerts.webhooks[0].url, "https://hooks.slack.com/services/T0/B0/AAA");
 
-    assert!(matches!(cfg.global.tls_mode, Some(kingfisher::cli::config::ConfigTlsMode::Lax)));
+    assert!(matches!(cfg.global.tls_mode, Some(crate::cli::config::ConfigTlsMode::Lax)));
     assert_eq!(cfg.global.enable_rule_internal_ips, Some(true));
     assert_eq!(cfg.global.enable_internal_ips_for, ["custom.vault-*", "acme.internal"]);
 }
@@ -676,7 +670,7 @@ fn path_selection_policy_round_trips_and_merges_with_cli_selection() {
 /// `https://gitlab.example.com/` on every `config init` run.
 #[test]
 fn config_init_preserves_raw_api_url_strings() {
-    use kingfisher::cli::config::parse_str;
+    use crate::cli::config::parse_str;
 
     let argv = &[
         "kingfisher",
@@ -695,9 +689,7 @@ fn config_init_preserves_raw_api_url_strings() {
         matches.subcommand_matches("config").unwrap().subcommand_matches("init").unwrap();
     let scan_args = match parsed.command {
         Command::Config(c) => match c.command {
-            kingfisher::cli::commands::config_command::ConfigSubcommand::Init(args) => {
-                args.scan_args
-            }
+            crate::cli::commands::config_command::ConfigSubcommand::Init(args) => args.scan_args,
         },
         _ => panic!("expected config init"),
     };
@@ -731,9 +723,7 @@ fn config_init_preserves_raw_api_url_strings() {
         matches.subcommand_matches("config").unwrap().subcommand_matches("init").unwrap();
     let scan_args = match parsed.command {
         Command::Config(c) => match c.command {
-            kingfisher::cli::commands::config_command::ConfigSubcommand::Init(args) => {
-                args.scan_args
-            }
+            crate::cli::commands::config_command::ConfigSubcommand::Init(args) => args.scan_args,
         },
         _ => panic!("expected config init"),
     };
@@ -761,9 +751,7 @@ fn config_init_with_no_flags_emits_placeholder_comment() {
 
     let scan_args = match parsed.command {
         Command::Config(c) => match c.command {
-            kingfisher::cli::commands::config_command::ConfigSubcommand::Init(args) => {
-                args.scan_args
-            }
+            crate::cli::commands::config_command::ConfigSubcommand::Init(args) => args.scan_args,
         },
         _ => panic!("expected config init"),
     };
@@ -790,7 +778,7 @@ global:
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
     super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
-    assert_eq!(global_args.tls_mode, kingfisher::cli::global::TlsMode::Lax);
+    assert_eq!(global_args.tls_mode, crate::cli::global::TlsMode::Lax);
     assert!(global_args.allow_internal_ips);
     assert!(global_args.enable_rule_internal_ips);
     assert_eq!(global_args.enable_internal_ips_for, ["acme.internal", "custom.vault-*"]);

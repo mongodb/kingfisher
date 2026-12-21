@@ -7,14 +7,14 @@
 rules:
 - name: Bitbucket Git Credentials
   id: veles.secrets/bitbucketcredentials
-  pattern: (?P<TOKEN>\bhttps://(?P<GIT_USERNAME>[^:\s]+):(?P<GIT_PASSWORD>[^\s@]+)@bitbucket\.org/[^\s]+\.git\b)
+  pattern: (?P<TOKEN>\bhttps://(?P<GIT_USERNAME>[^:\s]+):(?P<GIT_PASSWORD>[^\s@]+)@bitbucket\.org/(?P<GIT_PATH>[^\s?#]+\.git)\b)
   path: (?i)(?:\.git[/\\]config|(?:^|[/\\])\.git-credentials|_history)$
   validation:
     type: Http
     content:
       request:
         method: GET
-        url: 'https://bitbucket.org/{{ TOKEN | split: ''@bitbucket.org/'' | last }}/info/refs?service=git-upload-pack'
+        url: https://bitbucket.org/{{ GIT_PATH }}/info/refs?service=git-upload-pack
         headers:
           Authorization: 'Basic {{ GIT_USERNAME | append: '':'' | append: GIT_PASSWORD | b64enc }}'
         response_matcher:
@@ -66,72 +66,16 @@ rules:
   references:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/circleci/detector.go
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/circleci/validator.go
-- name: Cloudflare API Token
-  id: veles.secrets/cloudflareapitoken
-  pattern: (?s)(?i)["']?\b(?:CLOUDFLARE_API_TOKEN|CLOUDFLARE_API_KEY|CF_API_TOKEN|CF_API_KEY|CLOUDFLARE_TOKEN|CF_TOKEN|CLOUDFLARE_AUTH_KEY|CF_ACCOUNT_ID)\b["']?\s*[=:].{0,20}?(\b[A-Za-z0-9_-]{40}\b)
-  validation:
-    type: Http
-    content:
-      request:
-        method: GET
-        url: https://api.cloudflare.com/client/v4/zones
-        headers:
-          Authorization: Bearer {{ TOKEN }}
-        response_matcher:
-        - type: StatusMatch
-          status:
-          - 200
-  revocation:
-    type: HttpMultiStep
-    content:
-      steps:
-      - name: lookup_token_id
-        request:
-          method: GET
-          url: https://api.cloudflare.com/client/v4/user/tokens/verify
-          headers:
-            Authorization: Bearer {{ TOKEN }}
-            Accept: application/json
-          response_matcher:
-          - type: StatusMatch
-            status:
-            - 200
-          - type: JsonValid
-        extract:
-          TOKEN_ID:
-            type: JsonPath
-            path: $.result.id
-      - name: revoke_token
-        request:
-          method: DELETE
-          url: https://api.cloudflare.com/client/v4/user/tokens/{{ TOKEN_ID }}
-          headers:
-            Authorization: Bearer {{ TOKEN }}
-            Accept: application/json
-          response_matcher:
-          - report_response: true
-          - type: StatusMatch
-            status:
-            - 200
-          - type: WordMatch
-            words:
-            - '"success":true'
-            match_all_words: true
-  betterleaks_secret_group: 0
-  references:
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/cloudflareapitoken/detector.go
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/cloudflareapitoken/validator.go
-  - https://developers.cloudflare.com/api/resources/user/subresources/tokens/
 - name: AWS CodeCatalyst Git Credentials
   id: veles.secrets/codecatalystcredentials
-  pattern: (?P<TOKEN>\bhttps://(?P<GIT_USERNAME>[^:\s]+):(?P<GIT_PASSWORD>[^\s@]+)@git\.[^/]*codecatalyst\.aws/[^\s]*)
+  pattern: (?P<TOKEN>\bhttps://(?P<GIT_USERNAME>[^:\s]+):(?P<GIT_PASSWORD>[^\s@]+)@git\.(?P<GIT_HOST_PREFIX>(?:[a-zA-Z0-9-]+\.)*)codecatalyst\.aws/(?P<GIT_PATH>[^\s?#]*))
   path: (?i)(?:\.git[/\\]config|(?:^|[/\\])\.git-credentials|_history)$
   validation:
     type: Http
     content:
       request:
         method: GET
-        url: 'https://git.{{ TOKEN | split: ''@git.'' | last }}/info/refs?service=git-upload-pack'
+        url: https://git.{{ GIT_HOST_PREFIX }}codecatalyst.aws/{{ GIT_PATH }}/info/refs?service=git-upload-pack
         headers:
           Authorization: 'Basic {{ GIT_USERNAME | append: '':'' | append: GIT_PASSWORD | b64enc }}'
         response_matcher:
@@ -144,14 +88,14 @@ rules:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/gitbasicauth/codecatalyst/validator.go
 - name: AWS CodeCommit Git Credentials
   id: veles.secrets/codecommitcredentials
-  pattern: (?P<TOKEN>https://(?P<GIT_USERNAME>[^:\s]+):(?P<GIT_PASSWORD>[^\s@]+)@git-codecommit\.[a-zA-Z\-0-9]+\.amazonaws\.com/[^\s]+)
+  pattern: (?P<TOKEN>https://(?P<GIT_USERNAME>[^:\s]+):(?P<GIT_PASSWORD>[^\s@]+)@git-codecommit\.(?P<GIT_REGION>[a-zA-Z\-0-9]+)\.amazonaws\.com/(?P<GIT_PATH>[^\s?#]+))
   path: (?i)(?:\.git[/\\]config|(?:^|[/\\])\.git-credentials|_history)$
   validation:
     type: Http
     content:
       request:
         method: GET
-        url: 'https://git-codecommit.{{ TOKEN | split: ''@git-codecommit.'' | last }}/info/refs?service=git-upload-pack'
+        url: https://git-codecommit.{{ GIT_REGION }}.amazonaws.com/{{ GIT_PATH }}/info/refs?service=git-upload-pack
         headers:
           Authorization: 'Basic {{ GIT_USERNAME | append: '':'' | append: GIT_PASSWORD | b64enc }}'
         response_matcher:
@@ -182,42 +126,6 @@ rules:
   references:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/denopat/detector.go
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/denopat/validator.go
-- name: DigitalOcean API Token
-  id: veles.secrets/digitaloceanapikey
-  pattern: (dop_v1_[abcdef0-9]{64})
-  validation:
-    type: Http
-    content:
-      request:
-        method: GET
-        url: https://api.digitalocean.com/v2/account
-        headers:
-          Authorization: Bearer {{ TOKEN }}
-        response_matcher:
-        - type: StatusMatch
-          status:
-          - 200
-          - 403
-  revocation:
-    type: Http
-    content:
-      request:
-        method: POST
-        url: https://cloud.digitalocean.com/v1/oauth/revoke
-        headers:
-          Authorization: Bearer {{ TOKEN }}
-          Content-Type: application/x-www-form-urlencoded
-        body: token={{ TOKEN | url_encode }}
-        response_matcher:
-        - report_response: true
-        - type: StatusMatch
-          status:
-          - 200
-  betterleaks_secret_group: 0
-  references:
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/digitaloceanapikey/detector.go
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/digitaloceanapikey/validator.go
-  - https://docs.digitalocean.com/reference/api/oauth/#post-revoke-revoke-token-flow
 - name: HashiCorp Cloud Platform Client Secret
   id: veles.secrets/hcpclientcredentials
   pattern: '["'']?\b(?:HCP_CLIENT_SECRET|hcp_client_secret)\b["'']?\s*[:=]\s*["'']?([A-Za-z0-9._~\-]{64})["'']?'
@@ -248,115 +156,6 @@ rules:
   betterleaks_secret_group: 0
   references:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/hcp/detector.go
-- name: Heroku Platform Key
-  id: veles.secrets/herokuplatformkey
-  pattern: (\b(HRKU-[0-9a-zA-Z_-]{60})\b)
-  validation:
-    type: Http
-    content:
-      request:
-        method: GET
-        url: https://api.heroku.com/account
-        headers:
-          Accept: application/vnd.heroku+json; version=3
-          Authorization: Bearer {{ TOKEN }}
-        response_matcher:
-        - type: StatusMatch
-          status:
-          - 200
-  revocation:
-    type: HttpMultiStep
-    content:
-      steps:
-      - name: lookup_oauth_token_id
-        request:
-          method: GET
-          url: https://api.heroku.com/oauth/authorizations
-          headers:
-            Accept: application/vnd.heroku+json; version=3
-            Authorization: Bearer {{ TOKEN }}
-            Range: id ..; max=1000;
-          response_matcher:
-          - type: StatusMatch
-            status:
-            - 200
-            - 206
-          - type: JsonValid
-        extract:
-          OAUTH_TOKEN_ID:
-            type: Regex
-            pattern: (?s)"access_token"\s*:\s*\{[^{}]*"id"\s*:\s*"([^"]+)"[^{}]*"token"\s*:\s*"{{ TOKEN }}"
-      - name: revoke_oauth_token
-        request:
-          method: DELETE
-          url: https://api.heroku.com/oauth/tokens/{{ OAUTH_TOKEN_ID }}
-          headers:
-            Accept: application/vnd.heroku+json; version=3
-            Authorization: Bearer {{ TOKEN }}
-          response_matcher:
-          - report_response: true
-          - type: StatusMatch
-            status:
-            - 200
-  betterleaks_secret_group: 0
-  references:
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/herokuplatformkey/detector.go
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/herokuplatformkey/validator.go
-  - https://devcenter.heroku.com/articles/oauth#revoking-authorization
-  - https://devcenter.heroku.com/articles/platform-api-for-partners#revoking-tokens
-- name: npm Access Token
-  id: veles.secrets/npmjsaccesstoken
-  pattern: (npm_[a-zA-Z0-9]{36})
-  validation:
-    type: Http
-    content:
-      request:
-        method: GET
-        url: https://registry.npmjs.org/-/whoami
-        headers:
-          Authorization: Bearer {{ TOKEN }}
-        response_matcher:
-        - type: StatusMatch
-          status:
-          - 200
-  revocation:
-    type: HttpMultiStep
-    content:
-      steps:
-      - name: lookup_token_id
-        request:
-          method: GET
-          url: https://registry.npmjs.org/-/npm/v1/tokens
-          headers:
-            Authorization: Bearer {{ TOKEN }}
-            Accept: application/json
-          response_matcher:
-          - type: StatusMatch
-            status:
-            - 200
-          - type: JsonValid
-        extract:
-          TOKEN_KEY:
-            type: Regex
-            pattern: '"key":"([^"]+)","token":"{{ TOKEN | prefix: 8 }}\.\.\.{{ TOKEN | suffix: 4 }}"'
-      - name: revoke_token
-        request:
-          method: DELETE
-          url: https://registry.npmjs.org/-/npm/v1/tokens/token/{{ TOKEN_KEY }}
-          headers:
-            Authorization: Bearer {{ TOKEN }}
-          response_matcher:
-          - report_response: true
-          - type: StatusMatch
-            status:
-            - 200
-            - 204
-  betterleaks_secret_group: 0
-  references:
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/npmjsaccesstoken/detector.go
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/npmjsaccesstoken/validator.go
-  - https://github.com/npm/api-documentation/blob/4a2650c202c2feddd8eac537bdd5c031ee67b158/api/base.yaml
-  - https://docs.npmjs.com/cli/v11/commands/npm-token/
 - name: Packagist Organization Read Token
   id: veles.secrets/packagistorgreadtoken
   pattern: (packagist_ort_[0-9a-f]{68})
@@ -365,7 +164,7 @@ rules:
     content:
       request:
         method: GET
-        url: '{{ REPO_URL }}/packages.json'
+        url: 'https://repo.packagist.com/{{ REPO_URL | remove_first: ''https://repo.packagist.com/'' }}/packages.json'
         headers:
           Accept: application/json
           Authorization: 'Basic {{ ''token:'' | append: TOKEN | b64enc }}'
@@ -383,7 +182,7 @@ rules:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/packagist/validator.go
 - name: Packagist Organization Read Token Repository URL
   id: veles.secrets/packagistorgreadtoken-repository
-  pattern: (https?://repo\.packagist\.com[/\w\-\.]*)
+  pattern: (https://repo\.packagist\.com(?:/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)+)/?
   visible: false
   betterleaks_secret_group: 0
   references:
@@ -396,7 +195,7 @@ rules:
     content:
       request:
         method: GET
-        url: '{{ REPO_URL }}/packages.json'
+        url: 'https://repo.packagist.com/{{ REPO_URL | remove_first: ''https://repo.packagist.com/'' }}/packages.json'
         headers:
           Accept: application/json
           Authorization: 'Basic {{ ''token:'' | append: TOKEN | b64enc }}'
@@ -414,7 +213,7 @@ rules:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/packagist/validator.go
 - name: Packagist Organization Update Token Repository URL
   id: veles.secrets/packagistorgupdatetoken-repository
-  pattern: (https?://repo\.packagist\.com[/\w\-\.]*)
+  pattern: (https://repo\.packagist\.com(?:/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)+)/?
   visible: false
   betterleaks_secret_group: 0
   references:
@@ -483,27 +282,6 @@ rules:
   references:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/postmanapikey/detector.go
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/postmanapikey/validator.go
-- name: Slack App Configuration Access Token
-  id: veles.secrets/slackappconfigaccesstoken
-  pattern: (xoxe\.xoxp-\d{1,10}-[a-zA-Z0-9]{166})
-  validation:
-    type: Http
-    content:
-      request:
-        method: POST
-        url: https://slack.com/api/auth.test
-        headers:
-          Authorization: Bearer {{ TOKEN }}
-          Content-Type: application/x-www-form-urlencoded
-        response_matcher:
-        - type: WordMatch
-          words:
-          - '"ok":true'
-        - type: JsonValid
-  betterleaks_secret_group: 0
-  references:
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/detector.go
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/validator.go
 - name: Slack App Configuration Refresh Token
   id: veles.secrets/slackappconfigrefreshtoken
   pattern: (xoxe-\d{1,10}-[a-zA-Z0-9]{147})
@@ -525,42 +303,3 @@ rules:
   references:
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/detector.go
   - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/validator.go
-- name: Slack App-Level Token
-  id: veles.secrets/slackappleveltoken
-  pattern: (xapp-\d{1,10}-[A-Za-z0-9]{11}-[0-9]{13}-[a-fA-F0-9]{64})
-  validation:
-    type: Http
-    content:
-      request:
-        method: POST
-        url: https://slack.com/api/auth.test
-        headers:
-          Authorization: Bearer {{ TOKEN }}
-          Content-Type: application/x-www-form-urlencoded
-        response_matcher:
-        - type: WordMatch
-          words:
-          - '"ok":true'
-        - type: JsonValid
-  revocation:
-    type: Http
-    content:
-      request:
-        method: POST
-        url: https://slack.com/api/auth.revoke
-        headers:
-          Authorization: Bearer {{ TOKEN }}
-          Content-Type: application/x-www-form-urlencoded
-        body: token={{ TOKEN | url_encode }}
-        response_matcher:
-        - report_response: true
-        - type: WordMatch
-          words:
-          - '"ok":true'
-          - '"revoked":true'
-          match_all_words: true
-  betterleaks_secret_group: 0
-  references:
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/detector.go
-  - https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/validator.go
-  - https://docs.slack.dev/reference/methods/auth.revoke/

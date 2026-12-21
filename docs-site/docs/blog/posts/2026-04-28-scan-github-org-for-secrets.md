@@ -127,8 +127,9 @@ workflow](../../usage/defender-workflow.md) before revoking or rotating a creden
 ## Wiring it into a recurring job
 
 The following GitHub Actions job checks current snapshots each night.
-Store the read token as `KF_GITHUB_TOKEN` and set the `KINGFISHER_VERSION`
-repository variable to a published Docker tag without the leading `v`.
+Store the read token as `KF_GITHUB_TOKEN` and set the `KINGFISHER_IMAGE`
+repository variable to a digest-pinned Kingfisher image reference (for example
+`ghcr.io/mongodb/kingfisher:2.23.0@sha256:2e8dd1e9e27f533401824f73626ffb142f405c38cd3977e068dfd48272c4f61d`).
 Use a restricted repository because the report includes internal paths and
 repository names.
 
@@ -156,18 +157,22 @@ jobs:
       - name: Scan the GitHub organization
         env:
           KF_GITHUB_TOKEN: ${{ secrets.KF_GITHUB_TOKEN }}
-          KINGFISHER_VERSION: ${{ vars.KINGFISHER_VERSION }}
+          KINGFISHER_IMAGE: ${{ vars.KINGFISHER_IMAGE }}
         run: |
+          if [[ ! "$KINGFISHER_IMAGE" =~ ^ghcr\.io/mongodb/kingfisher:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "Error: vars.KINGFISHER_IMAGE must be a digest-pinned ghcr.io/mongodb/kingfisher:<version>@sha256:<64-hex> reference." >&2
+            exit 1
+          fi
           docker run --rm \
             -e KF_GITHUB_TOKEN \
             -v "$PWD/reports:/reports" \
-            "ghcr.io/mongodb/kingfisher:${KINGFISHER_VERSION}" \
+            "$KINGFISHER_IMAGE" \
             scan --git-history none github --organization my-org --repo-type all \
               --redact --format json --output /reports/findings.json
 
       - name: Upload scan report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kingfisher-findings-${{ github.run_id }}
           path: reports/findings.json
@@ -186,7 +191,7 @@ the following command. Git-specific options go **before** `github`.
 
 ```bash
 docker run --rm -e KF_GITHUB_TOKEN -v "$PWD/reports:/reports" \
-  "ghcr.io/mongodb/kingfisher:${KINGFISHER_VERSION}" \
+  "$KINGFISHER_IMAGE" \
   scan --git-history full --repo-artifacts github --organization my-org --repo-type all \
     --redact --format json --output /reports/findings.json
 ```

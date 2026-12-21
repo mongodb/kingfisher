@@ -45,12 +45,13 @@ def main():
         print(f"{result.finding.rule_id}: validation={result.outcome}, revocation_ready={result.revocation_ready}")
     if not args.confirm:
         return
-    # Refuse overlapping detector candidates; the batch method deliberately
-    # does not infer which detector/provider target the application intended.
+    # Refuse overlapping detector candidates (including identical zero-length spans);
+    # the batch method deliberately does not infer which detector/provider target the
+    # application intended.
     locations = sorted((result.finding.blob_id, result.finding.is_base64_encoded,
                         result.finding.location["start_offset"], result.finding.location["end_offset"])
                        for result in results)
-    if any(left[:2] == right[:2] and left[3] > right[2]
+    if any(left[:2] == right[:2] and (left[3] > right[2] or left[2:] == right[2:])
            for left, right in zip(locations, locations[1:])):
         parser.error("overlapping candidates require an exact rule ID or application-specific disambiguation")
     try:

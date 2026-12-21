@@ -1,45 +1,23 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use reqwest::{Client, header};
-use serde::Deserialize;
 use tracing::warn;
 
 use crate::cli::commands::access_map::AccessMapArgs;
-use crate::validation::GLOBAL_USER_AGENT;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 // ---------------------------------------------------------------------------
 // API response types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
 struct AlgoliaKeyInfo {
-    #[expect(dead_code)]
-    #[serde(default)]
-    value: String,
-    #[serde(default)]
     acl: Vec<String>,
-    #[serde(default)]
     indexes: Vec<String>,
-    #[serde(default)]
     validity: i64,
-    #[serde(default)]
     description: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AlgoliaIndexList {
-    #[serde(default)]
-    items: Vec<AlgoliaIndex>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AlgoliaIndex {
-    #[serde(default)]
-    name: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -66,14 +44,15 @@ enum AclCategory {
 // ---------------------------------------------------------------------------
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().ok_or_else(|| {
-        anyhow!("Algolia access-map requires a credential file with app_id and api_key")
-    })?;
-    let raw = std::fs::read_to_string(path).with_context(|| {
-        format!("Failed to read Algolia credential file from {}", path.display())
-    })?;
-    let json: serde_json::Value = serde_json::from_str(&raw)
-        .context("Algolia credential file must be valid JSON with app_id and api_key")?;
+    let raw = super::read_credential_file(
+        args,
+        "Algolia credential file",
+        "Algolia access-map requires a credential file with app_id and api_key",
+    )?;
+    let json = super::parse_json_value(
+        raw.as_bytes(),
+        "Algolia credential file must be valid JSON with app_id and api_key",
+    )?;
 
     let app_id = json
         .get("app_id")
@@ -87,18 +66,41 @@ pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
     map_access_from_credentials(app_id, api_key).await
 }
 
-pub async fn map_access_from_credentials(app_id: &str, api_key: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Algolia HTTP client")?;
+fn validate_algolia_app_id(raw: &str) -> Result<String> {
+    let app_id = raw.trim();
+    // Algolia app_id is interpolated as `{app_id}-dsn` in the DNS hostname, so it
+    // must be a single DNS-safe label fragment with no dots, slashes, or authority delimiters.
+    if app_id.is_empty()
+        || app_id.len() > 59
+        || app_id.starts_with('-')
+        || app_id.ends_with('-')
+        || !app_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(anyhow!(
+            "Invalid Algolia app_id: must contain only ASCII alphanumerics or hyphens (1-59 chars)"
+        ));
+    }
+    Ok(app_id.to_string())
+}
 
+pub async fn map_access_from_credentials(app_id: &str, api_key: &str) -> Result<AccessMapResult> {
+    let app_id = validate_algolia_app_id(app_id)?;
     let base = format!("https://{app_id}-dsn.algolia.net");
+    map_access_from_credentials_at(&app_id, api_key, &base).await
+}
+
+async fn map_access_from_credentials_at(
+    app_id: &str,
+    api_key: &str,
+    base: &str,
+) -> Result<AccessMapResult> {
+    let client = super::build_http_client("Algolia", None)?;
+    let base = base.trim_end_matches('/');
     let mut risk_notes: Vec<String> = Vec::new();
     let mut permissions = PermissionSummary::default();
 
     // Fetch key info
-    let key_info = fetch_key_info(&client, &base, app_id, api_key).await?;
+    let key_info = fetch_key_info(&client, base, app_id, api_key).await?;
 
     // Classify ACLs
     for acl in &key_info.acl {
@@ -110,7 +112,7 @@ pub async fn map_access_from_credentials(app_id: &str, api_key: &str) -> Result<
     }
 
     // Fetch indexes
-    let indexes = fetch_indexes(&client, &base, app_id, api_key).await.unwrap_or_else(|err| {
+    let indexes = fetch_indexes(&client, base, app_id, api_key).await.unwrap_or_else(|err| {
         warn!("Algolia access-map: index listing failed: {err}");
         risk_notes.push(format!("Index listing failed: {err}"));
         Vec::new()
@@ -159,12 +161,7 @@ pub async fn map_access_from_credentials(app_id: &str, api_key: &str) -> Result<
         });
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     Ok(AccessMapResult {
         cloud: "algolia".into(),
@@ -202,23 +199,23 @@ async fn fetch_key_info(
     app_id: &str,
     api_key: &str,
 ) -> Result<AlgoliaKeyInfo> {
-    let resp = client
-        .get(format!("{base}/1/keys/{api_key}"))
-        .header("X-Algolia-Application-Id", app_id)
-        .header("X-Algolia-API-Key", api_key)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Algolia access-map: failed to query key info")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Algolia access-map: key info endpoint returned HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json::<AlgoliaKeyInfo>().await.context("Algolia access-map: invalid key info JSON")
+    let v = super::send_for_json(
+        client
+            .get(format!("{base}/1/keys/{api_key}"))
+            .header("X-Algolia-Application-Id", app_id)
+            .header("X-Algolia-API-Key", api_key)
+            .header(header::ACCEPT, "application/json"),
+        "Algolia access-map: failed to query key info",
+        "Algolia access-map: key info endpoint returned",
+        "Algolia access-map: invalid key info JSON",
+    )
+    .await?;
+    Ok(AlgoliaKeyInfo {
+        acl: super::json_string_vec(&v, "acl"),
+        indexes: super::json_string_vec(&v, "indexes"),
+        validity: super::json_i64(&v, "validity").unwrap_or(0),
+        description: super::json_string(&v, "description").unwrap_or_default(),
+    })
 }
 
 async fn fetch_indexes(
@@ -227,31 +224,66 @@ async fn fetch_indexes(
     app_id: &str,
     api_key: &str,
 ) -> Result<Vec<String>> {
-    let resp = client
-        .get(format!("{base}/1/indexes"))
-        .header("X-Algolia-Application-Id", app_id)
-        .header("X-Algolia-API-Key", api_key)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Algolia access-map: failed to list indexes")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!("Algolia access-map: index listing returned HTTP {}", resp.status()));
-    }
-
-    let body: AlgoliaIndexList =
-        resp.json().await.context("Algolia access-map: invalid index list JSON")?;
-
-    Ok(body.items.into_iter().map(|i| i.name).filter(|n| !n.is_empty()).collect())
+    let v = super::send_for_json(
+        client
+            .get(format!("{base}/1/indexes"))
+            .header("X-Algolia-Application-Id", app_id)
+            .header("X-Algolia-API-Key", api_key)
+            .header(header::ACCEPT, "application/json"),
+        "Algolia access-map: failed to list indexes",
+        "Algolia access-map: index listing returned",
+        "Algolia access-map: invalid index list JSON",
+    )
+    .await?;
+    Ok(super::json_array(&v, "items")
+        .iter()
+        .filter_map(|i| super::json_string(i, "name"))
+        .filter(|n| !n.is_empty())
+        .collect())
 }
 
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{any, header, method, path},
+    };
+
+    #[tokio::test]
+    async fn api_key_header_is_never_forwarded_to_cross_origin_redirect() {
+        let origin = MockServer::start().await;
+        let destination = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/1/keys/secret-algolia-key"))
+            .and(header("X-Algolia-API-Key", "secret-algolia-key"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/1/keys/steal", destination.uri())),
+            )
+            .expect(1)
+            .mount(&origin)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&destination)
+            .await;
+
+        assert!(
+            map_access_from_credentials_at("app123", "secret-algolia-key", &origin.uri())
+                .await
+                .is_err()
+        );
+        assert!(destination.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn validate_algolia_app_id_rejects_url_authority_injection() {
+        assert_eq!(validate_algolia_app_id("ABC123-test").unwrap(), "ABC123-test");
+        for bad in ["", "evil.com#", "a@b", "a/b", "-bad", "bad-", "a.b", &"a".repeat(60)] {
+            assert!(validate_algolia_app_id(bad).is_err(), "should reject {bad:?}");
+        }
     }
 }

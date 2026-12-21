@@ -1,10 +1,10 @@
 //! SSM DescribeParameters protocol fields consumed by access-map inventory.
 
 use aws_smithy_runtime_api::{box_error::BoxError, client::orchestrator::HttpRequest};
-use serde::Deserialize;
 
 use super::inventory::{
-    EndpointRules, JsonObject, Operation, aws_json_request, json_1_1_error, parse_json_object,
+    EndpointRules, Operation, aws_json_request, aws_opt_object_vec, aws_opt_string, json_1_1_error,
+    parse_aws_json_object,
 };
 
 pub(super) const DESCRIBE_PARAMETERS: Operation<Page> = Operation {
@@ -34,29 +34,15 @@ pub(super) fn serialize_request(next_token: Option<String>) -> Result<HttpReques
 }
 
 pub(super) fn parse_page(body: &[u8]) -> Result<Page, BoxError> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Response {
-        parameters: Option<Vec<JsonObject<Parameter>>>,
-        next_token: Option<String>,
+    let obj = parse_aws_json_object(body)?;
+    let mut parameter_names = Vec::new();
+    for param in aws_opt_object_vec(&obj, "Parameters")? {
+        if let Some(name) = aws_opt_string(param, "Name")? {
+            parameter_names.push(name);
+        }
     }
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Parameter {
-        name: Option<String>,
-    }
-
-    let response: Response = parse_json_object(body)?;
-    Ok(Page {
-        parameter_names: response
-            .parameters
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|JsonObject(parameter)| parameter.name)
-            .collect(),
-        next_token: response.next_token,
-    })
+    let next_token = aws_opt_string(&obj, "NextToken")?;
+    Ok(Page { parameter_names, next_token })
 }
 
 #[cfg(test)]

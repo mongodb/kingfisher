@@ -94,7 +94,10 @@ to built-ins.
   an active credential.
 - Use `confidence` only for a deliberate Kingfisher classification correction.
 - Keep `filter_override` narrow and operational. General false-positive improvements belong in
-  Betterleaks.
+  Betterleaks. Review and renew `filter_override` entries whenever new rules are added or the
+  pinned Betterleaks import is updated: retire overrides now handled upstream, verify existing
+  overrides against changed upstream regexes/captures/filters, and assess new rules for narrow
+  false-positive overrides.
 - Use `validation_override` only to replace an unsafe or incompatible pinned upstream expression,
   and preserve equivalent valid, invalid, and unknown classifications.
 - Add access mapping only when validated evidence can be safely translated to an existing handler.

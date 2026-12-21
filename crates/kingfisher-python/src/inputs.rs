@@ -1,7 +1,7 @@
 //! Incremental, offline input enumeration. No CLI or Git subprocesses.
 use std::{
-    fs::File,
-    io::Read,
+    fs::{File, OpenOptions},
+    io::{Read, Seek},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -89,13 +89,65 @@ fn recognized_archive(path: &str, data: &[u8]) -> bool {
         )
 }
 
-fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+/// Open a regular file without following a final-component symlink or blocking on a FIFO.
+///
+/// Verifies via handle metadata (`fstat`) that the opened descriptor refers to a regular file,
+/// neutralizing post-enumeration symlink/FIFO substitution attacks.
+pub(crate) fn open_regular_no_follow(path: &Path) -> Result<File> {
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!("input must be a regular file");
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            bail!("input must be a regular file");
+        }
+    }
+    if !meta.is_file() {
+        bail!("input must be a regular file");
+    }
+    Ok(file)
+}
+
+fn read_bounded_handle(mut file: File, max_bytes: u64) -> Result<Vec<u8>> {
+    if file.metadata()?.len() > max_bytes {
+        bail!("input exceeds max_bytes budget");
+    }
     let mut data = Vec::new();
-    File::open(path)?.take(max_bytes.saturating_add(1)).read_to_end(&mut data)?;
+    file.by_ref().take(max_bytes.saturating_add(1)).read_to_end(&mut data)?;
     if data.len() as u64 > max_bytes {
         bail!("input exceeds max_bytes budget");
     }
     Ok(data)
+}
+
+fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    read_bounded_handle(open_regular_no_follow(path)?, max_bytes)
 }
 
 enum InputBytes {
@@ -331,7 +383,12 @@ pub(crate) fn expand_content(
             let pdf_extension =
                 pdf && Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
             let mut is_pdf = pdf_extension;
-            let is_sqlite = match (&data, &file) {
+            let mut opened_file = match (&data, &file) {
+                (Some(_), None) => None,
+                (None, Some(file)) => Some(open_regular_no_follow(file)?),
+                _ => bail!("provide either data or file"),
+            };
+            let is_sqlite = match (&data, &mut opened_file) {
                 (Some(data), None) => {
                     is_pdf |= pdf && kingfisher_scanner::extraction::pdf::has_pdf_magic(data);
                     if data.len() as u64 > max_bytes
@@ -343,12 +400,13 @@ pub(crate) fn expand_content(
                 }
                 (None, Some(file)) => {
                     let mut header = [0u8; 16];
-                    let count = File::open(file)?.read(&mut header)?;
+                    let count = file.read(&mut header)?;
+                    file.rewind()?;
                     is_pdf |=
                         pdf && kingfisher_scanner::extraction::pdf::has_pdf_magic(&header[..count]);
                     sqlite && header[..count].starts_with(b"SQLite format 3\0")
                 }
-                _ => bail!("provide either data or file"),
+                _ => unreachable!(),
             };
             if !is_sqlite && !is_pyc && !is_pdf {
                 return Ok((None, None));
@@ -359,10 +417,10 @@ pub(crate) fn expand_content(
                 let staged = staging.path().join("content");
                 // SQLite consumes a separate, closed snapshot; journals and original
                 // files are never modified. Avoid holding a duplicate file buffer.
-                match (&data, &file) {
+                match (&data, opened_file) {
                     (Some(bytes), None) => std::fs::write(&staged, bytes.as_ref())?,
                     (None, Some(file)) => {
-                        let mut input = File::open(file)?.take(max_bytes.saturating_add(1));
+                        let mut input = file.take(max_bytes.saturating_add(1));
                         let mut output = File::create(&staged)?;
                         let mut copied = 0u64;
                         let mut buffer = [0u8; 32 * 1024];
@@ -394,10 +452,10 @@ pub(crate) fn expand_content(
                 // Marshal parsing accepts a borrowed, pinned byte view and needs no
                 // disk staging. File-backed bytecode is read once under the input cap.
                 let owned;
-                let bytes = match (&data, &file) {
+                let bytes = match (&data, opened_file) {
                     (Some(bytes), None) => bytes.as_ref(),
                     (None, Some(file)) => {
-                        owned = read_bounded(file, max_bytes)?;
+                        owned = read_bounded_handle(file, max_bytes)?;
                         &owned
                     }
                     _ => unreachable!(),
@@ -481,6 +539,33 @@ mod staging_tests {
             let mode = std::fs::metadata(directory.path())?.permissions().mode();
             assert_eq!(mode & 0o077, 0, "plaintext staging must exclude group/other access");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn open_regular_no_follow_rejects_symlinks_and_fifos() -> Result<()> {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, time::Duration};
+
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("real.txt");
+        let link = directory.path().join("link.txt");
+        std::fs::write(&target, b"hello")?;
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert!(open_regular_no_follow(&target).is_ok());
+        assert!(open_regular_no_follow(&link).is_err());
+
+        let fifo = directory.path().join("input.fifo");
+        let name = CString::new(fifo.as_os_str().as_bytes())?;
+        // SAFETY: name is a NUL-terminated path retained for the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(open_regular_no_follow(&fifo).is_err()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("open_regular_no_follow must not block on FIFOs")
+        );
         Ok(())
     }
 }

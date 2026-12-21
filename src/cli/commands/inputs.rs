@@ -59,7 +59,7 @@ pub struct InputSpecifierArgs {
     #[arg(long = "include-contributors", default_value_t = false)]
     pub include_contributors: bool,
 
-    /// Scan repositories belonging to the specified GitHub user
+    // Hidden legacy provider flags (kept for backward compatibility; prefer `scan <provider>`).
     #[arg(long, hide = true)]
     pub github_user: Vec<String>,
 
@@ -67,11 +67,9 @@ pub struct InputSpecifierArgs {
     #[arg(skip)]
     pub github_include_gists: bool,
 
-    /// Scan repositories belonging to the specified GitHub organization
     #[arg(long, alias = "github-org", hide = true)]
     pub github_organization: Vec<String>,
 
-    /// Skip repositories when enumerating GitHub users or organizations (format: owner/repo)
     #[arg(
         long = "github-exclude",
         alias = "github-exclude-repo",
@@ -80,18 +78,10 @@ pub struct InputSpecifierArgs {
     )]
     pub github_exclude: Vec<String>,
 
-    /// Scan repositories from all GitHub organizations (requires non-default --github-api-url)
     #[arg(long, alias = "all-github-orgs", requires = "github_api_url", hide = true)]
     pub all_github_organizations: bool,
 
-    /// Use the specified URL for GitHub API access (e.g. for GitHub Enterprise)
-    #[arg(
-        long,
-        alias = "api-url",
-        default_value = "https://api.github.com/",
-        value_hint = ValueHint::Url,
-        hide = true
-    )]
+    #[arg(long, alias = "api-url", default_value = DEFAULT_GITHUB_API_URL, hide = true)]
     pub github_api_url: Url,
 
     #[arg(long, default_value_t = GitHubRepoType::Source, hide = true)]
@@ -106,7 +96,6 @@ pub struct InputSpecifierArgs {
     pub github_event_lookback_hours: u64,
 
     // GitLab Options
-    /// Scan repositories belonging to the specified GitLab user
     #[arg(long, hide = true)]
     pub gitlab_user: Vec<String>,
 
@@ -114,11 +103,9 @@ pub struct InputSpecifierArgs {
     #[arg(skip)]
     pub gitlab_include_snippets: bool,
 
-    /// Scan repositories belonging to the specified GitLab group
     #[arg(long, alias = "gitlab-group", hide = true)]
     pub gitlab_group: Vec<String>,
 
-    /// Skip repositories when enumerating GitLab users or groups (format: group/project)
     #[arg(
         long = "gitlab-exclude",
         alias = "gitlab-exclude-project",
@@ -128,65 +115,47 @@ pub struct InputSpecifierArgs {
     )]
     pub gitlab_exclude: Vec<String>,
 
-    /// Scan repositories from all GitLab groups (requires non-default --gitlab-api-url)
     #[arg(long, alias = "all-gitlab-groups", requires = "gitlab_api_url", hide = true)]
     pub all_gitlab_groups: bool,
 
-    /// Use the specified URL for GitLab API access (e.g. for GitLab self-hosted)
-    #[arg(
-        long,
-        alias="gitlab-api-url",
-        default_value = "https://gitlab.com/",
-        value_hint = ValueHint::Url,
-        hide = true
-    )]
+    #[arg(long, alias = "gitlab-api-url", default_value = DEFAULT_GITLAB_API_URL, hide = true)]
     pub gitlab_api_url: Url,
 
     #[arg(long, default_value_t = GitLabRepoType::All, hide = true)]
     pub gitlab_repo_type: GitLabRepoType,
 
-    /// Include projects from GitLab subgroups when scanning groups
     #[arg(long, alias = "include-subgroups", hide = true)]
     pub gitlab_include_subgroups: bool,
 
-    /// Scan models, datasets, Spaces, and buckets belonging to the specified Hugging Face users
+    // Hugging Face Options
     #[arg(long = "huggingface-user", hide = true)]
     pub huggingface_user: Vec<String>,
 
-    /// Scan models, datasets, Spaces, and buckets belonging to the specified Hugging Face organizations
     #[arg(long = "huggingface-organization", alias = "huggingface-org", hide = true)]
     pub huggingface_organization: Vec<String>,
 
-    /// Scan a specific Hugging Face model (format: owner/name or full URL)
     #[arg(long = "huggingface-model", hide = true)]
     pub huggingface_model: Vec<String>,
 
-    /// Scan a specific Hugging Face dataset (format: owner/name or full URL)
     #[arg(long = "huggingface-dataset", hide = true)]
     pub huggingface_dataset: Vec<String>,
 
-    /// Scan a specific Hugging Face Space (format: owner/name or full URL)
     #[arg(long = "huggingface-space", hide = true)]
     pub huggingface_space: Vec<String>,
 
-    /// Scan a specific Hugging Face bucket or prefix (owner/name, hf:// URI, or full URL)
     #[arg(long = "huggingface-bucket", alias = "hf-bucket", hide = true)]
     pub huggingface_bucket: Vec<String>,
 
-    /// Skip specific Hugging Face resources during enumeration (accepts model:, dataset:, space:, or bucket: prefixes)
     #[arg(long = "huggingface-exclude", value_name = "IDENTIFIER", hide = true)]
     pub huggingface_exclude: Vec<String>,
 
     // Gitea Options
-    /// Scan repositories belonging to the specified Gitea user
     #[arg(long, hide = true)]
     pub gitea_user: Vec<String>,
 
-    /// Scan repositories belonging to the specified Gitea organization
     #[arg(long, alias = "gitea-org", hide = true)]
     pub gitea_organization: Vec<String>,
 
-    /// Skip repositories when enumerating Gitea users or organizations (format: owner/repo)
     #[arg(
         long = "gitea-exclude",
         alias = "gitea-exclude-repo",
@@ -195,25 +164,16 @@ pub struct InputSpecifierArgs {
     )]
     pub gitea_exclude: Vec<String>,
 
-    /// Scan repositories from all accessible Gitea organizations (requires KF_GITEA_TOKEN)
     #[arg(long, alias = "all-gitea-orgs", hide = true)]
     pub all_gitea_organizations: bool,
 
-    /// Use the specified URL for Gitea API access (e.g. for self-hosted instances)
-    #[arg(
-        long,
-        alias="gitea-api-url",
-        default_value = "https://gitea.com/api/v1/",
-        value_hint = ValueHint::Url,
-        hide = true
-    )]
+    #[arg(long, alias = "gitea-api-url", default_value = DEFAULT_GITEA_API_URL, hide = true)]
     pub gitea_api_url: Url,
 
     #[arg(long, default_value_t = GiteaRepoType::Source, hide = true)]
     pub gitea_repo_type: GiteaRepoType,
 
     // Bitbucket Options
-    /// Scan repositories belonging to the specified Bitbucket users
     #[arg(long, hide = true)]
     pub bitbucket_user: Vec<String>,
 
@@ -221,29 +181,19 @@ pub struct InputSpecifierArgs {
     #[arg(skip)]
     pub bitbucket_include_snippets: bool,
 
-    /// Scan repositories belonging to the specified Bitbucket workspaces or teams
     #[arg(long, alias = "bitbucket-workspace", alias = "bitbucket-team", hide = true)]
     pub bitbucket_workspace: Vec<String>,
 
-    /// Scan repositories belonging to the specified Bitbucket Server projects
     #[arg(long, alias = "bitbucket-project", hide = true)]
     pub bitbucket_project: Vec<String>,
 
-    /// Skip repositories when enumerating Bitbucket sources (format: owner/repo)
     #[arg(long = "bitbucket-exclude", value_name = "OWNER/REPO", hide = true)]
     pub bitbucket_exclude: Vec<String>,
 
-    /// Scan repositories from all accessible Bitbucket workspaces or projects
     #[arg(long, alias = "all-bitbucket-workspaces", requires = "bitbucket_api_url", hide = true)]
     pub all_bitbucket_workspaces: bool,
 
-    /// Use the specified URL for Bitbucket API access (Cloud or self-hosted)
-    #[arg(
-        long,
-        default_value = "https://api.bitbucket.org/2.0/",
-        value_hint = ValueHint::Url,
-        hide = true
-    )]
+    #[arg(long, default_value = DEFAULT_BITBUCKET_API_URL, hide = true)]
     pub bitbucket_api_url: Url,
 
     #[arg(long, default_value_t = BitbucketRepoType::Source, hide = true)]
@@ -253,15 +203,12 @@ pub struct InputSpecifierArgs {
     pub bitbucket_auth: BitbucketAuthArgs,
 
     // Azure DevOps Options
-    /// Scan repositories belonging to the specified Azure DevOps organizations or collections
     #[arg(long = "azure-organization", hide = true)]
     pub azure_organization: Vec<String>,
 
-    /// Scan repositories belonging to the specified Azure DevOps projects (format: ORGANIZATION/PROJECT)
     #[arg(long = "azure-project", value_name = "ORGANIZATION/PROJECT", hide = true)]
     pub azure_project: Vec<String>,
 
-    /// Skip repositories when enumerating Azure Repos sources (format: ORGANIZATION/PROJECT/REPOSITORY)
     #[arg(
         long = "azure-exclude",
         alias = "azure-exclude-repo",
@@ -270,59 +217,43 @@ pub struct InputSpecifierArgs {
     )]
     pub azure_exclude: Vec<String>,
 
-    /// Include repositories from every project within the specified Azure organizations
     #[arg(long = "all-azure-projects", hide = true)]
     pub all_azure_projects: bool,
 
-    /// Use the specified base URL for Azure DevOps (e.g. Azure DevOps Server)
-    #[arg(
-        long = "azure-base-url",
-        default_value = "https://dev.azure.com/",
-        value_hint = ValueHint::Url,
-        hide = true
-    )]
+    #[arg(long = "azure-base-url", default_value = DEFAULT_AZURE_BASE_URL, hide = true)]
     pub azure_base_url: Url,
 
     #[arg(long = "azure-repo-type", default_value_t = AzureRepoType::Source, hide = true)]
     pub azure_repo_type: AzureRepoType,
 
-    /// Jira base URL (e.g. <https://jira.example.com>)
-    #[arg(long, value_hint = ValueHint::Url, requires = "jira_selection", hide = true)]
+    // Jira / Confluence / Slack / Teams / Postman / Object storage / Docker legacy flags
+    #[arg(long, requires = "jira_selection", hide = true)]
     pub jira_url: Option<Url>,
 
-    /// JQL query to select Jira issues
     #[arg(long, requires = "jira_url", hide = true)]
     pub jql: Option<String>,
 
-    /// Include Jira issue comments in the scan
     #[arg(long = "jira-include-comments", requires = "jira_url", hide = true)]
     pub jira_include_comments: bool,
 
-    /// Include Jira issue changelog entries in the scan
     #[arg(long = "jira-include-changelog", requires = "jira_url", hide = true)]
     pub jira_include_changelog: bool,
 
-    /// Download Jira issue attachments and include their content in the scan
     #[arg(long = "jira-include-attachments", requires = "jira_url", hide = true)]
     pub jira_include_attachments: bool,
 
-    /// Export Jira project properties (app configuration) and include them in the scan
     #[arg(long = "jira-include-project-properties", requires = "jira_url", hide = true)]
     pub jira_include_project_properties: bool,
 
-    /// Read the issues of this project key by key instead of searching (archived projects)
     #[arg(long = "jira-walk-project", requires = "jira_url", hide = true)]
     pub jira_walk_projects: Vec<String>,
 
-    /// Last issue number to read for --jira-walk-project
     #[arg(long = "jira-max-issue-number", requires = "jira_walk_projects", hide = true)]
     pub jira_max_issue_number: Option<u64>,
 
-    /// Confluence base URL (e.g. <https://confluence.example.com>)
-    #[arg(long, value_hint = ValueHint::Url, requires = "cql", hide = true)]
+    #[arg(long, requires = "cql", hide = true)]
     pub confluence_url: Option<Url>,
 
-    /// CQL query to select Confluence pages
     #[arg(long, requires = "confluence_url", hide = true)]
     pub cql: Option<String>,
 
@@ -330,35 +261,27 @@ pub struct InputSpecifierArgs {
     #[arg(skip)]
     pub confluence_options: crate::confluence::ConfluenceFetchOptions,
 
-    /// Slack search query to apply to messages and files
     #[arg(long, hide = true)]
     pub slack_query: Option<String>,
 
-    /// Use the specified URL for Slack API access
-    #[arg(long, default_value = "https://slack.com/api/", value_hint = ValueHint::Url, hide = true)]
+    #[arg(long, default_value = DEFAULT_SLACK_API_URL, hide = true)]
     pub slack_api_url: Url,
 
-    /// Microsoft Teams search query
     #[arg(long, hide = true)]
     pub teams_query: Option<String>,
 
-    /// Use the specified URL for Microsoft Graph API access
-    #[arg(long, default_value = "https://graph.microsoft.com/", value_hint = ValueHint::Url, hide = true)]
+    #[arg(long, default_value = DEFAULT_TEAMS_API_URL, hide = true)]
     pub teams_api_url: Url,
 
-    /// Scan a Postman workspace by ID or web URL (repeatable)
     #[arg(long = "postman-workspace", value_name = "ID_OR_URL", hide = true)]
     pub postman_workspaces: Vec<String>,
 
-    /// Scan a single Postman collection by UID or web URL (repeatable)
     #[arg(long = "postman-collection", value_name = "UID_OR_URL", hide = true)]
     pub postman_collections: Vec<String>,
 
-    /// Scan a single Postman environment by UID (repeatable)
     #[arg(long = "postman-environment", value_name = "UID", hide = true)]
     pub postman_environments: Vec<String>,
 
-    /// Scan every workspace, collection, and environment visible to the API key
     #[arg(
         long = "postman-all",
         hide = true,
@@ -366,28 +289,18 @@ pub struct InputSpecifierArgs {
     )]
     pub postman_all: bool,
 
-    /// Include Postman mocks and monitors when scanning a workspace (off by default)
     #[arg(long = "postman-include-mocks-monitors", hide = true)]
     pub postman_include_mocks_monitors: bool,
 
-    /// Use the specified base URL for the Postman API (e.g. self-hosted)
-    #[arg(
-        long = "postman-api-url",
-        default_value = DEFAULT_POSTMAN_API_URL,
-        value_hint = ValueHint::Url,
-        hide = true,
-    )]
+    #[arg(long = "postman-api-url", default_value = DEFAULT_POSTMAN_API_URL, hide = true)]
     pub postman_api_url: Url,
 
-    /// Maximum number of Slack, Teams, Jira, Confluence, or Postman results to fetch
     #[arg(long, default_value_t = 100, hide = true)]
     pub max_results: usize,
 
-    /// Scan the specified S3 bucket
     #[arg(long, hide = true)]
     pub s3_bucket: Option<String>,
 
-    /// Optional prefix within the S3 bucket
     #[arg(long, requires = "s3_bucket", hide = true)]
     pub s3_prefix: Option<String>,
 
@@ -395,31 +308,25 @@ pub struct InputSpecifierArgs {
     #[arg(skip)]
     pub object_cache_dir: Option<PathBuf>,
 
-    /// AWS IAM role ARN to assume for S3 access
     #[arg(long, requires = "s3_bucket", hide = true)]
     pub role_arn: Option<String>,
 
-    /// Use credentials from a local AWS profile in ~/.aws/config
     #[arg(long, requires = "s3_bucket", hide = true)]
     pub aws_local_profile: Option<String>,
 
-    /// Scan the specified Google Cloud Storage bucket
     #[arg(long, hide = true)]
     pub gcs_bucket: Option<String>,
 
-    /// Optional prefix within the GCS bucket
     #[arg(long, requires = "gcs_bucket", hide = true)]
     pub gcs_prefix: Option<String>,
 
-    /// Path to a service account JSON file for GCS authentication
-    #[arg(long, value_hint = ValueHint::FilePath, requires = "gcs_bucket", hide = true)]
+    #[arg(long, requires = "gcs_bucket", hide = true)]
     pub gcs_service_account: Option<PathBuf>,
 
     /// Azure Blob Storage container URL
     #[arg(skip)]
     pub azure_blob: Option<Url>,
 
-    /// Docker/OCI images to scan (no local Docker required)
     #[arg(long = "docker-image", hide = true)]
     pub docker_image: Vec<String>,
 
@@ -523,7 +430,7 @@ impl InputSpecifierArgs {
     pub fn resolved_history_time_range(&self) -> Option<(i64, i64)> {
         self.history_time_range.or_else(|| {
             self.since_hours.map(|hours| {
-                let end = chrono::Utc::now().timestamp();
+                let end = jiff::Timestamp::now().as_second();
                 (end - i64::from(hours) * 3600, end)
             })
         })
@@ -814,6 +721,14 @@ pub struct ContentFilteringArgs {
     #[arg(global = true, long, value_name = "PATTERN")]
     pub exclude: Vec<String>,
 
+    /// Opt-in preset excluding common third-party dependency directories, package
+    /// lockfiles, build wrappers, and static media/font assets (such as `node_modules/`,
+    /// `vendor/`, `Cargo.lock`, `package-lock.json`, and `*.png`). In Git scans,
+    /// blobs appearing exclusively under excluded paths are pruned before prepass
+    /// inflation and scanning.
+    #[arg(global = true, long = "exclude-vendor", default_value_t = false)]
+    pub exclude_vendor: bool,
+
     /// Disable archive and SQLite, Python bytecode, and PDF text extraction
     #[arg(global = true, long = "no-extract-archives", default_value_t = false)]
     pub no_extract_archives: bool,
@@ -832,14 +747,85 @@ pub struct ContentFilteringArgs {
         value_name = "TIMESTAMP",
         value_parser = parse_modified_after
     )]
-    pub modified_after: Option<chrono::DateTime<chrono::Utc>>,
+    pub modified_after: Option<jiff::Timestamp>,
 
     /// If true, do NOT scan binary files
     #[arg(global = true, long = "no-binary", default_value_t = false)]
     pub no_binary: bool,
 }
 
+/// Curated opt-in preset for `--exclude-vendor`: third-party dependency trees,
+/// package lockfiles, wrapper scripts, and static media/font assets.
+pub const VENDOR_EXCLUDE_PATTERNS: &[&str] = &[
+    // Dependency & virtual environment directories
+    "node_modules/",
+    "bower_components/",
+    "vendor/",
+    "third_party/",
+    "third-party/",
+    "Pods/",
+    ".venv/",
+    "venv/",
+    "virtualenv/",
+    "__pycache__/",
+    // Package lockfiles & build wrappers
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "deno.lock",
+    "Cargo.lock",
+    "go.sum",
+    "go.work.sum",
+    "poetry.lock",
+    "Pipfile.lock",
+    "uv.lock",
+    "Gemfile.lock",
+    "composer.lock",
+    "gradle.lockfile",
+    "Podfile.lock",
+    "Package.resolved",
+    "flake.lock",
+    "gradlew",
+    "gradlew.bat",
+    "mvnw",
+    "mvnw.cmd",
+    // Static binary images & fonts
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.gif",
+    "*.bmp",
+    "*.ico",
+    "*.webp",
+    "*.tif",
+    "*.tiff",
+    "*.woff",
+    "*.woff2",
+    "*.ttf",
+    "*.otf",
+    "*.eot",
+];
+
 impl ContentFilteringArgs {
+    /// Effective `--exclude` patterns, appending `VENDOR_EXCLUDE_PATTERNS` when
+    /// `--exclude-vendor` is enabled.
+    pub fn effective_exclude_patterns(&self) -> Vec<String> {
+        if !self.exclude_vendor {
+            return self.exclude.clone();
+        }
+        let mut patterns = Vec::with_capacity(self.exclude.len() + VENDOR_EXCLUDE_PATTERNS.len());
+        patterns.extend(self.exclude.iter().cloned());
+        for &preset in VENDOR_EXCLUDE_PATTERNS {
+            if !patterns.iter().any(|existing| existing == preset) {
+                patterns.push(preset.to_string());
+            }
+        }
+        patterns
+    }
+
     /// Convert the maximum file size in MB to bytes
     pub fn max_file_size_bytes(&self) -> Option<u64> {
         if self.no_limits || self.max_file_size_mb == 0.0 {
@@ -863,24 +849,14 @@ fn parse_max_file_size(value: &str) -> Result<f64, String> {
     Ok(value)
 }
 
-/// Convert a UTC `DateTime` into a `SystemTime` using checked arithmetic so
+/// Convert a UTC `Timestamp` into a `SystemTime` using checked arithmetic so
 /// out-of-range values never panic across platforms.
-pub fn datetime_to_system_time(dt: chrono::DateTime<chrono::Utc>) -> Option<std::time::SystemTime> {
-    let secs = dt.timestamp();
-    let nanos = dt.timestamp_subsec_nanos();
-    let extra_secs = i64::from(nanos / 1_000_000_000);
-    let rem_nanos = nanos % 1_000_000_000;
-    let secs = secs.checked_add(extra_secs)?;
-    if secs >= 0 {
-        std::time::SystemTime::UNIX_EPOCH
-            .checked_add(std::time::Duration::new(secs as u64, rem_nanos))
-    } else if rem_nanos == 0 {
-        std::time::SystemTime::UNIX_EPOCH
-            .checked_sub(std::time::Duration::new(secs.unsigned_abs(), 0))
+pub fn datetime_to_system_time(dt: jiff::Timestamp) -> Option<std::time::SystemTime> {
+    let dur = dt.duration_since(jiff::Timestamp::UNIX_EPOCH);
+    if !dur.is_negative() {
+        std::time::SystemTime::UNIX_EPOCH.checked_add(dur.unsigned_abs())
     } else {
-        let abs_secs = secs.unsigned_abs() - 1;
-        let sub_nanos = 1_000_000_000 - rem_nanos;
-        std::time::SystemTime::UNIX_EPOCH.checked_sub(std::time::Duration::new(abs_secs, sub_nanos))
+        std::time::SystemTime::UNIX_EPOCH.checked_sub(dur.unsigned_abs())
     }
 }
 
@@ -892,7 +868,7 @@ pub fn datetime_to_system_time(dt: chrono::DateTime<chrono::Utc>) -> Option<std:
 /// - ISO 8601 date-only (`YYYY-MM-DD`, interpreted as `00:00:00Z` UTC)
 /// - ISO 8601 naive datetime (`YYYY-MM-DDTHH:MM:SS[.f]` or `YYYY-MM-DD HH:MM:SS[.f]`, interpreted as UTC)
 /// - Non-negative Unix epoch seconds (`1775044800` or `1775044800.5`)
-pub fn parse_modified_after(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+pub fn parse_modified_after(raw: &str) -> Result<jiff::Timestamp, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("--modified-after timestamp cannot be empty".into());
@@ -914,32 +890,27 @@ pub fn parse_modified_after(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, 
     Ok(parsed)
 }
 
-fn parse_modified_after_datetime(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Some(dt.with_timezone(&chrono::Utc));
+fn parse_modified_after_datetime(s: &str) -> Option<jiff::Timestamp> {
+    if let Some(ts) = crate::util::parse_rfc3339_timestamp(s) {
+        return Some(ts);
     }
 
-    // Accept ISO 8601 offsets without a colon (e.g. `date +%Y-%m-%dT%H:%M:%S%z` on macOS/BSD).
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dt%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f%z"] {
-        if let Ok(dt) = chrono::DateTime::parse_from_str(s, fmt) {
-            return Some(dt.with_timezone(&chrono::Utc));
-        }
+    if let Ok(date) = jiff::fmt::strtime::parse("%Y-%m-%d", s).and_then(|tm| tm.to_date()) {
+        return jiff::tz::Offset::UTC.to_timestamp(date.at(0, 0, 0, 0)).ok();
     }
 
-    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return date.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc());
-    }
-
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dt%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
-        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
-            return Some(ndt.and_utc());
-        }
+    if let Ok(pieces) = jiff::fmt::temporal::Pieces::parse(s)
+        && let Some(time) = pieces.time()
+        && pieces.offset().is_none()
+        && pieces.time_zone_annotation().is_none()
+    {
+        return jiff::tz::Offset::UTC.to_timestamp(pieces.date().to_datetime(time)).ok();
     }
 
     parse_unix_epoch_seconds(s)
 }
 
-fn parse_unix_epoch_seconds(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+fn parse_unix_epoch_seconds(s: &str) -> Option<jiff::Timestamp> {
     let (secs_str, frac_str) = match s.split_once('.') {
         Some((secs, frac)) => (secs, Some(frac)),
         None => (s, None),
@@ -948,22 +919,22 @@ fn parse_unix_epoch_seconds(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         return None;
     }
     let secs: i64 = secs_str.parse().ok()?;
-    let nanos: u32 = match frac_str {
+    let nanos: i32 = match frac_str {
         None => 0,
         Some(frac) => {
             if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            let mut scaled = 0u32;
-            let mut mult = 100_000_000u32;
+            let mut scaled = 0i32;
+            let mut mult = 100_000_000i32;
             for b in frac.bytes().take(9) {
-                scaled += u32::from(b - b'0') * mult;
+                scaled += i32::from(b - b'0') * mult;
                 mult /= 10;
             }
             scaled
         }
     };
-    chrono::DateTime::from_timestamp(secs, nanos)
+    jiff::Timestamp::new(secs, nanos).ok()
 }
 
 impl ContentFilteringArgs {
@@ -983,11 +954,15 @@ impl ContentFilteringArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
+    use jiff::{SignedDuration, Timestamp, civil::date, tz::Offset};
+
+    fn utc_ts(year: i16, month: i8, day: i8, hour: i8, min: i8, sec: i8) -> Timestamp {
+        Offset::UTC.to_timestamp(date(year, month, day).at(hour, min, sec, 0)).unwrap()
+    }
 
     #[test]
     fn parse_modified_after_accepts_supported_formats() {
-        let expected = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap();
+        let expected = utc_ts(2026, 4, 1, 12, 0, 0);
         assert_eq!(parse_modified_after("2026-04-01T12:00:00Z").unwrap(), expected);
         assert_eq!(parse_modified_after("2026-04-01T08:00:00-04:00").unwrap(), expected);
         assert_eq!(parse_modified_after("2026-04-01T08:00:00-0400").unwrap(), expected);
@@ -995,22 +970,18 @@ mod tests {
         assert_eq!(parse_modified_after("2026-04-01T12:00:00").unwrap(), expected);
         assert_eq!(parse_modified_after("2026-04-01 12:00:00").unwrap(), expected);
         assert_eq!(parse_modified_after("  2026-04-01T12:00:00Z  ").unwrap(), expected);
-        assert_eq!(parse_modified_after(&expected.timestamp().to_string()).unwrap(), expected);
+        assert_eq!(parse_modified_after(&expected.as_second().to_string()).unwrap(), expected);
 
-        let midnight = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+        let midnight = utc_ts(2026, 4, 1, 0, 0, 0);
         assert_eq!(parse_modified_after("2026-04-01").unwrap(), midnight);
 
-        let fractional = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap()
-            + chrono::Duration::milliseconds(500);
+        let fractional = utc_ts(2026, 4, 1, 12, 0, 0) + SignedDuration::from_millis(500);
         assert_eq!(parse_modified_after("2026-04-01T12:00:00.5Z").unwrap(), fractional);
         assert_eq!(
-            parse_modified_after(&format!("{}.5", expected.timestamp())).unwrap(),
+            parse_modified_after(&format!("{}.5", expected.as_second())).unwrap(),
             fractional
         );
-        assert_eq!(
-            parse_modified_after("0").unwrap(),
-            Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 0).unwrap()
-        );
+        assert_eq!(parse_modified_after("0").unwrap(), utc_ts(1970, 1, 1, 0, 0, 0));
     }
 
     #[test]
@@ -1033,26 +1004,65 @@ mod tests {
 
     #[test]
     fn datetime_to_system_time_round_trips_post_and_pre_epoch() {
-        let base = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap();
+        let base = utc_ts(2026, 4, 1, 12, 0, 0);
         // 100ns-aligned sub-second values round-trip identically on all platforms, including
         // Windows `FILETIME` (100ns resolution).
-        let aligned = base + chrono::Duration::nanoseconds(123_456_700);
+        let aligned = base + SignedDuration::from_nanos(123_456_700);
         let aligned_st = datetime_to_system_time(aligned).expect("post-epoch fits SystemTime");
-        assert_eq!(chrono::DateTime::<Utc>::from(aligned_st), aligned);
+        assert_eq!(Timestamp::try_from(aligned_st).unwrap(), aligned);
 
-        let sub_100ns = base + chrono::Duration::nanoseconds(123_456_789);
+        let sub_100ns = base + SignedDuration::from_nanos(123_456_789);
         let sub_100ns_st = datetime_to_system_time(sub_100ns).expect("post-epoch fits SystemTime");
         #[cfg(windows)]
-        assert_eq!(chrono::DateTime::<Utc>::from(sub_100ns_st), aligned);
+        assert_eq!(Timestamp::try_from(sub_100ns_st).unwrap(), aligned);
         #[cfg(not(windows))]
-        assert_eq!(chrono::DateTime::<Utc>::from(sub_100ns_st), sub_100ns);
+        assert_eq!(Timestamp::try_from(sub_100ns_st).unwrap(), sub_100ns);
 
         // Pre-epoch values with 100ns-aligned sub-second nanos round-trip whenever supported by
         // the host platform's `SystemTime`.
-        let pre = Utc.with_ymd_and_hms(1969, 12, 31, 23, 59, 59).unwrap()
-            + chrono::Duration::nanoseconds(250_000_000);
+        let pre = utc_ts(1969, 12, 31, 23, 59, 59) + SignedDuration::from_nanos(250_000_000);
         if let Some(pre_st) = datetime_to_system_time(pre) {
-            assert_eq!(chrono::DateTime::<Utc>::from(pre_st), pre);
+            assert_eq!(Timestamp::try_from(pre_st).unwrap(), pre);
         }
+    }
+
+    #[test]
+    fn exclude_vendor_expands_preset_and_deduplicates_user_excludes() {
+        let mut filtering = ContentFilteringArgs {
+            path_selection: Default::default(),
+            no_limits: false,
+            max_file_size_mb: 256.0,
+            extraction_depth: 2,
+            no_binary: true,
+            no_extract_archives: false,
+            exclude: vec!["node_modules/".to_string(), "*.custom".to_string()],
+            exclude_vendor: false,
+            modified_after: None,
+        };
+        assert_eq!(
+            filtering.effective_exclude_patterns(),
+            vec!["node_modules/".to_string(), "*.custom".to_string()]
+        );
+
+        filtering.exclude_vendor = true;
+        let effective = filtering.effective_exclude_patterns();
+        assert!(effective.iter().any(|p| p == "*.custom"));
+        assert!(effective.iter().any(|p| p == "package-lock.json"));
+        assert_eq!(
+            effective.iter().filter(|p| p.as_str() == "node_modules/").count(),
+            1,
+            "duplicate patterns from --exclude and --exclude-vendor should be deduplicated"
+        );
+
+        let globset = crate::input::build_exclude_globset(&effective)
+            .expect("valid globset")
+            .expect("non-empty globset");
+        assert!(globset.is_match("sub/node_modules/a/b.js"));
+        assert!(globset.is_match("apps/web/package-lock.json"));
+        assert!(globset.is_match("vendor/pkg/file.go"));
+        assert!(globset.is_match("assets/img/logo.png"));
+        assert!(!globset.is_match("assets/img/diagram.svg"));
+        assert!(!VENDOR_EXCLUDE_PATTERNS.contains(&"*.svg"));
+        assert!(!globset.is_match("src/main.rs"));
     }
 }

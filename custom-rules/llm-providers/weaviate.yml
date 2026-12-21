@@ -36,6 +36,7 @@ rules:
     depends_on_rule:
       - rule_id: kingfisher.weaviate-api-key.url
         variable: WEAVIATE_URL
+        within: 15L
         optional: true
     validation:
       type: Betterleaks
@@ -61,12 +62,18 @@ rules:
                   r.status == 200 && type(r.json) == "map" && "classes" in keys(r.json) &&
                     (r.json.classes == nil || (type(r.json.classes) == "array" &&
                       all(r.json.classes, type(#) == "map" && type(#?.class) == "string")))
-                    ? {"result": "valid"}
+                    ? {"result": "valid", "analysis": {"origin": origin,
+                        "class_count": type(r.json.classes) == "array" ? len(r.json.classes) : 0}}
                     : r.status == 401 && ((lower(r.json?.message ?? "") startsWith "unauthorized: invalid api key") ||
                       any(errors, type(#) == "map" && (lower(#?.message ?? "") startsWith "unauthorized: invalid api key")))
                       ? {"result": "invalid"} : validate.unknown(r)
                 )
             )
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"account": {"name": a.origin}},
+            "metadata": {"class_count": a.class_count},
+            "capabilities": analysis.capabilities({"read": true})}
 
   - name: Weaviate Database URL
     id: kingfisher.weaviate-api-key.url

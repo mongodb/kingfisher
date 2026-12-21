@@ -59,11 +59,19 @@ rules:
                 {"Authorization": "apikey " + finding.secret, "Accept": "application/json"});
               r.status == 200 && type(r.json?.items) == "array" && len(r.json.items) > 0 &&
                 all(r.json.items, type(#) == "map" && type(#?.id) == "string" && #.id != "")
-                ? {"result": "valid"}
+                ? {"result": "valid", "analysis": {
+                    "account_ids": map(r.json.items, #.id),
+                    "first_account_id": r.json.items[0].id,
+                    "first_account_name": type(r.json.items[0]?.name) == "string" ? r.json.items[0].name : ""}}
                 : r.status == 401 && r.json?.code == 401 &&
                     (r.json?.message == "PAK not found" || (r.json?.message ?? "") startsWith "invalid JWT format:")
                   ? {"result": "invalid"} : validate.unknown(r)
             )
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"account": {"id": a.first_account_id, "name": a.first_account_name}},
+            "metadata": {"account_ids": a.account_ids, "account_count": len(a.account_ids)},
+            "capabilities": analysis.capabilities({"read": true})}
 
   - name: Qdrant Cloud Management API Endpoint
     id: kingfisher.qdrant-cloud-management-key.endpoint
@@ -122,6 +130,7 @@ rules:
     depends_on_rule:
       - rule_id: kingfisher.qdrant-database-api-key.url
         variable: QDRANT_URL
+        within: 15L
         optional: true
     validation:
       type: Betterleaks
@@ -143,12 +152,17 @@ rules:
                   let r = http.get(url, {"api-key": finding.secret, "Accept": "application/json"});
                   r.status == 200 && r.json?.status == "ok" && type(r.json?.result?.collections) == "array" &&
                     all(r.json.result.collections, type(#) == "map" && type(#?.name) == "string")
-                    ? {"result": "valid"}
+                    ? {"result": "valid", "analysis": {"origin": origin, "collection_count": len(r.json.result.collections)}}
                     : (r.status == 401 && trim(r.body) == "Invalid API key or JWT") ||
                         (r.status == 403 && trim(r.body) in ["ExpiredSignature", "InvalidSignature"])
                       ? {"result": "invalid"} : validate.unknown(r)
                 )
             )
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"account": {"name": a.origin}},
+            "metadata": {"collection_count": a.collection_count},
+            "capabilities": analysis.capabilities({"read": true})}
 
   - name: Qdrant Database URL
     id: kingfisher.qdrant-database-api-key.url

@@ -301,6 +301,32 @@ struct ServerProject {
     key: String,
 }
 
+const MAX_BITBUCKET_PAGES: usize = 10_000;
+
+/// Validate a Bitbucket pagination URL before attaching credentials.
+/// Enforces same-origin, rejects embedded userinfo, detects repeated pages,
+/// and enforces a finite page budget.
+fn validate_bitbucket_page_url(
+    base: &Url,
+    candidate: &Url,
+    seen_pages: &mut HashSet<String>,
+    label: &str,
+) -> Result<()> {
+    if !candidate.username().is_empty() || candidate.password().is_some() {
+        anyhow::bail!("Bitbucket {label} pagination URL must not include credentials");
+    }
+    if candidate.origin() != base.origin() {
+        anyhow::bail!("Bitbucket {label} pagination points to a different origin");
+    }
+    if !seen_pages.insert(candidate.to_string()) {
+        anyhow::bail!("Bitbucket {label} pagination repeated a page");
+    }
+    if seen_pages.len() > MAX_BITBUCKET_PAGES {
+        anyhow::bail!("Bitbucket {label} pagination exceeded maximum page limit");
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_cloud_repositories(
     client: &reqwest::Client,
@@ -315,8 +341,10 @@ async fn fetch_cloud_repositories(
     let mut next = base
         .join(&format!("repositories/{owner}?pagelen=100"))
         .context("failed to construct Bitbucket API URL")?;
+    let mut seen_pages = HashSet::new();
 
     loop {
+        validate_bitbucket_page_url(base, &next, &mut seen_pages, "repositories")?;
         let mut req = client.get(next.clone()).header("User-Agent", GLOBAL_USER_AGENT.as_str());
         req = auth.apply(req);
         let resp = req.send().await?;
@@ -324,7 +352,8 @@ async fn fetch_cloud_repositories(
             break;
         }
         let resp = resp.error_for_status()?;
-        let payload: CloudRepoList = resp.json().await?;
+        let payload: CloudRepoList =
+            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
         for repo in payload.values {
             let is_fork = repo.parent.is_some();
             if !repo_filter.allows(is_fork) {
@@ -339,7 +368,7 @@ async fn fetch_cloud_repositories(
             }
         }
         if let Some(next_url) = payload.next {
-            next = Url::parse(&next_url)?;
+            next = next.join(&next_url)?;
         } else {
             break;
         }
@@ -375,12 +404,7 @@ async fn fetch_cloud_snippets(
     let mut urls = Vec::new();
     loop {
         // Pagination links must not send provider credentials to another origin.
-        if next.origin() != base.origin() {
-            anyhow::bail!("Bitbucket snippets pagination points to a different origin");
-        }
-        if !seen_pages.insert(next.to_string()) {
-            anyhow::bail!("Bitbucket snippets pagination repeated a page");
-        }
+        validate_bitbucket_page_url(base, &next, &mut seen_pages, "snippets")?;
         let request = client.get(next.clone()).header("User-Agent", GLOBAL_USER_AGENT.as_str());
         let response = auth
             .apply(request)
@@ -388,7 +412,8 @@ async fn fetch_cloud_snippets(
             .await?
             .error_for_status()
             .with_context(|| format!("Failed to list Bitbucket snippets for '{owner}'"))?;
-        let snippets: CloudSnippetList = response.json().await?;
+        let snippets: CloudSnippetList =
+            serde_json::from_slice(&crate::util::read_response_bytes(response).await?)?;
         for snippet in snippets.values {
             let Some(clone) = snippet
                 .links
@@ -436,7 +461,8 @@ async fn fetch_server_repositories(
             break;
         }
         let resp = resp.error_for_status()?;
-        let payload: ServerRepoList = resp.json().await?;
+        let payload: ServerRepoList =
+            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
         for repo in payload.values {
             let is_fork = repo.origin.is_some();
             if !repo_filter.allows(is_fork) {
@@ -467,7 +493,9 @@ async fn list_cloud_workspaces(
     let mut next = base
         .join("workspaces?role=member&pagelen=100")
         .context("failed to build Bitbucket workspace URL")?;
+    let mut seen_pages = HashSet::new();
     loop {
+        validate_bitbucket_page_url(base, &next, &mut seen_pages, "workspaces")?;
         let mut req = client.get(next.clone()).header("User-Agent", GLOBAL_USER_AGENT.as_str());
         req = auth.apply(req);
         let resp = req.send().await?;
@@ -475,12 +503,13 @@ async fn list_cloud_workspaces(
             break;
         }
         let resp = resp.error_for_status()?;
-        let payload: CloudWorkspaceList = resp.json().await?;
+        let payload: CloudWorkspaceList =
+            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
         for ws in payload.values {
             workspaces.push(ws.slug);
         }
         if let Some(next_url) = payload.next {
-            next = Url::parse(&next_url)?;
+            next = next.join(&next_url)?;
         } else {
             break;
         }
@@ -508,7 +537,8 @@ async fn list_server_projects(
             break;
         }
         let resp = resp.error_for_status()?;
-        let payload: ServerProjectList = resp.json().await?;
+        let payload: ServerProjectList =
+            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
         for project in payload.values {
             projects.push(project.key);
         }
@@ -753,14 +783,17 @@ pub async fn fetch_repo_items(
             .context("failed to construct Bitbucket Server issues URL")?,
     };
     let mut any_issue = false;
+    let mut seen_pages = HashSet::new();
     loop {
+        validate_bitbucket_page_url(api_base, &next, &mut seen_pages, "issues")?;
         let mut req = client.get(next.clone()).header("User-Agent", GLOBAL_USER_AGENT.as_str());
         req = auth.apply(req);
         let resp = req.send().await?;
         if resp.status().is_client_error() {
             break;
         }
-        let payload: Value = resp.json().await?;
+        let payload: Value =
+            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
         if payload.get("type").and_then(|v| v.as_str()) == Some("error") {
             break;
         }
@@ -789,7 +822,7 @@ pub async fn fetch_repo_items(
             any_issue = true;
         }
         if let Some(next_url) = payload.get("next").and_then(|v| v.as_str()) {
-            next = Url::parse(next_url)?;
+            next = next.join(next_url)?;
         } else {
             break;
         }
@@ -918,5 +951,39 @@ mod tests {
                 assert_eq!(auth.bearer_token.as_deref(), Some(token));
             },
         );
+    }
+
+    #[test]
+    fn validate_bitbucket_page_url_rejects_cross_origin_userinfo_loops_and_page_cap() {
+        let base = Url::parse("https://api.bitbucket.org/2.0/").unwrap();
+        let mut seen = HashSet::new();
+
+        // Same-origin next link succeeds
+        let next = Url::parse("https://api.bitbucket.org/2.0/repositories/ws?page=2").unwrap();
+        assert!(validate_bitbucket_page_url(&base, &next, &mut seen, "repos").is_ok());
+
+        // Repeated page rejected
+        assert!(validate_bitbucket_page_url(&base, &next, &mut seen, "repos").is_err());
+
+        // Cross-origin host rejected
+        let cross_origin =
+            Url::parse("https://attacker.example/2.0/repositories/ws?page=3").unwrap();
+        assert!(validate_bitbucket_page_url(&base, &cross_origin, &mut seen, "repos").is_err());
+
+        // Userinfo rejected
+        let userinfo =
+            Url::parse("https://user:pass@api.bitbucket.org/2.0/repositories/ws?page=3").unwrap();
+        assert!(validate_bitbucket_page_url(&base, &userinfo, &mut seen, "repos").is_err());
+
+        // Scheme downgrade rejected
+        let downgrade = Url::parse("http://api.bitbucket.org/2.0/repositories/ws?page=3").unwrap();
+        assert!(validate_bitbucket_page_url(&base, &downgrade, &mut seen, "repos").is_err());
+
+        // Page cap rejected
+        for i in 0..MAX_BITBUCKET_PAGES {
+            seen.insert(format!("https://api.bitbucket.org/2.0/repositories/ws?p={i}"));
+        }
+        let over_cap = Url::parse("https://api.bitbucket.org/2.0/repositories/ws?p=over").unwrap();
+        assert!(validate_bitbucket_page_url(&base, &over_cap, &mut seen, "repos").is_err());
     }
 }

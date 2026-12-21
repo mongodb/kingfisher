@@ -23,7 +23,11 @@ function initRulesFilter() {
   const sourceCol = columnIndex("source", -1);
   const confidenceCol = columnIndex("confidence", sourceCol >= 0 ? 2 : 1);
   const validationCol = columnIndex("validation", sourceCol >= 0 ? 3 : 2);
-  const revocationCol = columnIndex("revocation", sourceCol >= 0 ? 4 : 3);
+  const analysisCol = columnIndex("analysis", -1);
+  const revocationCol = columnIndex(
+    "revocation",
+    analysisCol >= 0 ? analysisCol + 1 : (sourceCol >= 0 ? 4 : 3)
+  );
 
   const rows = Array.from(tbody.querySelectorAll("tr"));
   const total = rows.length;
@@ -82,7 +86,29 @@ function initRulesFilter() {
       matches: function (row, val) {
         return row.children[validationCol] && row.children[validationCol].textContent.trim() === val;
       },
-    },
+    }
+  );
+  if (analysisCol >= 0) {
+    filters.push({
+      key: "analysis",
+      name: "Analysis",
+      options: [
+        { label: "Any (Analyzer or Access Map)", value: "any" },
+        { label: "Betterleaks Analyzer", value: "analyzer" },
+        { label: "Native Access Map", value: "access-map" },
+        { label: "Analyzer + Access Map", value: "both" },
+        { label: "None", value: "none" },
+      ],
+      matches: function (row, val) {
+        const kind = (row.dataset.analysis || "").toLowerCase();
+        if (val === "any") return kind !== "" && kind !== "none";
+        if (val === "analyzer") return kind === "analyzer" || kind === "both";
+        if (val === "access-map") return kind === "access-map" || kind === "both";
+        return kind === val;
+      },
+    });
+  }
+  filters.push(
     {
       key: "revocation",
       name: "Direct revocation",
@@ -151,14 +177,15 @@ function initRulesFilter() {
   empty.hidden = true;
   table.after(empty);
 
-  function updateCount(visible, builtinCount, customCount, validated, revocable) {
+  function updateCount(visible, builtinCount, customCount, validated, analyzed, revocable) {
     if (countEl) {
       const split = hasMultipleSources
         ? " (" + builtinCount + " built-in · " + customCount + " custom)"
         : "";
+      const analysisPart = analysisCol >= 0 ? " · " + analyzed + " with analysis" : "";
       countEl.textContent =
         "Showing " + visible + " of " + total + " rules" + split + " · " +
-        validated + " with live validation · " +
+        validated + " with live validation" + analysisPart + " · " +
         revocable + " with direct revocation";
     }
   }
@@ -169,6 +196,7 @@ function initRulesFilter() {
     let builtinCount = 0;
     let customCount = 0;
     let validated = 0;
+    let analyzed = 0;
     let revocable = 0;
     rows.forEach(function (row) {
       const text = row.textContent.toLowerCase();
@@ -181,12 +209,13 @@ function initRulesFilter() {
         if (row.dataset.source === "builtin") builtinCount++;
         else if (row.dataset.source) customCount++;
         if (row.children[validationCol] && row.children[validationCol].textContent.trim() === "Yes") validated++;
+        if (analysisCol >= 0 && row.children[analysisCol] && row.children[analysisCol].textContent.trim() !== "None") analyzed++;
         if (row.children[revocationCol] && row.children[revocationCol].textContent.trim() === "Yes") revocable++;
       }
     });
     empty.hidden = visible !== 0;
     table.hidden = visible === 0;
-    updateCount(visible, builtinCount, customCount, validated, revocable);
+    updateCount(visible, builtinCount, customCount, validated, analyzed, revocable);
     const url = new URL(window.location.href);
     if (query) url.searchParams.set("rule-query", query);
     else url.searchParams.delete("rule-query");
@@ -207,6 +236,7 @@ function initRulesFilter() {
 
   // --- Sortable columns ---
   const confidenceOrder = { "high": 3, "medium": 2, "low": 1 };
+  const analysisOrder = { "analyzer + access map": 3, "access map": 2, "analyzer": 1, "none": 0 };
   let sortState = { index: -1, dir: 1 };
 
   function cellKey(row, index) {
@@ -222,6 +252,11 @@ function initRulesFilter() {
     // Confidence column — ordered by severity
     if (header === "confidence") {
       return (confidenceOrder[av] || 0) - (confidenceOrder[bv] || 0);
+    }
+    if (header === "analysis") {
+      const aRank = analysisOrder[av] || 0;
+      const bRank = analysisOrder[bv] || 0;
+      if (aRank !== bRank) return bRank - aRank;
     }
     // Capability columns — supported rules first.
     if (header === "validation" || header === "revocation") {

@@ -1,103 +1,50 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::{Client, Url, header};
-use serde::Deserialize;
 use tracing::{debug, warn};
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
-    ResourceExposure, RoleBinding, Severity, build_recommendations,
+    ResourceExposure, RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const IBM_IAM_API: &str = "https://iam.cloud.ibm.com";
 const IBM_RESOURCE_API: &str = "https://resource-controller.cloud.ibm.com";
 
-#[derive(Deserialize)]
 struct IbmApiKeyDetails {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
-    #[expect(dead_code)]
-    entity_tag: Option<String>,
-    #[serde(default)]
     iam_id: Option<String>,
-    #[serde(default)]
     account_id: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    #[expect(dead_code)]
-    description: Option<String>,
-    #[serde(default)]
     created_at: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct IbmApiKeyActivityDetails {
-    activity: Option<IbmApiKeyActivity>,
-}
-
-#[derive(Deserialize)]
-struct IbmApiKeyActivity {
-    last_authn: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct IbmTokenResponse {
-    #[serde(default)]
     access_token: Option<String>,
-    #[serde(default)]
-    #[expect(dead_code)]
-    token_type: Option<String>,
-    #[serde(default)]
-    #[expect(dead_code)]
-    expires_in: Option<u64>,
-    #[serde(default)]
     scope: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct IbmResourceInstance {
-    #[serde(default)]
-    #[expect(dead_code)]
-    id: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     resource_plan_id: Option<String>,
-    #[serde(default)]
     region_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct IbmResourceListResponse {
-    #[serde(default)]
-    resources: Vec<IbmResourceInstance>,
-}
-
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read IBM Cloud API key from {}", path.display()))?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!("IBM Cloud access-map requires a validated token from scan results"));
-    };
+    let token = super::read_credential_file(
+        args,
+        "IBM Cloud API key",
+        "IBM Cloud access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()
-        .context("Failed to build IBM Cloud HTTP client")?;
+    let client = super::build_http_client("IBM Cloud", Some(20))?;
     let iam_api = Url::parse(IBM_IAM_API).expect("valid IBM IAM URL");
     let resource_api = Url::parse(IBM_RESOURCE_API).expect("valid IBM Resource Controller URL");
     map_access_with_client(&client, &iam_api, &resource_api, token).await
@@ -210,12 +157,7 @@ async fn map_access_with_client(
             .push(format!("Token can enumerate {} resource instances", resource_instances.len()));
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(&resource_instances);
 
@@ -268,23 +210,24 @@ async fn fetch_api_key_details(
     let mut api_key = header::HeaderValue::from_str(api_key)
         .context("IBM Cloud access-map: invalid API key header")?;
     api_key.set_sensitive(true);
-    let resp = client
-        .get(iam_api.join("/v1/apikeys/details")?)
-        .bearer_auth(iam_token)
-        .header("IAM-Apikey", api_key)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("IBM Cloud access-map: failed to fetch API key details")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "IBM Cloud access-map: API key details lookup failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("IBM Cloud access-map: invalid API key details JSON")
+    let v = super::send_for_json(
+        client
+            .get(iam_api.join("/v1/apikeys/details")?)
+            .bearer_auth(iam_token)
+            .header("IAM-Apikey", api_key)
+            .header(header::ACCEPT, "application/json"),
+        "IBM Cloud access-map: failed to fetch API key details",
+        "IBM Cloud access-map: API key details lookup failed with",
+        "IBM Cloud access-map: invalid API key details JSON",
+    )
+    .await?;
+    Ok(IbmApiKeyDetails {
+        id: super::json_string(&v, "id"),
+        iam_id: super::json_string(&v, "iam_id"),
+        account_id: super::json_string(&v, "account_id"),
+        name: super::json_string(&v, "name"),
+        created_at: super::json_string(&v, "created_at"),
+    })
 }
 
 // The by-value endpoint resolves the key ID. Only the by-ID endpoint accepts include_activity.
@@ -300,52 +243,42 @@ async fn fetch_api_key_last_used(
         .map_err(|()| anyhow!("IBM Cloud access-map: invalid IAM base URL"))?
         .pop_if_empty()
         .push(api_key_id);
-    let response = client
-        .get(url)
-        .query(&[("include_activity", "true")])
-        .bearer_auth(iam_token)
-        .header(header::ACCEPT, "application/json")
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .context("IBM Cloud access-map: failed to fetch API key activity")?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(anyhow!(
-            "IBM Cloud access-map: API key activity lookup failed with HTTP {status}"
-        ));
-    }
-    let details = response
-        .json::<IbmApiKeyActivityDetails>()
-        .await
-        .context("IBM Cloud access-map: invalid API key activity JSON")?;
+    let details = super::send_for_json(
+        client
+            .get(url)
+            .query(&[("include_activity", "true")])
+            .bearer_auth(iam_token)
+            .header(header::ACCEPT, "application/json")
+            .timeout(Duration::from_secs(10)),
+        "IBM Cloud access-map: failed to fetch API key activity",
+        "IBM Cloud access-map: API key activity lookup failed with",
+        "IBM Cloud access-map: invalid API key activity JSON",
+    )
+    .await?;
 
-    Ok(details.activity.and_then(|activity| activity.last_authn).and_then(|timestamp| {
-        DateTime::parse_from_rfc3339(&timestamp)
-            .or_else(|_| DateTime::parse_from_str(&timestamp, "%Y-%m-%dT%H:%M:%S%.f%z"))
-            .or_else(|_| DateTime::parse_from_str(&timestamp, "%Y-%m-%dT%H:%M%z"))
-            .ok()
-            .map(|date| date.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::AutoSi, true))
-    }))
+    Ok(details
+        .get("activity")
+        .and_then(|activity| super::json_str(activity, "last_authn"))
+        .and_then(|timestamp| {
+            crate::util::parse_rfc3339_timestamp(timestamp).map(crate::util::format_rfc3339_auto_si)
+        }))
 }
 
 async fn exchange_token(client: &Client, iam_api: &Url, api_key: &str) -> Result<IbmTokenResponse> {
-    let resp = client
-        .post(iam_api.join("/identity/token")?)
-        .header(header::ACCEPT, "application/json")
-        .form(&[("grant_type", "urn:ibm:params:oauth:grant-type:apikey"), ("apikey", api_key)])
-        .send()
-        .await
-        .context("IBM Cloud access-map: failed to exchange token")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "IBM Cloud access-map: token exchange failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("IBM Cloud access-map: invalid token exchange JSON")
+    let v = super::send_for_json(
+        client
+            .post(iam_api.join("/identity/token")?)
+            .header(header::ACCEPT, "application/json")
+            .form(&[("grant_type", "urn:ibm:params:oauth:grant-type:apikey"), ("apikey", api_key)]),
+        "IBM Cloud access-map: failed to exchange token",
+        "IBM Cloud access-map: token exchange failed with",
+        "IBM Cloud access-map: invalid token exchange JSON",
+    )
+    .await?;
+    Ok(IbmTokenResponse {
+        access_token: super::json_string(&v, "access_token"),
+        scope: super::json_string(&v, "scope"),
+    })
 }
 
 async fn fetch_resource_instances(
@@ -353,25 +286,26 @@ async fn fetch_resource_instances(
     resource_api: &Url,
     iam_token: &str,
 ) -> Result<Vec<IbmResourceInstance>> {
-    let resp = client
-        .get(resource_api.join("/v2/resource_instances")?)
-        .bearer_auth(iam_token)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("IBM Cloud access-map: failed to list resource instances")?;
-
-    if !resp.status().is_success() {
-        warn!(
-            "IBM Cloud access-map: resource instance enumeration failed with HTTP {}",
-            resp.status()
-        );
+    let Some(body) = super::bearer_get_optional_json(
+        client,
+        resource_api.join("/v2/resource_instances")?.as_str(),
+        iam_token,
+        "IBM Cloud access-map: failed to list resource instances",
+        "IBM Cloud access-map: resource instance enumeration failed with",
+        "IBM Cloud access-map: invalid resource instances JSON",
+    )
+    .await?
+    else {
         return Ok(Vec::new());
-    }
-
-    let body: IbmResourceListResponse =
-        resp.json().await.context("IBM Cloud access-map: invalid resource instances JSON")?;
-    Ok(body.resources)
+    };
+    Ok(super::json_array(&body, "resources")
+        .iter()
+        .map(|item| IbmResourceInstance {
+            name: super::json_string(item, "name"),
+            resource_plan_id: super::json_string(item, "resource_plan_id"),
+            region_id: super::json_string(item, "region_id"),
+        })
+        .collect())
 }
 
 enum ScopeRisk {
@@ -398,16 +332,6 @@ fn derive_severity(resource_instances: &[IbmResourceInstance]) -> Severity {
     }
 
     Severity::Medium
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }
 
 #[cfg(test)]

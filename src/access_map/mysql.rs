@@ -1,9 +1,10 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use kingfisher_scanner::validation::limits::timeout;
-use mysql_async::prelude::*;
-use mysql_async::{Opts, Pool};
+use kingfisher_scanner::validation::{
+    limits::timeout,
+    mysql::{MysqlClient, parse_mysql_url},
+};
 use tracing::warn;
 
 use crate::cli::commands::access_map::AccessMapArgs;
@@ -14,6 +15,7 @@ use super::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 
 // ─── Grant classification ───────────────────────────────────────────────────
 
@@ -24,60 +26,68 @@ const READ_GRANTS: &[&str] = &["SELECT", "SHOW DATABASES", "SHOW VIEW"];
 // ─── Public entry points ────────────────────────────────────────────────────
 
 /// Entry point when invoked via `kingfisher access-map mysql <CREDENTIAL>`.
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().ok_or_else(|| {
-        anyhow!("MySQL access-map requires a credential file containing the connection URI")
-    })?;
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read MySQL URI from {}", path.display()))?;
+pub(super) async fn map_access_with_policy(
+    args: &AccessMapArgs,
+    lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let raw = super::read_credential_file(
+        args,
+        "MySQL URI",
+        "MySQL access-map requires a credential file containing the connection URI",
+    )?;
     let uri = raw.trim().to_string();
-    map_access_from_uri(&uri).await
+    map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips).await
 }
 
-/// Map access for a MySQL connection URI discovered during scanning.
-pub async fn map_access_from_uri(uri: &str) -> Result<AccessMapResult> {
-    let opts = Opts::from_url(uri).map_err(|e| anyhow!("Failed to parse MySQL URI: {e}"))?;
+/// Map access for a MySQL connection URI with explicit TLS and SSRF policy.
+pub(super) async fn map_access_from_uri_with_policy(
+    uri: &str,
+    lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let opts = parse_mysql_url(uri).map_err(|e| anyhow!("Failed to parse MySQL URI: {e}"))?;
 
-    let pool = Pool::new(opts.clone());
-    let mut conn = timeout(CONNECT_TIMEOUT, pool.get_conn())
-        .await
-        .map_err(|_| anyhow!("MySQL connection timed out after {CONNECT_TIMEOUT:?}"))?
-        .context("MySQL connection failed")?;
+    let mut conn = timeout(
+        CONNECT_TIMEOUT,
+        MysqlClient::connect_with_policy(&opts, lax_tls, allow_internal_ips),
+    )
+    .await
+    .map_err(|_| anyhow!("MySQL connection timed out after {CONNECT_TIMEOUT:?}"))?
+    .context("MySQL connection failed")?;
 
     let mut risk_notes: Vec<String> = Vec::new();
 
     // ── 1. Identity ─────────────────────────────────────────────────────────
-    let current_user: String = conn
-        .query_first("SELECT CURRENT_USER()")
+    let current_user: String = query_first_col(&mut conn, "SELECT CURRENT_USER()")
         .await
         .context("Failed to query CURRENT_USER()")?
         .unwrap_or_else(|| "unknown".to_string());
 
     // ── 2. Server version ───────────────────────────────────────────────────
-    let server_version: String = conn
-        .query_first("SELECT VERSION()")
+    let server_version: String = query_first_col(&mut conn, "SELECT VERSION()")
         .await
         .unwrap_or(Some("unknown".to_string()))
         .unwrap_or_else(|| "unknown".to_string());
 
     // ── 3. Grants ───────────────────────────────────────────────────────────
     let grant_rows: Vec<String> =
-        conn.query("SHOW GRANTS FOR CURRENT_USER()").await.unwrap_or_else(|e| {
+        query_single_col(&mut conn, "SHOW GRANTS FOR CURRENT_USER()").await.unwrap_or_else(|e| {
             warn!("MySQL access-map: failed to query grants: {e}");
             risk_notes.push(format!("Grant enumeration failed: {e}"));
             Vec::new()
         });
 
     // ── 4. Databases (resources) ────────────────────────────────────────────
-    let databases: Vec<String> = conn.query("SHOW DATABASES").await.unwrap_or_else(|e| {
-        warn!("MySQL access-map: failed to list databases: {e}");
-        risk_notes.push(format!("Database enumeration failed: {e}"));
-        Vec::new()
-    });
+    let databases: Vec<String> =
+        query_single_col(&mut conn, "SHOW DATABASES").await.unwrap_or_else(|e| {
+            warn!("MySQL access-map: failed to list databases: {e}");
+            risk_notes.push(format!("Database enumeration failed: {e}"));
+            Vec::new()
+        });
 
     // Done with the connection — disconnect cleanly.
-    drop(conn);
-    pool.disconnect().await.ok();
+    conn.disconnect().await.ok();
 
     // ── Parse grants ────────────────────────────────────────────────────────
     let parsed_grants = parse_grants(&grant_rows);
@@ -208,6 +218,20 @@ pub async fn map_access_from_uri(uri: &str) -> Result<AccessMapResult> {
     })
 }
 
+async fn query_first_col(conn: &mut MysqlClient, sql: &str) -> Result<Option<String>> {
+    let rows = timeout(QUERY_TIMEOUT, conn.query_rows(sql))
+        .await
+        .map_err(|_| anyhow!("MySQL query timed out after {QUERY_TIMEOUT:?}"))??;
+    Ok(rows.into_iter().next().and_then(|mut r| r.drain(..).next().flatten()))
+}
+
+async fn query_single_col(conn: &mut MysqlClient, sql: &str) -> Result<Vec<String>> {
+    let rows = timeout(QUERY_TIMEOUT, conn.query_rows(sql))
+        .await
+        .map_err(|_| anyhow!("MySQL query timed out after {QUERY_TIMEOUT:?}"))??;
+    Ok(rows.into_iter().filter_map(|mut r| r.drain(..).next().flatten()).collect())
+}
+
 // ─── Grant parsing ──────────────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -223,7 +247,8 @@ fn parse_grants(grant_rows: &[String]) -> Vec<ParsedGrant> {
     let mut results = Vec::new();
 
     for row in grant_rows {
-        let upper = row.to_uppercase();
+        // ASCII case-folding preserves exact UTF-8 byte offsets for slicing `row`.
+        let upper = row.to_ascii_uppercase();
         // Skip proxy grants or other non-standard lines
         if !upper.starts_with("GRANT ") {
             continue;
@@ -239,7 +264,7 @@ fn parse_grants(grant_rows: &[String]) -> Vec<ParsedGrant> {
         let after_on = &row[on_idx + 4..]; // skip " ON "
 
         // Scope is everything up to the next " TO "
-        let to_upper = after_on.to_uppercase();
+        let to_upper = after_on.to_ascii_uppercase();
         let scope = match to_upper.find(" TO ") {
             Some(idx) => after_on[..idx].trim().to_string(),
             None => after_on.trim().to_string(),
@@ -247,7 +272,7 @@ fn parse_grants(grant_rows: &[String]) -> Vec<ParsedGrant> {
 
         let privileges: Vec<String> = priv_part
             .split(',')
-            .map(|s| s.trim().to_uppercase())
+            .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| !s.is_empty())
             .collect();
 
@@ -257,4 +282,25 @@ fn parse_grants(grant_rows: &[String]) -> Vec<ParsedGrant> {
     }
 
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_grants_handles_unicode_byte_length_changes_without_panicking() {
+        // `ß` uppercases to `SS` (2->2 bytes) while `İ` lowercases/uppercases across
+        // byte boundaries; `ı`/`ſ` also change byte length under Unicode `.to_uppercase()`.
+        let rows = vec![
+            "GRANT SELECT ON `große_ſ_db`.* TO 'user'@'%'".to_string(),
+            "GRANT ALL PRIVILEGES ON `straße`.`tbl` TO 'admin'@'localhost'".to_string(),
+        ];
+        let parsed = parse_grants(&rows);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].privileges, vec!["SELECT"]);
+        assert_eq!(parsed[0].scope, "`große_ſ_db`.*");
+        assert_eq!(parsed[1].privileges, vec!["ALL PRIVILEGES"]);
+        assert_eq!(parsed[1].scope, "`straße`.`tbl`");
+    }
 }

@@ -1,658 +1,174 @@
 //! Collection of small Liquid filters that make HTTP validations & API-signing templates easy
 
 mod crypto;
+mod microsoft_cask;
 
 pub use crypto::{TemplateWorkBudget, template_uses_crypto_filters};
 
 use base64::{Engine, engine::general_purpose};
-use bip39::{Language, Mnemonic};
 use crc32fast::Hasher;
 use hmac::{Hmac, KeyInit, Mac};
 use liquid_core::{
-    Display_filter, Error as LiquidError, Expression, Filter, FilterParameters, FilterReflection,
-    FromFilterParameters, ParseFilter, Result, Runtime, Value, ValueView,
+    Error as LiquidError, Expression, Filter, FilterReflection, ParseFilter, Result, Runtime,
+    Value, ValueView, parser::ParameterReflection,
 };
-
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use rand::{RngExt, distr::Alphanumeric};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384};
-use time::{
-    OffsetDateTime,
-    format_description::well_known::{Iso8601, Rfc2822},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-// -----------------------------------------------------------------------------
-// Declare Liquid filters with reflection and evaluation implementations.
-// -----------------------------------------------------------------------------
-macro_rules! static_filter {
-    // Stateless filter.
+pub(super) fn parse_positional_args(
+    mut args: liquid_core::parser::FilterArguments<'_>,
+    filter: &str,
+    min: usize,
+    max: usize,
+) -> Result<Vec<Expression>> {
+    if let Some((kw, _)) = args.keyword.next() {
+        return Err(LiquidError::with_msg(format!("{filter}: unexpected keyword argument `{kw}`")));
+    }
+    let collected: Vec<Expression> = args.positional.collect();
+    if collected.len() < min {
+        return Err(LiquidError::with_msg(format!("{filter}: missing required argument")));
+    }
+    if collected.len() > max {
+        return Err(LiquidError::with_msg(format!("{filter}: too many arguments")));
+    }
+    Ok(collected)
+}
+
+pub(super) fn eval_str_arg(expr: &Expression, runtime: &dyn Runtime) -> Result<String> {
+    Ok(expr.evaluate(runtime)?.to_kstr().into_string())
+}
+
+pub(super) fn eval_opt_str_arg(
+    expr: Option<&Expression>,
+    runtime: &dyn Runtime,
+) -> Result<Option<String>> {
+    match expr {
+        Some(expr) => Ok(Some(eval_str_arg(expr, runtime)?)),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn eval_int_arg(expr: &Expression, runtime: &dyn Runtime, filter: &str) -> Result<i64> {
+    let val = expr.evaluate(runtime)?;
+    val.as_scalar()
+        .and_then(|s| s.to_integer())
+        .ok_or_else(|| LiquidError::with_msg(format!("{filter}: invalid integer argument")))
+}
+
+fn eval_opt_usize_arg(
+    expr: Option<&Expression>,
+    runtime: &dyn Runtime,
+    filter: &str,
+) -> Result<Option<usize>> {
+    match expr {
+        Some(expr) => {
+            let int = eval_int_arg(expr, runtime, filter)?;
+            Ok(Some(if int < 0 { 0 } else { int as usize }))
+        }
+        None => Ok(None),
+    }
+}
+
+fn utc_now_parts() -> (i64, u32) {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(_) => (0, 0),
+    }
+}
+
+/// Howard Hinnant's civil-from-days algorithm for UTC timestamps without `time`.
+fn utc_civil_components(secs: i64) -> (i32, u8, u8, u8, u8, u8, usize) {
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400) as u32;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
+    let year = (y + i64::from(m <= 2)) as i32;
+    let dow = (days + 4).rem_euclid(7) as usize; // 1970-01-01 was Thursday (4)
     (
-        $(#[$outer:meta])*
-        $name:ident, $display:literal, $body:expr_2021
-    ) => {
-        $(#[$outer])*
-        #[derive(Debug, Clone, FilterReflection, ParseFilter, Default)]
-        #[filter(name = $display, description = $display, parsed($name))]
-        pub struct $name;
-
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, $display)
-            }
-        }
-        impl Filter for $name {
-            fn evaluate(
-                &self,
-                input: &dyn ValueView,
-                _runtime: &dyn Runtime,
-            ) -> Result<Value, LiquidError> {
-                Ok(Value::scalar($body(input)))
-            }
-        }
-    };
-
-    // Filter with stored fields.
-(
-    $(#[$outer:meta])*
-    $name:ident { $( $(#[$f_meta:meta])* $field:ident : $ty:ty ),+ $(,)? },
-    $display:literal,
-    $body:expr_2021
-) => {
-    $(#[$outer])*
-    #[derive(Debug, Clone, Default, FilterReflection, ParseFilter)]
-    #[filter(name = $display, description = $display, parsed($name))]
-    pub struct $name { $( $(#[$f_meta])* pub $field : $ty ),+ }
-
-    impl std::fmt::Display for $name {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, $display)
-        }
-    }
-    impl Filter for $name {
-        fn evaluate(
-            &self,
-            input: &dyn ValueView,
-            _runtime: &dyn Runtime,
-        ) -> Result<Value, LiquidError> {
-            Ok(Value::scalar($body(self, input)))
-        }
-    }
-};
+        year,
+        m,
+        d,
+        (secs_of_day / 3_600) as u8,
+        ((secs_of_day % 3_600) / 60) as u8,
+        (secs_of_day % 60) as u8,
+        dow,
+    )
 }
 
-#[derive(Debug, FilterParameters)]
-struct ReplaceArgs {
-    #[parameter(description = "The substring to search for.", arg_type = "str")]
-    from: Expression,
-    #[parameter(description = "The string to replace it with.", arg_type = "str")]
-    to: Expression,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "replace",
-    description = "Replaces every occurrence of a substring with another.",
-    parameters(ReplaceArgs),
-    parsed(ReplaceFilter)
-)]
-pub struct Replace;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "replace"]
-struct ReplaceFilter {
-    #[parameters]
-    args: ReplaceArgs,
-}
-
-impl Filter for ReplaceFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let from = args.from.to_kstr();
-        let to = args.to.to_kstr();
-        let input_str = input.to_kstr();
-        Ok(Value::scalar(input_str.replace(from.as_str(), to.as_str())))
-    }
-}
-
-mod microsoft_cask;
-
-#[derive(Debug, FilterParameters)]
-struct LstripCharsArgs {
-    #[parameter(
-        description = "Characters to remove from the start of the input.",
-        arg_type = "str"
-    )]
-    chars: Expression,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "lstrip_chars",
-    description = "Removes the provided characters from the beginning of the string.",
-    parameters(LstripCharsArgs),
-    parsed(LstripCharsFilter)
-)]
-pub struct LstripChars;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "lstrip_chars"]
-struct LstripCharsFilter {
-    #[parameters]
-    args: LstripCharsArgs,
-}
-
-impl Filter for LstripCharsFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let chars = args.chars.to_string();
-        let input_str = input.to_kstr();
-        let trimmed = input_str.trim_start_matches(|c| chars.contains(c)).to_string();
-        Ok(Value::scalar(trimmed))
-    }
-}
-
-// ── HMAC args ─────────────────────────────────────
-#[derive(Debug, FilterParameters)]
-struct HmacArgs {
-    #[parameter(description = "HMAC key", arg_type = "str")]
-    key: Expression,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "hmac_sha256",
-    description = "HMAC-SHA256 – returns Base64.",
-    parameters(HmacArgs),
-    parsed(HmacSha256Filter)
-)]
-pub struct HmacSha256;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "hmac_sha256"]
-struct HmacSha256Filter {
-    #[parameters]
-    args: HmacArgs,
-}
-
-impl Filter for HmacSha256Filter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        // Evaluate the arguments first…
-        let args = self.args.evaluate(runtime)?;
-        let key = args.key.to_kstr(); // evaluated to literal/variable value
-
-        // …then do the cryptography.
-        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
-        mac.update(input.to_kstr().as_bytes());
-        Ok(Value::scalar(
-            base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()),
-        ))
-    }
-}
-
-// ── HMAC-SHA256 with base64-encoded key ──────────────────────────────────
-#[derive(Debug, FilterParameters)]
-struct HmacB64KeyArgs {
-    #[parameter(description = "Base64-encoded HMAC key", arg_type = "str")]
-    key: Expression,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "hmac_sha256_b64key",
-    description = "HMAC-SHA256 with a base64-encoded key – decodes the key to raw bytes before signing. Returns Base64.",
-    parameters(HmacB64KeyArgs),
-    parsed(HmacSha256B64KeyFilter)
-)]
-pub struct HmacSha256B64Key;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "hmac_sha256_b64key"]
-struct HmacSha256B64KeyFilter {
-    #[parameters]
-    args: HmacB64KeyArgs,
-}
-
-impl Filter for HmacSha256B64KeyFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let key_b64 = args.key.to_kstr();
-
-        let key_bytes = general_purpose::STANDARD.decode(key_b64.as_bytes()).map_err(|e| {
-            LiquidError::with_msg(format!("hmac_sha256_b64key: invalid base64 key: {e}"))
-        })?;
-
-        let mut mac = Hmac::<Sha256>::new_from_slice(&key_bytes)
-            .map_err(|e| LiquidError::with_msg(format!("hmac_sha256_b64key: {e}")))?;
-        mac.update(input.to_kstr().as_bytes());
-        Ok(Value::scalar(general_purpose::STANDARD.encode(mac.finalize().into_bytes())))
-    }
-}
-
-// ── HMAC-SHA1 ─────────────────────────────────────────────
-#[derive(Debug, FilterParameters)]
-struct HmacSha1Args {
-    #[parameter(description = "HMAC key", arg_type = "str")]
-    key: Expression,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "hmac_sha1",
-    description = "HMAC-SHA1 – returns Base64.",
-    parameters(HmacSha1Args),
-    parsed(HmacSha1Filter)
-)]
-pub struct HmacSha1;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "hmac_sha1"]
-struct HmacSha1Filter {
-    #[parameters]
-    args: HmacSha1Args,
-}
-
-impl Filter for HmacSha1Filter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        // Evaluate the arguments first…
-        let args = self.args.evaluate(runtime)?;
-        let key = args.key.to_kstr();
-
-        // …then do the cryptography.
-        let mut mac = Hmac::<Sha1>::new_from_slice(key.as_bytes()).unwrap();
-        mac.update(input.to_kstr().as_bytes());
-        Ok(Value::scalar(
-            base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()),
-        ))
-    }
-}
-
-// ── HMAC-SHA384 ─────────────────────────────────────────────
-#[derive(Debug, FilterParameters)]
-struct Hmac384Args {
-    #[parameter(description = "HMAC key", arg_type = "str")]
-    key: Expression,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "hmac_sha384",
-    description = "HMAC-SHA384 – returns Base64.",
-    parameters(Hmac384Args),
-    parsed(HmacSha384Filter)
-)]
-pub struct HmacSha384;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "hmac_sha384"]
-struct HmacSha384Filter {
-    #[parameters]
-    args: Hmac384Args,
-}
-
-impl Filter for HmacSha384Filter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        // Evaluate the arguments first…
-        let args = self.args.evaluate(runtime)?;
-        let key = args.key.to_kstr(); // evaluated to literal/variable value
-
-        // …then do the cryptography.
-        let mut mac = Hmac::<Sha384>::new_from_slice(key.as_bytes()).unwrap();
-        mac.update(input.to_kstr().as_bytes());
-        Ok(Value::scalar(
-            base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()),
-        ))
-    }
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "hmac_sha384_hex",
-    description = "HMAC-SHA384 - returns lowercase hex.",
-    parameters(Hmac384Args),
-    parsed(HmacSha384HexFilter)
-)]
-pub struct HmacSha384Hex;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "hmac_sha384_hex"]
-struct HmacSha384HexFilter {
-    #[parameters]
-    args: Hmac384Args,
-}
-
-impl Filter for HmacSha384HexFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        use std::fmt::Write as _;
-
-        let args = self.args.evaluate(runtime)?;
-        let key = args.key.to_kstr();
-
-        let mut mac = Hmac::<Sha384>::new_from_slice(key.as_bytes()).unwrap();
-        mac.update(input.to_kstr().as_bytes());
-
-        let bytes = mac.finalize().into_bytes();
-        let mut hex = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-
-        Ok(Value::scalar(hex))
-    }
-}
-
-// ── random_string ────────────────────────────────
-#[derive(Debug, FilterParameters)]
-struct RandomStringArgs {
-    #[parameter(description = "Desired output length", arg_type = "integer")]
-    len: Option<Expression>,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "random_string",
-    description = "Random alphanumeric string (default 32 chars).",
-    parameters(RandomStringArgs),
-    parsed(RandomString)
-)]
-pub struct RandomStringFilter;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "random_string"]
-struct RandomString {
-    #[parameters]
-    args: RandomStringArgs,
-}
-
-impl Filter for RandomString {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let n = args
-            .len
-            .and_then(|value| {
-                let scalar = Value::scalar(value);
-                value_to_usize(&scalar)
-            })
-            .or_else(|| input.to_kstr().parse().ok())
-            .unwrap_or(32);
-
-        let value: String =
-            rand::rng().sample_iter(&Alphanumeric).take(n).map(char::from).collect();
-
-        Ok(Value::scalar(value))
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct SuffixArgs {
-    #[parameter(description = "Number of trailing characters to keep", arg_type = "integer")]
-    len: Option<Expression>,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "suffix",
-    description = "Return the suffix (last N characters) of the provided string.",
-    parameters(SuffixArgs),
-    parsed(Suffix)
-)]
-pub struct SuffixFilter;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "suffix"]
-struct Suffix {
-    #[parameters]
-    args: SuffixArgs,
-}
-
-impl Filter for Suffix {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let text = input.to_kstr();
-        let requested = args
-            .len
-            .and_then(|value| {
-                let scalar = Value::scalar(value);
-                value_to_usize(&scalar)
-            })
-            .unwrap_or_else(|| text.len());
-        if requested == 0 {
-            return Ok(Value::scalar(String::new()));
-        }
-
-        let mut chars: Vec<char> = text.chars().collect();
-        let keep = requested.min(chars.len());
-        chars.drain(0..chars.len().saturating_sub(keep));
-        Ok(Value::scalar(chars.into_iter().collect::<String>()))
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct PrefixArgs {
-    #[parameter(description = "Number of leading characters to keep", arg_type = "integer")]
-    len: Option<Expression>,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "prefix",
-    description = "Return the prefix (first N characters) of the provided string.",
-    parameters(PrefixArgs),
-    parsed(Prefix)
-)]
-pub struct PrefixFilter;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "prefix"]
-struct Prefix {
-    #[parameters]
-    args: PrefixArgs,
-}
-
-impl Filter for Prefix {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let text = input.to_kstr();
-        let requested = args
-            .len
-            .and_then(|value| {
-                let scalar = Value::scalar(value);
-                value_to_usize(&scalar)
-            })
-            .unwrap_or_else(|| text.len());
-        if requested == 0 {
-            return Ok(Value::scalar(String::new()));
-        }
-
-        let mut chars: Vec<char> = text.chars().collect();
-        chars.truncate(requested.min(chars.len()));
-        Ok(Value::scalar(chars.into_iter().collect::<String>()))
-    }
-}
-
-#[derive(Debug, Clone, Default, FilterReflection, ParseFilter)]
-#[filter(
-    name = "b64enc",
-    description = "Encodes the input string using Base64 encoding",
-    parsed(B64EncFilter)
-)]
-pub struct B64EncFilter;
-
-impl std::fmt::Display for B64EncFilter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "b64enc")
-    }
-}
-
-impl Filter for B64EncFilter {
-    fn evaluate(
-        &self,
-        input: &dyn ValueView,
-        _runtime: &dyn Runtime,
-    ) -> Result<Value, LiquidError> {
-        let input_str = input.to_kstr().into_owned();
-        let encoded = general_purpose::STANDARD.encode(input_str.as_bytes());
-        Ok(Value::scalar(encoded))
-    }
-}
-
-#[derive(Debug, Clone, Default, FilterReflection, ParseFilter)]
-#[filter(name = "b64dec", description = "Decodes a Base64 string", parsed(B64DecFilter))]
-pub struct B64DecFilter;
-
-impl std::fmt::Display for B64DecFilter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "b64dec")
-    }
-}
-
-impl Filter for B64DecFilter {
-    fn evaluate(
-        &self,
-        input: &dyn ValueView,
-        _runtime: &dyn Runtime,
-    ) -> Result<Value, LiquidError> {
-        let input_str = input.to_kstr();
-        match general_purpose::STANDARD.decode(input_str.as_bytes()) {
-            Ok(bytes) => Ok(Value::scalar(String::from_utf8_lossy(&bytes).to_string())),
-            Err(e) => Err(LiquidError::with_msg(e.to_string())),
-        }
-    }
-}
-
-// {{ "any" | newline }} → "\n"  (appends nothing, just returns a newline character)
-static_filter!(
-    /// Returns a single newline character. Useful inside YAML block scalars where
-    /// a literal newline in the template would break indentation.
-    NewlineFilter, "newline",
-    |_input: &dyn ValueView| -> String { "\n".to_string() }
-);
-
-// {{ TOKEN | bip39_valid }}
-static_filter!(
-    /// Return whether the input is a checksum-valid English BIP-39 mnemonic.
-    Bip39ValidFilter, "bip39_valid",
-    |input: &dyn ValueView| -> bool {
-        const MAX_MNEMONIC_BYTES: usize = 640;
-        let input = input.to_kstr();
-        if input.len() > MAX_MNEMONIC_BYTES {
-            return false;
-        }
-
-        // This contains the full mnemonic. Keep `Zeroizing`: the crypto-inventory Semgrep rule
-        // flags the crate generically, but wiping this temporary is intentional memory hygiene.
-        let normalized = Zeroizing::new(input.split_whitespace().collect::<Vec<_>>().join(" "));
-        Mnemonic::parse_in_normalized(Language::English, &normalized).is_ok()
-    }
-);
-
-static_filter!(
-    /// Check the Luhn checksum of at least two ASCII digits, ignoring spaces and hyphens.
-    LuhnValidFilter, "luhn_valid",
-    |input: &dyn ValueView| -> bool {
-        let input = input.to_kstr();
-        let mut count = 0usize;
-        let mut sum = 0u32;
-        for byte in input.bytes().rev() {
-            if matches!(byte, b' ' | b'-') {
-                continue;
-            }
-            if !byte.is_ascii_digit() {
-                return false;
-            }
-            let mut digit = u32::from(byte - b'0');
-            if count % 2 == 1 {
-                digit *= 2;
-                if digit > 9 {
-                    digit -= 9;
-                }
-            }
-            sum = (sum + digit) % 10;
-            count += 1;
-        }
-        count >= 2 && sum == 0
-    }
-);
-
-static_filter!(
-    /// Check generic IBAN structure and MOD-97 checksum, ignoring ASCII spaces and case.
-    /// Country registration, country-specific lengths, and account existence are not checked.
-    IbanValidFilter, "iban_valid",
-    |input: &dyn ValueView| -> bool {
-        // Normalize into a bounded stack buffer, without building a large decimal integer.
-        let input = input.to_kstr();
-        let mut normalized = [0u8; 34];
-        let mut len = 0;
-        for byte in input.bytes().filter(|&byte| byte != b' ') {
-            if len == normalized.len() || !byte.is_ascii_alphanumeric() {
-                return false;
-            }
-            normalized[len] = byte.to_ascii_uppercase();
-            len += 1;
-        }
-        if len < 5
-            || !normalized[..2].iter().all(u8::is_ascii_uppercase)
-            || !normalized[2..4].iter().all(u8::is_ascii_digit)
-        {
-            return false;
-        }
-        let check_digits = (normalized[2] - b'0') * 10 + normalized[3] - b'0';
-        if !(2..=98).contains(&check_digits) {
-            return false;
-        }
-        let mut remainder = 0u32;
-        for &byte in normalized[4..len].iter().chain(&normalized[..4]) {
-            remainder = if byte.is_ascii_digit() {
-                (remainder * 10 + u32::from(byte - b'0')) % 97
+fn input_to_u64(input: &dyn ValueView) -> u64 {
+    input
+        .as_scalar()
+        .and_then(|scalar| {
+            if let Some(int) = scalar.to_integer() {
+                Some(if int < 0 { 0 } else { int as u64 })
+            } else if let Some(float) = scalar.to_float() {
+                Some(if float.is_sign_negative() { 0 } else { float.floor() as u64 })
+            } else if let Some(boolean) = scalar.to_bool() {
+                Some(u64::from(boolean))
             } else {
-                (remainder * 100 + u32::from(byte - b'A' + 10)) % 97
-            };
-        }
-        remainder == 1
-    }
-);
-
-// -----------------------------------------------------------------------------
-// Authentication & Security
-// -----------------------------------------------------------------------------
-
-// {{ value | sha256 }} -- hex digest
-static_filter!(
-    /// SHA-256 hex digest.
-    Sha256Filter, "sha256",
-    |input: &dyn ValueView| -> String {
-        let mut h = Sha256::new();
-        h.update(input.to_kstr().as_bytes());
-        hex::encode(h.finalize())
-    }
-);
-
-// {{ value | sha256_b32 }} -- base32-encoded SHA-256 digest, optional length
-#[derive(Debug, FilterParameters)]
-struct Sha256B32Args {
-    #[parameter(
-        description = "Exact output length: truncates the Base32 text if longer, pads with '=' if shorter (output may not be valid RFC 4648 Base32)",
-        arg_type = "integer"
-    )]
-    len: Option<Expression>,
+                scalar.to_kstr().parse::<u64>().ok()
+            }
+        })
+        .or_else(|| input.to_kstr().parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "sha256_b32",
-    description = "SHA-256 digest encoded as RFC 4648 Base32 by default; with `len`, returns a Base32-alphabet checksum substring of the requested length (truncated or '='-padded), which may not be valid RFC 4648 Base32.",
-    parameters(Sha256B32Args),
-    parsed(Sha256B32)
-)]
-pub struct Sha256B32Filter;
+fn encode_radix(mut value: u64, alphabet: &[u8]) -> String {
+    if value == 0 {
+        return "0".to_string();
+    }
+    let radix = alphabet.len() as u64;
+    let mut buf = Vec::new();
+    while value > 0 {
+        buf.push(alphabet[(value % radix) as usize] as char);
+        value /= radix;
+    }
+    buf.iter().rev().collect()
+}
 
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "sha256_b32"]
-struct Sha256B32 {
-    #[parameters]
-    args: Sha256B32Args,
+fn encode_base62(value: u64) -> String {
+    encode_radix(value, b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+}
+
+fn encode_base36(value: u64) -> String {
+    encode_radix(value, b"0123456789abcdefghijklmnopqrstuvwxyz")
+}
+
+/// Hard ceiling for user-controlled output lengths in Liquid template filters to prevent
+/// excessive memory allocation when evaluating untrusted custom rules.
+const MAX_FILTER_OUTPUT_LEN: usize = 4096;
+
+fn validate_filter_output_len(len: usize, filter: &str) -> Result<usize, LiquidError> {
+    if len > MAX_FILTER_OUTPUT_LEN {
+        return Err(LiquidError::with_msg(format!(
+            "{filter} length {len} exceeds maximum allowed ({MAX_FILTER_OUTPUT_LEN})"
+        )));
+    }
+    Ok(len)
+}
+
+fn pad_left_zeros(s: String, width: usize) -> String {
+    if width <= s.len() {
+        return s;
+    }
+    let mut padded = String::with_capacity(width);
+    for _ in 0..(width - s.len()) {
+        padded.push('0');
+    }
+    padded.push_str(&s);
+    padded
 }
 
 fn encode_rfc4648_base32_padded(input: &[u8]) -> String {
@@ -661,7 +177,6 @@ fn encode_rfc4648_base32_padded(input: &[u8]) -> String {
     let mut pending = 0u16;
     let mut bits = 0u32;
     for &byte in input {
-        // At most four leftover bits plus this byte fit in the accumulator.
         pending = (pending << 8) | u16::from(byte);
         bits += 8;
         while bits >= 5 {
@@ -677,465 +192,6 @@ fn encode_rfc4648_base32_padded(input: &[u8]) -> String {
         output.push('=');
     }
     output
-}
-
-impl Filter for Sha256B32 {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let mut h = Sha256::new();
-        h.update(input.to_kstr().as_bytes());
-        let mut encoded = encode_rfc4648_base32_padded(&h.finalize());
-        if let Some(len) = args.len.and_then(|value| {
-            let scalar = Value::scalar(value);
-            value_to_usize(&scalar)
-        }) {
-            match encoded.len().cmp(&len) {
-                std::cmp::Ordering::Greater => encoded.truncate(len),
-                std::cmp::Ordering::Less => {
-                    for _ in 0..(len - encoded.len()) {
-                        encoded.push('=');
-                    }
-                }
-                std::cmp::Ordering::Equal => {}
-            }
-        }
-        Ok(Value::scalar(encoded))
-    }
-}
-
-static_filter!(
-    /// Compute the CRC32 of the input and return it as a decimal number.
-    Crc32Filter,
-    "crc32",
-    |input: &dyn ValueView| -> i64 {
-        let mut hasher = Hasher::new();
-        hasher.update(input.to_kstr().as_bytes());
-        i64::from(hasher.finalize())
-    }
-);
-
-#[derive(Debug, FilterParameters)]
-struct Crc32DecArgs {
-    #[parameter(
-        description = "Number of trailing decimal digits to return (zero padded)",
-        arg_type = "integer"
-    )]
-    digits: Option<Expression>,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "crc32_dec",
-    description = "Compute the CRC32 and optionally return the last N decimal digits.",
-    parameters(Crc32DecArgs),
-    parsed(Crc32Dec)
-)]
-pub struct Crc32DecFilter;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "crc32_dec"]
-struct Crc32Dec {
-    #[parameters]
-    args: Crc32DecArgs,
-}
-
-impl Filter for Crc32Dec {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let mut hasher = Hasher::new();
-        hasher.update(input.to_kstr().as_bytes());
-        let checksum = u128::from(hasher.finalize());
-
-        let digits = args
-            .digits
-            .and_then(|value| {
-                let scalar = Value::scalar(value);
-                value_to_usize(&scalar)
-            })
-            .unwrap_or(0);
-
-        if digits == 0 {
-            return Ok(Value::scalar(checksum.to_string()));
-        }
-
-        let clamped_digits = digits.min(38); // 10^38 fits within u128
-        let modulus = 10u128.pow(clamped_digits as u32);
-        let truncated = checksum % modulus;
-        let mut value = truncated.to_string();
-        if clamped_digits > value.len() {
-            let mut padded = String::with_capacity(clamped_digits);
-            for _ in 0..(clamped_digits - value.len()) {
-                padded.push('0');
-            }
-            padded.push_str(&value);
-            value = padded;
-        }
-
-        Ok(Value::scalar(value))
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct Crc32HexArgs {
-    #[parameter(
-        description = "Number of trailing hexadecimal digits to return (zero padded)",
-        arg_type = "integer"
-    )]
-    digits: Option<Expression>,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "crc32_hex",
-    description = "Compute the CRC32 and optionally return the last N hexadecimal digits.",
-    parameters(Crc32HexArgs),
-    parsed(Crc32Hex)
-)]
-pub struct Crc32HexFilter;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "crc32_hex"]
-struct Crc32Hex {
-    #[parameters]
-    args: Crc32HexArgs,
-}
-
-impl Filter for Crc32Hex {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let mut hasher = Hasher::new();
-        hasher.update(input.to_kstr().as_bytes());
-        let checksum = hasher.finalize();
-        let mut hex = format!("{checksum:08x}");
-
-        let digits = args
-            .digits
-            .and_then(|value| {
-                let scalar = Value::scalar(value);
-                value_to_usize(&scalar)
-            })
-            .unwrap_or(0);
-
-        if digits == 0 {
-            return Ok(Value::scalar(hex));
-        }
-
-        let clamped = digits.min(32);
-        if clamped > hex.len() {
-            let mut padded = String::with_capacity(clamped);
-            for _ in 0..(clamped - hex.len()) {
-                padded.push('0');
-            }
-            padded.push_str(&hex);
-            hex = padded;
-        } else {
-            let start = hex.len() - clamped;
-            hex = hex[start..].to_string();
-        }
-
-        Ok(Value::scalar(hex))
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct Crc32LeB64Args {
-    #[parameter(
-        description = "Number of leading characters from the Base64 string to keep",
-        arg_type = "integer"
-    )]
-    len: Option<Expression>,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "crc32_le_b64",
-    description = "Compute the CRC32, encode little-endian bytes as Base64, optionally truncating.",
-    parameters(Crc32LeB64Args),
-    parsed(Crc32LeB64)
-)]
-pub struct Crc32LeB64Filter;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "crc32_le_b64"]
-struct Crc32LeB64 {
-    #[parameters]
-    args: Crc32LeB64Args,
-}
-
-impl Filter for Crc32LeB64 {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let mut hasher = Hasher::new();
-        hasher.update(input.to_kstr().as_bytes());
-        let checksum = hasher.finalize();
-        let encoded = general_purpose::STANDARD.encode(checksum.to_le_bytes());
-
-        let output = if let Some(len) = args.len.and_then(|value| {
-            let scalar = Value::scalar(value);
-            value_to_usize(&scalar)
-        }) {
-            encoded.chars().take(len).collect::<String>()
-        } else {
-            encoded
-        };
-
-        Ok(Value::scalar(output))
-    }
-}
-
-#[derive(Debug, FilterParameters)]
-struct Base62Args {
-    #[parameter(
-        description = "Pad the encoded value to at least this width",
-        arg_type = "integer"
-    )]
-    width: Option<Expression>,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "base62",
-    description = "Encode the provided integer value using Base62.",
-    parameters(Base62Args),
-    parsed(Base62)
-)]
-pub struct Base62Filter;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "base62"]
-struct Base62 {
-    #[parameters]
-    args: Base62Args,
-}
-
-impl Filter for Base62 {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let value = input
-            .as_scalar()
-            .and_then(|scalar| {
-                if let Some(int) = scalar.to_integer() {
-                    Some(if int < 0 { 0 } else { int as u64 })
-                } else if let Some(float) = scalar.to_float() {
-                    Some(if float.is_sign_negative() { 0 } else { float.floor() as u64 })
-                } else if let Some(boolean) = scalar.to_bool() {
-                    Some(u64::from(boolean))
-                } else {
-                    scalar.to_kstr().to_string().parse::<u64>().ok()
-                }
-            })
-            .or_else(|| input.to_kstr().to_string().parse::<u64>().ok())
-            .unwrap_or(0);
-
-        let mut encoded = encode_base62(value);
-        if let Some(width) = args.width.and_then(|value| {
-            let scalar = Value::scalar(value);
-            value_to_usize(&scalar)
-        }) && encoded.len() < width
-        {
-            let mut padded = String::with_capacity(width);
-            for _ in 0..(width - encoded.len()) {
-                padded.push('0');
-            }
-            padded.push_str(&encoded);
-            encoded = padded;
-        }
-
-        Ok(Value::scalar(encoded))
-    }
-}
-
-fn encode_base62(mut value: u64) -> String {
-    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    if value == 0 {
-        return "0".to_string();
-    }
-    let mut buf = Vec::new();
-    while value > 0 {
-        let rem = (value % 62) as usize;
-        buf.push(ALPHABET[rem] as char);
-        value /= 62;
-    }
-    buf.iter().rev().collect()
-}
-
-fn value_to_usize(value: &Value) -> Option<usize> {
-    let view = value.as_view();
-    view.as_scalar()
-        .and_then(|scalar| {
-            if let Some(int) = scalar.to_integer() {
-                Some(if int < 0 { 0 } else { int as usize })
-            } else if let Some(float) = scalar.to_float() {
-                Some(if float.is_sign_negative() { 0 } else { float.floor() as usize })
-            } else if let Some(boolean) = scalar.to_bool() {
-                Some(if boolean { 1 } else { 0 })
-            } else {
-                scalar.to_kstr().parse::<usize>().ok()
-            }
-        })
-        .or_else(|| view.to_kstr().parse::<usize>().ok())
-}
-
-#[derive(Debug, FilterParameters)]
-struct Base36Args {
-    #[parameter(
-        description = "Pad the encoded value to at least this width",
-        arg_type = "integer"
-    )]
-    width: Option<Expression>,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "base36",
-    description = "Encode the provided integer value using Base36.",
-    parameters(Base36Args),
-    parsed(Base36)
-)]
-pub struct Base36Filter;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "base36"]
-struct Base36 {
-    #[parameters]
-    args: Base36Args,
-}
-
-impl Filter for Base36 {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let value = input
-            .as_scalar()
-            .and_then(|scalar| {
-                if let Some(int) = scalar.to_integer() {
-                    Some(if int < 0 { 0 } else { int as u64 })
-                } else if let Some(float) = scalar.to_float() {
-                    Some(if float.is_sign_negative() { 0 } else { float.floor() as u64 })
-                } else if let Some(boolean) = scalar.to_bool() {
-                    Some(u64::from(boolean))
-                } else {
-                    scalar.to_kstr().to_string().parse::<u64>().ok()
-                }
-            })
-            .or_else(|| input.to_kstr().to_string().parse::<u64>().ok())
-            .unwrap_or(0);
-
-        let mut encoded = encode_base36(value);
-        if let Some(width) = args.width.and_then(|value| {
-            let scalar = Value::scalar(value);
-            value_to_usize(&scalar)
-        }) && encoded.len() < width
-        {
-            let mut padded = String::with_capacity(width);
-            for _ in 0..(width - encoded.len()) {
-                padded.push('0');
-            }
-            padded.push_str(&encoded);
-            encoded = padded;
-        }
-
-        Ok(Value::scalar(encoded))
-    }
-}
-
-fn encode_base36(mut value: u64) -> String {
-    const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    if value == 0 {
-        return "0".to_string();
-    }
-    let mut buf = Vec::new();
-    while value > 0 {
-        let rem = (value % 36) as usize;
-        buf.push(ALPHABET[rem] as char);
-        value /= 36;
-    }
-    buf.iter().rev().collect()
-}
-
-// {{ value | b64url_enc }} – URL-safe base64 w/o padding
-static_filter!(
-    /// Base64 URL-safe (no ‘=’ padding).
-    B64UrlEncFilter, "b64url_enc",
-    |input: &dyn ValueView| -> String {
-        general_purpose::URL_SAFE_NO_PAD.encode(input.to_kstr().as_bytes())
-    }
-);
-
-// {{ value | b64url_dec }} – URL-safe base64 decode (with or without padding)
-#[derive(Debug, Clone, Default, FilterReflection, ParseFilter)]
-#[filter(
-    name = "b64url_dec",
-    description = "Decodes a URL-safe Base64 string (with or without padding)",
-    parsed(B64UrlDecFilter)
-)]
-pub struct B64UrlDecFilter;
-
-impl std::fmt::Display for B64UrlDecFilter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "b64url_dec")
-    }
-}
-
-impl Filter for B64UrlDecFilter {
-    fn evaluate(
-        &self,
-        input: &dyn ValueView,
-        _runtime: &dyn Runtime,
-    ) -> Result<Value, LiquidError> {
-        let input_str = input.to_kstr();
-        general_purpose::URL_SAFE_NO_PAD
-            .decode(input_str.as_bytes())
-            .or_else(|_| general_purpose::URL_SAFE.decode(input_str.as_bytes()))
-            .map(|bytes| Value::scalar(String::from_utf8_lossy(&bytes).to_string()))
-            .map_err(|e| LiquidError::with_msg(format!("b64url_dec: {e}")))
-    }
-}
-
-// {{ algo | jwt_header }} – e.g. “HS256” -- Base64URL-encoded header
-static_filter!(
-    /// Generate a minimal JWT header for the given alg.
-    JwtHeaderFilter, "jwt_header",
-    |input: &dyn ValueView| -> String {
-        let alg = input.to_kstr();
-        let json = serde_json::json!({ "typ": "JWT", "alg": alg });
-        general_purpose::URL_SAFE_NO_PAD.encode(json.to_string())
-    }
-);
-
-#[derive(Debug, FilterParameters)]
-struct RsaSha256Args {
-    #[parameter(
-        description = "Unencrypted PKCS#1 or PKCS#8 RSA private key PEM",
-        arg_type = "str"
-    )]
-    key: Expression,
-}
-
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "rsa_sha256",
-    description = "RSA PKCS#1 v1.5 with SHA-256 (RS256) – returns unpadded Base64URL.",
-    parameters(RsaSha256Args),
-    parsed(RsaSha256Filter)
-)]
-pub struct RsaSha256;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "rsa_sha256"]
-struct RsaSha256Filter {
-    #[parameters]
-    args: RsaSha256Args,
-}
-
-impl Filter for RsaSha256Filter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        Ok(Value::scalar(sign_rs256(
-            input.to_kstr().as_bytes(),
-            args.key.as_bytes(),
-            "rsa_sha256",
-        )?))
-    }
 }
 
 fn sign_rs256(message: &[u8], key_pem: &[u8], filter: &str) -> Result<String> {
@@ -1166,135 +222,673 @@ fn sign_rs256(message: &[u8], key_pem: &[u8], filter: &str) -> Result<String> {
     Ok(general_purpose::URL_SAFE_NO_PAD.encode(signature))
 }
 
-#[derive(Clone, ParseFilter, FilterReflection, Default)]
-#[filter(
-    name = "jwt_sign",
-    description = "Sign a JSON claims object as a complete RS256 JWT with an RSA private key PEM.",
-    parameters(RsaSha256Args),
-    parsed(JwtSignFilter)
-)]
-pub struct JwtSign;
-
-#[derive(Debug, FromFilterParameters, Display_filter)]
-#[name = "jwt_sign"]
-struct JwtSignFilter {
-    #[parameters]
-    args: RsaSha256Args,
-}
-
-impl Filter for JwtSignFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let args = self.args.evaluate(runtime)?;
-        let claims = input.to_kstr();
-        let value: serde_json::Value = serde_json::from_str(&claims)
-            .map_err(|_| LiquidError::with_msg("jwt_sign: expected a JSON claims object"))?;
-        if !value.is_object() {
-            return Err(LiquidError::with_msg("jwt_sign: expected a JSON claims object"));
+fn luhn_valid(input: &str) -> bool {
+    let mut count = 0usize;
+    let mut sum = 0u32;
+    for byte in input.bytes().rev() {
+        if matches!(byte, b' ' | b'-') {
+            continue;
         }
-        // Preserve caller-supplied claims exactly; timestamps and issuer remain explicit.
-        let header = general_purpose::URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"RS256"}"#);
-        let payload = general_purpose::URL_SAFE_NO_PAD.encode(claims.as_bytes());
-        let message = format!("{header}.{payload}");
-        let signature = sign_rs256(message.as_bytes(), args.key.as_bytes(), "jwt_sign")?;
-        Ok(Value::scalar(format!("{message}.{signature}")))
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Data Formatting
-// -----------------------------------------------------------------------------
-
-// {{ value | url_encode }}
-static_filter!(
-    /// Percent-encode for a URL.
-    UrlEncodeFilter, "url_encode",
-    |input: &dyn ValueView| -> String {
-        utf8_percent_encode(&input.to_kstr(), NON_ALPHANUMERIC).to_string()
-    }
-);
-
-// {{ value | json_escape }}
-static_filter!(
-    /// Escape string for JSON contexts.
-    JsonEscapeFilter, "json_escape",
-    |input: &dyn ValueView| -> String {
-        serde_json::to_string(&input.to_kstr().to_string()).unwrap_or_default()
-    }
-);
-
-// {{ "" | unix_timestamp }}
-static_filter!(
-    /// Current Unix epoch seconds.
-    UnixTimestampFilter, "unix_timestamp",
-    |_input: &dyn ValueView| -> i64 {
-        OffsetDateTime::now_utc().unix_timestamp()
-    }
-);
-
-// {{ "" | unix_timestamp_ms }}
-static_filter!(
-    /// Current Unix epoch milliseconds.
-    UnixTimestampMsFilter, "unix_timestamp_ms",
-    |_input: &dyn ValueView| -> i64 {
-        (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
-    }
-);
-
-// {{ "" | iso_timestamp_no_frac }}
-static_filter!(
-    /// Current ISO-8601 timestamp (UTC) with no fractional seconds.
-    IsoTimestampNoFracFilter, "iso_timestamp_no_frac",
-    |_input: &dyn ValueView| -> String {
-        let full = OffsetDateTime::now_utc()
-            .format(&Iso8601::DEFAULT)
-            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
-
-        // If there’s a fractional-second part, remove it but keep the trailing ‘Z’.
-        match full.split_once('.') {
-            Some((prefix, _)) => {
-                format!("{prefix}Z")
+        if !byte.is_ascii_digit() {
+            return false;
+        }
+        let mut digit = u32::from(byte - b'0');
+        if count % 2 == 1 {
+            digit *= 2;
+            if digit > 9 {
+                digit -= 9;
             }
-            None => full,
+        }
+        sum = (sum + digit) % 10;
+        count += 1;
+    }
+    count >= 2 && sum == 0
+}
+
+fn iban_valid(input: &str) -> bool {
+    let mut normalized = [0u8; 34];
+    let mut len = 0;
+    for byte in input.bytes().filter(|&byte| byte != b' ') {
+        if len == normalized.len() || !byte.is_ascii_alphanumeric() {
+            return false;
+        }
+        normalized[len] = byte.to_ascii_uppercase();
+        len += 1;
+    }
+    if len < 5
+        || !normalized[..2].iter().all(u8::is_ascii_uppercase)
+        || !normalized[2..4].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let check_digits = (normalized[2] - b'0') * 10 + normalized[3] - b'0';
+    if !(2..=98).contains(&check_digits) {
+        return false;
+    }
+    let mut remainder = 0u32;
+    for &byte in normalized[4..len].iter().chain(&normalized[..4]) {
+        remainder = if byte.is_ascii_digit() {
+            (remainder * 10 + u32::from(byte - b'0')) % 97
+        } else {
+            (remainder * 100 + u32::from(byte - b'A' + 10)) % 97
+        };
+    }
+    remainder == 1
+}
+
+fn bip39_valid(input: &str) -> bool {
+    crate::bip39::is_valid_english_mnemonic(input)
+}
+
+fn crc32_of(input: &dyn ValueView) -> u32 {
+    let mut hasher = Hasher::new();
+    hasher.update(input.to_kstr().as_bytes());
+    hasher.finalize()
+}
+
+const PARAMS_REPLACE: &[ParameterReflection] = &[
+    ParameterReflection {
+        name: "from",
+        description: "The substring to search for.",
+        is_optional: false,
+    },
+    ParameterReflection {
+        name: "to",
+        description: "The string to replace it with.",
+        is_optional: false,
+    },
+];
+const PARAMS_CHARS: &[ParameterReflection] = &[ParameterReflection {
+    name: "chars",
+    description: "Characters to remove from the start of the input.",
+    is_optional: false,
+}];
+const PARAMS_KEY: &[ParameterReflection] =
+    &[ParameterReflection { name: "key", description: "Key", is_optional: false }];
+const PARAMS_OPT_LEN: &[ParameterReflection] = &[ParameterReflection {
+    name: "len",
+    description: "Optional output length",
+    is_optional: true,
+}];
+
+#[derive(Debug, Clone, Copy)]
+enum BuiltinKind {
+    Replace,
+    LstripChars,
+    HmacSha256,
+    HmacSha256B64Key,
+    HmacSha1,
+    HmacSha384,
+    HmacSha384Hex,
+    RandomString,
+    Suffix,
+    Prefix,
+    B64Enc,
+    B64Dec,
+    Newline,
+    Bip39Valid,
+    LuhnValid,
+    IbanValid,
+    Sha256,
+    Sha256B32,
+    Crc32,
+    Crc32Dec,
+    Crc32Hex,
+    Crc32LeB64,
+    Base62,
+    Base36,
+    B64UrlEnc,
+    B64UrlDec,
+    JwtHeader,
+    RsaSha256,
+    JwtSign,
+    UrlEncode,
+    JsonEscape,
+    UnixTimestamp,
+    UnixTimestampMs,
+    IsoTimestampNoFrac,
+    IsoTimestamp,
+    Rfc1123Date,
+    Uuid,
+    MicrosoftCaskChecksumValid,
+}
+
+impl BuiltinKind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::LstripChars => "lstrip_chars",
+            Self::HmacSha256 => "hmac_sha256",
+            Self::HmacSha256B64Key => "hmac_sha256_b64key",
+            Self::HmacSha1 => "hmac_sha1",
+            Self::HmacSha384 => "hmac_sha384",
+            Self::HmacSha384Hex => "hmac_sha384_hex",
+            Self::RandomString => "random_string",
+            Self::Suffix => "suffix",
+            Self::Prefix => "prefix",
+            Self::B64Enc => "b64enc",
+            Self::B64Dec => "b64dec",
+            Self::Newline => "newline",
+            Self::Bip39Valid => "bip39_valid",
+            Self::LuhnValid => "luhn_valid",
+            Self::IbanValid => "iban_valid",
+            Self::Sha256 => "sha256",
+            Self::Sha256B32 => "sha256_b32",
+            Self::Crc32 => "crc32",
+            Self::Crc32Dec => "crc32_dec",
+            Self::Crc32Hex => "crc32_hex",
+            Self::Crc32LeB64 => "crc32_le_b64",
+            Self::Base62 => "base62",
+            Self::Base36 => "base36",
+            Self::B64UrlEnc => "b64url_enc",
+            Self::B64UrlDec => "b64url_dec",
+            Self::JwtHeader => "jwt_header",
+            Self::RsaSha256 => "rsa_sha256",
+            Self::JwtSign => "jwt_sign",
+            Self::UrlEncode => "url_encode",
+            Self::JsonEscape => "json_escape",
+            Self::UnixTimestamp => "unix_timestamp",
+            Self::UnixTimestampMs => "unix_timestamp_ms",
+            Self::IsoTimestampNoFrac => "iso_timestamp_no_frac",
+            Self::IsoTimestamp => "iso_timestamp",
+            Self::Rfc1123Date => "rfc1123_date",
+            Self::Uuid => "uuid",
+            Self::MicrosoftCaskChecksumValid => "microsoft_cask_checksum_valid",
         }
     }
+
+    const fn arity(self) -> (usize, usize) {
+        match self {
+            Self::Replace => (2, 2),
+            Self::LstripChars
+            | Self::HmacSha256
+            | Self::HmacSha256B64Key
+            | Self::HmacSha1
+            | Self::HmacSha384
+            | Self::HmacSha384Hex
+            | Self::RsaSha256
+            | Self::JwtSign => (1, 1),
+            Self::RandomString
+            | Self::Suffix
+            | Self::Prefix
+            | Self::Sha256B32
+            | Self::Crc32Dec
+            | Self::Crc32Hex
+            | Self::Crc32LeB64
+            | Self::Base62
+            | Self::Base36 => (0, 1),
+            _ => (0, 0),
+        }
+    }
+
+    const fn params(self) -> &'static [ParameterReflection] {
+        match self {
+            Self::Replace => PARAMS_REPLACE,
+            Self::LstripChars => PARAMS_CHARS,
+            Self::HmacSha256
+            | Self::HmacSha256B64Key
+            | Self::HmacSha1
+            | Self::HmacSha384
+            | Self::HmacSha384Hex
+            | Self::RsaSha256
+            | Self::JwtSign => PARAMS_KEY,
+            Self::RandomString
+            | Self::Suffix
+            | Self::Prefix
+            | Self::Sha256B32
+            | Self::Crc32Dec
+            | Self::Crc32Hex
+            | Self::Crc32LeB64
+            | Self::Base62
+            | Self::Base36 => PARAMS_OPT_LEN,
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BuiltinFilterParser(BuiltinKind);
+
+impl FilterReflection for BuiltinFilterParser {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn description(&self) -> &str {
+        self.0.name()
+    }
+
+    fn positional_parameters(&self) -> &'static [ParameterReflection] {
+        self.0.params()
+    }
+
+    fn keyword_parameters(&self) -> &'static [ParameterReflection] {
+        &[]
+    }
+}
+
+impl ParseFilter for BuiltinFilterParser {
+    fn parse(&self, args: liquid_core::parser::FilterArguments<'_>) -> Result<Box<dyn Filter>> {
+        let (min, max) = self.0.arity();
+        let parsed = parse_positional_args(args, self.0.name(), min, max)?;
+        Ok(Box::new(BuiltinFilter { kind: self.0, args: parsed }))
+    }
+
+    fn reflection(&self) -> &dyn FilterReflection {
+        self
+    }
+}
+
+#[derive(Debug)]
+struct BuiltinFilter {
+    kind: BuiltinKind,
+    args: Vec<Expression>,
+}
+
+impl std::fmt::Display for BuiltinFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind.name())
+    }
+}
+
+impl Filter for BuiltinFilter {
+    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
+        let filter = self.kind.name();
+        match self.kind {
+            BuiltinKind::Replace => {
+                let from = eval_str_arg(&self.args[0], runtime)?;
+                let to = eval_str_arg(&self.args[1], runtime)?;
+                Ok(Value::scalar(input.to_kstr().replace(&from, &to)))
+            }
+            BuiltinKind::LstripChars => {
+                let chars = eval_str_arg(&self.args[0], runtime)?;
+                let input_str = input.to_kstr();
+                Ok(Value::scalar(input_str.trim_start_matches(|c| chars.contains(c)).to_string()))
+            }
+            BuiltinKind::HmacSha256 => {
+                let key = eval_str_arg(&self.args[0], runtime)?;
+                let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
+                mac.update(input.to_kstr().as_bytes());
+                Ok(Value::scalar(general_purpose::STANDARD.encode(mac.finalize().into_bytes())))
+            }
+            BuiltinKind::HmacSha256B64Key => {
+                let key_b64 = eval_str_arg(&self.args[0], runtime)?;
+                let key_bytes =
+                    general_purpose::STANDARD.decode(key_b64.as_bytes()).map_err(|e| {
+                        LiquidError::with_msg(format!(
+                            "hmac_sha256_b64key: invalid base64 key: {e}"
+                        ))
+                    })?;
+                let mut mac = Hmac::<Sha256>::new_from_slice(&key_bytes)
+                    .map_err(|e| LiquidError::with_msg(format!("hmac_sha256_b64key: {e}")))?;
+                mac.update(input.to_kstr().as_bytes());
+                Ok(Value::scalar(general_purpose::STANDARD.encode(mac.finalize().into_bytes())))
+            }
+            BuiltinKind::HmacSha1 => {
+                let key = eval_str_arg(&self.args[0], runtime)?;
+                let mut mac = Hmac::<Sha1>::new_from_slice(key.as_bytes()).unwrap();
+                mac.update(input.to_kstr().as_bytes());
+                Ok(Value::scalar(general_purpose::STANDARD.encode(mac.finalize().into_bytes())))
+            }
+            BuiltinKind::HmacSha384 | BuiltinKind::HmacSha384Hex => {
+                let key = eval_str_arg(&self.args[0], runtime)?;
+                let mut mac = Hmac::<Sha384>::new_from_slice(key.as_bytes()).unwrap();
+                mac.update(input.to_kstr().as_bytes());
+                let bytes = mac.finalize().into_bytes();
+                let out = if matches!(self.kind, BuiltinKind::HmacSha384) {
+                    general_purpose::STANDARD.encode(bytes)
+                } else {
+                    hex::encode(bytes)
+                };
+                Ok(Value::scalar(out))
+            }
+            BuiltinKind::RandomString => {
+                let n = eval_opt_usize_arg(self.args.first(), runtime, filter)?
+                    .or_else(|| input.to_kstr().parse().ok())
+                    .unwrap_or(32);
+                let n = validate_filter_output_len(n, filter)?;
+                let value: String =
+                    rand::rng().sample_iter(&Alphanumeric).take(n).map(char::from).collect();
+                Ok(Value::scalar(value))
+            }
+            BuiltinKind::Suffix | BuiltinKind::Prefix => {
+                let text = input.to_kstr();
+                let requested = eval_opt_usize_arg(self.args.first(), runtime, filter)?
+                    .unwrap_or_else(|| text.len());
+                if requested == 0 {
+                    return Ok(Value::scalar(String::new()));
+                }
+                let mut chars: Vec<char> = text.chars().collect();
+                let keep = requested.min(chars.len());
+                if matches!(self.kind, BuiltinKind::Suffix) {
+                    chars.drain(0..chars.len().saturating_sub(keep));
+                } else {
+                    chars.truncate(keep);
+                }
+                Ok(Value::scalar(chars.into_iter().collect::<String>()))
+            }
+            BuiltinKind::B64Enc => {
+                Ok(Value::scalar(general_purpose::STANDARD.encode(input.to_kstr().as_bytes())))
+            }
+            BuiltinKind::B64Dec => {
+                let input_str = input.to_kstr();
+                match general_purpose::STANDARD.decode(input_str.as_bytes()) {
+                    Ok(bytes) => Ok(Value::scalar(String::from_utf8_lossy(&bytes).to_string())),
+                    Err(e) => Err(LiquidError::with_msg(e.to_string())),
+                }
+            }
+            BuiltinKind::Newline => Ok(Value::scalar("\n")),
+            BuiltinKind::Bip39Valid => Ok(Value::scalar(bip39_valid(&input.to_kstr()))),
+            BuiltinKind::LuhnValid => Ok(Value::scalar(luhn_valid(&input.to_kstr()))),
+            BuiltinKind::IbanValid => Ok(Value::scalar(iban_valid(&input.to_kstr()))),
+            BuiltinKind::MicrosoftCaskChecksumValid => {
+                Ok(Value::scalar(microsoft_cask::checksum_valid(input.to_kstr().as_bytes())))
+            }
+            BuiltinKind::Sha256 => {
+                Ok(Value::scalar(hex::encode(Sha256::digest(input.to_kstr().as_bytes()))))
+            }
+            BuiltinKind::Sha256B32 => {
+                let len = eval_opt_usize_arg(self.args.first(), runtime, filter)?
+                    .map(|len| validate_filter_output_len(len, filter))
+                    .transpose()?;
+                let mut encoded =
+                    encode_rfc4648_base32_padded(&Sha256::digest(input.to_kstr().as_bytes()));
+                if let Some(len) = len {
+                    match encoded.len().cmp(&len) {
+                        std::cmp::Ordering::Greater => encoded.truncate(len),
+                        std::cmp::Ordering::Less => {
+                            for _ in 0..(len - encoded.len()) {
+                                encoded.push('=');
+                            }
+                        }
+                        std::cmp::Ordering::Equal => {}
+                    }
+                }
+                Ok(Value::scalar(encoded))
+            }
+            BuiltinKind::Crc32 => Ok(Value::scalar(i64::from(crc32_of(input)))),
+            BuiltinKind::Crc32Dec => {
+                let checksum = u128::from(crc32_of(input));
+                let digits = eval_opt_usize_arg(self.args.first(), runtime, filter)?.unwrap_or(0);
+                if digits == 0 {
+                    return Ok(Value::scalar(checksum.to_string()));
+                }
+                let clamped = digits.min(38);
+                let truncated = checksum % 10u128.pow(clamped as u32);
+                Ok(Value::scalar(pad_left_zeros(truncated.to_string(), clamped)))
+            }
+            BuiltinKind::Crc32Hex => {
+                let hex = format!("{:08x}", crc32_of(input));
+                let digits = eval_opt_usize_arg(self.args.first(), runtime, filter)?.unwrap_or(0);
+                if digits == 0 {
+                    return Ok(Value::scalar(hex));
+                }
+                let clamped = digits.min(32);
+                let out = if clamped > hex.len() {
+                    pad_left_zeros(hex, clamped)
+                } else {
+                    hex[hex.len() - clamped..].to_string()
+                };
+                Ok(Value::scalar(out))
+            }
+            BuiltinKind::Crc32LeB64 => {
+                let encoded = general_purpose::STANDARD.encode(crc32_of(input).to_le_bytes());
+                let out = match eval_opt_usize_arg(self.args.first(), runtime, filter)? {
+                    Some(len) => encoded.chars().take(len).collect(),
+                    None => encoded,
+                };
+                Ok(Value::scalar(out))
+            }
+            BuiltinKind::Base62 | BuiltinKind::Base36 => {
+                let val = input_to_u64(input);
+                let encoded = if matches!(self.kind, BuiltinKind::Base62) {
+                    encode_base62(val)
+                } else {
+                    encode_base36(val)
+                };
+                let out = match eval_opt_usize_arg(self.args.first(), runtime, filter)? {
+                    Some(width) => {
+                        let width = validate_filter_output_len(width, filter)?;
+                        pad_left_zeros(encoded, width)
+                    }
+                    None => encoded,
+                };
+                Ok(Value::scalar(out))
+            }
+            BuiltinKind::B64UrlEnc => Ok(Value::scalar(
+                general_purpose::URL_SAFE_NO_PAD.encode(input.to_kstr().as_bytes()),
+            )),
+            BuiltinKind::B64UrlDec => {
+                let input_str = input.to_kstr();
+                general_purpose::URL_SAFE_NO_PAD
+                    .decode(input_str.as_bytes())
+                    .or_else(|_| general_purpose::URL_SAFE.decode(input_str.as_bytes()))
+                    .map(|bytes| Value::scalar(String::from_utf8_lossy(&bytes).to_string()))
+                    .map_err(|e| LiquidError::with_msg(format!("b64url_dec: {e}")))
+            }
+            BuiltinKind::JwtHeader => {
+                let alg = input.to_kstr();
+                let json = serde_json::json!({ "typ": "JWT", "alg": alg });
+                Ok(Value::scalar(general_purpose::URL_SAFE_NO_PAD.encode(json.to_string())))
+            }
+            BuiltinKind::RsaSha256 => {
+                let key = eval_str_arg(&self.args[0], runtime)?;
+                Ok(Value::scalar(sign_rs256(
+                    input.to_kstr().as_bytes(),
+                    key.as_bytes(),
+                    "rsa_sha256",
+                )?))
+            }
+            BuiltinKind::JwtSign => {
+                let key = eval_str_arg(&self.args[0], runtime)?;
+                let claims = input.to_kstr();
+                let value: serde_json::Value =
+                    serde_json::from_slice(claims.as_bytes()).map_err(|_| {
+                        LiquidError::with_msg("jwt_sign: expected a JSON claims object")
+                    })?;
+                if !value.is_object() {
+                    return Err(LiquidError::with_msg("jwt_sign: expected a JSON claims object"));
+                }
+                let header =
+                    general_purpose::URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"RS256"}"#);
+                let payload = general_purpose::URL_SAFE_NO_PAD.encode(claims.as_bytes());
+                let message = format!("{header}.{payload}");
+                let signature = sign_rs256(message.as_bytes(), key.as_bytes(), "jwt_sign")?;
+                Ok(Value::scalar(format!("{message}.{signature}")))
+            }
+            BuiltinKind::UrlEncode => Ok(Value::scalar(
+                utf8_percent_encode(&input.to_kstr(), NON_ALPHANUMERIC).to_string(),
+            )),
+            BuiltinKind::JsonEscape => Ok(Value::scalar(
+                serde_json::to_string(&input.to_kstr().to_string()).unwrap_or_default(),
+            )),
+            BuiltinKind::UnixTimestamp => Ok(Value::scalar(utc_now_parts().0)),
+            BuiltinKind::UnixTimestampMs => {
+                let (secs, nanos) = utc_now_parts();
+                Ok(Value::scalar(secs * 1_000 + i64::from(nanos / 1_000_000)))
+            }
+            BuiltinKind::IsoTimestampNoFrac => {
+                let (secs, _) = utc_now_parts();
+                let (y, m, d, hh, mm, ss, _) = utc_civil_components(secs);
+                Ok(Value::scalar(format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")))
+            }
+            BuiltinKind::IsoTimestamp => {
+                let (secs, nanos) = utc_now_parts();
+                let (y, m, d, hh, mm, ss, _) = utc_civil_components(secs);
+                Ok(Value::scalar(format!(
+                    "{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{nanos:09}Z"
+                )))
+            }
+            BuiltinKind::Rfc1123Date => {
+                const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+                const MONTHS: [&str; 12] = [
+                    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                    "Dec",
+                ];
+                let (secs, _) = utc_now_parts();
+                let (y, m, d, hh, mm, ss, dow) = utc_civil_components(secs);
+                Ok(Value::scalar(format!(
+                    "{}, {d:02} {} {y:04} {hh:02}:{mm:02}:{ss:02} GMT",
+                    DAYS[dow],
+                    MONTHS[usize::from(m - 1)],
+                )))
+            }
+            BuiltinKind::Uuid => Ok(Value::scalar(Uuid::new_v4().to_string())),
+        }
+    }
+}
+
+macro_rules! pub_filter_parser {
+    ($($(#[$meta:meta])* $name:ident => $kind:ident),+ $(,)?) => {
+        $(
+            $(#[$meta])*
+            #[derive(Debug, Clone, Default)]
+            pub struct $name;
+
+            impl FilterReflection for $name {
+                fn name(&self) -> &str { BuiltinKind::$kind.name() }
+                fn description(&self) -> &str { BuiltinKind::$kind.name() }
+                fn positional_parameters(&self) -> &'static [ParameterReflection] {
+                    BuiltinKind::$kind.params()
+                }
+                fn keyword_parameters(&self) -> &'static [ParameterReflection] { &[] }
+            }
+
+            impl ParseFilter for $name {
+                fn parse(
+                    &self,
+                    args: liquid_core::parser::FilterArguments<'_>,
+                ) -> Result<Box<dyn Filter>> {
+                    BuiltinFilterParser(BuiltinKind::$kind).parse(args)
+                }
+
+                fn reflection(&self) -> &dyn FilterReflection {
+                    self
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! pub_zero_arg_filter {
+    ($($(#[$meta:meta])* $name:ident => $kind:ident),+ $(,)?) => {
+        pub_filter_parser!($($(#[$meta])* $name => $kind),+);
+        $(
+            impl std::fmt::Display for $name {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str(BuiltinKind::$kind.name())
+                }
+            }
+
+            impl Filter for $name {
+                fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
+                    BuiltinFilter { kind: BuiltinKind::$kind, args: Vec::new() }
+                        .evaluate(input, runtime)
+                }
+            }
+        )+
+    };
+}
+
+pub_filter_parser!(
+    Replace => Replace,
+    LstripChars => LstripChars,
+    HmacSha256 => HmacSha256,
+    HmacSha256B64Key => HmacSha256B64Key,
+    HmacSha1 => HmacSha1,
+    HmacSha384 => HmacSha384,
+    HmacSha384Hex => HmacSha384Hex,
+    RandomStringFilter => RandomString,
+    SuffixFilter => Suffix,
+    PrefixFilter => Prefix,
+    Sha256B32Filter => Sha256B32,
+    Crc32DecFilter => Crc32Dec,
+    Crc32HexFilter => Crc32Hex,
+    Crc32LeB64Filter => Crc32LeB64,
+    Base62Filter => Base62,
+    Base36Filter => Base36,
+    RsaSha256 => RsaSha256,
+    JwtSign => JwtSign,
 );
 
-// {{ "" | iso_timestamp }}
-static_filter!(
+pub_zero_arg_filter!(
+    B64EncFilter => B64Enc,
+    B64DecFilter => B64Dec,
+    /// Returns a single newline character.
+    NewlineFilter => Newline,
+    /// Return whether the input is a checksum-valid English BIP-39 mnemonic.
+    Bip39ValidFilter => Bip39Valid,
+    /// Check the Luhn checksum of at least two ASCII digits, ignoring spaces and hyphens.
+    LuhnValidFilter => LuhnValid,
+    /// Check generic IBAN structure and MOD-97 checksum, ignoring ASCII spaces and case.
+    IbanValidFilter => IbanValid,
+    /// SHA-256 hex digest.
+    Sha256Filter => Sha256,
+    /// Compute the CRC32 of the input and return it as a decimal number.
+    Crc32Filter => Crc32,
+    /// Base64 URL-safe (no '=' padding).
+    B64UrlEncFilter => B64UrlEnc,
+    B64UrlDecFilter => B64UrlDec,
+    /// Generate a minimal JWT header for the given alg.
+    JwtHeaderFilter => JwtHeader,
+    /// Percent-encode for a URL.
+    UrlEncodeFilter => UrlEncode,
+    /// Escape string for JSON contexts.
+    JsonEscapeFilter => JsonEscape,
+    /// Current Unix epoch seconds.
+    UnixTimestampFilter => UnixTimestamp,
+    /// Current Unix epoch milliseconds.
+    UnixTimestampMsFilter => UnixTimestampMs,
+    /// Current ISO-8601 timestamp (UTC) with no fractional seconds.
+    IsoTimestampNoFracFilter => IsoTimestampNoFrac,
     /// Current ISO-8601 timestamp (UTC).
-    IsoTimestampFilter, "iso_timestamp",
-    |_input: &dyn ValueView| -> String {
-        OffsetDateTime::now_utc()
-            .format(&Iso8601::DEFAULT)
-            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
-    }
-);
-
-// {{ "" | rfc1123_date }}
-static_filter!(
+    IsoTimestampFilter => IsoTimestamp,
     /// Current RFC-1123 timestamp in GMT.
-    Rfc1123DateFilter, "rfc1123_date",
-    |_input: &dyn ValueView| -> String {
-        let rendered = OffsetDateTime::now_utc()
-            .format(&Rfc2822)
-            .unwrap_or_else(|_| "Thu, 01 Jan 1970 00:00:00 +0000".into());
-        rendered
-            .strip_suffix(" +0000")
-            .map(|prefix| format!("{prefix} GMT"))
-            .unwrap_or(rendered)
-    }
-);
-
-// -----------------------------------------------------------------------------
-// Request Uniqueness
-// -----------------------------------------------------------------------------
-
-// {{ "" | uuid }}
-static_filter!(
+    Rfc1123DateFilter => Rfc1123Date,
     /// Generate random UUID-v4.
-    UuidFilter, "uuid",
-    |_input: &dyn ValueView| -> String { Uuid::new_v4().to_string() }
+    UuidFilter => Uuid,
 );
+
+const ALL_BUILTIN_KINDS: &[BuiltinKind] = &[
+    BuiltinKind::Replace,
+    BuiltinKind::B64UrlEnc,
+    BuiltinKind::B64UrlDec,
+    BuiltinKind::Sha256,
+    BuiltinKind::Sha256B32,
+    BuiltinKind::UrlEncode,
+    BuiltinKind::JsonEscape,
+    BuiltinKind::UnixTimestamp,
+    BuiltinKind::UnixTimestampMs,
+    BuiltinKind::IsoTimestamp,
+    BuiltinKind::IsoTimestampNoFrac,
+    BuiltinKind::Rfc1123Date,
+    BuiltinKind::Uuid,
+    BuiltinKind::MicrosoftCaskChecksumValid,
+    BuiltinKind::Bip39Valid,
+    BuiltinKind::LuhnValid,
+    BuiltinKind::IbanValid,
+    BuiltinKind::JwtHeader,
+    BuiltinKind::RsaSha256,
+    BuiltinKind::JwtSign,
+    BuiltinKind::B64Enc,
+    BuiltinKind::B64Dec,
+    BuiltinKind::Newline,
+    BuiltinKind::RandomString,
+    BuiltinKind::Suffix,
+    BuiltinKind::Prefix,
+    BuiltinKind::LstripChars,
+    BuiltinKind::Crc32,
+    BuiltinKind::Crc32Dec,
+    BuiltinKind::Crc32Hex,
+    BuiltinKind::Crc32LeB64,
+    BuiltinKind::Base62,
+    BuiltinKind::Base36,
+    BuiltinKind::HmacSha256,
+    BuiltinKind::HmacSha256B64Key,
+    BuiltinKind::HmacSha1,
+    BuiltinKind::HmacSha384,
+    BuiltinKind::HmacSha384Hex,
+];
 
 /// Register every Kingfisher filter, including the cryptographic adapters used by
 /// validation and revocation templates.
@@ -1303,50 +897,16 @@ pub fn register_all(builder: liquid::ParserBuilder) -> liquid::ParserBuilder {
 }
 
 /// Preserve legacy checksum filters and add the inexpensive SHA-2 and HMAC helpers.
-pub(crate) fn register_checksum_filters(builder: liquid::ParserBuilder) -> liquid::ParserBuilder {
+pub(crate) fn register_checksum_filters(
+    mut builder: liquid::ParserBuilder,
+) -> liquid::ParserBuilder {
+    for &kind in ALL_BUILTIN_KINDS {
+        builder = builder.filter(BuiltinFilterParser(kind));
+    }
+    for &kind in crypto::CHECKSUM_CRYPTO_FILTERS {
+        builder = builder.filter(crypto::CryptoFilterParser(kind));
+    }
     builder
-        // zero-arg helpers
-        .filter(Replace)
-        .filter(B64UrlEncFilter)
-        .filter(B64UrlDecFilter)
-        .filter(Sha256Filter)
-        .filter(Sha256B32Filter)
-        .filter(UrlEncodeFilter)
-        .filter(JsonEscapeFilter)
-        .filter(UnixTimestampFilter)
-        .filter(UnixTimestampMsFilter)
-        .filter(IsoTimestampFilter)
-        .filter(IsoTimestampNoFracFilter)
-        .filter(Rfc1123DateFilter)
-        .filter(UuidFilter)
-        .filter(microsoft_cask::MicrosoftCaskChecksumValidFilter)
-        .filter(Bip39ValidFilter)
-        .filter(LuhnValidFilter)
-        .filter(IbanValidFilter)
-        .filter(JwtHeaderFilter)
-        .filter(RsaSha256)
-        .filter(JwtSign)
-        .filter(B64EncFilter)
-        .filter(B64DecFilter)
-        .filter(NewlineFilter)
-        .filter(RandomStringFilter)
-        .filter(SuffixFilter)
-        .filter(PrefixFilter)
-        .filter(LstripChars)
-        .filter(Crc32Filter)
-        .filter(Crc32DecFilter)
-        .filter(Crc32HexFilter)
-        .filter(Crc32LeB64Filter)
-        .filter(Base62Filter)
-        .filter(Base36Filter)
-        .filter(HmacSha256)
-        .filter(HmacSha256B64Key)
-        .filter(HmacSha1)
-        .filter(HmacSha384)
-        .filter(HmacSha384Hex)
-        .filter(crypto::Sha384Hex)
-        .filter(crypto::Sha512Hex)
-        .filter(crypto::HmacSha512)
 }
 
 #[cfg(test)]
@@ -1358,7 +918,6 @@ mod tests {
     use regex::Regex;
     use sha1::Sha1;
     use sha2::{Digest, Sha256, Sha384};
-    use time::OffsetDateTime;
 
     use super::*;
 
@@ -1701,7 +1260,7 @@ mod tests {
                 [key.to_pkcs1_pem(line_ending).unwrap(), key.to_pkcs8_pem(line_ending).unwrap()]
             {
                 let globals = object!({ "TOKEN": pem.as_str(), "APP_ID": "12345" });
-                let before = OffsetDateTime::now_utc().unix_timestamp();
+                let before = utc_now_parts().0;
                 let rendered = template.render(&globals).unwrap();
                 let token = rendered.strip_prefix("Bearer ").unwrap();
                 let (message, signature) = token.rsplit_once('.').unwrap();
@@ -1723,7 +1282,7 @@ mod tests {
                 assert_eq!(claims["iss"], "12345");
                 let iat = claims["iat"].as_i64().unwrap();
                 assert!(iat >= before - 60);
-                assert!(iat <= OffsetDateTime::now_utc().unix_timestamp() - 60);
+                assert!(iat <= utc_now_parts().0 - 60);
                 assert_eq!(claims["exp"].as_i64().unwrap() - iat, 600);
             }
         }
@@ -1832,28 +1391,48 @@ mod tests {
         assert_eq!(out.len(), 10);
     }
 
+    #[test]
+    fn filters_reject_excessive_output_lengths() {
+        let p = parser();
+        for tmpl in [
+            r#"{{ "" | random_string: 1000000000 }}"#,
+            r#"{{ "1000000000" | random_string }}"#,
+            r#"{{ "hello" | sha256_b32: 1000000000 }}"#,
+            r#"{{ 42 | base62: 1000000000 }}"#,
+            r#"{{ 42 | base36: 1000000000 }}"#,
+        ] {
+            let parsed = p.parse(tmpl).unwrap();
+            let err = parsed.render(&object!({})).unwrap_err().to_string();
+            assert!(
+                err.contains("exceeds maximum allowed"),
+                "expected length cap error for {tmpl}, got: {err}"
+            );
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Time helpers
     // -------------------------------------------------------------------------
     #[test]
     fn unix_timestamp_filter_is_nowish() {
         let tmpl_val: i64 = render(r#"{{ "" | unix_timestamp }}"#).parse().unwrap();
-        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let now = utc_now_parts().0;
         assert!((now - tmpl_val).abs() < 5, "timestamp differs by >5 s");
     }
 
     #[test]
     fn unix_timestamp_ms_filter_is_nowish() {
         let tmpl_val: i64 = render(r#"{{ "" | unix_timestamp_ms }}"#).parse().unwrap();
-        let now = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        let (secs, nanos) = utc_now_parts();
+        let now = secs * 1_000 + i64::from(nanos / 1_000_000);
         assert!((now - tmpl_val).abs() < 5_000, "timestamp differs by >5 s");
     }
 
     #[test]
     fn iso_timestamp_filter_parses() {
         let out = render(r#"{{ "" | iso_timestamp }}"#);
-        // Parse to make sure it’s valid ISO-8601
-        assert!(OffsetDateTime::parse(&out, &Iso8601::DEFAULT).is_ok());
+        let iso_re = Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$").unwrap();
+        assert!(iso_re.is_match(&out), "unexpected ISO-8601 timestamp: {out}");
     }
 
     // -------------------------------------------------------------------------
@@ -1916,8 +1495,11 @@ mod tests {
     fn rfc1123_date_filter_format() {
         let out = render(r#"{{ "" | rfc1123_date }}"#);
         assert!(out.ends_with(" GMT"), "unexpected RFC-1123 date: {out}");
-        let normalized = out.replace(" GMT", " +0000");
-        assert!(OffsetDateTime::parse(&normalized, &Rfc2822).is_ok());
+        let re = Regex::new(
+            r"^(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$",
+        )
+        .unwrap();
+        assert!(re.is_match(&out), "unexpected RFC-1123 date: {out}");
     }
     // -------------------------------------------------------------------------
     // Replace filter
@@ -1944,7 +1526,7 @@ mod tests {
     fn iso_timestamp_no_frac_filter() {
         let ts = render(r#"{{ "" | iso_timestamp_no_frac }}"#);
         assert!(!ts.contains('.'), "timestamp should not include fractional seconds: {ts}");
-        // Verify it’s still valid ISO-8601
-        assert!(OffsetDateTime::parse(&ts, &Iso8601::DEFAULT).is_ok());
+        let iso_re = Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$").unwrap();
+        assert!(iso_re.is_match(&ts), "unexpected ISO-8601 timestamp: {ts}");
     }
 }

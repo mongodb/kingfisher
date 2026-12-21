@@ -4,81 +4,89 @@
     "crates/kingfisher-rules/LICENSE": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
     "crates/kingfisher-rules/data/betterleaks-words.txt.gz": "d4dd5530d98f4ff343864ed71cfc0064abeae34e4f078edc0b46590c2da8fb47",
     "crates/kingfisher-rules/data/betterleaks.toml.gz": "6e802ed01d71384f3e4be64df8152a1713fde9f843c5217c0078ff5b45d96edd",
-    "crates/kingfisher-rules/data/cl100k-base.bin.gz": "51a6e014afdef1ebd5b6e255ee9426da02768169cdb4fa9d365f7dfc6605716c",
+    "crates/kingfisher-rules/data/cl100k-base.bin.gz": "25a458606a2c136a1d95e30af30a417fe0aee64250b2756300a984b585b285c9",
     "crates/kingfisher-rules/data/wordfreq-LICENSE.txt": "28a9529c7d0bb4dc51f4bf5c116a3d16ef247a052f7591466768ddf563fd1cf5",
     "crates/kingfisher-rules/data/wordfreq-NOTICE.md": "d9b104dafe63886af55e7cea7484824e32e12d4e1f57f319923dd643b36d6b15",
-    "crates/kingfisher-rules/generated/NOTICES.txt": "03607a4f7e80c900bea4e1d6e4fdd2e36ad59f01b15a726f3949aab0fb3c7723",
-    "crates/kingfisher-rules/generated/builtin-rules.gz": "fc41d4c3d2b176247992bd103de8f2c3a0dd8ec90f2c187ae11e66d18b8b893f",
-    "crates/kingfisher-rules/generated/rules/betterleaks.yml": "d1b8af72b7a866209838af00149741ad858b3b6e45e11aed9f2dc06bdaf09227",
-    "crates/kingfisher-rules/generated/rules/kingfisher.yml": "3a2c68046495770d67f43b3a5bba64d4bf585026cd5498717ad835e62c0a5c04",
-    "crates/kingfisher-rules/generated/rules/veles.yml": "60402de361c9512b392122e5cef9f2f7eba8eaa1fcf93e39369e33c361737ad2",
-    "crates/kingfisher-rules/generated/upstream-sources.json.gz": "dbf935477deaf1a1e1e37776c9ecb7f75634aa1b42e60329b156ce8b1c3c3246",
+    "crates/kingfisher-rules/generated/NOTICES.txt": "ebc8fd73bcf11945cc117f6c0536ab71db34ee56116093969854f83cb297e467",
+    "crates/kingfisher-rules/generated/builtin-rules.gz": "27dc13b2b32650af1bb179d08bd34ec060c3c904c5ed78ff6438f13d2d3f86d0",
+    "crates/kingfisher-rules/generated/rules/betterleaks.yml": "d67363f7d7083a775cc16e463c032763fd76d60b2490dcbba90159d349425aa6",
+    "crates/kingfisher-rules/generated/rules/kingfisher.yml": "a0c12889fe20d67ba302d5e1ad498e592dba1ae5f2eb9da4f078c850029885c6",
+    "crates/kingfisher-rules/generated/rules/veles.yml": "7bd6928882650f81b57e748d0715c314d3798ab76eb6968f4ab69663756b2af5",
+    "crates/kingfisher-rules/generated/upstream-sources.json.gz": "5fe1c01a9e0f3ee835c06b6f9753717dd6c9ba422ebd2f14cf4af027d5c86dd3",
     "crates/kingfisher-scanner/LICENSE": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
-    "docs-site/docs/rules/builtin-rules.md": "5da071f08242d5e47e12fd521c9a17b5c414ebd82a3acd6408aca12f3bad356e"
+    "docs-site/docs/rules/builtin-rules.md": "0f4dc5f13fd65440c39bb30de46f7291f7e311accd2f1b333aafcae4d7df9040"
   },
   "betterleaks": {
     "license": "MIT",
     "repository": "https://github.com/betterleaks/betterleaks",
     "revision": "bc75d2b1c15aa90276023ec7fd4c61ef5853af76"
   },
-  "bundle_format": "gzip / KFRULES v1 / generated YAML",
+  "bip39_english": {
+    "license": "CC0-1.0",
+    "source": "https://github.com/rust-bitcoin/rust-bip39/blob/4f182f06ce7ed707b547dbecc20128373200a89a/src/language/english.rs",
+    "wordlist_sha256": "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
+  },
+  "bundle_format": "gzip / KFRULES v1 / compact JSON with shared filters",
   "generator_input_sha256": {
-    "Cargo.lock": "555eb904aa8e4d560ba2b2cbac94f86add46263966c3f37ff06c5335be78b92d",
-    "Cargo.toml": "d347801bf641b18702aef300ebd70c4e26ad83dc735c0cdba45768ab062a0537",
+    "Cargo.lock": "60965067884ceaac7749791a6e280e5424e75b46be3b13a96f07a6970f421f26",
+    "Cargo.toml": "4dc8c4466da1558bad42d081072f8699d2bc7842325675b60bcf6d1fa36e5a0c",
     "LICENSE": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
-    "crates/kingfisher-rules/Cargo.toml": "f2abccd1c6fc74a26ec904051dfe40ca4ff3aa3f2279e91f5691793475f46bcf",
-    "crates/kingfisher-rules/build_support/betterleaks.rs": "b2e92bc4df0168d44cfbeb4c94b136d9f8627bc75583ad0be305f06a7409bc69",
-    "crates/kingfisher-rules/build_support/builtin_docs.rs": "c4ba6dbd65f74c76857bedb8d1e320cd202dc6202207bb10bb779297dbaf6eda",
-    "crates/kingfisher-rules/build_support/imported_capabilities.rs": "0517715c211437050087289f79e94881dd75d6552827354457a9a224d9d45317",
-    "crates/kingfisher-rules/build_support/tokenizer_data.rs": "bf59883d98e15bbb7bd220c7c2397e00f110faa2467f22fcbb60571c6ac6745a",
-    "crates/kingfisher-rules/build_support/veles.rs": "6fdcaa74970fedaaa5b5b0394289e8c451aef9ed72e86dfe4e2d1d2aa8db198b",
+    "crates/kingfisher-rules/Cargo.toml": "4e475427a22e4474907f9825eb6494b07265836ce8e279f4f01e623a5d323519",
+    "crates/kingfisher-rules/build.rs": "abc1a7f447a1d9ddec698557ea39a9190312f61261d809a9dd4b7f8fa3b83d1a",
+    "crates/kingfisher-rules/build_support/betterleaks.rs": "4851ecf0e0586a835ceaf517cd850fad0c946e4140bfd6071b86bd105bca2123",
+    "crates/kingfisher-rules/build_support/builtin_docs.rs": "66332b8ba26b70d2fd2b6647e50ecab3901562710919b2c37496aa942a4ec595",
+    "crates/kingfisher-rules/build_support/imported_capabilities.rs": "fd4390a54cb18c45ef6c6097a7663e9ee908e609019e9a74c6f650d5def4ae21",
+    "crates/kingfisher-rules/build_support/tokenizer_data.rs": "65fccc08206968558ea8ea7db82b5ff4deccb0612223a04740aa8e81f617cb11",
+    "crates/kingfisher-rules/build_support/veles.rs": "dad4cfb20504a06d1e3b77e9a8879c420526520e36f1473fbc364ed8f62d9609",
     "crates/kingfisher-rules/data/betterleaks-words.md": "49b96d6d46b80a600a8e7f344400f066be43d2dac952ed21897f67110640f5c1",
+    "crates/kingfisher-rules/data/bip39-english.txt.gz": "975a524a72273a57f0683d13826b0520cebcac167cadea5a8ea7184b8d7e8562",
     "crates/kingfisher-rules/data/cl100k-LICENSE.txt": "4d0ae807369a574d62947e031aff1f272124eb30daaf6a92b0260f36846a1c1d",
-    "crates/kingfisher-rules/data/imported-rules-capabilities.yml": "3ab997979333c0fb599b90dc758a9f3545b273d858dcf6c1baa6e86385a868f3",
+    "crates/kingfisher-rules/data/imported-rules-capabilities.yml": "daf0ceae6d6ee915cb6acc983efdb7c5070e7d807b7d51449dcd6d7390ff56c5",
     "crates/kingfisher-rules/data/kingfisher-rules.md": "7ffd8806aeb174278fd14087898f09c09f0f86f789f6cf98b8623bf7f7174110",
     "crates/kingfisher-rules/data/kingfisher-rules.yml": "12a5b53962fdcb8572a22d9b320531d6b7cec604f9c54cdca5239edcd833d192",
-    "crates/kingfisher-rules/data/veles-rules.yml": "7b25a370b7d84e4c9b875237e9cd9ca330bb7ffcd3d8bc430e7d52ebb4df6598",
-    "custom-rules/llm-providers/PROVENANCE.md": "6feaf916f0b5dc8f98f2949826904850074d11e71db40c1c15a895d338fda5e5",
-    "custom-rules/llm-providers/amp.yml": "40e17ad95f35857a841bcbf7e557ebd69796184bbf8487bc514b2449e06af5db",
+    "crates/kingfisher-rules/data/legacy-rule-aliases.yml": "e8bc48c4ab2e0c0f171e838ee38ed61dba054f060d9da60fb84bc9aa17a85071",
+    "crates/kingfisher-rules/data/veles-rules.yml": "db9b746c87ceb174ec49a90cfc56aae40389c59afd5a106e5b527b35f49d5237",
+    "custom-rules/llm-providers/PROVENANCE.md": "1d445ab4b5fb216332d98558527f02e3f6f21951a0e4c9b212240514d6a4fedc",
+    "custom-rules/llm-providers/amp.yml": "8b287cfd2dc89108159cb8246e050a03eeda01198336987a280a32597fb8d73e",
     "custom-rules/llm-providers/attio.yml": "8da29bf072964e2dc00d5258f894cc296138ced4c832a30df5181eacdcc4fd72",
-    "custom-rules/llm-providers/azure-openai.yml": "33da98f2bc2adc5904c9b47520191595e13a5182d3bdce5603f453f84ab73ca4",
-    "custom-rules/llm-providers/baseten.yml": "1b4dcc4e71e9a9ea6822bcf51e52ed15b4184f4f04b3b03737e15a2f93307fc1",
+    "custom-rules/llm-providers/azure-openai.yml": "0e5a9c7ec0d05a273d0bf1adb4030e369d0cf69e60ddcb900f74ba168c67ee68",
+    "custom-rules/llm-providers/baseten.yml": "a59c614f3281922f189ec514a4dc1658e46971b953059d06f5607551a71811b6",
     "custom-rules/llm-providers/blacksmith.yml": "147d4f606bae554a8468627ebc8292a395a55cfcec0bd09cafa9e1707ca68340",
     "custom-rules/llm-providers/browser-use.yml": "8d3f9d40ded285aefc5e48ae97a920c181719d9a5d69e02383c40b0f3c5b5453",
-    "custom-rules/llm-providers/browserbase.yml": "7b40cef2287eb9916cd3d5bcb0cf2fc13b2c30854fdcd7e34319fca8c9baa1a6",
-    "custom-rules/llm-providers/convex.yml": "4e09b1e93a1a5b886a73bda0d794fe737ecc70be9107dc4cc9b2c75ef62fc239",
-    "custom-rules/llm-providers/dagger.yml": "8067e1dea50752818a7d162df26e23327404fe5f111ee7420993fa01c736662f",
+    "custom-rules/llm-providers/browserbase.yml": "a8832df72ca3d8e47e269fdbc2520b6ce706dad7305050035cb8788fa9f07fcd",
+    "custom-rules/llm-providers/convex.yml": "efb8a78402c04e100dbaf6db4df195a8f6ae26c7db4a7253d0d2a6e579f636ba",
+    "custom-rules/llm-providers/dagger.yml": "df1eccd26c2ebf87a69ee9d83fa418c228fe7065927642eee375e88a6978df7b",
     "custom-rules/llm-providers/exa.yml": "dfe401d23b65de9f83693c75e7f018eb6ff1ae481611b6f037c3a03a0fce669e",
-    "custom-rules/llm-providers/fireworks.yml": "d7729ad3571eda7ac5e8776488e180f1c2bd1b3c3f7378bdb49032a7936db0bd",
-    "custom-rules/llm-providers/glean.yml": "e5ac338a13bcf86b29414a605f7ee19fe3f8f771d8a32954c98f69945259ba57",
+    "custom-rules/llm-providers/fireworks.yml": "83e6d62d6dba2d12d4422202a4816f4289772480d3b328f038dc2320113bf143",
+    "custom-rules/llm-providers/glean.yml": "469229585f5c6f88544a9dc8cf2c942570151066df6495c36fdd25bd50d80d8e",
     "custom-rules/llm-providers/helicone.yml": "58aaf92ec5d4f43355c58550a8dc15e4a38cfb6f45b4c8e3a0078114ceeb3ae7",
-    "custom-rules/llm-providers/hex.yml": "438041bbb787ad2ad64d89d16ed0a150d4ffd5144eee14a97151e60c5c4eadaf",
+    "custom-rules/llm-providers/hex.yml": "70e0229b243397b372f3cb0349a8a7f9cd440f34af0f9b739b2d0ab3e96ebec0",
     "custom-rules/llm-providers/higgsfield.yml": "7b5b5b0feb0c1bbc25d5bd3d83189a71accc5867c75ea8e684c3b4a0075846be",
     "custom-rules/llm-providers/hightouch.yml": "4347c6342ed3499b21f828e7cb4437b56f86d1dfcf891fcc1b2de76b6a311438",
     "custom-rules/llm-providers/inngest.yml": "b17dd3f1b075a569864061478617c5b1fbb8ea9cb83ac0040eb7ca83962f3e01",
     "custom-rules/llm-providers/litellm.yml": "462ff54068852302b1ab64f27c2b4182b463a555a46ca026d2e2866ec0758570",
-    "custom-rules/llm-providers/livekit.yml": "ee78f686090b1e939b907d700f45b3fbf1f6af2b414d171190fa18d341db8da1",
-    "custom-rules/llm-providers/lovable.yml": "1ec94b6f0c85d5277e265ff80f4b9c78d80cfe81a5cd0c347d6cb01beb1604ab",
+    "custom-rules/llm-providers/livekit.yml": "e4eaa286cf6d491d0ad1b4b68722e3dec5386cc3a495a1049ad4330483c4279f",
+    "custom-rules/llm-providers/lovable.yml": "2fd6df497621f2bd28f93bc65aeed04556e3336bf1d27a89619b0747762104c1",
     "custom-rules/llm-providers/luma-agents.yml": "6b0624d5cc9767c15f0c4ecfd6900ec1ea31d7a6e1b7795345938acd8547a92e",
     "custom-rules/llm-providers/meta.yml": "bea1a195f4b7f5e533ff4a7f4d8c2da4b5c13801ed9456e36c04d39263cac5c6",
     "custom-rules/llm-providers/modal.yml": "87589cb2badf1d924282413614b47e34530244dab4b714d1c41b09bb1cf4684f",
-    "custom-rules/llm-providers/n8n.yml": "030afc04746809477dece22b082e2f540ee4a8519724f0820f308d9a7ccef9bb",
+    "custom-rules/llm-providers/n8n.yml": "91401f176a1bc147f27327b6094cec9d796155adbf8542b68debb6aa2f7c140a",
     "custom-rules/llm-providers/nango.yml": "ff31bd1bcc5d5e1dcc6e7ab2e0337653572cf5bd334d87d440a903fe8c68dfda",
-    "custom-rules/llm-providers/novita.yml": "14cdd6648e681aea8f74f725934921ab84448e80dad40ac19ece1cdf525a5062",
+    "custom-rules/llm-providers/novita.yml": "dc1c41ddebcc295a9303fce02550c8218882cb48ea1c400dd19aa4fe60581a09",
     "custom-rules/llm-providers/opencode.yml": "132a00a80282e36121c6e7d68e0c78e7c8cb485b6f578da4523cf49bec21c61d",
-    "custom-rules/llm-providers/prime-intellect.yml": "86fdc7f001345cc9fccfdb92a816e9f2b335762c479df9fe03b8ec644e97d4e3",
-    "custom-rules/llm-providers/qdrant.yml": "9247d3196388cf9b7779b5e506df3f641424591b0cebf8c3abb8004ebe147070",
-    "custom-rules/llm-providers/railway.yml": "dfd8cf1c210fcfbb5b294ee526ea09ef43830970b2048cc2c7866ec62bc584a6",
+    "custom-rules/llm-providers/prime-intellect.yml": "939d269fd562a12bba20fafa5d0bdbf4a61195f1b59f10d280c469c05e256d11",
+    "custom-rules/llm-providers/qdrant.yml": "df330f04dfe17b7ccbbf4c0c4d4fd79b5fb3d402131bdfaf78f46e7f6686187b",
+    "custom-rules/llm-providers/railway.yml": "2ec5282518b19ebc39ebcd921d6361a18731c3c441d20e2f99be4bb0f3c27316",
     "custom-rules/llm-providers/runway.yml": "de61002fbcdfa7e8b46387c1794cc35eca6a0ec87489c18e295e38aaf091a83c",
     "custom-rules/llm-providers/tinybird.yml": "6958f68309f4bf632f23819d585b2d252918daff6197bccf7019f8f801d3e660",
-    "custom-rules/llm-providers/triggerdev.yml": "f6be74b69bd32cba4374a1173260f6175e3f1e4490929406023042d81d38dc21",
-    "custom-rules/llm-providers/turso.yml": "608e70403a52348741db6ac225c0fd2ca416b4a44d318a3bc590ca5e012182fb",
+    "custom-rules/llm-providers/triggerdev.yml": "cdddb8b9ee92cd35a3f9297bd2c23abb9f42df84d3073c4bc83a14719664e092",
+    "custom-rules/llm-providers/turso.yml": "05c1ca0cab09cf9f74f764998b1efa156aeaec97c2ed191c51f78d17bbf6f91e",
     "custom-rules/llm-providers/typesafe.yml": "a73413db1080f0fd82a35561a15c09589b70874ab732d546a2cf8b9f4f6ff5f3",
-    "custom-rules/llm-providers/vast-ai.yml": "c15e8407e7d77d48fca643cde71fef2636011cfc3b2cd5b90301467f6fc8c0cf",
-    "custom-rules/llm-providers/venice.yml": "95b2e2aacc7ef7f75b6ad8a9f32c0e9d72aa04a86063d6d5e833f16c5fd7f0e1",
-    "custom-rules/llm-providers/weaviate.yml": "69c053a7690bc0669c49091f779b8ec451cf136a4244f5601501122afde2a82f",
-    "tools/rule-bundle/Cargo.toml": "b829b6cceaca32f51536ae144960021611172b51180760cecc01cac292c6c1a0",
-    "tools/rule-bundle/src/main.rs": "6d803b37c5db44e705a8fbd9d5d5b0425d243a04b0c1a166f0b0a1f85a441850"
+    "custom-rules/llm-providers/vast-ai.yml": "7e9c58ee2d321567e59da44d5dd0f66c87050d900d5b8913931b29cec242cdfe",
+    "custom-rules/llm-providers/venice.yml": "3187d3571189b611c75b26f6d894ab24d25916e3ddbeff9c650aad349a2c14fb",
+    "custom-rules/llm-providers/weaviate.yml": "9c808159fe8df8af96b2baf67d225e9db64b020964ae5b32a583227590f3afa7",
+    "tools/rule-bundle/Cargo.toml": "fcc049f51e42b635b5be130c2f7628cf7e333e7209604a659a1bccd5df868c3d",
+    "tools/rule-bundle/src/main.rs": "82d12a8ac5517f7475e2419e8429252edce8b9576633817f7c2b563da7b173f8"
   },
   "kingfisher": {
     "license": "Apache-2.0",
@@ -5421,17 +5429,6 @@
       ],
       "upstream_plugin_id": "secrets/circleciproject"
     },
-    "veles.secrets/cloudflareapitoken": {
-      "generated_file": "rules/veles.yml",
-      "generated_helper": false,
-      "provider": "veles",
-      "sources": [
-        "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/cloudflareapitoken/detector.go",
-        "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/cloudflareapitoken/validator.go",
-        "https://developers.cloudflare.com/api/resources/user/subresources/tokens/"
-      ],
-      "upstream_plugin_id": "secrets/cloudflareapitoken"
-    },
     "veles.secrets/codecatalystcredentials": {
       "generated_file": "rules/veles.yml",
       "generated_helper": false,
@@ -5462,17 +5459,6 @@
       ],
       "upstream_plugin_id": "secrets/denopatorg"
     },
-    "veles.secrets/digitaloceanapikey": {
-      "generated_file": "rules/veles.yml",
-      "generated_helper": false,
-      "provider": "veles",
-      "sources": [
-        "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/digitaloceanapikey/detector.go",
-        "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/digitaloceanapikey/validator.go",
-        "https://docs.digitalocean.com/reference/api/oauth/#post-revoke-revoke-token-flow"
-      ],
-      "upstream_plugin_id": "secrets/digitaloceanapikey"
-    },
     "veles.secrets/hcpclientcredentials": {
       "generated_file": "rules/veles.yml",
       "generated_helper": false,
@@ -5491,30 +5477,6 @@
         "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/hcp/detector.go"
       ],
       "upstream_plugin_id": "secrets/hcpclientcredentials"
-    },
-    "veles.secrets/herokuplatformkey": {
-      "generated_file": "rules/veles.yml",
-      "generated_helper": false,
-      "provider": "veles",
-      "sources": [
-        "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/herokuplatformkey/detector.go",
-        "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/herokuplatformkey/validator.go",
-        "https://devcenter.heroku.com/articles/oauth#revoking-authorization",
-        "https://devcenter.heroku.com/articles/platform-api-for-partners#revoking-tokens"
-      ],
-      "upstream_plugin_id": "secrets/herokuplatformkey"
-    },
-    "veles.secrets/npmjsaccesstoken": {
-      "generated_file": "rules/veles.yml",
-      "generated_helper": false,
-      "provider": "veles",
-      "sources": [
-        "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/npmjsaccesstoken/detector.go",
-        "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/npmjsaccesstoken/validator.go",
-        "https://github.com/npm/api-documentation/blob/4a2650c202c2feddd8eac537bdd5c031ee67b158/api/base.yaml",
-        "https://docs.npmjs.com/cli/v11/commands/npm-token/"
-      ],
-      "upstream_plugin_id": "secrets/npmjsaccesstoken"
     },
     "veles.secrets/packagistorgreadtoken": {
       "generated_file": "rules/veles.yml",
@@ -5583,16 +5545,6 @@
       ],
       "upstream_plugin_id": "secrets/postmancollectiontoken"
     },
-    "veles.secrets/slackappconfigaccesstoken": {
-      "generated_file": "rules/veles.yml",
-      "generated_helper": false,
-      "provider": "veles",
-      "sources": [
-        "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/detector.go",
-        "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/validator.go"
-      ],
-      "upstream_plugin_id": "secrets/slackappconfigaccesstoken"
-    },
     "veles.secrets/slackappconfigrefreshtoken": {
       "generated_file": "rules/veles.yml",
       "generated_helper": false,
@@ -5602,17 +5554,6 @@
         "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/validator.go"
       ],
       "upstream_plugin_id": "secrets/slackappconfigrefreshtoken"
-    },
-    "veles.secrets/slackappleveltoken": {
-      "generated_file": "rules/veles.yml",
-      "generated_helper": false,
-      "provider": "veles",
-      "sources": [
-        "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/detector.go",
-        "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/slacktoken/validator.go",
-        "https://docs.slack.dev/reference/methods/auth.revoke/"
-      ],
-      "upstream_plugin_id": "secrets/slackappleveltoken"
     }
   },
   "schema_version": 1,
@@ -5626,7 +5567,6 @@
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/NOTICE": null,
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/extractor/filesystem/list/list.go": "209c35928d94a33913638764252c049d25962f9baeab77b28434b6989b0961d5",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/extractor/filesystem/secrets/bitwardenoauth2access/bitwardenoauth2access.go": "539d83e0ba84a898e474ef35e25c35291ec750dbe84a48bbf562e815b0675898",
-    "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/extractor/filesystem/secrets/cloudflareapitoken/cloudflareapitoken.go": "3c55a78281e48b47c7d18e7bd8d32f49478a7246c4ce50e772685fff6b4af71b",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/extractor/filesystem/secrets/gitbasicauth/bitbucket/bitbucket.go": "6aa199167fc7d92dbb7419387cb36b3586597ab775c4bb5ef3b7514e91b58b97",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/extractor/filesystem/secrets/gitbasicauth/codecatalyst/codecatalyst.go": "509f62690ec711beb0a1f72cf8fc83c55e2da6b6c9a498a169522f5e04104ba0",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/extractor/filesystem/secrets/gitbasicauth/codecommit/codecommit.go": "27f2d4c719e76b7fff2421d0b00607889d1b768d63a79438b9a9d09c6c41262f",
@@ -5634,12 +5574,8 @@
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/bitwardenoauth2access/validator.go": "cfec7ba35b7098aedab28baccb29c02b931dbe1f9f12deefbc0e1b75809781c7",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/circleci/detector.go": "359c1a04ca6d2a2d1ce655fdec3a48c5771625ba9649ec6cf019e7d1337ea88a",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/circleci/validator.go": "1ea41c514af806ef4c3e66f53bbcee58ab5110107a72c96d2e4c9c221d0b51fe",
-    "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/cloudflareapitoken/detector.go": "de085e479c9cc875d8e970d4053260f89aa4812e51fe235868d983113b945545",
-    "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/cloudflareapitoken/validator.go": "cec493ecbf3a784b7ec6a991a8be0ba39d93cb60a815646802db1e20cfbafb76",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/denopat/detector.go": "780567ca66ce2ce0e5f018cf474781129cb89e4d7457c7e298d03215b94209bb",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/denopat/validator.go": "b2b09b703a2795b0b994408897b4267a44c47fd61098c63e6349fff4e8c03d48",
-    "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/digitaloceanapikey/detector.go": "15051dce93ca0851cfb6a07f91b3e5e6415bc43df7f6c2944b14019006030772",
-    "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/digitaloceanapikey/validator.go": "81f0bf71907fea035f42210fc09c581c476995253104777c491208c502aa6865",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/gitbasicauth/bitbucket/detector.go": "ccc7b18820e07ba74daa846525d20009904bc2fad22f92e11d0f581f60cddaa8",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/gitbasicauth/bitbucket/validator.go": "841e31073e7bb83d685dc8551212e4102d086cf011a8f41be7695cbf6547bd59",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/gitbasicauth/codecatalyst/detector.go": "d3a472b860e20ed98e1358e1a0608509d738579e6713870989cd0078316dda63",
@@ -5648,10 +5584,6 @@
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/gitbasicauth/codecommit/validator.go": "c4ea9b4634e2cbb1c26f45edad54539824265f082c310de5b5db4ee0ea953527",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/hcp/detector.go": "8a45451ce98616be71ad858938f6f21acf07061a304a35e04566c922a7f89eea",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/hcp/validator.go": "bc74864e78af03af6d92e188a8f13a3153ce913086b89af8d46e7f11d633f6a6",
-    "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/herokuplatformkey/detector.go": "02bb0875637f820128e22dba83b49fc4b03f2fbfc3c0fdf889590af0e94e332b",
-    "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/herokuplatformkey/validator.go": "353d1bd99a7d8c20701ccff0f81379ff9bdd00c2f2bc527fe33829413bf9eaef",
-    "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/npmjsaccesstoken/detector.go": "56745c6fa1acfb954ae6026943c3580ee00973633880424e6195f6c7bca66fa1",
-    "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/npmjsaccesstoken/validator.go": "7dc983e96c2d5af435243b5619096bf0112ad48315f0fae4f7861991d9c11cb5",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/packagist/detector.go": "6b54eaa3b9c58b29c283831da956d0518b9320bad3ffe7dd8ce186855e268573",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/packagist/validator.go": "e117e4aff39757173b9910429a5f4c874d8486c13adf585d458b0c621ad97e27",
     "https://raw.githubusercontent.com/google/osv-scalibr/e8621f1fff93beb5b70e5d6ba5fdc3e9854ec845/veles/secrets/postmanapikey/detector.go": "dcb34f23af7a34d19a31141a12b8c68ccd7148fcc71eed99bbb93ba9695d940f",
@@ -5661,7 +5593,7 @@
     "https://raw.githubusercontent.com/rspeer/wordfreq/912caf64b657478d1dff1138efdc078947d54bb1/NOTICE.md": "d9b104dafe63886af55e7cea7484824e32e12d4e1f57f319923dd643b36d6b15"
   },
   "tokenizer": {
-    "format": "gzip / KFBPE v1 / rank-ordered token bytes",
+    "format": "gzip / KFBPE v2 / single-byte tokens and tiered merge ranks",
     "license": "MIT",
     "source": "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
     "source_sha256": "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7",

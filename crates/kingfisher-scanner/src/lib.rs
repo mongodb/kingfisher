@@ -61,7 +61,13 @@ pub mod __cli_internals {
     pub use crate::line_index::LineIndex;
     pub use crate::postprocess::*;
     #[cfg(feature = "validation")]
+    pub use crate::validation::host_scheduler::HostScheduler;
+    #[cfg(feature = "validation")]
     pub use crate::validation::template_vars::extract_template_vars;
+    #[cfg(feature = "validation")]
+    pub fn clear_dns_cache() {
+        crate::validation::http_validation::clear_dns_cache();
+    }
     #[cfg(feature = "validation")]
     pub mod candidate_verification {
         pub use crate::validation::candidates::*;
@@ -115,6 +121,16 @@ pub mod __cli_internals {
         index
             .captures_with_control(regex, endpoint, haystack, start, &crate::ScanControl::default())
             .expect("unlimited scan cannot be cancelled")
+    }
+
+    pub fn confirmation_line_floor(
+        db: &crate::RulesDatabase,
+        rule: usize,
+        bytes: &[u8],
+        default_start: usize,
+        scan_end: usize,
+    ) -> usize {
+        crate::primitives::confirmation_line_floor(db, rule, bytes, default_start, scan_end)
     }
 
     pub fn confirmation_needs_wider_window(

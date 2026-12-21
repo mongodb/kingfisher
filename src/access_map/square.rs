@@ -1,83 +1,47 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use reqwest::{Client, header};
-use serde::Deserialize;
 use tracing::warn;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
-    RoleBinding, Severity, build_recommendations,
+    RoleBinding, Severity, build_recommendations, severity_to_str,
 };
 
 const SQUARE_API: &str = "https://connect.squareup.com";
 const SQUARE_VERSION: &str = "2024-01-18";
 
-#[derive(Deserialize)]
-struct SquareMerchantResponse {
-    #[serde(default)]
-    merchant: Vec<SquareMerchant>,
-}
-
-#[derive(Deserialize)]
 struct SquareMerchant {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     business_name: Option<String>,
-    #[serde(default)]
     country: Option<String>,
-    #[expect(dead_code)]
-    #[serde(default)]
-    currency: Option<String>,
-    #[expect(dead_code)]
-    #[serde(default)]
-    status: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct SquareLocationsResponse {
-    #[serde(default)]
-    locations: Vec<SquareLocation>,
-}
-
-#[derive(Deserialize)]
 struct SquareLocation {
-    #[expect(dead_code)]
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     status: Option<String>,
-    #[serde(default, rename = "type")]
     location_type: Option<String>,
-    #[serde(default)]
     capabilities: Vec<String>,
 }
 
 pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = if let Some(path) = args.credential_path.as_deref() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read Square token from {}", path.display()))?;
-        raw.trim().to_string()
-    } else {
-        return Err(anyhow!("Square access-map requires a validated token from scan results"));
-    };
+    let token = super::read_credential_file(
+        args,
+        "Square token",
+        "Square access-map requires a validated token from scan results",
+    )?;
 
     map_access_from_token(&token).await
 }
 
 pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .build()
-        .context("Failed to build Square HTTP client")?;
+    let client = super::build_http_client("Square", None)?;
 
     let key_type = classify_key_type(token);
 
-    let merchant_resp = fetch_merchant(&client, token).await?;
-    let merchant = merchant_resp.merchant.first();
+    let merchant = fetch_merchant(&client, token).await?;
+    let merchant = merchant.as_ref();
 
     let merchant_id = merchant.and_then(|m| m.id.clone()).unwrap_or_else(|| "unknown".to_string());
     let business_name = merchant.and_then(|m| m.business_name.clone());
@@ -190,12 +154,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         risk_notes.push("OAuth token — may have broad scopes granted during authorization".into());
     }
 
-    permissions.admin.sort();
-    permissions.admin.dedup();
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    permissions.sort_and_dedup();
 
     let severity = derive_severity(has_payments, has_customers, &detected_scopes);
 
@@ -228,57 +187,58 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     })
 }
 
-async fn fetch_merchant(client: &Client, token: &str) -> Result<SquareMerchantResponse> {
-    let resp = client
-        .get(format!("{SQUARE_API}/v2/merchants/me"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header("Square-Version", SQUARE_VERSION)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Square access-map: failed to fetch merchant info")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Square access-map: merchant lookup failed with HTTP {}",
-            resp.status()
-        ));
-    }
-
-    resp.json().await.context("Square access-map: invalid merchant JSON")
+async fn fetch_merchant(client: &Client, token: &str) -> Result<Option<SquareMerchant>> {
+    let v = super::send_for_json(
+        client
+            .get(format!("{SQUARE_API}/v2/merchants/me"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("Square-Version", SQUARE_VERSION)
+            .header(header::ACCEPT, "application/json"),
+        "Square access-map: failed to fetch merchant info",
+        "Square access-map: merchant lookup failed with",
+        "Square access-map: invalid merchant JSON",
+    )
+    .await?;
+    Ok(super::json_array(&v, "merchant").first().map(|m| SquareMerchant {
+        id: super::json_string(m, "id"),
+        business_name: super::json_string(m, "business_name"),
+        country: super::json_string(m, "country"),
+    }))
 }
 
 async fn list_locations(client: &Client, token: &str) -> Result<Vec<SquareLocation>> {
-    let resp = client
+    let req = client
         .get(format!("{SQUARE_API}/v2/locations"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header("Square-Version", SQUARE_VERSION)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Square access-map: failed to list locations")?;
-
-    if !resp.status().is_success() {
-        warn!("Square access-map: locations enumeration failed with HTTP {}", resp.status());
+        .header(header::ACCEPT, "application/json");
+    let (status, _, body) =
+        super::send_for_bytes(req, "Square access-map: failed to list locations").await?;
+    if !status.is_success() {
+        warn!("Square access-map: locations enumeration failed with HTTP {}", status);
         return Ok(Vec::new());
     }
-
-    let body: SquareLocationsResponse =
-        resp.json().await.context("Square access-map: invalid locations JSON")?;
-    Ok(body.locations)
+    let v = super::parse_json_value(&body, "Square access-map: invalid locations JSON")?;
+    Ok(super::json_array(&v, "locations")
+        .iter()
+        .map(|loc| SquareLocation {
+            name: super::json_string(loc, "name"),
+            status: super::json_string(loc, "status"),
+            location_type: super::json_string(loc, "type"),
+            capabilities: super::json_string_vec(loc, "capabilities"),
+        })
+        .collect())
 }
 
 async fn probe_endpoint(client: &Client, token: &str, endpoint: &str) -> Result<bool> {
-    let resp = client
+    let req = client
         .get(format!("{SQUARE_API}{endpoint}"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header("Square-Version", SQUARE_VERSION)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Square access-map: probe request failed")?;
-
-    Ok(resp.status().is_success())
+        .header(header::ACCEPT, "application/json");
+    let (status, _, _) =
+        super::send_for_bytes(req, "Square access-map: probe request failed").await?;
+    Ok(status.is_success())
 }
 
 struct KeyClassification {
@@ -316,14 +276,4 @@ fn derive_severity(has_payments: bool, has_customers: bool, scopes: &[String]) -
     }
 
     Severity::Low
-}
-
-fn severity_to_str(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Unknown => "unknown",
-        Severity::Low => "low",
-        Severity::Medium => "medium",
-        Severity::High => "high",
-        Severity::Critical => "critical",
-    }
 }

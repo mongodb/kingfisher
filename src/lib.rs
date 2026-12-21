@@ -16,6 +16,8 @@ pub use kingfisher_scanner;
 
 pub mod access_map;
 pub mod alerts;
+mod app;
+pub mod aws_auth;
 pub mod azure;
 pub mod azure_blob;
 pub mod baseline;
@@ -25,6 +27,7 @@ pub mod blob;
 pub mod bstring_escape;
 pub mod bstring_table;
 pub mod cli;
+mod cli_yaml;
 pub mod confluence;
 pub mod content_type;
 pub mod decompress;
@@ -44,6 +47,8 @@ mod git_candidates;
 pub mod git_commit_metadata;
 pub mod git_host;
 pub mod git_metadata_graph;
+pub(crate) mod git_pack_cache;
+pub(crate) mod git_pack_dfs;
 mod git_repo_enumerator;
 #[cfg(test)]
 mod git_test_fixture;
@@ -102,3 +107,8 @@ pub use input::{
 };
 
 mod scan_progress;
+
+#[doc(hidden)]
+pub fn cli_main() -> anyhow::Result<std::process::ExitCode> {
+    app::cli_main::cli_main()
+}

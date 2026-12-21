@@ -47,7 +47,7 @@ pub fn build_payload(
         facts.push(json!({ "name": "Impacted resources", "value": summary.impacted_resources.to_string() }));
     }
     if let Some(t) = &summary.target {
-        facts.push(json!({ "name": "Target", "value": t }));
+        facts.push(json!({ "name": "Target", "value": format!("`{}`", escape_for_code_span(t)) }));
     }
     for (rule, count) in &summary.by_rule {
         facts.push(json!({ "name": rule, "value": count.to_string() }));
@@ -225,5 +225,18 @@ mod tests {
         let p = build_payload(&s, &[&rec], false);
         let serialized = serde_json::to_string(&p).unwrap();
         assert!(serialized.contains("fp:`fp-teams-5`"));
+    }
+
+    #[test]
+    fn target_fact_escapes_markdown_and_backticks() {
+        let mut s = summary(1, 0);
+        s.target = Some("[click](https://evil.example) `break`\ninjected".to_string());
+        let p = build_payload(&s, &[], false);
+        let facts = p["sections"][0]["facts"].as_array().unwrap();
+        let target =
+            facts.iter().find(|f| f["name"] == "Target").unwrap()["value"].as_str().unwrap();
+        assert!(target.starts_with('`') && target.ends_with('`'), "got: {target}");
+        assert!(!target[1..target.len() - 1].contains('`'), "got: {target}");
+        assert!(!target.contains('\n'), "got: {target}");
     }
 }

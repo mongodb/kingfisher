@@ -1,16 +1,11 @@
 //! Lambda ListFunctions protocol fields consumed by access-map inventory.
 
-use std::{borrow::Cow, iter::Peekable};
-
-use aws_smithy_json::deserialize::{
-    JsonTokenIterator, Token,
-    error::DeserializeError,
-    json_token_iter,
-    token::{expect_start_object, expect_string_or_null, skip_value},
-};
 use aws_smithy_runtime_api::{box_error::BoxError, client::orchestrator::HttpRequest};
 
-use super::inventory::{EndpointRules, Operation, rest_json_error, rest_page_request};
+use super::inventory::{
+    EndpointRules, Operation, aws_opt_object_vec, aws_opt_string, parse_aws_json_object,
+    rest_json_error, rest_page_request,
+};
 
 pub(super) const LIST_FUNCTIONS: Operation<Page> = Operation {
     service_id: "Lambda",
@@ -33,67 +28,16 @@ fn request(next_token: Option<String>) -> Result<HttpRequest, BoxError> {
     rest_page_request("/2015-03-31/functions", "Marker", next_token)
 }
 
-type Tokens<'a> = Peekable<JsonTokenIterator<'a>>;
-
 fn parse_page(body: &[u8]) -> Result<Page, BoxError> {
-    let mut page = Page::default();
-    if body.is_empty() {
-        return Ok(page);
-    }
-
-    let mut tokens = json_token_iter(body).peekable();
-    expect_start_object(tokens.next())?;
-    while let Some(field) = next_key(&mut tokens)? {
-        match field.as_ref() {
-            "Functions" => page.function_arns = function_arns(&mut tokens)?,
-            "NextMarker" => page.next_token = read_string(&mut tokens)?,
-            _ => skip_value(&mut tokens)?,
+    let obj = parse_aws_json_object(body)?;
+    let mut function_arns = Vec::new();
+    for entry in aws_opt_object_vec(&obj, "Functions")? {
+        if let Some(arn) = aws_opt_string(entry, "FunctionArn")? {
+            function_arns.push(arn);
         }
     }
-    if tokens.next().is_some() {
-        return Err(DeserializeError::custom("unexpected data after Lambda page").into());
-    }
-    Ok(page)
-}
-
-fn function_arns(tokens: &mut Tokens<'_>) -> Result<Vec<String>, DeserializeError> {
-    match tokens.next().transpose()? {
-        Some(Token::ValueNull { .. }) => return Ok(Vec::new()),
-        Some(Token::StartArray { .. }) => {}
-        _ => return Err(DeserializeError::custom("expected array or null for Functions")),
-    }
-
-    let mut arns = Vec::new();
-    // Ignore other Lambda configuration fields, which can contain sensitive data.
-    while !matches!(tokens.peek(), Some(Ok(Token::EndArray { .. }))) {
-        expect_start_object(tokens.next())?;
-        let mut arn = None;
-        while let Some(field) = next_key(tokens)? {
-            if field == "FunctionArn" {
-                arn = read_string(tokens)?;
-            } else {
-                skip_value(tokens)?;
-            }
-        }
-        arns.extend(arn);
-    }
-    tokens.next();
-    Ok(arns)
-}
-
-fn next_key<'a>(tokens: &mut Tokens<'a>) -> Result<Option<Cow<'a, str>>, DeserializeError> {
-    match tokens.next().transpose()? {
-        Some(Token::ObjectKey { key, .. }) => Ok(Some(key.to_unescaped()?)),
-        Some(Token::EndObject { .. }) => Ok(None),
-        _ => Err(DeserializeError::custom("expected object key or end of object")),
-    }
-}
-
-fn read_string(tokens: &mut Tokens<'_>) -> Result<Option<String>, DeserializeError> {
-    match expect_string_or_null(tokens.next())? {
-        Some(value) => Ok(Some(value.to_unescaped()?.into_owned())),
-        None => Ok(None),
-    }
+    let next_token = aws_opt_string(&obj, "NextMarker")?;
+    Ok(Page { function_arns, next_token })
 }
 
 #[cfg(test)]

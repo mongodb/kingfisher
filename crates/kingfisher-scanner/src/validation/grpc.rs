@@ -105,12 +105,33 @@ pub async fn grpc_unary_call(
     body: Vec<u8>,
     timeout: Duration,
 ) -> Result<GrpcCallResult> {
+    grpc_unary_call_with_policy(url, headers, body, timeout, false).await
+}
+
+pub(crate) async fn grpc_unary_call_with_policy(
+    url: &Url,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    timeout: Duration,
+    allow_internal_ips: bool,
+) -> Result<GrpcCallResult> {
     let uri = url_to_h2_uri(url)?;
-    let host = url.host_str().ok_or_else(|| anyhow!("URL is missing host: {url}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("URL is missing host: {url}"))?
+        .trim_matches(|c| c == '[' || c == ']');
     let port = url.port_or_known_default().unwrap_or(443);
 
-    let addr = format!("{host}:{port}");
-    let tcp = super::limits::timeout(timeout, TcpStream::connect(addr))
+    let connect_timeout =
+        if timeout.is_zero() { timeout } else { timeout.min(Duration::from_secs(5)) };
+    let pinned_addrs = super::limits::timeout(
+        connect_timeout,
+        super::http_validation::resolve_host_addresses(host, port, allow_internal_ips),
+    )
+    .await
+    .context("Timed out resolving gRPC host")?
+    .map_err(|e| anyhow!("{e}"))?;
+    let tcp = super::limits::timeout(connect_timeout, TcpStream::connect(pinned_addrs.as_slice()))
         .await
         .context("Timed out connecting to gRPC host")?
         .context("Failed to connect to gRPC host")?;

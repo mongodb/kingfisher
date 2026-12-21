@@ -2,10 +2,11 @@
 //! no operation needs a local Git executable or credential helper. SSH uses the
 //! system SSH client; all Git protocol, object and reference work remains native.
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::JoinHandle,
@@ -33,6 +34,9 @@ mod ssh;
 
 const DEFAULT_GIT_CLONE_TIMEOUT_SECS: u64 = 1200;
 const DEFAULT_GIT_UPDATE_TIMEOUT_SECS: u64 = 600;
+/// Default streaming byte cap per remote Git fetch/clone (10 GiB).
+/// Override with `KF_GIT_MAX_FETCH_BYTES` (`0` disables the limit).
+const DEFAULT_GIT_MAX_FETCH_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 fn timeout_from_env(var: &str, default_secs: u64) -> Duration {
     std::env::var(var)
@@ -40,6 +44,115 @@ fn timeout_from_env(var: &str, default_secs: u64) -> Duration {
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .map(Duration::from_secs)
         .unwrap_or_else(|| Duration::from_secs(default_secs))
+}
+
+fn fetch_limit_from_env() -> Option<u64> {
+    match std::env::var("KF_GIT_MAX_FETCH_BYTES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(limit) => Some(limit),
+        None => Some(DEFAULT_GIT_MAX_FETCH_BYTES),
+    }
+}
+
+pub(crate) struct FetchBudget {
+    max_bytes: Option<u64>,
+    read_bytes: AtomicU64,
+    exceeded: AtomicBool,
+    interrupt: Arc<AtomicBool>,
+}
+
+impl FetchBudget {
+    fn new(max_bytes: Option<u64>, interrupt: Arc<AtomicBool>) -> Self {
+        Self {
+            max_bytes,
+            read_bytes: AtomicU64::new(0),
+            exceeded: AtomicBool::new(false),
+            interrupt,
+        }
+    }
+
+    fn record_read(&self, count: usize) -> io::Result<()> {
+        let Some(limit) = self.max_bytes else {
+            return Ok(());
+        };
+        if count == 0 {
+            return Ok(());
+        }
+        let total =
+            self.read_bytes.fetch_add(count as u64, Ordering::Relaxed).saturating_add(count as u64);
+        if total > limit {
+            self.exceeded.store(true, Ordering::Relaxed);
+            self.interrupt.store(true, Ordering::Relaxed);
+            return Err(io::Error::other(format!(
+                "Git fetch exceeded maximum byte budget ({limit} bytes)"
+            )));
+        }
+        Ok(())
+    }
+
+    fn is_exceeded(&self) -> bool {
+        self.exceeded.load(Ordering::Relaxed)
+    }
+}
+
+pub(crate) struct FetchBudgetReader<R> {
+    inner: R,
+    budget: Arc<FetchBudget>,
+}
+
+impl<R> FetchBudgetReader<R> {
+    pub(crate) fn new(inner: R, budget: Arc<FetchBudget>) -> Self {
+        Self { inner, budget }
+    }
+}
+
+impl<R: io::Read> io::Read for FetchBudgetReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.budget.is_exceeded() {
+            let limit = self.budget.max_bytes.unwrap_or(0);
+            return Err(io::Error::other(format!(
+                "Git fetch exceeded maximum byte budget ({limit} bytes)"
+            )));
+        }
+        let read = self.inner.read(buf)?;
+        self.budget.record_read(read)?;
+        Ok(read)
+    }
+}
+
+impl<R: io::BufRead> io::BufRead for FetchBudgetReader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.budget.is_exceeded() {
+            let limit = self.budget.max_bytes.unwrap_or(0);
+            return Err(io::Error::other(format!(
+                "Git fetch exceeded maximum byte budget ({limit} bytes)"
+            )));
+        }
+        let buf = self.inner.fill_buf()?;
+        if let Some(limit) = self.budget.max_bytes {
+            let already = self.budget.read_bytes.load(Ordering::Relaxed);
+            if already >= limit && !buf.is_empty() {
+                self.budget.exceeded.store(true, Ordering::Relaxed);
+                self.budget.interrupt.store(true, Ordering::Relaxed);
+                return Err(io::Error::other(format!(
+                    "Git fetch exceeded maximum byte budget ({limit} bytes)"
+                )));
+            }
+            let remaining = usize::try_from(limit - already).unwrap_or(usize::MAX);
+            if buf.len() > remaining {
+                return Ok(&buf[..remaining]);
+            }
+        }
+        Ok(buf)
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+        let _ = self.budget.record_read(amt);
+    }
 }
 
 /// Exact HTTPS authorities each provider's in-memory credentials may target.
@@ -98,12 +211,15 @@ pub enum GitError {
     Operation(#[from] anyhow::Error),
     #[error("Git operation timed out after {secs} seconds")]
     Timeout { secs: u64 },
+    #[error("Git fetch exceeded maximum byte limit ({max_bytes} bytes)")]
+    FetchLimitExceeded { max_bytes: u64 },
 }
 
 /// Native clone/fetch with noninteractive, authority-scoped authentication.
 pub struct Git {
     auth: GitAuth,
     no_timeouts: bool,
+    no_fetch_limit: bool,
     ignore_certs: bool,
 }
 
@@ -119,7 +235,12 @@ impl Git {
     }
 
     pub fn with_provider_hosts(ignore_certs: bool, provider_hosts: &ProviderHosts) -> Self {
-        Self { auth: GitAuth::from_env(provider_hosts), no_timeouts: false, ignore_certs }
+        Self {
+            auth: GitAuth::from_env(provider_hosts),
+            no_timeouts: false,
+            no_fetch_limit: false,
+            ignore_certs,
+        }
     }
 
     /// Explicit GitHub App credentials replace, rather than fall back to, the environment token.
@@ -131,12 +252,18 @@ impl Git {
         Self {
             auth: GitAuth::with_github_token(provider_hosts, github_token),
             no_timeouts: false,
+            no_fetch_limit: false,
             ignore_certs,
         }
     }
 
     pub fn without_timeouts(mut self, disabled: bool) -> Self {
         self.no_timeouts = disabled;
+        self
+    }
+
+    pub fn without_fetch_limit(mut self, disabled: bool) -> Self {
+        self.no_fetch_limit = disabled;
         self
     }
 
@@ -169,6 +296,7 @@ impl Git {
         let operation = Operation::new(
             timeout_from_env("KF_GIT_CLONE_TIMEOUT_SECS", DEFAULT_GIT_CLONE_TIMEOUT_SECS),
             self.no_timeouts,
+            if self.no_fetch_limit { None } else { fetch_limit_from_env() },
         );
         let mut cleanup = None;
         let result = (|| -> Result<()> {
@@ -278,15 +406,25 @@ impl Git {
     }
 
     /// Fetch and prune every configured remote; leave the user's HEAD and worktree untouched.
-    pub fn update_clone(&self, _repo_url: &GitUrl, output_dir: &Path) -> Result<(), GitError> {
+    pub fn update_clone(&self, repo_url: &GitUrl, output_dir: &Path) -> Result<(), GitError> {
         let operation = Operation::new(
             timeout_from_env("KF_GIT_UPDATE_TIMEOUT_SECS", DEFAULT_GIT_UPDATE_TIMEOUT_SECS),
             self.no_timeouts,
+            if self.no_fetch_limit { None } else { fetch_limit_from_env() },
         );
         let result = (|| -> Result<()> {
             let mut repo = gix::open_opts(output_dir, open_options())
                 .context("Failed to open clone for update")?;
             scrub_legacy_remote_credentials(&mut repo)?;
+            if let Some(existing_origin) = repo.config_snapshot().string("remote.origin.url") {
+                let existing = existing_origin.to_str_lossy();
+                ensure!(
+                    remote_urls_match(existing.as_ref(), repo_url.as_str()),
+                    "Existing clone remote origin '{}' does not match requested repository '{}'",
+                    existing,
+                    repo_url
+                );
+            }
             repo.committer_or_set_fallback("Kingfisher", "kingfisher@localhost")?;
             let names = repo.remote_names();
             for name in names {
@@ -331,9 +469,10 @@ impl Git {
                 version,
                 operation.deadline,
                 Arc::clone(&operation.interrupt),
+                Arc::clone(&operation.budget),
             )?;
             return self
-                .receive(repo, remote, transport, extra, initial, operation)
+                .receive(repo, remote, Box::new(transport), extra, initial, operation)
                 .map_err(|error| process.explain(error));
         }
         if url.scheme == gix::url::Scheme::File {
@@ -385,11 +524,17 @@ impl Git {
             matches!(url.scheme, gix::url::Scheme::Http | gix::url::Scheme::Https),
             "Only HTTP(S), SSH and filesystem Git transports are supported"
         );
-        let backend = http::Http::new(repo, remote, self.ignore_certs, operation.deadline)?;
+        let backend = http::Http::new(
+            repo,
+            remote,
+            self.ignore_certs,
+            operation.deadline,
+            Arc::clone(&operation.budget),
+        )?;
         let transport = gix::protocol::transport::client::blocking_io::http::Transport::new_http(
             backend, url, version, false,
         );
-        self.receive(repo, remote, transport, extra, initial, operation)
+        self.receive(repo, remote, Box::new(transport), extra, initial, operation)
     }
 
     fn fetch_tag_clone(
@@ -415,11 +560,12 @@ impl Git {
         Ok(head)
     }
 
-    fn receive<T: gix::protocol::transport::client::blocking_io::Transport>(
+    #[inline(never)]
+    fn receive(
         &self,
         repo: &gix::Repository,
         remote: &gix::Remote<'_>,
-        transport: T,
+        transport: Box<dyn gix::protocol::transport::client::blocking_io::Transport + Send>,
         extra: &[gix::refspec::RefSpec],
         initial: bool,
         operation: &Operation,
@@ -747,10 +893,21 @@ fn scrub_legacy_remote_credentials(repo: &mut gix::Repository) -> Result<()> {
     Ok(())
 }
 
+fn remote_urls_match(existing: &str, expected: &str) -> bool {
+    if existing == expected {
+        return true;
+    }
+    match (Url::parse(existing), Url::parse(expected)) {
+        (Ok(a), Ok(b)) => a.as_str() == b.as_str(),
+        _ => false,
+    }
+}
+
 /// Cancellation is per operation, not global. Dropping the operation wakes and
 /// joins its deadline thread, including after successful fast clones.
 struct Operation {
     interrupt: Arc<AtomicBool>,
+    budget: Arc<FetchBudget>,
     deadline: Option<Instant>,
     secs: u64,
     cancel: Option<mpsc::Sender<()>>,
@@ -758,8 +915,9 @@ struct Operation {
 }
 
 impl Operation {
-    fn new(timeout: Duration, disabled: bool) -> Self {
+    fn new(timeout: Duration, disabled: bool, max_fetch_bytes: Option<u64>) -> Self {
         let interrupt = Arc::new(AtomicBool::new(false));
+        let budget = Arc::new(FetchBudget::new(max_fetch_bytes, Arc::clone(&interrupt)));
         let deadline = (!disabled && !timeout.is_zero())
             .then(|| Instant::now().checked_add(timeout))
             .flatten();
@@ -775,7 +933,7 @@ impl Operation {
         } else {
             (None, None)
         };
-        Self { interrupt, deadline, secs: timeout.as_secs(), cancel, timer }
+        Self { interrupt, budget, deadline, secs: timeout.as_secs(), cancel, timer }
     }
 
     fn expired(&self) -> bool {
@@ -784,12 +942,19 @@ impl Operation {
     }
 
     fn check(&self) -> Result<()> {
+        ensure!(
+            !self.budget.is_exceeded(),
+            "Git fetch exceeded maximum byte limit ({} bytes)",
+            self.budget.max_bytes.unwrap_or(0)
+        );
         ensure!(!self.expired(), "Git operation deadline exceeded");
         Ok(())
     }
 
     fn finish(&self, result: Result<()>) -> Result<(), GitError> {
-        if self.expired() {
+        if self.budget.is_exceeded() {
+            Err(GitError::FetchLimitExceeded { max_bytes: self.budget.max_bytes.unwrap_or(0) })
+        } else if self.expired() {
             Err(GitError::Timeout { secs: self.secs })
         } else {
             result.map_err(GitError::Operation)
@@ -864,8 +1029,8 @@ mod tests {
 
     #[test]
     fn zero_and_disabled_deadlines_do_not_start_timer_threads() {
-        let zero = Operation::new(Duration::ZERO, false);
-        let disabled = Operation::new(Duration::from_secs(1), true);
+        let zero = Operation::new(Duration::ZERO, false, None);
+        let disabled = Operation::new(Duration::from_secs(1), true, None);
         for operation in [zero, disabled] {
             assert!(operation.timer.is_none());
             assert!(operation.deadline.is_none());
@@ -876,7 +1041,41 @@ mod tests {
     #[test]
     fn dropping_successful_operation_cancels_and_joins_timer_immediately() {
         let start = Instant::now();
-        drop(Operation::new(Duration::from_secs(600), false));
+        drop(Operation::new(Duration::from_secs(600), false, None));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn fetch_budget_aborts_and_reports_limit_exceeded() {
+        use std::io::Read;
+        let op = Operation::new(Duration::from_secs(60), false, Some(16));
+        let mut reader =
+            FetchBudgetReader::new(&b"0123456789abcdef_overflow"[..], Arc::clone(&op.budget));
+        let mut buf = [0u8; 32];
+        let err = reader.read(&mut buf).unwrap_err();
+        assert!(err.to_string().contains("maximum byte budget"));
+        assert!(op.budget.is_exceeded());
+        assert!(op.interrupt.load(Ordering::Relaxed));
+        assert!(matches!(
+            op.finish(Err(anyhow::anyhow!("io error"))),
+            Err(GitError::FetchLimitExceeded { max_bytes: 16 })
+        ));
+    }
+
+    #[test]
+    fn remote_urls_match_canonicalizes_http_and_rejects_mismatches() {
+        assert!(remote_urls_match(
+            "HTTPS://GitHub.com:443/org/repo.git",
+            "https://github.com/org/repo.git"
+        ));
+        assert!(!remote_urls_match(
+            "https://github.com/org/repo-a.git",
+            "https://github.com/org/repo-b.git"
+        ));
+        assert!(remote_urls_match("git@github.com:org/repo.git", "git@github.com:org/repo.git"));
+        assert!(!remote_urls_match(
+            "git@github.com:org/repo-a.git",
+            "git@github.com:org/repo-b.git"
+        ));
     }
 }

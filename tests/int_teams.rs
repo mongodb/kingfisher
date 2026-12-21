@@ -189,6 +189,7 @@ async fn test_scan_teams_messages() -> Result<()> {
             no_binary: true,
             no_extract_archives: false,
             exclude: Vec::new(),
+            exclude_vendor: false,
             modified_after: None,
         },
         confidence: ConfidenceLevel::Low,

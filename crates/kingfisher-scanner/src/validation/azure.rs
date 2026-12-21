@@ -1,18 +1,50 @@
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as b64};
-use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use http::StatusCode;
+use jiff::Timestamp;
 use quick_xml::{Reader, events::Event};
 use reqwest::{Client, header::HeaderValue};
 use serde_json::Value as JsonValue;
 use sha2::Sha256;
 
 use super::{
-    Cache, CachedResponse, VALIDATION_CACHE_SECONDS, ValidationResponseBody, validation_body,
+    Cache, CachedResponse, GLOBAL_USER_AGENT, SsrfSafeResolver, VALIDATION_CACHE_SECONDS,
+    ValidationResponseBody, limits::ResourceTimeout, validation_body,
 };
+
+const AZURE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const AZURE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+static AZURE_CLIENT: OnceLock<Client> = OnceLock::new();
+static AZURE_NO_TIMEOUT_CLIENT: OnceLock<Client> = OnceLock::new();
+
+fn azure_reqwest_client() -> Result<&'static Client> {
+    if super::limits::NetworkLimits::current().no_timeouts {
+        if let Some(client) = AZURE_NO_TIMEOUT_CLIENT.get() {
+            return Ok(client);
+        }
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(GLOBAL_USER_AGENT.as_str())
+            .dns_resolver(Arc::new(SsrfSafeResolver::new(false)))
+            .build()?;
+        return Ok(AZURE_NO_TIMEOUT_CLIENT.get_or_init(|| client));
+    }
+    if let Some(client) = AZURE_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(GLOBAL_USER_AGENT.as_str())
+        .connect_timeout(AZURE_CONNECT_TIMEOUT)
+        .dns_resolver(Arc::new(SsrfSafeResolver::new(false)))
+        .build()?;
+    Ok(AZURE_CLIENT.get_or_init(|| client))
+}
 
 pub fn generate_azure_cache_key(azure_json: &str) -> String {
     use sha1::{Digest, Sha1};
@@ -40,7 +72,7 @@ pub async fn validate_azure_storage_credentials(
         }
     }
 
-    let tok: JsonValue = serde_json::from_str(azure_json)?;
+    let tok: JsonValue = serde_json::from_slice(azure_json.as_bytes())?;
     let storage_account = tok["storage_account"].as_str().unwrap_or("");
     let storage_key = tok["storage_key"].as_str().unwrap_or("");
     if storage_account.is_empty() || storage_key.is_empty() {
@@ -51,7 +83,7 @@ pub async fn validate_azure_storage_credentials(
     }
     ensure!(is_storage_account_name(storage_account), "Invalid Azure storage account name");
 
-    let now_rfc = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let now_rfc = Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S GMT").to_string();
     let url =
         format!("https://{account}.blob.core.windows.net/?comp=list", account = storage_account);
 
@@ -81,8 +113,9 @@ pub async fn validate_azure_storage_credentials(
         ))?,
     );
 
-    let client = Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
-    let resp = client.get(&url).headers(hdrs).send().await?;
+    let client = azure_reqwest_client()?;
+    let resp =
+        client.get(&url).headers(hdrs).resource_timeout(AZURE_REQUEST_TIMEOUT).send().await?;
 
     let status = resp.status();
     let body_txt = resp.text().await?;

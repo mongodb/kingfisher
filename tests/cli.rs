@@ -448,20 +448,18 @@ confidence = "high"
         let temp = tempdir().expect("tempdir should be created");
         let input = temp.path().join("slack.txt");
         let output = temp.path().join("findings.json");
-        fs::write(
-            &input,
-            "xapp-1-A01C259PH2A-1440755929120-7d5241948a2cc1b464add85df8a8e75f9040ae2869f6599926ed0b9dcafdb32b",
-        )
-        .unwrap();
+        let refresh_suffix: String =
+            "aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY".chars().cycle().take(147).collect();
+        fs::write(&input, format!("xoxe-1-{refresh_suffix}")).unwrap();
 
         Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
             .args([
                 "scan",
                 input.to_str().unwrap(),
                 "--rule",
-                "betterleaks.slack-app-token",
+                "betterleaks.slack-config-refresh-token",
                 "--rule",
-                "veles.secrets/slackappleveltoken",
+                "veles.secrets/slackappconfigrefreshtoken",
                 "--no-validate",
                 "--format",
                 "json",
@@ -475,7 +473,7 @@ confidence = "high"
         let report: Value = serde_json::from_str(&fs::read_to_string(output).unwrap()).unwrap();
         let findings = report["findings"].as_array().unwrap();
         assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0]["rule"]["id"], "veles.secrets/slackappleveltoken");
+        assert_eq!(findings[0]["rule"]["id"], "veles.secrets/slackappconfigrefreshtoken");
     }
 
     #[test]

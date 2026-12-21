@@ -18,7 +18,8 @@ use serde::de::{Deserialize, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, 
 // hold tens of thousands of files plus directories, each carrying ~200 bytes of
 // integrity metadata. Metadata is skipped in both the guard and typed passes, so
 // large integrity fields cannot defeat the node cap or amplify memory.
-pub(super) const MAX_HEADER_BYTES: usize = 32 * 1024 * 1024;
+#[doc(hidden)]
+pub const MAX_HEADER_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_INDEX_ENTRIES: usize = 100_000;
 // Shared directory names expand once per descendant path. Bound that expansion
 // independently of the compact JSON header and extracted payload bytes.
@@ -140,6 +141,27 @@ fn layout(data: &[u8]) -> Result<Layout> {
         bail!("truncated or overlapping ASAR header");
     }
     Ok(Layout { json_end, payload_start })
+}
+
+/// Fast conservative check matching [`layout`] and the JSON object header requirement of [`files`].
+#[doc(hidden)]
+pub fn looks_like_asar(data: &[u8], max_header_bytes: Option<usize>) -> bool {
+    if data.len() < 18 {
+        return false;
+    }
+    let header_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    if max_header_bytes.is_some_and(|limit| header_size > limit) {
+        return false;
+    }
+    let json_size = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
+    if json_size < 2 {
+        return false;
+    }
+    let Ok(Layout { json_end, .. }) = layout(data) else {
+        return false;
+    };
+    let trimmed = data[16..json_end].trim_ascii();
+    trimmed.starts_with(b"{") && trimmed.ends_with(b"}")
 }
 
 /// Length of the member payload that follows the JSON index. Non-overlapping

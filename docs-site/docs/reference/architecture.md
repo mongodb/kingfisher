@@ -123,12 +123,13 @@ flowchart LR
 
 ## What Lives Where
 
-- `src/main.rs`: top-level command dispatch, Tokio runtime setup, allocator selection (mimalloc/jemalloc/system), update checks, and command routing.
+- `src/main.rs` and `src/app/cli_main.rs`: `src/main.rs` selects the global allocator (`mimalloc`/`jemalloc`/system) and delegates to `src/app/cli_main.rs` for Tokio runtime setup, update checks, and top-level command dispatch.
 - `src/scanner/runner.rs` coordinates scan phases. Outside pre-commit mode, it
   selects parallel repository scanning for more than ten Git repositories or
   GitHub event roots, provider repository discovery, or contributor expansion.
   `src/scanner/preview.rs` handles `scan --preview` separately.
 - `src/scanner/*`: input enumeration (`enumerate.rs`), repository handling and artifact fetching (`repos.rs`), blob processing (`processing.rs`), validation coordination (`validation.rs`), scan summaries (`summary.rs`), Docker image scanning (`docker.rs`), and utilities (`util.rs`).
+- `src/git_pack_cache.rs`, `src/git_pack_dfs.rs`, and `src/git_candidates.rs`: Git history prepass and blob loading, including a sharded GreedyDual-Size pack delta-base cache with single-flight coalescing, top-down pack delta-tree DFS with lazy piece-table delta reconstruction, and in-place prepass confirmation.
 - `src/matcher/*`: CLI detection orchestration (`mod.rs`), Vectorscan callbacks, capture conversion, filtering (`filter.rs`), and component association. Base64 discovery, fingerprints, confirmation indexes, and postprocessing reuse the scanner crate.
 - `src/parser.rs` and `src/inline_ignore.rs`: compatibility re-exports of the shared parser and inline-ignore implementations in `crates/kingfisher-scanner/src/context/`.
 - `src/scanner_pool.rs`: compatibility re-export of the shared thread-local Vectorscan scanner pool, providing safe reuse of compiled databases across scan threads.
@@ -173,7 +174,7 @@ continues to own its source discovery, scan-wide storage, provider coordination,
 and report rendering.
 
 The JavaScript/TypeScript SDK is versioned independently of the CLI, Python SDK,
-and Rust crates. The prepared stable release is **1.1.3**. See the
+and Rust crates. The prepared stable release is **1.1.4**. See the
 [Node SDK guide](../reference/javascript-bindings.md) for its supported APIs and runtime platforms and
 the [Rust library guide](../reference/library.md) for shared capabilities.
 
@@ -306,7 +307,8 @@ before resetting for a new batch. Node's `resetDedup()` rejects while scans are 
 
 ## Notes And Boundaries
 
-- `src/main.rs` owns process setup and command dispatch. Private binary modules in
+- `src/main.rs` configures the global allocator and enters `src/app/cli_main.rs`,
+  which owns process setup and command dispatch. Private binary modules in
   `src/app/` handle project configuration, rule commands, and report comparison.
   `src/lib.rs` is the application library façade; filesystem enumeration and Git
   opening are implemented in the private `src/input.rs` module and re-exported

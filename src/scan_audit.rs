@@ -189,8 +189,8 @@ impl ScanAuditCollector {
             }
             None => None,
         };
-        let started_at = chrono::DateTime::parse_from_rfc3339(&started_at)
-            .map(|timestamp| timestamp.with_timezone(&chrono::Utc).to_rfc3339())
+        let started_at = crate::util::parse_rfc3339_timestamp(&started_at)
+            .map(crate::util::format_rfc3339_utc_offset)
             .unwrap_or(started_at);
         let manifest = ScanAuditManifest {
             schema: AUDIT_SCHEMA.to_string(),
@@ -455,7 +455,7 @@ fn normalize_remote_key(repository: &str) -> String {
 }
 
 fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    crate::util::format_rfc3339_millis(jiff::Timestamp::now())
 }
 
 static URL_CREDENTIAL_RE: LazyLock<Regex> =

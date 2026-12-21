@@ -38,9 +38,11 @@ rules:
     depends_on_rule:
       - rule_id: kingfisher.livekit-api-key-id
         variable: KEY_ID
+        within: 15L
         optional: true
       - rule_id: kingfisher.livekit-api-url
         variable: API_URL
+        within: 15L
         optional: true
     validation:
       type: Betterleaks
@@ -70,9 +72,15 @@ rules:
             let r = http.post(origin + "/twirp/livekit.RoomService/ListRooms",
               {"Authorization": "Bearer " + input + "." + signature, "Content-Type": "application/json"},
               toJSON({"names": ["kingfisher-validation-probe.invalid"]}));
-            r.status == 200 && type(r.json?.rooms) == "array" ? {"result": "valid"} :
+            r.status == 200 && type(r.json?.rooms) == "array"
+              ? {"result": "valid", "analysis": {"key_id": key, "origin": origin, "room_count": len(r.json.rooms)}} :
               r.status == 401 && r.json?.code == "unauthenticated" ? {"result": "invalid"} : validate.unknown(r)
           ) : {"result": "skipped", "reason": "LiveKit Cloud URL, API key ID, and secret required"}
+        analyze: >-
+          let a = validation.analysis;
+          {"identity": {"id": a.key_id, "account": {"name": a.origin}},
+            "metadata": {"room_count": a.room_count},
+            "capabilities": analysis.capabilities({"read": true})}
 
   - name: LiveKit API Key ID
     id: kingfisher.livekit-api-key-id

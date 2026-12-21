@@ -238,6 +238,7 @@ filters:
   exclude:                      # list, additive                 (--exclude)
     - vendor/
     - "**/node_modules/**"
+  exclude_vendor: false         # bool                           (--exclude-vendor)
   max_file_size_mb: 256.0       # float                          (--max-file-size)
   no_binary: false              # bool                           (--no-binary)
   no_extract_archives: false    # bool                           (--no-extract-archives)

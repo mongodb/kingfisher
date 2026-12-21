@@ -31,15 +31,15 @@ use crate::{
     rule_profiling::ConcurrentRuleProfiler,
     rules::rule::Validation,
     rules_database::RulesDatabase,
-    safe_list,
     scan_audit::{RepositoryScanStats, ScanAuditCollector, SharedScanAudit, combine_git_snapshots},
     scanner::{
-        AccessMapCollector, enumerate_filesystem_inputs, enumerate_github_event_targets,
+        AccessMapCollector, StreamingValidator, effective_validation_concurrency,
+        enumerate_filesystem_inputs, enumerate_github_event_targets,
         repos::{
             enumerate_huggingface_buckets, fetch_azure_blobs, fetch_gcs_objects,
             fetch_huggingface_objects, fetch_s3_objects,
         },
-        run_secret_validation,
+        run_secret_validation, run_secret_validation_with_permits,
         summary::{compute_scan_totals, print_scan_summary},
     },
     util::set_redaction_enabled,
@@ -172,7 +172,7 @@ pub async fn run_scan_with_pre_commit_files(
     pre_commit_files: Option<&[PathBuf]>,
 ) -> Result<()> {
     scan_network_limits(args.content_filtering_args.no_limits, args.no_timeouts)
-        .scope(run_async_scan_inner(
+        .scope(Box::pin(run_async_scan_inner(
             global_args,
             args,
             datastore,
@@ -180,7 +180,7 @@ pub async fn run_scan_with_pre_commit_files(
             update_status,
             auto_cleanup_clones,
             pre_commit_files,
-        ))
+        )))
         .await
 }
 
@@ -211,12 +211,12 @@ async fn run_async_scan_inner(
         validation_rate_limiter,
         provider_endpoints,
     } = scan_preflight(args, global_args, pre_commit_files.is_some())?;
-    let scan_started_at = chrono::Local::now();
+    let scan_started_at = jiff::ZonedDateTime::now();
     let mut timed_args = args.clone();
     timed_args.input_specifier_args.history_time_range =
         args.input_specifier_args.history_time_range.or_else(|| {
             args.input_specifier_args.since_hours.map(|hours| {
-                let end = scan_started_at.timestamp();
+                let end = scan_started_at.timestamp().as_second();
                 (end - i64::from(hours) * 3600, end)
             })
         });
@@ -245,21 +245,26 @@ async fn run_async_scan_inner(
     if args.disk_offload {
         datastore.lock().unwrap().enable_spilling()?;
     }
-    for regex in skip_regexes {
-        safe_list::register_user_regex(regex);
-    }
-    for word in &args.skip_word {
-        safe_list::add_user_skipword(word);
-    }
+    // `skip_regexes` was validated in `scan_preflight`; user skip-regexes and
+    // skip-words are attached per scan via `UserSafeList` rather than mutating
+    // process-global state.
+    drop(skip_regexes);
 
     let start_time = Instant::now();
     let audit_log = args.audit_log.as_deref().map(crate::util::expand_tilde);
     let scan_audit: SharedScanAudit = Arc::new(Mutex::new(ScanAuditCollector::new(
-        scan_started_at.to_rfc3339(),
+        crate::util::format_zoned_rfc3339(&scan_started_at),
         audit_log.as_deref(),
     )?));
 
-    trace!("Args:\n{global_args:#?}\n{args:#?}");
+    trace!(
+        num_jobs = args.num_jobs,
+        format = ?args.output_args.format,
+        no_validate = args.no_validate,
+        webhooks = args.alert_webhook.len(),
+        endpoints = global_args.endpoint.len(),
+        "Starting scan"
+    );
     initialize_environment(progress_enabled, args.num_jobs)?;
 
     set_redaction_enabled(args.redact);
@@ -272,10 +277,10 @@ async fn run_async_scan_inner(
     );
     // Event selectors must be ready before scanning, since they determine refs.
     let github_event_targets =
-        enumerate_github_event_targets(args, global_args, &datastore).await?;
+        Box::pin(enumerate_github_event_targets(args, global_args, &datastore)).await?;
     let github_event_targets_by_root =
-        Arc::new(github_event_targets_by_root(&github_event_targets, &datastore));
-    let huggingface_buckets = enumerate_huggingface_buckets(args, global_args).await?;
+        Arc::new(github_event_targets_by_root(&github_event_targets, args, &datastore));
+    let huggingface_buckets = Box::pin(enumerate_huggingface_buckets(args, global_args)).await?;
 
     let mut input_roots = args.input_specifier_args.path_inputs.clone();
     // Bound the channel feeding the scan loop. Both the cloner pool and the
@@ -313,7 +318,7 @@ async fn run_async_scan_inner(
     let enable_profiling = args.rule_stats;
     let matcher_stats = Arc::new(Mutex::new(MatcherStats::default()));
 
-    fetch_huggingface_objects(
+    Box::pin(fetch_huggingface_objects(
         args,
         global_args,
         &huggingface_buckets,
@@ -322,31 +327,31 @@ async fn run_async_scan_inner(
         matcher_stats.as_ref(),
         enable_profiling,
         Arc::clone(&shared_profiler),
-    )
+    ))
     .await?;
 
     // Fetch S3 objects if requested (scanned immediately)
-    fetch_s3_objects(
+    Box::pin(fetch_s3_objects(
         args,
         &datastore,
         rules_db,
         matcher_stats.as_ref(),
         enable_profiling,
         Arc::clone(&shared_profiler),
-    )
+    ))
     .await?;
 
-    fetch_gcs_objects(
+    Box::pin(fetch_gcs_objects(
         args,
         &datastore,
         rules_db,
         matcher_stats.as_ref(),
         enable_profiling,
         Arc::clone(&shared_profiler),
-    )
+    ))
     .await?;
 
-    fetch_azure_blobs(
+    Box::pin(fetch_azure_blobs(
         args,
         global_args,
         &datastore,
@@ -354,7 +359,7 @@ async fn run_async_scan_inner(
         matcher_stats.as_ref(),
         enable_profiling,
         Arc::clone(&shared_profiler),
-    )
+    ))
     .await?;
 
     let baseline_path = Arc::new(
@@ -374,7 +379,12 @@ async fn run_async_scan_inner(
     crate::validation::set_skip_aws_account_ids(skip_aws_accounts);
 
     let mut access_map_collector = if args.access_map {
-        Some(AccessMapCollector::default().with_internal_ip_policy(rule_internal_ip_policy.clone()))
+        Some(
+            AccessMapCollector::default()
+                .with_internal_ip_policy(rule_internal_ip_policy.clone())
+                .with_tls_mode(global_args.tls_mode)
+                .with_provider_endpoints(Arc::clone(&provider_endpoints)),
+        )
     } else {
         None
     };
@@ -420,7 +430,8 @@ async fn run_async_scan_inner(
             )?
             .with_unlimited_results(args.content_filtering_args.no_limits)
             .with_rule_internal_ip_policy(rule_internal_ip_policy)
-            .with_http_fallbacks(global_args.http_fallbacks),
+            .with_http_fallbacks(global_args.http_fallbacks)
+            .for_scan_run(),
             validation_rate_limiter.clone(),
             Arc::clone(&provider_endpoints),
         )))
@@ -430,7 +441,7 @@ async fn run_async_scan_inner(
 
     // ── Phase 5: Scanning ───────────────────────────────────────────────
     if !use_parallel_repo_scan {
-        run_sequential_scan(
+        Box::pin(run_sequential_scan(
             args,
             global_args,
             &datastore,
@@ -451,17 +462,17 @@ async fn run_async_scan_inner(
             &mut access_map_collector,
             progress_enabled,
             start_time,
-            scan_started_at,
+            &scan_started_at,
             update_status,
             auto_cleanup_clones,
             Arc::clone(&scan_audit),
             pre_commit_files,
-        )
+        ))
         .await?;
         return Ok(());
     }
 
-    run_parallel_scan(
+    Box::pin(run_parallel_scan(
         args,
         global_args,
         &datastore,
@@ -481,11 +492,11 @@ async fn run_async_scan_inner(
         &mut access_map_collector,
         progress_enabled,
         start_time,
-        scan_started_at,
+        &scan_started_at,
         update_status,
         auto_cleanup_clones,
         Arc::clone(&scan_audit),
-    )
+    ))
     .await
 }
 
@@ -513,7 +524,8 @@ pub(super) fn scan_preflight(
     args.content_filtering_args.path_selection.check()?;
     validate_modified_after(args)?;
     validate_history_scope(args)?;
-    let exclude_globset = crate::build_exclude_globset(&args.content_filtering_args.exclude)?;
+    let exclude_patterns = args.content_filtering_args.effective_exclude_patterns();
+    let exclude_globset = crate::build_exclude_globset(&exclude_patterns)?;
     let skip_regexes = args
         .skip_regex
         .iter()
@@ -682,13 +694,13 @@ fn build_scan_audit_context(
     matcher_stats: &Arc<Mutex<MatcherStats>>,
     datastore: &Arc<Mutex<FindingsStore>>,
     start_time: Instant,
-    scan_started_at: chrono::DateTime<chrono::Local>,
+    scan_started_at: &jiff::ZonedDateTime,
     update_status: &crate::update::UpdateStatus,
     pre_commit_files: bool,
 ) -> crate::reporter::ScanAuditContext {
     let totals = compute_scan_totals(datastore, args, matcher_stats.as_ref());
     crate::reporter::ScanAuditContext {
-        scan_timestamp: Some(scan_started_at.to_rfc3339()),
+        scan_timestamp: Some(crate::util::format_zoned_rfc3339(scan_started_at)),
         scan_duration_seconds: Some(start_time.elapsed().as_secs_f64()),
         rules_applied: Some(rules_db.num_rules()),
         successful_validations: Some(totals.successful_validations),
@@ -776,6 +788,38 @@ fn effective_max_validation_body_len(args: &scan::ScanArgs) -> usize {
     if args.full_validation_response { 0 } else { args.max_validation_response_length }
 }
 
+fn maybe_start_streaming_validator(
+    rt_handle: &Handle,
+    validation_deps: &Option<ValidationDeps>,
+    args: &scan::ScanArgs,
+    shared_permits: Option<Arc<tokio::sync::Semaphore>>,
+    network_limits: kingfisher_scanner::validation::limits::NetworkLimits,
+) -> Option<StreamingValidator> {
+    if args.baseline_file.is_some() || args.manage_baseline {
+        return None;
+    }
+    let concurrency = effective_validation_concurrency(args.num_jobs);
+    if concurrency <= 1 {
+        return None;
+    }
+    let validation = validation_deps.as_ref()?;
+    let (parser, clients, rate_limiter, provider_endpoints) = validation.as_ref();
+    let permits =
+        shared_permits.unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(concurrency)));
+    Some(StreamingValidator::spawn(
+        rt_handle,
+        parser.clone(),
+        clients.clone(),
+        permits,
+        rate_limiter.clone(),
+        Arc::clone(provider_endpoints),
+        Duration::from_secs(args.validation_timeout),
+        args.validation_retries,
+        effective_max_validation_body_len(args),
+        network_limits,
+    ))
+}
+
 /// Runs the validation phase on matches in the datastore.
 async fn run_validation_phase(
     datastore: &Arc<Mutex<FindingsStore>>,
@@ -783,10 +827,11 @@ async fn run_validation_phase(
     args: &scan::ScanArgs,
     match_range: Option<std::ops::Range<usize>>,
     access_map_collector: Option<AccessMapCollector>,
+    shared_permits: Option<Arc<tokio::sync::Semaphore>>,
 ) -> Result<()> {
     if let Some(validation) = validation_deps {
         let (parser, clients, rate_limiter, provider_endpoints) = validation.as_ref();
-        run_secret_validation(
+        run_secret_validation_with_permits(
             Arc::clone(datastore),
             parser,
             clients,
@@ -798,6 +843,7 @@ async fn run_validation_phase(
             Duration::from_secs(args.validation_timeout),
             args.validation_retries,
             effective_max_validation_body_len(args),
+            shared_permits,
         )
         .await?;
     }
@@ -830,13 +876,20 @@ async fn run_sequential_scan(
     access_map_collector: &mut Option<AccessMapCollector>,
     progress_enabled: bool,
     start_time: Instant,
-    scan_started_at: chrono::DateTime<chrono::Local>,
+    scan_started_at: &jiff::ZonedDateTime,
     update_status: &crate::update::UpdateStatus,
     auto_cleanup_clones: bool,
     scan_audit: SharedScanAudit,
     pre_commit_files: Option<&[PathBuf]>,
 ) -> Result<()> {
     let mut streamed_roots = Vec::new();
+    let mut streaming_validator = maybe_start_streaming_validator(
+        &Handle::current(),
+        validation_deps,
+        args,
+        None,
+        kingfisher_scanner::validation::limits::NetworkLimits::current(),
+    );
     // Run the scan loop in a closure so that, even if a per-repo
     // `enumerate_filesystem_inputs` returns Err and short-circuits via `?`,
     // we still drop `repo_rx` and join the cloning + artifact-fetching
@@ -870,6 +923,7 @@ async fn run_sequential_scan(
                 Arc::clone(shared_profiler),
                 &repo_matcher_stats,
                 pre_commit_files,
+                streaming_validator.as_ref().map(StreamingValidator::sender),
             ) {
                 Ok(partial) => {
                     deduplicate_new_matches(&repo_datastore, global_args, args, 0)?;
@@ -946,6 +1000,7 @@ async fn run_sequential_scan(
                             Arc::clone(shared_profiler),
                             &repo_matcher_stats,
                             None,
+                            streaming_validator.as_ref().map(StreamingValidator::sender),
                         )?;
                     }
                 } else {
@@ -960,6 +1015,7 @@ async fn run_sequential_scan(
                         Arc::clone(shared_profiler),
                         &repo_matcher_stats,
                         None,
+                        streaming_validator.as_ref().map(StreamingValidator::sender),
                     )?;
                 }
                 deduplicate_new_matches(&repo_datastore, global_args, args, 0)?;
@@ -1027,35 +1083,67 @@ async fn run_sequential_scan(
     };
 
     // Surface the scan error first; if scanning succeeded, surface any
-    // artifact-fetching error.
-    scan_result?;
-    artifact_result.map_err(|e| e.context("repository discovery or artifact fetching failed"))?;
+    // artifact-fetching error. Always cancel and drain background streaming
+    // validations before returning so no task outlives the cache lifetime.
+    let prep_res: Result<()> = (|| {
+        scan_result?;
+        artifact_result
+            .map_err(|e| e.context("repository discovery or artifact fetching failed"))?;
 
-    datastore
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Failed to lock datastore while restoring spilled findings"))?
-        .restore_spilled()?;
-    deduplicate_new_matches(datastore, global_args, args, 0)?;
-    apply_baseline_if_configured(
-        args,
-        datastore,
-        baseline.as_ref(),
-        input_roots,
-        pre_commit_files.is_some(),
-    )?;
-    update_baseline_if_configured(
-        args,
-        datastore,
-        baseline_path.as_ref(),
-        baseline.as_ref(),
-        input_roots,
-    )?;
+        datastore
+            .lock()
+            .map_err(|_| {
+                anyhow::anyhow!("Failed to lock datastore while restoring spilled findings")
+            })?
+            .restore_spilled()?;
+        deduplicate_new_matches(datastore, global_args, args, 0)?;
+        apply_baseline_if_configured(
+            args,
+            datastore,
+            baseline.as_ref(),
+            input_roots,
+            pre_commit_files.is_some(),
+        )?;
+        update_baseline_if_configured(
+            args,
+            datastore,
+            baseline_path.as_ref(),
+            baseline.as_ref(),
+            input_roots,
+        )?;
+        Ok(())
+    })();
+    if let Err(error) = prep_res {
+        if let Some(streaming) = streaming_validator.take() {
+            streaming.cancel_and_join().await;
+        }
+        return Err(error);
+    }
 
-    run_validation_phase(datastore, validation_deps, args, None, access_map_collector.clone())
-        .await?;
+    let shared_permits = streaming_validator.as_mut().map(|sv| {
+        sv.finish_submission();
+        sv.permits()
+    });
+    let validation_res = run_validation_phase(
+        datastore,
+        validation_deps,
+        args,
+        None,
+        access_map_collector.clone(),
+        shared_permits,
+    )
+    .await;
+    if let Some(streaming) = streaming_validator.take() {
+        if validation_res.is_ok() {
+            streaming.join().await;
+        } else {
+            streaming.cancel_and_join().await;
+        }
+    }
+    validation_res?;
 
     if let Some(collector) = access_map_collector.take() {
-        finalize_access_map(datastore, collector, args, scan_started_at.to_utc()).await?;
+        finalize_access_map(datastore, collector, args, scan_started_at.timestamp()).await?;
     }
 
     let repository_audit = scan_audit.lock().unwrap().finish()?;
@@ -1118,7 +1206,7 @@ async fn run_parallel_scan(
     access_map_collector: &mut Option<AccessMapCollector>,
     progress_enabled: bool,
     start_time: Instant,
-    scan_started_at: chrono::DateTime<chrono::Local>,
+    scan_started_at: &jiff::ZonedDateTime,
     update_status: &crate::update::UpdateStatus,
     auto_cleanup_clones: bool,
     scan_audit: SharedScanAudit,
@@ -1151,6 +1239,10 @@ async fn run_parallel_scan(
     // Parallel per-repo scanning
     let repo_concurrency = std::cmp::max(1, args.num_jobs);
     let rt_handle = Handle::current();
+    let network_limits = kingfisher_scanner::validation::limits::NetworkLimits::current();
+    let shared_validation_permits = validation_deps.as_ref().map(|_| {
+        Arc::new(tokio::sync::Semaphore::new(effective_validation_concurrency(args.num_jobs)))
+    });
 
     let base_clone_root = { datastore.lock().unwrap().clone_root() };
     let repo_rules = datastore.lock().unwrap().get_rules()?;
@@ -1284,6 +1376,7 @@ async fn run_parallel_scan(
                     let root = root.clone();
                     let event_targets = event_targets.clone();
                     let validation_deps = validation_deps.clone();
+                    let shared_validation_permits = shared_validation_permits.clone();
                     let matcher_stats = Arc::clone(matcher_stats);
                     let rt_handle = rt_handle.clone();
                     let ran_repo_scan = Arc::clone(&ran_repo_scan);
@@ -1357,14 +1450,39 @@ async fn run_parallel_scan(
                             }
 
                             let repo_matcher_stats = Mutex::new(MatcherStats::default());
+                            let mut streaming_validator = maybe_start_streaming_validator(
+                                &rt_handle,
+                                &validation_deps,
+                                &args,
+                                shared_validation_permits.clone(),
+                                network_limits,
+                            );
 
-                            let mut partial = false;
-                            if let Some(event_targets) = &event_targets {
-                                for target in event_targets {
-                                    let target_args =
-                                        scan_args_for_github_event_target(&args, target);
-                                    partial |= enumerate_filesystem_inputs(
-                                        &target_args,
+                            let scan_and_validate: Result<bool> = (|| {
+                                let mut partial = false;
+                                if let Some(event_targets) = &event_targets {
+                                    for target in event_targets {
+                                        let target_args =
+                                            scan_args_for_github_event_target(&args, target);
+                                        partial |= enumerate_filesystem_inputs(
+                                            &target_args,
+                                            Arc::clone(&repo_datastore),
+                                            std::slice::from_ref(&root),
+                                            &discovered_repos,
+                                            progress_enabled,
+                                            rules_db,
+                                            enable_profiling,
+                                            Arc::clone(&shared_profiler),
+                                            &repo_matcher_stats,
+                                            None,
+                                            streaming_validator
+                                                .as_ref()
+                                                .map(StreamingValidator::sender),
+                                        )?;
+                                    }
+                                } else {
+                                    partial = enumerate_filesystem_inputs(
+                                        &args,
                                         Arc::clone(&repo_datastore),
                                         std::slice::from_ref(&root),
                                         &discovered_repos,
@@ -1374,54 +1492,72 @@ async fn run_parallel_scan(
                                         Arc::clone(&shared_profiler),
                                         &repo_matcher_stats,
                                         None,
+                                        streaming_validator
+                                            .as_ref()
+                                            .map(StreamingValidator::sender),
                                     )?;
                                 }
-                            } else {
-                                partial = enumerate_filesystem_inputs(
-                                    &args,
-                                    Arc::clone(&repo_datastore),
-                                    std::slice::from_ref(&root),
-                                    &discovered_repos,
-                                    progress_enabled,
-                                    rules_db,
-                                    enable_profiling,
-                                    Arc::clone(&shared_profiler),
-                                    &repo_matcher_stats,
-                                    None,
-                                )?;
-                            }
-                            deduplicate_new_matches(&repo_datastore, global_args, &args, 0)?;
+                                deduplicate_new_matches(&repo_datastore, global_args, &args, 0)?;
 
-                            if args.baseline_file.is_some() || args.manage_baseline {
-                                let mut ds = repo_datastore.lock().unwrap();
-                                crate::baseline::apply_loaded_baseline(
-                                    &mut ds,
-                                    baseline.as_ref(),
-                                    std::slice::from_ref(&root),
-                                )?;
-                            }
-
-                            if let Some(validation) = &validation_deps {
-                                let (parser, clients, rate_limiter, provider_endpoints) =
-                                    validation.as_ref();
-                                let match_count =
-                                    { repo_datastore.lock().unwrap().get_matches().len() };
-                                if match_count > 0 {
-                                    rt_handle.block_on(run_secret_validation(
-                                        Arc::clone(&repo_datastore),
-                                        parser,
-                                        clients,
-                                        args.num_jobs,
-                                        Some(0..match_count),
-                                        access_map.clone(),
-                                        rate_limiter.clone(),
-                                        provider_endpoints.clone(),
-                                        Duration::from_secs(args.validation_timeout),
-                                        args.validation_retries,
-                                        effective_max_validation_body_len(&args),
-                                    ))?;
+                                if args.baseline_file.is_some() || args.manage_baseline {
+                                    let mut ds = repo_datastore.lock().unwrap();
+                                    crate::baseline::apply_loaded_baseline(
+                                        &mut ds,
+                                        baseline.as_ref(),
+                                        std::slice::from_ref(&root),
+                                    )?;
                                 }
+
+                                if let Some(sv) = streaming_validator.as_mut() {
+                                    sv.finish_submission();
+                                }
+                                if let Some(validation) = &validation_deps {
+                                    let (parser, clients, rate_limiter, provider_endpoints) =
+                                        validation.as_ref();
+                                    let match_count =
+                                        { repo_datastore.lock().unwrap().get_matches().len() };
+                                    let validation_res = if match_count > 0 {
+                                        rt_handle.block_on(network_limits.scope(async {
+                                            let res = run_secret_validation_with_permits(
+                                                Arc::clone(&repo_datastore),
+                                                parser,
+                                                clients,
+                                                args.num_jobs,
+                                                Some(0..match_count),
+                                                access_map.clone(),
+                                                rate_limiter.clone(),
+                                                provider_endpoints.clone(),
+                                                Duration::from_secs(args.validation_timeout),
+                                                args.validation_retries,
+                                                effective_max_validation_body_len(&args),
+                                                shared_validation_permits.clone(),
+                                            )
+                                            .await;
+                                            if let Some(streaming) = streaming_validator.take() {
+                                                if res.is_ok() {
+                                                    streaming.join().await;
+                                                } else {
+                                                    streaming.cancel_and_join().await;
+                                                }
+                                            }
+                                            res
+                                        }))
+                                    } else {
+                                        if let Some(streaming) = streaming_validator.take() {
+                                            rt_handle.block_on(streaming.join());
+                                        }
+                                        Ok(())
+                                    };
+                                    validation_res?;
+                                } else if let Some(streaming) = streaming_validator.take() {
+                                    rt_handle.block_on(streaming.join());
+                                }
+                                Ok(partial)
+                            })();
+                            if let Some(streaming) = streaming_validator.take() {
+                                rt_handle.block_on(streaming.cancel_and_join());
                             }
+                            let partial = scan_and_validate?;
 
                             {
                                 let mut global_stats = matcher_stats.lock().unwrap();
@@ -1560,7 +1696,7 @@ async fn run_parallel_scan(
     }
 
     if let Some(collector) = access_map_collector.take() {
-        finalize_access_map(datastore, collector, args, scan_started_at.to_utc()).await?;
+        finalize_access_map(datastore, collector, args, scan_started_at.timestamp()).await?;
     }
 
     let repository_audit = scan_audit.lock().unwrap().finish()?;
@@ -1615,11 +1751,18 @@ async fn run_parallel_scan(
             repo_roots,
         )?;
 
-        run_validation_phase(datastore, validation_deps, args, None, access_map_collector.clone())
-            .await?;
+        run_validation_phase(
+            datastore,
+            validation_deps,
+            args,
+            None,
+            access_map_collector.clone(),
+            None,
+        )
+        .await?;
 
         if let Some(collector) = access_map_collector.take() {
-            finalize_access_map(datastore, collector, args, scan_started_at.to_utc()).await?;
+            finalize_access_map(datastore, collector, args, scan_started_at.timestamp()).await?;
         }
 
         let audit_context = build_scan_audit_context(
@@ -1646,7 +1789,7 @@ async fn run_parallel_scan(
             .get_summary(args.include_hidden_findings)
             .into_iter()
             .collect();
-        sorted.sort_by_key(|b| std::cmp::Reverse(b.1));
+        crate::util::sort_stable_by(&mut sorted, |a, b| b.1.cmp(&a.1));
         Some((totals, sorted))
     } else {
         None
@@ -1680,7 +1823,7 @@ async fn finalize_access_map(
     datastore: &Arc<Mutex<FindingsStore>>,
     collector: AccessMapCollector,
     args: &scan::ScanArgs,
-    activity_before: chrono::DateTime<chrono::Utc>,
+    activity_before: jiff::Timestamp,
 ) -> Result<()> {
     let requests = collector.into_collected_requests();
 
@@ -1865,10 +2008,10 @@ mod tests {
             panic!()
         };
         let input = &mut args.input_specifier_args;
-        let before = chrono::Utc::now().timestamp();
+        let before = jiff::Timestamp::now().as_second();
         let (start, end) = input.resolved_history_time_range().unwrap();
         assert_eq!(end - start, 7200);
-        assert!(end >= before && end <= chrono::Utc::now().timestamp());
+        assert!(end >= before && end <= jiff::Timestamp::now().as_second());
         input.history_time_range = Some((100, 7300));
         assert_eq!(input.resolved_history_time_range(), Some((100, 7300)));
     }

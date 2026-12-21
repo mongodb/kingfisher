@@ -95,5 +95,6 @@ and the CLI when you need a command for a terminal or job runner.
 The [project background](../reference/project.md#production-use-and-integrations) links
 to public production and integration references. The [benchmark guide](../reference/comparison.md)
 records tool versions, scan settings, measurements, and methodology. The
-[rules browser](../rules/builtin-rules.md) lists detection and validation capabilities
-by rule. Use those references to check that a feature covers your actual workload.
+[rules browser](../rules/builtin-rules.md) lists detection, validation, blast-radius
+analysis, and direct revocation capabilities by rule. Use those references to check
+that a feature covers your actual workload.

@@ -136,7 +136,7 @@ class RuleDetectionTests(unittest.TestCase):
         }
         self.assertEqual(len(pack_ids), 78)
         self.assertEqual(pack_ids - builtin_ids, set())
-        self.assertEqual(len(builtin_ids), 609)
+        self.assertEqual(len(builtin_ids), 603)
         with tempfile.TemporaryDirectory() as directory:
             sample = Path(directory) / "sample.env"
             sample.write_text(
@@ -1025,6 +1025,12 @@ class RuleValidationTests(unittest.TestCase):
             self.assertEqual(result["validation_outcome"], "unavailable")
             self.assertEqual(len(server.requests), 1)
 
+            server.response_status, server.response_body = 200, {"unauthorizedDatasourceInstances": []}
+            server.requests.clear()
+            result = validate_file(fixture, rule, glean_jwt, ("--var", "GLEAN_SERVER_URL=https://acme-be.glean.com"))
+            self.assertEqual(result["validation_outcome"], "verified_active")
+            self.assertEqual(len(server.requests), 1)
+
             for token, variables in (
                 (OPAQUE_KEY, ("--var", "GLEAN_SERVER_URL=")),
                 (evil_jwt, ("--var", "GLEAN_SERVER_URL=")),
@@ -1032,6 +1038,7 @@ class RuleValidationTests(unittest.TestCase):
                 (OPAQUE_KEY, ("--var", "GLEAN_SERVER_URL=https://acme-be.glean.com.evil.example")),
                 (OPAQUE_KEY, ("--var", "GLEAN_SERVER_URL=GLEAN_INSTANCE=evil.example")),
                 (glean_jwt, ("--var", "GLEAN_SERVER_URL=https://evil.example")),
+                (glean_jwt, ("--var", "GLEAN_SERVER_URL=https://other-be.glean.com")),
             ):
                 with self.subTest(kind="ssrf_or_missing_host", variables=variables):
                     server.response_status = 200

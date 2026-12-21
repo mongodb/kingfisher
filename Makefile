@@ -130,7 +130,11 @@ create-dockerignore:
 
 DARWIN_FEATURES := system-alloc
 DARWIN_RELEASE_PGO ?= 0
+DARWIN_RELEASE_LINKER_ICF := $(if $(filter undefined,$(origin DARWIN_RELEASE_LINKER_ICF)),$(if $(filter undefined,$(origin RELEASE_LINKER_ICF)),1,$(RELEASE_LINKER_ICF)),$(DARWIN_RELEASE_LINKER_ICF))
 LINUX_RELEASE_OPT_LEVEL ?=
+LINUX_RELEASE_LINKER_ICF := $(if $(filter undefined,$(origin LINUX_RELEASE_LINKER_ICF)),$(if $(filter undefined,$(origin RELEASE_LINKER_ICF)),1,$(RELEASE_LINKER_ICF)),$(LINUX_RELEASE_LINKER_ICF))
+LINUX_STRIP_RUST_EH ?= 1
+WINDOWS_RELEASE_LINKER_ICF := $(if $(filter undefined,$(origin WINDOWS_RELEASE_LINKER_ICF)),$(if $(filter undefined,$(origin RELEASE_LINKER_ICF)),1,$(RELEASE_LINKER_ICF)),$(WINDOWS_RELEASE_LINKER_ICF))
 RELEASE_LINKER_ICF ?= 0
 RELEASE_ICF_FLAGS := -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe
 
@@ -233,7 +237,33 @@ ubuntu-x64 ubuntu-arm64: setup-zig prepare-release-notices   # ensures Zig & car
 	@echo "🔨  Building $(PROJECT_NAME) for $(BUILD_TARGET) …"
 	@. $$HOME/.cargo/env && \
 	    rustup target add $(BUILD_TARGET) && \
+	    cargo fetch --locked --target $(BUILD_TARGET) && \
 	    export PKG_CONFIG_ALLOW_CROSS=1 VECTORSCAN_BUILD_FROM_SOURCE=1 && \
+	    export CFLAGS="-fno-asynchronous-unwind-tables -fno-unwind-tables $${CFLAGS:-}" && \
+	    cargo_home="$${CARGO_HOME:-$$HOME/.cargo}" && \
+	    rust_sysroot="$$(rustc --print sysroot)" && \
+	    us="$$(printf '\037')" && \
+	    if [ -n "$${CARGO_ENCODED_RUSTFLAGS:-}" ]; then \
+	        encoded_rustflags="$$CARGO_ENCODED_RUSTFLAGS"; \
+	    else \
+	        encoded_rustflags=""; \
+	        for flag in $${RUSTFLAGS:-}; do \
+	            encoded_rustflags="$${encoded_rustflags:+$${encoded_rustflags}$${us}}$${flag}"; \
+	        done; \
+	    fi && \
+	    append_rustflag() { encoded_rustflags="$${encoded_rustflags:+$${encoded_rustflags}$${us}}$$1"; } && \
+	    append_rustflag "-Cforce-unwind-tables=no" && \
+	    append_rustflag "-Clink-arg=-Wl,-z,noseparate-code" && \
+	    append_rustflag "--remap-path-prefix=$$(pwd)=." && \
+	    append_rustflag "--remap-path-prefix=$$cargo_home=/cargo" && \
+	    for registry in "$$cargo_home"/registry/src/index.crates.io-*; do \
+	        if [ -d "$$registry" ]; then \
+	            append_rustflag "--remap-path-prefix=$$registry=/cargo"; \
+	        fi; \
+	    done && \
+	    append_rustflag "--remap-path-prefix=$$rust_sysroot/lib/rustlib/src/rust=/rust" && \
+	    export CARGO_ENCODED_RUSTFLAGS="$$encoded_rustflags" && \
+	    unset RUSTFLAGS && \
 	    cargo zigbuild --release --target $(BUILD_TARGET)
 
 	@echo "🗜️   Packaging archive …"
@@ -268,9 +298,9 @@ darwin-arm64 darwin-x64: setup-darwin prepare-release-notices
 	@rustup target add $(BUILD_TARGET)
 	@if [ "$(DARWIN_RELEASE_PGO)" = "1" ]; then \
 	    rustup component add llvm-tools; \
-	    python3 scripts/build-macos-release.py --target $(BUILD_TARGET) --features $(DARWIN_FEATURES) --target-dir target; \
+	    python3 scripts/build-macos-release.py $(if $(filter 0,$(DARWIN_RELEASE_LINKER_ICF)),--no-icf) --target $(BUILD_TARGET) --features $(DARWIN_FEATURES) --target-dir target; \
 	else \
-	    cargo build --locked --release --target $(BUILD_TARGET) --no-default-features --features $(DARWIN_FEATURES); \
+	    python3 scripts/build-macos-release.py --no-pgo $(if $(filter 0,$(DARWIN_RELEASE_LINKER_ICF)),--no-icf) --target $(BUILD_TARGET) --features $(DARWIN_FEATURES) --target-dir target; \
 	fi
 	@cd target/$(BUILD_TARGET)/release && \
 		find ./$(PROJECT_NAME) -type f -not -name "*.d" -not -name "*.rlib" -exec shasum -a 256 {} \; > CHECKSUM.txt
@@ -299,6 +329,8 @@ endif
 # AWS-LC consumers without prebuilt-nasm also need NASM on Windows x64.
 # Install Vectorscan source dependencies only when explicitly requested.
 # Scope MinGW compilers to the target; host build dependencies can use MSVC.
+# Native Cargo needs Windows library paths. Prevent MSYS2 from interpreting the
+# unit-separated flags or rewriting the virtual /cargo and /rust remap targets.
 # Windows x64 build path for MSYS2/MinGW (GNU toolchain + published Vectorscan archive)
 windows-x64: require-windows-host prepare-release-notices
 	@bash -eu -o pipefail -c '\
@@ -365,23 +397,63 @@ windows-x64: require-windows-host prepare-release-notices
 	  export CMAKE_GENERATOR="MinGW Makefiles"; \
 	  export LIBRARY_PATH="/mingw64/lib:$${LIBRARY_PATH:-}"; \
 	  export CPATH="/mingw64/include:$${CPATH:-}"; \
-	  extra_native_lib_dirs="-L native=/mingw64/lib"; \
+	  libgcc_dir=""; \
 	  if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then \
-	    libgcc_a_path="$$(x86_64-w64-mingw32-gcc -print-libgcc-file-name 2>/dev/null || true)"; \
+	    libgcc_a_path="$$(x86_64-w64-mingw32-gcc -print-libgcc-file-name 2>/dev/null | tr -d "\r" || true)"; \
 	    if [ -n "$$libgcc_a_path" ] && [ -f "$$libgcc_a_path" ]; then \
 	      libgcc_dir="$$(dirname "$$libgcc_a_path")"; \
-	      extra_native_lib_dirs="$$extra_native_lib_dirs -L native=$$libgcc_dir"; \
 	      echo "Using libgcc from $$libgcc_dir"; \
 	    fi; \
 	  fi; \
-	  export RUSTFLAGS="$${RUSTFLAGS:-} $$extra_native_lib_dirs -C target-feature=+crt-static -C link-arg=-static"; \
 	  echo "Using the published Vectorscan archive unless source build is requested."; \
 	  "$$RUSTUP_BIN" target add x86_64-pc-windows-gnu; \
 	  if [ "$${WINDOWS_ONLY_DEPS:-0}" = "1" ]; then \
 	    echo "WINDOWS_ONLY_DEPS=1 set; skipping cargo build and packaging."; \
 	    exit 0; \
 	  fi; \
-	  if [ "$(RELEASE_LINKER_ICF)" = "1" ]; then \
+	  if [ "$${MSYS2_ENV_CONV_EXCL:-}" != "*" ]; then \
+	    export MSYS2_ENV_CONV_EXCL="$${MSYS2_ENV_CONV_EXCL:+$${MSYS2_ENV_CONV_EXCL};}CARGO_ENCODED_RUSTFLAGS"; \
+	  fi; \
+	  "$$CARGO_BIN" fetch --locked --target x86_64-pc-windows-gnu; \
+	  us="$$(printf "\037")"; \
+	  if [ -n "$${CARGO_ENCODED_RUSTFLAGS:-}" ]; then \
+	    encoded_rustflags="$$CARGO_ENCODED_RUSTFLAGS"; \
+	  else \
+	    encoded_rustflags=""; \
+	    for flag in $${RUSTFLAGS:-}; do \
+	      encoded_rustflags="$${encoded_rustflags:+$${encoded_rustflags}$${us}}$${flag}"; \
+	    done; \
+	  fi; \
+	  append_rustflag() { encoded_rustflags="$${encoded_rustflags:+$${encoded_rustflags}$${us}}$$1"; }; \
+	  append_rustflag "-Lnative=$$(cygpath -m /mingw64/lib)"; \
+	  if [ -n "$$libgcc_dir" ]; then \
+	    append_rustflag "-Lnative=$$(cygpath -m "$$libgcc_dir")"; \
+	  fi; \
+	  append_rustflag "-Ctarget-feature=+crt-static"; \
+	  append_rustflag "-Clink-arg=-static"; \
+	  cargo_home_unix="$${CARGO_HOME:-}"; \
+	  if [ -z "$$cargo_home_unix" ] && [ -n "$${USERPROFILE:-}" ]; then \
+	    cargo_home_unix="$$(cygpath -u "$${USERPROFILE}")/.cargo"; \
+	  elif [ -n "$$cargo_home_unix" ]; then \
+	    cargo_home_unix="$$(cygpath -u "$$cargo_home_unix")"; \
+	  fi; \
+	  win_repo_root="$$(cygpath -w "$$repo_root")"; \
+	  append_rustflag "--remap-path-prefix=$$win_repo_root=."; \
+	  if [ -n "$$cargo_home_unix" ]; then \
+	    append_rustflag "--remap-path-prefix=$$(cygpath -w "$$cargo_home_unix")=/cargo"; \
+	    for registry in "$$cargo_home_unix"/registry/src/index.crates.io-*; do \
+	      if [ -d "$$registry" ]; then \
+	        append_rustflag "--remap-path-prefix=$$(cygpath -w "$$registry")=/cargo"; \
+	      fi; \
+	    done; \
+	  fi; \
+	  if rust_sysroot="$$(rustc --print sysroot 2>/dev/null || rustc.exe --print sysroot 2>/dev/null || true)"; [ -n "$$rust_sysroot" ]; then \
+	    rust_sysroot="$$(printf "%s" "$$rust_sysroot" | tr -d "\r")"; \
+	    append_rustflag "--remap-path-prefix=$$rust_sysroot\\lib\\rustlib\\src\\rust=/rust"; \
+	  fi; \
+	  export CARGO_ENCODED_RUSTFLAGS="$$encoded_rustflags"; \
+	  unset RUSTFLAGS; \
+	  if [ "$(WINDOWS_RELEASE_LINKER_ICF)" = "1" ]; then \
 	    "$$CARGO_BIN" rustc --locked --release --target x86_64-pc-windows-gnu --bin $(PROJECT_NAME) -- $(RELEASE_ICF_FLAGS); \
 	  else \
 	    "$$CARGO_BIN" build --release --target x86_64-pc-windows-gnu --locked; \
@@ -461,14 +533,52 @@ windows-arm64: require-windows-host prepare-release-notices
 	  export CMAKE_GENERATOR="MinGW Makefiles"; \
 	  export LIBRARY_PATH="/clangarm64/lib:$${LIBRARY_PATH:-}"; \
 	  export CPATH="/clangarm64/include:$${CPATH:-}"; \
-	  export RUSTFLAGS="$${RUSTFLAGS:-} -L native=/clangarm64/lib -C target-feature=+crt-static -C link-arg=-static"; \
 	  echo "Using the published Vectorscan archive unless source build is requested."; \
 	  "$$RUSTUP_BIN" target add aarch64-pc-windows-gnullvm; \
 	  if [ "$${WINDOWS_ONLY_DEPS:-0}" = "1" ]; then \
 	    echo "WINDOWS_ONLY_DEPS=1 set; skipping cargo build and packaging."; \
 	    exit 0; \
 	  fi; \
-	  if [ "$(RELEASE_LINKER_ICF)" = "1" ]; then \
+	  if [ "$${MSYS2_ENV_CONV_EXCL:-}" != "*" ]; then \
+	    export MSYS2_ENV_CONV_EXCL="$${MSYS2_ENV_CONV_EXCL:+$${MSYS2_ENV_CONV_EXCL};}CARGO_ENCODED_RUSTFLAGS"; \
+	  fi; \
+	  "$$CARGO_BIN" fetch --locked --target aarch64-pc-windows-gnullvm; \
+	  us="$$(printf "\037")"; \
+	  if [ -n "$${CARGO_ENCODED_RUSTFLAGS:-}" ]; then \
+	    encoded_rustflags="$$CARGO_ENCODED_RUSTFLAGS"; \
+	  else \
+	    encoded_rustflags=""; \
+	    for flag in $${RUSTFLAGS:-}; do \
+	      encoded_rustflags="$${encoded_rustflags:+$${encoded_rustflags}$${us}}$${flag}"; \
+	    done; \
+	  fi; \
+	  append_rustflag() { encoded_rustflags="$${encoded_rustflags:+$${encoded_rustflags}$${us}}$$1"; }; \
+	  append_rustflag "-Lnative=$$(cygpath -m /clangarm64/lib)"; \
+	  append_rustflag "-Ctarget-feature=+crt-static"; \
+	  append_rustflag "-Clink-arg=-static"; \
+	  cargo_home_unix="$${CARGO_HOME:-}"; \
+	  if [ -z "$$cargo_home_unix" ] && [ -n "$${USERPROFILE:-}" ]; then \
+	    cargo_home_unix="$$(cygpath -u "$${USERPROFILE}")/.cargo"; \
+	  elif [ -n "$$cargo_home_unix" ]; then \
+	    cargo_home_unix="$$(cygpath -u "$$cargo_home_unix")"; \
+	  fi; \
+	  win_repo_root="$$(cygpath -w "$$repo_root")"; \
+	  append_rustflag "--remap-path-prefix=$$win_repo_root=."; \
+	  if [ -n "$$cargo_home_unix" ]; then \
+	    append_rustflag "--remap-path-prefix=$$(cygpath -w "$$cargo_home_unix")=/cargo"; \
+	    for registry in "$$cargo_home_unix"/registry/src/index.crates.io-*; do \
+	      if [ -d "$$registry" ]; then \
+	        append_rustflag "--remap-path-prefix=$$(cygpath -w "$$registry")=/cargo"; \
+	      fi; \
+	    done; \
+	  fi; \
+	  if rust_sysroot="$$(rustc --print sysroot 2>/dev/null || rustc.exe --print sysroot 2>/dev/null || true)"; [ -n "$$rust_sysroot" ]; then \
+	    rust_sysroot="$$(printf "%s" "$$rust_sysroot" | tr -d "\r")"; \
+	    append_rustflag "--remap-path-prefix=$$rust_sysroot\\lib\\rustlib\\src\\rust=/rust"; \
+	  fi; \
+	  export CARGO_ENCODED_RUSTFLAGS="$$encoded_rustflags"; \
+	  unset RUSTFLAGS; \
+	  if [ "$(WINDOWS_RELEASE_LINKER_ICF)" = "1" ]; then \
 	    "$$CARGO_BIN" rustc --locked --release --target aarch64-pc-windows-gnullvm --bin $(PROJECT_NAME) -- $(RELEASE_ICF_FLAGS); \
 	  else \
 	    "$$CARGO_BIN" build --release --target aarch64-pc-windows-gnullvm --locked; \
@@ -559,6 +669,8 @@ windows-test: windows-test-x64 windows-test-arm64
 # Stage archive inputs together: BusyBox tar applies -C to every input path.
 # Resolve crates.io before remapping its directory. Release diagnostics keep
 # the crate name, version and source location without repeating the registry path.
+RUST_ALPINE_IMAGE := rust:1.99.0-alpine3.23@sha256:42c2519fdf75d9e34cc61a1aaf34b1a684da9bfd65fe5daefef98d92a801b001
+
 linux-x64 linux-arm64: check-docker create-dockerignore prepare-release-notices
 	@mkdir -p target/release
 	@set --; \
@@ -569,12 +681,13 @@ linux-x64 linux-arm64: check-docker create-dockerignore prepare-release-notices
 	  if [ -n "$(LINUX_RELEASE_OPT_LEVEL)" ]; then \
 	    set -- "$$@" -e "CARGO_PROFILE_RELEASE_OPT_LEVEL=$(LINUX_RELEASE_OPT_LEVEL)"; \
 	  fi; \
-	  docker run --pull=always --platform $(DOCKER_PLATFORM) --rm \
+	  docker run --pull=missing --platform $(DOCKER_PLATFORM) --rm \
           "$$@" -v "$$(pwd):/src" -w /src \
           -e VECTORSCAN_BUILD_FROM_SOURCE -e CARGO_BUILD_JOBS \
           -e CARGO_INCREMENTAL -e CARGO_PROFILE_DEV_DEBUG -e CARGO_PROFILE_TEST_DEBUG \
-          -e RELEASE_LINKER_ICF=$(RELEASE_LINKER_ICF) \
-          rust:1.99.0-alpine3.23 sh -eu -c '\
+          -e RELEASE_LINKER_ICF=$(LINUX_RELEASE_LINKER_ICF) \
+          -e LINUX_STRIP_RUST_EH=$(LINUX_STRIP_RUST_EH) \
+          $(RUST_ALPINE_IMAGE) sh -eu -c '\
 		apk add --no-cache \
 		    bash \
 		    musl-dev \
@@ -584,30 +697,40 @@ linux-x64 linux-arm64: check-docker create-dockerignore prepare-release-notices
 		    xz-dev    xz-static \
 		    boost-dev linux-headers \
 		    patch perl ragel \
-	        git openssl-dev curl && \
+	        git openssl-dev curl tzdata && \
 		\
 		export CARGO_TARGET_DIR=/src/target && \
 		export RUSTUP_TOOLCHAIN=$$RUST_VERSION && \
 		rustup target add $(BUILD_TARGET) && \
 		\
 		if [ "$(SKIP_TESTS)" != "1" ]; then \
-		    cargo test --locked --workspace --all-targets --jobs 1 --target $(BUILD_TARGET); \
+		    cargo test --locked --workspace --all-targets --exclude kingfisher-python --exclude kingfisher-node --jobs 1 --target $(BUILD_TARGET); \
 		else \
 		    cargo fetch --locked --target $(BUILD_TARGET); \
 		fi && \
 		\
 		export PKG_CONFIG_ALLOW_CROSS=1 && \
-		export RUSTFLAGS="-C target-feature=+crt-static" && \
+		export CFLAGS="-fno-asynchronous-unwind-tables -fno-unwind-tables $${CFLAGS:-}" && \
+		rust_sysroot="$$(rustc --print sysroot)" && \
+		us="$$(printf "\037")" && \
+		encoded_rustflags="-Ctarget-feature=+crt-static$${us}-Cforce-unwind-tables=no$${us}--remap-path-prefix=/src=.$${us}--remap-path-prefix=$$CARGO_HOME=/cargo" && \
 		for registry in "$$CARGO_HOME"/registry/src/index.crates.io-*; do \
 		    if [ -d "$$registry" ]; then \
-		        export RUSTFLAGS="$$RUSTFLAGS --remap-path-prefix=$$registry=/cargo"; \
+		        encoded_rustflags="$${encoded_rustflags}$${us}--remap-path-prefix=$$registry=/cargo"; \
 		    fi; \
 		done && \
+		encoded_rustflags="$${encoded_rustflags}$${us}--remap-path-prefix=$$rust_sysroot/lib/rustlib/src/rust=/rust" && \
+		export CARGO_ENCODED_RUSTFLAGS="$$encoded_rustflags" && \
+		unset RUSTFLAGS && \
+		LINKER_FLAGS="-C link-arg=-Wl,-z,noseparate-code" && \
+		if [ "$$LINUX_STRIP_RUST_EH" = "1" ]; then \
+		    LINKER_FLAGS="-C linker=/src/scripts/strip-rust-eh-linker.sh $$LINKER_FLAGS"; \
+		fi && \
 		if [ "$$RELEASE_LINKER_ICF" = "1" ]; then \
 		    apk add --no-cache lld && \
-		    cargo rustc --locked --release --target $(BUILD_TARGET) --bin $(PROJECT_NAME) -- $(RELEASE_ICF_FLAGS); \
+		    cargo rustc --locked --release --target $(BUILD_TARGET) --bin $(PROJECT_NAME) -- $(RELEASE_ICF_FLAGS) $$LINKER_FLAGS; \
 		else \
-		    cargo build --locked --release --target $(BUILD_TARGET); \
+		    cargo rustc --locked --release --target $(BUILD_TARGET) --bin $(PROJECT_NAME) -- $$LINKER_FLAGS; \
 		fi && \
 		\
 		cd target/$(BUILD_TARGET)/release && \

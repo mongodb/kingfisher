@@ -1,61 +1,21 @@
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use chrono::{DateTime, SecondsFormat, Utc};
-use kingfisher_scanner::validation::{SsrfSafeResolver, check_url_resolvable};
+use jiff::Timestamp;
 use reqwest::{Client, Url, header};
-use serde::Deserialize;
 use tracing::debug;
 
-use crate::validation::GLOBAL_USER_AGENT;
-
 pub(super) const LAST_USED_SOURCE: &str = "JFrog Access token activity";
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(20);
+const CLIENT_TIMEOUT_SECS: u64 = 20;
 const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Deserialize)]
-struct TokenUsage {
-    last_used: Option<i64>,
-}
-
 pub(super) fn is_loopback_http(url: &Url) -> bool {
-    if url.scheme() != "http" {
-        return false;
-    }
-    match url.host_str().map(|host| host.trim_end_matches('.')) {
-        Some(host) if host.eq_ignore_ascii_case("localhost") => true,
-        Some(host) => host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback()),
-        None => false,
-    }
+    super::is_loopback_http(url)
 }
 
 /// Validate a JFrog instance URL before sending any bearer token to it.
-///
-/// Requires `https://`, rejects userinfo/query/fragment components, and enforces the
-/// SSRF IP policy. Plain `http://` is only accepted for loopback addresses when
-/// `allow_internal_ips` is explicitly enabled (for local test servers).
 pub(super) async fn validate_instance_url(base_url: &str, allow_internal_ips: bool) -> Result<Url> {
-    let trimmed = base_url.trim();
-    ensure!(!trimmed.is_empty(), "JFrog instance URL must not be empty");
-    let url = Url::parse(trimmed).context("Invalid JFrog instance URL")?;
-    ensure!(
-        url.has_host()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "Invalid JFrog instance URL"
-    );
-    let scheme_allowed = url.scheme() == "https" || (allow_internal_ips && is_loopback_http(&url));
-    ensure!(scheme_allowed, "JFrog instance URL must use https://");
-    check_url_resolvable(&url, allow_internal_ips)
-        .await
-        .map_err(|err| anyhow!("Blocked JFrog instance URL: {err}"))?;
-    Ok(url)
+    super::validate_https_instance_url("JFrog", base_url, allow_internal_ips).await
 }
 
 pub(super) fn endpoint_url(base_url: &Url, segments: &[&str]) -> Result<Url> {
@@ -70,17 +30,12 @@ pub(super) fn endpoint_url(base_url: &Url, segments: &[&str]) -> Result<Url> {
 /// Build a redirect-disabled, timeout-bounded HTTP client for JFrog access-map probes.
 /// Attaches connect-time SSRF DNS filtering whenever `allow_internal_ips` is false.
 pub(super) fn build_client(allow_internal_ips: bool, loopback_http: bool) -> Result<Client> {
-    let mut builder = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(CLIENT_TIMEOUT);
-    if !allow_internal_ips {
-        builder = builder.dns_resolver(Arc::new(SsrfSafeResolver::new(false)));
-    }
-    if loopback_http {
-        builder = builder.no_proxy();
-    }
-    builder.build().context("Could not build JFrog HTTP client")
+    super::build_ssrf_http_client(
+        "JFrog",
+        Some(CLIENT_TIMEOUT_SECS),
+        allow_internal_ips,
+        loopback_http,
+    )
 }
 
 /// Runs before the mapper's own requests so they cannot replace the timestamp being read.
@@ -108,13 +63,18 @@ async fn fetch_token_usage(client: &Client, token: &str, base_url: &Url) -> Resu
         .context("JFrog token activity request failed")?;
     let status = response.status();
     ensure!(status.is_success(), "JFrog token activity lookup returned HTTP {status}");
-    let usage = response.json::<TokenUsage>().await.context("Invalid JFrog token activity JSON")?;
+    let bytes = super::read_bounded_response_bytes(
+        response,
+        super::MAX_ACCESS_MAP_RESPONSE_BYTES,
+        "Invalid JFrog token activity JSON",
+    )
+    .await?;
+    let v = super::parse_json_value(&bytes, "Invalid JFrog token activity JSON")?;
 
-    Ok(usage
-        .last_used
+    Ok(super::json_i64(&v, "last_used")
         .filter(|seconds| *seconds > 0)
-        .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0))
-        .map(|date| date.to_rfc3339_opts(SecondsFormat::Secs, true)))
+        .and_then(|seconds| Timestamp::from_second(seconds).ok())
+        .map(crate::util::format_rfc3339_secs))
 }
 
 #[cfg(test)]

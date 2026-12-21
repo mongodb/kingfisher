@@ -4,7 +4,8 @@
 
 use crate::{
     git_metadata_graph::{ObjectIdx, RepositoryIndex},
-    input::scan_repo_from_sync,
+    git_pack_cache::SharedPackCache,
+    input::scan_repo_from_sync_with_cache,
 };
 use anyhow::{Result, bail};
 use bstr::BString;
@@ -18,7 +19,10 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     path::Path,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Instant,
 };
 use tracing::debug;
@@ -77,6 +81,7 @@ impl CandidateSummaries {
     pub(crate) fn build(
         index: &RepositoryIndex,
         repo: &gix::ThreadSafeRepository,
+        pack_cache: Option<&Arc<SharedPackCache>>,
         deadline: Option<Instant>,
         path: &Path,
     ) -> Result<Self> {
@@ -84,16 +89,20 @@ impl CandidateSummaries {
         let intern = RwLock::new(Intern::default());
         let workers = thread_local::ThreadLocal::new();
         (0..states.len()).into_par_iter().with_min_len(128).try_for_each(|i| {
-            let worker = workers.get_or(|| RefCell::new((scan_repo_from_sync(repo), Vec::new())));
+            let worker = workers.get_or(|| {
+                RefCell::new((scan_repo_from_sync_with_cache(repo, pack_cache), Vec::new()))
+            });
             let mut worker = worker.borrow_mut();
             let (repo, buffer) = &mut *worker;
             summarize(index, ObjectIdx::new(i), repo, &states, &intern, buffer, 0, deadline, path)?;
-            if buffer.capacity() > 8 * 1024 * 1024 {
+            if buffer.capacity() > 1024 * 1024 {
                 *buffer = Vec::new();
             }
             Ok::<_, anyhow::Error>(())
         })?;
+        drop(workers);
         let intern = intern.into_inner();
+        drop(intern.ids);
         debug!(
             trees = intern.wide_trees.len(),
             bytes = intern.wide_tree_bytes,
@@ -101,7 +110,7 @@ impl CandidateSummaries {
         );
         debug!(sets = intern.sets.len(), bytes = intern.set_bytes, "Interned Git candidate sets");
         Ok(Self {
-            trees: states.iter().map(|state| state.load(Ordering::Relaxed)).collect(),
+            trees: states.into_iter().map(AtomicU32::into_inner).collect(),
             sets: intern.sets,
             wide_trees: intern.wide_trees,
         })
@@ -398,7 +407,7 @@ mod tests {
         let malformed = git.objects.write_buf(gix::objs::Kind::Tree, b"not a valid tree entry")?;
         let repo = gix::open_opts(temp.path(), gix::open::Options::isolated())?.into_sync();
         let index = RepositoryIndex::new_with_deadline(&repo, None, temp.path())?;
-        let summaries = CandidateSummaries::build(&index, &repo, None, temp.path())?;
+        let summaries = CandidateSummaries::build(&index, &repo, None, None, temp.path())?;
         let covered = |id: &gix::oid, seen: &RoaringBitmap| {
             summaries.covered(index.get_tree_index(id).unwrap(), id, seen)
         };

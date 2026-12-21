@@ -65,13 +65,14 @@ pub fn scan_tar(
     file.rewind()?;
     // TAR reads headers and small members separately. Buffer the opened file
     // once, before the parser or decoder consumes the input.
-    scan_tar_reader(BufReader::new(file), path, compression, resources)
+    let mut buffered = BufReader::new(file);
+    scan_tar_reader(&mut buffered, path, compression, resources)
 }
 
 /// Parse a resident TAR or compressed TAR without writing the input to a file.
 #[doc(hidden)]
 pub fn scan_tar_bytes(
-    data: &[u8],
+    mut data: &[u8],
     path: &Path,
     resources: ResourceLimits,
 ) -> Result<Option<ScanArchive>> {
@@ -81,25 +82,31 @@ pub fn scan_tar_bytes(
     if !can_be_file_path(path) {
         return Ok(None);
     }
-    scan_tar_reader(data, path, compression, resources)
+    scan_tar_reader(&mut data, path, compression, resources)
 }
 
 fn scan_tar_reader(
-    reader: impl BufRead + Send,
+    reader: &mut (dyn BufRead + Send),
     path: &Path,
     compression: TarCompression,
     resources: ResourceLimits,
 ) -> Result<Option<ScanArchive>> {
     match compression {
         TarCompression::Plain => scan_members(reader, path, resources, &RefCell::new(None)),
-        TarCompression::Gzip => scan_wrapped(GzDecoder::new(reader), path, resources),
-        TarCompression::Bzip2 => scan_wrapped(DecoderReader::new(reader), path, resources),
+        TarCompression::Gzip => {
+            let mut decoder = GzDecoder::new(reader);
+            scan_wrapped(&mut decoder, path, resources)
+        }
+        TarCompression::Bzip2 => {
+            let mut decoder = DecoderReader::new(reader);
+            scan_wrapped(&mut decoder, path, resources)
+        }
         TarCompression::Xz => scan_xz(reader, path, resources),
     }
 }
 
 fn scan_xz(
-    mut input: impl BufRead + Send,
+    input: &mut (dyn BufRead + Send),
     path: &Path,
     resources: ResourceLimits,
 ) -> Result<Option<ScanArchive>> {
@@ -107,12 +114,17 @@ fn scan_xz(
     // reader while keeping ownership of both ends within this call.
     let (reader, mut writer) = io::pipe()?;
     thread::scope(|scope| {
-        let decoder = thread::Builder::new()
-            .name("kingfisher-xz".into())
-            .spawn_scoped(scope, move || lzma_rs::xz_decompress(&mut input, &mut writer))?;
-        let parsed = scan_wrapped(BufReader::new(reader), path, resources);
-        // scan_wrapped drops the reader even when it declines a stream, so the
-        // worker cannot remain blocked writing to an abandoned pipe.
+        let decoder =
+            thread::Builder::new().name("kingfisher-xz".into()).spawn_scoped(scope, move || {
+                let mut dyn_in: &mut dyn BufRead = input;
+                let mut dyn_out: &mut dyn Write = &mut writer;
+                lzma_rs::xz_decompress(&mut dyn_in, &mut dyn_out)
+            })?;
+        let mut buffered = BufReader::new(reader);
+        let parsed = scan_wrapped(&mut buffered, path, resources);
+        // scan_wrapped only borrows the reader. Close the pipe before joining
+        // so the decoder can exit even when we declined the stream early.
+        drop(buffered);
         let decoded = decoder.join().map_err(|_| anyhow::anyhow!("XZ decoder worker panicked"))?;
         let parsed = parsed?;
         if parsed.is_some() {
@@ -123,14 +135,24 @@ fn scan_xz(
 }
 
 fn scan_wrapped(
-    mut decoder: impl Read,
+    decoder: &mut dyn Read,
     path: &Path,
     resources: ResourceLimits,
 ) -> Result<Option<ScanArchive>> {
+    scan_wrapped_with_cap(decoder, path, resources, MAX_SINGLE_STREAM_DECOMPRESSED_BYTES)
+}
+
+fn scan_wrapped_with_cap(
+    decoder: &mut dyn Read,
+    path: &Path,
+    resources: ResourceLimits,
+    max_stream_bytes: u64,
+) -> Result<Option<ScanArchive>> {
     let raw = RefCell::new(Some(ScanArchiveBuffer::sparse()));
     let mut input = CaptureReader {
-        inner: resources.reader(&mut decoder, MAX_SINGLE_STREAM_DECOMPRESSED_BYTES),
+        inner: resources.reader(&mut *decoder, max_stream_bytes),
         raw: &raw,
+        bytes_read: 0,
         error: None,
     };
     let members = scan_members(&mut input, path, resources, &raw)?;
@@ -150,22 +172,39 @@ fn scan_wrapped(
         }
         outcome => outcome,
     };
-    // The existing extractor reads to the compressor's end, including bytes
-    // beyond the decoded cap. Verify the checksum before exposing any members.
+    let bytes_read = input.bytes_read;
     drop(input);
-    io::copy(&mut decoder, &mut io::sink())?;
+
+    // Drain any trailing padding/checksum bytes within the remaining
+    // decompression budget so a high-ratio compressed tail cannot burn CPU
+    // past the configured cap.
+    if let Some(cap) = resources.limit(max_stream_bytes) {
+        let remaining = cap.saturating_sub(bytes_read);
+        let mut bounded = decoder.take(remaining.saturating_add(1));
+        let drained = io::copy(&mut bounded, &mut io::sink())?;
+        if drained > remaining {
+            anyhow::bail!(
+                "compressed TAR stream {} exceeded {cap} byte decompression budget",
+                path.display()
+            );
+        }
+    } else {
+        io::copy(decoder, &mut io::sink())?;
+    }
     Ok(completed)
 }
 
 struct CaptureReader<'a, R> {
     inner: R,
     raw: &'a RefCell<Option<ScanArchiveBuffer>>,
+    bytes_read: u64,
     error: Option<io::Error>,
 }
 
 impl<R: Read> Read for CaptureReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let result = self.inner.read(buffer).and_then(|size| {
+            self.bytes_read = self.bytes_read.saturating_add(size as u64);
             if let Some(raw) = self.raw.borrow_mut().as_mut() {
                 raw.write_all(&buffer[..size])?;
             }
@@ -194,8 +233,8 @@ enum TarMemberError {
 }
 
 fn copy_tar_member(
-    reader: &mut impl Read,
-    writer: &mut impl Write,
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
     mut remaining: usize,
 ) -> Result<(), TarMemberError> {
     let mut buffer = [0; 32 * 1024];
@@ -209,7 +248,7 @@ fn copy_tar_member(
 }
 
 fn scan_members(
-    reader: impl Read,
+    reader: &mut dyn Read,
     path: &Path,
     resources: ResourceLimits,
     raw: &RefCell<Option<ScanArchiveBuffer>>,
@@ -393,6 +432,26 @@ mod tests {
     }
 
     #[test]
+    fn compressed_tar_drain_respects_decompression_budget() -> anyhow::Result<()> {
+        let mut tar_with_tail = archive_bytes()?;
+        // Append 64 KiB of trailing zeros past the valid TAR end-of-archive blocks.
+        tar_with_tail.resize(tar_with_tail.len() + 64 * 1024, 0);
+        let compressed = gzip(&tar_with_tail)?;
+        let mut decoder = flate2::read::GzDecoder::new(Cursor::new(compressed));
+        let err = match super::scan_wrapped_with_cap(
+            &mut decoder,
+            Path::new("bomb.tar.gz"),
+            Default::default(),
+            8 * 1024,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("expected decompression budget error"),
+        };
+        assert!(err.to_string().contains("decompression budget"), "{err}");
+        Ok(())
+    }
+
+    #[test]
     fn long_message_names_stay_in_the_tar_stream() -> anyhow::Result<()> {
         let name = format!("mail/{}.msg", "x".repeat(260));
         let mut archive = tar::Builder::new(Vec::new());
@@ -446,6 +505,28 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn declining_xz_member_unblocks_decoder_before_join() -> anyhow::Result<()> {
+        // A regular file named "." requires the fallback extractor. Give the
+        // decoder more data than the pipe can hold after we decline its header.
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        let payload = vec![0; 2 * 1024 * 1024];
+        header.set_size(payload.len() as u64);
+        archive.append_data(&mut header, ".", payload.as_slice())?;
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut Cursor::new(archive.into_inner()?), &mut xz)?;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = scan_tar_bytes(&xz, Path::new("input.tar.xz"), Default::default());
+            let _ = tx.send(result.map(|archive| archive.is_none()));
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(10))??);
+        worker.join().unwrap();
         Ok(())
     }
 

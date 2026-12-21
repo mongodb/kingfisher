@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::{Url, header};
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ const PRIVATE_KEY_ENV: &str = "KF_GITHUB_APP_PRIVATE_KEY";
 const PRIVATE_KEY_PATH_ENV: &str = "KF_GITHUB_APP_PRIVATE_KEY_PATH";
 const TOKEN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const TOKEN_REFRESH_MARGIN: chrono::Duration = chrono::Duration::seconds(60);
+const TOKEN_REFRESH_MARGIN: SignedDuration = SignedDuration::from_secs(60);
 const TOKEN_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 
 static JWT_CRYPTO_PROVIDER: Once = Once::new();
@@ -50,7 +50,7 @@ struct InstallationTokenCache {
 
 struct CachedInstallationToken {
     token: String,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 }
 
 struct CachedTokenFailure {
@@ -62,7 +62,7 @@ struct CachedTokenFailure {
 impl InstallationTokenCache {
     fn cached_token(&self) -> Result<Option<String>> {
         if let Some(token) = &self.token
-            && token.expires_at > Utc::now() + TOKEN_REFRESH_MARGIN
+            && token.expires_at > Timestamp::now() + TOKEN_REFRESH_MARGIN
         {
             return Ok(Some(token.token.clone()));
         }
@@ -80,7 +80,7 @@ impl InstallationTokenCache {
     fn unexpired_token(&self) -> Option<String> {
         self.token
             .as_ref()
-            .filter(|token| token.expires_at > Utc::now())
+            .filter(|token| token.expires_at > Timestamp::now())
             .map(|token| token.token.clone())
     }
 
@@ -180,10 +180,9 @@ struct InstallationTokenResponse {
 impl InstallationTokenResponse {
     fn into_cached(self) -> Result<CachedInstallationToken> {
         let token = validate_installation_token(self.token)?;
-        let expires_at = DateTime::parse_from_rfc3339(&self.expires_at)
-            .context("GitHub App installation-token response contained an invalid expires_at")?
-            .with_timezone(&Utc);
-        if expires_at <= Utc::now() + TOKEN_REFRESH_MARGIN {
+        let expires_at = crate::util::parse_rfc3339_timestamp(&self.expires_at)
+            .context("GitHub App installation-token response contained an invalid expires_at")?;
+        if expires_at <= Timestamp::now() + TOKEN_REFRESH_MARGIN {
             bail!("GitHub App installation-token response expires too soon or is already expired");
         }
         Ok(CachedInstallationToken { token, expires_at })
@@ -624,7 +623,7 @@ fn installation_token_error(
 ) -> InstallationTokenError {
     // The retry helper may return without waiting if the server asks for more
     // than its bounded wait budget. Retain that full cooldown for later callers.
-    let cooldown = crate::github::retry::retry_delay(status, headers, &[], 0, Utc::now())
+    let cooldown = crate::github::retry::retry_delay(status, headers, &[], 0, Timestamp::now())
         .unwrap_or_default()
         .max(TOKEN_FAILURE_COOLDOWN);
     InstallationTokenError { status, url: url.clone(), body: String::new(), cooldown }
@@ -886,7 +885,7 @@ mod tests {
         let cache = auth.app.as_ref().unwrap().token_cache.clone();
         cache.lock().await.token = Some(CachedInstallationToken {
             token: "ghs_before-wait".into(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
+            expires_at: Timestamp::now() + SignedDuration::from_hours(1),
         });
         Mock::given(method("GET"))
             .and(path("/repos"))
@@ -894,7 +893,7 @@ mod tests {
             .respond_with(move |_: &wiremock::Request| {
                 // Simulate expiry before the retry without waiting an hour.
                 cache.try_lock().unwrap().token.as_mut().unwrap().expires_at =
-                    Utc::now() - chrono::Duration::seconds(1);
+                    Timestamp::now() - SignedDuration::from_secs(1);
                 ResponseTemplate::new(403)
                     .insert_header("retry-after", "0")
                     .insert_header("x-ratelimit-remaining", "0")
@@ -1006,7 +1005,7 @@ mod tests {
                     .token
                     .as_mut()
                     .unwrap()
-                    .expires_at = Utc::now() + chrono::Duration::seconds(seconds);
+                    .expires_at = Timestamp::now() + SignedDuration::from_secs(seconds);
             }
             for result in concurrent_token_requests(Arc::clone(&auth)).await {
                 assert_eq!(result.unwrap().as_deref(), Some("ghs_shared-token"));
@@ -1103,7 +1102,7 @@ mod tests {
                     auth.app.as_ref().unwrap().token_cache.lock().await.token =
                         Some(CachedInstallationToken {
                             token: "ghs_still-valid".into(),
-                            expires_at: Utc::now() + chrono::Duration::seconds(30),
+                            expires_at: Timestamp::now() + SignedDuration::from_secs(30),
                         });
                 }
                 let failing_listener = listener.try_clone().unwrap();
@@ -1148,7 +1147,7 @@ mod tests {
             auth.app.as_ref().unwrap().token_cache.lock().await.token =
                 Some(CachedInstallationToken {
                     token: "ghs_still-valid".into(),
-                    expires_at: Utc::now() + chrono::Duration::seconds(30),
+                    expires_at: Timestamp::now() + SignedDuration::from_secs(30),
                 });
 
             for _ in 0..2 {
@@ -1166,7 +1165,7 @@ mod tests {
                 .token
                 .as_mut()
                 .unwrap()
-                .expires_at = Utc::now() - chrono::Duration::seconds(1);
+                .expires_at = Timestamp::now() - SignedDuration::from_secs(1);
             assert!(
                 request_token(auth, blocking)
                     .await
@@ -1214,7 +1213,7 @@ mod tests {
             let mut cache = InstallationTokenCache {
                 token: Some(CachedInstallationToken {
                     token: "ghs_cached".into(),
-                    expires_at: Utc::now() + chrono::Duration::seconds(seconds),
+                    expires_at: Timestamp::now() + SignedDuration::from_secs(seconds),
                 }),
                 // A non-HTTP failure after an old cooldown must not renew it.
                 failure: Some(CachedTokenFailure {
@@ -1242,7 +1241,7 @@ mod tests {
         previous.app.as_ref().unwrap().token_cache.try_lock().unwrap().token =
             Some(CachedInstallationToken {
                 token: "ghs_previous-test".into(),
-                expires_at: Utc::now() + chrono::Duration::hours(1),
+                expires_at: Timestamp::now() + SignedDuration::from_hours(1),
             });
         drop(previous);
 
@@ -1277,7 +1276,7 @@ mod tests {
             serde_json::json!({"token":"valid", "expires_at":"invalid"}),
             serde_json::json!({"token":"valid", "expires_at":"2000-01-01T00:00:00Z"}),
             serde_json::json!({"token":"valid", "expires_at":
-                (Utc::now() + chrono::Duration::seconds(30)).to_rfc3339()}),
+                crate::util::format_rfc3339_secs(Timestamp::now() + SignedDuration::from_secs(30))}),
             serde_json::json!({"token":"  ", "expires_at":"2099-01-01T00:00:00Z"}),
         ] {
             let result = serde_json::from_value::<InstallationTokenResponse>(body)

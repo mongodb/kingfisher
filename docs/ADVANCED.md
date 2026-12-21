@@ -421,7 +421,8 @@ docker run --rm \
   -v "$PWD":/src \
   -v "$HOME/.cache/kingfisher-rule-cache":/kf-cache \
   -e KF_RULE_CACHE_DIR=/kf-cache \
-  ghcr.io/mongodb/kingfisher:latest scan /src --staged
+  ghcr.io/mongodb/kingfisher:2.23.0@sha256:2e8dd1e9e27f533401824f73626ffb142f405c38cd3977e068dfd48272c4f61d \
+  scan /src --staged
 ```
 
 Docker-managed volumes or user-namespace mappings must likewise give the cache
@@ -535,7 +536,7 @@ kingfisher scan ./src --rule kingfisher.connection-string.password \
   --format toon --no-validate --no-update-check
 ```
 
-Kingfisher embeds 609 built-in rules from one prepared compressed bundle. Normal compilation
+Kingfisher embeds 603 built-in rules from one prepared compressed bundle. Normal compilation
 does not download rule sources. Exact upstream inputs, licenses, hashes, source revisions, and
 first-party rule provenance are recorded under `crates/kingfisher-rules/generated/`. Maintainers
 regenerate the bundle with `cargo run --locked -p kingfisher-rule-bundle`; `--refresh` fetches
@@ -543,7 +544,7 @@ pinned upstream sources, and `--check` verifies the prepared artifacts offline. 
 generates all three readable source catalogs. Veles import is not available through `--rules-path`.
 
 Detection regexes, path constraints, configured confidence, component dependencies, and Betterleaks
-validation expressions are translated into Kingfisher's runtime model. The top-level Betterleaks
+validation, analysis, and revocation expressions are translated into Kingfisher's runtime model. The top-level Betterleaks
 `prefilter` is stored once on the compiled rule database, compiled into its own Vectorscan
 database, and evaluated once per source path before content matching. The top-level finding
 `filter` and each rule's `filter` are combined and evaluated only after a candidate match; their
@@ -556,8 +557,10 @@ overrides are exposed to Betterleaks validation environment variables.
 The pinned Betterleaks v2.0.3 catalog uses namespaced and unqualified expression helpers
 including `strings.splitTrim`, `type`, `toJSON`, `filter`, `all`, `reduce`, `get`, `toPairs`, `fromPairs`, and `take`.
 Kingfisher evaluates the imported validation expressions and preserves their provider-result checks.
-Upstream `analyze` expressions run on explicit analysis requests. Reviewed access-map handlers take
-precedence where configured.
+Upstream and overlay `analyze` expressions run on explicit blast-radius / access-map requests
+(reviewed native access-map handlers take precedence where configured). Upstream `revoke`
+expressions and reviewed overlay revocations run only on explicit `kingfisher revoke` / SDK
+revocation requests; scanning and validation never trigger revocation.
 Capture selection accepts both the v2 `valueGroup` field and the older `secretGroup` field
 in Betterleaks TOML.
 
@@ -874,7 +877,7 @@ selectors/exclusions, `--no-base64`, `--no-extract-archives`, detection rules, a
 archive path checks and ancestor-cycle detection remain in effect. ZIP extraction still switches to disk for
 large inputs. Network request, Git clone/update, repository scan, validation,
 and policy-managed scan-time blast-radius deadlines remain enabled unless
-`--no-timeouts` is supplied. SQLite lock waits and SMTP cleanup remain bounded
+`--no-timeouts` is supplied. SMTP cleanup remains bounded
 with either option. Provider-specific probe deadlines (including Bedrock's
 five-second requests), Docker API deadlines, and blast-radius enumeration and
 evidence caps remain in effect. Report presentation limits,
@@ -953,7 +956,8 @@ disable hostname or chain validation.
 - `--no-extract-archives` disables archive, Outlook message, SQLite, Python bytecode and PDF text extraction.
 - `--extraction-depth <N>` limits nested archive extraction to two levels by default. Use `0` for unlimited depth.
 - `--redact`: Replaces discovered secrets with a one-way hash for secure output
-- `--exclude <PATTERN>`: Skip any file or directory whose path matches this glob pattern (repeatable, uses gitignore-style syntax, case sensitive)
+- `--exclude <PATTERN>`: Skip any file or directory whose path matches this glob pattern (repeatable, uses gitignore-style syntax, case sensitive). In full-history Git scans, blobs reachable only under excluded paths are pruned before pack decompression.
+- `--exclude-vendor`: Add the opt-in preset excluding common vendored dependency directories, lockfiles, and static images/fonts (can be combined with `--exclude`).
 - `--baseline-file <FILE>`: Ignore matches listed in a baseline YAML file
 - `--manage-baseline`: Create or update the baseline file with current findings (automatically enables `--no-dedup`)
 - `--skip-regex <PATTERN>`: Ignore findings whose text matches this regex (repeatable)
@@ -995,21 +999,19 @@ use page locations. Other repeated occurrences retain the usual deduplication po
 kingfisher scan ./documents --format toon --no-validate
 ```
 
-Default caps are 256 MiB each for input, aggregate text, and aggregate decoded
-page/font work, 32 MiB per decompressed stream, and 10,000 pages per PDF. Archive
+Default caps are 256 MiB each for input, extracted text, decoded cross-reference
+and object streams, and decoded page and font streams. Each decoded stream has a
+32 MiB cap, and each PDF has a 10,000-page cap. Archive
 expansion with in-memory members, and Git archive blobs, also share a 256 MiB
 tree budget across raw members and extracted text. Filesystem archives whose
 members are staged on disk do not share that single tree budget across all
 members; per-member extraction caps still apply. Standalone Git PDFs, like files
 on disk, have independent input and page-output caps rather than subtracting the
-input from the text budget. Shared streams are decoded once but charged on every
-page that uses them; repeated page IDs are skipped. Loading divides the byte budget across
-a conservative count of literal stream markers, at most 32 MiB each, to bound
-aggregate eager decompression before allocation. Payload/comment markers can
-tighten this budget and reject valid large streams. `--no-limits` removes these
-caps; `--no-extract-archives` disables extraction. PDF text is scanned even with
-`--no-binary`; malformed, encrypted, or over-budget PDFs warn and fall back to
-raw bytes, which still respect `--no-binary`. Empty/image-only PDFs also fall back.
+input from the text budget. Each page that uses a shared stream counts toward
+the decoding budget. Repeated page IDs are skipped. `--no-limits` removes these
+caps. `--no-extract-archives` disables extraction. PDF text is scanned even with
+`--no-binary`. Malformed, encrypted, or over-budget PDFs log a debug message and
+fall back to raw bytes, which still respect `--no-binary`. Empty/image-only PDFs also fall back.
 No partial page set is returned after an extraction error.
 Individual undecodable streams are skipped without discarding other readable
 streams/pages; decompression memory-limit errors still fail extraction.

@@ -253,6 +253,7 @@ async fn discovered_repository_ids_cover_other_scm_providers() -> Result<()> {
         let urls: Vec<_> = REPOSITORIES
             .iter()
             .map(|(name, _)| match (provider, variant) {
+                ("gitea", _) => format!("{}/acme/{name}.git", server.uri()),
                 ("azure", _) => format!("https://{host}/acme/project/_git/{name}"),
                 ("bitbucket", "server") => format!("https://{host}/scm/acme/{name}.git"),
                 _ => format!("https://{host}/acme/{name}.git"),
