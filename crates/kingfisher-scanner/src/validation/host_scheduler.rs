@@ -194,19 +194,6 @@ impl HostScheduler {
         self.acquire_key(key).await.map(Some)
     }
 
-    /// Acquire a per-host concurrency permit for `(host, port)`.
-    #[cfg(test)]
-    pub async fn acquire_host_port(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Result<Option<OwnedSemaphorePermit>, HostAcquireError> {
-        let Some(key) = host_key_from_parts(host, port) else {
-            return Ok(None);
-        };
-        self.acquire_key(key).await.map(Some)
-    }
-
     async fn acquire_key(
         &self,
         key: (String, u16),

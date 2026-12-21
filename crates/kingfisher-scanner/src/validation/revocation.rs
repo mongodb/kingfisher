@@ -1267,7 +1267,6 @@ mod tests {
         use tracing::{
             Event, Metadata, Subscriber,
             field::{Field, Visit},
-            instrument::WithSubscriber,
             span::{Attributes, Id, Record},
         };
 
@@ -1360,18 +1359,29 @@ mod tests {
         }))
         .unwrap();
 
+        // Keep both `Dispatch` instances alive across the test so `tracing-core`'s global
+        // callsite registry sees `dispatchers.len() >= 2` (`has_just_one == false`).
+        // With only one live `Dispatch`, a parallel test running with `NoSubscriber` hits
+        // `Rebuilder::JustOne` on its own thread and caches `Interest::never()` on newly
+        // registered `debug!` callsites before this test reaches them.
         let single_capture = LogCapture::default();
-        let single_result = execute_http_revocation(
-            &single_revocation,
-            &liquid::object!({"TOKEN": TOKEN_PREFIX}),
-            &client,
-            &parser,
-            Duration::from_secs(2),
-            0,
-        )
-        .with_subscriber(single_capture.clone())
-        .await
-        .unwrap();
+        let multi_capture = LogCapture::default();
+        let single_dispatch = tracing::Dispatch::new(single_capture.clone());
+        let multi_dispatch = tracing::Dispatch::new(multi_capture.clone());
+
+        let single_result = {
+            let _guard = tracing::dispatcher::set_default(&single_dispatch);
+            execute_http_revocation(
+                &single_revocation,
+                &liquid::object!({"TOKEN": TOKEN_PREFIX}),
+                &client,
+                &parser,
+                Duration::from_secs(2),
+                0,
+            )
+            .await
+            .unwrap()
+        };
         assert!(single_result.revoked);
         assert!(single_result.message.contains(SINGLE_SECRET));
         let single_logs = single_capture.0.lock().unwrap().join("\n");
@@ -1405,18 +1415,20 @@ mod tests {
         .unwrap();
 
         let mut globals = liquid::object!({"TOKEN": TOKEN_PREFIX});
-        let multi_capture = LogCapture::default();
-        let multi_result = execute_multi_step_revocation(
-            &multi_revocation,
-            &mut globals,
-            &client,
-            &parser,
-            Duration::from_secs(2),
-            0,
-        )
-        .with_subscriber(multi_capture.clone())
-        .await
-        .unwrap();
+        let multi_result = {
+            let _guard = tracing::dispatcher::set_default(&multi_dispatch);
+            execute_multi_step_revocation(
+                &multi_revocation,
+                &mut globals,
+                &client,
+                &parser,
+                Duration::from_secs(2),
+                0,
+            )
+            .await
+            .unwrap()
+        };
+        drop((single_dispatch, multi_dispatch));
         server.abort();
         assert!(multi_result.revoked);
         assert!(multi_result.message.contains(STEP2_SECRET));
