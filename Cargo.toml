@@ -56,7 +56,7 @@ thread_local = "1.1.10"
 
 [package]
 name = "kingfisher-bin"
-version = "2.24.0"
+version = "2.25.0"
 description = "MongoDB's blazingly fast and accurate secret scanning, validation, blast radius mapping, and secret revocation tool"
 edition.workspace = true
 rust-version.workspace = true
@@ -116,8 +116,8 @@ kingfisher-bin = "= 2.11.0-1"
 [dependencies]
 # Library crates
 kingfisher-core = { version = "3.0.1", path = "crates/kingfisher-core" }
-kingfisher-rules = { version = "5.0.0", path = "crates/kingfisher-rules" }
-kingfisher-scanner = { version = "6.0.0", path = "crates/kingfisher-scanner", features = ["validation", "archives", "context", "extraction", "git", "__cli-internals"] }
+kingfisher-rules = { version = "5.0.1", path = "crates/kingfisher-rules" }
+kingfisher-scanner = { version = "6.0.1", path = "crates/kingfisher-scanner", features = ["validation", "archives", "context", "extraction", "git", "__cli-internals"] }
 
 clap = { version = "4.6", default-features = false, features = [
     "derive",

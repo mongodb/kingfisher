@@ -23,7 +23,10 @@ use crate::{
         evaluate_filter_with_engine_and_line_cache,
         evaluate_path_independent_with_engine_and_fragment, expr_uses_fragment_raw,
     },
-    native_pattern_variants::{split_pattern, widen_nested_repetitions},
+    native_pattern_variants::{
+        ProactiveNativePattern, chunked_prefilter_pattern, proactive_native_pattern, split_pattern,
+        widen_nested_repetitions,
+    },
     rule::{BetterleaksExpr, RULE_COMMENTS_PATTERN, Rule},
     rules::Rules,
     scanner_pool::ScannerPool,
@@ -63,6 +66,8 @@ pub struct RulesDatabase {
     pub(crate) self_identifying_flags: Vec<bool>,
     pub(crate) vsdb: BlockDatabase,
     vectorscan_prefilter_flags: Vec<bool>,
+    #[cfg(test)]
+    vectorscan_approximate_prefilter_flags: Vec<bool>,
     chunked_prefilter_scanners: OnceLock<Option<Arc<ScannerPool>>>,
     path_only_rule_indices: Vec<usize>,
     deferred_hidden_helpers: Vec<bool>,
@@ -238,9 +243,11 @@ impl RuleCacheConfig {
 }
 
 const CACHE_MAGIC: &[u8] = b"KFRULEDB";
-// Version 10 first widens nested repetitions into necessary native gates.
-// Older entries must not bypass the updated native compiler policy.
-const CACHE_FORMAT_VERSION: u32 = 10;
+// Version 12 prefers endpoint-preserving `ExactSuperset` single-line simplification
+// (keeping `Flag::default()` and bounded confirmation) and falls back to `ReplayGate`
+// compaction/widening only for rules still over budget. Older entries must not bypass
+// the updated native compiler policy.
+const CACHE_FORMAT_VERSION: u32 = 12;
 const MAX_CACHE_HEADER_BYTES: usize = 1024 * 1024;
 const MAX_CACHE_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_RULE_CACHE_MAX_ENTRIES: usize = 10;
@@ -318,26 +325,62 @@ const MAX_NATIVE_PATTERN_VARIANTS: usize = 32;
 #[derive(Clone)]
 enum NativeRulePatterns {
     Exact,
+    /// Endpoint-preserving superset (`L(original) ⊆ L(pattern)` with identical end offsets).
+    /// Compiled with `Flag::default()` and `uses_vectorscan_prefilter = false` so bounded
+    /// confirmation runs at exact endpoints without whole-buffer replay or chunked prefilters.
+    ExactSuperset(String),
     /// Selective necessary gates; their first hit requests the original whole-buffer replay.
     ReplayGate(Vec<String>),
     ApproximateGate,
 }
 
-/// Compile every rule exactly when possible. For an oversized expression, first widen costly
-/// nested repetitions into a selective necessary gate. If needed, distribute non-repeated
-/// alternatives into a bounded union with the same rule ID. Both transformations retain one
-/// original whole-buffer Rust replay, including its captures, rejection filters, and match order.
-/// Unsupported or still-oversized expressions retain the approximate PREFILTER fallback.
-/// Confidence is reporting metadata and never selects a matching engine.
-fn compile_vectorscan_database(rules: &[Arc<Rule>]) -> Result<(BlockDatabase, Vec<bool>)> {
-    compile_vectorscan_database_with(rules, BlockDatabase::new)
+/// Compile every rule cleanly in a single pass when possible. Before invoking Vectorscan,
+/// proactively simplify expensive single-line interior repetitions into endpoint-preserving
+/// supersets (`ExactSuperset`) or, when multi-line bounded repetitions still exceed the
+/// proactive budget, into selective necessary `ReplayGate` patterns. If an expression still
+/// overflows Vectorscan's pattern size limit, widen nested repetitions or distribute
+/// non-repeated alternatives into a bounded union with the same rule ID. Selective gates
+/// retain one original whole-buffer Rust replay, including its captures, rejection filters,
+/// and match order. Unsupported or still-oversized expressions retain the approximate
+/// PREFILTER fallback. Confidence is reporting metadata and never selects a matching engine.
+fn compile_vectorscan_database(
+    rules: &[Arc<Rule>],
+) -> Result<(BlockDatabase, Vec<bool>, Vec<bool>)> {
+    compile_vectorscan_database_detailed(rules, BlockDatabase::new)
 }
 
+#[cfg(test)]
 fn compile_vectorscan_database_with(
     rules: &[Arc<Rule>],
-    mut compile: impl FnMut(Vec<Pattern>) -> std::result::Result<BlockDatabase, VectorscanError>,
+    compile: impl FnMut(Vec<Pattern>) -> std::result::Result<BlockDatabase, VectorscanError>,
 ) -> Result<(BlockDatabase, Vec<bool>)> {
-    let mut modes = vec![NativeRulePatterns::Exact; rules.len()];
+    let (database, replay_flags, _) = compile_vectorscan_database_detailed(rules, compile)?;
+    Ok((database, replay_flags))
+}
+
+fn compile_vectorscan_database_detailed(
+    rules: &[Arc<Rule>],
+    mut compile: impl FnMut(Vec<Pattern>) -> std::result::Result<BlockDatabase, VectorscanError>,
+) -> Result<(BlockDatabase, Vec<bool>, Vec<bool>)> {
+    let mut modes = Vec::with_capacity(rules.len());
+    let mut proactive = vec![false; rules.len()];
+    for (id, rule) in rules.iter().enumerate() {
+        if !rule.syntax().betterleaks_path_only
+            && let Some(pattern) = proactive_native_pattern(&rule.syntax().pattern)
+        {
+            modes.push(match pattern {
+                ProactiveNativePattern::ExactSuperset(simplified) => {
+                    NativeRulePatterns::ExactSuperset(simplified)
+                }
+                ProactiveNativePattern::ReplayGate(gate) => {
+                    NativeRulePatterns::ReplayGate(vec![gate])
+                }
+            });
+            proactive[id] = true;
+        } else {
+            modes.push(NativeRulePatterns::Exact);
+        }
+    }
 
     loop {
         let mut patterns = Vec::new();
@@ -354,8 +397,11 @@ fn compile_vectorscan_database_with(
                 Flag::default()
             };
             let variants = match mode {
+                NativeRulePatterns::ExactSuperset(simplified) => std::slice::from_ref(simplified),
                 NativeRulePatterns::ReplayGate(variants) => variants.as_slice(),
-                _ => std::slice::from_ref(&rule.syntax().pattern),
+                NativeRulePatterns::Exact | NativeRulePatterns::ApproximateGate => {
+                    std::slice::from_ref(&rule.syntax().pattern)
+                }
             };
             for (variant, pattern) in variants.iter().enumerate() {
                 patterns.push(Pattern::new(
@@ -370,9 +416,20 @@ fn compile_vectorscan_database_with(
 
         match compile(patterns) {
             Ok(database) => {
-                let replay_flags =
-                    modes.iter().map(|mode| !matches!(mode, NativeRulePatterns::Exact)).collect();
-                return Ok((database, replay_flags));
+                let replay_flags = modes
+                    .iter()
+                    .map(|mode| {
+                        !matches!(
+                            mode,
+                            NativeRulePatterns::Exact | NativeRulePatterns::ExactSuperset(_)
+                        )
+                    })
+                    .collect();
+                let approximate_flags = modes
+                    .iter()
+                    .map(|mode| matches!(mode, NativeRulePatterns::ApproximateGate))
+                    .collect();
+                return Ok((database, replay_flags, approximate_flags));
             }
             Err(VectorscanError::HyperscanCompile(message, expression)) if expression >= 0 => {
                 let Some(&(index, variant)) = expression_rules.get(expression as usize) else {
@@ -382,8 +439,20 @@ fn compile_vectorscan_database_with(
                     );
                 };
                 let rule = &rules[index];
+                if proactive[index] && !message.contains("Pattern is too large") {
+                    debug!(
+                        rule_id = rule.id(),
+                        %message,
+                        "Proactive native pattern failed Vectorscan compilation; retrying exact pattern"
+                    );
+                    proactive[index] = false;
+                    modes[index] = NativeRulePatterns::Exact;
+                    continue;
+                }
+                proactive[index] = false;
                 let mut variants = match &modes[index] {
                     NativeRulePatterns::Exact => vec![rule.syntax().pattern.clone()],
+                    NativeRulePatterns::ExactSuperset(simplified) => vec![simplified.clone()],
                     NativeRulePatterns::ReplayGate(variants) => variants.clone(),
                     NativeRulePatterns::ApproximateGate => {
                         bail!(
@@ -570,7 +639,8 @@ impl RulesDatabase {
             bail!("No rules to compile");
         }
         let t1 = Instant::now();
-        let (vsdb, vectorscan_prefilter_flags) = compile_vectorscan_database(&rules)?;
+        let (vsdb, vectorscan_prefilter_flags, _vectorscan_approximate_prefilter_flags) =
+            compile_vectorscan_database(&rules)?;
         let d1 = t1.elapsed().as_secs_f64();
         let (anchored_regexes, d2) = Self::compile_regexes(&rules)?;
         let self_identifying_flags = Self::build_self_identifying_flags(&rules);
@@ -596,6 +666,8 @@ impl RulesDatabase {
             anchored_regexes,
             self_identifying_flags,
             vectorscan_prefilter_flags,
+            #[cfg(test)]
+            vectorscan_approximate_prefilter_flags: _vectorscan_approximate_prefilter_flags,
             chunked_prefilter_scanners: OnceLock::new(),
             path_only_rule_indices,
             deferred_hidden_helpers,
@@ -665,7 +737,8 @@ impl RulesDatabase {
             } = Self::build_dependency_metadata(&rules);
             let betterleaks_filter_uses_fragment_raw =
                 Self::build_betterleaks_filter_uses_fragment_raw(&rules);
-            let mut vectorscan_prefilter_flags = vec![false; rules.len()];
+            let rule_count = rules.len();
+            let mut vectorscan_prefilter_flags = vec![false; rule_count];
             for index in cached_header.prefilter_rule_indices {
                 let flag = vectorscan_prefilter_flags
                     .get_mut(index)
@@ -674,21 +747,21 @@ impl RulesDatabase {
             }
             debug!(
                 "Loaded {} rules from Vectorscan cache: cache {}s; regex {}s",
-                rules.len(),
-                d1,
-                d2
+                rule_count, d1, d2
             );
             return Ok(RulesDatabase {
-                endpoint_regexes: (0..rules.len()).map(|_| OnceLock::new()).collect(),
+                endpoint_regexes: (0..rule_count).map(|_| OnceLock::new()).collect(),
                 #[cfg(feature = "__scanner-internals")]
-                replay_regexes: (0..rules.len()).map(|_| OnceLock::new()).collect(),
+                replay_regexes: (0..rule_count).map(|_| OnceLock::new()).collect(),
                 #[cfg(feature = "__scanner-internals")]
-                confirmation_maximum_lengths: (0..rules.len()).map(|_| OnceLock::new()).collect(),
+                confirmation_maximum_lengths: (0..rule_count).map(|_| OnceLock::new()).collect(),
                 rules,
                 vsdb,
                 anchored_regexes,
                 self_identifying_flags,
                 vectorscan_prefilter_flags,
+                #[cfg(test)]
+                vectorscan_approximate_prefilter_flags: vec![false; rule_count],
                 chunked_prefilter_scanners: OnceLock::new(),
                 path_only_rule_indices,
                 deferred_hidden_helpers,
@@ -965,11 +1038,17 @@ impl RulesDatabase {
             .as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn uses_approximate_vectorscan_prefilter(&self, index: usize) -> bool {
+        self.vectorscan_approximate_prefilter_flags.get(index).copied().unwrap_or(false)
+    }
+
     /// Original approximate gates for replay rules when scanning overlapping chunks.
     ///
     /// An exact native gate can miss a whole-buffer match longer than the overlap when
-    /// no chunk contains its full span. Scanning these original PREFILTER expressions
-    /// on the same chunks retains the previous necessary-condition gate and rule IDs.
+    /// no chunk contains its full span. Branch-compacted rules use a fast required keyword
+    /// gate (`Flag::SINGLEMATCH`) while oversized widened rules retain their original
+    /// `PREFILTER` expression on the same chunks and rule IDs.
     /// `None` means no replay rules or native compilation failed; callers must retain
     /// candidates conservatively when replay rules exist but this pool is unavailable.
     #[doc(hidden)]
@@ -982,9 +1061,17 @@ impl RulesDatabase {
                     .enumerate()
                     .filter(|(id, _)| self.uses_vectorscan_prefilter(*id))
                     .map(|(id, rule)| {
+                        let (pattern, flags) =
+                            match chunked_prefilter_pattern(&rule.syntax().pattern) {
+                                Some(compact) => (compact.into_bytes(), Flag::SINGLEMATCH),
+                                None => (
+                                    rule.syntax().pattern.as_bytes().to_vec(),
+                                    Flag::PREFILTER | Flag::SINGLEMATCH,
+                                ),
+                            };
                         Pattern::new(
-                            rule.syntax().pattern.as_bytes().to_vec(),
-                            Flag::PREFILTER | Flag::SINGLEMATCH,
+                            pattern,
+                            flags,
                             Some(id.try_into().expect("rule count fits in u32")),
                         )
                     })
@@ -3414,6 +3501,125 @@ rules:
         let database = RulesDatabase::from_rules(rules.into_iter().map(Rule::new).collect())?;
 
         assert!(!database.uses_vectorscan_prefilter(0));
+        Ok(())
+    }
+
+    #[test]
+    fn proactive_gates_compile_all_builtin_rules_in_single_pass_without_multiline_replays()
+    -> Result<()> {
+        let default_builtins = crate::defaults::get_builtin_rules(None)?;
+        let default_arc: Vec<Arc<Rule>> = default_builtins
+            .rules
+            .values()
+            .cloned()
+            .map(|syntax| Arc::new(Rule::new(syntax)))
+            .collect();
+        let mut default_attempts = 0usize;
+        let (_, default_replays, default_approx) =
+            compile_vectorscan_database_detailed(&default_arc, |patterns| {
+                default_attempts += 1;
+                BlockDatabase::new(patterns)
+            })?;
+        assert_eq!(default_attempts, 1, "default built-in rules must compile in one pass");
+        assert!(
+            default_replays.iter().all(|&replay| !replay),
+            "default built-in rules must not trigger whole-buffer ReplayGate mode"
+        );
+        assert!(
+            default_approx.iter().all(|&approx| !approx),
+            "default built-in rules must not fall back to approximate PREFILTER mode"
+        );
+
+        let builtins = crate::defaults::get_builtin_rules(Some(Confidence::Low))?;
+        let arc_rules: Vec<Arc<Rule>> =
+            builtins.rules.values().cloned().map(|syntax| Arc::new(Rule::new(syntax))).collect();
+        let mut attempts = 0usize;
+        let (_, replay_flags, approximate_flags) =
+            compile_vectorscan_database_detailed(&arc_rules, |patterns| {
+                attempts += 1;
+                BlockDatabase::new(patterns)
+            })?;
+        assert_eq!(
+            attempts, 1,
+            "all built-in rules (including low confidence) must compile in one pass"
+        );
+        assert!(
+            approximate_flags.iter().all(|&approx| !approx),
+            "no built-in rule should fall back to approximate PREFILTER mode"
+        );
+        let replay_ids: Vec<&str> = arc_rules
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| replay_flags[*idx])
+            .map(|(_, rule)| rule.id())
+            .collect();
+        assert_eq!(
+            replay_ids,
+            vec!["betterleaks.generic-api-key"],
+            "only oversized multi-line repetition rules like generic-api-key should need ReplayGate"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn proactive_gate_falls_back_to_exact_on_non_size_compile_error() -> Result<()> {
+        let noise =
+            "(?:[a-z0-9_]{0,10}[:=](?:'[^']{0,20}'|\"[^\"]{0,20}\"|[a-z0-9]{0,20})\\s*){0,8}?";
+        let bloat = noise.repeat(8);
+        let source =
+            format!("(?i)(?:myprov_key=|myprov:\\s*{bloat}(?:key|token):)([a-z0-9]{{16}})");
+        let expected_gate = match proactive_native_pattern(&source)
+            .expect("fixture must trigger proactive gate")
+        {
+            ProactiveNativePattern::ReplayGate(gate) => gate,
+            ProactiveNativePattern::ExactSuperset(other) => {
+                panic!(
+                    "expected ReplayGate for multi-line bloat fixture, got ExactSuperset: {other}"
+                )
+            }
+        };
+        let rules = [Arc::new(Rule::new(crate::rule::RuleSyntax::new(
+            "test.proactive",
+            "Proactive fallback",
+            &source,
+        )))];
+        let mut attempts = 0usize;
+        let (_, replay_flags, approximate_flags) =
+            compile_vectorscan_database_detailed(&rules, |patterns| {
+                attempts += 1;
+                match attempts {
+                    1 => {
+                        assert_eq!(
+                            patterns,
+                            vec![Pattern::new(
+                                expected_gate.as_bytes().to_vec(),
+                                Flag::SINGLEMATCH,
+                                Some(0),
+                            )]
+                        );
+                        Err(VectorscanError::HyperscanCompile("Unsupported expression".into(), 0))
+                    }
+                    2 => {
+                        assert_eq!(
+                            patterns,
+                            vec![Pattern::new(
+                                source.as_bytes().to_vec(),
+                                Flag::default(),
+                                Some(0)
+                            )]
+                        );
+                        BlockDatabase::new(vec![Pattern::new(
+                            b"myprov".to_vec(),
+                            Flag::default(),
+                            Some(0),
+                        )])
+                    }
+                    _ => panic!("unexpected retry attempt {attempts}"),
+                }
+            })?;
+        assert_eq!(attempts, 2);
+        assert_eq!(replay_flags, vec![false]);
+        assert_eq!(approximate_flags, vec![false]);
         Ok(())
     }
 

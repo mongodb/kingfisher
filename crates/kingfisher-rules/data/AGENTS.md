@@ -136,6 +136,9 @@ to built-ins.
   `python3 scripts/update-rule-bundle.py --check`; see the root AGENTS.md catalog-update checklist.
 - Run `cargo test -p kingfisher-rules` for every overlay or importer change. This verifies that
   overlay IDs exist in the pinned catalog and that generated rules deserialize.
+- When updating the pinned Betterleaks revision, also verify single-pass Vectorscan compilation,
+  release cold compile time / `.vscdb` size, and warm scan throughput per
+  [Vectorscan compilation guidance](../AGENTS.md#vectorscan-compilation-budget-and-proactive-gating).
 - Run the narrowest relevant validator or scan integration test when a binding changes runtime
   behavior.
 - Run `git diff --check` before finishing.

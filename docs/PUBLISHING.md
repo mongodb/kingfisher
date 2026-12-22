@@ -23,9 +23,9 @@ The manifests currently prepare these releases; a Git tag does not override Carg
 | Package | Version | Published targets |
 | ------- | ------- | ----------------- |
 | `kingfisher-core` | `3.0.1` | `kingfisher_core` library |
-| `kingfisher-rules` | `5.0.0` | `kingfisher_rules` library |
-| `kingfisher-scanner` | `6.0.0` | `kingfisher_scanner` library |
-| `kingfisher-bin` | `2.24.0` | `kingfisher` executable and library |
+| `kingfisher-rules` | `5.0.1` | `kingfisher_rules` library |
+| `kingfisher-scanner` | `6.0.1` | `kingfisher_scanner` library |
+| `kingfisher-bin` | `2.25.0` | `kingfisher` executable and library |
 
 The Python SDK (`kingfisher-secret-scanner`) is independently versioned at
 `1.7.4` in `crates/kingfisher-python/Cargo.toml`. Python modules share that version.
@@ -34,6 +34,9 @@ The prepared npm SDK uses **1.1.4** in `crates/kingfisher-node/Cargo.toml` and
 independent, but release triggers share the coordinated build gate below.
 
 The libraries follow semantic versioning and do not inherit the CLI version.
+Rules 5.0.1 speeds up Vectorscan rule-database compilation via proactive
+endpoint-preserving `ExactSuperset` simplification (with `ReplayGate` fallback) and
+bumps the rule-cache format version to 12; scanner 6.0.1 requires rules 5.0.1.
 Scanner 6.0.0 changes the public return types of the MySQL and PostgreSQL URL
 parsers under the `validation` feature. See the [migration guide](LIBRARY.md#dependency-modernization-migration).
 Rules 5.0.0 adds public helpers for dependency checks and candidate filtering and
@@ -101,7 +104,7 @@ Makefile targets mount this directory read-only; source builds remain explicit.
 After publishing, consumers can install the CLI with:
 
 ```sh
-cargo install --locked kingfisher-bin --version 2.24.0
+cargo install --locked kingfisher-bin --version 2.25.0
 ```
 
 This installs the `kingfisher` command. See [library usage](LIBRARY.md#quick-start)
@@ -250,14 +253,14 @@ cargo test --locked -p kingfisher-scanner --all-features
 ```
 
 Compare each library against its last published version with and without optional
-features. For the 2.24.0 release, use these baselines with a version of
+features. For the 2.25.0 release, use these baselines with a version of
 `cargo-semver-checks` compatible with the workspace toolchain.
 
 ```sh
 for feature_set in --only-explicit-features --all-features; do
-  cargo semver-checks -p kingfisher-core --baseline-version 3.0.0 "$feature_set"
-  cargo semver-checks -p kingfisher-rules --baseline-version 4.0.2 "$feature_set"
-  cargo semver-checks -p kingfisher-scanner --baseline-version 5.0.2 "$feature_set"
+  cargo semver-checks -p kingfisher-core --baseline-version 3.0.1 "$feature_set"
+  cargo semver-checks -p kingfisher-rules --baseline-version 5.0.0 "$feature_set"
+  cargo semver-checks -p kingfisher-scanner --baseline-version 6.0.0 "$feature_set"
 done
 ```
 
@@ -691,7 +694,7 @@ Python 3.11+ is required for the publishing helper. From a clean checkout contai
 only tracked inputs, build fresh verified archives and inspect the plan without publishing:
 
 ```sh
-python3 scripts/publish-crates.py --package --tag v2.24.0
+python3 scripts/publish-crates.py --package --tag v2.25.0
 python3 -m unittest discover -s scripts/tests -v
 ```
 

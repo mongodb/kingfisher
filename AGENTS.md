@@ -268,6 +268,12 @@ for focused checks and `cargo test --workspace --all-targets` when practical.
 5. Review added/removed rule IDs, source and license changes, capability changes, and the
    generated rule listing. Update documented rule counts and release-dependent assertions
    when the catalog changes. Do not hide stale IDs or failed tests by deleting checks.
+   Verify Vectorscan compilation health (`cargo test -p kingfisher-rules proactive_gates`) and
+   compare release cold rule-cache compilation time, `.vscdb` size (default and
+   `--confidence low` with a fresh `KF_RULE_CACHE_DIR`), and warm scan throughput so new upstream
+   regex templates do not regress compile time or scan speed or introduce `ApproximateGate`
+   retries or default-confidence `ReplayGate` fallbacks; see
+   [Vectorscan compilation guidance](crates/kingfisher-rules/AGENTS.md#vectorscan-compilation-budget-and-proactive-gating).
 6. Commit inputs, `crates/kingfisher-rules/generated/`, generated crate licenses, and
    `docs-site/docs/rules/builtin-rules.md` together. Never hand-edit the bundle or its hashes.
    Run `python3 scripts/update-rule-bundle.py --check` after the final edits.
