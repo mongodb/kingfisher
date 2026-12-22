@@ -484,13 +484,82 @@ pub(crate) fn confirmation_line_floor(
     }
 }
 
+/// Verify a bounded-confirmation match against the full untruncated `source_bytes` so
+/// right-hand assertions (`\b`, `\B`, `$`, `\z`, `(?m:$)`, `(?Rm:$)`) cannot succeed due
+/// to artificial EOF at `scan_end`.
+///
+/// Returns `(captures, capture_haystack, capture_offset)` where byte ranges inside
+/// `captures` index directly into `capture_haystack` and start at `capture_offset` within
+/// `source_bytes`.
+#[inline]
+pub(crate) fn verify_bounded_right_context<'b>(
+    rules_db: &kingfisher_rules::RulesDatabase,
+    rule_id: usize,
+    re: &regex::bytes::Regex,
+    source_bytes: &'b [u8],
+    scan_start: usize,
+    scan_end: usize,
+    captures: regex::bytes::Captures<'b>,
+) -> Option<(regex::bytes::Captures<'b>, &'b [u8], usize)> {
+    let truncated_haystack = &source_bytes[scan_start..scan_end];
+    if scan_end >= source_bytes.len()
+        || !rules_db.uses_exact_superset(rule_id)
+        || !rules_db.confirmation_has_right_boundary_assertion(rule_id)
+    {
+        return Some((captures, truncated_haystack, scan_start));
+    }
+    let full = captures.get(0)?;
+    let match_start = scan_start + full.start();
+    let match_end = scan_start + full.end();
+    match rules_db.confirm_bounded_right_context(
+        rule_id,
+        source_bytes,
+        scan_start,
+        scan_end,
+        &captures,
+    ) {
+        Some(kingfisher_rules::BoundedRightContext::Valid) => {
+            Some((captures, truncated_haystack, scan_start))
+        }
+        Some(kingfisher_rules::BoundedRightContext::Rejected) => {
+            let mut next_start = match_start.saturating_add(1);
+            while next_start < scan_end {
+                let found_start = rules_db.find_bounded_right_context_start(
+                    rule_id,
+                    source_bytes,
+                    next_start,
+                    scan_end,
+                )?;
+                if let Some(recaptured) = re.captures_at(source_bytes, found_start)
+                    && let Some(recaptured_full) = recaptured.get(0)
+                    && recaptured_full.start() == found_start
+                    && recaptured_full.end() == scan_end
+                {
+                    return Some((recaptured, source_bytes, 0));
+                }
+                next_start = found_start.saturating_add(1);
+            }
+            None
+        }
+        Some(kingfisher_rules::BoundedRightContext::Recapture) | None => {
+            let recaptured = re.captures_at(source_bytes, match_start)?;
+            let recaptured_full = recaptured.get(0)?;
+            if recaptured_full.start() == match_start && recaptured_full.end() == match_end {
+                Some((recaptured, source_bytes, 0))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Return whether a failed exact candidate confirmation needs a wider search window.
 ///
 /// A finite match bound alone cannot certify failure: moving the window's left edge can
 /// change the non-overlapping iterator's alignment. Stop only when the original regex cannot
 /// select the endpoint from any overlapping start within the certified consuming bound.
-/// Callers must pass the entire confirmation window, not just its tail, and only confirm
-/// captures ending at the window's endpoint (as in Scanner and the CLI's filter_match).
+/// Callers must pass the full untruncated `source_bytes` and window bounds `window_start..window_end`,
+/// and only confirm captures ending at `window_end` (as in Scanner and the CLI's filter_match).
 /// Retain `MAX_UTF8_CHAR_LEN` bytes of left context for Unicode boundaries; shorter windows and
 /// unavailable certificates retain the original widening fallback. Initialize `endpoint_match`
 /// to `None` for each candidate. Once the context is complete, its verdict remains valid while
@@ -500,13 +569,15 @@ pub(crate) fn confirmation_needs_wider_window(
     rules_db: &kingfisher_rules::RulesDatabase,
     rule_id: usize,
     confirmed: bool,
+    source_bytes: &[u8],
     window_start: usize,
-    haystack: &[u8],
+    window_end: usize,
     endpoint_match: &mut Option<bool>,
 ) -> bool {
     if confirmed || window_start == 0 {
         return false;
     }
+    let haystack = &source_bytes[window_start..window_end];
     if rules_db.confirmation_line_restart_safe(rule_id)
         && haystack.len() > 1
         && find_newline(&haystack[..haystack.len() - 1]).is_some()
@@ -517,6 +588,54 @@ pub(crate) fn confirmation_needs_wider_window(
         return true;
     };
     bounded_endpoint_can_match(
+        rules_db,
+        rule_id,
+        maximum,
+        source_bytes,
+        window_start,
+        window_end,
+        endpoint_match,
+    )
+}
+
+fn bounded_endpoint_can_match(
+    rules_db: &kingfisher_rules::RulesDatabase,
+    rule_id: usize,
+    maximum: usize,
+    source_bytes: &[u8],
+    window_start: usize,
+    window_end: usize,
+    endpoint_match: &mut Option<bool>,
+) -> bool {
+    let haystack = &source_bytes[window_start..window_end];
+    if haystack.len() <= maximum.saturating_add(MAX_UTF8_CHAR_LEN) {
+        return true;
+    }
+    if window_end < source_bytes.len()
+        && rules_db.uses_exact_superset(rule_id)
+        && rules_db.confirmation_has_right_boundary_assertion(rule_id)
+    {
+        return *endpoint_match.get_or_insert_with(|| {
+            if let Some(can_match) = rules_db.confirmation_endpoint_can_match_in_context(
+                rule_id,
+                source_bytes,
+                window_end - maximum,
+                window_end,
+            ) {
+                return can_match;
+            }
+            let regex = &rules_db.anchored_regexes()[rule_id];
+            let mut position = haystack.len() - maximum;
+            while let Some(found) = regex.find_at(haystack, position) {
+                if found.end() == haystack.len() {
+                    return true;
+                }
+                position = found.start() + 1;
+            }
+            false
+        });
+    }
+    bounded_endpoint_can_match_regex(
         &rules_db.anchored_regexes()[rule_id],
         maximum,
         haystack,
@@ -524,7 +643,7 @@ pub(crate) fn confirmation_needs_wider_window(
     )
 }
 
-fn bounded_endpoint_can_match(
+fn bounded_endpoint_can_match_regex(
     regex: &regex::bytes::Regex,
     maximum: usize,
     haystack: &[u8],
@@ -1114,24 +1233,41 @@ mod tests {
             Rule::new(RuleSyntax::new("acme.unbounded", "Unbounded", r"([a-z]+)")),
         ])
         .unwrap();
-        let haystack = vec![b' '; 4096];
-        assert!(!confirmation_needs_wider_window(&db, 0, false, 4096, &haystack, &mut None));
-        assert!(confirmation_needs_wider_window(&db, 0, false, 4096, &haystack[..79], &mut None));
-        assert!(confirmation_needs_wider_window(&db, 0, false, 4096, &haystack[..83], &mut None));
-        assert!(!confirmation_needs_wider_window(&db, 0, false, 4096, &haystack[..84], &mut None));
-        assert!(confirmation_needs_wider_window(&db, 1, false, 4096, &haystack, &mut None));
-        assert!(!confirmation_needs_wider_window(&db, 1, true, 4096, &haystack, &mut None));
-        assert!(!confirmation_needs_wider_window(&db, 1, false, 0, &haystack, &mut None));
+        let bytes = vec![b' '; 8192];
+        assert!(!confirmation_needs_wider_window(&db, 0, false, &bytes, 4096, 8192, &mut None));
+        assert!(confirmation_needs_wider_window(&db, 0, false, &bytes, 4096, 4096 + 79, &mut None));
+        assert!(confirmation_needs_wider_window(&db, 0, false, &bytes, 4096, 4096 + 83, &mut None));
+        assert!(!confirmation_needs_wider_window(
+            &db,
+            0,
+            false,
+            &bytes,
+            4096,
+            4096 + 84,
+            &mut None
+        ));
+        assert!(confirmation_needs_wider_window(&db, 1, false, &bytes, 4096, 8192, &mut None));
+        assert!(!confirmation_needs_wider_window(&db, 1, true, &bytes, 4096, 8192, &mut None));
+        assert!(!confirmation_needs_wider_window(&db, 1, false, &bytes, 0, 4096, &mut None));
         let mut endpoint_match = Some(true);
         assert!(!confirmation_needs_wider_window(
             &db,
             0,
             true,
+            &bytes,
             4096,
-            &haystack,
+            8192,
             &mut endpoint_match
         ));
-        assert!(!confirmation_needs_wider_window(&db, 0, false, 0, &haystack, &mut endpoint_match));
+        assert!(!confirmation_needs_wider_window(
+            &db,
+            0,
+            false,
+            &bytes,
+            0,
+            4096,
+            &mut endpoint_match
+        ));
     }
 
     #[test]
@@ -1148,7 +1284,15 @@ mod tests {
         let start = input.len() - 4096;
         let haystack = &input.as_bytes()[start..];
         assert!(db.anchored_regexes()[0].find_iter(haystack).all(|m| m.end() != haystack.len()));
-        assert!(confirmation_needs_wider_window(&db, 0, false, start, haystack, &mut None));
+        assert!(confirmation_needs_wider_window(
+            &db,
+            0,
+            false,
+            input.as_bytes(),
+            start,
+            input.len(),
+            &mut None
+        ));
     }
 
     #[test]
@@ -1161,13 +1305,21 @@ mod tests {
             r"(abc|bcd|LONG_TOKEN)",
         ))])
         .unwrap();
-        let input = format!("{}abcd", " ".repeat(4096));
+        let input = format!("{}abcd", " ".repeat(8192));
         let tail = input.len() - db.confirmation_match_maximum_len(0).unwrap();
         assert!(
             db.anchored_regexes()[0].find_at(input.as_bytes(), tail).unwrap().end() < input.len()
         );
         // The first choice is `abc`; starting one byte later selects `bcd` at EOF.
-        assert!(confirmation_needs_wider_window(&db, 0, false, 4096, input.as_bytes(), &mut None));
+        assert!(confirmation_needs_wider_window(
+            &db,
+            0,
+            false,
+            input.as_bytes(),
+            4096,
+            input.len(),
+            &mut None
+        ));
     }
 
     #[test]
@@ -1181,19 +1333,48 @@ mod tests {
                 pattern,
             ))])
             .unwrap();
-            let input = format!("{}abcdef", " ".repeat(4096));
+            let input = format!("{}abcdef", " ".repeat(8192));
             // End anchoring can force a longer alternative or lazy match that the
             // original regex would never select, regardless of the window's left edge.
-            assert!(db.endpoint_regex(0).unwrap().is_match(input.as_bytes()));
+            assert!(db.endpoint_regex(0).unwrap().is_match(&input.as_bytes()[4096..]));
             assert!(!confirmation_needs_wider_window(
                 &db,
                 0,
                 false,
-                4096,
                 input.as_bytes(),
+                4096,
+                input.len(),
                 &mut None
             ));
         }
+    }
+
+    #[test]
+    fn bounded_endpoint_in_context_does_not_widen_on_artificial_eof() {
+        use kingfisher_rules::{Rule, RuleSyntax, RulesDatabase};
+
+        let db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+            "acme.multiline-word-boundary",
+            "Multiline word boundary",
+            r"provider=(?:([a-z0-9]{16})\b|\nx|(?:a?a?a?a?a?a?a?a?a?a?){0,400}o)",
+        ))])
+        .unwrap();
+        assert!(db.uses_exact_superset(0));
+        assert!(!db.confirmation_line_restart_safe(0));
+        assert!(db.confirmation_has_right_boundary_assertion(0));
+        let input = format!("{}provider=z3d5f7h9j2l4n6qox", " ".repeat(8192));
+        let scan_end = input.len() - 1;
+        // Truncating at `scan_end` would let `\b` succeed artificially, but full-context
+        // endpoint verification sees the trailing `'x'` and avoids widening.
+        assert!(!confirmation_needs_wider_window(
+            &db,
+            0,
+            false,
+            input.as_bytes(),
+            4096,
+            scan_end,
+            &mut None
+        ));
     }
 
     #[test]
@@ -1212,7 +1393,7 @@ mod tests {
             assert!(!regex.is_match(&bytes[short_start + 1..]));
             assert_eq!(regex.is_match(&bytes[short_start..]), expected);
             for start in [short_start + 1, short_start] {
-                assert!(bounded_endpoint_can_match(
+                assert!(bounded_endpoint_can_match_regex(
                     &regex,
                     maximum,
                     &bytes[start..],
@@ -1223,7 +1404,7 @@ mod tests {
 
             let complete_start = short_start - 1;
             assert_eq!(
-                bounded_endpoint_can_match(
+                bounded_endpoint_can_match_regex(
                     &regex,
                     maximum,
                     &bytes[complete_start..],
@@ -1233,7 +1414,7 @@ mod tests {
             );
             assert_eq!(endpoint_match, Some(expected));
             assert_eq!(
-                bounded_endpoint_can_match(&regex, maximum, &bytes[1..], &mut endpoint_match),
+                bounded_endpoint_can_match_regex(&regex, maximum, &bytes[1..], &mut endpoint_match),
                 expected
             );
         }
@@ -1924,8 +2105,9 @@ mod tests {
             &db,
             plain_idx,
             false,
+            input,
             8,
-            &input[8..end],
+            end,
             &mut endpoint_match,
         ));
     }

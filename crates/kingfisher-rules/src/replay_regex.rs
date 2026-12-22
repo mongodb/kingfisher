@@ -18,6 +18,22 @@ pub struct ReplayRegex {
     starts: Option<StartOracle>,
 }
 
+/// Build a `regex-automata` meta regex matching `RuleSyntax::as_regex` configuration.
+pub(crate) fn build_meta_regex(pattern: &str, cache_capacity: usize) -> Result<meta::Regex> {
+    meta::Regex::builder()
+        .configure(
+            meta::Regex::config()
+                .match_kind(MatchKind::LeftmostFirst)
+                .utf8_empty(false)
+                .nfa_size_limit(Some(16 * 1024 * 1024))
+                .hybrid_cache_capacity(cache_capacity)
+                .auto_prefilter(false),
+        )
+        .syntax(syntax::Config::new().unicode(false).utf8(false))
+        .build(pattern)
+        .context("Failed to build the internal meta regex finder")
+}
+
 impl ReplayRegex {
     /// Build a finder for a regex compiled by `RuleSyntax::as_regex`.
     ///
@@ -28,18 +44,7 @@ impl ReplayRegex {
     pub fn new(original: &Regex) -> Result<Self> {
         let starts = StartOracle::new(original.as_str());
         let cache_capacity = if starts.is_some() { 512 * 1024 } else { 2 * 1024 * 1024 };
-        let finder = meta::Regex::builder()
-            .configure(
-                meta::Regex::config()
-                    .match_kind(MatchKind::LeftmostFirst)
-                    .utf8_empty(false)
-                    .nfa_size_limit(Some(16 * 1024 * 1024))
-                    .hybrid_cache_capacity(cache_capacity)
-                    .auto_prefilter(false),
-            )
-            .syntax(syntax::Config::new().unicode(false).utf8(false))
-            .build(original.as_str())
-            .context("Failed to build the internal replay regex finder")?;
+        let finder = build_meta_regex(original.as_str(), cache_capacity)?;
         Ok(Self { original: original.clone(), finder, starts })
     }
 

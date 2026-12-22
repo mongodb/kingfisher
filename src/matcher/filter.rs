@@ -343,9 +343,24 @@ where
         {
             continue;
         }
+        let (captures, capture_haystack, capture_offset) = if bounded_confirmation
+            && ts_match.is_none()
+            && end < blob_bytes.len()
+        {
+            let Some(verified) = kingfisher_scanner::__cli_internals::verify_bounded_right_context(
+                rules_db, rule_id, re, blob_bytes, start, end, captures,
+            ) else {
+                continue;
+            };
+            verified
+        } else {
+            (captures, haystack, start)
+        };
+        let full_capture = captures.get(0).unwrap();
         confirmed = true;
-        let full_capture_offset_span =
-            OffsetSpan::from_range((start + full_capture.start())..(start + full_capture.end()));
+        let full_capture_offset_span = OffsetSpan::from_range(
+            (capture_offset + full_capture.start())..(capture_offset + full_capture.end()),
+        );
         if let Some(full_matches) = full_matches.as_deref_mut()
             && !record_match(full_matches, rule_id, full_capture_offset_span)
         {
@@ -402,8 +417,10 @@ where
                     return false;
                 }
             };
-            let match_start_idx = source_offset + full_capture.start();
-            let match_end_idx = source_offset + full_capture.end();
+            let match_start_idx = if ts_match.is_some() { source_offset } else { capture_offset }
+                + full_capture.start();
+            let match_end_idx = if ts_match.is_some() { source_offset } else { capture_offset }
+                + full_capture.end();
             let line_index = filter_caches
                 .line_index
                 .get_or_init(|| kingfisher_scanner::__cli_internals::LineIndex::new(source_bytes));
@@ -506,7 +523,7 @@ where
         let matching_input = matching_input_for_entropy;
 
         let matching_input_offset_span = OffsetSpan::from_range(
-            (start + matching_input.start())..(start + matching_input.end()),
+            (capture_offset + matching_input.start())..(capture_offset + matching_input.end()),
         );
 
         // Check inline ignore directives
@@ -543,7 +560,7 @@ where
         // Pass the *full* capture object to from_captures
         let groups = SerializableCaptures::from_captures_with_secret_group(
             &captures,
-            haystack,
+            capture_haystack,
             re,
             rule.betterleaks_secret_group(),
         );
@@ -710,8 +727,9 @@ pub(crate) fn prepass_confirm_any_visible(
                     rules_db,
                     rule_id_usize,
                     false,
+                    bytes,
                     scan_start,
-                    haystack,
+                    scan_end,
                     &mut endpoint_match,
                 ) {
                     break;
@@ -756,10 +774,30 @@ pub(crate) fn prepass_confirm_any_visible(
                 {
                     continue;
                 }
+                let (captures, capture_offset) = if bounded_confirmation && scan_end < bytes.len() {
+                    let Some((verified, _, offset)) =
+                        kingfisher_scanner::__cli_internals::verify_bounded_right_context(
+                            rules_db,
+                            rule_id_usize,
+                            re,
+                            bytes,
+                            scan_start,
+                            scan_end,
+                            captures,
+                        )
+                    else {
+                        continue;
+                    };
+                    (verified, offset)
+                } else {
+                    (captures, scan_start)
+                };
+                let full_capture = captures.get(0).unwrap();
                 confirmed = true;
                 if bounded_confirmation {
                     let full_capture_offset_span = OffsetSpan::from_range(
-                        (scan_start + full_capture.start())..(scan_start + full_capture.end()),
+                        (capture_offset + full_capture.start())
+                            ..(capture_offset + full_capture.end()),
                     );
                     if !record_match(
                         &mut previous_full_matches,
@@ -815,8 +853,8 @@ pub(crate) fn prepass_confirm_any_visible(
                             Err(_) => None,
                         };
                     if let Some(remainder) = remainder {
-                        let match_start_idx = scan_start + full_capture.start();
-                        let match_end_idx = scan_start + full_capture.end();
+                        let match_start_idx = capture_offset + full_capture.start();
+                        let match_end_idx = capture_offset + full_capture.end();
                         let line_index = line_index.get_or_init(|| {
                             kingfisher_scanner::__cli_internals::LineIndex::new(bytes)
                         });
@@ -896,8 +934,9 @@ pub(crate) fn prepass_confirm_any_visible(
                 rules_db,
                 rule_id_usize,
                 confirmed,
+                bytes,
                 scan_start,
-                haystack,
+                scan_end,
                 &mut endpoint_match,
             ) {
                 break;

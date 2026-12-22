@@ -691,8 +691,9 @@ impl<'a> Matcher<'a> {
                         rules_db,
                         rule_id_usize,
                         false,
+                        blob.bytes(),
                         scan_start,
-                        haystack,
+                        scan_end,
                         &mut endpoint_match,
                     ) {
                         break;
@@ -738,8 +739,9 @@ impl<'a> Matcher<'a> {
                     rules_db,
                     rule_id_usize,
                     confirmed,
+                    blob.bytes(),
                     scan_start,
-                    &blob.bytes()[scan_start..scan_end],
+                    scan_end,
                     &mut endpoint_match,
                 ) {
                     break;
@@ -4344,6 +4346,105 @@ line2
             _ => panic!("unexpected scan result"),
         };
         assert_eq!(found.len(), 1, "self-identifying tokens should remain raw-pass findings");
+        Ok(())
+    }
+
+    #[test]
+    fn exact_superset_bounded_confirmation_preserves_right_boundary_assertions_in_cli() -> Result<()>
+    {
+        let heavy_alt = "(?:a?a?a?a?a?a?a?a?a?a?){0,400}";
+        let make_db = |pattern: String| -> Result<RulesDatabase> {
+            let mut syntax =
+                RuleSyntax::new("acme.cli-superset-boundary", "CLI superset boundary", pattern);
+            syntax.min_entropy = 0.0;
+            let db = RulesDatabase::from_rules(vec![Rule::new(syntax)])?;
+            assert!(
+                !db.uses_vectorscan_prefilter(0),
+                "single-line over-budget rule should compile via ExactSuperset, not ReplayGate"
+            );
+            Ok(db)
+        };
+
+        // 1. Word boundary `\b` through both scan_blob (filter_match) and prepass_confirm_any_visible.
+        let wb_db = make_db(format!(r"provider=(?:([a-z0-9]{{16}})\b|{heavy_alt}o)"))?;
+        let wb_pool = Arc::new(ScannerPool::new(Arc::new(wb_db.vectorscan_db().clone())));
+        let seen = BlobIdMap::new();
+        let mut wb_matcher =
+            Matcher::new(&wb_db, wb_pool.clone(), &seen, None, false, None, &[], false, true)?;
+        let origin = OriginSet::from(Origin::from_file(PathBuf::from("superset.txt")));
+
+        let prepass_for = |db: &RulesDatabase, input: &[u8]| -> bool {
+            let mut raw = Vec::new();
+            let mut scanner = kingfisher_vectorscan::BlockScanner::new(db.vectorscan_db()).unwrap();
+            scanner
+                .scan(input, |id, _, to, _| {
+                    raw.push(RawMatch { rule_id: id, end_idx: to });
+                    kingfisher_vectorscan::Scan::Continue
+                })
+                .unwrap();
+            assert!(!raw.is_empty(), "ExactSuperset gate should fire on test input");
+            prepass_confirm_any_visible(
+                db,
+                input,
+                &raw,
+                false,
+                &crate::safe_list::UserSafeList::default(),
+                true,
+                || false,
+            )
+        };
+
+        let false_input = b"provider=z3d5f7h9j2l4n6qox";
+        let false_blob = Blob::from_bytes(false_input.to_vec());
+        let ScanResult::New(false_matches) =
+            wb_matcher.scan_blob(&false_blob, &origin, None, false, true, true)?
+        else {
+            panic!("dedup disabled");
+        };
+        assert!(false_matches.is_empty());
+        assert!(!prepass_for(&wb_db, false_input));
+
+        for valid in [b"provider=z3d5f7h9j2l4n6qo ".as_slice(), b"provider=z3d5f7h9j2l4n6qo"] {
+            let valid_blob = Blob::from_bytes(valid.to_vec());
+            let ScanResult::New(matches) =
+                wb_matcher.scan_blob(&valid_blob, &origin, None, false, true, true)?
+            else {
+                panic!("dedup disabled");
+            };
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].matching_input, b"z3d5f7h9j2l4n6qo");
+            assert!(prepass_for(&wb_db, valid));
+        }
+
+        // 2. Same-span dual-branch recapture preserves exact named captures and offsets in CLI.
+        let alt_db = make_db(format!(
+            r"provider=(?:(?P<bounded>[a-z0-9]{{16}})\b|(?P<fallback>[a-z0-9]{{16}})|{heavy_alt}o)"
+        ))?;
+        let alt_pool = Arc::new(ScannerPool::new(Arc::new(alt_db.vectorscan_db().clone())));
+        let mut alt_matcher =
+            Matcher::new(&alt_db, alt_pool, &seen, None, false, None, &[], false, true)?;
+        let alt_input = b"xxprovider=z3d5f7h9j2l4n6qox";
+        let alt_blob = Blob::from_bytes(alt_input.to_vec());
+        let ScanResult::New(alt_matches) =
+            alt_matcher.scan_blob(&alt_blob, &origin, None, false, true, true)?
+        else {
+            panic!("dedup disabled");
+        };
+        assert_eq!(alt_matches.len(), 1);
+        assert_eq!(alt_matches[0].matching_input, b"z3d5f7h9j2l4n6qo");
+        assert_eq!(alt_matches[0].matching_input_offset_span.start, "xxprovider=".len());
+        assert_eq!(
+            alt_matches[0].matching_input_offset_span.end,
+            "xxprovider=z3d5f7h9j2l4n6qo".len()
+        );
+        assert!(
+            alt_matches[0].captures.captures.iter().any(|c| c.name == Some("fallback")),
+            "recapture should select fallback named capture"
+        );
+        assert!(
+            !alt_matches[0].captures.captures.iter().any(|c| c.name == Some("bounded")),
+            "recapture must not keep artificial-EOF bounded capture"
+        );
         Ok(())
     }
 

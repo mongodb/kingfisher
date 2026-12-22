@@ -612,8 +612,9 @@ impl Scanner {
                         &self.rules_db,
                         rule_id,
                         false,
+                        bytes,
                         scan_start,
-                        haystack,
+                        scan_end,
                         &mut endpoint_match,
                     ) {
                         break;
@@ -659,9 +660,29 @@ impl Scanner {
                     {
                         continue;
                     }
+                    let (captures, capture_offset) = if bounded_confirmation
+                        && scan_end < bytes.len()
+                    {
+                        let Some((verified, _, offset)) = primitives::verify_bounded_right_context(
+                            &self.rules_db,
+                            rule_id,
+                            confirmation_regex,
+                            bytes,
+                            scan_start,
+                            scan_end,
+                            captures,
+                        ) else {
+                            continue;
+                        };
+                        (verified, offset)
+                    } else {
+                        (captures, scan_start)
+                    };
+                    let full_capture = captures.get(0).unwrap();
                     confirmed = true;
                     let full_capture_span = OffsetSpan::from_range(
-                        (scan_start + full_capture.start())..(scan_start + full_capture.end()),
+                        (capture_offset + full_capture.start())
+                            ..(capture_offset + full_capture.end()),
                     );
                     // Whole-blob PREFILTER confirmation runs once per rule, so rejected
                     // spans cannot be replayed and need no full-span history.
@@ -738,8 +759,8 @@ impl Scanner {
                             let full_match = String::from_utf8_lossy(full_capture.as_bytes());
                             let fragment_raw =
                                 fragment_raw.get_or_init(|| String::from_utf8_lossy(bytes));
-                            let match_start_idx = scan_start + full_capture.start();
-                            let match_end_idx = scan_start + full_capture.end();
+                            let match_start_idx = capture_offset + full_capture.start();
+                            let match_end_idx = capture_offset + full_capture.end();
                             let (match_line_start_idx, match_line_end_idx) = line_index
                                 .get_or_init(|| crate::line_index::LineIndex::new(bytes))
                                 .bounds(match_start_idx, match_end_idx);
@@ -787,8 +808,8 @@ impl Scanner {
                     }
 
                     // Compute match key for dedup
-                    let offset_start = scan_start + secret_capture.start();
-                    let offset_end = scan_start + secret_capture.end();
+                    let offset_start = capture_offset + secret_capture.start();
+                    let offset_end = capture_offset + secret_capture.end();
                     let match_key = primitives::compute_match_key(
                         secret_bytes,
                         rule.id().as_bytes(),
@@ -850,8 +871,9 @@ impl Scanner {
                     &self.rules_db,
                     rule_id,
                     confirmed,
+                    bytes,
                     scan_start,
-                    haystack,
+                    scan_end,
                     &mut endpoint_match,
                 ) {
                     break;
@@ -2620,5 +2642,87 @@ test=sk_test_2MaYVU9EhTxxRKdvOPGiykzM",
         // Rescanning the exact same first blob at the same path IS deduplicated.
         let f1_repeat = scanner.scan_blob_at_path(&blob1, "same/path.txt").unwrap();
         assert!(f1_repeat.is_empty());
+    }
+
+    #[test]
+    fn exact_superset_bounded_confirmation_preserves_right_boundary_assertions() {
+        let heavy_alt = "(?:a?a?a?a?a?a?a?a?a?a?){0,400}";
+        let build_scanner = |pattern: String| {
+            let mut syntax =
+                RuleSyntax::new("acme.superset-boundary", "Superset boundary", pattern);
+            syntax.min_entropy = 0.0;
+            let db = Arc::new(RulesDatabase::from_rules(vec![Rule::new(syntax)]).unwrap());
+            assert!(
+                db.uses_exact_superset(0) && !db.uses_vectorscan_prefilter(0),
+                "single-line over-budget rule should compile via ExactSuperset, not ReplayGate"
+            );
+            Scanner::with_config(
+                db,
+                ScannerConfig {
+                    enable_dedup: false,
+                    enable_base64_decoding: false,
+                    ..Default::default()
+                },
+            )
+        };
+
+        // 1. Word boundary `\b`: rejects interior continuation, accepts delimiter and true EOF.
+        let wb_scanner = build_scanner(format!(r"provider=(?:([a-z0-9]{{16}})\b|{heavy_alt}o)"));
+        assert!(wb_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qox").unwrap().is_empty());
+        let padded_false = format!("{}provider=z3d5f7h9j2l4n6qox", "x ".repeat(3000));
+        assert!(wb_scanner.scan_bytes(padded_false.as_bytes()).unwrap().is_empty());
+        for valid in [b"provider=z3d5f7h9j2l4n6qo ".as_slice(), b"provider=z3d5f7h9j2l4n6qo"] {
+            let findings = wb_scanner.scan_bytes(valid).unwrap();
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].secret, "z3d5f7h9j2l4n6qo");
+        }
+
+        // 2. End-of-text `$`: rejects non-EOF continuations, accepts true EOF.
+        let eof_scanner = build_scanner(format!(r"provider=(?:([a-z0-9]{{16}})$|{heavy_alt}o)"));
+        assert!(eof_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qox").unwrap().is_empty());
+        assert!(eof_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qo\n").unwrap().is_empty());
+        let eof_findings = eof_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qo").unwrap();
+        assert_eq!(eof_findings.len(), 1);
+        assert_eq!(eof_findings[0].secret, "z3d5f7h9j2l4n6qo");
+
+        // 3. Multiline `(?m:$)`: rejects mid-token continuation, accepts newline terminator.
+        let ml_scanner =
+            build_scanner(format!(r"provider=(?:([a-z0-9]{{16}})(?m:$)|{heavy_alt}o)"));
+        assert!(ml_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qox").unwrap().is_empty());
+        let ml_findings = ml_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qo\nnext").unwrap();
+        assert_eq!(ml_findings.len(), 1);
+        assert_eq!(ml_findings[0].secret, "z3d5f7h9j2l4n6qo");
+
+        // 4. Same-span alternate capture groups recapture against full context.
+        let alt_scanner = build_scanner(format!(
+            r"provider=(?:(?P<bounded>[a-z0-9]{{16}})\b|(?P<fallback>[a-z0-9]{{16}})|{heavy_alt}o)"
+        ));
+        let alt_findings = alt_scanner.scan_bytes(b"xxprovider=z3d5f7h9j2l4n6qox").unwrap();
+        assert_eq!(alt_findings.len(), 1);
+        assert_eq!(alt_findings[0].secret, "z3d5f7h9j2l4n6qo");
+        assert!(!alt_findings[0].captures.contains_key("bounded"));
+        assert_eq!(alt_findings[0].captures["fallback"], "z3d5f7h9j2l4n6qo");
+        assert_eq!(alt_findings[0].location.start_offset, "xxprovider=".len());
+        assert_eq!(alt_findings[0].location.end_offset, "xxprovider=z3d5f7h9j2l4n6qo".len());
+
+        // 5. Full-buffer context must not introduce a new artificial EOF slightly past scan_end.
+        let no_fake_eof_scanner = build_scanner(format!(
+            r"provider=(?:(?P<eof_tok>[a-z0-9]{{16}})x$|(?P<tok>[a-z0-9]{{16}})|{heavy_alt}o)"
+        ));
+        let findings = no_fake_eof_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qoxz").unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].secret, "z3d5f7h9j2l4n6qo");
+
+        // 6. An artificial-EOF branch must not shadow a valid later-start match at the same end.
+        let shadowed_scanner = build_scanner(format!(
+            r"(?:(?P<eof>[a-z0-9]{{16}})x$|(?P<later>[a-z0-9]{{15}})x|{heavy_alt}o)"
+        ));
+        let shadowed = shadowed_scanner.scan_bytes(b"z3d5f7h9j2l4n6qoxz").unwrap();
+        assert_eq!(shadowed.len(), 1);
+        assert_eq!(shadowed[0].secret, "3d5f7h9j2l4n6qo");
+        assert!(!shadowed[0].captures.contains_key("eof"));
+        assert_eq!(shadowed[0].captures["later"], "3d5f7h9j2l4n6qo");
+        assert_eq!(shadowed[0].location.start_offset, 1);
+        assert_eq!(shadowed[0].location.end_offset, 16);
     }
 }

@@ -133,20 +133,42 @@ pub mod __cli_internals {
         crate::primitives::confirmation_line_floor(db, rule, bytes, default_start, scan_end)
     }
 
+    pub fn verify_bounded_right_context<'b>(
+        db: &crate::RulesDatabase,
+        rule: usize,
+        re: &regex::bytes::Regex,
+        source_bytes: &'b [u8],
+        scan_start: usize,
+        scan_end: usize,
+        captures: regex::bytes::Captures<'b>,
+    ) -> Option<(regex::bytes::Captures<'b>, &'b [u8], usize)> {
+        crate::primitives::verify_bounded_right_context(
+            db,
+            rule,
+            re,
+            source_bytes,
+            scan_start,
+            scan_end,
+            captures,
+        )
+    }
+
     pub fn confirmation_needs_wider_window(
         db: &crate::RulesDatabase,
         rule: usize,
         confirmed: bool,
+        source_bytes: &[u8],
         window_start: usize,
-        haystack: &[u8],
+        window_end: usize,
         endpoint_match: &mut Option<bool>,
     ) -> bool {
         crate::primitives::confirmation_needs_wider_window(
             db,
             rule,
             confirmed,
+            source_bytes,
             window_start,
-            haystack,
+            window_end,
             endpoint_match,
         )
     }

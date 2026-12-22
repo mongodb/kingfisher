@@ -773,9 +773,9 @@ mod test {
             .find(|&index| db.get_rule(index).unwrap().id() == "betterleaks.bittrex-access-key")
             .unwrap();
         let mut scanner = kingfisher_vectorscan::BlockScanner::new(db.vectorscan_db()).unwrap();
-        for input in [
-            format!("bittrex_secret_key = \"{bittrex_secret}\""),
-            format!("bittrex:\n  api_secret: \"{bittrex_secret}\""),
+        for (label, input) in [
+            ("assignment", format!("bittrex_secret_key = \"{bittrex_secret}\"")),
+            ("yaml", format!("bittrex:\n  api_secret: \"{bittrex_secret}\"")),
         ] {
             let mut matched = false;
             scanner
@@ -786,7 +786,7 @@ mod test {
                     kingfisher_vectorscan::Scan::Continue
                 })
                 .unwrap();
-            assert!(matched, "native gate must trigger on {input:?}");
+            assert!(matched, "native gate must trigger on {label} fixture");
         }
     }
 
