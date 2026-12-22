@@ -100,15 +100,7 @@ pub mod __cli_internals {
         input: &[u8],
         range: std::ops::Range<usize>,
     ) -> crate::primitives::CandidateMatchIndex {
-        crate::primitives::CandidateMatchIndex::new_in_range_with_maximum_len(
-            &db.anchored_regexes()[rule],
-            input,
-            range,
-            db.confirmation_maximum_len(rule),
-            db.confirmation_match_maximum_len(rule),
-            db.confirmation_prefix_stable(rule),
-            db.confirmation_line_restart_safe(rule),
-        )
+        crate::primitives::CandidateMatchIndex::new_in_range_with_context(db, rule, input, range)
     }
 
     pub fn confirm<'r, 'h>(

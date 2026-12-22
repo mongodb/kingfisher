@@ -4498,6 +4498,36 @@ line2
             assert_eq!(matches.len(), count);
             assert!(prepass_for(&non_wb_db, dense_same_line.as_bytes()));
         }
+
+        // >8 MiB segmented CLI scan: exercises segment-local full-source-context indexes on both
+        // Segment 0 (`range.end < input.len()`) and Segment 1 (`range.start > 0`), a match
+        // straddling `MAX_CHUNK_SIZE`, and a non-matching `\B` token at true EOF.
+        let unit = b"provider=z3d5f7h9j2l4n6qox ";
+        let seg0_count = 2500usize;
+        let seg1_count = 300usize;
+        let mut big = Vec::with_capacity(MAX_CHUNK_SIZE + 512 * 1024);
+        for _ in 0..seg0_count {
+            big.extend_from_slice(unit);
+        }
+        let boundary_token = b"provider=z3d5f7h9j2l4n6qox";
+        let boundary_start = MAX_CHUNK_SIZE - (boundary_token.len() / 2);
+        big.resize(boundary_start, b' ');
+        big.extend_from_slice(boundary_token);
+        big.push(b' ');
+        big.resize(MAX_CHUNK_SIZE + 256 * 1024, b' ');
+        for _ in 0..seg1_count {
+            big.extend_from_slice(unit);
+        }
+        // True EOF without a trailing word character must NOT satisfy `\B`.
+        big.extend_from_slice(b"provider=z3d5f7h9j2l4n6qo");
+        assert!(big.len() > MAX_CHUNK_SIZE);
+        let big_blob = Blob::from_bytes(big);
+        let ScanResult::New(big_matches) =
+            non_wb_matcher.scan_blob(&big_blob, &origin, None, false, true, true)?
+        else {
+            panic!("dedup disabled");
+        };
+        assert_eq!(big_matches.len(), seg0_count + 1 + seg1_count);
         Ok(())
     }
 
