@@ -51,9 +51,6 @@ pub use rule::{
 pub use rules::yaml_slice_to_json_vec;
 pub use rules::{Rules, RulesError};
 
-#[cfg(feature = "__scanner-internals")]
-#[doc(hidden)]
-pub use rules_database::BoundedRightContext;
 pub use rules_database::{RuleCacheConfig, RuleCacheStatus, RulesDatabase, format_regex_pattern};
 
 pub use defaults::{

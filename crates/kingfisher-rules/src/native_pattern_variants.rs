@@ -65,7 +65,7 @@ pub(super) fn proactive_native_pattern(pattern: &str) -> Option<ProactiveNativeP
 
     let mut simplified = root.clone();
     let mut simplify_flags = SimplifyFlags::default();
-    if simplify_single_line_subtrees(&mut simplified, &mut simplify_flags)
+    if simplify_single_line_subtrees(&mut simplified, &mut simplify_flags, false)
         && ast_cost(&simplified) < PROACTIVE_WIDEN_COST_THRESHOLD
         && !has_expensive_alternation_branch(&simplified)
     {
@@ -617,14 +617,23 @@ impl Default for SimplifyFlags {
     }
 }
 
-fn simplify_single_line_subtrees(ast: &mut Ast, flags: &mut SimplifyFlags) -> bool {
+fn simplify_single_line_subtrees(
+    ast: &mut Ast,
+    flags: &mut SimplifyFlags,
+    has_mandatory_suffix: bool,
+) -> bool {
     match ast {
         Ast::Flags(set) => {
             *flags = apply_simplify_flags(&set.flags, *flags);
             false
         }
         Ast::Repetition(rep) => {
-            if flags.unicode
+            // Simplifying a terminal repetition with no mandatory selective suffix turns
+            // it into a trailing `[^\n]*`, which emits a native endpoint at every byte on
+            // the line and can exhaust the CLI per-chunk raw match cap. Require a
+            // mandatory selective suffix so terminal widening routes through ReplayGate.
+            if has_mandatory_suffix
+                && flags.unicode
                 && is_nullable_repetition(&rep.op.kind)
                 && contains_repetition(&rep.ast)
                 && ast_node_count(&rep.ast) + 1 >= SINGLE_LINE_SIMPLIFY_MIN_NODES
@@ -635,20 +644,25 @@ fn simplify_single_line_subtrees(ast: &mut Ast, flags: &mut SimplifyFlags) -> bo
                 *ast = non_newline_star(span);
                 return true;
             }
+            // Do not simplify inside a terminal large/unbounded repetition, which could
+            // otherwise repeat its own inner suffix across an entire chunk.
+            if !has_mandatory_suffix && !is_small_bounded_repetition(&rep.op.kind) {
+                return false;
+            }
             let mut inner_flags = *flags;
-            simplify_single_line_subtrees(&mut rep.ast, &mut inner_flags)
+            simplify_single_line_subtrees(&mut rep.ast, &mut inner_flags, has_mandatory_suffix)
         }
         Ast::Group(group) => {
             let mut group_flags = match &group.kind {
                 GroupKind::NonCapturing(group_flags) => apply_simplify_flags(group_flags, *flags),
                 _ => *flags,
             };
-            simplify_single_line_subtrees(&mut group.ast, &mut group_flags)
+            simplify_single_line_subtrees(&mut group.ast, &mut group_flags, has_mandatory_suffix)
         }
         Ast::Alternation(alt) => {
             let mut changed = false;
             for branch in &mut alt.asts {
-                if simplify_single_line_subtrees(branch, flags) {
+                if simplify_single_line_subtrees(branch, flags, has_mandatory_suffix) {
                     changed = true;
                 }
             }
@@ -656,9 +670,18 @@ fn simplify_single_line_subtrees(ast: &mut Ast, flags: &mut SimplifyFlags) -> bo
         }
         Ast::Concat(concat) => {
             let initial = *flags;
+            let len = concat.asts.len();
+            let mut suffix_selective = vec![has_mandatory_suffix; len];
+            let mut seen_selective = has_mandatory_suffix;
+            for i in (0..len).rev() {
+                suffix_selective[i] = seen_selective;
+                if !seen_selective && has_mandatory_selective_suffix(&concat.asts[i]) {
+                    seen_selective = true;
+                }
+            }
             let mut changed = false;
-            for child in &mut concat.asts {
-                if simplify_single_line_subtrees(child, flags) {
+            for (child, child_has_suffix) in concat.asts.iter_mut().zip(suffix_selective) {
+                if simplify_single_line_subtrees(child, flags, child_has_suffix) {
                     changed = true;
                 }
             }
@@ -674,6 +697,107 @@ fn simplify_single_line_subtrees(ast: &mut Ast, flags: &mut SimplifyFlags) -> bo
         | Ast::ClassUnicode(_)
         | Ast::ClassPerl(_)
         | Ast::ClassBracketed(_) => false,
+    }
+}
+
+fn is_small_bounded_repetition(kind: &RepetitionKind) -> bool {
+    matches!(
+        kind,
+        RepetitionKind::ZeroOrOne
+            | RepetitionKind::Range(RepetitionRange::Exactly(0..=2))
+            | RepetitionKind::Range(RepetitionRange::Bounded(_, 0..=2))
+    )
+}
+
+/// Returns true iff every match of `ast` must consume at least one selective character
+/// (not a wildcard like `.`, `[^\n]`, `\S`, `[ -~]`, or a zero-width assertion).
+fn has_mandatory_selective_suffix(ast: &Ast) -> bool {
+    match ast {
+        Ast::Literal(_) => true,
+        Ast::ClassPerl(perl) => !perl.negated,
+        Ast::ClassBracketed(class) => is_selective_class_bracketed(class),
+        Ast::Group(group) => has_mandatory_selective_suffix(&group.ast),
+        Ast::Repetition(rep) => {
+            !is_nullable_repetition(&rep.op.kind) && has_mandatory_selective_suffix(&rep.ast)
+        }
+        Ast::Concat(concat) => concat.asts.iter().any(has_mandatory_selective_suffix),
+        Ast::Alternation(alt) => {
+            !alt.asts.is_empty() && alt.asts.iter().all(has_mandatory_selective_suffix)
+        }
+        Ast::Empty(_) | Ast::Flags(_) | Ast::Dot(_) | Ast::Assertion(_) | Ast::ClassUnicode(_) => {
+            false
+        }
+    }
+}
+
+fn is_selective_class_bracketed(class: &ClassBracketed) -> bool {
+    if class.negated {
+        return false;
+    }
+    class_set_max_ascii_cardinality(&class.kind).is_some_and(|count| count > 0 && count <= 72)
+}
+
+fn class_set_max_ascii_cardinality(set: &ClassSet) -> Option<usize> {
+    match set {
+        ClassSet::Item(item) => class_set_item_max_ascii_cardinality(item),
+        ClassSet::BinaryOp(_) => None,
+    }
+}
+
+fn class_set_item_max_ascii_cardinality(item: &ClassSetItem) -> Option<usize> {
+    match item {
+        ClassSetItem::Empty(_) => Some(0),
+        ClassSetItem::Literal(_) => Some(1),
+        ClassSetItem::Range(range) => {
+            let start = range.start.c as u32;
+            let end = range.end.c as u32;
+            (end >= start).then(|| (end - start + 1) as usize)
+        }
+        ClassSetItem::Ascii(ascii) => {
+            if ascii.negated {
+                return None;
+            }
+            match ascii.kind {
+                ClassAsciiKind::Blank => Some(2),
+                ClassAsciiKind::Space => Some(6),
+                ClassAsciiKind::Digit => Some(10),
+                ClassAsciiKind::Xdigit => Some(22),
+                ClassAsciiKind::Lower | ClassAsciiKind::Upper => Some(26),
+                ClassAsciiKind::Punct => Some(32),
+                ClassAsciiKind::Alpha => Some(52),
+                ClassAsciiKind::Alnum => Some(62),
+                ClassAsciiKind::Word => Some(63),
+                ClassAsciiKind::Graph
+                | ClassAsciiKind::Print
+                | ClassAsciiKind::Ascii
+                | ClassAsciiKind::Cntrl => None,
+            }
+        }
+        ClassSetItem::Perl(perl) => {
+            if perl.negated {
+                return None;
+            }
+            match perl.kind {
+                ClassPerlKind::Space => Some(6),
+                ClassPerlKind::Digit => Some(10),
+                ClassPerlKind::Word => Some(63),
+            }
+        }
+        ClassSetItem::Unicode(_) => None,
+        ClassSetItem::Bracketed(class) => {
+            if class.negated {
+                None
+            } else {
+                class_set_max_ascii_cardinality(&class.kind)
+            }
+        }
+        ClassSetItem::Union(union) => {
+            let mut total = 0usize;
+            for child in &union.items {
+                total = total.saturating_add(class_set_item_max_ascii_cardinality(child)?);
+            }
+            Some(total)
+        }
     }
 }
 
@@ -1829,7 +1953,7 @@ mod tests {
             let mut ast = Parser::new().parse(dotall).unwrap();
             let mut flags = super::SimplifyFlags::default();
             assert!(
-                !super::simplify_single_line_subtrees(&mut ast, &mut flags),
+                !super::simplify_single_line_subtrees(&mut ast, &mut flags, false),
                 "dot-matches-newline repetition in {dotall} must not simplify to [^\\n]*"
             );
         }
@@ -1839,7 +1963,7 @@ mod tests {
             r"(?s)foo|qux.*(?:foo(?:a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t)*)*baz";
         let mut ast = Parser::new().parse(dotall_adjacent).unwrap();
         let mut flags = super::SimplifyFlags::default();
-        assert!(super::simplify_single_line_subtrees(&mut ast, &mut flags));
+        assert!(super::simplify_single_line_subtrees(&mut ast, &mut flags, false));
         let sup_re = Regex::new(&ast.to_string()).unwrap();
         assert!(
             sup_re.is_match(b"qux\nbaz"),
@@ -1851,7 +1975,7 @@ mod tests {
         let mut ast = Parser::new().parse(with_assertion).unwrap();
         let mut flags = super::SimplifyFlags::default();
         assert!(
-            !super::simplify_single_line_subtrees(&mut ast, &mut flags),
+            !super::simplify_single_line_subtrees(&mut ast, &mut flags, false),
             "assertion-bearing repetition must not simplify to [^\\n]*"
         );
 
@@ -1865,7 +1989,7 @@ mod tests {
             let mut ast = Parser::new().parse(non_unicode).unwrap();
             let mut flags = super::SimplifyFlags::default();
             assert!(
-                !super::simplify_single_line_subtrees(&mut ast, &mut flags),
+                !super::simplify_single_line_subtrees(&mut ast, &mut flags, false),
                 "unicode-disabled repetition in {non_unicode} must not simplify to [^\\n]*"
             );
         }
@@ -1875,12 +1999,41 @@ mod tests {
         let mut ast = Parser::new().parse(scoped_dotall).unwrap();
         let mut flags = super::SimplifyFlags::default();
         assert!(
-            super::simplify_single_line_subtrees(&mut ast, &mut flags),
+            super::simplify_single_line_subtrees(&mut ast, &mut flags, false),
             "outer branch after group-scoped (?s) should still simplify"
         );
         let scoped_re = Regex::new(&ast.to_string()).unwrap();
         assert!(scoped_re.is_match(b"bar\nbaz"));
         assert!(scoped_re.is_match(b"quxfooabbbend"));
+
+        // Terminal repetitions or repetitions followed only by unselective/optional/assertion
+        // suffixes must not simplify into `[^\n]*` ExactSupersets; they must route to ReplayGate.
+        for terminal in [
+            r"provider=([a-z0-9]{16})(?:a?a?a?a?a?a?a?a?a?a?){0,400}",
+            r"provider=([a-z0-9]{16})(?:a?a?a?a?a?a?a?a?a?a?){0,400}\b",
+            r"provider=([a-z0-9]{16})(?:a?a?a?a?a?a?a?a?a?a?){0,400}o?",
+            r"provider=([a-z0-9]{16})(?:a?a?a?a?a?a?a?a?a?a?){0,400}.",
+            r"provider=([a-z0-9]{16})(?:a?a?a?a?a?a?a?a?a?a?){0,400}\S+",
+            r"provider=([a-z0-9]{16})(?:a?a?a?a?a?a?a?a?a?a?){0,400}[^\n]",
+            r"provider=([a-z0-9]{16})(?:a?a?a?a?a?a?a?a?a?a?){0,400}[ -~]",
+            r"provider=([a-z0-9]{16})(?:(?:a?a?a?a?a?a?a?a?a?a?){0,400}o)*",
+        ] {
+            let result = proactive_native_pattern(terminal);
+            assert!(
+                matches!(result, Some(ProactiveNativePattern::ReplayGate(_))),
+                "terminal or unselective-suffix pattern {terminal} must route to ReplayGate, got {result:?}"
+            );
+        }
+
+        // A mandatory selective suffix still qualifies for ExactSuperset.
+        let selective_suffix = r"provider=(?:([a-z0-9]{16})\B|(?:a?a?a?a?a?a?a?a?a?a?){0,400}o)";
+        assert!(
+            matches!(
+                proactive_native_pattern(selective_suffix),
+                Some(ProactiveNativePattern::ExactSuperset(_))
+            ),
+            "mandatory selective suffix should keep ExactSuperset"
+        );
     }
 
     #[test]

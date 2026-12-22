@@ -484,73 +484,88 @@ pub(crate) fn confirmation_line_floor(
     }
 }
 
-/// Verify a bounded-confirmation match against the full untruncated `source_bytes` so
-/// right-hand assertions (`\b`, `\B`, `$`, `\z`, `(?m:$)`, `(?Rm:$)`) cannot succeed due
-/// to artificial EOF at `scan_end`.
+/// Build confirmation captures for a bounded candidate window, evaluating right-hand
+/// boundary assertions (`\b`, `\B`, `$`, `\z`, `(?m:$)`, `(?Rm:$)`) against the full
+/// untruncated `source_bytes` before iterating whenever
+/// `rules_db.needs_bounded_right_context(rule_id, scan_end, source_bytes.len())` is true.
 ///
 /// Returns `(captures, capture_haystack, capture_offset)` where byte ranges inside
 /// `captures` index directly into `capture_haystack` and start at `capture_offset` within
 /// `source_bytes`.
-#[inline]
-pub(crate) fn verify_bounded_right_context<'b>(
-    rules_db: &kingfisher_rules::RulesDatabase,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bounded_confirmation_captures_with_control<'r, 'h>(
+    rules_db: &'r kingfisher_rules::RulesDatabase,
     rule_id: usize,
-    re: &regex::bytes::Regex,
-    source_bytes: &'b [u8],
+    re: &'r regex::bytes::Regex,
+    candidate_index: Option<&CandidateMatchIndex>,
+    source_bytes: &'h [u8],
     scan_start: usize,
     scan_end: usize,
-    captures: regex::bytes::Captures<'b>,
-) -> Option<(regex::bytes::Captures<'b>, &'b [u8], usize)> {
-    let truncated_haystack = &source_bytes[scan_start..scan_end];
-    if scan_end >= source_bytes.len()
-        || !rules_db.uses_exact_superset(rule_id)
-        || !rules_db.confirmation_has_right_boundary_assertion(rule_id)
-    {
-        return Some((captures, truncated_haystack, scan_start));
-    }
-    let full = captures.get(0)?;
-    let match_start = scan_start + full.start();
-    let match_end = scan_start + full.end();
-    match rules_db.confirm_bounded_right_context(
-        rule_id,
-        source_bytes,
-        scan_start,
-        scan_end,
-        &captures,
-    ) {
-        Some(kingfisher_rules::BoundedRightContext::Valid) => {
-            Some((captures, truncated_haystack, scan_start))
+    control: &crate::ScanControl,
+) -> Result<(crate::confirmation::IndexedCaptures<'r, 'h>, &'h [u8], usize), crate::ScanAborted> {
+    let haystack = &source_bytes[scan_start..scan_end];
+    if rules_db.needs_bounded_right_context(rule_id, scan_end, source_bytes.len()) {
+        if let Some(index) = candidate_index
+            && let Some(captures) =
+                index.exact_end_in_context(re, source_bytes, scan_start, scan_end)
+        {
+            return Ok((crate::confirmation::IndexedCaptures::one(captures), source_bytes, 0));
         }
-        Some(kingfisher_rules::BoundedRightContext::Rejected) => {
-            let mut next_start = match_start.saturating_add(1);
-            while next_start < scan_end {
-                let found_start = rules_db.find_bounded_right_context_start(
-                    rule_id,
-                    source_bytes,
-                    next_start,
-                    scan_end,
-                )?;
-                if let Some(recaptured) = re.captures_at(source_bytes, found_start)
-                    && let Some(recaptured_full) = recaptured.get(0)
-                    && recaptured_full.start() == found_start
-                    && recaptured_full.end() == scan_end
-                {
-                    return Some((recaptured, source_bytes, 0));
+        let mut pos = scan_start;
+        let mut meta_available = true;
+        while pos <= scan_end {
+            control.check()?;
+            let Some(found) =
+                rules_db.next_bounded_right_context_match(rule_id, source_bytes, pos, scan_end)
+            else {
+                meta_available = false;
+                break;
+            };
+            let Some((found_start, found_end)) = found else {
+                return Ok((crate::confirmation::IndexedCaptures::one(None), source_bytes, 0));
+            };
+            if found_end == scan_end {
+                if scan_start > 0 && found_start == scan_start {
+                    return Ok((crate::confirmation::IndexedCaptures::one(None), source_bytes, 0));
                 }
-                next_start = found_start.saturating_add(1);
+                let captures = re.captures_at(source_bytes, found_start).filter(|captures| {
+                    captures
+                        .get(0)
+                        .is_some_and(|full| full.start() == found_start && full.end() == scan_end)
+                });
+                return Ok((crate::confirmation::IndexedCaptures::one(captures), source_bytes, 0));
             }
-            None
+            let actual_end = re
+                .find_at(source_bytes, found_start)
+                .filter(|m| m.start() == found_start)
+                .map_or(found_end, |m| m.end().max(found_end));
+            let next = actual_end.saturating_add(usize::from(found_start == actual_end));
+            if next <= pos {
+                break;
+            }
+            pos = next;
         }
-        Some(kingfisher_rules::BoundedRightContext::Recapture) | None => {
-            let recaptured = re.captures_at(source_bytes, match_start)?;
-            let recaptured_full = recaptured.get(0)?;
-            if recaptured_full.start() == match_start && recaptured_full.end() == match_end {
-                Some((recaptured, source_bytes, 0))
-            } else {
-                None
-            }
+        if meta_available {
+            return Ok((crate::confirmation::IndexedCaptures::one(None), source_bytes, 0));
         }
     }
+
+    let captures = if let Some(index) = candidate_index {
+        index.captures_with_control(
+            re,
+            if rules_db.confirmation_prefix_stable(rule_id) {
+                None
+            } else {
+                rules_db.endpoint_regex(rule_id)
+            },
+            haystack,
+            scan_start,
+            control,
+        )?
+    } else {
+        crate::confirmation::IndexedCaptures::replay(re, haystack, rules_db.replay_regex(rule_id))
+    };
+    Ok((captures, haystack, scan_start))
 }
 
 /// Return whether a failed exact candidate confirmation needs a wider search window.
@@ -611,10 +626,7 @@ fn bounded_endpoint_can_match(
     if haystack.len() <= maximum.saturating_add(MAX_UTF8_CHAR_LEN) {
         return true;
     }
-    if window_end < source_bytes.len()
-        && rules_db.uses_exact_superset(rule_id)
-        && rules_db.confirmation_has_right_boundary_assertion(rule_id)
-    {
+    if rules_db.needs_bounded_right_context(rule_id, window_end, source_bytes.len()) {
         return *endpoint_match.get_or_insert_with(|| {
             if let Some(can_match) = rules_db.confirmation_endpoint_can_match_in_context(
                 rule_id,
@@ -819,6 +831,46 @@ impl CandidateMatchIndex {
             line_restart_position,
             chains: parking_lot::Mutex::new(FxHashMap::default()),
         }
+    }
+
+    /// Fast-path lookup for a full-context bounded match ending at `scan_end` when
+    /// `self` covers `0..source_bytes.len()`.
+    ///
+    /// Returns `Some(captures)` only when the index definitively resolves `scan_start..scan_end`
+    /// without ambiguity; returns `None` to fall back to the full-context meta scan.
+    pub(crate) fn exact_end_in_context<'h>(
+        &self,
+        regex: &regex::bytes::Regex,
+        source_bytes: &'h [u8],
+        scan_start: usize,
+        scan_end: usize,
+    ) -> Option<Option<regex::bytes::Captures<'h>>> {
+        if self.range.start != 0 || self.range.end != source_bytes.len() {
+            return None;
+        }
+        let idx = self.spans.partition_point(|span| span.end < scan_end);
+        let prev_ends_before_window = idx == 0 || self.spans[idx - 1].end <= scan_start;
+        if !prev_ends_before_window {
+            return None;
+        }
+        if let Some(span) = self.spans.get(idx) {
+            if span.end == scan_end {
+                if span.start > scan_start || (scan_start == 0 && span.start == 0) {
+                    let captures = regex.captures_at(source_bytes, span.start).filter(|captures| {
+                        captures.get(0).is_some_and(|full| {
+                            full.start() == span.start && full.end() == scan_end
+                        })
+                    });
+                    return Some(captures);
+                }
+                return None;
+            }
+            if span.start >= scan_end {
+                return Some(None);
+            }
+            return None;
+        }
+        Some(None)
     }
 
     // Keys use absolute offsets for one regex and input. Callers reuse a jump

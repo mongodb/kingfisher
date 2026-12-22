@@ -133,24 +133,26 @@ pub mod __cli_internals {
         crate::primitives::confirmation_line_floor(db, rule, bytes, default_start, scan_end)
     }
 
-    pub fn verify_bounded_right_context<'b>(
-        db: &crate::RulesDatabase,
+    pub fn confirm_bounded<'r, 'h>(
+        db: &'r crate::RulesDatabase,
         rule: usize,
-        re: &regex::bytes::Regex,
-        source_bytes: &'b [u8],
+        re: &'r regex::bytes::Regex,
+        candidate_index: Option<&crate::primitives::CandidateMatchIndex>,
+        source_bytes: &'h [u8],
         scan_start: usize,
         scan_end: usize,
-        captures: regex::bytes::Captures<'b>,
-    ) -> Option<(regex::bytes::Captures<'b>, &'b [u8], usize)> {
-        crate::primitives::verify_bounded_right_context(
+    ) -> (IndexedCaptures<'r, 'h>, &'h [u8], usize) {
+        crate::primitives::bounded_confirmation_captures_with_control(
             db,
             rule,
             re,
+            candidate_index,
             source_bytes,
             scan_start,
             scan_end,
-            captures,
+            &crate::ScanControl::default(),
         )
+        .expect("unlimited scan cannot be cancelled")
     }
 
     pub fn confirmation_needs_wider_window(

@@ -313,23 +313,42 @@ where
     let filter_fragment = std::cell::OnceCell::new();
     let mut confirmed = false;
 
-    let captures = if let Some(index) = candidate_index {
-        kingfisher_scanner::__cli_internals::confirm(
-            index,
+    let (captures, capture_haystack, capture_offset) = if bounded_confirmation && ts_match.is_none()
+    {
+        kingfisher_scanner::__cli_internals::confirm_bounded(
+            rules_db,
+            rule_id,
             re,
-            if rules_db.confirmation_prefix_stable(rule_id) {
-                None
-            } else {
-                rules_db.endpoint_regex(rule_id)
-            },
+            candidate_index,
+            blob_bytes,
+            start,
+            end,
+        )
+    } else if let Some(index) = candidate_index {
+        (
+            kingfisher_scanner::__cli_internals::confirm(
+                index,
+                re,
+                if rules_db.confirmation_prefix_stable(rule_id) {
+                    None
+                } else {
+                    rules_db.endpoint_regex(rule_id)
+                },
+                haystack,
+                start,
+            ),
             haystack,
             start,
         )
     } else {
-        kingfisher_scanner::__cli_internals::IndexedCaptures::replay(
-            re,
+        (
+            kingfisher_scanner::__cli_internals::IndexedCaptures::replay(
+                re,
+                haystack,
+                rules_db.replay_regex(rule_id),
+            ),
             haystack,
-            rules_db.replay_regex(rule_id),
+            start,
         )
     };
     for captures in captures {
@@ -337,30 +356,14 @@ where
             break;
         }
         let full_capture = captures.get(0).unwrap();
+        let match_start = capture_offset + full_capture.start();
+        let match_end = capture_offset + full_capture.end();
         // confirmation_needs_wider_window relies on rejecting interior matches.
-        if bounded_confirmation
-            && ((start > 0 && full_capture.start() == 0) || full_capture.end() != haystack.len())
-        {
+        if bounded_confirmation && ((start > 0 && match_start == start) || match_end != end) {
             continue;
         }
-        let (captures, capture_haystack, capture_offset) = if bounded_confirmation
-            && ts_match.is_none()
-            && end < blob_bytes.len()
-        {
-            let Some(verified) = kingfisher_scanner::__cli_internals::verify_bounded_right_context(
-                rules_db, rule_id, re, blob_bytes, start, end, captures,
-            ) else {
-                continue;
-            };
-            verified
-        } else {
-            (captures, haystack, start)
-        };
-        let full_capture = captures.get(0).unwrap();
         confirmed = true;
-        let full_capture_offset_span = OffsetSpan::from_range(
-            (capture_offset + full_capture.start())..(capture_offset + full_capture.end()),
-        );
+        let full_capture_offset_span = OffsetSpan::from_range(match_start..match_end);
         if let Some(full_matches) = full_matches.as_deref_mut()
             && !record_match(full_matches, rule_id, full_capture_offset_span)
         {
@@ -746,59 +749,55 @@ pub(crate) fn prepass_confirm_any_visible(
                 continue;
             }
             let mut confirmed = false;
-            let captures = if let Some(index) = candidate_index {
-                kingfisher_scanner::__cli_internals::confirm(
-                    index,
+            let (captures, capture_offset) = if bounded_confirmation {
+                let (captures, _, offset) = kingfisher_scanner::__cli_internals::confirm_bounded(
+                    rules_db,
+                    rule_id_usize,
                     re,
-                    if rules_db.confirmation_prefix_stable(rule_id_usize) {
-                        None
-                    } else {
-                        rules_db.endpoint_regex(rule_id_usize)
-                    },
-                    haystack,
+                    candidate_index,
+                    bytes,
+                    scan_start,
+                    scan_end,
+                );
+                (captures, offset)
+            } else if let Some(index) = candidate_index {
+                (
+                    kingfisher_scanner::__cli_internals::confirm(
+                        index,
+                        re,
+                        if rules_db.confirmation_prefix_stable(rule_id_usize) {
+                            None
+                        } else {
+                            rules_db.endpoint_regex(rule_id_usize)
+                        },
+                        haystack,
+                        scan_start,
+                    ),
                     scan_start,
                 )
             } else {
-                kingfisher_scanner::__cli_internals::IndexedCaptures::replay(
-                    re,
-                    haystack,
-                    rules_db.replay_regex(rule_id_usize),
+                (
+                    kingfisher_scanner::__cli_internals::IndexedCaptures::replay(
+                        re,
+                        haystack,
+                        rules_db.replay_regex(rule_id_usize),
+                    ),
+                    scan_start,
                 )
             };
 
             for captures in captures {
                 let full_capture = captures.get(0).unwrap();
+                let match_start = capture_offset + full_capture.start();
+                let match_end = capture_offset + full_capture.end();
                 if bounded_confirmation
-                    && ((scan_start > 0 && full_capture.start() == 0)
-                        || full_capture.end() != haystack.len())
+                    && ((scan_start > 0 && match_start == scan_start) || match_end != scan_end)
                 {
                     continue;
                 }
-                let (captures, capture_offset) = if bounded_confirmation && scan_end < bytes.len() {
-                    let Some((verified, _, offset)) =
-                        kingfisher_scanner::__cli_internals::verify_bounded_right_context(
-                            rules_db,
-                            rule_id_usize,
-                            re,
-                            bytes,
-                            scan_start,
-                            scan_end,
-                            captures,
-                        )
-                    else {
-                        continue;
-                    };
-                    (verified, offset)
-                } else {
-                    (captures, scan_start)
-                };
-                let full_capture = captures.get(0).unwrap();
                 confirmed = true;
                 if bounded_confirmation {
-                    let full_capture_offset_span = OffsetSpan::from_range(
-                        (capture_offset + full_capture.start())
-                            ..(capture_offset + full_capture.end()),
-                    );
+                    let full_capture_offset_span = OffsetSpan::from_range(match_start..match_end);
                     if !record_match(
                         &mut previous_full_matches,
                         rule_id_usize,

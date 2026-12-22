@@ -631,59 +631,57 @@ impl Scanner {
                     continue;
                 }
 
-                let mut captures = if let Some(index) = candidate_index {
-                    index.captures_with_control(
-                        confirmation_regex,
-                        if self.rules_db.confirmation_prefix_stable(rule_id) {
-                            None
-                        } else {
-                            self.rules_db.endpoint_regex(rule_id)
-                        },
-                        haystack,
+                let (mut captures, capture_offset) = if bounded_confirmation {
+                    let (captures, _, offset) =
+                        primitives::bounded_confirmation_captures_with_control(
+                            &self.rules_db,
+                            rule_id,
+                            confirmation_regex,
+                            candidate_index,
+                            bytes,
+                            scan_start,
+                            scan_end,
+                            control,
+                        )?;
+                    (captures, offset)
+                } else if let Some(index) = candidate_index {
+                    (
+                        index.captures_with_control(
+                            confirmation_regex,
+                            if self.rules_db.confirmation_prefix_stable(rule_id) {
+                                None
+                            } else {
+                                self.rules_db.endpoint_regex(rule_id)
+                            },
+                            haystack,
+                            scan_start,
+                            control,
+                        )?,
                         scan_start,
-                        control,
-                    )?
+                    )
                 } else {
-                    crate::confirmation::IndexedCaptures::replay(
-                        confirmation_regex,
-                        haystack,
-                        self.rules_db.replay_regex(rule_id),
+                    (
+                        crate::confirmation::IndexedCaptures::replay(
+                            confirmation_regex,
+                            haystack,
+                            self.rules_db.replay_regex(rule_id),
+                        ),
+                        scan_start,
                     )
                 };
                 while let Some(captures) = captures.next_with_control(control)? {
                     control.check()?;
                     let full_capture = captures.get(0).unwrap();
+                    let match_start = capture_offset + full_capture.start();
+                    let match_end = capture_offset + full_capture.end();
                     // confirmation_needs_wider_window relies on rejecting interior matches.
                     if bounded_confirmation
-                        && ((scan_start > 0 && full_capture.start() == 0)
-                            || full_capture.end() != haystack.len())
+                        && ((scan_start > 0 && match_start == scan_start) || match_end != scan_end)
                     {
                         continue;
                     }
-                    let (captures, capture_offset) = if bounded_confirmation
-                        && scan_end < bytes.len()
-                    {
-                        let Some((verified, _, offset)) = primitives::verify_bounded_right_context(
-                            &self.rules_db,
-                            rule_id,
-                            confirmation_regex,
-                            bytes,
-                            scan_start,
-                            scan_end,
-                            captures,
-                        ) else {
-                            continue;
-                        };
-                        (verified, offset)
-                    } else {
-                        (captures, scan_start)
-                    };
-                    let full_capture = captures.get(0).unwrap();
                     confirmed = true;
-                    let full_capture_span = OffsetSpan::from_range(
-                        (capture_offset + full_capture.start())
-                            ..(capture_offset + full_capture.end()),
-                    );
+                    let full_capture_span = OffsetSpan::from_range(match_start..match_end);
                     // Whole-blob PREFILTER confirmation runs once per rule, so rejected
                     // spans cannot be replayed and need no full-span history.
                     if bounded_confirmation
@@ -2724,5 +2722,23 @@ test=sk_test_2MaYVU9EhTxxRKdvOPGiykzM",
         assert_eq!(shadowed[0].captures["later"], "3d5f7h9j2l4n6qo");
         assert_eq!(shadowed[0].location.start_offset, 1);
         assert_eq!(shadowed[0].location.end_offset, 16);
+
+        // 7. Positive trailing `\B` must still be discovered when sliced confirmation at
+        // artificial EOF would fail `\B` before the trailing word character, including on
+        // dense inputs that build `CandidateMatchIndex`.
+        let non_wb_scanner =
+            build_scanner(format!(r"provider=(?:([a-z0-9]{{16}})\B|{heavy_alt}o)"));
+        let non_wb_valid = non_wb_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qox").unwrap();
+        assert_eq!(non_wb_valid.len(), 1);
+        assert_eq!(non_wb_valid[0].secret, "z3d5f7h9j2l4n6qo");
+        assert_eq!(non_wb_valid[0].location.start_offset, "provider=".len());
+        assert_eq!(non_wb_valid[0].location.end_offset, "provider=z3d5f7h9j2l4n6qo".len());
+        assert!(non_wb_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qo!").unwrap().is_empty());
+        assert!(non_wb_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qo").unwrap().is_empty());
+
+        let dense_non_wb = "provider=z3d5f7h9j2l4n6qox\n".repeat(24);
+        let dense_findings = non_wb_scanner.scan_bytes(dense_non_wb.as_bytes()).unwrap();
+        assert_eq!(dense_findings.len(), 24);
+        assert!(dense_findings.iter().all(|finding| finding.secret == "z3d5f7h9j2l4n6qo"));
     }
 }

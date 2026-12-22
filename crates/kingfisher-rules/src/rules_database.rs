@@ -51,21 +51,6 @@ struct DependencyMetadata {
     required_windowed_dependencies: Vec<Vec<Vec<usize>>>,
 }
 
-///
-/// Outcome of verifying a bounded-confirmation match against untruncated right-hand context.
-#[cfg(feature = "__scanner-internals")]
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BoundedRightContext {
-    /// Original truncated-window captures remain valid with full-buffer lookaround context.
-    Valid,
-    /// Match span holds in the full buffer, but full-buffer assertions selected different
-    /// capture groups; caller must recapture at `match_start` against the untruncated buffer.
-    Recapture,
-    /// Match relied on artificial EOF at the confirmation window end and is invalid in full context.
-    Rejected,
-}
-
 /// Reuse one database across scans and threads. Compile a loaded [`Rules`]
 /// collection with [`Self::from_rule_collection`] to retain its source prefilter.
 pub struct RulesDatabase {
@@ -1267,73 +1252,42 @@ impl RulesDatabase {
             .as_ref()
     }
 
-    /// Verify a bounded-confirmation match against the full untruncated input so right-hand
-    /// lookaround assertions (`\b`, `\B`, `$`, `\z`, `(?m:$)`, `(?Rm:$)`) cannot succeed due
-    /// to artificial EOF at `scan_end`.
+    /// Returns true when bounded confirmation at `scan_end` inside a longer `source_len`
+    /// buffer must evaluate right-hand boundary assertions (`\b`, `\B`, `$`, `\z`, `(?m:$)`,
+    /// `(?Rm:$)`) against the full untruncated source buffer before yielding captures.
     #[cfg(feature = "__scanner-internals")]
     #[doc(hidden)]
-    pub fn confirm_bounded_right_context(
+    #[inline]
+    pub fn needs_bounded_right_context(
         &self,
         index: usize,
-        source_bytes: &[u8],
-        scan_start: usize,
         scan_end: usize,
-        captures: &regex::bytes::Captures<'_>,
-    ) -> Option<BoundedRightContext> {
-        if scan_end >= source_bytes.len()
-            || !self.uses_exact_superset(index)
-            || !self.confirmation_has_right_boundary_assertion(index)
-        {
-            return Some(BoundedRightContext::Valid);
-        }
-        let full = captures.get(0)?;
-        let match_start = scan_start + full.start();
-        let match_end = scan_start + full.end();
-        let meta = self.right_context_regex(index)?;
-        let mut verified = meta.create_captures();
-        meta.captures(
-            regex_automata::Input::new(source_bytes)
-                .span(match_start..match_end)
-                .anchored(regex_automata::Anchored::Yes),
-            &mut verified,
-        );
-        let Some(matched) = verified.get_match() else {
-            return Some(BoundedRightContext::Rejected);
-        };
-        if matched.start() != match_start || matched.end() != match_end {
-            return Some(BoundedRightContext::Rejected);
-        }
-        let groups_match = (1..captures.len()).all(|group| {
-            let truncated =
-                captures.get(group).map(|m| (scan_start + m.start())..(scan_start + m.end()));
-            let full_ctx = verified.get_group(group).map(|span| span.start..span.end);
-            truncated == full_ctx
-        });
-        Some(if groups_match { BoundedRightContext::Valid } else { BoundedRightContext::Recapture })
+        source_len: usize,
+    ) -> bool {
+        scan_end < source_len
+            && self.uses_exact_superset(index)
+            && self.confirmation_has_right_boundary_assertion(index)
     }
 
-    /// Find the earliest match start in `search_start..scan_end` that ends at `scan_end`
-    /// while evaluating lookaround assertions against the full `source_bytes`.
+    /// Find the next match inside `search_start..scan_end` while evaluating lookaround
+    /// assertions against the full untruncated `source_bytes`.
+    ///
+    /// Returns `None` if the meta regex is unavailable, `Some(None)` when no match exists
+    /// in `search_start..scan_end`, and `Some(Some((start, end)))` for the leftmost match.
     #[cfg(feature = "__scanner-internals")]
     #[doc(hidden)]
-    pub fn find_bounded_right_context_start(
+    pub fn next_bounded_right_context_match(
         &self,
         index: usize,
         source_bytes: &[u8],
         search_start: usize,
         scan_end: usize,
-    ) -> Option<usize> {
+    ) -> Option<Option<(usize, usize)>> {
         let meta = self.right_context_regex(index)?;
-        let mut position = search_start;
-        while position < scan_end {
-            let found =
-                meta.find(regex_automata::Input::new(source_bytes).span(position..scan_end))?;
-            if found.end() == scan_end {
-                return Some(found.start());
-            }
-            position = found.start().saturating_add(1);
-        }
-        None
+        Some(
+            meta.find(regex_automata::Input::new(source_bytes).span(search_start..scan_end))
+                .map(|m| (m.start(), m.end())),
+        )
     }
 
     /// Check whether any match starting at or after `search_start` can end at `scan_end`
@@ -1347,11 +1301,25 @@ impl RulesDatabase {
         search_start: usize,
         scan_end: usize,
     ) -> Option<bool> {
-        let _ = self.right_context_regex(index)?;
-        Some(
-            self.find_bounded_right_context_start(index, source_bytes, search_start, scan_end)
-                .is_some(),
-        )
+        let meta = self.right_context_regex(index)?;
+        let regex = self.anchored_regexes.get(index)?;
+        let mut position = search_start;
+        while position < scan_end {
+            let Some(found) =
+                meta.find(regex_automata::Input::new(source_bytes).span(position..scan_end))
+            else {
+                return Some(false);
+            };
+            if found.end() == scan_end
+                && regex
+                    .find_at(source_bytes, found.start())
+                    .is_some_and(|m| m.start() == found.start() && m.end() == scan_end)
+            {
+                return Some(true);
+            }
+            position = found.start().saturating_add(1);
+        }
+        Some(false)
     }
 
     /// Cheap AST-derived structural pre-check for confirmation windows and whole-buffer replays.
