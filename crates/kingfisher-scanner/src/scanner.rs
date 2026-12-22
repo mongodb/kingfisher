@@ -2740,5 +2740,14 @@ test=sk_test_2MaYVU9EhTxxRKdvOPGiykzM",
         let dense_findings = non_wb_scanner.scan_bytes(dense_non_wb.as_bytes()).unwrap();
         assert_eq!(dense_findings.len(), 24);
         assert!(dense_findings.iter().all(|finding| finding.secret == "z3d5f7h9j2l4n6qo"));
+
+        // Dense same-line input both below and above the 64 KiB lookback exercises aligned
+        // O(log N) lookup and mid-span resynchronization without quadratic rescanning.
+        for count in [2048usize, 3000usize] {
+            let dense_same_line = "provider=z3d5f7h9j2l4n6qox ".repeat(count);
+            let same_line_findings = non_wb_scanner.scan_bytes(dense_same_line.as_bytes()).unwrap();
+            assert_eq!(same_line_findings.len(), count);
+            assert!(same_line_findings.iter().all(|finding| finding.secret == "z3d5f7h9j2l4n6qo"));
+        }
     }
 }

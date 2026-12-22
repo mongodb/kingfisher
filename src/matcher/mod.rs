@@ -4484,6 +4484,20 @@ line2
         };
         assert_eq!(dense_matches.len(), 24);
         assert!(prepass_for(&non_wb_db, dense_non_wb.as_bytes()));
+
+        // Dense same-line input both below and above the 64 KiB lookback exercises aligned
+        // O(log N) lookup and mid-span resynchronization in CLI confirmation too.
+        for count in [2048usize, 3000usize] {
+            let dense_same_line = "provider=z3d5f7h9j2l4n6qox ".repeat(count);
+            let dense_blob = Blob::from_bytes(dense_same_line.as_bytes().to_vec());
+            let ScanResult::New(matches) =
+                non_wb_matcher.scan_blob(&dense_blob, &origin, None, false, true, true)?
+            else {
+                panic!("dedup disabled");
+            };
+            assert_eq!(matches.len(), count);
+            assert!(prepass_for(&non_wb_db, dense_same_line.as_bytes()));
+        }
         Ok(())
     }
 
