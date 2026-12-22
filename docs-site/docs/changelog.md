@@ -23,8 +23,9 @@ All notable changes to this project will be documented in this file.
     pass, compiling the entire built-in catalog in a single pass with zero `ApproximateGate`
     fallbacks and zero `ReplayGate` rules at default confidence.
   - Bump rule-cache format version from `10` to `12` so existing caches rebuild cleanly.
-- Bump `kingfisher-rules` to `5.0.1` and `kingfisher-scanner` to `6.0.1` to publish the
-  updated rule-compilation engine.
+- Bump `kingfisher-rules` to `5.0.1`, `kingfisher-scanner` to `6.0.1`, the Python SDK
+  (`kingfisher-secret-scanner`) to `1.7.5`, and the Node.js SDK
+  (`kingfisher-secret-scanner`) to `1.1.5` to ship the updated rule-compilation engine.
 
 ## [v2.24.0]
 

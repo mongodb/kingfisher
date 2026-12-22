@@ -92,7 +92,7 @@ Guidance for extending and maintaining the JavaScript/TypeScript SDK.
 - Run `python3 -m unittest scripts.tests.test_node_sdk_docs` from the repository
   root after SDK documentation changes. The [npm preflight](../scripts/check-node-sdk-release.py)
   counts packaged READMEs and examples as release inputs.
-- **1.1.4 is the prepared stable npm SDK version**, versioned independently of the CLI, Python
+- **1.1.5 is the prepared stable npm SDK version**, versioned independently of the CLI, Python
   SDK, and Rust crates. Follow semantic versioning for SDK changes; do not bump it
   just for a CLI release. Follow the [npm publishing guidance](../docs/PUBLISHING.md#npm-publishing-with-github-actions); account
   changes, tags, and uploads require separate authorization. Never publish the

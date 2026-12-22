@@ -28,7 +28,7 @@
   },
   "bundle_format": "gzip / KFRULES v1 / compact JSON with shared filters",
   "generator_input_sha256": {
-    "Cargo.lock": "fb6235ed016309d5e0968fc2749b3577f89cfe4e03f21bb51e780dbe2a304c54",
+    "Cargo.lock": "f7f4969dbbe4cb79f2a695a71dc5b6a4d65e373eb8e993980a836b3e61a46a12",
     "Cargo.toml": "6329773c27543ee8c7842cb0bcb99a4310bb3e8823bd7c3d381a9a1fc051f7ff",
     "LICENSE": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
     "crates/kingfisher-rules/Cargo.toml": "9012e6515d8a231f93e890388fd213af4f41efd2a67cf7e136115c8b2afbc6a3",

@@ -15,7 +15,7 @@ uv add kingfisher-secret-scanner
 
 The **PyPI distribution** is `kingfisher-secret-scanner`; the **Python import** is
 `kingfisher_sdk`. It coexists with the separately distributed `kingfisher-bin` CLI.
-The prepared SDK version is **1.7.4**, with third-party notices scoped to the Python SDK.
+The prepared SDK version is **1.7.5**, with third-party notices scoped to the Python SDK.
 The SDK version is independent of the CLI and Rust library versions.
 
 Maintainers release SDK versions through the shared `release.yml` workflow.
