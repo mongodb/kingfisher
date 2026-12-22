@@ -764,10 +764,29 @@ mod test {
         for index in 0..db.num_rules() {
             let rule = db.get_rule(index).unwrap();
             assert!(
-                !db.uses_vectorscan_prefilter(index),
-                "{} unexpectedly fell back to Vectorscan prefilter",
+                !db.uses_approximate_vectorscan_prefilter(index),
+                "{} unexpectedly fell back to approximate Vectorscan prefilter",
                 rule.id()
             );
+        }
+        let bittrex_index = (0..db.num_rules())
+            .find(|&index| db.get_rule(index).unwrap().id() == "betterleaks.bittrex-access-key")
+            .unwrap();
+        let mut scanner = kingfisher_vectorscan::BlockScanner::new(db.vectorscan_db()).unwrap();
+        for (label, input) in [
+            ("assignment", format!("bittrex_secret_key = \"{bittrex_secret}\"")),
+            ("yaml", format!("bittrex:\n  api_secret: \"{bittrex_secret}\"")),
+        ] {
+            let mut matched = false;
+            scanner
+                .scan(input.as_bytes(), |id, _, _, _| {
+                    if id as usize == bittrex_index {
+                        matched = true;
+                    }
+                    kingfisher_vectorscan::Scan::Continue
+                })
+                .unwrap();
+            assert!(matched, "native gate must trigger on {label} fixture");
         }
     }
 

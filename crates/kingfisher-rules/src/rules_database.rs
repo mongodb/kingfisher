@@ -23,7 +23,10 @@ use crate::{
         evaluate_filter_with_engine_and_line_cache,
         evaluate_path_independent_with_engine_and_fragment, expr_uses_fragment_raw,
     },
-    native_pattern_variants::{split_pattern, widen_nested_repetitions},
+    native_pattern_variants::{
+        ProactiveNativePattern, chunked_prefilter_pattern, proactive_native_pattern, split_pattern,
+        widen_nested_repetitions,
+    },
     rule::{BetterleaksExpr, RULE_COMMENTS_PATTERN, Rule},
     rules::Rules,
     scanner_pool::ScannerPool,
@@ -48,7 +51,6 @@ struct DependencyMetadata {
     required_windowed_dependencies: Vec<Vec<Vec<usize>>>,
 }
 
-///
 /// Reuse one database across scans and threads. Compile a loaded [`Rules`]
 /// collection with [`Self::from_rule_collection`] to retain its source prefilter.
 pub struct RulesDatabase {
@@ -59,10 +61,15 @@ pub struct RulesDatabase {
     #[cfg(feature = "__scanner-internals")]
     replay_regexes: Vec<OnceLock<Option<crate::replay_regex::ReplayRegex>>>,
     #[cfg(feature = "__scanner-internals")]
+    right_context_regexes: Vec<OnceLock<Option<regex_automata::meta::Regex>>>,
+    #[cfg(feature = "__scanner-internals")]
     confirmation_maximum_lengths: Vec<OnceLock<ConfirmationLengths>>,
     pub(crate) self_identifying_flags: Vec<bool>,
     pub(crate) vsdb: BlockDatabase,
     vectorscan_prefilter_flags: Vec<bool>,
+    vectorscan_exact_superset_flags: Vec<bool>,
+    #[cfg(test)]
+    vectorscan_approximate_prefilter_flags: Vec<bool>,
     chunked_prefilter_scanners: OnceLock<Option<Arc<ScannerPool>>>,
     path_only_rule_indices: Vec<usize>,
     deferred_hidden_helpers: Vec<bool>,
@@ -238,9 +245,11 @@ impl RuleCacheConfig {
 }
 
 const CACHE_MAGIC: &[u8] = b"KFRULEDB";
-// Version 10 first widens nested repetitions into necessary native gates.
-// Older entries must not bypass the updated native compiler policy.
-const CACHE_FORMAT_VERSION: u32 = 10;
+// Version 12 prefers endpoint-preserving `ExactSuperset` single-line simplification
+// (keeping `Flag::default()` and bounded confirmation) and falls back to `ReplayGate`
+// compaction/widening only for rules still over budget. Older entries must not bypass
+// the updated native compiler policy.
+const CACHE_FORMAT_VERSION: u32 = 12;
 const MAX_CACHE_HEADER_BYTES: usize = 1024 * 1024;
 const MAX_CACHE_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_RULE_CACHE_MAX_ENTRIES: usize = 10;
@@ -260,6 +269,8 @@ struct CacheHeader {
     database_sha256: String,
     #[serde(default)]
     prefilter_rule_indices: Vec<usize>,
+    #[serde(default)]
+    exact_superset_rule_indices: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -318,26 +329,68 @@ const MAX_NATIVE_PATTERN_VARIANTS: usize = 32;
 #[derive(Clone)]
 enum NativeRulePatterns {
     Exact,
+    /// Endpoint-preserving superset (`L(original) ⊆ L(pattern)` with identical end offsets).
+    /// Compiled with `Flag::default()` and `uses_vectorscan_prefilter = false` so bounded
+    /// confirmation runs at exact endpoints without whole-buffer replay or chunked prefilters.
+    ExactSuperset(String),
     /// Selective necessary gates; their first hit requests the original whole-buffer replay.
     ReplayGate(Vec<String>),
     ApproximateGate,
 }
 
-/// Compile every rule exactly when possible. For an oversized expression, first widen costly
-/// nested repetitions into a selective necessary gate. If needed, distribute non-repeated
-/// alternatives into a bounded union with the same rule ID. Both transformations retain one
-/// original whole-buffer Rust replay, including its captures, rejection filters, and match order.
-/// Unsupported or still-oversized expressions retain the approximate PREFILTER fallback.
-/// Confidence is reporting metadata and never selects a matching engine.
-fn compile_vectorscan_database(rules: &[Arc<Rule>]) -> Result<(BlockDatabase, Vec<bool>)> {
-    compile_vectorscan_database_with(rules, BlockDatabase::new)
+struct CompiledVectorscanDatabase {
+    database: BlockDatabase,
+    prefilter_flags: Vec<bool>,
+    exact_superset_flags: Vec<bool>,
+    #[cfg(test)]
+    approximate_flags: Vec<bool>,
 }
 
+/// Compile every rule cleanly in a single pass when possible. Before invoking Vectorscan,
+/// proactively simplify expensive single-line interior repetitions into endpoint-preserving
+/// supersets (`ExactSuperset`) or, when multi-line bounded repetitions still exceed the
+/// proactive budget, into selective necessary `ReplayGate` patterns. If an expression still
+/// overflows Vectorscan's pattern size limit, widen nested repetitions or distribute
+/// non-repeated alternatives into a bounded union with the same rule ID. Selective gates
+/// retain one original whole-buffer Rust replay, including its captures, rejection filters,
+/// and match order. Unsupported or still-oversized expressions retain the approximate
+/// PREFILTER fallback. Confidence is reporting metadata and never selects a matching engine.
+fn compile_vectorscan_database(rules: &[Arc<Rule>]) -> Result<CompiledVectorscanDatabase> {
+    compile_vectorscan_database_detailed(rules, BlockDatabase::new)
+}
+
+#[cfg(test)]
 fn compile_vectorscan_database_with(
     rules: &[Arc<Rule>],
-    mut compile: impl FnMut(Vec<Pattern>) -> std::result::Result<BlockDatabase, VectorscanError>,
+    compile: impl FnMut(Vec<Pattern>) -> std::result::Result<BlockDatabase, VectorscanError>,
 ) -> Result<(BlockDatabase, Vec<bool>)> {
-    let mut modes = vec![NativeRulePatterns::Exact; rules.len()];
+    let compiled = compile_vectorscan_database_detailed(rules, compile)?;
+    Ok((compiled.database, compiled.prefilter_flags))
+}
+
+fn compile_vectorscan_database_detailed(
+    rules: &[Arc<Rule>],
+    mut compile: impl FnMut(Vec<Pattern>) -> std::result::Result<BlockDatabase, VectorscanError>,
+) -> Result<CompiledVectorscanDatabase> {
+    let mut modes = Vec::with_capacity(rules.len());
+    let mut proactive = vec![false; rules.len()];
+    for (id, rule) in rules.iter().enumerate() {
+        if !rule.syntax().betterleaks_path_only
+            && let Some(pattern) = proactive_native_pattern(&rule.syntax().pattern)
+        {
+            modes.push(match pattern {
+                ProactiveNativePattern::ExactSuperset(simplified) => {
+                    NativeRulePatterns::ExactSuperset(simplified)
+                }
+                ProactiveNativePattern::ReplayGate(gate) => {
+                    NativeRulePatterns::ReplayGate(vec![gate])
+                }
+            });
+            proactive[id] = true;
+        } else {
+            modes.push(NativeRulePatterns::Exact);
+        }
+    }
 
     loop {
         let mut patterns = Vec::new();
@@ -354,8 +407,11 @@ fn compile_vectorscan_database_with(
                 Flag::default()
             };
             let variants = match mode {
+                NativeRulePatterns::ExactSuperset(simplified) => std::slice::from_ref(simplified),
                 NativeRulePatterns::ReplayGate(variants) => variants.as_slice(),
-                _ => std::slice::from_ref(&rule.syntax().pattern),
+                NativeRulePatterns::Exact | NativeRulePatterns::ApproximateGate => {
+                    std::slice::from_ref(&rule.syntax().pattern)
+                }
             };
             for (variant, pattern) in variants.iter().enumerate() {
                 patterns.push(Pattern::new(
@@ -370,9 +426,31 @@ fn compile_vectorscan_database_with(
 
         match compile(patterns) {
             Ok(database) => {
-                let replay_flags =
-                    modes.iter().map(|mode| !matches!(mode, NativeRulePatterns::Exact)).collect();
-                return Ok((database, replay_flags));
+                let prefilter_flags = modes
+                    .iter()
+                    .map(|mode| {
+                        !matches!(
+                            mode,
+                            NativeRulePatterns::Exact | NativeRulePatterns::ExactSuperset(_)
+                        )
+                    })
+                    .collect();
+                let exact_superset_flags = modes
+                    .iter()
+                    .map(|mode| matches!(mode, NativeRulePatterns::ExactSuperset(_)))
+                    .collect();
+                #[cfg(test)]
+                let approximate_flags = modes
+                    .iter()
+                    .map(|mode| matches!(mode, NativeRulePatterns::ApproximateGate))
+                    .collect();
+                return Ok(CompiledVectorscanDatabase {
+                    database,
+                    prefilter_flags,
+                    exact_superset_flags,
+                    #[cfg(test)]
+                    approximate_flags,
+                });
             }
             Err(VectorscanError::HyperscanCompile(message, expression)) if expression >= 0 => {
                 let Some(&(index, variant)) = expression_rules.get(expression as usize) else {
@@ -382,8 +460,20 @@ fn compile_vectorscan_database_with(
                     );
                 };
                 let rule = &rules[index];
+                if proactive[index] && !message.contains("Pattern is too large") {
+                    debug!(
+                        rule_id = rule.id(),
+                        %message,
+                        "Proactive native pattern failed Vectorscan compilation; retrying exact pattern"
+                    );
+                    proactive[index] = false;
+                    modes[index] = NativeRulePatterns::Exact;
+                    continue;
+                }
+                proactive[index] = false;
                 let mut variants = match &modes[index] {
                     NativeRulePatterns::Exact => vec![rule.syntax().pattern.clone()],
+                    NativeRulePatterns::ExactSuperset(simplified) => vec![simplified.clone()],
                     NativeRulePatterns::ReplayGate(variants) => variants.clone(),
                     NativeRulePatterns::ApproximateGate => {
                         bail!(
@@ -570,7 +660,12 @@ impl RulesDatabase {
             bail!("No rules to compile");
         }
         let t1 = Instant::now();
-        let (vsdb, vectorscan_prefilter_flags) = compile_vectorscan_database(&rules)?;
+        let compiled = compile_vectorscan_database(&rules)?;
+        let vsdb = compiled.database;
+        let vectorscan_prefilter_flags = compiled.prefilter_flags;
+        let vectorscan_exact_superset_flags = compiled.exact_superset_flags;
+        #[cfg(test)]
+        let vectorscan_approximate_prefilter_flags = compiled.approximate_flags;
         let d1 = t1.elapsed().as_secs_f64();
         let (anchored_regexes, d2) = Self::compile_regexes(&rules)?;
         let self_identifying_flags = Self::build_self_identifying_flags(&rules);
@@ -590,12 +685,17 @@ impl RulesDatabase {
             #[cfg(feature = "__scanner-internals")]
             replay_regexes: (0..rules.len()).map(|_| OnceLock::new()).collect(),
             #[cfg(feature = "__scanner-internals")]
+            right_context_regexes: (0..rules.len()).map(|_| OnceLock::new()).collect(),
+            #[cfg(feature = "__scanner-internals")]
             confirmation_maximum_lengths: (0..rules.len()).map(|_| OnceLock::new()).collect(),
             rules,
             vsdb,
             anchored_regexes,
             self_identifying_flags,
             vectorscan_prefilter_flags,
+            vectorscan_exact_superset_flags,
+            #[cfg(test)]
+            vectorscan_approximate_prefilter_flags,
             chunked_prefilter_scanners: OnceLock::new(),
             path_only_rule_indices,
             deferred_hidden_helpers,
@@ -641,6 +741,7 @@ impl RulesDatabase {
             database_kind: "block".to_string(),
             database_sha256: String::new(),
             prefilter_rule_indices: Vec::new(),
+            exact_superset_rule_indices: None,
         };
 
         debug!(
@@ -665,30 +766,44 @@ impl RulesDatabase {
             } = Self::build_dependency_metadata(&rules);
             let betterleaks_filter_uses_fragment_raw =
                 Self::build_betterleaks_filter_uses_fragment_raw(&rules);
-            let mut vectorscan_prefilter_flags = vec![false; rules.len()];
+            let rule_count = rules.len();
+            let mut vectorscan_prefilter_flags = vec![false; rule_count];
             for index in cached_header.prefilter_rule_indices {
                 let flag = vectorscan_prefilter_flags
                     .get_mut(index)
                     .expect("cache loader checked the prefilter rule index");
                 *flag = true;
             }
+            let mut vectorscan_exact_superset_flags = vec![false; rule_count];
+            for index in cached_header
+                .exact_superset_rule_indices
+                .expect("cache loader checked exact-superset metadata")
+            {
+                let flag = vectorscan_exact_superset_flags
+                    .get_mut(index)
+                    .expect("cache loader checked the exact-superset rule index");
+                *flag = true;
+            }
             debug!(
                 "Loaded {} rules from Vectorscan cache: cache {}s; regex {}s",
-                rules.len(),
-                d1,
-                d2
+                rule_count, d1, d2
             );
             return Ok(RulesDatabase {
-                endpoint_regexes: (0..rules.len()).map(|_| OnceLock::new()).collect(),
+                endpoint_regexes: (0..rule_count).map(|_| OnceLock::new()).collect(),
                 #[cfg(feature = "__scanner-internals")]
-                replay_regexes: (0..rules.len()).map(|_| OnceLock::new()).collect(),
+                replay_regexes: (0..rule_count).map(|_| OnceLock::new()).collect(),
                 #[cfg(feature = "__scanner-internals")]
-                confirmation_maximum_lengths: (0..rules.len()).map(|_| OnceLock::new()).collect(),
+                right_context_regexes: (0..rule_count).map(|_| OnceLock::new()).collect(),
+                #[cfg(feature = "__scanner-internals")]
+                confirmation_maximum_lengths: (0..rule_count).map(|_| OnceLock::new()).collect(),
                 rules,
                 vsdb,
                 anchored_regexes,
                 self_identifying_flags,
                 vectorscan_prefilter_flags,
+                vectorscan_exact_superset_flags,
+                #[cfg(test)]
+                vectorscan_approximate_prefilter_flags: vec![false; rule_count],
                 chunked_prefilter_scanners: OnceLock::new(),
                 path_only_rule_indices,
                 deferred_hidden_helpers,
@@ -710,6 +825,13 @@ impl RulesDatabase {
             .enumerate()
             .filter_map(|(index, enabled)| enabled.then_some(index))
             .collect();
+        header.exact_superset_rule_indices = Some(
+            db.vectorscan_exact_superset_flags
+                .iter()
+                .enumerate()
+                .filter_map(|(index, enabled)| enabled.then_some(index))
+                .collect(),
+        );
         if store_cached_vectorscan_db(&cache_path, &header, db.vectorscan_db()) {
             db.cache_status = RuleCacheStatus::Stored;
         }
@@ -965,11 +1087,17 @@ impl RulesDatabase {
             .as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn uses_approximate_vectorscan_prefilter(&self, index: usize) -> bool {
+        self.vectorscan_approximate_prefilter_flags.get(index).copied().unwrap_or(false)
+    }
+
     /// Original approximate gates for replay rules when scanning overlapping chunks.
     ///
     /// An exact native gate can miss a whole-buffer match longer than the overlap when
-    /// no chunk contains its full span. Scanning these original PREFILTER expressions
-    /// on the same chunks retains the previous necessary-condition gate and rule IDs.
+    /// no chunk contains its full span. Branch-compacted rules use a fast required keyword
+    /// gate (`Flag::SINGLEMATCH`) while oversized widened rules retain their original
+    /// `PREFILTER` expression on the same chunks and rule IDs.
     /// `None` means no replay rules or native compilation failed; callers must retain
     /// candidates conservatively when replay rules exist but this pool is unavailable.
     #[doc(hidden)]
@@ -982,9 +1110,17 @@ impl RulesDatabase {
                     .enumerate()
                     .filter(|(id, _)| self.uses_vectorscan_prefilter(*id))
                     .map(|(id, rule)| {
+                        let (pattern, flags) =
+                            match chunked_prefilter_pattern(&rule.syntax().pattern) {
+                                Some(compact) => (compact.into_bytes(), Flag::SINGLEMATCH),
+                                None => (
+                                    rule.syntax().pattern.as_bytes().to_vec(),
+                                    Flag::PREFILTER | Flag::SINGLEMATCH,
+                                ),
+                            };
                         Pattern::new(
-                            rule.syntax().pattern.as_bytes().to_vec(),
-                            Flag::PREFILTER | Flag::SINGLEMATCH,
+                            pattern,
+                            flags,
                             Some(id.try_into().expect("rule count fits in u32")),
                         )
                     })
@@ -1068,6 +1204,122 @@ impl RulesDatabase {
             .get(index)?
             .get_or_init(|| confirmation_maximum_lengths(regex))
             .full_match
+    }
+
+    /// Return whether rule `index` was compiled into Vectorscan as an endpoint-preserving
+    /// [`NativeRulePatterns::ExactSuperset`] whose simplified native pattern can emit extra
+    /// endpoints that require full-buffer right-context verification during bounded confirmation.
+    #[cfg(feature = "__scanner-internals")]
+    #[doc(hidden)]
+    #[inline]
+    pub fn uses_exact_superset(&self, index: usize) -> bool {
+        self.vectorscan_exact_superset_flags.get(index).copied().unwrap_or(false)
+    }
+
+    /// Return whether the rule's regex contains a lookaround assertion that inspects bytes at
+    /// or after the assertion offset (`$`, `\z`, `(?m:$)`, `(?Rm:$)`, `\b`, `\B`, `(?Rm:^)`).
+    #[cfg(feature = "__scanner-internals")]
+    #[doc(hidden)]
+    #[inline]
+    pub fn confirmation_has_right_boundary_assertion(&self, index: usize) -> bool {
+        let Some(regex) = self.anchored_regexes.get(index) else {
+            return true;
+        };
+        let Some(metadata) = self.confirmation_maximum_lengths.get(index) else {
+            return true;
+        };
+        metadata.get_or_init(|| confirmation_maximum_lengths(regex)).has_right_boundary_assertion
+    }
+
+    #[cfg(feature = "__scanner-internals")]
+    fn right_context_regex(&self, index: usize) -> Option<&regex_automata::meta::Regex> {
+        let original = self.anchored_regexes.get(index)?;
+        self.right_context_regexes
+            .get(index)?
+            .get_or_init(|| {
+                match crate::replay_regex::build_meta_regex(original.as_str(), 256 * 1024) {
+                    Ok(regex) => Some(regex),
+                    Err(error) => {
+                        debug!(
+                            rule_id = self.rules[index].id(),
+                            %error,
+                            "Right-context meta regex unavailable; falling back to sliced context"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// Returns true when bounded confirmation at `scan_end` inside a longer `source_len`
+    /// buffer must evaluate right-hand boundary assertions (`\b`, `\B`, `$`, `\z`, `(?m:$)`,
+    /// `(?Rm:$)`) against the full untruncated source buffer before yielding captures.
+    #[cfg(feature = "__scanner-internals")]
+    #[doc(hidden)]
+    #[inline]
+    pub fn needs_bounded_right_context(
+        &self,
+        index: usize,
+        scan_end: usize,
+        source_len: usize,
+    ) -> bool {
+        scan_end < source_len
+            && self.uses_exact_superset(index)
+            && self.confirmation_has_right_boundary_assertion(index)
+    }
+
+    /// Find the next match inside `search_start..scan_end` while evaluating lookaround
+    /// assertions against the full untruncated `source_bytes`.
+    ///
+    /// Returns `None` if the meta regex is unavailable, `Some(None)` when no match exists
+    /// in `search_start..scan_end`, and `Some(Some((start, end)))` for the leftmost match.
+    #[cfg(feature = "__scanner-internals")]
+    #[doc(hidden)]
+    pub fn next_bounded_right_context_match(
+        &self,
+        index: usize,
+        source_bytes: &[u8],
+        search_start: usize,
+        scan_end: usize,
+    ) -> Option<Option<(usize, usize)>> {
+        let meta = self.right_context_regex(index)?;
+        Some(
+            meta.find(regex_automata::Input::new(source_bytes).span(search_start..scan_end))
+                .map(|m| (m.start(), m.end())),
+        )
+    }
+
+    /// Check whether any match starting at or after `search_start` can end at `scan_end`
+    /// while evaluating lookaround assertions against the full `source_bytes`.
+    #[cfg(feature = "__scanner-internals")]
+    #[doc(hidden)]
+    pub fn confirmation_endpoint_can_match_in_context(
+        &self,
+        index: usize,
+        source_bytes: &[u8],
+        search_start: usize,
+        scan_end: usize,
+    ) -> Option<bool> {
+        let meta = self.right_context_regex(index)?;
+        let regex = self.anchored_regexes.get(index)?;
+        let mut position = search_start;
+        while position < scan_end {
+            let Some(found) =
+                meta.find(regex_automata::Input::new(source_bytes).span(position..scan_end))
+            else {
+                return Some(false);
+            };
+            if found.end() == scan_end
+                && regex
+                    .find_at(source_bytes, found.start())
+                    .is_some_and(|m| m.start() == found.start() && m.end() == scan_end)
+            {
+                return Some(true);
+            }
+            position = found.start().saturating_add(1);
+        }
+        Some(false)
     }
 
     /// Cheap AST-derived structural pre-check for confirmation windows and whole-buffer replays.
@@ -1808,6 +2060,12 @@ fn load_cached_vectorscan_db_inner(
     if header.prefilter_rule_indices.iter().any(|&index| index >= header.rule_count) {
         bail!("cache contains out-of-range prefilter rule index");
     }
+    let Some(exact_superset_rule_indices) = &header.exact_superset_rule_indices else {
+        bail!("cache header missing exact-superset metadata");
+    };
+    if exact_superset_rule_indices.iter().any(|&index| index >= header.rule_count) {
+        bail!("cache contains out-of-range exact-superset rule index");
+    }
 
     let database_bytes = &rest[header_end..];
     if hex::encode(Sha256::digest(database_bytes)) != header.database_sha256 {
@@ -2423,14 +2681,30 @@ fn extract_confirmation_guard(hir: &regex_syntax::hir::Hir) -> ConfirmationGuard
 }
 
 #[cfg(any(feature = "__scanner-internals", test))]
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct ConfirmationLengths {
     prefix_stable: bool,
     /// When true, no match consumes a newline and then any further byte.
     line_restart_safe: bool,
+    /// When true, the regex contains an assertion that inspects bytes at or after its offset.
+    has_right_boundary_assertion: bool,
     safe_tail: Option<usize>,
     full_match: Option<usize>,
     guard: ConfirmationGuard,
+}
+
+#[cfg(any(feature = "__scanner-internals", test))]
+impl Default for ConfirmationLengths {
+    fn default() -> Self {
+        Self {
+            prefix_stable: false,
+            line_restart_safe: false,
+            has_right_boundary_assertion: true,
+            safe_tail: None,
+            full_match: None,
+            guard: ConfirmationGuard::default(),
+        }
+    }
 }
 
 #[cfg(any(feature = "__scanner-internals", test))]
@@ -2508,22 +2782,30 @@ fn confirmation_maximum_lengths(regex: &Regex) -> ConfirmationLengths {
                 }
             }
         }
+        use regex_syntax::hir::{Class, HirKind, Look};
+        let looks = hir.properties().look_set();
+        let has_right_boundary_assertion = !looks.is_empty()
+            && looks.iter().any(|look| !matches!(look, Look::Start | Look::StartLF));
         // SearchFrom only handles consuming matches; empty-match iteration keeps the
         // regex crate's own handling of UTF-8 boundaries and repeated empty matches.
         if !hir.properties().minimum_len().is_some_and(|length| length > 0) {
-            return None;
+            return Some(ConfirmationLengths {
+                has_right_boundary_assertion,
+                ..Default::default()
+            });
         }
         // With no assertions, removing bytes after an indexed consuming match
         // cannot introduce a new accepting path or invalidate that match. Parse
         // with the same Unicode default as RuleSyntax::build_regex; inline flags
         // remain in regex.as_str() and are interpreted by this parser.
-        let prefix_stable = hir.properties().look_set().is_empty();
+        let prefix_stable = looks.is_empty();
         let line_restart_safe = !newline_shape(&hir).newline_has_suffix;
         let guard = extract_confirmation_guard(&hir);
         if let Some(maximum_len) = hir.properties().maximum_len() {
             return Some(ConfirmationLengths {
                 prefix_stable,
                 line_restart_safe,
+                has_right_boundary_assertion,
                 safe_tail: Some(maximum_len),
                 full_match: Some(maximum_len),
                 guard,
@@ -2543,7 +2825,6 @@ fn confirmation_maximum_lengths(regex: &Regex) -> ConfirmationLengths {
                 _ => nodes.push(hir),
             }
         }
-        use regex_syntax::hir::{Class, HirKind, Look};
         let mut nodes = Vec::new();
         flatten(&hir, &mut nodes);
         let consuming: Vec<_> =
@@ -2576,13 +2857,20 @@ fn confirmation_maximum_lengths(regex: &Regex) -> ConfirmationLengths {
                 return Some(ConfirmationLengths {
                     prefix_stable,
                     line_restart_safe,
+                    has_right_boundary_assertion,
                     safe_tail: Some(maximum_len),
                     full_match: None,
                     guard,
                 });
             }
         }
-        Some(ConfirmationLengths { prefix_stable, line_restart_safe, guard, ..Default::default() })
+        Some(ConfirmationLengths {
+            prefix_stable,
+            line_restart_safe,
+            has_right_boundary_assertion,
+            guard,
+            ..Default::default()
+        })
     }
     compute(regex).unwrap_or_default()
 }
@@ -3150,6 +3438,7 @@ rules:
             database_kind: "block".to_owned(),
             database_sha256: String::new(),
             prefilter_rule_indices: Vec::new(),
+            exact_superset_rule_indices: Some(Vec::new()),
         };
         // Exercise the real serializer and atomic publication path with a small
         // injected cap, avoiding a half-gigabyte test fixture on every platform.
@@ -3418,6 +3707,161 @@ rules:
     }
 
     #[test]
+    fn proactive_gates_compile_all_builtin_rules_in_single_pass_without_multiline_replays()
+    -> Result<()> {
+        let default_builtins = crate::defaults::get_builtin_rules(None)?;
+        let default_arc: Vec<Arc<Rule>> = default_builtins
+            .rules
+            .values()
+            .cloned()
+            .map(|syntax| Arc::new(Rule::new(syntax)))
+            .collect();
+        let mut default_attempts = 0usize;
+        let default_compiled = compile_vectorscan_database_detailed(&default_arc, |patterns| {
+            default_attempts += 1;
+            BlockDatabase::new(patterns)
+        })?;
+        assert_eq!(default_attempts, 1, "default built-in rules must compile in one pass");
+        assert!(
+            default_compiled.prefilter_flags.iter().all(|&replay| !replay),
+            "default built-in rules must not trigger whole-buffer ReplayGate mode"
+        );
+        assert!(
+            default_compiled.approximate_flags.iter().all(|&approx| !approx),
+            "default built-in rules must not fall back to approximate PREFILTER mode"
+        );
+
+        let builtins = crate::defaults::get_builtin_rules(Some(Confidence::Low))?;
+        let arc_rules: Vec<Arc<Rule>> =
+            builtins.rules.values().cloned().map(|syntax| Arc::new(Rule::new(syntax))).collect();
+        let mut attempts = 0usize;
+        let compiled = compile_vectorscan_database_detailed(&arc_rules, |patterns| {
+            attempts += 1;
+            BlockDatabase::new(patterns)
+        })?;
+        assert_eq!(
+            attempts, 1,
+            "all built-in rules (including low confidence) must compile in one pass"
+        );
+        assert!(
+            compiled.approximate_flags.iter().all(|&approx| !approx),
+            "no built-in rule should fall back to approximate PREFILTER mode"
+        );
+        let replay_ids: Vec<&str> = arc_rules
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| compiled.prefilter_flags[*idx])
+            .map(|(_, rule)| rule.id())
+            .collect();
+        assert_eq!(
+            replay_ids,
+            vec!["betterleaks.generic-api-key"],
+            "only oversized multi-line repetition rules like generic-api-key should need ReplayGate"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn proactive_gate_falls_back_to_exact_on_non_size_compile_error() -> Result<()> {
+        let noise =
+            "(?:[a-z0-9_]{0,10}[:=](?:'[^']{0,20}'|\"[^\"]{0,20}\"|[a-z0-9]{0,20})\\s*){0,8}?";
+        let bloat = noise.repeat(8);
+        let source =
+            format!("(?i)(?:myprov_key=|myprov:\\s*{bloat}(?:key|token):)([a-z0-9]{{16}})");
+        let expected_gate = match proactive_native_pattern(&source)
+            .expect("fixture must trigger proactive gate")
+        {
+            ProactiveNativePattern::ReplayGate(gate) => gate,
+            ProactiveNativePattern::ExactSuperset(other) => {
+                panic!(
+                    "expected ReplayGate for multi-line bloat fixture, got ExactSuperset: {other}"
+                )
+            }
+        };
+        let rules = [Arc::new(Rule::new(crate::rule::RuleSyntax::new(
+            "test.proactive",
+            "Proactive fallback",
+            &source,
+        )))];
+        let mut attempts = 0usize;
+        let compiled = compile_vectorscan_database_detailed(&rules, |patterns| {
+            attempts += 1;
+            match attempts {
+                1 => {
+                    assert_eq!(
+                        patterns,
+                        vec![Pattern::new(
+                            expected_gate.as_bytes().to_vec(),
+                            Flag::SINGLEMATCH,
+                            Some(0),
+                        )]
+                    );
+                    Err(VectorscanError::HyperscanCompile("Unsupported expression".into(), 0))
+                }
+                2 => {
+                    assert_eq!(
+                        patterns,
+                        vec![Pattern::new(source.as_bytes().to_vec(), Flag::default(), Some(0))]
+                    );
+                    BlockDatabase::new(vec![Pattern::new(
+                        b"myprov".to_vec(),
+                        Flag::default(),
+                        Some(0),
+                    )])
+                }
+                _ => panic!("unexpected retry attempt {attempts}"),
+            }
+        })?;
+        assert_eq!(attempts, 2);
+        assert_eq!(compiled.prefilter_flags, vec![false]);
+        assert_eq!(compiled.exact_superset_flags, vec![false]);
+        assert_eq!(compiled.approximate_flags, vec![false]);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_database_preserves_exact_superset_flags_and_rejects_missing_metadata() -> Result<()> {
+        let cache_dir =
+            env::temp_dir().join(format!("kingfisher-superset-cache-{}", uuid::Uuid::new_v4()));
+        let cache = RuleCacheConfig::new(cache_dir.clone());
+        let superset_rule = Rule::new(crate::rule::RuleSyntax::new(
+            "acme.superset",
+            "ExactSuperset rule",
+            r"provider=(?:([a-z0-9]{16})\b|(?:a?a?a?a?a?a?a?a?a?a?){0,400}o)",
+        ));
+        let exact_rule = Rule::new(crate::rule::RuleSyntax::new(
+            "acme.exact",
+            "Exact rule",
+            r"exact=([a-z0-9]{16})\b",
+        ));
+        let rules = vec![superset_rule, exact_rule];
+
+        let stored = RulesDatabase::from_rules_with_cache(rules.clone(), &cache)?;
+        assert_eq!(stored.cache_status(), RuleCacheStatus::Stored);
+        assert_eq!(stored.vectorscan_exact_superset_flags, vec![true, false]);
+
+        let loaded = RulesDatabase::from_rules_with_cache(rules.clone(), &cache)?;
+        assert_eq!(loaded.cache_status(), RuleCacheStatus::Loaded);
+        assert_eq!(loaded.vectorscan_exact_superset_flags, vec![true, false]);
+
+        // Simulate a stale header that omits `exact_superset_rule_indices`: pruning can still
+        // read it, while loading must reject it and rebuild cleanly.
+        let cache_key = compute_rule_cache_key(&rules);
+        let cache_path = cache_dir.join(format!("{cache_key}.vscdb"));
+        let mut header = read_cached_vectorscan_header(&cache_path)?;
+        header.exact_superset_rule_indices = None;
+        assert!(store_cached_vectorscan_db(&cache_path, &header, stored.vectorscan_db()));
+        assert!(read_cached_vectorscan_header(&cache_path)?.exact_superset_rule_indices.is_none());
+
+        let rebuilt = RulesDatabase::from_rules_with_cache(rules, &cache)?;
+        assert_eq!(rebuilt.cache_status(), RuleCacheStatus::Stored);
+        assert_eq!(rebuilt.vectorscan_exact_superset_flags, vec![true, false]);
+
+        fs::remove_dir_all(cache_dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn cached_database_preserves_betterleaks_path_prefilter() -> Result<()> {
         let expression = BetterleaksExpr::Call {
             callee: Box::new(BetterleaksExpr::Identifier { value: "matchesAny".to_string() }),
@@ -3678,6 +4122,7 @@ rules:
             database_kind: "block".to_string(),
             database_sha256: hex::encode(Sha256::digest(b"not-a-real-vectorscan-db")),
             prefilter_rule_indices: Vec::new(),
+            exact_superset_rule_indices: Some(Vec::new()),
         };
         let header_bytes = serde_json::to_vec(&header)?;
         let mut bytes = Vec::new();
@@ -3889,6 +4334,32 @@ mod confirmation_bounds {
             assert_eq!(bounds.safe_tail, expected, "{pattern}");
             let full = if pattern == r"([a-z]+\.example\.com)" { None } else { expected };
             assert_eq!(bounds.full_match, full, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn right_boundary_assertion_certificate_classifies_lookarounds() {
+        for (pattern, expected) in [
+            (r"(token_[a-z]{2})", false),
+            (r"^token_[a-z]{2}", false),
+            (r"(?m)^token_[a-z]{2}", false),
+            (r"(?Rm)^token_[a-z]{2}", true),
+            (r"(token_[a-z]{2})\b", true),
+            (r"(token_[a-z]{2})\B", true),
+            (r"(token_[a-z]{2})$", true),
+            (r"(?m)(token_[a-z]{2})$", true),
+            (r"(?Rm)(token_[a-z]{2})$", true),
+            (r"(token_[a-z]{2})\z", true),
+            (r"()|a", false),
+            (r"(?:a*)\b", true),
+        ] {
+            let rule = RuleSyntax::new("acme.right-boundary", "Right boundary", pattern);
+            let regex = rule.as_regex().unwrap();
+            assert_eq!(
+                confirmation_maximum_lengths(&regex).has_right_boundary_assertion,
+                expected,
+                "{pattern}"
+            );
         }
     }
 

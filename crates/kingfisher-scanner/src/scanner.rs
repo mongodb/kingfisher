@@ -612,8 +612,9 @@ impl Scanner {
                         &self.rules_db,
                         rule_id,
                         false,
+                        bytes,
                         scan_start,
-                        haystack,
+                        scan_end,
                         &mut endpoint_match,
                     ) {
                         break;
@@ -630,39 +631,57 @@ impl Scanner {
                     continue;
                 }
 
-                let mut captures = if let Some(index) = candidate_index {
-                    index.captures_with_control(
-                        confirmation_regex,
-                        if self.rules_db.confirmation_prefix_stable(rule_id) {
-                            None
-                        } else {
-                            self.rules_db.endpoint_regex(rule_id)
-                        },
-                        haystack,
+                let (mut captures, capture_offset) = if bounded_confirmation {
+                    let (captures, _, offset) =
+                        primitives::bounded_confirmation_captures_with_control(
+                            &self.rules_db,
+                            rule_id,
+                            confirmation_regex,
+                            candidate_index,
+                            bytes,
+                            scan_start,
+                            scan_end,
+                            control,
+                        )?;
+                    (captures, offset)
+                } else if let Some(index) = candidate_index {
+                    (
+                        index.captures_with_control(
+                            confirmation_regex,
+                            if self.rules_db.confirmation_prefix_stable(rule_id) {
+                                None
+                            } else {
+                                self.rules_db.endpoint_regex(rule_id)
+                            },
+                            haystack,
+                            scan_start,
+                            control,
+                        )?,
                         scan_start,
-                        control,
-                    )?
+                    )
                 } else {
-                    crate::confirmation::IndexedCaptures::replay(
-                        confirmation_regex,
-                        haystack,
-                        self.rules_db.replay_regex(rule_id),
+                    (
+                        crate::confirmation::IndexedCaptures::replay(
+                            confirmation_regex,
+                            haystack,
+                            self.rules_db.replay_regex(rule_id),
+                        ),
+                        scan_start,
                     )
                 };
                 while let Some(captures) = captures.next_with_control(control)? {
                     control.check()?;
                     let full_capture = captures.get(0).unwrap();
+                    let match_start = capture_offset + full_capture.start();
+                    let match_end = capture_offset + full_capture.end();
                     // confirmation_needs_wider_window relies on rejecting interior matches.
                     if bounded_confirmation
-                        && ((scan_start > 0 && full_capture.start() == 0)
-                            || full_capture.end() != haystack.len())
+                        && ((scan_start > 0 && match_start == scan_start) || match_end != scan_end)
                     {
                         continue;
                     }
                     confirmed = true;
-                    let full_capture_span = OffsetSpan::from_range(
-                        (scan_start + full_capture.start())..(scan_start + full_capture.end()),
-                    );
+                    let full_capture_span = OffsetSpan::from_range(match_start..match_end);
                     // Whole-blob PREFILTER confirmation runs once per rule, so rejected
                     // spans cannot be replayed and need no full-span history.
                     if bounded_confirmation
@@ -738,8 +757,8 @@ impl Scanner {
                             let full_match = String::from_utf8_lossy(full_capture.as_bytes());
                             let fragment_raw =
                                 fragment_raw.get_or_init(|| String::from_utf8_lossy(bytes));
-                            let match_start_idx = scan_start + full_capture.start();
-                            let match_end_idx = scan_start + full_capture.end();
+                            let match_start_idx = capture_offset + full_capture.start();
+                            let match_end_idx = capture_offset + full_capture.end();
                             let (match_line_start_idx, match_line_end_idx) = line_index
                                 .get_or_init(|| crate::line_index::LineIndex::new(bytes))
                                 .bounds(match_start_idx, match_end_idx);
@@ -787,8 +806,8 @@ impl Scanner {
                     }
 
                     // Compute match key for dedup
-                    let offset_start = scan_start + secret_capture.start();
-                    let offset_end = scan_start + secret_capture.end();
+                    let offset_start = capture_offset + secret_capture.start();
+                    let offset_end = capture_offset + secret_capture.end();
                     let match_key = primitives::compute_match_key(
                         secret_bytes,
                         rule.id().as_bytes(),
@@ -850,8 +869,9 @@ impl Scanner {
                     &self.rules_db,
                     rule_id,
                     confirmed,
+                    bytes,
                     scan_start,
-                    haystack,
+                    scan_end,
                     &mut endpoint_match,
                 ) {
                     break;
@@ -2620,5 +2640,114 @@ test=sk_test_2MaYVU9EhTxxRKdvOPGiykzM",
         // Rescanning the exact same first blob at the same path IS deduplicated.
         let f1_repeat = scanner.scan_blob_at_path(&blob1, "same/path.txt").unwrap();
         assert!(f1_repeat.is_empty());
+    }
+
+    #[test]
+    fn exact_superset_bounded_confirmation_preserves_right_boundary_assertions() {
+        let heavy_alt = "(?:a?a?a?a?a?a?a?a?a?a?){0,400}";
+        let build_scanner = |pattern: String| {
+            let mut syntax =
+                RuleSyntax::new("acme.superset-boundary", "Superset boundary", pattern);
+            syntax.min_entropy = 0.0;
+            let db = Arc::new(RulesDatabase::from_rules(vec![Rule::new(syntax)]).unwrap());
+            assert!(
+                db.uses_exact_superset(0) && !db.uses_vectorscan_prefilter(0),
+                "single-line over-budget rule should compile via ExactSuperset, not ReplayGate"
+            );
+            Scanner::with_config(
+                db,
+                ScannerConfig {
+                    enable_dedup: false,
+                    enable_base64_decoding: false,
+                    ..Default::default()
+                },
+            )
+        };
+
+        // 1. Word boundary `\b`: rejects interior continuation, accepts delimiter and true EOF.
+        let wb_scanner = build_scanner(format!(r"provider=(?:([a-z0-9]{{16}})\b|{heavy_alt}o)"));
+        assert!(wb_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qox").unwrap().is_empty());
+        let padded_false = format!("{}provider=z3d5f7h9j2l4n6qox", "x ".repeat(3000));
+        assert!(wb_scanner.scan_bytes(padded_false.as_bytes()).unwrap().is_empty());
+        for valid in [b"provider=z3d5f7h9j2l4n6qo ".as_slice(), b"provider=z3d5f7h9j2l4n6qo"] {
+            let findings = wb_scanner.scan_bytes(valid).unwrap();
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].secret, "z3d5f7h9j2l4n6qo");
+        }
+
+        // 2. End-of-text `$`: rejects non-EOF continuations, accepts true EOF.
+        let eof_scanner = build_scanner(format!(r"provider=(?:([a-z0-9]{{16}})$|{heavy_alt}o)"));
+        assert!(eof_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qox").unwrap().is_empty());
+        assert!(eof_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qo\n").unwrap().is_empty());
+        let eof_findings = eof_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qo").unwrap();
+        assert_eq!(eof_findings.len(), 1);
+        assert_eq!(eof_findings[0].secret, "z3d5f7h9j2l4n6qo");
+
+        // 3. Multiline `(?m:$)`: rejects mid-token continuation, accepts newline terminator.
+        let ml_scanner =
+            build_scanner(format!(r"provider=(?:([a-z0-9]{{16}})(?m:$)|{heavy_alt}o)"));
+        assert!(ml_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qox").unwrap().is_empty());
+        let ml_findings = ml_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qo\nnext").unwrap();
+        assert_eq!(ml_findings.len(), 1);
+        assert_eq!(ml_findings[0].secret, "z3d5f7h9j2l4n6qo");
+
+        // 4. Same-span alternate capture groups recapture against full context.
+        let alt_scanner = build_scanner(format!(
+            r"provider=(?:(?P<bounded>[a-z0-9]{{16}})\b|(?P<fallback>[a-z0-9]{{16}})|{heavy_alt}o)"
+        ));
+        let alt_findings = alt_scanner.scan_bytes(b"xxprovider=z3d5f7h9j2l4n6qox").unwrap();
+        assert_eq!(alt_findings.len(), 1);
+        assert_eq!(alt_findings[0].secret, "z3d5f7h9j2l4n6qo");
+        assert!(!alt_findings[0].captures.contains_key("bounded"));
+        assert_eq!(alt_findings[0].captures["fallback"], "z3d5f7h9j2l4n6qo");
+        assert_eq!(alt_findings[0].location.start_offset, "xxprovider=".len());
+        assert_eq!(alt_findings[0].location.end_offset, "xxprovider=z3d5f7h9j2l4n6qo".len());
+
+        // 5. Full-buffer context must not introduce a new artificial EOF slightly past scan_end.
+        let no_fake_eof_scanner = build_scanner(format!(
+            r"provider=(?:(?P<eof_tok>[a-z0-9]{{16}})x$|(?P<tok>[a-z0-9]{{16}})|{heavy_alt}o)"
+        ));
+        let findings = no_fake_eof_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qoxz").unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].secret, "z3d5f7h9j2l4n6qo");
+
+        // 6. An artificial-EOF branch must not shadow a valid later-start match at the same end.
+        let shadowed_scanner = build_scanner(format!(
+            r"(?:(?P<eof>[a-z0-9]{{16}})x$|(?P<later>[a-z0-9]{{15}})x|{heavy_alt}o)"
+        ));
+        let shadowed = shadowed_scanner.scan_bytes(b"z3d5f7h9j2l4n6qoxz").unwrap();
+        assert_eq!(shadowed.len(), 1);
+        assert_eq!(shadowed[0].secret, "3d5f7h9j2l4n6qo");
+        assert!(!shadowed[0].captures.contains_key("eof"));
+        assert_eq!(shadowed[0].captures["later"], "3d5f7h9j2l4n6qo");
+        assert_eq!(shadowed[0].location.start_offset, 1);
+        assert_eq!(shadowed[0].location.end_offset, 16);
+
+        // 7. Positive trailing `\B` must still be discovered when sliced confirmation at
+        // artificial EOF would fail `\B` before the trailing word character, including on
+        // dense inputs that build `CandidateMatchIndex`.
+        let non_wb_scanner =
+            build_scanner(format!(r"provider=(?:([a-z0-9]{{16}})\B|{heavy_alt}o)"));
+        let non_wb_valid = non_wb_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qox").unwrap();
+        assert_eq!(non_wb_valid.len(), 1);
+        assert_eq!(non_wb_valid[0].secret, "z3d5f7h9j2l4n6qo");
+        assert_eq!(non_wb_valid[0].location.start_offset, "provider=".len());
+        assert_eq!(non_wb_valid[0].location.end_offset, "provider=z3d5f7h9j2l4n6qo".len());
+        assert!(non_wb_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qo!").unwrap().is_empty());
+        assert!(non_wb_scanner.scan_bytes(b"provider=z3d5f7h9j2l4n6qo").unwrap().is_empty());
+
+        let dense_non_wb = "provider=z3d5f7h9j2l4n6qox\n".repeat(24);
+        let dense_findings = non_wb_scanner.scan_bytes(dense_non_wb.as_bytes()).unwrap();
+        assert_eq!(dense_findings.len(), 24);
+        assert!(dense_findings.iter().all(|finding| finding.secret == "z3d5f7h9j2l4n6qo"));
+
+        // Dense same-line input both below and above the 64 KiB lookback exercises aligned
+        // O(log N) lookup and mid-span resynchronization without quadratic rescanning.
+        for count in [2048usize, 3000usize] {
+            let dense_same_line = "provider=z3d5f7h9j2l4n6qox ".repeat(count);
+            let same_line_findings = non_wb_scanner.scan_bytes(dense_same_line.as_bytes()).unwrap();
+            assert_eq!(same_line_findings.len(), count);
+            assert!(same_line_findings.iter().all(|finding| finding.secret == "z3d5f7h9j2l4n6qo"));
+        }
     }
 }

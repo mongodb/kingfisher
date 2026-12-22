@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v2.25.0]
+
+### Changed
+
+- Speed up cold Vectorscan rule-cache compilation (~2.2–2.7× faster, e.g. `17.2s → 7.2–8.0s`
+  default and `20.9s → 7.8s` with `--confidence low`) and halve `.vscdb` cache file size
+  (`10.5 MB → 5.1 MB`) with no scan-time regression and exact detection parity:
+  - Proactively simplify expensive single-line balanced-delimiter and YAML subtrees in
+    multi-line rules into endpoint-preserving `ExactSuperset` patterns (`[^\n]*`,
+    `Flag::default()`, bounded confirmation) while keeping structural headers, line-count
+    bounds, keyword anchors, delimiters, and exact secret captures intact.
+  - Proactively widen oversized multi-line nested repetitions (such as
+    `betterleaks.generic-api-key` under `--confidence low`) before the first native compile
+    pass, compiling the entire built-in catalog in a single pass with zero `ApproximateGate`
+    fallbacks and zero `ReplayGate` rules at default confidence.
+  - Bump rule-cache format version from `10` to `12` so existing caches rebuild cleanly.
+- Bump `kingfisher-rules` to `5.0.1`, `kingfisher-scanner` to `6.0.1`, the Python SDK
+  (`kingfisher-secret-scanner`) to `1.7.5`, and the Node.js SDK
+  (`kingfisher-secret-scanner`) to `1.1.5` to ship the updated rule-compilation engine.
+
 ## [v2.24.0]
 
 ### Security

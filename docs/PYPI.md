@@ -18,7 +18,7 @@ requires CPython 3.10+ with the standard GIL build. Wheels target Linux x64/ARM6
 (glibc 2.28+), macOS x64/ARM64 (11+), and native Windows x64/ARM64. PyPy,
 free-threaded Python and musl wheels are not currently part of the release matrix.
 
-The prepared SDK release is **1.7.4**, versioned independently of the CLI and Rust crates.
+The prepared SDK release is **1.7.5**, versioned independently of the CLI and Rust crates.
 
 CLI and low-level Rust validation responses can include
 [allowlisted identity metadata](RULES.md#validation-response-identity-metadata)
@@ -1565,7 +1565,7 @@ in sync. The read-only preflight runs **before** wheel/source jobs:
 For a read-only local/orchestrator check (Python 3.11+), run:
 
 ```bash
-python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.4
+python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.5
 ```
 
 Omit `--expected-version` to infer the prepared manifest version. The command
@@ -1580,7 +1580,7 @@ that `HEAD` is the current upstream `main` commit, and use the exact version/SHA
 gh workflow run release.yml --repo mongodb/kingfisher --ref main \
   -f publish=true \
   -f expected_sha="$(git rev-parse HEAD)" \
-  -f expected_version=1.7.4
+  -f expected_version=1.7.5
 ```
 
 `publish` defaults to `false`. Publication requires both safety inputs: the full

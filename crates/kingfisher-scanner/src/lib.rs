@@ -100,15 +100,7 @@ pub mod __cli_internals {
         input: &[u8],
         range: std::ops::Range<usize>,
     ) -> crate::primitives::CandidateMatchIndex {
-        crate::primitives::CandidateMatchIndex::new_in_range_with_maximum_len(
-            &db.anchored_regexes()[rule],
-            input,
-            range,
-            db.confirmation_maximum_len(rule),
-            db.confirmation_match_maximum_len(rule),
-            db.confirmation_prefix_stable(rule),
-            db.confirmation_line_restart_safe(rule),
-        )
+        crate::primitives::CandidateMatchIndex::new_in_range_with_context(db, rule, input, range)
     }
 
     pub fn confirm<'r, 'h>(
@@ -133,20 +125,44 @@ pub mod __cli_internals {
         crate::primitives::confirmation_line_floor(db, rule, bytes, default_start, scan_end)
     }
 
+    pub fn confirm_bounded<'r, 'h>(
+        db: &'r crate::RulesDatabase,
+        rule: usize,
+        re: &'r regex::bytes::Regex,
+        candidate_index: Option<&crate::primitives::CandidateMatchIndex>,
+        source_bytes: &'h [u8],
+        scan_start: usize,
+        scan_end: usize,
+    ) -> (IndexedCaptures<'r, 'h>, &'h [u8], usize) {
+        crate::primitives::bounded_confirmation_captures_with_control(
+            db,
+            rule,
+            re,
+            candidate_index,
+            source_bytes,
+            scan_start,
+            scan_end,
+            &crate::ScanControl::default(),
+        )
+        .expect("unlimited scan cannot be cancelled")
+    }
+
     pub fn confirmation_needs_wider_window(
         db: &crate::RulesDatabase,
         rule: usize,
         confirmed: bool,
+        source_bytes: &[u8],
         window_start: usize,
-        haystack: &[u8],
+        window_end: usize,
         endpoint_match: &mut Option<bool>,
     ) -> bool {
         crate::primitives::confirmation_needs_wider_window(
             db,
             rule,
             confirmed,
+            source_bytes,
             window_start,
-            haystack,
+            window_end,
             endpoint_match,
         )
     }

@@ -6,9 +6,9 @@ For native JavaScript/TypeScript and VS Code embedding, see the [Node SDK](JAVAS
 [← Back to README](../README.md)
 
 The prepared library releases are **kingfisher-core 3.0.1**,
-**kingfisher-rules 5.0.0**, and **kingfisher-scanner 6.0.0**.
+**kingfisher-rules 5.0.1**, and **kingfisher-scanner 6.0.1**.
 They require Rust **1.99** or newer and are versioned independently of the
-`kingfisher-bin` CLI (**2.24.0** in this checkout). See [publishing](PUBLISHING.md) and the
+`kingfisher-bin` CLI (**2.25.0** in this checkout). See [publishing](PUBLISHING.md) and the
 [dependency modernization migration](#dependency-modernization-migration).
 
 ## Crate Overview
@@ -83,7 +83,7 @@ Add the scanner crate to your application's `Cargo.toml`:
 
 ```toml
 [dependencies]
-kingfisher-scanner = "6.0.0"
+kingfisher-scanner = "6.0.1"
 anyhow = "1"
 ```
 
@@ -146,7 +146,7 @@ kingfisher scan path/to/project --no-validate --redact --format json --no-update
 ```
 
 For the `kingfisher-bin` library example in your own application, use
-`kingfisher = { package = "kingfisher-bin", version = "2.24.0" }` and `anyhow = "1"`.
+`kingfisher = { package = "kingfisher-bin", version = "2.25.0" }` and `anyhow = "1"`.
 The focused library examples use the crate versions listed above;
 `kingfisher-rules` and `kingfisher-scanner` examples also use `anyhow = "1"`.
 
@@ -155,18 +155,18 @@ The focused library examples use the crate versions listed above;
 Start with a complete example above and copy it into `src/main.rs` in a small Rust
 application. These are public-API consumers; no CLI process or private Kingfisher
 module is required. Choose dependencies from this table in addition to
-`kingfisher-scanner = "6.0.0"` and `anyhow = "1"`:
+`kingfisher-scanner = "6.0.1"` and `anyhow = "1"`:
 
 | Recipe | Additional dependencies / features |
 | ------ | ---------------------------------- |
 | `scan_content` | None |
 | `detection_policy` | Scanner feature `context` and `base64 = "0.23"` |
 | `pdf` | Scanner feature `extraction` |
-| `inspect_rules` | `serde_json = "1"`; `kingfisher-rules = "5.0.0"` for loading custom YAML/TOML |
+| `inspect_rules` | `serde_json = "1"`; `kingfisher-rules = "5.0.1"` for loading custom YAML/TOML |
 | `scan_files` | `serde_json = "1"` |
-| `scan_custom_rules` | `kingfisher-rules = "5.0.0"` |
+| `scan_custom_rules` | `kingfisher-rules = "5.0.1"` |
 | `scan_async` | `tokio = { version = "1.53", features = ["macros", "rt", "sync"] }` |
-| `local_validation` | Scanner feature `validation`; `kingfisher-rules = "5.0.0"` |
+| `local_validation` | Scanner feature `validation`; `kingfisher-rules = "5.0.1"` |
 | `http_validation` | Complete manifest below; also copy `fixtures/acme-http.yml` and `support/mod.rs` into `src/fixtures/` and `src/support/` |
 | `validate_file` | Scanner feature `validation`; `serde_json = "1"`; `tokio = { version = "1.53", features = ["macros", "rt"] }` |
 | `git_inputs` | Scanner feature `git` |
@@ -369,8 +369,8 @@ rust-version = "1.99"
 
 [dependencies]
 anyhow = "1"
-kingfisher-scanner = { version = "6.0.0", features = ["validation"] }
-kingfisher-rules = "5.0.0"
+kingfisher-scanner = { version = "6.0.1", features = ["validation"] }
+kingfisher-rules = "5.0.1"
 serde_json = "1"
 tokio = { version = "1.53", features = ["macros", "rt", "net", "io-util", "time"] }
 ```
@@ -593,7 +593,7 @@ Compile once and share the database. Preserve catalog metadata with
 `RulesDatabase::from_rule_collection`; converting the loaded collection into a
 `Vec<Rule>` loses its database-level source prefilter.
 
-For custom files, add `kingfisher-rules = "5.0.0"` and use:
+For custom files, add `kingfisher-rules = "5.0.1"` and use:
 
 ```rust
 use kingfisher_rules::{Confidence, Rules, RulesDatabase};
@@ -654,7 +654,7 @@ services or when every file occurrence must be reported.
 
 ## Scanning Methods
 
-For reuse across processes, add `kingfisher-rules = "5.0.0"` to your dependencies and load the collection with
+For reuse across processes, add `kingfisher-rules = "5.0.1"` to your dependencies and load the collection with
 `kingfisher_rules::RulesDatabase::from_rule_collection_with_cache` and
 `kingfisher_rules::RuleCacheConfig::from_dir_or_env(None)` (or `RuleCacheConfig::new(path)`).
 This is the CLI/Python compiled content-database cache and honors `KF_RULE_CACHE_DIR`.
@@ -743,7 +743,7 @@ No validator features are enabled by default:
 
 ```toml
 [dependencies]
-kingfisher-scanner = { version = "6.0.0", features = ["validation"] }
+kingfisher-scanner = { version = "6.0.1", features = ["validation"] }
 ```
 
 `validation` enables all supported validators and revocation: HTTP, gRPC,
@@ -760,7 +760,7 @@ logging or serializing it:
 ```toml
 [dependencies]
 anyhow = "1"
-kingfisher-scanner = { version = "6.0.0", features = ["validation"] }
+kingfisher-scanner = { version = "6.0.1", features = ["validation"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -859,7 +859,7 @@ retained credential inputs. Validation never calls revocation automatically.
 ```toml
 [dependencies]
 anyhow = "1"
-kingfisher-scanner = { version = "6.0.0", features = ["validation"] }
+kingfisher-scanner = { version = "6.0.1", features = ["validation"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -957,7 +957,7 @@ input limits and bound worker counts for untrusted or large workloads.
 The full application's library is available separately:
 
 ```toml
-kingfisher = { package = "kingfisher-bin", version = "2.24.0" }
+kingfisher = { package = "kingfisher-bin", version = "2.25.0" }
 ```
 
 It carries CLI dependencies and all validator features. The stable embedding
@@ -979,7 +979,7 @@ Timestamp types in the application crate also migrated from `chrono`/`time` to `
 ## API Stability
 
 The focused crates follow semantic versioning. Pair core 3.x (`gix` 0.91),
-rules 4.x (`BetterleaksValidation::expr_semantics`) and scanner 6.x when
+rules 5.x (`BetterleaksValidation::expr_semantics`) and scanner 6.x when
 sharing public types. See the [migration guide](#dependency-modernization-migration)
 before crossing major versions. Within a stable major, these guarantees apply.
 

@@ -164,6 +164,61 @@ kingfisher scan "$FIXTURE_PATH" --rules-path "$RULES_PATH" --load-builtins=false
   passthroughs. Preserve rejection predicates and credential-association helpers; do not restore
   upgrade/demotion state, dynamic-confidence selection bypasses, or per-finding confidence variants.
 
+## Vectorscan compilation budget and proactive gating
+
+Upstream Betterleaks updates can introduce regex templates—especially multi-line block-context
+alternation branches with duplicated balanced-quote/bracket matchers inside bounded loops or
+deeply nested quantifiers—that silently multiply cold Vectorscan compilation time, inflate
+`.vscdb` cache files, or fail mid-compile with `Pattern is too large` (`--confidence low` retry
+penalties) even when every functional detection test passes.
+
+- **How native gating works (`src/native_pattern_variants.rs`, `src/rules_database.rs`)**:
+  - `proactive_native_pattern` prefers endpoint-preserving `ExactSuperset` simplification
+    (`simplify_single_line_subtrees`): replacing high-cost nullable, assertion-free,
+    newline-free nested repetitions (such as balanced quote/bracket single-line matchers inside
+    `{0,8}?`) with `[^\n]*` while preserving structural headers (`{`, `[`, `:`), line-count
+    bounds, keyword anchors, delimiters, and exact secret captures + trailing boundaries.
+    `ExactSuperset` compiles with `Flag::default()` and `uses_vectorscan_prefilter = false`,
+    keeping bounded confirmation and avoiding whole-buffer Rust regex replays and
+    `chunked_prefilter_scanners()` overhead on `> 8 MiB` blobs.
+  - Only when a pattern still exceeds proactive cost thresholds after single-line
+    simplification (for example multi-line bounded repetitions in `betterleaks.generic-api-key`
+    under `--confidence low`) does `proactive_native_pattern` fall back to a `ReplayGate`
+    (`Flag::SINGLEMATCH` + whole-buffer Rust confirmation), with `chunked_prefilter_pattern`
+    deriving a compact keyword gate for branch-compacted replay rules.
+  - Do **not** push large sets of default-confidence multi-line rules onto `ReplayGate` or
+    drop structural header delimiters (`{`, `[`, `:`): unbounded cross-line `[\s\S]*?` replay
+    gates and `chunked_prefilter_scanners()` trigger whole-blob Rust regex replays on large
+    files and regress repository scan speed by 2× or more.
+  - Non-size compile errors on a proactive pattern fall back defensively to compiling the exact
+    pattern before escalating to size-overflow fallbacks.
+- **Soundness and cache invariants**:
+  - Every `ExactSuperset` must satisfy `L(original) ⊆ L(native)` **with identical match end
+    offsets** (so bounded confirmation sees every true match endpoint). Preserve
+    case-sensitivity and `(?s)` dot-matches-newline flag scopes, skip Unicode-disabled
+    (`(?-u)`) subtrees, and never simplify assertions or newline-matching subtrees to `[^\n]*`.
+  - Every `ReplayGate` must be a sound over-approximation of the original Rust confirmation
+    regex: preserve case-sensitivity flag scopes (`(?i)` / `(?-i)`), skip `(?-u)` branches
+    when compacting with `[\s\S]*?`, preserve original literal escape forms under `(?x)`, and
+    never drop required keyword/delimiter anchors.
+  - Whenever native pattern derivation, flags, or serialized database layout changes, bump
+    `CACHE_FORMAT_VERSION` in `src/rules_database.rs` so existing `.vscdb` caches rebuild cleanly.
+- **Check on every Betterleaks, rule, or catalog update**:
+  1. Run `cargo test -p kingfisher-rules proactive_gates` to verify single-pass zero-retry
+     Vectorscan compilation, zero `ReplayGate` rules at default confidence, zero
+     `ApproximateGate` fallbacks, and example/endpoint parity across all built-in rules.
+  2. Always run release scans with `--rule-stats` (for example against a large repository and
+     `> 8 MiB` blobs with `--no-validate`) and compare before/after per-rule slowest and average
+     confirmation/filter timings alongside overall warm scan throughput, cold rule-cache
+     compilation time, and `.vscdb` size (both default and `--confidence low` with an empty
+     `KF_RULE_CACHE_DIR`). `--rule-stats` surfaces per-rule confirmation/filter regressions and
+     noisy native gates immediately even when aggregate tests pass.
+  3. If `--rule-stats` shows per-rule confirmation regressions, or if cold compile time, `.vscdb`
+     size, or warm scan throughput regresses materially (or any built-in rule triggers a compile
+     retry, `ApproximateGate` fallback, or unexpected `ReplayGate` mode), inspect per-rule
+     Vectorscan and confirmation costs and extend `native_pattern_variants.rs` (with soundness
+     tests and a `CACHE_FORMAT_VERSION` bump if needed) rather than accepting a regression.
+
 ## Migrating first-party rules to Betterleaks
 
 Kingfisher baselines suppress findings by `finding_fingerprint`, which hashes

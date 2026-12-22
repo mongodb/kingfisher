@@ -268,6 +268,12 @@ for focused checks and `cargo test --workspace --all-targets` when practical.
 5. Review added/removed rule IDs, source and license changes, capability changes, and the
    generated rule listing. Update documented rule counts and release-dependent assertions
    when the catalog changes. Do not hide stale IDs or failed tests by deleting checks.
+   Verify Vectorscan compilation health (`cargo test -p kingfisher-rules proactive_gates`) and
+   compare release cold rule-cache compilation time, `.vscdb` size (default and
+   `--confidence low` with a fresh `KF_RULE_CACHE_DIR`), and warm scan throughput so new upstream
+   regex templates do not regress compile time or scan speed or introduce `ApproximateGate`
+   retries or default-confidence `ReplayGate` fallbacks; see
+   [Vectorscan compilation guidance](crates/kingfisher-rules/AGENTS.md#vectorscan-compilation-budget-and-proactive-gating).
 6. Commit inputs, `crates/kingfisher-rules/generated/`, generated crate licenses, and
    `docs-site/docs/rules/builtin-rules.md` together. Never hand-edit the bundle or its hashes.
    Run `python3 scripts/update-rule-bundle.py --check` after the final edits.
@@ -294,6 +300,6 @@ does not regenerate the catalog. See [publishing guidance](docs/PUBLISHING.md) f
 - Deployment/install: `docs/INSTALLATION.md`, `docs/DEPLOYMENT.md`, `docs/PYPI.md`, [Node SDK guide](docs/JAVASCRIPT.md)
 - Rust embedding: [library guide](docs/LIBRARY.md), [runnable examples](crates/kingfisher-scanner/examples) (`kingfisher-scanner`; validation and revocation via `validation`)
 - Python embedding: [SDK guide](docs/PYPI.md), [runnable examples](python/examples) (install `kingfisher-secret-scanner`, import `kingfisher_sdk`)
-- JavaScript/TypeScript embedding: [Node SDK guide](docs/JAVASCRIPT.md), [runnable examples](javascript/examples) (`kingfisher-secret-scanner` on npm, with the independent stable **1.1.4** release prepared in this checkout)
+- JavaScript/TypeScript embedding: [Node SDK guide](docs/JAVASCRIPT.md), [runnable examples](javascript/examples) (`kingfisher-secret-scanner` on npm, with the independent stable **1.1.5** release prepared in this checkout)
 - Python SDK development: read [SDK contributor guidance](python/AGENTS.md) when changing Python-facing behavior, including changes implemented in shared Rust crates; [native binding guidance](crates/kingfisher-python/AGENTS.md) applies to the PyO3 bridge.
 - Node SDK development: read [SDK contributor guidance](javascript/AGENTS.md) when changing Node-facing behavior, including changes implemented in shared Rust crates or the [Node-API bridge](crates/kingfisher-node).

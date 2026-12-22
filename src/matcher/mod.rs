@@ -691,8 +691,9 @@ impl<'a> Matcher<'a> {
                         rules_db,
                         rule_id_usize,
                         false,
+                        blob.bytes(),
                         scan_start,
-                        haystack,
+                        scan_end,
                         &mut endpoint_match,
                     ) {
                         break;
@@ -738,8 +739,9 @@ impl<'a> Matcher<'a> {
                     rules_db,
                     rule_id_usize,
                     confirmed,
+                    blob.bytes(),
                     scan_start,
-                    &blob.bytes()[scan_start..scan_end],
+                    scan_end,
                     &mut endpoint_match,
                 ) {
                     break;
@@ -4344,6 +4346,243 @@ line2
             _ => panic!("unexpected scan result"),
         };
         assert_eq!(found.len(), 1, "self-identifying tokens should remain raw-pass findings");
+        Ok(())
+    }
+
+    #[test]
+    fn exact_superset_bounded_confirmation_preserves_right_boundary_assertions_in_cli() -> Result<()>
+    {
+        let heavy_alt = "(?:a?a?a?a?a?a?a?a?a?a?){0,400}";
+        let make_db = |pattern: String| -> Result<RulesDatabase> {
+            let mut syntax =
+                RuleSyntax::new("acme.cli-superset-boundary", "CLI superset boundary", pattern);
+            syntax.min_entropy = 0.0;
+            let db = RulesDatabase::from_rules(vec![Rule::new(syntax)])?;
+            assert!(
+                !db.uses_vectorscan_prefilter(0),
+                "single-line over-budget rule should compile via ExactSuperset, not ReplayGate"
+            );
+            Ok(db)
+        };
+
+        // 1. Word boundary `\b` through both scan_blob (filter_match) and prepass_confirm_any_visible.
+        let wb_db = make_db(format!(r"provider=(?:([a-z0-9]{{16}})\b|{heavy_alt}o)"))?;
+        let wb_pool = Arc::new(ScannerPool::new(Arc::new(wb_db.vectorscan_db().clone())));
+        let seen = BlobIdMap::new();
+        let mut wb_matcher =
+            Matcher::new(&wb_db, wb_pool.clone(), &seen, None, false, None, &[], false, true)?;
+        let origin = OriginSet::from(Origin::from_file(PathBuf::from("superset.txt")));
+
+        let prepass_for = |db: &RulesDatabase, input: &[u8]| -> bool {
+            let mut raw = Vec::new();
+            let mut scanner = kingfisher_vectorscan::BlockScanner::new(db.vectorscan_db()).unwrap();
+            scanner
+                .scan(input, |id, _, to, _| {
+                    raw.push(RawMatch { rule_id: id, end_idx: to });
+                    kingfisher_vectorscan::Scan::Continue
+                })
+                .unwrap();
+            assert!(!raw.is_empty(), "ExactSuperset gate should fire on test input");
+            prepass_confirm_any_visible(
+                db,
+                input,
+                &raw,
+                false,
+                &crate::safe_list::UserSafeList::default(),
+                true,
+                || false,
+            )
+        };
+
+        let false_input = b"provider=z3d5f7h9j2l4n6qox";
+        let false_blob = Blob::from_bytes(false_input.to_vec());
+        let ScanResult::New(false_matches) =
+            wb_matcher.scan_blob(&false_blob, &origin, None, false, true, true)?
+        else {
+            panic!("dedup disabled");
+        };
+        assert!(false_matches.is_empty());
+        assert!(!prepass_for(&wb_db, false_input));
+
+        for valid in [b"provider=z3d5f7h9j2l4n6qo ".as_slice(), b"provider=z3d5f7h9j2l4n6qo"] {
+            let valid_blob = Blob::from_bytes(valid.to_vec());
+            let ScanResult::New(matches) =
+                wb_matcher.scan_blob(&valid_blob, &origin, None, false, true, true)?
+            else {
+                panic!("dedup disabled");
+            };
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].matching_input, b"z3d5f7h9j2l4n6qo");
+            assert!(prepass_for(&wb_db, valid));
+        }
+
+        // 2. Same-span dual-branch recapture preserves exact named captures and offsets in CLI.
+        let alt_db = make_db(format!(
+            r"provider=(?:(?P<bounded>[a-z0-9]{{16}})\b|(?P<fallback>[a-z0-9]{{16}})|{heavy_alt}o)"
+        ))?;
+        let alt_pool = Arc::new(ScannerPool::new(Arc::new(alt_db.vectorscan_db().clone())));
+        let mut alt_matcher =
+            Matcher::new(&alt_db, alt_pool, &seen, None, false, None, &[], false, true)?;
+        let alt_input = b"xxprovider=z3d5f7h9j2l4n6qox";
+        let alt_blob = Blob::from_bytes(alt_input.to_vec());
+        let ScanResult::New(alt_matches) =
+            alt_matcher.scan_blob(&alt_blob, &origin, None, false, true, true)?
+        else {
+            panic!("dedup disabled");
+        };
+        assert_eq!(alt_matches.len(), 1);
+        assert_eq!(alt_matches[0].matching_input, b"z3d5f7h9j2l4n6qo");
+        assert_eq!(alt_matches[0].matching_input_offset_span.start, "xxprovider=".len());
+        assert_eq!(
+            alt_matches[0].matching_input_offset_span.end,
+            "xxprovider=z3d5f7h9j2l4n6qo".len()
+        );
+        assert!(
+            alt_matches[0].captures.captures.iter().any(|c| c.name == Some("fallback")),
+            "recapture should select fallback named capture"
+        );
+        assert!(
+            !alt_matches[0].captures.captures.iter().any(|c| c.name == Some("bounded")),
+            "recapture must not keep artificial-EOF bounded capture"
+        );
+
+        // 3. Positive trailing `\B` must be discovered in both CLI `scan_blob` (`filter_match`)
+        // and CLI `prepass_confirm_any_visible` (including when `CandidateMatchIndex` triggers).
+        let non_wb_db = make_db(format!(r"provider=(?:([a-z0-9]{{16}})\B|{heavy_alt}o)"))?;
+        let non_wb_pool = Arc::new(ScannerPool::new(Arc::new(non_wb_db.vectorscan_db().clone())));
+        let mut non_wb_matcher =
+            Matcher::new(&non_wb_db, non_wb_pool, &seen, None, false, None, &[], false, true)?;
+
+        let non_wb_valid = b"provider=z3d5f7h9j2l4n6qox";
+        let non_wb_valid_blob = Blob::from_bytes(non_wb_valid.to_vec());
+        let ScanResult::New(non_wb_matches) =
+            non_wb_matcher.scan_blob(&non_wb_valid_blob, &origin, None, false, true, true)?
+        else {
+            panic!("dedup disabled");
+        };
+        assert_eq!(non_wb_matches.len(), 1);
+        assert_eq!(non_wb_matches[0].matching_input, b"z3d5f7h9j2l4n6qo");
+        assert!(prepass_for(&non_wb_db, non_wb_valid));
+
+        for invalid in [b"provider=z3d5f7h9j2l4n6qo!".as_slice(), b"provider=z3d5f7h9j2l4n6qo"] {
+            let invalid_blob = Blob::from_bytes(invalid.to_vec());
+            let ScanResult::New(matches) =
+                non_wb_matcher.scan_blob(&invalid_blob, &origin, None, false, true, true)?
+            else {
+                panic!("dedup disabled");
+            };
+            assert!(matches.is_empty(), "invalid \\B input {invalid:?} should not match");
+            assert!(!prepass_for(&non_wb_db, invalid));
+        }
+
+        let dense_non_wb = "provider=z3d5f7h9j2l4n6qox\n".repeat(24);
+        let dense_non_wb_blob = Blob::from_bytes(dense_non_wb.as_bytes().to_vec());
+        let ScanResult::New(dense_matches) =
+            non_wb_matcher.scan_blob(&dense_non_wb_blob, &origin, None, false, true, true)?
+        else {
+            panic!("dedup disabled");
+        };
+        assert_eq!(dense_matches.len(), 24);
+        assert!(prepass_for(&non_wb_db, dense_non_wb.as_bytes()));
+
+        // Dense same-line input both below and above the 64 KiB lookback exercises aligned
+        // O(log N) lookup and mid-span resynchronization in CLI confirmation too.
+        for count in [2048usize, 3000usize] {
+            let dense_same_line = "provider=z3d5f7h9j2l4n6qox ".repeat(count);
+            let dense_blob = Blob::from_bytes(dense_same_line.as_bytes().to_vec());
+            let ScanResult::New(matches) =
+                non_wb_matcher.scan_blob(&dense_blob, &origin, None, false, true, true)?
+            else {
+                panic!("dedup disabled");
+            };
+            assert_eq!(matches.len(), count);
+            assert!(prepass_for(&non_wb_db, dense_same_line.as_bytes()));
+        }
+
+        // >8 MiB segmented CLI scan: exercises segment-local full-source-context indexes on both
+        // Segment 0 (`range.end < input.len()`) and Segment 1 (`range.start > 0`), a match
+        // straddling `MAX_CHUNK_SIZE`, and a non-matching `\B` token at true EOF.
+        let unit = b"provider=z3d5f7h9j2l4n6qox ";
+        let seg0_count = 2500usize;
+        let seg1_count = 300usize;
+        let mut big = Vec::with_capacity(MAX_CHUNK_SIZE + 512 * 1024);
+        for _ in 0..seg0_count {
+            big.extend_from_slice(unit);
+        }
+        let boundary_token = b"provider=z3d5f7h9j2l4n6qox";
+        let boundary_start = MAX_CHUNK_SIZE - (boundary_token.len() / 2);
+        big.resize(boundary_start, b' ');
+        big.extend_from_slice(boundary_token);
+        big.push(b' ');
+        big.resize(MAX_CHUNK_SIZE + 256 * 1024, b' ');
+        for _ in 0..seg1_count {
+            big.extend_from_slice(unit);
+        }
+        // True EOF without a trailing word character must NOT satisfy `\B`.
+        big.extend_from_slice(b"provider=z3d5f7h9j2l4n6qo");
+        assert!(big.len() > MAX_CHUNK_SIZE);
+        let big_blob = Blob::from_bytes(big);
+        let ScanResult::New(big_matches) =
+            non_wb_matcher.scan_blob(&big_blob, &origin, None, false, true, true)?
+        else {
+            panic!("dedup disabled");
+        };
+        assert_eq!(big_matches.len(), seg0_count + 1 + seg1_count);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_repetition_rule_does_not_exhaust_chunk_hit_cap_or_hide_later_findings() -> Result<()>
+    {
+        let mut terminal = RuleSyntax::new(
+            "acme.terminal-repetition",
+            "Terminal repetition rule",
+            r"provider=([a-z0-9]{16})(?:a?a?a?a?a?a?a?a?a?a?){0,400}",
+        );
+        terminal.min_entropy = 0.0;
+        let mut unrelated = RuleSyntax::new(
+            "acme.later-unrelated",
+            "Later unrelated secret",
+            r"later_key=([a-z0-9]{16})",
+        );
+        unrelated.min_entropy = 0.0;
+
+        let rules_db = RulesDatabase::from_rules(vec![Rule::new(terminal), Rule::new(unrelated)])?;
+        assert!(
+            rules_db.uses_vectorscan_prefilter(0),
+            "terminal repetition without a mandatory selective suffix must route through SINGLEMATCH ReplayGate"
+        );
+
+        let mut payload = b"provider=z3d5f7h9j2l4n6qo".to_vec();
+        payload.extend(std::iter::repeat_n(b'!', MAX_RAW_MATCHES_PER_CHUNK));
+        payload.extend_from_slice(b"\nlater_key=k8m2p4r6t9v3w5y7\n");
+
+        let seen = BlobIdMap::new();
+        let pool = Arc::new(ScannerPool::new(Arc::new(rules_db.vectorscan_db().clone())));
+        let mut matcher =
+            Matcher::new(&rules_db, pool, &seen, None, false, None, &[], false, true)?;
+        let blob = Blob::from_bytes(payload);
+        let origin = OriginSet::from(Origin::from_file(PathBuf::from("hit-cap.txt")));
+
+        let ScanResult::New(matches) =
+            matcher.scan_blob(&blob, &origin, None, false, true, true)?
+        else {
+            panic!("dedup disabled");
+        };
+        let mut ids_and_secrets: Vec<_> = matches
+            .iter()
+            .map(|m| {
+                (m.rule.id().to_string(), String::from_utf8_lossy(m.matching_input).into_owned())
+            })
+            .collect();
+        ids_and_secrets.sort();
+        assert_eq!(
+            ids_and_secrets,
+            vec![
+                ("acme.later-unrelated".to_string(), "k8m2p4r6t9v3w5y7".to_string()),
+                ("acme.terminal-repetition".to_string(), "z3d5f7h9j2l4n6qo".to_string()),
+            ]
+        );
         Ok(())
     }
 

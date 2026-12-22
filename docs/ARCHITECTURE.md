@@ -169,7 +169,7 @@ continues to own its source discovery, scan-wide storage, provider coordination,
 and report rendering.
 
 The JavaScript/TypeScript SDK is versioned independently of the CLI, Python SDK,
-and Rust crates. The prepared stable release is **1.1.4**. See the
+and Rust crates. The prepared stable release is **1.1.5**. See the
 [Node SDK guide](JAVASCRIPT.md) for its supported APIs and runtime platforms and
 the [Rust library guide](LIBRARY.md) for shared capabilities.
 
@@ -334,6 +334,15 @@ before resetting for a new batch. Node's `resetDedup()` rejects while scans are 
   confirm captures before filters and eligible parser checks run. The built-in
   catalog excludes filename-only rules. Explicit custom path-only rules match
   the logical source path separately.
+- `crates/kingfisher-rules/src/native_pattern_variants.rs` proactively simplifies high-cost
+  single-line nested repetitions inside multi-line rules into endpoint-preserving `ExactSuperset`
+  patterns (`[^\n]*`, `Flag::default()`, bounded confirmation with zero whole-buffer replay), and
+  falls back to selective necessary `ReplayGate`s (`Flag::SINGLEMATCH` + whole-buffer Rust
+  confirmation) only for rules whose multi-line repetitions still exceed the proactive budget
+  (such as `betterleaks.generic-api-key` under `--confidence low`). This keeps cold rule-cache
+  compilation single-pass and compact while preserving exact confirmation parity and warm scan
+  throughput. Bump `CACHE_FORMAT_VERSION` in `crates/kingfisher-rules/src/rules_database.rs`
+  whenever native pattern derivation or cache encoding changes.
 - Betterleaks' top-level source prefilter is compiled once into a separate Vectorscan database and
   evaluated per source path before content matching. Keyword hints are not imported because
   Vectorscan already supplies content-candidate selection. Only the global finding filter and

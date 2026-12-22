@@ -484,13 +484,152 @@ pub(crate) fn confirmation_line_floor(
     }
 }
 
+/// Build confirmation captures for a bounded candidate window, evaluating right-hand
+/// boundary assertions (`\b`, `\B`, `$`, `\z`, `(?m:$)`, `(?Rm:$)`) against the full
+/// untruncated `source_bytes` before iterating whenever
+/// `rules_db.needs_bounded_right_context(rule_id, scan_end, source_bytes.len())` is true.
+///
+/// Returns `(captures, capture_haystack, capture_offset)` where byte ranges inside
+/// `captures` index directly into `capture_haystack` and start at `capture_offset` within
+/// `source_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bounded_confirmation_captures_with_control<'r, 'h>(
+    rules_db: &'r kingfisher_rules::RulesDatabase,
+    rule_id: usize,
+    re: &'r regex::bytes::Regex,
+    candidate_index: Option<&CandidateMatchIndex>,
+    source_bytes: &'h [u8],
+    scan_start: usize,
+    scan_end: usize,
+    control: &crate::ScanControl,
+) -> Result<(crate::confirmation::IndexedCaptures<'r, 'h>, &'h [u8], usize), crate::ScanAborted> {
+    bounded_confirmation_captures_impl(
+        rules_db,
+        rule_id,
+        re,
+        candidate_index,
+        source_bytes,
+        scan_start,
+        scan_end,
+        control,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bounded_confirmation_captures_impl<'r, 'h>(
+    rules_db: &'r kingfisher_rules::RulesDatabase,
+    rule_id: usize,
+    re: &'r regex::bytes::Regex,
+    candidate_index: Option<&CandidateMatchIndex>,
+    source_bytes: &'h [u8],
+    scan_start: usize,
+    scan_end: usize,
+    control: &crate::ScanControl,
+    #[cfg(test)] mut meta_steps: Option<&mut usize>,
+) -> Result<(crate::confirmation::IndexedCaptures<'r, 'h>, &'h [u8], usize), crate::ScanAborted> {
+    let haystack = &source_bytes[scan_start..scan_end];
+    if rules_db.needs_bounded_right_context(rule_id, scan_end, source_bytes.len()) {
+        let mut pos = scan_start;
+        let mut meta_available = true;
+        let mut lifted = false;
+        while pos <= scan_end {
+            control.check()?;
+            if let Some(index) = candidate_index
+                && let Some(captures) =
+                    index.resolve_aligned_right_context(re, source_bytes, scan_start, pos, scan_end)
+            {
+                return Ok((crate::confirmation::IndexedCaptures::one(captures), source_bytes, 0));
+            }
+            if !lifted
+                && pos < scan_end
+                && let Some(index) = candidate_index
+                && let Some(jumped) = index.advance_shifted_right_context(
+                    rules_db,
+                    rule_id,
+                    re,
+                    source_bytes,
+                    pos,
+                    scan_end,
+                    control,
+                    #[cfg(test)]
+                    meta_steps.as_deref_mut(),
+                )?
+            {
+                lifted = true;
+                pos = jumped;
+                continue;
+            }
+            #[cfg(test)]
+            if let Some(steps) = meta_steps.as_deref_mut() {
+                *steps += 1;
+            }
+            let Some(found) =
+                rules_db.next_bounded_right_context_match(rule_id, source_bytes, pos, scan_end)
+            else {
+                meta_available = false;
+                break;
+            };
+            let Some((found_start, found_end)) = found else {
+                return Ok((crate::confirmation::IndexedCaptures::one(None), source_bytes, 0));
+            };
+            // A match exists in `pos..scan_end`, so `re.find_at(source_bytes, pos)` starts at
+            // `<= found_start` and returns the true full-buffer leftmost-first match, preventing
+            // a longer straddling match from exposing a phantom sub-match inside it.
+            let (actual_start, actual_end) = re
+                .find_at(source_bytes, pos)
+                .map_or((found_start, found_end), |m| (m.start(), m.end()));
+            if actual_end == scan_end {
+                if scan_start > 0 && actual_start == scan_start {
+                    return Ok((crate::confirmation::IndexedCaptures::one(None), source_bytes, 0));
+                }
+                let captures = re.captures_at(source_bytes, actual_start).filter(|captures| {
+                    captures
+                        .get(0)
+                        .is_some_and(|full| full.start() == actual_start && full.end() == scan_end)
+                });
+                return Ok((crate::confirmation::IndexedCaptures::one(captures), source_bytes, 0));
+            }
+            if actual_end > scan_end {
+                return Ok((crate::confirmation::IndexedCaptures::one(None), source_bytes, 0));
+            }
+            let next = actual_end.saturating_add(usize::from(actual_start == actual_end));
+            if next <= pos {
+                break;
+            }
+            pos = next;
+        }
+        if meta_available {
+            return Ok((crate::confirmation::IndexedCaptures::one(None), source_bytes, 0));
+        }
+    }
+
+    let captures = if let Some(index) = candidate_index {
+        index.captures_with_control(
+            re,
+            if rules_db.confirmation_prefix_stable(rule_id) {
+                None
+            } else {
+                rules_db.endpoint_regex(rule_id)
+            },
+            haystack,
+            scan_start,
+            control,
+        )?
+    } else {
+        crate::confirmation::IndexedCaptures::replay(re, haystack, rules_db.replay_regex(rule_id))
+    };
+    Ok((captures, haystack, scan_start))
+}
+
 /// Return whether a failed exact candidate confirmation needs a wider search window.
 ///
 /// A finite match bound alone cannot certify failure: moving the window's left edge can
 /// change the non-overlapping iterator's alignment. Stop only when the original regex cannot
 /// select the endpoint from any overlapping start within the certified consuming bound.
-/// Callers must pass the entire confirmation window, not just its tail, and only confirm
-/// captures ending at the window's endpoint (as in Scanner and the CLI's filter_match).
+/// Callers must pass the full untruncated `source_bytes` and window bounds `window_start..window_end`,
+/// and only confirm captures ending at `window_end` (as in Scanner and the CLI's filter_match).
 /// Retain `MAX_UTF8_CHAR_LEN` bytes of left context for Unicode boundaries; shorter windows and
 /// unavailable certificates retain the original widening fallback. Initialize `endpoint_match`
 /// to `None` for each candidate. Once the context is complete, its verdict remains valid while
@@ -500,13 +639,15 @@ pub(crate) fn confirmation_needs_wider_window(
     rules_db: &kingfisher_rules::RulesDatabase,
     rule_id: usize,
     confirmed: bool,
+    source_bytes: &[u8],
     window_start: usize,
-    haystack: &[u8],
+    window_end: usize,
     endpoint_match: &mut Option<bool>,
 ) -> bool {
     if confirmed || window_start == 0 {
         return false;
     }
+    let haystack = &source_bytes[window_start..window_end];
     if rules_db.confirmation_line_restart_safe(rule_id)
         && haystack.len() > 1
         && find_newline(&haystack[..haystack.len() - 1]).is_some()
@@ -517,6 +658,51 @@ pub(crate) fn confirmation_needs_wider_window(
         return true;
     };
     bounded_endpoint_can_match(
+        rules_db,
+        rule_id,
+        maximum,
+        source_bytes,
+        window_start,
+        window_end,
+        endpoint_match,
+    )
+}
+
+fn bounded_endpoint_can_match(
+    rules_db: &kingfisher_rules::RulesDatabase,
+    rule_id: usize,
+    maximum: usize,
+    source_bytes: &[u8],
+    window_start: usize,
+    window_end: usize,
+    endpoint_match: &mut Option<bool>,
+) -> bool {
+    let haystack = &source_bytes[window_start..window_end];
+    if haystack.len() <= maximum.saturating_add(MAX_UTF8_CHAR_LEN) {
+        return true;
+    }
+    if rules_db.needs_bounded_right_context(rule_id, window_end, source_bytes.len()) {
+        return *endpoint_match.get_or_insert_with(|| {
+            if let Some(can_match) = rules_db.confirmation_endpoint_can_match_in_context(
+                rule_id,
+                source_bytes,
+                window_end - maximum,
+                window_end,
+            ) {
+                return can_match;
+            }
+            let regex = &rules_db.anchored_regexes()[rule_id];
+            let mut position = haystack.len() - maximum;
+            while let Some(found) = regex.find_at(haystack, position) {
+                if found.end() == haystack.len() {
+                    return true;
+                }
+                position = found.start() + 1;
+            }
+            false
+        });
+    }
+    bounded_endpoint_can_match_regex(
         &rules_db.anchored_regexes()[rule_id],
         maximum,
         haystack,
@@ -524,7 +710,7 @@ pub(crate) fn confirmation_needs_wider_window(
     )
 }
 
-fn bounded_endpoint_can_match(
+fn bounded_endpoint_can_match_regex(
     regex: &regex::bytes::Regex,
     maximum: usize,
     haystack: &[u8],
@@ -578,6 +764,17 @@ impl CandidateMatchCache {
     }
 }
 
+/// Boundary provenance for indexed regex spans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexBoundaryContext {
+    /// Spans were indexed on `&input[range]` (artificial BOF/EOF at `range` edges).
+    Sliced,
+    /// Spans were indexed on `0..input.len()`, where sliced and full-source boundaries match.
+    FullBuffer,
+    /// Spans cover `range` using full-source boundary context (`Input::new(input)` spans).
+    SegmentFullContext,
+}
+
 /// Original leftmost, non-overlapping regex matches, indexed once per rule and input range.
 /// Candidate windows normally share these boundaries. A window that changes the
 /// first match (for example by cutting through one) uses the original iterator.
@@ -585,11 +782,13 @@ impl CandidateMatchCache {
 pub struct CandidateMatchIndex {
     spans: Vec<OffsetSpan>,
     range: std::ops::Range<usize>,
+    boundary_context: IndexBoundaryContext,
     maximum_len: Option<usize>,
     endpoint_maximum_len: Option<usize>,
     prefix_stable: bool,
     line_restart_position: Option<parking_lot::Mutex<(usize, usize)>>,
     chains: parking_lot::Mutex<FxHashMap<(usize, u32), usize>>,
+    context_chains: parking_lot::Mutex<FxHashMap<(usize, u32), usize>>,
 }
 
 impl CandidateMatchIndex {
@@ -632,9 +831,105 @@ impl CandidateMatchIndex {
             .find_iter(&input[range.clone()])
             .map(|m| OffsetSpan { start: range.start + m.start(), end: range.start + m.end() })
             .collect();
+        let boundary_context = if range.start == 0 && range.end == input.len() {
+            IndexBoundaryContext::FullBuffer
+        } else {
+            IndexBoundaryContext::Sliced
+        };
         Self::from_spans(
             spans,
             range,
+            boundary_context,
+            maximum_len,
+            endpoint_maximum_len,
+            prefix_stable,
+            line_restart_safe,
+        )
+    }
+
+    /// Build a segment-local index for a rule, preserving full-source boundary context for
+    /// `ExactSuperset` right-boundary-assertion rules so >8 MiB segmented CLI scans still get
+    /// O(log N) indexed lookups while keeping index memory bounded to `range`.
+    #[cfg(any(test, feature = "__cli-internals"))]
+    pub(crate) fn new_in_range_with_context(
+        rules_db: &kingfisher_rules::RulesDatabase,
+        rule_id: usize,
+        input: &[u8],
+        range: std::ops::Range<usize>,
+    ) -> Self {
+        assert!(
+            range.start <= range.end && range.end <= input.len(),
+            "range {range:?} out of bounds for input of length {}",
+            input.len()
+        );
+        let regex = &rules_db.anchored_regexes()[rule_id];
+        let maximum_len = rules_db.confirmation_maximum_len(rule_id);
+        let endpoint_maximum_len = rules_db.confirmation_match_maximum_len(rule_id);
+        let prefix_stable = rules_db.confirmation_prefix_stable(rule_id);
+        let line_restart_safe = rules_db.confirmation_line_restart_safe(rule_id);
+        if (range.start == 0 && range.end == input.len())
+            || !(rules_db.uses_exact_superset(rule_id)
+                && rules_db.confirmation_has_right_boundary_assertion(rule_id))
+        {
+            return Self::new_in_range_with_maximum_len(
+                regex,
+                input,
+                range,
+                maximum_len,
+                endpoint_maximum_len,
+                prefix_stable,
+                line_restart_safe,
+            );
+        }
+
+        let mut spans = Vec::new();
+        let mut pos = range.start;
+        while pos <= range.end {
+            let Some(found) =
+                rules_db.next_bounded_right_context_match(rule_id, input, pos, range.end)
+            else {
+                return Self::new_in_range_with_maximum_len(
+                    regex,
+                    input,
+                    range,
+                    maximum_len,
+                    endpoint_maximum_len,
+                    prefix_stable,
+                    line_restart_safe,
+                );
+            };
+            let Some((found_start, found_end)) = found else {
+                break;
+            };
+            // When `endpoint_maximum_len` certifies that no match starting at `<= found_start`
+            // can extend past `range.end`, `meta.find(pos..range.end)` already matches
+            // `regex.find_at(input, pos)`. Only verify straddling matches near `range.end` or
+            // for unbounded rules.
+            let (actual_start, actual_end) = if endpoint_maximum_len
+                .and_then(|max_len| found_start.checked_add(max_len))
+                .is_some_and(|max_possible_end| max_possible_end <= range.end)
+            {
+                (found_start, found_end)
+            } else {
+                regex.find_at(input, pos).map_or((found_start, found_end), |m| (m.start(), m.end()))
+            };
+            spans.push(OffsetSpan { start: actual_start, end: actual_end });
+            if actual_end > range.end {
+                break;
+            }
+            let Some(next) = actual_end.checked_add(usize::from(actual_start == actual_end)) else {
+                break;
+            };
+            if next <= pos {
+                break;
+            }
+            pos = next;
+        }
+
+        Self::from_spans(
+            spans,
+            range,
+            IndexBoundaryContext::SegmentFullContext,
             maximum_len,
             endpoint_maximum_len,
             prefix_stable,
@@ -671,6 +966,7 @@ impl CandidateMatchIndex {
         Ok(Self::from_spans(
             spans,
             0..input.len(),
+            IndexBoundaryContext::FullBuffer,
             maximum_len,
             endpoint_maximum_len,
             prefix_stable,
@@ -681,6 +977,7 @@ impl CandidateMatchIndex {
     fn from_spans(
         spans: Vec<OffsetSpan>,
         range: std::ops::Range<usize>,
+        boundary_context: IndexBoundaryContext,
         maximum_len: Option<usize>,
         endpoint_maximum_len: Option<usize>,
         prefix_stable: bool,
@@ -694,12 +991,248 @@ impl CandidateMatchIndex {
         Self {
             spans,
             range,
+            boundary_context,
             maximum_len,
             endpoint_maximum_len,
             prefix_stable,
             line_restart_position,
             chains: parking_lot::Mutex::new(FxHashMap::default()),
+            context_chains: parking_lot::Mutex::new(FxHashMap::default()),
         }
+    }
+
+    #[inline]
+    fn has_full_source_context(&self) -> bool {
+        matches!(
+            self.boundary_context,
+            IndexBoundaryContext::FullBuffer | IndexBoundaryContext::SegmentFullContext
+        )
+    }
+
+    /// Whether starting a full-context leftmost-first search at `pos` is aligned with
+    /// `self.spans`, i.e. `pos` does not cut strictly through an indexed match.
+    #[inline]
+    fn is_aligned_at(&self, pos: usize) -> bool {
+        let first = self.spans.partition_point(|span| span.start < pos);
+        first == 0 || self.spans[first - 1].end <= pos
+    }
+
+    /// O(log N) lookup for a full-context bounded match ending at `scan_end` once `pos` is
+    /// aligned with `self.spans` (built with full-source boundary context covering
+    /// `scan_start..=scan_end`).
+    ///
+    /// Returns `Some(captures)` when definitively resolved (including `Some(None)` when no
+    /// full-context match ends at `scan_end`, or when `span.start == scan_start > 0` requires
+    /// leftward window widening); returns `None` only when `self` lacks full-source context
+    /// for `scan_start..=scan_end` or `pos` cuts through an indexed match.
+    pub(crate) fn resolve_aligned_right_context<'h>(
+        &self,
+        regex: &regex::bytes::Regex,
+        source_bytes: &'h [u8],
+        scan_start: usize,
+        pos: usize,
+        scan_end: usize,
+    ) -> Option<Option<regex::bytes::Captures<'h>>> {
+        if !self.has_full_source_context()
+            || scan_start < self.range.start
+            || pos < self.range.start
+            || scan_end > self.range.end
+            || !self.is_aligned_at(pos)
+        {
+            return None;
+        }
+        let idx = self.spans.partition_point(|span| span.end < scan_end);
+        let Some(span) = self.spans.get(idx) else {
+            return Some(None);
+        };
+        if span.end != scan_end || span.start < pos {
+            return Some(None);
+        }
+        if scan_start > 0 && span.start == scan_start {
+            return Some(None);
+        }
+        let captures = regex.captures_at(source_bytes, span.start).filter(|captures| {
+            captures.get(0).is_some_and(|full| full.start() == span.start && full.end() == scan_end)
+        });
+        Some(captures)
+    }
+
+    /// Advances an unaligned full-context sequence from `start_pos` up to `scan_end - 1`
+    /// (stopping early if it resynchronizes with `self.spans`) using cached binary-lifting
+    /// transitions so shifted touching-match chains stay O(log N) per candidate.
+    #[allow(clippy::too_many_arguments)]
+    fn advance_shifted_right_context(
+        &self,
+        rules_db: &kingfisher_rules::RulesDatabase,
+        rule_id: usize,
+        regex: &regex::bytes::Regex,
+        source_bytes: &[u8],
+        start_pos: usize,
+        scan_end: usize,
+        control: &crate::ScanControl,
+        #[cfg(test)] mut meta_steps: Option<&mut usize>,
+    ) -> Result<Option<usize>, crate::ScanAborted> {
+        if !self.has_full_source_context()
+            || start_pos < self.range.start
+            || scan_end > self.range.end
+            || start_pos >= scan_end
+        {
+            return Ok(None);
+        }
+        let limit = scan_end.saturating_sub(1);
+        if start_pos >= limit {
+            return Ok(None);
+        }
+        let mut chains = self.context_chains.lock();
+        let mut boundary = start_pos;
+        if self.is_aligned_at(boundary) {
+            return Ok(None);
+        }
+        // Phase 1: double step size until we reach alignment or exceed `limit`.
+        let mut furthest: Option<(u32, usize)> = None;
+        for level in 0..usize::BITS {
+            let Some(end) = self.context_chain_jump(
+                &mut chains,
+                rules_db,
+                rule_id,
+                regex,
+                source_bytes,
+                boundary,
+                level,
+                limit,
+                scan_end,
+                control,
+                #[cfg(test)]
+                meta_steps.as_deref_mut(),
+            )?
+            else {
+                break;
+            };
+            furthest = Some((level, end));
+            if self.is_aligned_at(end) {
+                return Ok(Some(end));
+            }
+        }
+        let Some((top_level, end)) = furthest else {
+            return Ok(None);
+        };
+        boundary = end;
+        // Phase 2: step down strictly smaller powers of two so each failing boundary is
+        // never re-probed across repeated levels.
+        for level in (0..top_level).rev() {
+            if self.is_aligned_at(boundary) {
+                break;
+            }
+            if let Some(next_end) = self.context_chain_jump(
+                &mut chains,
+                rules_db,
+                rule_id,
+                regex,
+                source_bytes,
+                boundary,
+                level,
+                limit,
+                scan_end,
+                control,
+                #[cfg(test)]
+                meta_steps.as_deref_mut(),
+            )? {
+                boundary = next_end;
+            }
+        }
+        Ok((boundary > start_pos).then_some(boundary))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn context_chain_jump(
+        &self,
+        chains: &mut FxHashMap<(usize, u32), usize>,
+        rules_db: &kingfisher_rules::RulesDatabase,
+        rule_id: usize,
+        regex: &regex::bytes::Regex,
+        source_bytes: &[u8],
+        boundary: usize,
+        level: u32,
+        limit: usize,
+        scan_end: usize,
+        control: &crate::ScanControl,
+        #[cfg(test)] meta_steps: Option<&mut usize>,
+    ) -> Result<Option<usize>, crate::ScanAborted> {
+        control.check()?;
+        if let Some(&end) = chains.get(&(boundary, level)) {
+            return Ok((end <= limit).then_some(end));
+        }
+        let end =
+            if level == 0 {
+                if self.is_aligned_at(boundary) {
+                    let next_idx = self.spans.partition_point(|span| span.start < boundary);
+                    return Ok(self
+                        .spans
+                        .get(next_idx)
+                        .map(|span| span.end)
+                        .filter(|&end| end > boundary && end <= limit));
+                }
+                #[cfg(test)]
+                if let Some(steps) = meta_steps {
+                    *steps += 1;
+                }
+                let Some(Some((found_start, found_end))) = rules_db
+                    .next_bounded_right_context_match(rule_id, source_bytes, boundary, scan_end)
+                else {
+                    return Ok(None);
+                };
+                let (actual_start, actual_end) = regex
+                    .find_at(source_bytes, boundary)
+                    .map_or((found_start, found_end), |m| (m.start(), m.end()));
+                if actual_start == actual_end || actual_end <= boundary {
+                    return Ok(None);
+                }
+                chains.insert((boundary, 0), actual_end);
+                return Ok((actual_end <= limit).then_some(actual_end));
+            } else {
+                #[cfg(test)]
+                let mut meta_steps = meta_steps;
+                let Some(middle) = self.context_chain_jump(
+                    chains,
+                    rules_db,
+                    rule_id,
+                    regex,
+                    source_bytes,
+                    boundary,
+                    level - 1,
+                    limit,
+                    scan_end,
+                    control,
+                    #[cfg(test)]
+                    meta_steps.as_deref_mut(),
+                )?
+                else {
+                    return Ok(None);
+                };
+                if self.is_aligned_at(middle) {
+                    return Ok(None);
+                }
+                let Some(end) = self.context_chain_jump(
+                    chains,
+                    rules_db,
+                    rule_id,
+                    regex,
+                    source_bytes,
+                    middle,
+                    level - 1,
+                    limit,
+                    scan_end,
+                    control,
+                    #[cfg(test)]
+                    meta_steps,
+                )?
+                else {
+                    return Ok(None);
+                };
+                end
+            };
+        chains.insert((boundary, level), end);
+        Ok(Some(end))
     }
 
     // Keys use absolute offsets for one regex and input. Callers reuse a jump
@@ -792,7 +1325,10 @@ impl CandidateMatchIndex {
     ) -> Result<crate::confirmation::IndexedCaptures<'r, 'h>, crate::ScanAborted> {
         control.check()?;
         let end = start + haystack.len();
-        if start < self.range.start || end > self.range.end {
+        if self.boundary_context == IndexBoundaryContext::SegmentFullContext
+            || start < self.range.start
+            || end > self.range.end
+        {
             return Ok(crate::confirmation::IndexedCaptures::search(regex, haystack));
         }
         let first = self.spans.partition_point(|span| span.start < start);
@@ -1114,24 +1650,41 @@ mod tests {
             Rule::new(RuleSyntax::new("acme.unbounded", "Unbounded", r"([a-z]+)")),
         ])
         .unwrap();
-        let haystack = vec![b' '; 4096];
-        assert!(!confirmation_needs_wider_window(&db, 0, false, 4096, &haystack, &mut None));
-        assert!(confirmation_needs_wider_window(&db, 0, false, 4096, &haystack[..79], &mut None));
-        assert!(confirmation_needs_wider_window(&db, 0, false, 4096, &haystack[..83], &mut None));
-        assert!(!confirmation_needs_wider_window(&db, 0, false, 4096, &haystack[..84], &mut None));
-        assert!(confirmation_needs_wider_window(&db, 1, false, 4096, &haystack, &mut None));
-        assert!(!confirmation_needs_wider_window(&db, 1, true, 4096, &haystack, &mut None));
-        assert!(!confirmation_needs_wider_window(&db, 1, false, 0, &haystack, &mut None));
+        let bytes = vec![b' '; 8192];
+        assert!(!confirmation_needs_wider_window(&db, 0, false, &bytes, 4096, 8192, &mut None));
+        assert!(confirmation_needs_wider_window(&db, 0, false, &bytes, 4096, 4096 + 79, &mut None));
+        assert!(confirmation_needs_wider_window(&db, 0, false, &bytes, 4096, 4096 + 83, &mut None));
+        assert!(!confirmation_needs_wider_window(
+            &db,
+            0,
+            false,
+            &bytes,
+            4096,
+            4096 + 84,
+            &mut None
+        ));
+        assert!(confirmation_needs_wider_window(&db, 1, false, &bytes, 4096, 8192, &mut None));
+        assert!(!confirmation_needs_wider_window(&db, 1, true, &bytes, 4096, 8192, &mut None));
+        assert!(!confirmation_needs_wider_window(&db, 1, false, &bytes, 0, 4096, &mut None));
         let mut endpoint_match = Some(true);
         assert!(!confirmation_needs_wider_window(
             &db,
             0,
             true,
+            &bytes,
             4096,
-            &haystack,
+            8192,
             &mut endpoint_match
         ));
-        assert!(!confirmation_needs_wider_window(&db, 0, false, 0, &haystack, &mut endpoint_match));
+        assert!(!confirmation_needs_wider_window(
+            &db,
+            0,
+            false,
+            &bytes,
+            0,
+            4096,
+            &mut endpoint_match
+        ));
     }
 
     #[test]
@@ -1148,7 +1701,15 @@ mod tests {
         let start = input.len() - 4096;
         let haystack = &input.as_bytes()[start..];
         assert!(db.anchored_regexes()[0].find_iter(haystack).all(|m| m.end() != haystack.len()));
-        assert!(confirmation_needs_wider_window(&db, 0, false, start, haystack, &mut None));
+        assert!(confirmation_needs_wider_window(
+            &db,
+            0,
+            false,
+            input.as_bytes(),
+            start,
+            input.len(),
+            &mut None
+        ));
     }
 
     #[test]
@@ -1161,13 +1722,21 @@ mod tests {
             r"(abc|bcd|LONG_TOKEN)",
         ))])
         .unwrap();
-        let input = format!("{}abcd", " ".repeat(4096));
+        let input = format!("{}abcd", " ".repeat(8192));
         let tail = input.len() - db.confirmation_match_maximum_len(0).unwrap();
         assert!(
             db.anchored_regexes()[0].find_at(input.as_bytes(), tail).unwrap().end() < input.len()
         );
         // The first choice is `abc`; starting one byte later selects `bcd` at EOF.
-        assert!(confirmation_needs_wider_window(&db, 0, false, 4096, input.as_bytes(), &mut None));
+        assert!(confirmation_needs_wider_window(
+            &db,
+            0,
+            false,
+            input.as_bytes(),
+            4096,
+            input.len(),
+            &mut None
+        ));
     }
 
     #[test]
@@ -1181,19 +1750,520 @@ mod tests {
                 pattern,
             ))])
             .unwrap();
-            let input = format!("{}abcdef", " ".repeat(4096));
+            let input = format!("{}abcdef", " ".repeat(8192));
             // End anchoring can force a longer alternative or lazy match that the
             // original regex would never select, regardless of the window's left edge.
-            assert!(db.endpoint_regex(0).unwrap().is_match(input.as_bytes()));
+            assert!(db.endpoint_regex(0).unwrap().is_match(&input.as_bytes()[4096..]));
             assert!(!confirmation_needs_wider_window(
                 &db,
                 0,
                 false,
-                4096,
                 input.as_bytes(),
+                4096,
+                input.len(),
                 &mut None
             ));
         }
+    }
+
+    #[test]
+    fn bounded_endpoint_in_context_does_not_widen_on_artificial_eof() {
+        use kingfisher_rules::{Rule, RuleSyntax, RulesDatabase};
+
+        let db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+            "acme.multiline-word-boundary",
+            "Multiline word boundary",
+            r"provider=(?:([a-z0-9]{16})\b|\nx|(?:a?a?a?a?a?a?a?a?a?a?){0,400}o)",
+        ))])
+        .unwrap();
+        assert!(db.uses_exact_superset(0));
+        assert!(!db.confirmation_line_restart_safe(0));
+        assert!(db.confirmation_has_right_boundary_assertion(0));
+        let input = format!("{}provider=z3d5f7h9j2l4n6qox", " ".repeat(8192));
+        let scan_end = input.len() - 1;
+        // Truncating at `scan_end` would let `\b` succeed artificially, but full-context
+        // endpoint verification sees the trailing `'x'` and avoids widening.
+        assert!(!confirmation_needs_wider_window(
+            &db,
+            0,
+            false,
+            input.as_bytes(),
+            4096,
+            scan_end,
+            &mut None
+        ));
+    }
+
+    #[test]
+    fn bounded_right_context_index_avoids_quadratic_rescan_on_dense_same_line_and_shifted_chains() {
+        use kingfisher_rules::{Rule, RuleSyntax, RulesDatabase};
+
+        let heavy_alt = "(?:a?a?a?a?a?a?a?a?a?a?){0,400}";
+        let control = crate::ScanControl::default();
+
+        // 1. Dense same-line input within 64 KiB: every candidate has `scan_start == 0` and
+        // preceding matches inside `0..scan_end`, yet resolves in O(log N) with zero meta steps.
+        let db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+            "acme.dense-same-line",
+            "Dense same-line \\B",
+            format!(r"provider=(?:([a-z0-9]{{16}})\B|{heavy_alt}o)"),
+        ))])
+        .unwrap();
+        assert!(db.uses_exact_superset(0));
+        assert!(db.confirmation_has_right_boundary_assertion(0));
+        let re = &db.anchored_regexes()[0];
+
+        let unit = "provider=z3d5f7h9j2l4n6qox ";
+        let unit_len = unit.len();
+        let match_len = "provider=z3d5f7h9j2l4n6qo".len();
+        let same_line_55k = unit.repeat(2048);
+        let bytes_55k = same_line_55k.as_bytes();
+        let index_55k = CandidateMatchIndex::new(re, bytes_55k);
+        let mut steps_55k = 0usize;
+        for i in 0..2048 {
+            let scan_end = i * unit_len + match_len;
+            let (mut caps, _, _) = bounded_confirmation_captures_impl(
+                &db,
+                0,
+                re,
+                Some(&index_55k),
+                bytes_55k,
+                0,
+                scan_end,
+                &control,
+                Some(&mut steps_55k),
+            )
+            .unwrap();
+            let full = caps.next().and_then(|c| c.get(0)).expect("expected match");
+            assert_eq!(full.start(), i * unit_len);
+            assert_eq!(full.end(), scan_end);
+        }
+        assert_eq!(
+            steps_55k, 0,
+            "aligned same-line indexed lookups should perform zero meta scans"
+        );
+
+        // Leftward widening is preserved when `scan_start > 0` equals `span.start`.
+        let second_start = unit_len;
+        let second_end = unit_len + match_len;
+        let mut widen_steps = 0usize;
+        let (mut caps, _, _) = bounded_confirmation_captures_impl(
+            &db,
+            0,
+            re,
+            Some(&index_55k),
+            bytes_55k,
+            second_start,
+            second_end,
+            &control,
+            Some(&mut widen_steps),
+        )
+        .unwrap();
+        assert!(caps.next().is_none(), "span starting at scan_start > 0 must trigger widening");
+        assert_eq!(widen_steps, 0);
+
+        // 2. Dense same-line input > 64 KiB: `scan_start` cuts through earlier spans, so each
+        // unaligned window resynchronizes on its first match (<= 1 meta step per candidate).
+        let count_81k = 3000usize;
+        let same_line_81k = unit.repeat(count_81k);
+        let bytes_81k = same_line_81k.as_bytes();
+        let index_81k = CandidateMatchIndex::new(re, bytes_81k);
+        let mut steps_81k = 0usize;
+        let mut shifted_windows = 0usize;
+        for i in 0..count_81k {
+            let scan_end = i * unit_len + match_len;
+            let scan_start = scan_end.saturating_sub(65_536);
+            if scan_start > 0 {
+                shifted_windows += 1;
+            }
+            let (mut caps, _, _) = bounded_confirmation_captures_impl(
+                &db,
+                0,
+                re,
+                Some(&index_81k),
+                bytes_81k,
+                scan_start,
+                scan_end,
+                &control,
+                Some(&mut steps_81k),
+            )
+            .unwrap();
+            let full = caps.next().and_then(|c| c.get(0)).expect("expected >64 KiB match");
+            assert_eq!(full.start(), i * unit_len);
+            assert_eq!(full.end(), scan_end);
+        }
+        assert!(shifted_windows > 500, "test must exercise >64 KiB shifted windows");
+        assert!(
+            steps_81k <= shifted_windows,
+            "expected <= 1 resync meta step per shifted window ({shifted_windows}), got {steps_81k}"
+        );
+
+        // 3. Permanently shifted touching-match chain > 64 KiB: binary lifting over
+        // `context_chains` keeps repeated shifted windows amortized O(log N) instead of O(N^2).
+        let touching_db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+            "acme.touching-chain",
+            "Touching \\B chain",
+            format!(r"(?:([a-z0-9]{{16}})\B|!{heavy_alt}o)"),
+        ))])
+        .unwrap();
+        assert!(touching_db.uses_exact_superset(0));
+        assert!(touching_db.confirmation_has_right_boundary_assertion(0));
+        let touching_re = &touching_db.anchored_regexes()[0];
+
+        let mut touching_bytes = vec![b'z'; 80_000];
+        touching_bytes.push(b'!');
+        let touching_index = CandidateMatchIndex::new(touching_re, &touching_bytes);
+        let mut touching_steps = 0usize;
+        for k in 0..200usize {
+            let scan_end = 65_552 + k * 16;
+            // `scan_start % 16 == 1`, staying permanently shifted relative to `0, 16, 32, ...`.
+            let scan_start = scan_end - 65_535;
+            let (mut caps, _, _) = bounded_confirmation_captures_impl(
+                &touching_db,
+                0,
+                touching_re,
+                Some(&touching_index),
+                &touching_bytes,
+                scan_start,
+                scan_end,
+                &control,
+                Some(&mut touching_steps),
+            )
+            .unwrap();
+            // Shifted sequence ends at `scan_start + 16 * 4095 = scan_end - 15` (not `scan_end`).
+            assert!(caps.next().is_none());
+
+            // One byte earlier (`scan_end - 15`) DOES hit the shifted sequence endpoint.
+            let hit_end = scan_end - 15;
+            let (mut hit_caps, _, _) = bounded_confirmation_captures_impl(
+                &touching_db,
+                0,
+                touching_re,
+                Some(&touching_index),
+                &touching_bytes,
+                scan_start,
+                hit_end,
+                &control,
+                Some(&mut touching_steps),
+            )
+            .unwrap();
+            let hit =
+                hit_caps.next().and_then(|c| c.get(0)).expect("expected shifted endpoint hit");
+            assert_eq!(hit.start(), hit_end - 16);
+            assert_eq!(hit.end(), hit_end);
+        }
+        assert!(
+            touching_steps < 6_000,
+            "binary-lifted shifted chains should stay O(N) total, got {touching_steps} steps"
+        );
+
+        // 4. A longer full-buffer match starting earlier must shadow phantom sub-matches
+        // inside `pos..scan_end` for both indexed and unindexed confirmation.
+        let shadow_db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+            "acme.shadowed-submatch",
+            "Shadowed sub-match",
+            format!(r"(?:aaabbbbbbbbb|bb\B|{heavy_alt}o)"),
+        ))])
+        .unwrap();
+        assert!(shadow_db.uses_exact_superset(0));
+        assert!(shadow_db.confirmation_has_right_boundary_assertion(0));
+        let shadow_re = &shadow_db.anchored_regexes()[0];
+        let shadow_bytes = b"aaabbbbbbbbbX";
+        let shadow_index = CandidateMatchIndex::new(shadow_re, shadow_bytes);
+        for index in [None, Some(&shadow_index)] {
+            let (mut phantom, _, _) = bounded_confirmation_captures_with_control(
+                &shadow_db,
+                0,
+                shadow_re,
+                index,
+                shadow_bytes,
+                0,
+                5,
+                &control,
+            )
+            .unwrap();
+            assert!(
+                phantom.next().is_none(),
+                "straddling match 0..12 must shadow phantom sub-match 3..5"
+            );
+
+            let (mut full_caps, _, _) = bounded_confirmation_captures_with_control(
+                &shadow_db,
+                0,
+                shadow_re,
+                index,
+                shadow_bytes,
+                0,
+                12,
+                &control,
+            )
+            .unwrap();
+            let full = full_caps.next().and_then(|c| c.get(0)).expect("expected 0..12 match");
+            assert_eq!(full.start(), 0);
+            assert_eq!(full.end(), 12);
+        }
+    }
+
+    #[test]
+    fn segment_local_right_context_index_supports_full_source_boundaries_and_avoids_rescan() {
+        use kingfisher_rules::{Rule, RuleSyntax, RulesDatabase};
+
+        let heavy_alt = "(?:a?a?a?a?a?a?a?a?a?a?){0,400}";
+        let control = crate::ScanControl::default();
+
+        // 1. Dense same-line run inside a strict segment subrange (`range.start > 0` and
+        // `range.end < input.len()`): resolves aligned candidates with zero meta steps, preserves
+        // leftward widening when `scan_start == span.start`, and falls back when widened before
+        // `range.start`.
+        let non_wb_db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+            "acme.segment-non-wb",
+            "Segment \\B",
+            format!(r"provider=(?:([a-z0-9]{{16}})\B|{heavy_alt}o)"),
+        ))])
+        .unwrap();
+        assert!(non_wb_db.uses_exact_superset(0));
+        assert!(non_wb_db.confirmation_has_right_boundary_assertion(0));
+        let non_wb_re = &non_wb_db.anchored_regexes()[0];
+
+        let unit = "provider=z3d5f7h9j2l4n6qox ";
+        let unit_len = unit.len();
+        let match_len = "provider=z3d5f7h9j2l4n6qo".len();
+        let prefix = "prefix_pad_";
+        let suffix = "tail_pad";
+        let mut buf = String::from(prefix);
+        let seg_start = buf.len();
+        for _ in 0..512 {
+            buf.push_str(unit);
+        }
+        // Place a match whose endpoint lands exactly at `seg_end`, with its trailing word char
+        // `'x'` just past `seg_end` inside the full buffer.
+        let boundary_match_start = buf.len();
+        buf.push_str("provider=z3d5f7h9j2l4n6qo");
+        let seg_end = buf.len();
+        buf.push('x');
+        buf.push_str(suffix);
+        let bytes = buf.as_bytes();
+
+        let seg_index = CandidateMatchIndex::new_in_range_with_context(
+            &non_wb_db,
+            0,
+            bytes,
+            seg_start..seg_end,
+        );
+        assert!(seg_index.has_full_source_context());
+
+        let mut steps = 0usize;
+        for i in 1..512 {
+            let scan_end = seg_start + i * unit_len + match_len;
+            let (mut caps, _, _) = bounded_confirmation_captures_impl(
+                &non_wb_db,
+                0,
+                non_wb_re,
+                Some(&seg_index),
+                bytes,
+                seg_start,
+                scan_end,
+                &control,
+                Some(&mut steps),
+            )
+            .unwrap();
+            let full = caps.next().and_then(|c| c.get(0)).expect("expected segment match");
+            assert_eq!(full.start(), seg_start + i * unit_len);
+            assert_eq!(full.end(), scan_end);
+        }
+        // Endpoint at `seg_end` relies on the trailing `'x'` at `bytes[seg_end]` past the segment.
+        let (mut end_caps, _, _) = bounded_confirmation_captures_impl(
+            &non_wb_db,
+            0,
+            non_wb_re,
+            Some(&seg_index),
+            bytes,
+            seg_start,
+            seg_end,
+            &control,
+            Some(&mut steps),
+        )
+        .unwrap();
+        let end_full = end_caps.next().and_then(|c| c.get(0)).expect("expected match at seg_end");
+        assert_eq!(end_full.start(), boundary_match_start);
+        assert_eq!(end_full.end(), seg_end);
+        assert_eq!(steps, 0, "segment-local full-context index should need zero meta steps");
+
+        // `scan_start == seg_start == span.start > 0` triggers leftward widening; widening to
+        // `scan_start < seg_start` falls back cleanly and confirms the first match.
+        let first_end = seg_start + match_len;
+        let (mut widen_caps, _, _) = bounded_confirmation_captures_impl(
+            &non_wb_db,
+            0,
+            non_wb_re,
+            Some(&seg_index),
+            bytes,
+            seg_start,
+            first_end,
+            &control,
+            None,
+        )
+        .unwrap();
+        assert!(widen_caps.next().is_none());
+        let (mut widened_caps, _, _) = bounded_confirmation_captures_impl(
+            &non_wb_db,
+            0,
+            non_wb_re,
+            Some(&seg_index),
+            bytes,
+            0,
+            first_end,
+            &control,
+            None,
+        )
+        .unwrap();
+        let widened_full = widened_caps.next().and_then(|c| c.get(0)).expect("widened match");
+        assert_eq!(widened_full.start(), seg_start);
+        assert_eq!(widened_full.end(), first_end);
+
+        // Legacy sliced `CandidateMatchIndex::new_in_range` must NOT claim full-source context.
+        let sliced_index = CandidateMatchIndex::new_in_range(non_wb_re, bytes, seg_start..seg_end);
+        assert!(!sliced_index.has_full_source_context());
+        let (mut fallback_caps, _, _) = bounded_confirmation_captures_impl(
+            &non_wb_db,
+            0,
+            non_wb_re,
+            Some(&sliced_index),
+            bytes,
+            seg_start,
+            seg_end,
+            &control,
+            None,
+        )
+        .unwrap();
+        let fallback_full =
+            fallback_caps.next().and_then(|c| c.get(0)).expect("fallback must still find seg_end");
+        assert_eq!(fallback_full.start(), boundary_match_start);
+        assert_eq!(fallback_full.end(), seg_end);
+
+        // 2. Artificial BOF/EOF at `range.start` and `range.end` must NOT fabricate `\b` matches.
+        let wb_db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+            "acme.segment-wb",
+            "Segment \\b",
+            format!(r"\bprovider=(?:([a-z0-9]{{16}})\b|{heavy_alt}o)"),
+        ))])
+        .unwrap();
+        assert!(wb_db.uses_exact_superset(0));
+        assert!(wb_db.confirmation_has_right_boundary_assertion(0));
+        let wb_re = &wb_db.anchored_regexes()[0];
+
+        // Leading `'x'` breaks `\b` at `range.start`; trailing `'x'` breaks `\b` at `range.end`.
+        let wb_input = b"xprovider=z3d5f7h9j2l4n6qo provider=z3d5f7h9j2l4n6qox";
+        let wb_range = 1..(wb_input.len() - 1);
+        // Confirm a naive sliced index WOULD fabricate both matches on `&wb_input[wb_range]`.
+        assert_eq!(wb_re.find_iter(&wb_input[wb_range.clone()]).count(), 2);
+        let wb_seg_index =
+            CandidateMatchIndex::new_in_range_with_context(&wb_db, 0, wb_input, wb_range.clone());
+        assert!(wb_seg_index.spans.is_empty(), "full-context segment index must reject both");
+        for scan_end in [1 + match_len, wb_range.end] {
+            let mut wb_steps = 0usize;
+            let (mut caps, _, _) = bounded_confirmation_captures_impl(
+                &wb_db,
+                0,
+                wb_re,
+                Some(&wb_seg_index),
+                wb_input,
+                wb_range.start,
+                scan_end,
+                &control,
+                Some(&mut wb_steps),
+            )
+            .unwrap();
+            assert!(caps.next().is_none(), "artificial boundary at {scan_end} must not match");
+            assert_eq!(wb_steps, 0);
+        }
+
+        // 3. A match starting inside `range` and straddling past `range.end` shadows phantom
+        // sub-matches inside `range`.
+        let shadow_db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+            "acme.segment-shadow",
+            "Segment shadow",
+            format!(r"(?:aaabbbbbbbbb|bb\B|{heavy_alt}o)"),
+        ))])
+        .unwrap();
+        let shadow_re = &shadow_db.anchored_regexes()[0];
+        let shadow_input = b"!!aaabbbbbbbbbX";
+        let shadow_seg_index =
+            CandidateMatchIndex::new_in_range_with_context(&shadow_db, 0, shadow_input, 2..10);
+        let mut shadow_steps = 0usize;
+        let (mut phantom, _, _) = bounded_confirmation_captures_impl(
+            &shadow_db,
+            0,
+            shadow_re,
+            Some(&shadow_seg_index),
+            shadow_input,
+            2,
+            7,
+            &control,
+            Some(&mut shadow_steps),
+        )
+        .unwrap();
+        assert!(phantom.next().is_none(), "straddling 2..14 match must shadow 5..7 sub-match");
+        assert_eq!(shadow_steps, 0);
+
+        // 4. Shifted touching-match chain inside a strict subrange stays O(N) via `context_chains`.
+        let touching_db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+            "acme.segment-touching-chain",
+            "Segment touching \\B chain",
+            format!(r"(?:([a-z0-9]{{16}})\B|!{heavy_alt}o)"),
+        ))])
+        .unwrap();
+        let touching_re = &touching_db.anchored_regexes()[0];
+        let mut touching_bytes = vec![b' '; 100];
+        let t_seg_start = touching_bytes.len();
+        touching_bytes.extend(std::iter::repeat_n(b'z', 80_000));
+        let t_seg_end = touching_bytes.len();
+        touching_bytes.extend_from_slice(b"!tail");
+        let touching_seg_index = CandidateMatchIndex::new_in_range_with_context(
+            &touching_db,
+            0,
+            &touching_bytes,
+            t_seg_start..t_seg_end,
+        );
+        let mut touching_steps = 0usize;
+        for k in 0..200usize {
+            let scan_end = t_seg_start + 65_552 + k * 16;
+            let scan_start = scan_end - 65_535;
+            let (mut caps, _, _) = bounded_confirmation_captures_impl(
+                &touching_db,
+                0,
+                touching_re,
+                Some(&touching_seg_index),
+                &touching_bytes,
+                scan_start,
+                scan_end,
+                &control,
+                Some(&mut touching_steps),
+            )
+            .unwrap();
+            assert!(caps.next().is_none());
+
+            let hit_end = scan_end - 15;
+            let (mut hit_caps, _, _) = bounded_confirmation_captures_impl(
+                &touching_db,
+                0,
+                touching_re,
+                Some(&touching_seg_index),
+                &touching_bytes,
+                scan_start,
+                hit_end,
+                &control,
+                Some(&mut touching_steps),
+            )
+            .unwrap();
+            let hit = hit_caps.next().and_then(|c| c.get(0)).expect("expected shifted hit");
+            assert_eq!(hit.start(), hit_end - 16);
+            assert_eq!(hit.end(), hit_end);
+        }
+        assert!(
+            touching_steps < 6_000,
+            "segment-local shifted chains should stay O(N) total, got {touching_steps} steps"
+        );
     }
 
     #[test]
@@ -1212,7 +2282,7 @@ mod tests {
             assert!(!regex.is_match(&bytes[short_start + 1..]));
             assert_eq!(regex.is_match(&bytes[short_start..]), expected);
             for start in [short_start + 1, short_start] {
-                assert!(bounded_endpoint_can_match(
+                assert!(bounded_endpoint_can_match_regex(
                     &regex,
                     maximum,
                     &bytes[start..],
@@ -1223,7 +2293,7 @@ mod tests {
 
             let complete_start = short_start - 1;
             assert_eq!(
-                bounded_endpoint_can_match(
+                bounded_endpoint_can_match_regex(
                     &regex,
                     maximum,
                     &bytes[complete_start..],
@@ -1233,7 +2303,7 @@ mod tests {
             );
             assert_eq!(endpoint_match, Some(expected));
             assert_eq!(
-                bounded_endpoint_can_match(&regex, maximum, &bytes[1..], &mut endpoint_match),
+                bounded_endpoint_can_match_regex(&regex, maximum, &bytes[1..], &mut endpoint_match),
                 expected
             );
         }
@@ -1924,8 +2994,9 @@ mod tests {
             &db,
             plain_idx,
             false,
+            input,
             8,
-            &input[8..end],
+            end,
             &mut endpoint_match,
         ));
     }
