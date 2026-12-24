@@ -317,6 +317,11 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
     mut progress: Option<&mut ProgressBar>,
     on_repo: &mut (dyn FnMut(&str, Option<u64>) -> Result<()> + Send),
 ) -> Result<Vec<String>> {
+    // `Url::join` replaces the last path segment unless the base ends with a slash.
+    let mut api_url = api_url;
+    if !api_url.path().ends_with('/') {
+        api_url.set_path(&format!("{}/", api_url.path()));
+    }
     let excludes = build_exclude_matcher(&specifiers.exclude_repos);
     let client = reqwest::Client::builder()
         .resource_timeout(Duration::from_secs(30))
@@ -484,6 +489,54 @@ mod tests {
         assert!(
             !server.received_requests().await.unwrap()[0].headers.contains_key("authorization")
         );
+    }
+
+    #[tokio::test]
+    async fn enumeration_accepts_api_urls_without_a_trailing_slash() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path, query_param},
+        };
+        let server = MockServer::start().await;
+        let mut expected = Vec::new();
+        for (endpoint, name) in [("users/alice", "alice/tool"), ("orgs/acme", "acme/repo")] {
+            let clone_url = format!("{}/gitea/{name}.git", server.uri());
+            for (page, body) in [
+                ("1", serde_json::json!([{"id": 1, "clone_url": clone_url, "full_name": name}])),
+                ("2", serde_json::json!([])),
+            ] {
+                Mock::given(method("GET"))
+                    .and(path(format!("/gitea/api/v1/{endpoint}/repos")))
+                    .and(query_param("page", page))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .mount(&server)
+                    .await;
+            }
+            expected.push(clone_url);
+        }
+        expected.sort();
+        Mock::given(method("GET"))
+            .and(path("/gitea/api/v1/user/orgs"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{"username": "acme"}])),
+            )
+            .mount(&server)
+            .await;
+        let specifiers = RepoSpecifiers {
+            user: vec!["alice".into()],
+            organization: Vec::new(),
+            all_organizations: true,
+            repo_filter: RepoType::All,
+            exclude_repos: Vec::new(),
+        };
+        temp_env::async_with_vars([("KF_GITEA_TOKEN", Some("fixture"))], async {
+            for suffix in ["/gitea/api/v1/", "/gitea/api/v1"] {
+                let api_url = Url::parse(&format!("{}{suffix}", server.uri())).unwrap();
+                let repos = enumerate_repo_urls(&specifiers, api_url, false, None).await.unwrap();
+                assert_eq!(repos, expected, "{suffix}");
+            }
+        })
+        .await;
     }
 
     #[test]
