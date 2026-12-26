@@ -25,7 +25,7 @@ The manifests currently prepare these releases; a Git tag does not override Carg
 | `kingfisher-core` | `3.0.1` | `kingfisher_core` library |
 | `kingfisher-rules` | `5.0.1` | `kingfisher_rules` library |
 | `kingfisher-scanner` | `6.0.1` | `kingfisher_scanner` library |
-| `kingfisher-bin` | `2.25.0` | `kingfisher` executable and library |
+| `kingfisher-bin` | `2.25.1` | `kingfisher` executable and library |
 
 The Python SDK (`kingfisher-secret-scanner`) is independently versioned at
 `1.7.5` in `crates/kingfisher-python/Cargo.toml`. Python modules share that version.
@@ -104,7 +104,7 @@ Makefile targets mount this directory read-only; source builds remain explicit.
 After publishing, consumers can install the CLI with:
 
 ```sh
-cargo install --locked kingfisher-bin --version 2.25.0
+cargo install --locked kingfisher-bin --version 2.25.1
 ```
 
 This installs the `kingfisher` command. See [library usage](LIBRARY.md#quick-start)
@@ -253,7 +253,7 @@ cargo test --locked -p kingfisher-scanner --all-features
 ```
 
 Compare each library against its last published version with and without optional
-features. For the 2.25.0 release, use these baselines with a version of
+features. For the 2.25.1 release, use these baselines with a version of
 `cargo-semver-checks` compatible with the workspace toolchain.
 
 ```sh
@@ -694,7 +694,7 @@ Python 3.11+ is required for the publishing helper. From a clean checkout contai
 only tracked inputs, build fresh verified archives and inspect the plan without publishing:
 
 ```sh
-python3 scripts/publish-crates.py --package --tag v2.25.0
+python3 scripts/publish-crates.py --package --tag v2.25.1
 python3 -m unittest discover -s scripts/tests -v
 ```
 
