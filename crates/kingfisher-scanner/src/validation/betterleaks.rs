@@ -1553,7 +1553,10 @@ impl Evaluator<'_> {
             }
         }
         if let Some(body) = args.get(2) {
-            request = request.body(body.as_string());
+            // Send byte buffers unchanged; `as_bytes` only falls back to the
+            // string form for non-byte values, so signed or encrypted
+            // payloads are not corrupted by a lossy UTF-8 conversion.
+            request = request.body(body.as_bytes().to_vec());
         }
 
         // Resolve deferred header/URL/builder errors before marking submission.
@@ -1603,7 +1606,8 @@ impl Evaluator<'_> {
             }
             body.extend_from_slice(&chunk);
         }
-        let body = String::from_utf8_lossy(&body).into_owned();
+        let body_bytes = body;
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
         let json = expr_json::decode(&body, self.upstream_semantics)
             .unwrap_or_else(|_| Value::Object(BTreeMap::new()));
         if records_fastly_usage
@@ -1635,6 +1639,9 @@ impl Evaluator<'_> {
         Ok(Value::Object(BTreeMap::from([
             ("status".to_string(), Value::Integer(i64::from(status.as_u16()))),
             ("body".to_string(), Value::String(body)),
+            // Raw response bytes alongside the lossy text `body`, so rules
+            // can verify signed or encrypted payloads byte-for-byte.
+            ("body_bytes".to_string(), Value::bytes(body_bytes)),
             ("json".to_string(), json),
             ("headers".to_string(), Value::Object(headers)),
         ])))
@@ -5105,6 +5112,50 @@ mod tests {
             evaluator.eval(&expression).await.unwrap(),
             Value::String("\"a\\\"b\"".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn http_byte_bodies_are_sent_and_exposed_unchanged() {
+        use axum::{body::Bytes, routing::post};
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let captured = received.clone();
+        let app = Router::new().route(
+            "/echo",
+            post(move |body: Bytes| {
+                let captured = captured.clone();
+                async move {
+                    *captured.lock().unwrap() = body.to_vec();
+                    body
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // 0x00 0xff 0x80 0x41 is not valid UTF-8; neither direction may
+        // replace the invalid bytes with U+FFFD.
+        let expression = format!(
+            r#"let r = http.post("{endpoint}/echo", {{"Content-Type": "application/octet-stream"}}, hex.decode("00ff8041"));
+               r.status == 200 && hex.encode(r.body_bytes) == "00ff8041"
+                 ? {{"result": "valid"}} : {{"result": "invalid"}}"#
+        );
+        let outcome =
+            validate(&program(&expression), &[], &LiquidObject::new(), &Client::new(), true).await;
+        assert!(outcome.valid, "{}", outcome.body);
+        assert_eq!(*received.lock().unwrap(), [0x00, 0xff, 0x80, 0x41]);
+
+        // String bodies keep their existing wire form.
+        let expression = format!(
+            r#"let r = http.post("{endpoint}/echo", {{}}, "plain text");
+               r.body == "plain text" && hex.encode(r.body_bytes) == "706c61696e2074657874"
+                 ? {{"result": "valid"}} : {{"result": "invalid"}}"#
+        );
+        let outcome =
+            validate(&program(&expression), &[], &LiquidObject::new(), &Client::new(), true).await;
+        server.abort();
+        assert!(outcome.valid, "{}", outcome.body);
+        assert_eq!(*received.lock().unwrap(), b"plain text");
     }
 
     #[tokio::test]

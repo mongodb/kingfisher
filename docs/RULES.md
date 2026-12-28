@@ -348,7 +348,10 @@ rules:
   before using them in a comparison chain or an omitted-true-branch ternary
   such as `condition ?: fallback`, which can evaluate an operand twice. The example
   uses optional field access, type guards, and `all` with `#` as the current array element.
-  HTTP helpers expose `status`, `json`, `body`, and lowercase response `headers`.
+  HTTP helpers expose `status`, `json`, `body`, `body_bytes`, and lowercase response
+  `headers`. `body` is the response decoded as UTF-8 with invalid bytes replaced;
+  `body_bytes` holds the original response bytes, for signed or encrypted payloads.
+  A byte-buffer request body (for example from `hex.decode`) is sent unchanged.
   Use `http.get(url, headers)` for read-only probes and `http.post(url, headers, body)`
   when the provider uses a read-only POST. Keep the destination fixed or explicitly allowlisted.
 
