@@ -8,7 +8,7 @@ For native JavaScript/TypeScript and VS Code embedding, see the [Node SDK](JAVAS
 The prepared library releases are **kingfisher-core 3.0.1**,
 **kingfisher-rules 5.0.1**, and **kingfisher-scanner 6.0.1**.
 They require Rust **1.99** or newer and are versioned independently of the
-`kingfisher-bin` CLI (**2.25.0** in this checkout). See [publishing](PUBLISHING.md) and the
+`kingfisher-bin` CLI (**2.25.1** in this checkout). See [publishing](PUBLISHING.md) and the
 [dependency modernization migration](#dependency-modernization-migration).
 
 ## Crate Overview
@@ -146,7 +146,7 @@ kingfisher scan path/to/project --no-validate --redact --format json --no-update
 ```
 
 For the `kingfisher-bin` library example in your own application, use
-`kingfisher = { package = "kingfisher-bin", version = "2.25.0" }` and `anyhow = "1"`.
+`kingfisher = { package = "kingfisher-bin", version = "2.25.1" }` and `anyhow = "1"`.
 The focused library examples use the crate versions listed above;
 `kingfisher-rules` and `kingfisher-scanner` examples also use `anyhow = "1"`.
 
@@ -957,7 +957,7 @@ input limits and bound worker counts for untrusted or large workloads.
 The full application's library is available separately:
 
 ```toml
-kingfisher = { package = "kingfisher-bin", version = "2.25.0" }
+kingfisher = { package = "kingfisher-bin", version = "2.25.1" }
 ```
 
 It carries CLI dependencies and all validator features. The stable embedding

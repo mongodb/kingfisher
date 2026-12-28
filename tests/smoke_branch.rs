@@ -816,6 +816,38 @@ fn remote_branch_scans_use_narrow_caches_separate_from_full_clones() -> Result<(
 }
 
 #[test]
+fn sha256_history_reports_the_commit_that_added_a_deleted_secret() -> Result<()> {
+    let dir = tempdir()?;
+    let repo = gix::ThreadSafeRepository::init_opts(
+        dir.path(),
+        gix::create::Kind::WithWorktree,
+        gix::create::Options { object_hash: Some(gix::hash::Kind::Sha256), ..Default::default() },
+        gix::open::Options::isolated(),
+    )?
+    .to_thread_local();
+    let sig = fixture::signature("tester", "tester@example.invalid");
+    let mut tree = repo.empty_tree().edit()?;
+    let empty_tree = tree.write()?.detach();
+    let token = repo.write_blob(GITHUB_TOKEN_LINE)?.detach();
+    fixture::insert(&mut tree, "secret.txt", token, 0o100644)?;
+    let secret_tree = tree.write()?.detach();
+
+    let base = fixture::commit(&repo, Some("HEAD"), &sig, &sig, "base", &empty_tree, &[])?;
+    let added = fixture::commit(&repo, Some("HEAD"), &sig, &sig, "add", &secret_tree, &[&base])?;
+    fixture::commit(&repo, Some("HEAD"), &sig, &sig, "remove", &empty_tree, &[&added])?;
+
+    Command::new(assert_cmd::cargo::cargo_bin!("kingfisher"))
+        .arg("scan")
+        .arg(dir.path())
+        .args(["--since-commit", &base.to_string(), "--branch", "HEAD"])
+        .args(["--rule", "github", "--no-validate", "--no-update-check", "--format", "toon"])
+        .assert()
+        .code(200)
+        .stdout(contains(GITHUB_TOKEN_VALUE).and(contains(added.to_string())));
+    Ok(())
+}
+
+#[test]
 fn since_commit_excludes_baseline_ancestry_and_keeps_intermediate_changes() -> Result<()> {
     let temp = tempdir()?;
     let repo = gix::init_bare(temp.path())?;

@@ -2289,21 +2289,21 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                     bail!("blob-read timeout (repo: {})", repo_path.display());
                 }
 
-                let blob_id = md.blob_oid;
+                let git_oid = md.blob_oid;
                 // Check the indexed size, or read the header when needed to
                 // enforce max_blob_size and route large decodes through the
                 // bounded large-decode pool.
                 let expected_size = match md.indexed_size {
                     Some(size) => Some(size.get()),
                     None if max_blob_size.is_some() || md.retained_data.is_none() => {
-                        Some(repo.find_header(blob_id)?.size())
+                        Some(repo.find_header(git_oid)?.size())
                     }
                     None => None,
                 };
                 if let (Some(size), Some(limit)) = (expected_size, max_blob_size)
                     && size > limit
                 {
-                    debug!(blob = %blob_id, size, limit, repo = %repo_path.display(),
+                    debug!(blob = %git_oid, size, limit, repo = %repo_path.display(),
                         "Skipping Git blob larger than the maximum file size");
                     return Ok(Box::new(std::iter::empty()));
                 }
@@ -2337,9 +2337,9 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                                 &decode_bufs,
                                 &large_decode_pool,
                             );
-                            let kind = repo.objects.find(&blob_id, &mut pooled.data)?.kind;
+                            let kind = repo.objects.find(&git_oid, &mut pooled.data)?.kind;
                             if kind != gix::object::Kind::Blob {
-                                bail!("expected Git blob for {blob_id}, got {kind:?}");
+                                bail!("expected Git blob for {git_oid}, got {kind:?}");
                             }
                             let native_scan = md
                                 .prepass_scan
@@ -2349,6 +2349,11 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                             (DecodedGitBytes::Pooled(pooled), native_scan)
                         }
                     };
+                // Git's SHA-1 blob hash already equals the full-content BlobId.
+                let blob_id = match git_oid {
+                    gix::ObjectId::Sha1(_) => BlobId::from(git_oid),
+                    _ => BlobId::compute_from_bytes(decoded.as_slice()),
+                };
                 let is_pdf = has_pdf_magic(decoded.as_slice());
 
                 // Try PDF text or archive extraction if any first-seen path looks like
@@ -2406,12 +2411,7 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                                         .unwrap_or_else(
                                             || Origin::from_git_repo(Arc::clone(&repo_path)).into(),
                                         );
-                                    return (
-                                        origin,
-                                        Blob::new(BlobId::from(&blob_id), entry_bytes),
-                                        None,
-                                        pages,
-                                    );
+                                    return (origin, Blob::new(blob_id, entry_bytes), None, pages);
                                 }
                                 let entry_suffix =
                                     archive_entry_suffix(&entry_logical, &archive_path);
@@ -2450,7 +2450,7 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                 match decoded {
                     DecodedGitBytes::Owned(data) => {
                         let raw_buffer = (data.as_ptr(), data.len());
-                        let blob = Blob::new(BlobId::from(&blob_id), data);
+                        let blob = Blob::new(blob_id, data);
                         // Unicode normalization replaces the original buffer. The prepass proof
                         // is only valid for the bytes it actually scanned.
                         let unchanged = (blob.bytes().as_ptr(), blob.len()) == raw_buffer;
@@ -2472,11 +2472,7 @@ impl<'a> rayon::iter::ParallelIterator for GitRepoResultIter<'a> {
                     }
                     DecodedGitBytes::Pooled(buf) => {
                         let context = LoadedBlobContext {
-                            pooled_git_blob: Some(PooledGitBlob {
-                                id: BlobId::from(&blob_id),
-                                buf,
-                                native_scan,
-                            }),
+                            pooled_git_blob: Some(PooledGitBlob { id: blob_id, buf, native_scan }),
                             ..Default::default()
                         };
                         Ok(Box::new(std::iter::once((
@@ -4784,18 +4780,29 @@ mod tests {
     }
 
     #[test]
-    fn git_blob_loader_pools_unretained_buffers_and_preserves_git_blob_id() -> Result<()> {
+    fn git_blob_loader_pools_unretained_buffers_and_preserves_full_content_id() -> Result<()> {
+        check_pooled_git_blob(gix::hash::Kind::Sha1)?;
+        check_pooled_git_blob(gix::hash::Kind::Sha256)
+    }
+
+    fn check_pooled_git_blob(hash: gix::hash::Kind) -> Result<()> {
         let temp = tempdir()?;
-        let repo = gix::init_bare(temp.path())?;
-        // Use a > 128 KiB blob so BlobId::new (first/last 64 KiB sample) differs from Git's OID.
+        let repo = gix::ThreadSafeRepository::init_opts(
+            temp.path(),
+            gix::create::Kind::Bare,
+            gix::create::Options { object_hash: Some(hash), ..Default::default() },
+            gix::open::Options::isolated(),
+        )?
+        .to_thread_local();
+        // Use a > 128 KiB blob so BlobId::new samples the contents.
         let mut payload = vec![b'x'; 200 * 1024];
         payload[100 * 1024] = b'Z';
         let oid = repo.write_blob(&payload)?.detach();
-        let expected_id = super::BlobId::from(&oid);
+        let expected_id = super::BlobId::compute_from_bytes(&payload);
         assert_ne!(
             super::BlobId::new(&payload),
             expected_id,
-            "large blob must distinguish Git OID from sampled BlobId::new"
+            "large blob must distinguish the full hash from sampled BlobId::new"
         );
 
         let blobs = GitBlobSource::Precomputed(vec![super::GitBlobMetadata {

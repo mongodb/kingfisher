@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v2.25.1]
+
+### Fixed
+
+- Fix local Git history and commit range scans in SHA-256 repositories.
+
 ## [v2.25.0]
 
 ### Changed
