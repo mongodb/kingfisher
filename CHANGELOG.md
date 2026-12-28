@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Betterleaks validators no longer corrupt binary HTTP bodies: a byte-buffer
+  `http.post` body is sent unchanged instead of being converted to UTF-8 text,
+  and HTTP responses expose the original bytes as `body_bytes` alongside the
+  existing lossy-text `body` and `json` fields.
+
 ## [v2.25.0]
 
 ### Changed
