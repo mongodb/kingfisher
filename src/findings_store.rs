@@ -1115,4 +1115,40 @@ mod tests {
         store.record(vec![msg_a, msg_b], true);
         assert_eq!(store.get_matches().len(), 2);
     }
+
+    #[test]
+    fn spill_preserves_runtime_hidden_rule_visibility_for_managed_baselines() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let shared_rule = rule("custom.specificity", true, Vec::new());
+        let mut suppressed_rule = shared_rule.as_ref().clone();
+        suppressed_rule.suppress_runtime_reporting();
+        let suppressed_rule = Arc::new(suppressed_rule);
+        assert!(!suppressed_rule.visible());
+
+        let mut store = FindingsStore::new(root.path().to_path_buf());
+        store.record_rules(&[Arc::clone(&shared_rule)]);
+        store.enable_spilling()?;
+
+        let mut msg = spill_message(suppressed_rule, "suppressed-token", 0);
+        msg.0 = Arc::new(super::OriginSet::single(super::Origin::from_file(
+            root.path().join("suppressed.txt"),
+        )));
+        msg.2.visible = false;
+        store.record(vec![msg], false);
+        store.spill_pending()?;
+        store.restore_spilled()?;
+
+        assert_eq!(store.get_matches().len(), 1);
+        assert!(!store.get_matches()[0].2.rule.visible());
+        assert!(!store.get_matches()[0].2.visible);
+
+        let managed = crate::baseline::build_managed_baseline(
+            &store,
+            &crate::baseline::BaselineFile::default(),
+            &[root.path().to_path_buf()],
+        )?;
+        assert!(managed.repositories.is_empty());
+        Ok(())
+    }
 }

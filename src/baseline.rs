@@ -516,13 +516,25 @@ pub(crate) fn apply_loaded_baseline_for_scan(
 /// Builds a v2 baseline from the successfully scanned roots.
 ///
 /// Existing v2 repositories outside `roots` are preserved. Repositories in
-/// `roots` are replaced with exactly the findings encountered in this scan.
-/// Legacy entries are migrated to repository-scoped entries for the current
-/// scan and removed from the resulting file.
+/// `roots` are replaced with exactly the reportable findings encountered in
+/// this scan (hidden helper rules with `visible: false` are omitted by
+/// default). Legacy entries are migrated to repository-scoped entries for the
+/// current scan and removed from the resulting file.
 pub fn build_managed_baseline(
     store: &FindingsStore,
     baseline: &BaselineFile,
     roots: &[PathBuf],
+) -> Result<BaselineFile> {
+    build_managed_baseline_with_options(store, baseline, roots, false)
+}
+
+/// Builds a v2 baseline from the successfully scanned roots, optionally
+/// including hidden helper-rule matches when `include_hidden_findings` is set.
+pub fn build_managed_baseline_with_options(
+    store: &FindingsStore,
+    baseline: &BaselineFile,
+    roots: &[PathBuf],
+    include_hidden_findings: bool,
 ) -> Result<BaselineFile> {
     validate_baseline(baseline)?;
     let resolver = ScopeResolver::new(store, roots);
@@ -550,10 +562,14 @@ pub fn build_managed_baseline(
 
     for message in store.get_matches() {
         let (origins, _blob, finding) = message.as_ref();
+        let include_in_baseline = include_hidden_findings || finding.rule.visible();
         let rule_id = finding.rule.id().to_string();
         let line = finding.location.resolved_source_span().start.line;
         for context in resolver.all_contexts(origins, None) {
             scanned.insert(context.repository_id.clone());
+            if !include_in_baseline {
+                continue;
+            }
             let key = (
                 context.repository_id,
                 context.path.clone(),
@@ -1077,6 +1093,157 @@ repositories:
         exact.register_repo_link(root.clone(), "https://example.com/team/repo.git".into());
         apply_loaded_baseline(&mut exact, &baseline, std::slice::from_ref(&root))?;
         assert!(!exact.get_matches()[0].as_ref().2.visible);
+        Ok(())
+    }
+
+    fn make_match_for_rule(
+        rule: Arc<Rule>,
+        fingerprint: u64,
+        file_path: &Path,
+        visible: bool,
+    ) -> crate::findings_store::FindingsStoreMessage {
+        let origin = OriginSet::single(Origin::from_file(file_path.to_path_buf()));
+        let blob = BlobMetadata {
+            id: BlobId::new(b"blob"),
+            num_bytes: 16,
+            mime_essence: None,
+            language: None,
+        };
+        let m = Match {
+            location: Location::with_source_span(
+                OffsetSpan::from_range(0..4),
+                Some(SourceSpan {
+                    start: SourcePoint { line: 1, column: 1 },
+                    end: SourcePoint { line: 1, column: 5 },
+                }),
+            ),
+            groups: SerializableCaptures {
+                captures: smallvec![SerializableCapture {
+                    name: None,
+                    match_number: 0,
+                    start: 0,
+                    end: 4,
+                    value: Arc::from("abcd"),
+                }],
+            },
+            blob_id: blob.id,
+            finding_fingerprint: fingerprint,
+            rule,
+            validation_response_body: None,
+            validation_response_status: 0,
+            validation_success: false,
+            validation_outcome: kingfisher_core::ValidationOutcome::NotAttempted,
+            calculated_entropy: 3.5,
+            visible,
+            is_base64: false,
+            dependent_captures: Default::default(),
+            ambiguous_dependencies: Default::default(),
+            dependency_candidates: Default::default(),
+            utf16_columns: None,
+        };
+        (Arc::new(origin), Arc::new(blob), m)
+    }
+
+    #[test]
+    fn managed_baseline_omits_hidden_helper_matches_by_default_and_preserves_baselined_visible()
+    -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path().to_path_buf();
+        let mut visible_syntax = test_rule().syntax().clone();
+        visible_syntax.id = "custom.visible".into();
+        visible_syntax.visible = true;
+        let visible_rule = Arc::new(Rule::new(visible_syntax));
+
+        let mut helper_syntax = test_rule().syntax().clone();
+        helper_syntax.id = "custom.helper".into();
+        helper_syntax.visible = false;
+        let helper_rule = Arc::new(Rule::new(helper_syntax));
+
+        let mut store = FindingsStore::new(root.clone());
+        store.record(
+            vec![
+                make_match_for_rule(
+                    Arc::clone(&visible_rule),
+                    0x1111_u64,
+                    &root.join("secret.txt"),
+                    true,
+                ),
+                make_match_for_rule(
+                    Arc::clone(&helper_rule),
+                    0x2222_u64,
+                    &root.join("storage.txt"),
+                    false,
+                ),
+            ],
+            false,
+        );
+
+        let managed =
+            build_managed_baseline(&store, &BaselineFile::default(), std::slice::from_ref(&root))?;
+        assert_eq!(managed.repositories.len(), 1);
+        assert_eq!(managed.repositories[0].findings.len(), 1);
+        assert_eq!(managed.repositories[0].findings[0].rule_id, "custom.visible");
+
+        // Re-running after apply_loaded_baseline suppresses the visible match must
+        // preserve the visible finding while continuing to omit the hidden helper.
+        apply_loaded_baseline(&mut store, &managed, std::slice::from_ref(&root))?;
+        assert!(!store.get_matches()[0].as_ref().2.visible);
+        assert!(!store.get_matches()[1].as_ref().2.visible);
+
+        let rerun = build_managed_baseline(&store, &managed, std::slice::from_ref(&root))?;
+        assert_eq!(rerun, managed);
+
+        // Opting into hidden findings explicitly includes the helper rule.
+        let with_hidden = build_managed_baseline_with_options(
+            &store,
+            &BaselineFile::default(),
+            std::slice::from_ref(&root),
+            true,
+        )?;
+        assert_eq!(with_hidden.repositories.len(), 1);
+        assert_eq!(with_hidden.repositories[0].findings.len(), 2);
+        assert!(with_hidden.repositories[0].findings.iter().any(|f| f.rule_id == "custom.helper"));
+        Ok(())
+    }
+
+    #[test]
+    fn managed_baseline_prunes_stale_hidden_helper_entries_when_only_helpers_match() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path().to_path_buf();
+        let mut helper_syntax = test_rule().syntax().clone();
+        helper_syntax.id = "custom.helper".into();
+        helper_syntax.visible = false;
+        let helper_rule = Arc::new(Rule::new(helper_syntax));
+
+        let stale = BaselineFile {
+            version: Some(BASELINE_VERSION),
+            fingerprint_algorithm: Some(FINGERPRINT_ALGORITHM.into()),
+            repositories: vec![RepositoryBaseline {
+                id: local_repository_id(&root),
+                findings: vec![RepositoryBaselineFinding {
+                    path: "storage.txt".into(),
+                    fingerprint: 0x2222_u64.to_string(),
+                    rule_id: "custom.helper".into(),
+                    line: 1,
+                    first_seen_at: "2026-01-01T00:00:00Z".into(),
+                    last_updated_at: "2026-01-01T00:00:00Z".into(),
+                }],
+            }],
+            exact_findings: ExactFindings::default(),
+        };
+
+        let mut store = FindingsStore::new(root.clone());
+        store.record(
+            vec![make_match_for_rule(helper_rule, 0x2222_u64, &root.join("storage.txt"), false)],
+            false,
+        );
+
+        let updated = build_managed_baseline(&store, &stale, std::slice::from_ref(&root))?;
+        assert!(
+            updated.repositories.is_empty(),
+            "stale hidden helper entry should be pruned, got {:?}",
+            updated.repositories
+        );
         Ok(())
     }
 }
