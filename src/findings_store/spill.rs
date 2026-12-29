@@ -119,6 +119,7 @@ impl FindingsSpill {
     ) -> Result<()> {
         self.file.rewind()?;
         let rules_by_id = rules.iter().map(|rule| (rule.id(), rule)).collect();
+        let mut hidden_rules = FxHashMap::default();
         let mut reader = BufReader::new(&mut self.file);
         let mut line = String::new();
         let mut batch = Vec::with_capacity(1024);
@@ -129,7 +130,7 @@ impl FindingsSpill {
                 break;
             }
             let record: Record = serde_json::from_slice(line.as_bytes())?;
-            batch.push(record.into_message(&rules_by_id)?);
+            batch.push(record.into_message(&rules_by_id, &mut hidden_rules)?);
             count += 1;
             if batch.len() == 1024 {
                 consume(std::mem::replace(&mut batch, Vec::with_capacity(1024)));
@@ -150,6 +151,10 @@ impl FindingsSpill {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct Capture {
     name: Option<String>,
@@ -167,6 +172,8 @@ struct Record {
     mime_essence: Option<String>,
     language: Option<String>,
     rule_id: String,
+    #[serde(default = "default_true")]
+    rule_visible: bool,
     match_blob_id: BlobId,
     offset_span: OffsetSpan,
     source_span: Option<CompactSourceSpan>,
@@ -216,13 +223,14 @@ impl Serialize for SpillMessage<'_> {
                 value: c.raw_value(),
             })
             .collect();
-        let mut record = serializer.serialize_struct("Record", 22)?;
+        let mut record = serializer.serialize_struct("Record", 23)?;
         record.serialize_field("origins", origins)?;
         record.serialize_field("blob_id", &blob.id)?;
         record.serialize_field("num_bytes", &blob.num_bytes)?;
         record.serialize_field("mime_essence", &blob.mime_essence)?;
         record.serialize_field("language", &blob.language)?;
         record.serialize_field("rule_id", m.rule.id())?;
+        record.serialize_field("rule_visible", &m.rule.visible())?;
         record.serialize_field("match_blob_id", &m.blob_id)?;
         record.serialize_field("offset_span", &m.location.offset_span)?;
         record.serialize_field("source_span", &m.location.source_span)?;
@@ -244,11 +252,24 @@ impl Serialize for SpillMessage<'_> {
 }
 
 impl Record {
-    fn into_message(self, rules: &FxHashMap<&str, &Arc<Rule>>) -> Result<FindingsStoreMessage> {
+    fn into_message(
+        self,
+        rules: &FxHashMap<&str, &Arc<Rule>>,
+        hidden_rules: &mut FxHashMap<String, Arc<Rule>>,
+    ) -> Result<FindingsStoreMessage> {
         let rule = rules
             .get(self.rule_id.as_str())
             .copied()
             .ok_or_else(|| anyhow!("Spilled finding references unknown rule {}", self.rule_id))?;
+        let rule = if !self.rule_visible && rule.visible() {
+            Arc::clone(hidden_rules.entry(self.rule_id).or_insert_with(|| {
+                let mut hidden = rule.as_ref().clone();
+                hidden.suppress_runtime_reporting();
+                Arc::new(hidden)
+            }))
+        } else {
+            Arc::clone(rule)
+        };
         let origins = OriginSet::try_from_iter(self.origins)
             .ok_or_else(|| anyhow!("Spilled finding has no origin"))?;
         let blob = BlobMetadata {
@@ -258,7 +279,7 @@ impl Record {
             language: self.language,
         };
         let m = Match {
-            rule: Arc::clone(rule),
+            rule,
             blob_id: self.match_blob_id,
             location: Location { offset_span: self.offset_span, source_span: self.source_span },
             groups: SerializableCaptures {

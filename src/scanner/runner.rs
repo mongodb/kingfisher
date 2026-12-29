@@ -776,7 +776,12 @@ fn update_baseline_if_configured(
 
     let updated = {
         let ds = datastore.lock().unwrap();
-        crate::baseline::build_managed_baseline(&ds, baseline, roots)?
+        crate::baseline::build_managed_baseline_with_options(
+            &ds,
+            baseline,
+            roots,
+            args.include_hidden_findings,
+        )?
     };
     if updated != *baseline || !baseline_path.exists() {
         crate::baseline::save_baseline(baseline_path, &updated)?;
