@@ -211,6 +211,8 @@ const AZURE_QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'"')
     .add(b'#')
     .add(b'%')
+    .add(b'&')
+    .add(b'+')
     .add(b'<')
     .add(b'>')
     .add(b'?')
@@ -2728,6 +2730,49 @@ mod tests {
             file_url,
             "https://dev.azure.com/org/project/_git/repo/commit/0123456789abcdef?path=/dir/file.txt&line=7"
         );
+    }
+
+    #[test]
+    fn azure_commit_links_encode_query_special_chars() {
+        let cases = [
+            ("src/R&D/appsettings.json", "src/R%26D/appsettings.json"),
+            ("libs/c++/config.yml", "libs/c%2B%2B/config.yml"),
+            ("src/R&D/c++/x.yml", "src/R%26D/c%2B%2B/x.yml"),
+            ("dir/file.txt", "dir/file.txt"),
+            ("", ""),
+        ];
+
+        for repo in [
+            "https://dev.azure.com/org/project/_git/repo",
+            "https://org.visualstudio.com/project/_git/repo",
+        ] {
+            for (path, encoded_path) in cases {
+                let (_, _, file_url) = build_git_urls(repo, "abc123", path, 7);
+                assert_eq!(
+                    file_url,
+                    format!("{repo}/commit/abc123?path=/{encoded_path}&line=7"),
+                    "incorrect Azure file URL for {path:?} on {repo}"
+                );
+
+                let parsed = url::Url::parse(&file_url).unwrap();
+                let params: Vec<(String, String)> =
+                    parsed.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+                assert_eq!(
+                    params,
+                    vec![
+                        ("path".to_string(), format!("/{path}")),
+                        ("line".to_string(), "7".to_string()),
+                    ]
+                );
+
+                let (_, _, no_line_url) = build_git_urls(repo, "abc123", path, 0);
+                assert_eq!(
+                    no_line_url,
+                    format!("{repo}/commit/abc123?path=/{encoded_path}"),
+                    "incorrect Azure file URL without line for {path:?} on {repo}"
+                );
+            }
+        }
     }
 
     #[test]
