@@ -2,7 +2,7 @@
 
 Rule definitions and compiled rule database support for Kingfisher.
 
-The public Rust API follows semantic versioning and requires Rust 1.99+.
+The public Rust API follows semantic versioning and requires Rust 1.101+.
 Breaking API changes require a new major version; catalog updates may change which
 secrets are detected without changing the Rust API.
 
@@ -10,7 +10,7 @@ secrets are detected without changing the Rust API.
 
 ```toml
 [dependencies]
-kingfisher-rules = "5.0.1"
+kingfisher-rules = "6.0.0"
 anyhow = "1"
 ```
 
@@ -30,8 +30,10 @@ For [custom rules](../../docs/RULES.md#write-and-test-a-detection-rule), use
 `Rules::from_yaml_file`. Programmatic private rules can start with
 `RuleSyntax::new(id, name, pattern)` and compile via `RulesDatabase::from_rules`.
 Construction and compilation do not run validation or contact providers.
-Compilation is fallible and relatively expensive: compile once, share with `Arc`,
-and reuse. Vectorscan is a native build dependency.
+`RulesDatabase` builds a pure-Rust SIMD `Gate` and `Probe` table in memory in
+milliseconds (no external C++ Vectorscan dependency) and lazily compiles
+confirmation regexes on first gate trigger; compile once, share with `Arc`, and reuse.
+See [Why Kingfisher Is Fast Without Vectorscan](../../docs/PERFORMANCE.md).
 
 Shared [cryptographic rule helpers](../../docs/RULES.md#cryptographic-authentication)
 cover ECDH/ECDSA, AES-GCM, HKDF/PBKDF2, Ed25519, random bytes and constant-time
@@ -40,52 +42,12 @@ functions use raw bytes. See the [complete Liquid/Expr scaffold](../kingfisher-s
 Execute validation with `kingfisher-scanner` and its `validation` feature; loading
 rules never performs live authentication. Existing YAML/TOML needs no edits.
 
-To persist the main Vectorscan database across processes, use
-`RulesDatabase::from_rule_collection_with_cache(rules, &RuleCacheConfig::from_dir_or_env(None))`.
-This honors `KF_RULE_CACHE_DIR` or a per-user OS cache directory;
-`RuleCacheConfig::new(path)` selects an explicit directory. If no user directory is
-available, caching is disabled; it never falls back to a shared temporary directory.
-Cache failures fall back to compilation and writes are best effort. Confirmation
-regexes and path/finding filters still initialize per database. Ordinary uncached
-constructors retain their behavior.
-
-`database.cache_status()` distinguishes `RuleCacheStatus::Loaded`, `Stored`, and
-`Bypassed`. Use it when explicitly prewarming an image must persist the database;
-the CLI's `rules compile-cache` fails if compilation succeeded without a usable
-cache entry. Ordinary scan commands continue when caching is unavailable.
-
-Treat the cache as trusted native bytecode. New Unix cache directories and entries
-use modes `0700` and `0600`. Existing locations must be owned by the current user,
-with no group/other write access, and their ancestors must prevent substitution.
-Symlink entries are rejected. On Windows, the cache directory and files must be
-owned by the current user; DACLs permit writes by that user, Administrators and
-SYSTEM. New Windows directories and entries receive the process user SID as owner
-at creation, including when running as SYSTEM. Existing paths must satisfy the
-same ownership and DACL checks. Protected ancestors may also be owned or maintained
-by TrustedInstaller; other accounts must not be able to replace the cache.
-Reparse points are rejected.
-Unsafe or unverifiable directories are ignored and rules compile without using disk caching.
-Read permission alone does not invalidate an otherwise protected cache.
-Ownership is a check of the deployed filesystem, not part of the cache key or
-serialized database. A container may compile as root during image construction,
-then copy the directory and all entries with `COPY --chown=<runtime-uid>:<runtime-gid>`.
-The same image can run on another host as that UID, including with a read-only
-filesystem when the entry is compatible. See the
-[Python container example](../../python/examples/rule_cache.Dockerfile).
-
-Each entry includes a SHA-256 of the serialized database, checked before native
-deserialization. This detects corruption; it does not authenticate data written by
-the same user or a privileged administrator. Protect that account and its cache
-directory as you would the executable or installed SDK itself.
-
-Entries are keyed by ordered rule patterns, cache format, exact binding/native crate
-versions, full engine build version, architecture, pointer width, and endianness.
-Reuse entries from the same deployed CLI binary or SDK wheel. Compatibility across
-different native builds or operating systems is not guaranteed. Native CPU/version
-rejection falls back to compilation, so an incompatible cache cannot prevent scanning.
-Externally supplied or patched engines that preserve the same runtime version string
-cannot be distinguished by that identity. Give each such engine build a separate
-cache directory, or use the uncached constructors.
+`RulesDatabase::from_rule_collection_with_cache`, `RuleCacheConfig`, and
+`database.cache_status()` remain available for source compatibility with earlier
+Vectorscan-based releases. Because the pure-Rust engine compiles directly in memory
+in milliseconds without `.vscdb` persistence, `from_rule_collection_with_cache`
+compiles in memory and `cache_status()` returns `RuleCacheStatus::Bypassed`.
+`prune_rule_cache` still removes legacy `.vscdb` files left behind by older releases.
 
 This crate provides:
 
@@ -109,13 +71,13 @@ load five medium-confidence, detection-only `kingfisher.connection-string.passwo
 by default. They restore connection-string and JDBC password coverage lost in 2.x. See the
 [exception rationale and coverage](data/kingfisher-rules.md).
 
-The complete bundled catalog contains 603 built-in rules (504 Betterleaks, 16 Veles, and 83
+The complete bundled catalog contains 617 built-in rules (518 Betterleaks, 16 Veles, and 83
 first-party `kingfisher.*` rules — including the 5 connection-string password rules and 78 AI and
 developer-infrastructure provider rules bundled by default). Betterleaks `generic-api-key` is bundled at
 static low confidence, with its rejection filters retained and confidence-only branch removed
 during import, and `brave-search-api-key` is also lowered to static low confidence. Default minimum
-medium confidence excludes low-confidence rules before native compilation,
-selecting 601 built-ins. Opt in with `get_builtin_rules(Some(Confidence::Low))`, CLI
+medium confidence excludes low-confidence rules before gate compilation,
+selecting 615 built-ins. Opt in with `get_builtin_rules(Some(Confidence::Low))`, CLI
 `--confidence low`, Python `Rules(confidence="low")`, or Node
 `Rules.load({ confidence: 'low' })`. `generic-credential-uri` stays medium; `generic-password`
 and `generic-username` remain excluded from the catalog. Generic rules are not all low confidence.
@@ -135,6 +97,13 @@ in compressed JSON. Text uses UTF-8, binary files carry a `base64:` prefix, and
 `null` records an absent upstream NOTICE. `generated/NOTICES.txt` contains
 readable attribution and license text preserved in the repository.
 These records document what was imported; they do not establish upstream authorship.
+
+## Migrating to 6.0
+
+Pair rules 6.x with core 4.x and scanner 7.x. The matching engine replaces
+`RulesDatabase::vectorscan_db` and the native scanner pool with `RulesDatabase::gate`
+and `RulesDatabase::matcher`. Custom template code uses `kingfisher_rules::liquid`.
+Existing YAML and TOML rules require no changes.
 
 ## Migrating to 4.0
 
@@ -237,11 +206,11 @@ cargo run --locked -p kingfisher-rule-bundle
 cargo run --locked -p kingfisher-rule-bundle -- --check
 ```
 
-A Betterleaks release is preferred. The current bundle pins v2.0.3 at
-`bc75d2b1c15aa90276023ec7fd4c61ef5853af76`. The 18 selected Veles plugins yield 22 bundled rules,
-including four helpers. Four other Veles plugins were retired in favor of Betterleaks live validation.
+A Betterleaks release is preferred. The current bundle pins Betterleaks at
+`3364b2f25368756eba154fd46ff6d68b8d1bd6a1`. The 12 selected Veles plugins yield 16 bundled rules,
+including four helpers (previously selected Veles plugins were retired as Betterleaks added equivalent live validation).
 The exact `config/betterleaks.toml` SHA-256 is
-`6c675adc3afd513c5a2b613d3ad6a20784a823809a2c0bc750d2c05d03c3d6de`.
+`8c028f464fbc2d633f0ec9668b1f438c10108c02095a2136eb354bba757cc28c`.
 Its revision and expected digest live in `tools/rule-bundle/src/main.rs`;
 Veles selections and revision live in `data/veles-rules.yml`. Update the pins, run `--refresh`,
 review the provenance and license changes, and commit the generated artifacts together.

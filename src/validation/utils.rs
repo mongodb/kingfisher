@@ -1,15 +1,9 @@
-use std::sync::LazyLock;
-
-use tl::{Node, ParserOptions};
-
 use crate::validation::SerializableCaptures;
 
 // Re-export from the scanner crate so the rest of this module can use it.
 pub use kingfisher_scanner::validation::{
-    check_url_resolvable, find_closest_variable, is_ssrf_safe_ip,
+    check_url_resolvable, check_url_resolvable_sync, find_closest_variable, is_ssrf_safe_ip,
 };
-
-static HTML_PARSER_OPTIONS: LazyLock<ParserOptions> = LazyLock::new(ParserOptions::default);
 
 fn collapse_whitespace(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -50,59 +44,157 @@ fn decode_common_html_entities(input: &str) -> String {
     decoded
 }
 
-const MAX_HTML_TRAVERSAL_DEPTH: usize = 128;
+fn is_skipped_html_tag(tag_name: &str) -> bool {
+    tag_name.eq_ignore_ascii_case("script")
+        || tag_name.eq_ignore_ascii_case("style")
+        || tag_name.eq_ignore_ascii_case("noscript")
+        || tag_name.eq_ignore_ascii_case("template")
+}
 
-fn extract_visible_text_from_html(input: &str) -> Option<String> {
-    let dom = tl::parse(input, *HTML_PARSER_OPTIONS).ok()?;
-    let parser = dom.parser();
-
-    let mut out = String::new();
-    let mut stack: Vec<(tl::NodeHandle, usize)> =
-        dom.children().iter().rev().map(|&h| (h, 0usize)).collect();
-
-    while let Some((handle, depth)) = stack.pop() {
-        let Some(node) = handle.get(parser) else {
-            continue;
-        };
-        match node {
-            Node::Raw(raw) => {
-                let chunk = raw.as_utf8_str();
-                let chunk = chunk.trim();
-                if !chunk.is_empty() {
-                    if !out.is_empty() {
-                        out.push(' ');
-                    }
-                    out.push_str(chunk);
-                }
+/// Find the byte index of the closing `>` of an HTML tag starting at `start` (pointing at `<`),
+/// ignoring `>` inside single- or double-quoted attribute values.
+fn find_html_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut quote: u8 = 0;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
             }
-            Node::Comment(_) => {}
-            Node::Tag(tag) => {
-                let name = tag.name().as_utf8_str();
-                if name.eq_ignore_ascii_case("script")
-                    || name.eq_ignore_ascii_case("style")
-                    || name.eq_ignore_ascii_case("noscript")
-                    || name.eq_ignore_ascii_case("template")
-                {
-                    continue;
-                }
-                if depth >= MAX_HTML_TRAVERSAL_DEPTH {
-                    continue;
-                }
-                let start = stack.len();
-                for child in tag.children().top().iter() {
-                    stack.push((*child, depth + 1));
-                }
-                stack[start..].reverse();
-            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i);
         }
+        i += 1;
     }
+    None
+}
 
-    Some(collapse_whitespace(&decode_common_html_entities(&out)))
+fn push_text_chunk(out: &mut String, text: &str) {
+    let chunk = text.trim();
+    if !chunk.is_empty() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(chunk);
+    }
+}
+
+/// Returns true when `<` at `lt` begins an HTML tag, declaration, or processing instruction
+/// rather than literal text (such as `balance < 5`).
+fn is_html_markup_open(bytes: &[u8], lt: usize) -> bool {
+    match bytes.get(lt + 1).copied() {
+        Some(b) if b.is_ascii_alphabetic() => true,
+        Some(b'/') | Some(b'?') => bytes.get(lt + 2).is_some_and(u8::is_ascii_alphabetic),
+        Some(b'!') => bytes.get(lt + 2).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'['),
+        _ => false,
+    }
+}
+
+/// If `<` at `lt` begins the closing tag for `target` (e.g. `</script>`), returns the byte
+/// index of its closing `>`.
+fn find_matching_closing_tag_end(bytes: &[u8], lt: usize, target: &str) -> Option<usize> {
+    if bytes.get(lt + 1) != Some(&b'/') {
+        return None;
+    }
+    let name_start = lt + 2;
+    let name_end = name_start + target.len();
+    let name = bytes.get(name_start..name_end)?;
+    if !name.eq_ignore_ascii_case(target.as_bytes()) {
+        return None;
+    }
+    match bytes.get(name_end).copied() {
+        Some(b'>') => Some(name_end),
+        Some(b) if b.is_ascii_whitespace() || b == b'/' => {
+            memchr::memchr(b'>', &bytes[name_end..]).map(|rel| name_end + rel)
+        }
+        _ => None,
+    }
 }
 
 fn strip_html_markup(input: &str) -> String {
-    extract_visible_text_from_html(input)
-        .unwrap_or_else(|| collapse_whitespace(&decode_common_html_entities(input)))
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut text_start = 0;
+    let mut skip_until: Option<&str> = None;
+
+    while i < bytes.len() {
+        let Some(rel_lt) = memchr::memchr(b'<', &bytes[i..]) else {
+            break;
+        };
+        let lt = i + rel_lt;
+
+        if let Some(target) = skip_until {
+            if let Some(gt) = find_matching_closing_tag_end(bytes, lt, target) {
+                skip_until = None;
+                i = gt + 1;
+                text_start = i;
+            } else {
+                i = lt + 1;
+            }
+            continue;
+        }
+
+        // HTML comment: `<!-- ... -->`
+        if bytes[lt..].starts_with(b"<!--") {
+            push_text_chunk(&mut out, &input[text_start..lt]);
+            if let Some(end_rel) = input[lt + 4..].find("-->") {
+                i = lt + 4 + end_rel + 3;
+                text_start = i;
+                continue;
+            }
+            text_start = bytes.len();
+            break;
+        }
+
+        // CDATA section: `<![CDATA[ ... ]]>`
+        if bytes[lt..].starts_with(b"<![CDATA[") {
+            push_text_chunk(&mut out, &input[text_start..lt]);
+            if let Some(end_rel) = input[lt + 9..].find("]]>") {
+                i = lt + 9 + end_rel + 3;
+                text_start = i;
+                continue;
+            }
+            text_start = bytes.len();
+            break;
+        }
+
+        if !is_html_markup_open(bytes, lt) {
+            i = lt + 1;
+            continue;
+        }
+
+        let Some(gt) = find_html_tag_end(bytes, lt) else {
+            // Unclosed `<tag...`: keep the remaining text literally.
+            break;
+        };
+
+        push_text_chunk(&mut out, &input[text_start..lt]);
+
+        let inside = input[lt + 1..gt].trim();
+        let is_closing = inside.starts_with('/');
+        let name_slice = inside.trim_start_matches('/');
+        let name_end = name_slice
+            .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .unwrap_or(name_slice.len());
+        let tag_name = &name_slice[..name_end];
+
+        if !is_closing && !inside.ends_with('/') && is_skipped_html_tag(tag_name) {
+            skip_until = Some(tag_name);
+        }
+
+        i = gt + 1;
+        text_start = i;
+    }
+
+    if skip_until.is_none() && text_start < bytes.len() {
+        push_text_chunk(&mut out, &input[text_start..]);
+    }
+
+    collapse_whitespace(&decode_common_html_entities(&out))
 }
 
 /// Formats validation response text for report output.
@@ -166,7 +258,7 @@ pub fn process_captures(captures: &SerializableCaptures) -> Vec<(String, String,
 mod tests {
     use super::*;
     use crate::matcher::{SerializableCapture, SerializableCaptures};
-    use reqwest::Url;
+    use kingfisher_core::url::Url;
     use smallvec::smallvec;
 
     #[test]
@@ -362,6 +454,22 @@ mod tests {
     }
 
     #[test]
+    fn format_response_body_for_display_handles_comparisons_in_script_and_text() {
+        let script_html =
+            "<script>if (a < b) noop(); const c = \"<!--\";</script><p>Access denied</p>";
+        assert_eq!(format_response_body_for_display(script_html, 0, true), "Access denied");
+
+        let text_html = "<p>balance < 5 and limit > 0</p>";
+        assert_eq!(
+            format_response_body_for_display(text_html, 0, true),
+            "balance < 5 and limit > 0"
+        );
+
+        let trailing = "<p>a<5 and trailing <";
+        assert_eq!(format_response_body_for_display(trailing, 0, true), "a<5 and trailing <");
+    }
+
+    #[test]
     fn format_response_body_for_display_handles_deeply_nested_html() {
         let depth = 5000;
         let html = format!("{}leaf{}", "<div>".repeat(depth), "</div>".repeat(depth));
@@ -376,18 +484,18 @@ mod tests {
         assert_eq!(rendered, "ééé");
     }
 
-    #[tokio::test]
-    async fn check_url_resolvable_blocks_localhost() {
+    #[test]
+    fn check_url_resolvable_blocks_localhost() {
         let url = Url::parse("https://localhost/path").unwrap();
-        let result = check_url_resolvable(&url, false).await;
+        let result = check_url_resolvable_sync(&url, false);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("SSRF protection"));
     }
 
-    #[tokio::test]
-    async fn check_url_resolvable_allows_localhost_when_opted_in() {
+    #[test]
+    fn check_url_resolvable_allows_localhost_when_opted_in() {
         let url = Url::parse("https://localhost/path").unwrap();
-        let result = check_url_resolvable(&url, true).await;
+        let result = check_url_resolvable_sync(&url, true);
         assert!(result.is_ok());
     }
 }

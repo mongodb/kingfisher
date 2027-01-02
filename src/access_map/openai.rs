@@ -2,12 +2,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use jiff::Timestamp;
-use kingfisher_scanner::validation::limits::{NetworkLimits, ResourceTimeout};
-use reqwest::{Client as HttpClient, StatusCode, header};
+use kingfisher_scanner::validation::http_client::{
+    Client as HttpClient, ClientBuilder, StatusCode, header, redirect,
+};
+use kingfisher_scanner::validation::limits::{NetworkLimits, timeout_sync};
+use log::debug;
 use serde_json::Value;
-use tracing::debug;
 
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
+use crate::validation::GLOBAL_USER_AGENT;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -56,7 +58,7 @@ impl OpenAiClient {
 
     // Only metadata GETs: never probe write permissions, download content, or follow cursors.
     #[inline(never)]
-    async fn get_bytes(
+    fn get_bytes(
         &self,
         path: &str,
         query: &[(&str, &str)],
@@ -66,14 +68,14 @@ impl OpenAiClient {
             .http_client
             .get(format!("{}{path}", self.api_base))
             .headers(self.headers.clone())
-            .resource_timeout(Duration::from_secs(30));
+            .timeout(Duration::from_secs(30));
         if !query.is_empty() {
             request = request.query(query);
         }
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let mut response = request.send().await.context("OpenAI metadata request failed")?;
+        let response = request.send().context("OpenAI metadata request failed")?;
         let status = response.status();
         if matches!(
             status,
@@ -85,26 +87,28 @@ impl OpenAiClient {
             // Error bodies may be HTML or contain sensitive data; classify by status only.
             return Err(anyhow!("OpenAI metadata request failed (HTTP {status})"));
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.context("Failed to read OpenAI response")? {
-            if !NetworkLimits::current().unlimited_response
-                && body.len().saturating_add(chunk.len()) > MAX_OPENAI_RESPONSE_BYTES
-            {
-                return Err(anyhow!("OpenAI metadata response exceeded size limit"));
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = if NetworkLimits::current().unlimited_response {
+            response.bytes().context("Failed to read OpenAI response")?
+        } else {
+            response.read_limited_strict(MAX_OPENAI_RESPONSE_BYTES).map_err(|err| {
+                if err.to_string().contains("size limit") {
+                    anyhow!("OpenAI metadata response exceeded size limit")
+                } else {
+                    anyhow::Error::new(err).context("Failed to read OpenAI response")
+                }
+            })?
+        };
         Ok(Some(body))
     }
 
     #[inline(never)]
-    async fn get_json(
+    fn get_json(
         &self,
         path: &str,
         query: &[(&str, &str)],
         headers: &[(&str, &str)],
     ) -> Result<Option<Value>> {
-        let Some(body) = self.get_bytes(path, query, headers).await? else {
+        let Some(body) = self.get_bytes(path, query, headers)? else {
             return Ok(None);
         };
         super::parse_json_value(&body, "Failed to parse OpenAI metadata response").map(Some)
@@ -370,15 +374,11 @@ impl OpenAiAssistant {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let raw = super::read_credential_file(
-        args,
-        "OpenAI credential",
-        "OpenAI access-map requires a credential file or a validated token from scan results",
-    )?;
+#[inline(never)]
+pub(super) fn map_access_from_credential_str(raw: &str) -> Result<AccessMapResult> {
     let raw = raw.trim();
     if !raw.starts_with('{') {
-        return map_access_from_token(raw).await;
+        return map_access_from_token(raw);
     }
 
     let credential = super::parse_json_value(raw.as_bytes(), "")
@@ -386,7 +386,7 @@ pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
         .map_err(|_| {
             anyhow!("Invalid OpenAI credential JSON; expected a token and optional audit fields")
         })?;
-    map_access_from_token_at(credential.token.trim(), credential.key_lookup()?, OPENAI_API).await
+    map_access_from_token_at(credential.token.trim(), credential.key_lookup()?, OPENAI_API)
 }
 
 struct OpenAiCredentialFile {
@@ -469,17 +469,15 @@ fn valid_lookup_id(id: &str, prefix: &str) -> bool {
         })
 }
 
-fn http_client_builder() -> reqwest::ClientBuilder {
-    HttpClient::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
+fn http_client_builder() -> ClientBuilder {
+    HttpClient::builder().user_agent(GLOBAL_USER_AGENT.as_str()).redirect(redirect::Policy::none())
 }
 
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_at(token, None, OPENAI_API).await
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+    map_access_from_token_at(token, None, OPENAI_API)
 }
 
-async fn map_access_from_token_at(
+fn map_access_from_token_at(
     token: &str,
     key_lookup: Option<OpenAiKeyLookup<'_>>,
     api_base: &str,
@@ -492,11 +490,11 @@ async fn map_access_from_token_at(
     // OpenAI rejects, making an accessible key look denied.
     let client = OpenAiClient::new(http_client.clone(), token, api_base, "", "")?;
     let last_used_at = match key_lookup {
-        Some(lookup) => fetch_key_last_used(http_client, api_base, token, lookup).await,
+        Some(lookup) => fetch_key_last_used(http_client, api_base, token, lookup),
         None => None,
     };
 
-    let mut result = map_access_with_client(&client, token).await?;
+    let mut result = map_access_with_client(&client, token)?;
     if let Some(timestamp) = last_used_at
         && let Some(details) = &mut result.token_details
     {
@@ -509,7 +507,7 @@ async fn map_access_from_token_at(
     Ok(result)
 }
 
-async fn fetch_key_last_used(
+fn fetch_key_last_used(
     http_client: HttpClient,
     api_base: &str,
     token: &str,
@@ -520,12 +518,10 @@ async fn fetch_key_last_used(
     let client = OpenAiClient::new(http_client, lookup.audit_token, api_base, "", "")
         .inspect_err(|_| debug!("OpenAI access-map: invalid key activity audit header"))
         .ok()?;
-    let key = match tokio::time::timeout(
-        KEY_USAGE_LOOKUP_TIMEOUT,
-        client.get_json(&lookup.path, &[], &[]),
-    )
-    .await
-    {
+    let lookup_path = lookup.path;
+    let key = match timeout_sync(KEY_USAGE_LOOKUP_TIMEOUT, move || {
+        client.get_json(&lookup_path, &[], &[])
+    }) {
         Ok(Ok(Some(val))) => match OpenAiKeyUsage::from_value(&val) {
             Ok(key) => key,
             Err(_) => {
@@ -553,7 +549,7 @@ async fn fetch_key_last_used(
     Some(crate::util::format_rfc3339_secs(date))
 }
 
-async fn map_access_with_client(client: &OpenAiClient, token: &str) -> Result<AccessMapResult> {
+fn map_access_with_client(client: &OpenAiClient, token: &str) -> Result<AccessMapResult> {
     let mut risk_notes = Vec::new();
     let mut roles = Vec::new();
     let mut permissions = PermissionSummary::default();
@@ -568,7 +564,7 @@ async fn map_access_with_client(client: &OpenAiClient, token: &str) -> Result<Ac
     });
 
     // OpenAI API reference: https://platform.openai.com/docs/api-reference/projects/list
-    match list_projects(client).await {
+    match list_projects(client) {
         Ok(Some(OpenAiListResponse { data: projects, has_more })) => {
             observed_access.push("organization_projects:list".to_string());
             permissions.admin.push("organization_projects:list".to_string());
@@ -600,9 +596,7 @@ async fn map_access_with_client(client: &OpenAiClient, token: &str) -> Result<Ac
                     &mut resources,
                     &mut permissions,
                     &mut risk_notes,
-                )
-                .await
-                {
+                ) {
                     risk_notes.push(format!(
                         "Administrative inventory failed for project {}: {err}",
                         project.id
@@ -614,7 +608,7 @@ async fn map_access_with_client(client: &OpenAiClient, token: &str) -> Result<Ac
         Err(err) => risk_notes.push(format!("Project enumeration failed: {err}")),
     }
 
-    match list_models(client).await {
+    match list_models(client) {
         Ok(Inventory::Accessible(models)) => {
             observed_access.push("models:list".to_string());
             permissions.read_only.push("models:list".to_string());
@@ -640,7 +634,7 @@ async fn map_access_with_client(client: &OpenAiClient, token: &str) -> Result<Ac
         Err(err) => risk_notes.push(format!("Model enumeration failed: {err}")),
     }
 
-    match list_files(client).await {
+    match list_files(client) {
         Ok(Inventory::Accessible(files)) => {
             observed_access.push("files:list".to_string());
             permissions.read_only.push("files:list".to_string());
@@ -666,7 +660,7 @@ async fn map_access_with_client(client: &OpenAiClient, token: &str) -> Result<Ac
         Err(err) => risk_notes.push(format!("File enumeration failed: {err}")),
     }
 
-    match list_assistants(client).await {
+    match list_assistants(client) {
         Ok(Inventory::Accessible(assistants)) => {
             observed_access.push("assistants:list".to_string());
             permissions.read_only.push("assistants:list".to_string());
@@ -694,7 +688,7 @@ async fn map_access_with_client(client: &OpenAiClient, token: &str) -> Result<Ac
         Err(err) => risk_notes.push(format!("Assistant enumeration failed: {err}")),
     }
 
-    match list_fine_tuning_jobs(client).await {
+    match list_fine_tuning_jobs(client) {
         Ok(Inventory::Accessible(jobs)) => {
             observed_access.push("fine_tuning_jobs:list".to_string());
             permissions.read_only.push("fine_tuning_jobs:list".to_string());
@@ -785,14 +779,14 @@ async fn map_access_with_client(client: &OpenAiClient, token: &str) -> Result<Ac
 // API helpers
 // ---------------------------------------------------------------------------
 
-async fn list_inventory<T>(
+fn list_inventory<T>(
     client: &OpenAiClient,
     path: &str,
     query: &[(&str, &str)],
     headers: &[(&str, &str)],
     parse_item: fn(&Value) -> Result<T>,
 ) -> Result<Inventory<T>> {
-    match client.get_json(path, query, headers).await? {
+    match client.get_json(path, query, headers)? {
         Some(val) => {
             let response = OpenAiListResponse::from_value(&val, parse_item)
                 .context("Failed to parse OpenAI metadata response")?;
@@ -803,10 +797,9 @@ async fn list_inventory<T>(
 }
 
 /// OpenAI API reference: https://platform.openai.com/docs/api-reference/projects/list
-async fn list_projects(client: &OpenAiClient) -> Result<Option<OpenAiListResponse<Project>>> {
+fn list_projects(client: &OpenAiClient) -> Result<Option<OpenAiListResponse<Project>>> {
     let Some(val) = client
         .get_json(PROJECTS_PATH, &[], &[])
-        .await
         .context("OpenAI access-map: failed to list organization projects")?
     else {
         return Ok(None);
@@ -853,7 +846,7 @@ fn tolerate<T>(
     }
 }
 
-async fn enumerate_project_administration(
+fn enumerate_project_administration(
     client: &OpenAiClient,
     project_id: &str,
     resources: &mut Vec<ResourceExposure>,
@@ -867,7 +860,6 @@ async fn enumerate_project_administration(
             &[("limit", "100"), ("owner_project_access", "any")],
             &[],
         )
-        .await
         .and_then(|opt| {
             opt.map(|v| OpenAiListResponse::from_value(&v, OpenAiProjectApiKey::from_value))
                 .transpose()
@@ -892,7 +884,6 @@ async fn enumerate_project_administration(
 
     let service_accounts = client
         .get_json(&format!("{base}/service_accounts"), &[("limit", "100")], &[])
-        .await
         .and_then(|opt| {
             opt.map(|v| OpenAiListResponse::from_value(&v, OpenAiServiceAccount::from_value))
                 .transpose()
@@ -922,7 +913,6 @@ async fn enumerate_project_administration(
 
     let users = client
         .get_json(&format!("{base}/users"), &[("limit", "100")], &[])
-        .await
         .and_then(|opt| {
             opt.map(|v| OpenAiListResponse::from_value(&v, OpenAiProjectUser::from_value))
                 .transpose()
@@ -945,7 +935,6 @@ async fn enumerate_project_administration(
 
     let model_permissions = client
         .get_json(&format!("{base}/model_permissions"), &[], &[("Accept", "application/json")])
-        .await
         .map(|opt| opt.map(|v| OpenAiProjectModelPermissions::from_value(&v)))
         .with_context(|| {
             format!("OpenAI access-map: failed to read model permissions for {project_id}")
@@ -967,7 +956,6 @@ async fn enumerate_project_administration(
             &[],
             &[("Accept", "application/json")],
         )
-        .await
         .map(|opt| opt.map(|v| OpenAiHostedToolPermissions::from_value(&v)))
         .with_context(|| {
             format!("OpenAI access-map: failed to read hosted tool permissions for {project_id}")
@@ -995,7 +983,6 @@ async fn enumerate_project_administration(
 
     let rate_limits = client
         .get_json(&format!("{base}/rate_limits"), &[("limit", "100")], &[])
-        .await
         .and_then(|opt| {
             opt.map(|v| OpenAiListResponse::from_value(&v, OpenAiRateLimit::from_value)).transpose()
         })
@@ -1024,24 +1011,22 @@ async fn enumerate_project_administration(
 }
 
 /// OpenAI API reference: https://platform.openai.com/docs/api-reference/models/list
-async fn list_models(client: &OpenAiClient) -> Result<Inventory<Model>> {
+fn list_models(client: &OpenAiClient) -> Result<Inventory<Model>> {
     list_inventory(client, "/models", &[], &[], Model::from_value)
-        .await
         .context("OpenAI access-map: failed to list models")
 }
 
 /// OpenAI API reference: https://platform.openai.com/docs/api-reference/files/list
-async fn list_files(client: &OpenAiClient) -> Result<Inventory<OpenAIFile>> {
+fn list_files(client: &OpenAiClient) -> Result<Inventory<OpenAIFile>> {
     // One extra entry detects truncation without fetching the API's 10,000-file
     // default page, which can exceed our metadata response cap.
     let limit = (MAX_OPENAI_SERVICE_RESOURCES + 1).to_string();
     list_inventory(client, "/files", &[("limit", &limit)], &[], OpenAIFile::from_value)
-        .await
         .context("OpenAI access-map: failed to list files")
 }
 
 /// OpenAI API reference: https://platform.openai.com/docs/api-reference/assistants/listAssistants
-async fn list_assistants(client: &OpenAiClient) -> Result<Inventory<OpenAiAssistant>> {
+fn list_assistants(client: &OpenAiClient) -> Result<Inventory<OpenAiAssistant>> {
     let limit = (MAX_OPENAI_SERVICE_RESOURCES + 1).to_string();
     list_inventory(
         client,
@@ -1050,12 +1035,11 @@ async fn list_assistants(client: &OpenAiClient) -> Result<Inventory<OpenAiAssist
         &[("OpenAI-Beta", "assistants=v2")],
         OpenAiAssistant::from_value,
     )
-    .await
     .context("OpenAI access-map: failed to list assistants")
 }
 
 /// OpenAI API reference: https://platform.openai.com/docs/api-reference/fine-tuning/list
-async fn list_fine_tuning_jobs(client: &OpenAiClient) -> Result<Inventory<FineTuningJob>> {
+fn list_fine_tuning_jobs(client: &OpenAiClient) -> Result<Inventory<FineTuningJob>> {
     let limit = (MAX_OPENAI_SERVICE_RESOURCES + 1).to_string();
     list_inventory(
         client,
@@ -1064,7 +1048,6 @@ async fn list_fine_tuning_jobs(client: &OpenAiClient) -> Result<Inventory<FineTu
         &[],
         FineTuningJob::from_value,
     )
-    .await
     .context("OpenAI access-map: failed to list fine-tuning jobs")
 }
 
@@ -1252,7 +1235,6 @@ mod tests {
 
             let mapped =
                 map_access_from_token_at(TARGET, credential.key_lookup().unwrap(), &server.uri())
-                    .await
                     .unwrap();
             let report = serde_json::to_string(&mapped).unwrap();
             assert!(!report.contains(TARGET) && !report.contains(AUDIT));
@@ -1434,7 +1416,7 @@ mod tests {
         )
         .await;
 
-        let result = map_access_with_client(&test_client(&server), TEST_TOKEN).await.unwrap();
+        let result = map_access_with_client(&test_client(&server), TEST_TOKEN).unwrap();
         let shaped: Vec<_> = result
             .resources
             .iter()
@@ -1523,7 +1505,7 @@ mod tests {
         assert!(serde_json::to_vec(&files[0]).unwrap().len() * 10_000 > MAX_OPENAI_RESPONSE_BYTES);
         mock_json(&server, "/files", &[("limit", "51")], page(json!(files))).await;
 
-        let result = map_access_with_client(&test_client(&server), TEST_TOKEN).await.unwrap();
+        let result = map_access_with_client(&test_client(&server), TEST_TOKEN).unwrap();
         assert_eq!(result.resources.len(), MAX_OPENAI_SERVICE_RESOURCES);
         assert!(result.resources.iter().all(|resource| resource.resource_type == "file"));
         assert_eq!(result.permissions.read_only, ["files:list"]);
@@ -1547,7 +1529,7 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            assert!(matches!(list_models(&test_client(&server)).await.unwrap(), Inventory::Denied));
+            assert!(matches!(list_models(&test_client(&server)).unwrap(), Inventory::Denied));
         }
         for status in [400, 429, 500, 503] {
             let server = MockServer::start().await;
@@ -1557,7 +1539,7 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let error = list_models(&test_client(&server)).await.err().unwrap();
+            let error = list_models(&test_client(&server)).err().unwrap();
             let message = format!("{error:#}");
             assert!(message.contains(&status.to_string()));
             assert!(!message.contains("sensitive-error-body"));
@@ -1580,8 +1562,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let result =
-            map_access_with_client(&test_client(&server), "sk-svcacct-test").await.unwrap();
+        let result = map_access_with_client(&test_client(&server), "sk-svcacct-test").unwrap();
         assert_eq!(result.permissions.read_only, ["models:list"]);
         assert!(result.permissions.admin.is_empty());
         assert_eq!(result.resources.len(), 1);
@@ -1612,7 +1593,7 @@ mod tests {
         .await;
         mock_json(&server, &format!("{base}/users"), &[("limit", "100")], last_page(json!([])))
             .await;
-        let result = map_access_with_client(&test_client(&server), TEST_TOKEN).await.unwrap();
+        let result = map_access_with_client(&test_client(&server), TEST_TOKEN).unwrap();
         assert_eq!(
             result.risk_notes,
             [
@@ -1647,7 +1628,7 @@ mod tests {
             json!({}),
         )
         .await;
-        let result = map_access_with_client(&test_client(&server), TEST_TOKEN).await.unwrap();
+        let result = map_access_with_client(&test_client(&server), TEST_TOKEN).unwrap();
         assert_eq!(result.resources[0].name, "proj-archived");
         assert_eq!(result.resources[0].risk, "low");
         assert!(result.resources.iter().any(|resource| resource.resource_type == "project_user"));
@@ -1683,7 +1664,7 @@ mod tests {
             last_page(json!([{"id": "user-1", "role": "owner"}])),
         )
         .await;
-        let result = map_access_with_client(&test_client(&server), TEST_TOKEN).await.unwrap();
+        let result = map_access_with_client(&test_client(&server), TEST_TOKEN).unwrap();
         assert!(result.resources.iter().any(|resource| resource.resource_type == "project_user"
             && resource.risk == "high"));
         assert!(
@@ -1718,7 +1699,7 @@ mod tests {
                 if endpoint == "/models" { &[] } else { &[("limit", "51")] };
             mock_json(&server, endpoint, query, page(json!(entries))).await;
         }
-        let result = map_access_with_client(&test_client(&server), TEST_TOKEN).await.unwrap();
+        let result = map_access_with_client(&test_client(&server), TEST_TOKEN).unwrap();
         assert_eq!(result.resources.len(), 4 * MAX_OPENAI_SERVICE_RESOURCES);
         assert_eq!(result.risk_notes.len(), 4);
         assert!(result.risk_notes.iter().all(|note| note.contains("truncated to first 50")));
@@ -1738,7 +1719,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        assert!(list_models(&test_client(&server)).await.is_err());
+        assert!(list_models(&test_client(&server)).is_err());
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
@@ -1755,10 +1736,9 @@ mod tests {
             .mount(&server)
             .await;
         let client = test_client(&server);
-        assert!(list_models(&client).await.is_err());
+        assert!(list_models(&client).is_err());
         let inventory = NetworkLimits { unlimited_response: true, ..Default::default() }
-            .scope(list_models(&client))
-            .await
+            .sync_scope(|| list_models(&client))
             .unwrap();
         assert!(matches!(inventory, Inventory::Accessible(models) if models.len() == 1));
     }

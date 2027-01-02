@@ -8,7 +8,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use dashmap::DashSet;
+use kingfisher_core::fx_hash::FxHashSet;
+use parking_lot::RwLock;
 
 pub use kingfisher_core::git_commit_metadata::CommitMetadata;
 
@@ -17,7 +18,7 @@ const MAX_INTERNED_IDENTITY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INTERNED_IDENTITY_LEN: usize = 1024;
 
 struct IdentityPool {
-    identities: DashSet<Arc<str>>,
+    identities: RwLock<FxHashSet<Arc<str>>>,
     bytes: AtomicUsize,
     max_entries: usize,
     max_bytes: usize,
@@ -27,7 +28,10 @@ struct IdentityPool {
 impl IdentityPool {
     fn new(capacity: usize, max_entries: usize, max_bytes: usize, max_len: usize) -> Self {
         Self {
-            identities: DashSet::with_capacity(capacity),
+            identities: RwLock::new(FxHashSet::with_capacity_and_hasher(
+                capacity,
+                Default::default(),
+            )),
             bytes: AtomicUsize::new(0),
             max_entries,
             max_bytes,
@@ -36,12 +40,14 @@ impl IdentityPool {
     }
 
     fn intern(&self, value: &str) -> Arc<str> {
-        if let Some(existing) = self.identities.get(value) {
-            return Arc::clone(existing.key());
-        }
-
-        if value.len() > self.max_len || self.identities.len() >= self.max_entries {
-            return Arc::from(value);
+        {
+            let guard = self.identities.read();
+            if let Some(existing) = guard.get(value) {
+                return Arc::clone(existing);
+            }
+            if value.len() > self.max_len || guard.len() >= self.max_entries {
+                return Arc::from(value);
+            }
         }
 
         let len = value.len();
@@ -55,14 +61,18 @@ impl IdentityPool {
             return Arc::from(value);
         }
 
-        let interned: Arc<str> = Arc::from(value);
-        if self.identities.insert(Arc::clone(&interned)) {
-            return interned;
+        let mut guard = self.identities.write();
+        if let Some(existing) = guard.get(value) {
+            self.bytes.fetch_sub(len, Ordering::Release);
+            return Arc::clone(existing);
         }
-
-        // Another thread inserted the same identity between lookup and insert.
-        self.bytes.fetch_sub(len, Ordering::Release);
-        self.identities.get(value).map(|existing| Arc::clone(existing.key())).unwrap_or(interned)
+        if guard.len() >= self.max_entries {
+            self.bytes.fetch_sub(len, Ordering::Release);
+            return Arc::from(value);
+        }
+        let interned: Arc<str> = Arc::from(value);
+        guard.insert(Arc::clone(&interned));
+        interned
     }
 }
 
@@ -104,19 +114,19 @@ mod tests {
         let long1 = pool.intern("0123456789");
         let long2 = pool.intern("0123456789");
         assert!(!Arc::ptr_eq(&long1, &long2));
-        assert_eq!(pool.identities.len(), 1);
+        assert_eq!(pool.identities.read().len(), 1);
 
         // Second entry fits (5 + 5 <= 16, entries 2 <= 2).
         let b1 = pool.intern("bob42");
         let b2 = pool.intern("bob42");
         assert!(Arc::ptr_eq(&b1, &b2));
-        assert_eq!(pool.identities.len(), 2);
+        assert_eq!(pool.identities.read().len(), 2);
 
         // Third distinct entry hits max_entries and falls back without growing the pool.
         let c1 = pool.intern("carol");
         let c2 = pool.intern("carol");
         assert!(!Arc::ptr_eq(&c1, &c2));
-        assert_eq!(pool.identities.len(), 2);
+        assert_eq!(pool.identities.read().len(), 2);
         assert_eq!(pool.bytes.load(Ordering::Relaxed), 10);
 
         // Byte cap stops retaining even when entry cap still allows more entries.
@@ -127,6 +137,6 @@ mod tests {
         let y1 = byte_pool.intern("67890");
         let y2 = byte_pool.intern("67890");
         assert!(!Arc::ptr_eq(&y1, &y2));
-        assert_eq!(byte_pool.identities.len(), 1);
+        assert_eq!(byte_pool.identities.read().len(), 1);
     }
 }

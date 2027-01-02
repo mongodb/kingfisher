@@ -197,6 +197,15 @@ impl InlineIgnoreIndex {
         if !config.has_tokens() {
             return Self::default();
         }
+        // Fast whole-buffer precheck: if none of the ignore tokens appear anywhere
+        // in `bytes`, no line can carry a directive so an empty index is exact.
+        // Skip the precheck for oversized (>64-byte) custom tokens to avoid
+        // lowercasing the entire buffer in `line_has_directive`.
+        if config.tokens.iter().all(|token| token.len() <= 64)
+            && !line_has_directive(bytes, &config.tokens)
+        {
+            return Self::default();
+        }
         let mut lines = Vec::new();
         let mut start = 0;
         let mut before = false;
@@ -451,6 +460,7 @@ mod tests {
         let config = InlineIgnoreConfig::new(&[]);
         let mut bytes = b"secret-value".to_vec();
         bytes.extend(std::iter::repeat_n(b'\n', super::MAX_INLINE_IGNORE_INDEX_LINES + 500));
+        bytes.extend_from_slice(b"kingfisher:ignore\n");
         let cache = std::sync::OnceLock::new();
         let span = OffsetSpan { start: 0, end: 12 };
         assert!(!config.should_ignore_cached(&bytes, &span, &cache));
@@ -460,15 +470,40 @@ mod tests {
     }
 
     #[test]
+    fn oversized_line_count_without_directives_caches_empty_index() {
+        let config = InlineIgnoreConfig::new(&[]);
+        let mut bytes = b"secret-value".to_vec();
+        bytes.extend(std::iter::repeat_n(b'\n', super::MAX_INLINE_IGNORE_INDEX_LINES + 500));
+        let cache = std::sync::OnceLock::new();
+        let span = OffsetSpan { start: 0, end: 12 };
+        assert!(!config.should_ignore_cached(&bytes, &span, &cache));
+        let index = cache.get().expect("empty index should be cached");
+        assert!(!index.capped);
+        assert!(index.lines.is_empty());
+    }
+
+    #[test]
     fn dense_encoded_lines_have_one_summary_per_line() {
+        use super::InlineIgnoreIndex;
+        let config = InlineIgnoreConfig::new(&[]);
+        let mut input = "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4\n".repeat(10_000);
+        input.push_str("# ordinary separator\n# kingfisher:ignore\n");
+        let index = InlineIgnoreIndex::new(&config, input.as_bytes());
+        assert_eq!(index.lines.len(), 10_003);
+        for start in (0..10_000 * 33).step_by(33) {
+            assert!(!index.should_ignore(&OffsetSpan { start, end: start + 1 }));
+        }
+    }
+
+    #[test]
+    fn dense_encoded_lines_without_directives_skip_line_indexing() {
         use super::InlineIgnoreIndex;
         let config = InlineIgnoreConfig::new(&[]);
         let input = "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4\n".repeat(10_000);
         let index = InlineIgnoreIndex::new(&config, input.as_bytes());
-        assert_eq!(index.lines.len(), 10_001);
-        for start in (0..input.len()).step_by(33) {
-            assert!(!index.should_ignore(&OffsetSpan { start, end: start + 1 }));
-        }
+        assert!(!index.capped);
+        assert!(index.lines.is_empty());
+        assert!(!index.should_ignore(&OffsetSpan { start: 0, end: 10 }));
     }
 
     #[test]

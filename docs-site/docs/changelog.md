@@ -7,10 +7,92 @@ description: "Kingfisher release history: new features, rules, bug fixes, and im
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [v2.26.0]
+
+### Added
+
+- **Offline text and log-stream redaction (`kingfisher redact`)**: add a zero-network
+  CLI command and `kingfisher_scanner::redact::Redactor` library API for redacting
+  secrets in UTF-8 files and resilient live log streams—streaming line-by-line by
+  default for both stdin and files with multiline PEM protection, bounded parallel
+  worker threads (`-j`/`--jobs`, `redact.jobs`, `StreamOptions::jobs`) using
+  chunk-level 6-lane SIMD prefiltering and bounded per-worker regex caches while
+  preserving exact line order and live-pipe flushing, `--whole` for explicit
+  multiline detection up to 32 MiB, `StreamOptions::resilient_stream()`, per-session
+  `{n}` numbering, and `--output` to a new file.
+  See [Offline redaction](usage/basic-scanning.md#offline-text-and-log-stream-redaction-with-kingfisher-redact).
+- **Pure-Rust SIMD scanning engine (`Gate` + `MetaMatcher`)**: replace Vectorscan with
+  a pure-Rust HIR literal/prefix/run planner (`crates/kingfisher-rules/src/gate.rs`),
+  6-lane interleaved dense Aho-Corasick DFA (`crates/kingfisher-core/src/gate.rs`),
+  32-byte `wide` SIMD run summaries (`crates/kingfisher-core/src/gate/runs.rs`), and
+  lazily compiled `regex_automata::meta::Regex` confirmation (`MetaMatcher`).
+  See [Why Kingfisher Is Fast Without Vectorscan](reference/performance.md).
+- **JVM `.hprof` heap-dump extraction**: extract credential-named instance/static fields
+  (`hprof-credentials.txt`) and UTF-16 `char[]`/`byte[]` Java string backing arrays
+  (`hprof-strings.txt`) from `.hprof` heap dumps (standalone files, Git history blobs,
+  and supported archives) with bounded parsing and output budgets, and expose HPROF
+  helpers under `kingfisher-scanner`'s `extraction` feature.
+- **Updated Betterleaks v2 catalog (603 → 617 built-in rules)**: advance the pinned
+  Betterleaks catalog to `3364b2f25368756eba154fd46ff6d68b8d1bd6a1` (**617** total rules:
+  **518** Betterleaks, **16** Veles, **83** first-party `kingfisher.*`; **615** selected
+  at default `medium` confidence; **381** with validation, **160** with blast-radius
+  analysis across **134** Betterleaks v2 `analyze` expressions and **47** native
+  access-map handlers, and **56** with direct revocation). Adds 15 Betterleaks rules
+  (`dockerhub-personal-access-token-identifier`, `facebook-client-id`, `finicity-app-key`,
+  `finicity-app-token`, `finicity-client-id`, `gitlab-client-id`, `intra42-client-id`,
+  `linear-client-id`, `linkedin-client-id.2`, `linkedin-client-secret.2`,
+  `octopus-deploy-api-key-identifier`, `searchapi-api-key`, `stackradar-api-token`,
+  `twitter-oauth2-client-id`, `twitter-oauth2-client-secret`) and retires
+  `betterleaks.finicity-api-token`.
+- Support `.ndjson` report files in `kingfisher view`.
+
+### Changed
+
+- Building the CLI, Rust crates or native SDKs from source now requires Rust 1.101 or newer.
+- **Smaller CLI and fewer dependencies**. On Apple Silicon, the executable shrank
+  from 16.21 MB in v2.25.0 to **8.25 MB**. Switching to synchronous thread pools,
+  `ureq` and `rustls`, and replacing several large dependencies with compact Rust
+  modules reduced the normal dependency graph from 361 to **149 crates**.
+- **Faster Git history scanning and lower hot-path overhead**: replace legacy Nosey
+  Parker Git and matcher modules with a pure-Rust pack-ordered `gix` scanner
+  (`src/scanner/git_packed.rs`, `src/scanner/git_history.rs`) featuring direct
+  `.idx`/`.pack` `mmap`, `.idx` OID reuse, bounded delta-base caching, and in-place
+  prepass confirmation; pair with zero-allocation Betterleaks finding filters, fast
+  inline-ignore and safe-list checks, and selective `[profile.release.package.*]`
+  hot-crate tuning (`kingfisher-core = 2`, `aho-corasick = 2`, inner loops at `O3`,
+  cold paths at `"z"`).
+- **Millisecond cold startup without `.vscdb` disk caches**: compile the pure-Rust
+  SIMD gate directly in memory in milliseconds without writing or loading `.vscdb`
+  files. Legacy cache flags and APIs (`--no-rule-cache`, `--rule-cache-dir`,
+  `KF_RULE_CACHE_DIR`, `rules compile-cache`, `rules prune-cache`, `kingfisher.yaml`
+  `rules.cache`/`rules.cache_dir`, and SDK cache options) remain accepted for backward
+  compatibility, and `rules prune-cache` still removes legacy `.vscdb` files left by
+  earlier releases.
+- **Upstream Betterleaks v2 `analyze` parity**: adopt Betterleaks v2 `analyze`
+  expressions directly for Airtable, Algolia, Harness, Hugging Face, PayPal, SendGrid,
+  Slack, Square, and Weights & Biases, retiring their redundant custom Rust `access_map`
+  handlers while preserving blast-radius coverage.
+- **Compact report viewer**. Serve a single-file HTML report with a bounded
+  synchronous loopback HTTP server and open it in the default browser using
+  the operating system’s native launcher.
+- Prepare `kingfisher-core` 4.0.0, `kingfisher-rules` 6.0.0 and `kingfisher-scanner` 7.0.0
+  for the [Rust API changes](reference/library.md#dependency-modernization-migration).
+- Prepare Python SDK 1.7.6 and Node SDK 1.1.6 with the updated shared scanner.
+
+### Removed
+
+- **Retire Vectorscan and all remaining Nosey Parker code**: remove
+  `kingfisher-vectorscan`, `kingfisher-vectorscan-sys`, `third-party/kingfisher-vectorscan/`,
+  prebuilt Vectorscan archive fetchers/CMake plumbing, `.vscdb` native-cache serialization
+  and platform-security modules, and legacy Nosey Parker scanning, `bstring_table`, and
+  Git enumerator modules (`src/git_pack_*`, `src/git_repo_enumerator.rs`,
+  `src/git_candidate*.rs`, `src/git_metadata_graph.rs`).
 
 ### Fixed
 
+- Run upstream Betterleaks detection regexes directly without Vectorscan compile-budget
+  rewrites or fallback gates, eliminating Vectorscan-specific regex simplifications and
+  Windows MSVC build restrictions.
 - Betterleaks validators no longer corrupt binary HTTP bodies: a byte-buffer
   `http.post` body is sent unchanged instead of being converted to UTF-8 text,
   and HTTP responses expose the original bytes as `body_bytes` alongside the

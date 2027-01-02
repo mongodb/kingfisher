@@ -1,58 +1,274 @@
 //! Filesystem enumeration and Git repository opening for application scans.
 
 use std::{
+    ffi::OsStr,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
 };
 
-use crate::git_pack_cache::{SharedPackCache, install_shared_pack_cache};
-pub use crate::git_repo_enumerator::{
-    GitBlobSource, GitRepoEnumerator, GitRepoResult, GitRepoWithMetadataEnumerator,
-};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use crossbeam_channel::Sender;
 pub use gix::{self, Repository, ThreadSafeRepository};
-use gix::{
-    object::Kind,
-    odb::pack::cache::{DecodeEntry, lru::MemoryCappedHashmap},
-    open::Options,
-    open_opts,
-};
-use globset::{Glob, GlobSet, GlobSetBuilder};
-pub use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use ignore::{DirEntry, WalkBuilder, WalkState};
-use tracing::debug;
+use gix::{open::Options, open_opts};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+use log::debug;
 
-use crate::{cli, limits};
+use crate::{cli, limits, scanner::git_packed::BoundedPackCache};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitignoreMatch {
+    None,
+    Ignore,
+    Whitelist,
+}
+
+impl GitignoreMatch {
+    #[inline]
+    pub fn is_ignore(self) -> bool {
+        matches!(self, Self::Ignore)
+    }
+
+    #[inline]
+    pub fn is_whitelist(self) -> bool {
+        matches!(self, Self::Whitelist)
+    }
+
+    #[inline]
+    pub fn is_none(self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+#[derive(Clone)]
+struct GitignoreRuleSpec {
+    pattern: String,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+}
+
+/// Builder for a compiled `.gitignore`-compatible rule matcher backed by `globset`.
+#[derive(Clone)]
+pub struct GitignoreBuilder {
+    root: PathBuf,
+    rules: Vec<GitignoreRuleSpec>,
+}
+
+impl GitignoreBuilder {
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        Self { root: root.as_ref().to_path_buf(), rules: Vec::new() }
+    }
+
+    pub fn add(&mut self, path: impl AsRef<Path>) -> Option<anyhow::Error> {
+        let path = path.as_ref();
+        let contents = match fs::read_to_string(path)
+            .with_context(|| format!("failed to read ignore file {}", path.display()))
+        {
+            Ok(c) => c,
+            Err(err) => return Some(err),
+        };
+        for line in contents.lines() {
+            if let Err(err) = self.add_line(Some(path.to_path_buf()), line) {
+                return Some(err);
+            }
+        }
+        None
+    }
+
+    pub fn add_line(&mut self, _from: Option<PathBuf>, line: &str) -> Result<&mut Self> {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        // Strip unescaped trailing spaces while keeping `\ ` escapes intact.
+        let mut end = line.len();
+        let bytes = line.as_bytes();
+        while end > 0 && bytes[end - 1] == b' ' {
+            let mut backslashes = 0usize;
+            let mut idx = end - 1;
+            while idx > 0 && bytes[idx - 1] == b'\\' {
+                backslashes += 1;
+                idx -= 1;
+            }
+            if backslashes % 2 == 1 {
+                break;
+            }
+            end -= 1;
+        }
+        let line = &line[..end];
+        if line.is_empty() || line.starts_with('#') {
+            return Ok(self);
+        }
+
+        let (negated, rest) = if let Some(stripped) = line.strip_prefix('!') {
+            (true, stripped)
+        } else if let Some(stripped) = line.strip_prefix("\\#").or_else(|| line.strip_prefix("\\!"))
+        {
+            let prefix = &line[1..2];
+            // Handled below via unescaping.
+            let _ = (prefix, stripped);
+            (false, line)
+        } else {
+            (false, line)
+        };
+
+        // Unescape `\#`, `\!`, and `\ `.
+        let mut cleaned = String::with_capacity(rest.len());
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\'
+                && let Some(&next) = chars.peek()
+                && matches!(next, '#' | '!' | ' ')
+            {
+                cleaned.push(next);
+                chars.next();
+                continue;
+            }
+            cleaned.push(ch);
+        }
+
+        if cleaned.is_empty() {
+            return Ok(self);
+        }
+
+        let (dir_only, pat) = match cleaned.strip_suffix('/') {
+            Some(stripped) => (true, stripped),
+            None => (false, cleaned.as_str()),
+        };
+        if pat.is_empty() {
+            return Ok(self);
+        }
+
+        let anchored = pat.contains('/');
+        let pat = pat.strip_prefix('/').unwrap_or(pat);
+        if pat.is_empty() {
+            return Ok(self);
+        }
+
+        // Validate glob syntax eagerly so `add`/`add_line` reports invalid patterns.
+        GlobBuilder::new(pat).literal_separator(true).build()?;
+
+        self.rules.push(GitignoreRuleSpec {
+            pattern: pat.to_string(),
+            negated,
+            dir_only,
+            anchored,
+        });
+        Ok(self)
+    }
+
+    pub fn build(&self) -> Result<Gitignore> {
+        let mut builder = GlobSetBuilder::new();
+        let mut meta = Vec::with_capacity(self.rules.len() * 2);
+        let empty_root = self.root.as_os_str().is_empty();
+        for (rule_order, rule) in self.rules.iter().enumerate() {
+            let primary = GlobBuilder::new(&rule.pattern).literal_separator(true).build()?;
+            builder.add(primary);
+            meta.push((rule_order, rule.negated, rule.dir_only));
+
+            if !rule.anchored || empty_root {
+                let nested_pat = format!("**/{}", rule.pattern);
+                let nested = GlobBuilder::new(&nested_pat).literal_separator(true).build()?;
+                builder.add(nested);
+                meta.push((rule_order, rule.negated, rule.dir_only));
+            }
+        }
+        Ok(Gitignore { root: self.root.clone(), globset: builder.build()?, meta })
+    }
+}
+
+/// Compiled `.gitignore`-compatible matcher.
+#[derive(Clone)]
+pub struct Gitignore {
+    root: PathBuf,
+    globset: GlobSet,
+    meta: Vec<(usize, bool, bool)>,
+}
+
+impl Gitignore {
+    pub fn matched(&self, path: impl AsRef<Path>, is_dir: bool) -> GitignoreMatch {
+        if self.meta.is_empty() {
+            return GitignoreMatch::None;
+        }
+        let path = path.as_ref();
+        let stripped = if !self.root.as_os_str().is_empty() {
+            path.strip_prefix(&self.root).unwrap_or(path)
+        } else {
+            path
+        };
+        let raw = stripped.to_string_lossy();
+        let normalized = if cfg!(windows) && raw.contains('\\') {
+            std::borrow::Cow::Owned(raw.replace('\\', "/"))
+        } else {
+            raw
+        };
+        let candidate = normalized.trim_start_matches('/');
+        let matches = self.globset.matches(candidate);
+        let mut best: Option<(usize, bool)> = None;
+        for idx in matches {
+            let (order, negated, dir_only) = self.meta[idx];
+            if dir_only && !is_dir {
+                continue;
+            }
+            if best.is_none_or(|(best_order, _)| order >= best_order) {
+                best = Some((order, negated));
+            }
+        }
+        match best {
+            None => GitignoreMatch::None,
+            Some((_, true)) => GitignoreMatch::Whitelist,
+            Some((_, false)) => GitignoreMatch::Ignore,
+        }
+    }
+}
+
+/// Directory entry yielded to `FilesystemEnumerator::filter_entry`.
+#[derive(Debug, Clone)]
+pub struct DirEntry {
+    path: PathBuf,
+    depth: usize,
+    file_type: Option<fs::FileType>,
+    follow_links: bool,
+}
+
+impl DirEntry {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn file_name(&self) -> &OsStr {
+        self.path.file_name().unwrap_or_else(|| self.path.as_os_str())
+    }
+
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub fn file_type(&self) -> Option<fs::FileType> {
+        self.file_type
+    }
+
+    pub fn metadata(&self) -> io::Result<fs::Metadata> {
+        if self.follow_links { fs::metadata(&self.path) } else { fs::symlink_metadata(&self.path) }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkState {
+    Continue,
+    Skip,
+    Quit,
+}
 
 const DEFAULT_GIX_PACK_CACHE_BYTES: usize = 96 * 1024 * 1024;
 const MIN_GIX_PACK_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const TOTAL_GIX_PACK_CACHE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+const MAX_REPO_PACK_CACHE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 const DEFAULT_GIX_PACK_CACHE_KEY: &str = "gitoxide.core.deltaBaseCacheLimit";
 
 pub(crate) fn gix_pack_cache_bytes_for_threads(num_threads: usize) -> usize {
     (TOTAL_GIX_PACK_CACHE_BUDGET_BYTES / num_threads.max(1))
         .clamp(MIN_GIX_PACK_CACHE_BYTES, DEFAULT_GIX_PACK_CACHE_BYTES)
-}
-
-struct ScanPackCache {
-    inner: MemoryCappedHashmap,
-    limit: usize,
-}
-
-impl DecodeEntry for ScanPackCache {
-    fn put(&mut self, pack_id: u32, offset: u64, data: &[u8], kind: Kind, compressed_size: usize) {
-        // The hash-backed LRU copies data before testing its weight. Avoid
-        // making or retaining a copy of any entry too large for the cache.
-        if data.len() < self.limit {
-            self.inner.put(pack_id, offset, data, kind, compressed_size);
-        }
-    }
-
-    fn get(&mut self, pack_id: u32, offset: u64, out: &mut Vec<u8>) -> Option<(Kind, usize)> {
-        self.inner.get(pack_id, offset, out)
-    }
 }
 
 fn configure_default_pack_cache(repo: &mut Repository) {
@@ -66,10 +282,10 @@ fn configure_default_pack_cache(repo: &mut Repository) {
         .flatten()
         .and_then(|bytes| usize::try_from(bytes).ok())
     {
-        if explicit > SharedPackCache::MAX_REPO_PACK_CACHE_BUDGET_BYTES {
-            let clamped = SharedPackCache::MAX_REPO_PACK_CACHE_BUDGET_BYTES;
+        if explicit > 0 {
+            let clamped = explicit.min(MAX_REPO_PACK_CACHE_BUDGET_BYTES);
             repo.objects.set_pack_cache(move || {
-                Box::new(ScanPackCache { inner: MemoryCappedHashmap::new(clamped), limit: clamped })
+                Box::new(BoundedPackCache::new(clamped, clamped.saturating_sub(1)))
             });
         }
         return;
@@ -84,29 +300,13 @@ fn configure_default_pack_cache(repo: &mut Repository) {
     else {
         return;
     };
-    repo.objects.set_pack_cache(move || {
-        Box::new(ScanPackCache { inner: MemoryCappedHashmap::new(limit), limit })
-    });
+    repo.objects
+        .set_pack_cache(move || Box::new(BoundedPackCache::new(limit, limit.saturating_sub(1))));
 }
 
-#[cfg(test)]
 pub(crate) fn scan_repo_from_sync(repo: &ThreadSafeRepository) -> Repository {
-    scan_repo_from_sync_with_cache(repo, None)
-}
-
-pub(crate) fn scan_repo_from_sync_with_cache(
-    repo: &ThreadSafeRepository,
-    shared_cache: Option<&Arc<SharedPackCache>>,
-) -> Repository {
     let mut repo = repo.to_thread_local();
-    // The thread-safe repository preserves configuration and discards custom
-    // thread-local cache factories. Attach the shared GreedyDual-Size cache
-    // when available, or fall back to the configured default cache.
-    if let Some(cache) = shared_cache {
-        install_shared_pack_cache(&mut repo, cache);
-    } else {
-        configure_default_pack_cache(&mut repo);
-    }
+    configure_default_pack_cache(&mut repo);
     repo
 }
 
@@ -142,33 +342,6 @@ pub struct DirectoryResult {
 
 pub type Output = Sender<FoundInput>;
 
-struct VisitorBuilder<'t> {
-    max_file_size: Option<u64>,
-    modified_after: Option<SystemTime>,
-    defer_file_size: bool,
-    extract_archives: bool,
-    extraction_depth: Option<usize>,
-    resources: limits::ResourceLimits,
-    output: &'t Output,
-}
-
-impl<'s, 't> ignore::ParallelVisitorBuilder<'s> for VisitorBuilder<'t>
-where
-    't: 's,
-{
-    fn build(&mut self) -> Box<dyn ignore::ParallelVisitor + 's> {
-        Box::new(Visitor {
-            max_file_size: self.max_file_size,
-            modified_after: self.modified_after,
-            defer_file_size: self.defer_file_size,
-            extract_archives: self.extract_archives,
-            extraction_depth: self.extraction_depth,
-            resources: self.resources,
-            output: self.output,
-        })
-    }
-}
-
 struct Visitor<'t> {
     max_file_size: Option<u64>,
     modified_after: Option<SystemTime>,
@@ -195,10 +368,8 @@ impl<'t> Visitor<'t> {
     fn found_directory(&self, r: DirectoryResult) {
         let _ = self.output.send(FoundInput::Directory(r));
     }
-}
 
-impl<'t> ignore::ParallelVisitor for Visitor<'t> {
-    fn visit(&mut self, result: Result<ignore::DirEntry, ignore::Error>) -> ignore::WalkState {
+    fn visit(&mut self, result: Result<DirEntry, io::Error>) -> WalkState {
         let entry = match result {
             Ok(e) => e,
             Err(e) => {
@@ -222,7 +393,7 @@ impl<'t> ignore::ParallelVisitor for Visitor<'t> {
             _ => {
                 // Direct Windows inputs follow root links, matching `ExplicitWindowsPath`.
                 let metadata = if cfg!(windows) && self.defer_file_size && entry.depth() == 0 {
-                    std::fs::metadata(path).map_err(ignore::Error::from)
+                    fs::metadata(path)
                 } else {
                     entry.metadata()
                 };
@@ -279,9 +450,15 @@ impl<'t> ignore::ParallelVisitor for Visitor<'t> {
     }
 }
 
+type EntryFilter = Arc<dyn Fn(&DirEntry) -> bool + Send + Sync>;
+
 pub struct FilesystemEnumerator {
-    walk_builder: WalkBuilder,
+    roots: Vec<PathBuf>,
+    threads: usize,
+    follow_links: bool,
+    filter: Option<EntryFilter>,
     gitignore_builder: GitignoreBuilder,
+    has_ignores: bool,
     max_file_size: Option<u64>,
     modified_after: Option<SystemTime>,
     collect_git_metadata: bool,
@@ -290,7 +467,7 @@ pub struct FilesystemEnumerator {
     extraction_depth: Option<usize>,
     resources: limits::ResourceLimits,
     no_dedup: bool,
-    exclude_globset: Option<std::sync::Arc<GlobSet>>,
+    exclude_globset: Option<Arc<GlobSet>>,
 }
 
 impl FilesystemEnumerator {
@@ -302,19 +479,18 @@ impl FilesystemEnumerator {
         if inputs.is_empty() {
             bail!("No inputs provided");
         }
-        let mut builder = WalkBuilder::new(&inputs[0]);
-        for input in &inputs[1..] {
-            builder.add(input);
-        }
+        let roots = inputs.iter().map(|p| p.as_ref().to_path_buf()).collect();
 
         let max_file_size = args.content_filtering_args.max_file_size_bytes();
         let modified_after = args.content_filtering_args.modified_after_system_time();
-        builder.follow_links(Self::DEFAULT_FOLLOW_LINKS);
-        builder.standard_filters(false);
 
         Ok(Self {
-            walk_builder: builder,
+            roots,
+            threads: 0,
+            follow_links: Self::DEFAULT_FOLLOW_LINKS,
+            filter: None,
             gitignore_builder: GitignoreBuilder::new(""),
+            has_ignores: false,
             max_file_size,
             modified_after,
             collect_git_metadata: args.input_specifier_args.commit_metadata,
@@ -333,23 +509,21 @@ impl FilesystemEnumerator {
     }
 
     pub fn threads(&mut self, threads: usize) -> &mut Self {
-        self.walk_builder.threads(threads);
+        self.threads = threads;
         self
     }
 
     pub fn add_ignore<T: AsRef<Path>>(&mut self, path: T) -> Result<&mut Self> {
         let path = path.as_ref();
         if let Some(e) = self.gitignore_builder.add(path) {
-            Err(e)?;
+            return Err(e);
         }
-        if let Some(e) = self.walk_builder.add_ignore(path) {
-            Err(e)?;
-        }
+        self.has_ignores = true;
         Ok(self)
     }
 
     pub fn follow_links(&mut self, follow_links: bool) -> &mut Self {
-        self.walk_builder.follow_links(follow_links);
+        self.follow_links = follow_links;
         self
     }
 
@@ -377,7 +551,7 @@ impl FilesystemEnumerator {
     where
         P: Fn(&DirEntry) -> bool + Send + Sync + 'static,
     {
-        self.walk_builder.filter_entry(filter);
+        self.filter = Some(Arc::new(filter));
         self
     }
 
@@ -386,10 +560,7 @@ impl FilesystemEnumerator {
         Ok(self.set_exclude_globset(globset))
     }
 
-    pub(crate) fn set_exclude_globset(
-        &mut self,
-        globset: Option<std::sync::Arc<GlobSet>>,
-    ) -> &mut Self {
+    pub(crate) fn set_exclude_globset(&mut self, globset: Option<Arc<GlobSet>>) -> &mut Self {
         let Some(globset) = globset else {
             return self;
         };
@@ -421,12 +592,12 @@ impl FilesystemEnumerator {
         self
     }
 
-    pub fn exclude_globset(&self) -> Option<std::sync::Arc<GlobSet>> {
+    pub fn exclude_globset(&self) -> Option<Arc<GlobSet>> {
         self.exclude_globset.clone()
     }
 
     pub fn gitignore(&self) -> Result<Gitignore> {
-        Ok(self.gitignore_builder.build()?)
+        self.gitignore_builder.build()
     }
 
     pub fn run(&self, output: Output) -> Result<()> {
@@ -435,12 +606,27 @@ impl FilesystemEnumerator {
 
     // The CLI validates each file when it opens it. The public `run` method
     // populates `FileResult::num_bytes` for callers that enumerate without loading.
+    #[cfg(test)]
     pub(crate) fn run_with_deferred_file_size(&self, output: Output) -> Result<()> {
         self.run_with_visitor(output, true)
     }
 
     fn run_with_visitor(&self, output: Output, defer_file_size: bool) -> Result<()> {
-        let mut visitor_builder = VisitorBuilder {
+        struct WalkJob {
+            dir: PathBuf,
+            depth: usize,
+            ancestors: Arc<Vec<PathBuf>>,
+            send: Sender<WalkJob>,
+        }
+
+        let gitignore = if self.has_ignores { Some(self.gitignore_builder.build()?) } else { None };
+        let filter = self.filter.as_ref();
+        let follow_links = self.follow_links;
+        let num_threads =
+            if self.threads == 0 { crate::util::current_scan_threads() } else { self.threads }
+                .max(1);
+
+        let make_visitor = || Visitor {
             max_file_size: self.max_file_size,
             modified_after: self.modified_after,
             defer_file_size,
@@ -449,7 +635,153 @@ impl FilesystemEnumerator {
             resources: self.resources,
             output: &output,
         };
-        self.walk_builder.build_parallel().visit(&mut visitor_builder);
+
+        let (tx, rx) = crossbeam_channel::unbounded::<WalkJob>();
+        let mut root_visitor = make_visitor();
+
+        for root in &self.roots {
+            let root_md = if follow_links || (cfg!(windows) && defer_file_size) {
+                fs::metadata(root)
+            } else {
+                fs::symlink_metadata(root)
+            };
+            let md = match root_md {
+                Ok(md) => md,
+                Err(err) => {
+                    root_visitor.visit(Err(err));
+                    continue;
+                }
+            };
+            let file_type = md.file_type();
+            let entry =
+                DirEntry { path: root.clone(), depth: 0, file_type: Some(file_type), follow_links };
+            if let Some(f) = filter
+                && !f(&entry)
+            {
+                continue;
+            }
+            let is_dir = file_type.is_dir();
+            root_visitor.visit(Ok(entry));
+            if is_dir {
+                let ancestors = if follow_links {
+                    let mut v = Vec::with_capacity(1);
+                    if let Ok(canon) = fs::canonicalize(root) {
+                        v.push(canon);
+                    }
+                    Arc::new(v)
+                } else {
+                    Arc::new(Vec::new())
+                };
+                let _ =
+                    tx.send(WalkJob { dir: root.clone(), depth: 1, ancestors, send: tx.clone() });
+            }
+        }
+        drop(tx);
+
+        let process_dir = |visitor: &mut Visitor<'_>, job: WalkJob| {
+            let read_dir = match fs::read_dir(&job.dir) {
+                Ok(rd) => rd,
+                Err(err) => {
+                    visitor.visit(Err(err));
+                    return;
+                }
+            };
+            for item in read_dir {
+                let raw = match item {
+                    Ok(e) => e,
+                    Err(err) => {
+                        visitor.visit(Err(err));
+                        continue;
+                    }
+                };
+                let path = raw.path();
+                let raw_ft = raw.file_type().ok();
+                let effective_ft = if follow_links && raw_ft.is_none_or(|ft| ft.is_symlink()) {
+                    match fs::metadata(&path) {
+                        Ok(md) => Some(md.file_type()),
+                        Err(err) => {
+                            visitor.visit(Err(err));
+                            continue;
+                        }
+                    }
+                } else {
+                    raw_ft
+                };
+                let is_dir = effective_ft.is_some_and(|ft| ft.is_dir());
+
+                if let Some(gi) = &gitignore
+                    && gi.matched(&path, is_dir).is_ignore()
+                {
+                    continue;
+                }
+
+                let entry = DirEntry {
+                    path: path.clone(),
+                    depth: job.depth,
+                    file_type: effective_ft,
+                    follow_links,
+                };
+                if let Some(f) = filter
+                    && !f(&entry)
+                {
+                    continue;
+                }
+
+                visitor.visit(Ok(entry));
+
+                if is_dir {
+                    let next_ancestors = if follow_links {
+                        match fs::canonicalize(&path) {
+                            Ok(canon) => {
+                                if job.ancestors.iter().any(|a| a == &canon) {
+                                    debug!("Skipping symlink cycle at {}", path.display());
+                                    continue;
+                                }
+                                let mut next = Vec::with_capacity(job.ancestors.len() + 1);
+                                next.extend(job.ancestors.iter().cloned());
+                                next.push(canon);
+                                Arc::new(next)
+                            }
+                            Err(err) => {
+                                debug!(
+                                    "Could not canonicalize followed directory {}: {err}",
+                                    path.display()
+                                );
+                                Arc::clone(&job.ancestors)
+                            }
+                        }
+                    } else {
+                        Arc::clone(&job.ancestors)
+                    };
+                    let _ = job.send.send(WalkJob {
+                        dir: path,
+                        depth: job.depth + 1,
+                        ancestors: next_ancestors,
+                        send: job.send.clone(),
+                    });
+                }
+            }
+        };
+
+        if num_threads <= 1 {
+            for job in rx {
+                process_dir(&mut root_visitor, job);
+            }
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 0..num_threads {
+                    let rx = rx.clone();
+                    scope.spawn(move || {
+                        let mut visitor = make_visitor();
+                        for job in rx {
+                            process_dir(&mut visitor, job);
+                        }
+                    });
+                }
+                drop(rx);
+            });
+        }
+
         Ok(())
     }
 }
@@ -469,11 +801,17 @@ pub(crate) fn build_exclude_globset(
     }
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
-        builder.add(Glob::new(pat)?);
+        let glob = if pat.contains("**/") {
+            GlobBuilder::new(pat).literal_separator(true).build()?
+        } else {
+            Glob::new(pat)?
+        };
+        builder.add(glob);
         if !pat.contains('*') && !pat.contains('?') && !pat.contains('[') {
             let base = pat.trim_end_matches('/');
-            builder.add(Glob::new(&format!("**/{}", base))?);
-            builder.add(Glob::new(&format!("**/{}/**", base))?);
+            builder.add(GlobBuilder::new(&format!("**/{}", base)).literal_separator(true).build()?);
+            builder
+                .add(GlobBuilder::new(&format!("**/{}/**", base)).literal_separator(true).build()?);
         }
     }
     Ok(Some(std::sync::Arc::new(builder.build()?)))
@@ -493,7 +831,7 @@ pub fn open_git_repo_with_options(
     // gix creates one delta-base cache for every thread-local repository handle. Keep the
     // aggregate cache footprint bounded as scan parallelism grows instead of multiplying its
     // 96 MiB default by every Rayon worker.
-    let pack_cache_bytes = gix_pack_cache_bytes_for_threads(rayon::current_num_threads());
+    let pack_cache_bytes = gix_pack_cache_bytes_for_threads(crate::util::current_scan_threads());
     let pack_cache_override = format!("{DEFAULT_GIX_PACK_CACHE_KEY}={pack_cache_bytes}");
     let opts = Options::isolated()
         .config_overrides([pack_cache_override])
@@ -522,6 +860,9 @@ fn is_non_repository_discovery_error(error: &gix::Error) -> bool {
 }
 
 #[cfg(test)]
+mod removal_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
@@ -537,8 +878,9 @@ mod tests {
 
     #[test]
     fn scan_pack_cache_keeps_recent_small_entries_without_copying_oversize_entries() {
+        use gix::{object::Kind, odb::pack::cache::DecodeEntry};
         let limit = 1024;
-        let mut cache = ScanPackCache { inner: MemoryCappedHashmap::new(limit), limit };
+        let mut cache = BoundedPackCache::new(limit, limit - 1);
         for offset in 0..100 {
             cache.put(1, offset, &[1, 2], Kind::Blob, 3);
         }
@@ -632,7 +974,6 @@ mod tests {
 
     #[test]
     fn filesystem_enumerator_filters_files_by_modified_after() -> Result<()> {
-        use clap::Parser;
         use std::time::Duration;
 
         let temp = tempdir()?;

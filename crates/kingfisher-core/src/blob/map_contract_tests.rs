@@ -7,6 +7,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use super::{BlobId, BlobIdMap};
+use crate::hex;
 
 fn identifier(first: u8, sequence: u64) -> BlobId {
     let mut bytes = [0; 20];

@@ -1,76 +1,58 @@
-use clap::{Args, Subcommand, ValueEnum, ValueHint};
-use url::Url;
+use kingfisher_core::url::Url;
 
 use crate::cli::commands::output::{GitHubOutputFormat, OutputArgs};
 
 /// Top-level GitLab command group
-#[derive(Args, Debug)]
+#[derive(Debug)]
 pub struct GitLabArgs {
-    #[command(subcommand)]
     pub command: GitLabCommand,
 
     /// Override GitLab API URL (e.g. Enterprise)
-    #[arg(global = true, long, default_value = "https://gitlab.com/", value_hint = ValueHint::Url)]
     pub gitlab_api_url: Url,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Debug)]
 pub enum GitLabCommand {
     /// Interact with GitLab repositories
-    #[command(subcommand)]
     Repos(GitLabReposCommand),
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Debug)]
 pub enum GitLabReposCommand {
     /// List repositories for a user or group
     List(GitLabReposListArgs),
 }
 
 /// `kingfisher gitlab repos`
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct GitLabReposListArgs {
-    #[command(flatten)]
     pub repo_specifiers: GitLabRepoSpecifiers,
 
-    #[command(flatten)]
     pub output_args: OutputArgs<GitLabOutputFormat>,
 }
 
 /// Options for selecting GitLab repos
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct GitLabRepoSpecifiers {
     /// Repositories belonging to these users
-    #[arg(long, alias = "gitlab-user")]
     pub user: Vec<String>,
 
     /// Include accessible personal snippets for users and snippets in selected projects
-    #[arg(long)]
     pub include_snippets: bool,
 
     /// Repositories belonging to these groups
-    #[arg(long, alias = "gitlab-group")]
     pub group: Vec<String>,
 
     /// Skip specific repositories when enumerating GitLab sources (format: group/project)
-    #[arg(
-        long = "gitlab-exclude",
-        alias = "gitlab-exclude-project",
-        alias = "gitlab-exclude-repo",
-        value_name = "GROUP/PROJECT"
-    )]
     pub exclude_repos: Vec<String>,
 
     /// Repositories for all groups (Enterprise only)
-    #[arg(long, alias = "all-groups", alias = "all-gitlab-groups", requires = "api_url")]
     pub all_groups: bool,
 
     /// Filter by repository type
-    #[arg(long, default_value_t = GitLabRepoType::All, alias = "gitlab-repo-type")]
     pub repo_type: GitLabRepoType,
 
     /// Include repositories from subgroups of the specified groups
-    #[arg(long, alias = "gitlab-include-subgroups")]
     pub include_subgroups: bool,
 }
 
@@ -82,7 +64,7 @@ impl GitLabRepoSpecifiers {
 }
 
 /// GitLab repository type filter
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GitLabRepoType {
     /// All repositories the user/group has access to
     All,
@@ -92,7 +74,11 @@ pub enum GitLabRepoType {
     Member,
 }
 
-crate::cli::impl_value_enum_display!(GitLabRepoType);
+crate::cli::impl_cli_enum!(GitLabRepoType {
+    All => "all",
+    Owner => "owner",
+    Member => "member",
+});
 
 /// Output formats for GitLab commands - reusing GitHub's formats
 pub type GitLabOutputFormat = GitHubOutputFormat;

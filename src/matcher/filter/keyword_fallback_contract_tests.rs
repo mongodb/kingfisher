@@ -8,7 +8,6 @@ use crate::blob::BlobIdMap;
 use crate::matcher::{Matcher, ScanResult};
 use crate::origin::{Origin, OriginSet};
 use crate::rules::rule::RuleSyntax;
-use crate::scanner_pool::ScannerPool;
 
 const PATTERN: &str = r"(acme_[A-Z0-9]{8})";
 const FIRST: &str = "acme_Q7M2V8L4";
@@ -64,7 +63,6 @@ fn filtered(
     input: &[u8],
     start: usize,
     end: usize,
-    bounded: bool,
 ) -> (bool, Vec<Finding>) {
     let blob = Blob::from_bytes(input.to_vec());
     let mut matches = Vec::new();
@@ -77,11 +75,10 @@ fn filtered(
         database,
         &blob,
         &database.rules()[0],
-        &database.anchored_regexes()[0],
-        start,
-        end,
+        database.matcher(0).unwrap(),
+        #[allow(clippy::single_range_in_vec_init)]
+        Search::Windows(vec![start..end]),
         &mut matches,
-        None,
         &mut FxHashMap::default(),
         0,
         &mut FxHashSet::default(),
@@ -93,8 +90,6 @@ fn filtered(
         None,
         &MatchFilters::new(InlineIgnoreConfig::disabled(), true),
         &std::sync::OnceLock::new(),
-        bounded,
-        None,
         None,
         &mut BetterleaksFilterCaches::default(),
     );
@@ -114,9 +109,7 @@ fn scanned_path(
     let blob = Blob::from_bytes(input.to_vec());
     let origin = OriginSet::from(Origin::from_file(PathBuf::from(path)));
     let seen = BlobIdMap::new();
-    let pool = Arc::new(ScannerPool::new(Arc::new(database.vectorscan_db().clone())));
-    let mut matcher =
-        Matcher::new(database, pool, &seen, None, false, None, &[], false, true).unwrap();
+    let mut matcher = Matcher::new(database, &seen, None, false, None, &[], false, true).unwrap();
     let ScanResult::New(matches) =
         matcher.scan_blob(&blob, &origin, None, false, true, no_base64).unwrap()
     else {
@@ -142,22 +135,24 @@ fn capture_keyword_hits_and_empty_keyword_lists_preserve_all_unique_captures() {
     let input = format!("{FIRST} {SECOND} {THIRD}");
     let with_keyword = database(PATTERN, &["ACME_"]);
     let without_gate = database(PATTERN, &[]);
-    for captures in with_keyword.anchored_regexes()[0].captures_iter(input.as_bytes()) {
+    let re = regex::bytes::Regex::new(PATTERN).unwrap();
+    for captures in re.captures_iter(input.as_bytes()) {
         assert!(with_keyword.rules()[0].matches_keywords(captures.get(0).unwrap().as_bytes()));
     }
-    let (confirmed, findings) = filtered(&with_keyword, input.as_bytes(), 0, input.len(), false);
+    let (confirmed, findings) = filtered(&with_keyword, input.as_bytes(), 0, input.len());
     assert!(confirmed);
     assert_tokens(&findings, &[FIRST, SECOND, THIRD]);
-    assert_eq!(findings, filtered(&without_gate, input.as_bytes(), 0, input.len(), false).1);
+    assert_eq!(findings, filtered(&without_gate, input.as_bytes(), 0, input.len()).1);
 }
 
 #[test]
 fn absent_whole_buffer_keyword_rejects_multiple_unique_captures_but_keeps_confirmation() {
     let input = format!("{FIRST} {SECOND} {THIRD}");
     let database = database(PATTERN, &[KEYWORD]);
-    assert_eq!(database.anchored_regexes()[0].captures_iter(input.as_bytes()).count(), 3);
+    let re = regex::bytes::Regex::new(PATTERN).unwrap();
+    assert_eq!(re.captures_iter(input.as_bytes()).count(), 3);
     assert!(!database.rules()[0].matches_keywords(input.as_bytes()));
-    let (confirmed, findings) = filtered(&database, input.as_bytes(), 0, input.len(), false);
+    let (confirmed, findings) = filtered(&database, input.as_bytes(), 0, input.len());
     assert!(confirmed, "keyword rejection does not undo exact regex confirmation");
     assert!(findings.is_empty());
     assert!(scanned(&database, input.as_bytes(), true).is_empty());
@@ -170,7 +165,7 @@ fn keyword_outside_captures_authorizes_early_and_late_raw_context() {
         format!("{KEYWORD} leading context {FIRST} {SECOND}"),
         format!("{FIRST} {SECOND} {} {KEYWORD}", "padding ".repeat(16)),
     ] {
-        let (confirmed, findings) = filtered(&database, input.as_bytes(), 0, input.len(), false);
+        let (confirmed, findings) = filtered(&database, input.as_bytes(), 0, input.len());
         assert!(confirmed);
         assert_tokens(&findings, &[FIRST, SECOND]);
         for finding in &findings {
@@ -191,7 +186,7 @@ fn whole_buffer_keyword_decisions_do_not_leak_between_same_length_calls() {
     let absent = format!("{FIRST} {SECOND} NOHITVALUE");
     assert_eq!(present.len(), absent.len());
     for (input, expected) in [(&present, 2), (&absent, 0), (&present, 2)] {
-        let (confirmed, findings) = filtered(&database, input.as_bytes(), 0, input.len(), false);
+        let (confirmed, findings) = filtered(&database, input.as_bytes(), 0, input.len());
         assert!(confirmed);
         assert_eq!(findings.len(), expected);
     }
@@ -206,9 +201,7 @@ fn reused_matcher_keeps_keyword_decisions_local_to_each_rule_and_blob() {
     });
     let database = RulesDatabase::from_rules(rules.into()).unwrap();
     let seen = BlobIdMap::new();
-    let pool = Arc::new(ScannerPool::new(Arc::new(database.vectorscan_db().clone())));
-    let mut matcher =
-        Matcher::new(&database, pool, &seen, None, false, None, &[], false, true).unwrap();
+    let mut matcher = Matcher::new(&database, &seen, None, false, None, &[], false, true).unwrap();
     let origin = OriginSet::from(Origin::from_file(PathBuf::from("keyword-fixture.txt")));
     for (keyword, expected) in [(KEYWORD, "acme.first"), ("ALTERNATE2", "acme.second")] {
         let input = format!("{FIRST} {SECOND} {} {keyword}", "padding ".repeat(1024));
@@ -246,26 +239,27 @@ fn bounded_raw_confirmation_uses_keyword_context_outside_its_window() {
         [format!("{KEYWORD} prefix {FIRST} suffix"), format!("prefix {FIRST} suffix {KEYWORD}")]
     {
         let token_start = position(input.as_bytes(), FIRST.as_bytes());
+        let token_end = token_start + FIRST.len();
         let start = token_start - 1;
-        let end = token_start + FIRST.len();
+        let end = token_end + 1;
         assert!(!database.rules()[0].matches_keywords(&input.as_bytes()[start..end]));
         assert!(database.rules()[0].matches_keywords(input.as_bytes()));
-        let (confirmed, findings) = filtered(&database, input.as_bytes(), start, end, true);
+        let (confirmed, findings) = filtered(&database, input.as_bytes(), start, end);
         assert!(confirmed);
         assert_tokens(&findings, &[FIRST]);
-        assert_eq!(findings[0].span, (token_start, end));
+        assert_eq!(findings[0].span, (token_start, token_end));
         assert_eq!(findings[0].matching_bytes, FIRST.as_bytes());
     }
 }
 
 #[test]
-fn keyword_context_does_not_override_bounded_confirmation_edges() {
+fn keyword_context_does_not_override_window_edges() {
     let database = database(PATTERN, &[KEYWORD]);
     let input = format!("{KEYWORD} prefix {FIRST} suffix");
     let token_start = position(input.as_bytes(), FIRST.as_bytes());
     let token_end = token_start + FIRST.len();
-    for (start, end) in [(token_start, token_end), (token_start - 1, token_end + 1)] {
-        let (confirmed, findings) = filtered(&database, input.as_bytes(), start, end, true);
+    for (start, end) in [(token_start + 1, token_end), (token_start, token_end - 1)] {
+        let (confirmed, findings) = filtered(&database, input.as_bytes(), start, end);
         assert!(!confirmed);
         assert!(findings.is_empty());
     }
@@ -311,7 +305,11 @@ fn later_capture_keyword_hit_survives_an_earlier_false_whole_buffer_fallback() {
     // matching is therefore not monotonic between a capture and its full blob.
     let database = database(r"([a-z][0-9][a-z][0-9]|[A-Z][0-9][A-Z][0-9]\xC3)", &["�"]);
     let input = "a1b2 A7B9é";
-    let captures = database.anchored_regexes()[0]
+    let re = regex::bytes::RegexBuilder::new(r"([a-z][0-9][a-z][0-9]|[A-Z][0-9][A-Z][0-9]\xC3)")
+        .unicode(false)
+        .build()
+        .unwrap();
+    let captures = re
         .captures_iter(input.as_bytes())
         .map(|capture| capture.get(0).unwrap().as_bytes())
         .collect::<Vec<_>>();
@@ -319,7 +317,7 @@ fn later_capture_keyword_hit_survives_an_earlier_false_whole_buffer_fallback() {
     assert!(!database.rules()[0].matches_keywords(captures[0]));
     assert!(!database.rules()[0].matches_keywords(input.as_bytes()));
     assert!(database.rules()[0].matches_keywords(captures[1]));
-    let (confirmed, findings) = filtered(&database, input.as_bytes(), 0, input.len(), false);
+    let (confirmed, findings) = filtered(&database, input.as_bytes(), 0, input.len());
     assert!(confirmed);
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].token, "A7B9�");
@@ -332,7 +330,7 @@ fn later_capture_keyword_hit_survives_an_earlier_false_whole_buffer_fallback() {
 fn inputs_without_regex_captures_do_not_become_confirmed_from_keyword_context() {
     let database = database(PATTERN, &[KEYWORD]);
     let input = format!("{KEYWORD} ordinary unrelated content");
-    let (confirmed, findings) = filtered(&database, input.as_bytes(), 0, input.len(), false);
+    let (confirmed, findings) = filtered(&database, input.as_bytes(), 0, input.len());
     assert!(!confirmed);
     assert!(findings.is_empty());
 }

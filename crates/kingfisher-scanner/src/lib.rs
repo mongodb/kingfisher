@@ -5,12 +5,12 @@ mod candidate_context;
 mod components;
 mod scan_context;
 pub use scan_context::{ScanContext, ScanOutput};
-mod confirmation;
 mod finding;
 mod line_index;
 mod postprocess;
 #[doc(hidden)]
 pub mod primitives;
+pub mod redact;
 mod scan_control;
 mod scanner;
 mod scanner_pool;
@@ -57,9 +57,15 @@ pub mod __cli_internals {
     pub mod candidate_context {
         pub use crate::candidate_context::{assignment_family, scopes};
     }
-    pub use crate::confirmation::IndexedCaptures;
     pub use crate::line_index::LineIndex;
     pub use crate::postprocess::*;
+    #[cfg(feature = "validation")]
+    pub mod crypto_hash {
+        pub use crate::validation::crypto_hash::{
+            Sha256Hasher, Sha384Hasher, Sha512Hasher, fill_random, hmac_sha1, hmac_sha256,
+            hmac_sha384, hmac_sha512, random_range_u64, sha1, sha256, sha384, sha512,
+        };
+    }
     #[cfg(feature = "validation")]
     pub use crate::validation::host_scheduler::HostScheduler;
     #[cfg(feature = "validation")]
@@ -71,6 +77,12 @@ pub mod __cli_internals {
     #[cfg(feature = "validation")]
     pub mod candidate_verification {
         pub use crate::validation::candidates::*;
+    }
+    #[cfg(feature = "validation")]
+    pub mod validation_cancel {
+        pub use crate::validation::limits::{
+            CancelSignal, is_current_cancelled, sleep_until_cancellable, with_cancel_scope,
+        };
     }
 
     /// Internal CLI tree-diff adapter; no blob reads or rename detection.
@@ -94,76 +106,8 @@ pub mod __cli_internals {
         pub use crate::context::parser::*;
     }
 
-    pub fn candidate_index(
-        db: &crate::RulesDatabase,
-        rule: usize,
-        input: &[u8],
-        range: std::ops::Range<usize>,
-    ) -> crate::primitives::CandidateMatchIndex {
-        crate::primitives::CandidateMatchIndex::new_in_range_with_context(db, rule, input, range)
-    }
-
-    pub fn confirm<'r, 'h>(
-        index: &crate::primitives::CandidateMatchIndex,
-        regex: &'r regex::bytes::Regex,
-        endpoint: Option<&regex::bytes::Regex>,
-        haystack: &'h [u8],
-        start: usize,
-    ) -> IndexedCaptures<'r, 'h> {
-        index
-            .captures_with_control(regex, endpoint, haystack, start, &crate::ScanControl::default())
-            .expect("unlimited scan cannot be cancelled")
-    }
-
-    pub fn confirmation_line_floor(
-        db: &crate::RulesDatabase,
-        rule: usize,
-        bytes: &[u8],
-        default_start: usize,
-        scan_end: usize,
-    ) -> usize {
-        crate::primitives::confirmation_line_floor(db, rule, bytes, default_start, scan_end)
-    }
-
-    pub fn confirm_bounded<'r, 'h>(
-        db: &'r crate::RulesDatabase,
-        rule: usize,
-        re: &'r regex::bytes::Regex,
-        candidate_index: Option<&crate::primitives::CandidateMatchIndex>,
-        source_bytes: &'h [u8],
-        scan_start: usize,
-        scan_end: usize,
-    ) -> (IndexedCaptures<'r, 'h>, &'h [u8], usize) {
-        crate::primitives::bounded_confirmation_captures_with_control(
-            db,
-            rule,
-            re,
-            candidate_index,
-            source_bytes,
-            scan_start,
-            scan_end,
-            &crate::ScanControl::default(),
-        )
-        .expect("unlimited scan cannot be cancelled")
-    }
-
-    pub fn confirmation_needs_wider_window(
-        db: &crate::RulesDatabase,
-        rule: usize,
-        confirmed: bool,
-        source_bytes: &[u8],
-        window_start: usize,
-        window_end: usize,
-        endpoint_match: &mut Option<bool>,
-    ) -> bool {
-        crate::primitives::confirmation_needs_wider_window(
-            db,
-            rule,
-            confirmed,
-            source_bytes,
-            window_start,
-            window_end,
-            endpoint_match,
-        )
-    }
+    pub use kingfisher_rules::{
+        is_expired_cert_private_key, is_expired_cert_private_key_in_bytes,
+        is_test_private_key_in_bytes,
+    };
 }

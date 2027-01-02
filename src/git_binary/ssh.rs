@@ -1,4 +1,5 @@
-//! SSH carries the protocol; gix performs negotiation, pack ingestion and ref updates.
+//! SSH carries the wire protocol; our native wire client performs negotiation,
+//! pack ingestion, and ref updates.
 //!
 //! Unlike gix's opaque on-demand child, this child is owned here so a total
 //! operation deadline also interrupts a blocked pipe read. No local Git program
@@ -8,6 +9,8 @@ mod windows;
 
 use std::{
     ffi::{OsStr, OsString},
+    io::BufReader,
+    path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -19,21 +22,40 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use gix::{
-    bstr::{BString, ByteSlice},
-    protocol::transport::{
-        Protocol,
-        client::{blocking_io::ssh::ProgramKind, git},
-    },
-};
+use gix::bstr::{BString, ByteSlice};
 
-use super::{FetchBudget, FetchBudgetReader};
+use super::{FetchBudget, FetchBudgetReader, wire::Protocol};
 
-pub(super) type Connection =
-    git::blocking_io::Connection<FetchBudgetReader<ChildStdout>, ChildStdin>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgramKind {
+    Ssh,
+    Plink,
+    Putty,
+    TortoisePlink,
+    Simple,
+}
 
-/// Keep the returned guard alive until gix has finished consuming the transport.
-/// Dropping it always terminates and reaps the SSH child, including on errors.
+impl From<&OsStr> for ProgramKind {
+    fn from(program: &OsStr) -> Self {
+        let stem =
+            Path::new(program).file_stem().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
+        match stem.as_deref() {
+            Some("ssh") => Self::Ssh,
+            Some("plink") => Self::Plink,
+            Some("putty") => Self::Putty,
+            Some("tortoiseplink") => Self::TortoisePlink,
+            _ => Self::Simple,
+        }
+    }
+}
+
+pub(super) struct Connection {
+    pub(super) reader: BufReader<FetchBudgetReader<ChildStdout>>,
+    pub(super) writer: ChildStdin,
+}
+
+/// Keep the returned guard alive until the wire client has finished consuming
+/// the transport. Dropping it always terminates and reaps the SSH child, including on errors.
 pub(super) fn connect(
     repo: &gix::Repository,
     url: gix::Url,
@@ -54,16 +76,7 @@ pub(super) fn connect(
     let stderr = child.child.stderr.take().map(StderrTail::capture).transpose()?;
     let mut guard = ProcessGuard::new(child, deadline, interrupt)?;
     guard.stderr = stderr;
-    let connection = Connection::new(
-        stdout,
-        stdin,
-        version,
-        url.path.clone(),
-        None::<(&str, Option<u16>)>,
-        git::ConnectMode::Process,
-        false,
-    )
-    .custom_url(Some(url.to_bstring()));
+    let connection = Connection { reader: BufReader::new(stdout), writer: stdin };
     Ok((connection, guard))
 }
 
@@ -173,7 +186,8 @@ fn split_command(command: &OsStr) -> Result<(OsString, Vec<OsString>)> {
         !text.contains(['$', '`', '|', ';', '&', '<', '>', '\n', '\r', '\0']),
         "SSH command shell operators and expansions are not supported; use a direct command with quoted arguments or .ssh/config"
     );
-    let mut words = shlex::split(text).context("SSH command has invalid quoting")?.into_iter();
+    let mut words =
+        crate::util::shlex_split(text).context("SSH command has invalid quoting")?.into_iter();
     let executable =
         words.next().filter(|word| !word.is_empty()).context("SSH command is empty")?;
     ensure!(!executable.starts_with('~'), "Use an absolute SSH command path, not tilde expansion");
@@ -198,8 +212,10 @@ fn prepare_command(settings: &Settings, url: &gix::Url, version: Protocol) -> Re
         !path.is_empty() && !path.trim().starts_with(b"-") && !path.contains(&0),
         "SSH repository path is empty or could be mistaken for an option"
     );
-    let mut prepare = gix::command::prepare(&settings.command)
-        .args(settings.arguments.iter().cloned())
+    // Never invoke a shell, including for trusted configured command lines.
+    let mut command = Command::new(&settings.command);
+    command
+        .args(&settings.arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         // Captured into a bounded tail by a reader thread, so SSH diagnostics such as
@@ -210,24 +226,22 @@ fn prepare_command(settings: &Settings, url: &gix::Url, version: Protocol) -> Re
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("SSH_ASKPASS_REQUIRE", "never");
-    // Never invoke a shell, including for trusted configured command lines.
-    prepare.use_shell = false;
     match settings.kind {
         ProgramKind::Ssh => {
-            prepare = prepare.args(["-T", "-o", "BatchMode=yes"]);
+            command.args(["-T", "-o", "BatchMode=yes"]);
             if version != Protocol::V1 {
-                prepare = prepare
+                command
                     .args(["-o", "SendEnv=GIT_PROTOCOL"])
                     .env("GIT_PROTOCOL", format!("version={}", version as usize));
             }
             if let Some(port) = url.port {
-                prepare = prepare.args(["-p", &port.to_string()]);
+                command.args(["-p", &port.to_string()]);
             }
         }
         ProgramKind::Plink | ProgramKind::Putty | ProgramKind::TortoisePlink => {
-            prepare = prepare.arg("-batch");
+            command.arg("-batch");
             if let Some(port) = url.port {
-                prepare = prepare.args(["-P", &port.to_string()]);
+                command.args(["-P", &port.to_string()]);
             }
         }
         ProgramKind::Simple => {
@@ -241,8 +255,7 @@ fn prepare_command(settings: &Settings, url: &gix::Url, version: Protocol) -> Re
     // quotes instead of treating them as their own command-line quoting.
     let mut remote_command = BString::from("git-upload-pack ");
     remote_command.extend_from_slice(&gix::quote::single(path.as_bstr()));
-    prepare = prepare.arg(destination).arg(remote_command.to_os_str_lossy().into_owned());
-    let mut command: Command = prepare.try_into().context("Failed to prepare SSH transport")?;
+    command.arg(destination).arg(remote_command.to_os_str_lossy());
     for variable in [
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_CONFIG",

@@ -1,4 +1,4 @@
-use clap::Parser;
+use kingfisher::cli::CliErrorKind;
 
 use kingfisher::cli::{
     commands::scan::{ScanOperation, UNLIMITED_RESULTS},
@@ -247,7 +247,7 @@ fn flat_jira_url_requires_jql_or_walk_project() {
         "--no-update-check",
     ])
     .expect_err("--jira-url needs --jql or --jira-walk-project");
-    assert_eq!(url_alone.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    assert_eq!(url_alone.kind(), CliErrorKind::MissingRequiredArgument);
 
     let walk_alone = CommandLineArgs::try_parse_from([
         "kingfisher",
@@ -257,7 +257,7 @@ fn flat_jira_url_requires_jql_or_walk_project() {
         "--no-update-check",
     ])
     .expect_err("--jira-walk-project needs --jira-url");
-    assert_eq!(walk_alone.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    assert_eq!(walk_alone.kind(), CliErrorKind::MissingRequiredArgument);
 }
 
 #[test]
@@ -301,7 +301,7 @@ fn jira_all_conflicts_with_an_explicit_max_results() {
     ])
     .expect_err("--all and --max-results must conflict");
 
-    assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    assert_eq!(err.kind(), CliErrorKind::ArgumentConflict);
 }
 
 #[test]
@@ -321,7 +321,7 @@ fn confluence_all_conflicts_with_an_explicit_max_results() {
     ])
     .expect_err("--all and --max-results must conflict");
 
-    assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    assert_eq!(err.kind(), CliErrorKind::ArgumentConflict);
 }
 
 const CONFLUENCE_URL: &str = "https://example.atlassian.net/wiki";
@@ -428,7 +428,7 @@ fn confluence_needs_a_cql_query_or_a_status() {
     ])
     .expect_err("a selection is required");
 
-    assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    assert_eq!(err.kind(), CliErrorKind::MissingRequiredArgument);
 }
 
 #[test]
@@ -447,7 +447,7 @@ fn confluence_space_requires_a_status() {
     ])
     .expect_err("--space only applies to --status");
 
-    assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    assert_eq!(err.kind(), CliErrorKind::MissingRequiredArgument);
 }
 
 #[test]
@@ -464,7 +464,7 @@ fn confluence_status_rejects_unknown_states() {
     ])
     .expect_err("only current, archived, trashed and draft are states");
 
-    assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+    assert_eq!(err.kind(), CliErrorKind::InvalidValue);
 }
 
 #[test]

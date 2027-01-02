@@ -19,40 +19,20 @@ compile_error!("`system-alloc` is only supported on Darwin targets");
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-// Linux and Windows use the pinned mimalloc v3, even without default features.
-#[cfg(all(
-    not(feature = "use-jemalloc"),
-    not(feature = "system-alloc"),
-    any(target_os = "linux", target_os = "windows")
-))]
-mod mimalloc_v3;
-
-#[cfg(all(
-    feature = "use-mimalloc",
-    not(feature = "use-jemalloc"),
-    not(feature = "system-alloc"),
-    not(any(target_os = "linux", target_os = "windows"))
-))]
+// --- mimalloc v3 (default across macOS, Linux, Windows) ---
+#[cfg(all(feature = "use-mimalloc", not(feature = "use-jemalloc"), not(feature = "system-alloc")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // --- system allocator (fallback, explicit on Darwin) ---
 #[cfg(any(
     feature = "system-alloc",
-    all(
-        not(feature = "use-jemalloc"),
-        not(feature = "system-alloc"),
-        not(any(feature = "use-mimalloc", target_os = "linux", target_os = "windows"))
-    )
+    all(not(feature = "use-jemalloc"), not(feature = "use-mimalloc"))
 ))]
 use std::alloc::System;
 #[cfg(any(
     feature = "system-alloc",
-    all(
-        not(feature = "use-jemalloc"),
-        not(feature = "system-alloc"),
-        not(any(feature = "use-mimalloc", target_os = "linux", target_os = "windows"))
-    )
+    all(not(feature = "use-jemalloc"), not(feature = "use-mimalloc"))
 ))]
 #[global_allocator]
 static GLOBAL: System = System;

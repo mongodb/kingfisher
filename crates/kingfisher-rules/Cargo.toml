@@ -1,32 +1,30 @@
 [package]
 name = "kingfisher-rules"
-version = "5.0.1"
+version = "6.0.0"
 description = "Rule definitions and database for Kingfisher secret scanner"
 edition.workspace = true
 rust-version.workspace = true
 license = "Apache-2.0 AND MIT AND CC-BY-SA-4.0"
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
 publish.workspace = true
 include = ["build.rs", "src/**", "examples/**", "build_support/**", "generated/**", "data/*.yml", "data/*.md", "data/*.gz", "data/*.txt", "LICENSE", "README.md"]
 
-# docs.rs blocks network access, so compile the vendored native source there.
-[package.metadata.docs.rs]
-features = ["kingfisher-vectorscan/build-from-source"]
-targets = ["x86_64-unknown-linux-gnu"]
-
 [features]
+default = ["schemars"]
+schemars = ["dep:schemars"]
 # Unstable confirmation integration used by kingfisher-scanner; no semver guarantee.
-__scanner-internals = ["dep:memchr", "dep:regex-automata"]
+__scanner-internals = []
 
 [dependencies]
+# Internal core types and hot SIMD/DFA prefilter gate
+kingfisher-core = { version = "4.0.0", path = "../kingfisher-core", default-features = false }
+
 # Serialization
 serde.workspace = true
 serde_json.workspace = true
 yaml_serde.workspace = true
-toml = { version = "1.2", default-features = false, features = ["std", "parse"] }
-schemars.workspace = true
+schemars = { workspace = true, optional = true }
 
 # Error handling
 anyhow.workspace = true
@@ -34,64 +32,42 @@ thiserror.workspace = true
 
 # Regex and literal-set matching
 aho-corasick = "1.1"
-memchr = { version = "2.8", optional = true }
+memchr = "2.8"
 regex.workspace = true
-regex-automata = { workspace = true, optional = true }
+regex-automata.workspace = true
 regex-syntax.workspace = true
+smallvec.workspace = true
 
 # Hashing
 xxhash-rust.workspace = true
-
-# Liquid templating (for checksum validation)
-liquid = "0.26"
-liquid-core = "0.26"
 
 # Crypto for liquid filters
 aws-lc-rs = { version = "1.19", default-features = false, features = ["alloc", "non-fips"] }
 base64.workspace = true
 crc32fast = "1.5"
-der = { version = "0.8.3", features = ["oid"] }
-hmac.workspace = true
-sha1.workspace = true
-sha2.workspace = true
-hex.workspace = true
 percent-encoding.workspace = true
-pem = "4.0.0"
-pkcs1 = { version = "0.8", features = ["alloc"] }
-pkcs8 = "0.11"
-uuid = { workspace = true, features = ["v4"] }
-rand.workspace = true
 zeroize.workspace = true
 
-# Vectorscan for pattern matching
-kingfisher-vectorscan.workspace = true
-# Keep this exact pin in sync with cache_vectorscan_version(). Dependency feature
-# unification may alter the native build; the full runtime build version is also keyed.
-kingfisher-vectorscan-sys = "=0.1.4"
-thread_local.workspace = true
-
 # Logging
-tracing.workspace = true
-rustc-hash.workspace = true
+log.workspace = true
 
 # File walking
 walkdir.workspace = true
 
 # Embedded rule bundle
-flate2 = "1.1.11"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 
 [build-dependencies]
-flate2 = "1.1.11"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 
 [dev-dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 tiktoken-rs.workspace = true
-toml = { version = "1.2", default-features = false, features = ["display", "serde"] }
+toml = { version = "1.2", default-features = false, features = ["display", "parse", "serde"] }
 # Keep fork/timeout support; none of our strategies require optional bit sets.
 proptest = { version = "1.12", default-features = false, features = ["std", "fork", "timeout"] }
+rand.workspace = true
 rsa = { version = "0.10", features = ["getrandom", "pkcs1v15"] }
+sha2.workspace = true

@@ -1,5 +1,6 @@
 use anyhow::{Context, bail};
-use clap::{Args, Subcommand, ValueEnum, ValueHint};
+use kingfisher_core::url::Url;
+use log::debug;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -7,8 +8,6 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
 };
-use tracing::debug;
-use url::Url;
 
 use crate::{
     cli::{
@@ -22,7 +21,6 @@ use crate::{
             inputs::{ContentFilteringArgs, InputSpecifierArgs},
             output::{OutputArgs, ReportOutputFormat},
             rules::{RuleCacheArgs, RuleSpecifierArgs},
-            view,
         },
         global::RAM_GB,
     },
@@ -42,7 +40,7 @@ pub const UNLIMITED_RESULTS: usize = usize::MAX;
 /// * Cap by RAM at ≈ 1 GiB per job (so 16 GiB ⇒ max 16 jobs).
 /// * Always ≥ 1.
 /// * When `-v/--verbose` is passed, the computed value is logged at DEBUG.
-fn default_scan_jobs() -> usize {
+pub(crate) fn default_scan_jobs() -> usize {
     // How many logical CPUs do we see? (Falls back to 1 on error.)
     let cpu_count = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
 
@@ -72,26 +70,20 @@ fn default_scan_jobs() -> usize {
 }
 
 /// `kingfisher scan` command and flags
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct ScanArgs {
     /// Number of parallel scanning threads
-    #[arg(global = true, long = "jobs", short = 'j', default_value_t = default_scan_jobs())]
     pub num_jobs: usize,
 
-    #[command(flatten)]
     pub rules: RuleSpecifierArgs,
 
-    #[command(flatten)]
     pub rule_cache: RuleCacheArgs,
 
-    #[command(flatten)]
     pub input_specifier_args: InputSpecifierArgs,
 
-    #[command(flatten)]
     pub content_filtering_args: ContentFilteringArgs,
 
     /// Minimum confidence level for reporting findings
-    #[arg(global = true, long, short = 'c', default_value = "medium")]
     pub confidence: ConfidenceLevel,
 
     /// Temporarily offload completed findings to disk with automatic cleanup.
@@ -99,178 +91,123 @@ pub struct ScanArgs {
     /// Offloading starts only after a repository or input root finishes, so a single-repository
     /// scan may use the same peak memory with or without this flag.
     /// Final deduplication, validation, and reporting still use an in-memory working set.
-    #[arg(global = true, long, default_value_t = false)]
     pub disk_offload: bool,
 
     /// Disable secret validation
-    #[arg(global = true, long, short = 'n', default_value_t = false)]
     pub no_validate: bool,
 
     /// Disable scan network, Git clone/update, repository, and validation deadlines.
     /// Overrides individual timeout settings; stalled operations can wait indefinitely.
     /// Content limits remain enabled unless --no-limits is also supplied.
     /// Cleanup waits and provider-specific probe deadlines remain bounded.
-    #[arg(global = true, long, default_value_t = false)]
     pub no_timeouts: bool,
 
     /// Timeout for validation requests in seconds, including with --no-limits (0 = unlimited)
-    #[arg(
-        global = true,
-        long = "validation-timeout",
-        default_value_t = 10,
-        value_name = "SECONDS",
-        value_parser = clap::value_parser!(u64)
-    )]
     pub validation_timeout: u64,
 
     /// Number of retries for validation requests (0-5)
-    #[arg(
-        global = true,
-        long = "validation-retries",
-        default_value_t = 1,
-        value_name = "N",
-        value_parser = clap::value_parser!(u32).range(0..=5)
-    )]
     pub validation_retries: u32,
 
     /// Global validation request rate limit in requests per second
-    #[arg(global = true, long = "validation-rps", value_name = "RPS")]
     pub validation_rps: Option<f64>,
 
     /// Rule-scoped validation request rate limit (RULE_SELECTOR=RPS), repeatable
-    #[arg(global = true, long = "validation-rps-rule", value_name = "RULE_SELECTOR=RPS")]
     pub validation_rps_rule: Vec<String>,
 
     /// Include full validation response bodies without truncation
-    #[arg(global = true, long, default_value_t = false)]
     pub full_validation_response: bool,
 
     /// Maximum bytes to store from validation response bodies (0 = unlimited).
     /// Overridden by --full-validation-response which forces unlimited storage.
-    #[arg(
-        global = true,
-        long = "max-validation-response-length",
-        default_value_t = 2048,
-        value_name = "BYTES"
-    )]
     pub max_validation_response_length: usize,
 
     /// Map validated credentials to identity, permissions, and resources, including risk and coverage
     /// explanations. Use only when authorized for the target account because mapping triggers
     /// additional network requests to determine granted access
-    #[arg(global = true, long = "blast-radius", alias = "access-map", default_value_t = false)]
     pub access_map: bool,
 
-    #[command(flatten)]
     pub blast_radius_options: super::access_map::BlastRadiusOptions,
 
     /// Display only validated findings
-    #[arg(global = true, long, default_value_t = false, conflicts_with = "validation_filter")]
     pub only_valid: bool,
 
     /// Filter findings by validation outcome. `active` is equivalent to
     /// `--only-valid`; `actionable` includes active credentials and high-confidence
     /// assumed-valid secrets. This conflicts with the `--only-valid` compatibility alias.
-    #[arg(global = true, long, value_enum, conflicts_with = "only_valid")]
     pub validation_filter: Option<ValidationFilter>,
 
     /// Include hidden helper-rule findings in reports and scan summaries
-    #[arg(global = true, long, default_value_t = false)]
     pub include_hidden_findings: bool,
 
     /// Override the default minimum entropy threshold
-    #[arg(global = true, long, short = 'e')]
     pub min_entropy: Option<f32>,
 
     /// Show performance statistics for each rule
-    #[arg(global = true, long, default_value_t = false)]
     pub rule_stats: bool,
 
     /// Display every occurrence of a finding
-    #[arg(global = true, long, default_value_t = false)]
     pub no_dedup: bool,
 
     /// Serve a JSON report locally and open the browser (http://127.0.0.1:7890)
-    #[arg(skip)]
     pub view_report: bool,
 
     /// Redact findings values using a secure hash
-    #[arg(global = true, long, short = 'r', default_value_t = false)]
     pub redact: bool,
 
     /// Skip decoding Base64 blobs before scanning
-    #[arg(global = true, long, default_value_t = false)]
     pub no_base64: bool,
 
     /// Turbo mode: equivalent to --commit-metadata=false --no-base64 and disables MIME sniffing, language detection, and parser-based context verification
-    #[arg(global = true, long = "turbo", default_value_t = false)]
     pub turbo: bool,
 
     /// Timeout for Git repository scanning in seconds (0 = unlimited)
-    #[arg(global = true, long, default_value_t = 1800, value_name = "SECONDS")]
     pub git_repo_timeout: u64,
 
     /// Write incremental repository discovery, fetch, and scan audit events as JSON Lines
-    #[arg(global = true, long = "audit-log", value_name = "FILE", value_hint = ValueHint::FilePath)]
     pub audit_log: Option<PathBuf>,
 
-    #[command(flatten)]
     pub output_args: OutputArgs<ReportOutputFormat>,
 
     /// Baseline file to filter known secrets
-    #[arg(global = true, long, value_name = "FILE")]
     pub baseline_file: Option<std::path::PathBuf>,
 
     /// Create or update the baseline file with current findings
-    #[arg(global = true, long, default_value_t = false)]
     pub manage_baseline: bool,
 
     /// Regex patterns to allow-list secret matches (repeatable)
-    #[arg(global = true, long = "skip-regex", value_name = "PATTERN")]
     pub skip_regex: Vec<String>,
 
     /// Skipwords to allow-list secret matches (case-insensitive, repeatable)
-    #[arg(global = true, long = "skip-word", value_name = "WORD")]
     pub skip_word: Vec<String>,
 
     /// AWS account IDs whose findings should skip live credential validation (repeatable)
-    #[arg(
-        global = true,
-        long = "skip-aws-account",
-        value_name = "ACCOUNT_ID",
-        value_delimiter = ','
-    )]
     pub skip_aws_account: Vec<String>,
 
     /// File containing AWS account IDs to skip (one per line, `#` comments ignored)
-    #[arg(global = true, long = "skip-aws-account-file", value_name = "FILE")]
     pub skip_aws_account_file: Option<PathBuf>,
 
     /// Additional inline ignore directives to recognise (repeatable)
-    #[arg(global = true, long = "ignore-comment", value_name = "DIRECTIVE")]
     pub extra_ignore_comments: Vec<String>,
 
     /// Disable inline ignore directives entirely
-    #[arg(global = true, long = "no-ignore", default_value_t = false)]
     pub no_inline_ignore: bool,
 
     /// Disable rule-level `ignore_if_contains` filtering for pattern requirements
-    #[arg(global = true, long = "no-ignore-if-contains", default_value_t = false)]
     pub no_ignore_if_contains: bool,
 
     /// Disable only the built-in safe-list for placeholders, examples, and redactions.
     /// Explicit `--skip-regex` and `--skip-word` filters still apply.
-    #[arg(global = true, long = "no-safe-list", default_value_t = false)]
     pub no_safe_list: bool,
 
-    #[arg(skip)]
+    /// Ignore private-key findings whose paired inline X.509 certificate in the same
+    /// blob is already expired (NotAfter < current scan timestamp).
+    pub ignore_expired_certs: bool,
+
     pub view_report_port: u16,
-    #[arg(skip)]
     pub view_report_address: String,
 
     /// POST scan results to a webhook URL when scanning completes (repeatable).
     /// Use multiple `--alert-webhook` flags to fan out to several destinations.
-    #[arg(global = true, long = "alert-webhook", value_name = "URL")]
     pub alert_webhook: Vec<String>,
 
     /// Format for `--alert-webhook` payloads. Default is inferred from the URL
@@ -278,25 +215,16 @@ pub struct ScanArgs {
     /// chat.googleapis.com → googlechat, otherwise generic). Mattermost is
     /// self-hosted and never inferred — pass `--alert-format mattermost`
     /// explicitly.
-    #[arg(global = true, long = "alert-format", value_name = "FORMAT")]
     pub alert_format: Option<crate::alerts::AlertFormat>,
 
     /// When to post alerts: only when there are findings, or always.
-    #[arg(global = true, long = "alert-on", value_name = "MODE", default_value = "findings")]
     pub alert_on: crate::alerts::AlertOn,
 
     /// Minimum confidence required for a finding to be included in alert payloads.
-    #[arg(
-        global = true,
-        long = "alert-min-confidence",
-        value_name = "LEVEL",
-        default_value = "medium"
-    )]
     pub alert_min_confidence: ConfidenceLevel,
 
     /// Include the (possibly truncated) secret value in alert payloads.
     /// Off by default; on, the snippet is truncated to ~32 chars.
-    #[arg(global = true, long = "alert-include-secret", default_value_t = false)]
     pub alert_include_secret: bool,
 
     /// Pivot link rendered in the payload — typically the URL of the full
@@ -304,12 +232,6 @@ pub struct ScanArgs {
     /// present, every alert payload includes a "Full report" link, which is
     /// the right place to send operators who hit the truncated finding cap.
     /// Falls back to env var `KINGFISHER_ALERT_REPORT_URL` if unset.
-    #[arg(
-        global = true,
-        long = "alert-report-url",
-        value_name = "URL",
-        env = "KINGFISHER_ALERT_REPORT_URL"
-    )]
     pub alert_report_url: Option<String>,
 
     /// How much per-finding detail to include in alert payloads. `auto`
@@ -317,7 +239,6 @@ pub struct ScanArgs {
     /// summary-only payload once the per-sink filtered finding count exceeds
     /// 25 — at that volume, chat detail blocks add noise and the operator
     /// should be pivoting to the full report instead.
-    #[arg(global = true, long = "alert-detail", value_name = "MODE", default_value = "auto")]
     pub alert_detail: crate::alerts::AlertDetail,
 
     /// Restrict which findings are eligible for alert payloads, on top of
@@ -326,12 +247,6 @@ pub struct ScanArgs {
     /// findings; `access-map-only` keeps only findings with a successful,
     /// matching `--blast-radius` result (requires `--blast-radius` to be set, otherwise
     /// this filter matches nothing).
-    #[arg(
-        global = true,
-        long = "alert-finding-filter",
-        value_name = "FILTER",
-        default_value = "all"
-    )]
     pub alert_finding_filter: crate::alerts::AlertFindingFilter,
 
     /// Skip a webhook entirely when `--alert-min-confidence` /
@@ -339,20 +254,17 @@ pub struct ScanArgs {
     /// an alert with an empty findings list. `--alert-on always` sinks are
     /// heartbeats and always post, so that silence keeps meaning "the scan
     /// never ran". Off by default to preserve existing behavior.
-    #[arg(global = true, long = "alert-prevent-empty", default_value_t = false)]
     pub alert_prevent_empty: bool,
 
     /// Build and log each alert sink's resolved payload instead of POSTing
     /// it — use to validate `--alert-*` filter configuration against a real
     /// scan before wiring a production webhook URL. Dry-run payloads always
     /// redact secret values, even when `--alert-include-secret` is set.
-    #[arg(global = true, long = "alert-dry-run", default_value_t = false)]
     pub alert_dry_run: bool,
 
     /// Per-webhook overrides loaded from `kingfisher.yaml`. Indexed in lockstep
     /// with `alert_webhook` for the trailing config-sourced URLs. Not parsed
     /// from the CLI; populated by the binary's `app::config::apply_config`.
-    #[arg(skip)]
     pub config_webhook_overrides: Vec<ConfigWebhookOverride>,
 }
 
@@ -372,7 +284,7 @@ pub struct ConfigWebhookOverride {
 }
 
 /// Confidence levels for findings
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ConfidenceLevel {
     Low,
     Medium,
@@ -380,7 +292,7 @@ pub enum ConfidenceLevel {
 }
 
 /// Controls which validation outcomes are included in scan reports.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ValidationFilter {
     /// Include every finding, regardless of validation outcome.
@@ -391,7 +303,17 @@ pub enum ValidationFilter {
     Actionable,
 }
 
-crate::cli::impl_value_enum_display!(ConfidenceLevel, ValidationFilter);
+crate::cli::impl_cli_enum!(ConfidenceLevel {
+    Low => "low",
+    Medium => "medium",
+    High => "high",
+});
+
+crate::cli::impl_cli_enum!(ValidationFilter {
+    All => "all",
+    Active => "active",
+    Actionable => "actionable",
+});
 
 impl ScanArgs {
     pub(crate) fn check_pre_commit_options(&self) -> anyhow::Result<()> {
@@ -515,38 +437,22 @@ impl From<ConfidenceLevel> for Confidence {
     }
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct ScanCommandArgs {
-    #[command(flatten)]
     pub scan_args: ScanArgs,
 
     /// Show the effective inputs, filters, and rules without running the scan.
-    #[arg(global = true, long)]
     pub preview: bool,
 
     /// Serve a JSON report locally and open the browser (http://127.0.0.1:7890)
-    #[arg(global = true, long = "view-report", default_value_t = false)]
     pub view_report: bool,
 
     /// Port for the report viewer when using --view-report (default 7890)
-    #[arg(
-        global = true,
-        long = "view-report-port",
-        default_value_t = view::DEFAULT_PORT,
-        value_name = "PORT"
-    )]
     pub view_report_port: u16,
 
     /// Bind address for the report viewer when using --view-report (default 127.0.0.1). Use 0.0.0.0 to allow access from Docker or other hosts.
-    #[arg(
-        global = true,
-        long = "view-report-address",
-        default_value = view::DEFAULT_ADDRESS,
-        value_name = "ADDRESS"
-    )]
     pub view_report_address: String,
 
-    #[command(subcommand)]
     pub provider: Option<ScanInputCommand>,
 }
 
@@ -1256,10 +1162,9 @@ fn parse_git_url_target(path: &Path) -> Option<GitUrl> {
     GitUrl::from_str(&format!("https://{raw}")).ok()
 }
 
-#[derive(Subcommand, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub enum ScanInputCommand {
     /// Scan local files, directories, or Git repositories
-    #[command(hide = true)]
     Filesystem(FilesystemScanArgs),
 
     /// Enumerate and scan GitHub repositories
@@ -1308,276 +1213,186 @@ pub enum ScanInputCommand {
     Docker(DockerScanArgs),
 }
 
-#[derive(Args, Debug, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct FilesystemScanArgs {
     /// Files, directories, HTTP(S)/SSH repository URLs, or '-' for stdin
-    #[arg(value_name = "PATH", value_hint = ValueHint::AnyPath)]
     pub paths: Vec<PathBuf>,
 
     /// Deprecated: clone HTTP(S) or SSH repository URLs. Prefer positional targets.
     /// SSH requires OpenSSH with configured keys/agent and known hosts.
-    #[arg(long = "git-url", value_hint = ValueHint::Url)]
     pub git_url: Vec<GitUrl>,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct GithubScanArgs {
-    #[command(flatten)]
     pub specifiers: GitHubRepoSpecifiers,
 
     /// Scan recent public events for the specified --user actors
-    #[arg(
-        long = "public-events",
-        alias = "events",
-        default_value_t = false,
-        conflicts_with = "include_gists"
-    )]
     pub public_events: bool,
 
     /// Look back this many hours when scanning --public-events
-    #[arg(long = "event-lookback-hours", value_name = "HOURS", default_value_t = 24)]
     pub event_lookback_hours: u64,
 
     /// Read GitHub users from a file, one username per line (blank lines and # comments ignored)
-    #[arg(long = "user-file", group = "github_users", value_name = "FILE", value_hint = ValueHint::FilePath)]
     pub user_file: Option<PathBuf>,
 
     /// Include contributor repositories when scanning git URLs
-    #[arg(long = "include-contributors", default_value_t = false)]
     pub include_contributors: bool,
 
     /// Limit the number of repositories cloned (including contributor repos)
-    #[arg(long = "repo-clone-limit", value_name = "COUNT")]
     pub repo_clone_limit: Option<usize>,
 
     /// List matching repositories without scanning them
-    #[arg(long = "list-only")]
     pub list_only: bool,
 
     /// Override the GitHub API URL (e.g. Enterprise)
-    #[arg(
-        long = "api-url",
-        alias = "github-api-url",
-        default_value = "https://api.github.com/",
-        value_hint = ValueHint::Url
-    )]
     pub api_url: Url,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct GitLabScanArgs {
     /// Read GitLab users from a file, one username per line (blank lines and # comments ignored)
-    #[arg(long = "user-file", value_name = "FILE", value_hint = ValueHint::FilePath)]
     pub user_file: Option<PathBuf>,
 
-    #[command(flatten)]
     pub specifiers: GitLabRepoSpecifiers,
 
     /// Include contributor repositories when scanning git URLs
-    #[arg(long = "include-contributors", default_value_t = false)]
     pub include_contributors: bool,
 
     /// Limit the number of repositories cloned (including contributor repos)
-    #[arg(long = "repo-clone-limit", value_name = "COUNT")]
     pub repo_clone_limit: Option<usize>,
 
     /// List matching repositories without scanning them
-    #[arg(long = "list-only")]
     pub list_only: bool,
 
     /// Override the GitLab API URL (e.g. self-hosted)
-    #[arg(
-        long = "api-url",
-        alias = "gitlab-api-url",
-        default_value = "https://gitlab.com/",
-        value_hint = ValueHint::Url
-    )]
     pub api_url: Url,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct GiteaScanArgs {
-    #[command(flatten)]
     pub specifiers: GiteaRepoSpecifiers,
 
     /// List matching repositories without scanning them
-    #[arg(long = "list-only")]
     pub list_only: bool,
 
     /// Override the Gitea API URL (e.g. self-hosted)
-    #[arg(
-        long = "api-url",
-        alias = "gitea-api-url",
-        default_value = "https://gitea.com/api/v1/",
-        value_hint = ValueHint::Url
-    )]
     pub api_url: Url,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct BitbucketScanArgs {
-    #[command(flatten)]
     pub specifiers: BitbucketRepoSpecifiers,
 
     /// List matching repositories without scanning them
-    #[arg(long = "list-only")]
     pub list_only: bool,
 
     /// Override the Bitbucket API URL (Cloud or self-hosted)
-    #[arg(
-        long = "api-url",
-        alias = "bitbucket-api-url",
-        default_value = "https://api.bitbucket.org/2.0/",
-        value_hint = ValueHint::Url
-    )]
     pub api_url: Url,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct AzureScanArgs {
-    #[command(flatten)]
     pub specifiers: AzureRepoSpecifiers,
 
     /// List matching repositories without scanning them
-    #[arg(long = "list-only")]
     pub list_only: bool,
 
     /// Override the Azure DevOps base URL
-    #[arg(
-        long = "base-url",
-        alias = "azure-base-url",
-        default_value = "https://dev.azure.com/",
-        value_hint = ValueHint::Url
-    )]
     pub base_url: Url,
 }
 
-#[derive(Args, Debug, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct HuggingfaceScanArgs {
     /// Persist bucket listing checkpoints and content to reuse downloads
-    #[arg(long = "object-cache-dir", value_hint = ValueHint::DirPath)]
     pub object_cache_dir: Option<PathBuf>,
 
-    #[command(flatten)]
     pub specifiers: HuggingFaceRepoSpecifiers,
 
     /// List matching repositories without scanning them
-    #[arg(long = "list-only")]
     pub list_only: bool,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct SlackScanArgs {
     /// Slack search query to apply to messages and files
-    #[arg(value_name = "QUERY")]
     pub query: String,
 
     /// Override the Slack API URL
-    #[arg(
-        long = "api-url",
-        alias = "slack-api-url",
-        default_value = "https://slack.com/api/",
-        value_hint = ValueHint::Url
-    )]
     pub api_url: Url,
 
     /// Maximum number of message results and file results to fetch
-    #[arg(long = "max-results", default_value_t = 100)]
     pub max_results: usize,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct TeamsScanArgs {
     /// Microsoft Teams search query
-    #[arg(value_name = "QUERY")]
     pub query: String,
 
     /// Override the Microsoft Graph API URL
-    #[arg(
-        long = "api-url",
-        alias = "teams-api-url",
-        default_value = "https://graph.microsoft.com/",
-        value_hint = ValueHint::Url
-    )]
     pub api_url: Url,
 
     /// Maximum number of results to fetch
-    #[arg(long = "max-results", default_value_t = 100)]
     pub max_results: usize,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct JiraScanArgs {
     /// Jira base URL
-    #[arg(long = "url", alias = "jira-url", value_hint = ValueHint::Url)]
     pub url: Url,
 
     /// JQL query to select Jira issues
-    #[arg(long, alias = "jql", required_unless_present = "walk_projects")]
     pub jql: Option<String>,
 
     /// Read every issue of this project by key (KEY-1, KEY-2, ...) instead of searching
     /// (repeatable). For archived projects, whose issues a JQL search no longer returns; keys
     /// that do not exist are skipped.
-    #[arg(long = "walk-project", value_name = "KEY")]
     pub walk_projects: Vec<String>,
 
     /// Last issue number to read for --walk-project; without it the walk ends after 300
     /// missing keys in a row
-    #[arg(long = "max-issue-number", requires = "walk_projects")]
     pub max_issue_number: Option<u64>,
 
     /// Project key to exclude, regardless of case (repeatable)
-    #[arg(long = "skip-project")]
     pub exclude_projects: Vec<String>,
 
     /// Maximum number of Jira issues to fetch
-    #[arg(long = "max-results", default_value_t = 100)]
     pub max_results: usize,
 
     /// Fetch every issue matching the JQL query, ignoring `--max-results`
-    #[arg(long = "all", conflicts_with = "max_results")]
     pub all: bool,
 
     /// Include Jira issue comments in the scan
-    #[arg(long = "include-comments", default_value_t = false)]
     pub include_comments: bool,
 
     /// Include Jira issue changelog entries in the scan
-    #[arg(long = "include-changelog", default_value_t = false)]
     pub include_changelog: bool,
 
     /// Download the files attached to each issue and scan their content, up to --max-file-size
-    #[arg(long = "include-attachments", default_value_t = false)]
     pub include_attachments: bool,
 
     /// Also scan the properties apps store on each project of the matching issues, which can hold
     /// their configuration and credentials (one request per project and property)
-    #[arg(long = "include-project-properties", default_value_t = false)]
     pub include_project_properties: bool,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct ConfluenceScanArgs {
     /// Confluence base URL
-    #[arg(long = "url", alias = "confluence-url", value_hint = ValueHint::Url)]
     pub url: Url,
 
     /// CQL query to select Confluence content (current pages only; see --status)
-    #[arg(long, alias = "cql", required_unless_present = "status")]
     pub cql: Option<String>,
 
     /// Maximum number of results to fetch
-    #[arg(long = "max-results", default_value_t = 100)]
     pub max_results: usize,
 
     /// Fetch every page matching the CQL query, ignoring `--max-results`
-    #[arg(long = "all", conflicts_with = "max_results")]
     pub all: bool,
 
     /// Also scan the earlier versions of each page, which can hold secrets removed later
     /// (Confluence Cloud)
-    #[arg(long = "include-versions", default_value_t = false)]
     pub include_versions: bool,
 
     /// Also scan pages and blog posts in this state (repeatable): archived, trashed and draft
@@ -1585,125 +1400,92 @@ pub struct ConfluenceScanArgs {
     /// pages API (with their attachments when --include-attachments is set) for spaces the
     /// search returns nothing for. They are listed rather than searched; the limit applies to
     /// this list separately.
-    #[arg(long = "status", value_enum)]
     pub status: Vec<crate::confluence::ConfluenceContentStatus>,
 
     /// Restrict --status to this space key (repeatable); every space when omitted
-    #[arg(long = "space", requires = "status")]
     pub spaces: Vec<String>,
 
     /// Download the file of each attachment the query returns (for example `type = attachment`)
     /// and scan its content, up to --max-file-size
-    #[arg(long = "include-attachments", default_value_t = false)]
     pub include_attachments: bool,
 
     /// Export and scan the rows of each database the query returns (`type = database`); uses an
     /// experimental Confluence Cloud API
-    #[arg(long = "include-databases", default_value_t = false)]
     pub include_databases: bool,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct PostmanScanArgs {
     /// Scan a Postman workspace by ID or web URL (repeatable)
-    #[arg(long = "workspace", alias = "postman-workspace", value_name = "ID_OR_URL")]
     pub workspaces: Vec<String>,
 
     /// Scan a single Postman collection by UID or web URL (repeatable)
-    #[arg(long = "collection", alias = "postman-collection", value_name = "UID_OR_URL")]
     pub collections: Vec<String>,
 
     /// Scan a single Postman environment by UID (repeatable)
-    #[arg(long = "environment", alias = "postman-environment", value_name = "UID")]
     pub environments: Vec<String>,
 
     /// Scan every workspace, collection, and environment visible to the API key
-    #[arg(
-        long = "all",
-        alias = "postman-all",
-        conflicts_with_all = ["workspaces", "collections", "environments"],
-    )]
     pub all: bool,
 
     /// Include Postman mocks and monitors when scanning a workspace (off by default)
-    #[arg(long = "include-mocks-monitors", alias = "postman-include-mocks-monitors")]
     pub include_mocks_monitors: bool,
 
     /// Override the Postman API base URL
-    #[arg(
-        long = "api-url",
-        alias = "postman-api-url",
-        default_value = "https://api.getpostman.com/",
-        value_hint = ValueHint::Url,
-    )]
     pub api_url: Url,
 
     /// Maximum number of resources to fetch
-    #[arg(long = "max-results", default_value_t = 100)]
     pub max_results: usize,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct S3ScanArgs {
     /// S3 bucket to scan
-    #[arg(value_name = "BUCKET")]
     pub bucket: String,
 
     /// Persist listing checkpoints and object content to reuse downloads
-    #[arg(long = "object-cache-dir", value_hint = ValueHint::DirPath)]
     pub object_cache_dir: Option<PathBuf>,
 
     /// Optional prefix within the bucket
-    #[arg(long = "prefix", alias = "s3-prefix")]
     pub prefix: Option<String>,
 
     /// AWS IAM role ARN to assume
-    #[arg(long = "role-arn")]
     pub role_arn: Option<String>,
 
     /// AWS profile name to use for credentials
-    #[arg(long = "profile", alias = "aws-local-profile")]
     pub profile: Option<String>,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct GcsScanArgs {
     /// Persist listing checkpoints and object content to reuse downloads
-    #[arg(long = "object-cache-dir", value_hint = ValueHint::DirPath)]
     pub object_cache_dir: Option<PathBuf>,
 
     /// Google Cloud Storage bucket to scan
-    #[arg(value_name = "BUCKET")]
     pub bucket: String,
 
     /// Optional prefix within the bucket
-    #[arg(long = "prefix", alias = "gcs-prefix")]
     pub prefix: Option<String>,
 
     /// Service account JSON file for authentication
-    #[arg(long = "service-account", alias = "gcs-service-account", value_hint = ValueHint::FilePath)]
     pub service_account: Option<PathBuf>,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct AzureBlobScanArgs {
     /// Container URL, e.g. `https://account.blob.core.windows.net/container` (no SAS query)
-    #[arg(value_name = "CONTAINER_URL", value_hint = ValueHint::Url)]
     pub container: Url,
 
     /// Persist listing checkpoints and object content to reuse downloads
-    #[arg(long = "object-cache-dir", value_hint = ValueHint::DirPath)]
     pub object_cache_dir: Option<PathBuf>,
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct DockerScanArgs {
     /// Docker or OCI images to scan
-    #[arg(value_name = "IMAGE")]
     pub images: Vec<String>,
 
     /// Docker image archive files to scan, such as files produced by docker save
-    #[arg(long = "archive", value_name = "PATH", value_hint = ValueHint::FilePath)]
     pub archives: Vec<PathBuf>,
 }
 
@@ -1714,7 +1496,6 @@ mod tests {
     #[test]
     fn azure_blob_options_reach_the_fetcher() {
         use crate::cli::global::{Command, CommandLineArgs};
-        use clap::Parser;
         let parsed = CommandLineArgs::try_parse_from([
             "kingfisher",
             "scan",
@@ -1763,7 +1544,6 @@ mod tests {
     #[test]
     fn focused_s3_options_reach_the_fetcher_and_legacy_prefix_is_unambiguous() {
         use crate::cli::global::{Command, CommandLineArgs};
-        use clap::Parser;
         let parsed = CommandLineArgs::try_parse_from([
             "kingfisher",
             "scan",
@@ -1826,7 +1606,6 @@ mod tests {
     #[test]
     fn jira_excluded_projects_are_combined_with_the_search_query() {
         use crate::cli::global::{Command, CommandLineArgs};
-        use clap::Parser;
         let parsed = CommandLineArgs::try_parse_from([
             "kingfisher",
             "scan",

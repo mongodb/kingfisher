@@ -1,14 +1,10 @@
 //! `kingfisher.yaml` project configuration.
 //!
-//! The config file is **additive** for list/map values (lists are concatenated
-//! onto CLI flags) and **default-only** for scalars: a scalar in YAML is
-//! applied only when the user did not pass the matching `--flag` on the CLI.
-//! Precedence end-to-end: **CLI > env > config > built-in default**.
-//!
-//! Detection of "was the CLI flag actually provided?" relies on
-//! [`clap::parser::ValueSource`]; see `apply_config` in `src/app/config.rs`, which uses
-//! the helper `config_wins(matches, "<arg_id>")` to gate every scalar
-//! assignment.
+//! List and map values are additive. Scalar values follow the precedence
+//! **CLI > environment > config > built-in default**.
+//! The parser records explicit options in [`crate::cli::ArgSources`].
+//! The `config_wins` helper in `src/app/config.rs` checks those sources before
+//! applying scalar defaults from YAML.
 //!
 //! ```yaml
 //! scan:
@@ -51,13 +47,13 @@
 //!
 //! This module parses configuration. The binary's private `app::config` module
 //! reads the explicitly selected file and merges its values into
-//! `ScanArgs`/`GlobalArgs`.
+//! scan or offline redaction arguments.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use kingfisher_scanner::redact::{MAX_RECORD_LIMIT, Mode};
+use serde_json::{Map, Value};
 
 use crate::alerts::{AlertDetail, AlertFindingFilter, AlertFormat, AlertOn};
 use crate::cli::commands::output::ReportOutputFormat;
@@ -69,34 +65,39 @@ use crate::cli::global::TlsMode;
 /// auto-loads a file with this name.
 pub const DEFAULT_CONFIG_NAME: &str = "kingfisher.yaml";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct KingfisherConfig {
-    #[serde(default)]
     pub scan: ScanConfig,
-    #[serde(default)]
+    pub redact: RedactConfig,
     pub rules: RulesConfig,
-    #[serde(default)]
     pub validation: ValidationConfig,
-    #[serde(default)]
     pub filters: FiltersConfig,
-    #[serde(default)]
     pub output: OutputConfig,
-    #[serde(default)]
     pub baseline: BaselineConfig,
-    #[serde(default)]
     pub alerts: AlertsConfig,
-    #[serde(default)]
     pub global: GlobalConfig,
-    #[serde(default)]
     pub git: GitConfig,
+}
+
+/// Offline redaction defaults. Input and output paths are always supplied at run time.
+#[derive(Debug, Clone, Default)]
+pub struct RedactConfig {
+    pub mode: Option<Mode>,
+    pub replacement: Option<String>,
+    pub resilient: Option<bool>,
+    pub confidence: Option<ConfigConfidence>,
+    pub stats: Option<bool>,
+    pub max_record_bytes: Option<usize>,
+    pub max_numbered_secrets: Option<usize>,
+    pub max_pem_lines: Option<usize>,
+    pub max_decode_depth: Option<usize>,
+    pub jobs: Option<usize>,
 }
 
 // ----------------------------------------------------------------------------
 // scan: behavioral knobs that map to top-level `scan` flags.
 // ----------------------------------------------------------------------------
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct ScanConfig {
     pub confidence: Option<ConfigConfidence>,
     pub min_entropy: Option<f32>,
@@ -118,17 +119,13 @@ pub struct ScanConfig {
 // ----------------------------------------------------------------------------
 // rules: rule selection / sources.
 // ----------------------------------------------------------------------------
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct RulesConfig {
     /// Additive with explicit `--rule` selections; replaces the implicit `all` default.
-    #[serde(default)]
     pub enabled: Vec<String>,
     /// Additive — merged with `--exclude-rule` exclusions.
-    #[serde(default, alias = "exclude", alias = "excluded")]
     pub disabled: Vec<String>,
     /// Additive — merged with `--rules-path` paths.
-    #[serde(default)]
     pub paths: Vec<PathBuf>,
     pub load_builtins: Option<bool>,
     pub cache: Option<bool>,
@@ -138,16 +135,14 @@ pub struct RulesConfig {
 // ----------------------------------------------------------------------------
 // validation: live validation tuning.
 // ----------------------------------------------------------------------------
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct ValidationConfig {
     pub timeout: Option<u64>,
     pub retries: Option<u32>,
     pub rps: Option<f64>,
     /// Additive map; serialized to `rule=rps` strings and concatenated with
     /// `--validation-rps-rule`.
-    #[serde(default)]
-    pub rps_per_rule: BTreeMap<String, f64>,
+    pub rps_per_rule: Vec<(String, f64)>,
     pub full_response: Option<bool>,
     pub max_response_length: Option<usize>,
 }
@@ -155,27 +150,20 @@ pub struct ValidationConfig {
 // ----------------------------------------------------------------------------
 // filters: file-, path-, content-, and finding-level filters.
 // ----------------------------------------------------------------------------
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct FiltersConfig {
-    #[serde(default)]
     pub path_prefixes: Vec<String>,
-    #[serde(default)]
     pub skip_path_prefixes: Vec<String>,
-    #[serde(default)]
     pub file_extensions: Vec<String>,
-    #[serde(default)]
     pub skip_file_extensions: Vec<String>,
     // v1 fields — additive with CLI.
-    #[serde(default)]
     pub skip_words: Vec<String>,
-    #[serde(default)]
     pub skip_regex: Vec<String>,
-    #[serde(default)]
     pub exclude: Vec<String>,
 
     // v2 additions.
     pub exclude_vendor: Option<bool>,
+    pub exclude_tests: Option<bool>,
     pub max_file_size_mb: Option<f64>,
     pub no_binary: Option<bool>,
     pub no_extract_archives: Option<bool>,
@@ -183,11 +171,10 @@ pub struct FiltersConfig {
     pub no_inline_ignore: Option<bool>,
     pub no_ignore_if_contains: Option<bool>,
     pub no_safe_list: Option<bool>,
+    pub ignore_expired_certs: Option<bool>,
     /// Additive — merged with `--ignore-comment`.
-    #[serde(default)]
     pub extra_ignore_comments: Vec<String>,
     /// Additive — merged with `--skip-aws-account`.
-    #[serde(default)]
     pub skip_aws_accounts: Vec<String>,
     pub skip_aws_account_file: Option<PathBuf>,
 }
@@ -195,8 +182,7 @@ pub struct FiltersConfig {
 // ----------------------------------------------------------------------------
 // output: report destination and format.
 // ----------------------------------------------------------------------------
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct OutputConfig {
     pub format: Option<ConfigReportFormat>,
     pub path: Option<PathBuf>,
@@ -205,8 +191,7 @@ pub struct OutputConfig {
 // ----------------------------------------------------------------------------
 // baseline: known-finding suppression.
 // ----------------------------------------------------------------------------
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct BaselineConfig {
     pub file: Option<PathBuf>,
     pub manage: Option<bool>,
@@ -215,20 +200,15 @@ pub struct BaselineConfig {
 // ----------------------------------------------------------------------------
 // alerts: webhooks (existing) plus global defaults for the `--alert-*` flags.
 // ----------------------------------------------------------------------------
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct AlertsConfig {
-    #[serde(default)]
     pub defaults: AlertsDefaultsConfig,
-    #[serde(default)]
     pub webhooks: Vec<WebhookConfig>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct AlertsDefaultsConfig {
     pub format: Option<AlertFormat>,
-    #[serde(rename = "on")]
     pub on: Option<AlertOn>,
     pub min_confidence: Option<ConfigConfidence>,
     pub include_secret: Option<bool>,
@@ -238,50 +218,37 @@ pub struct AlertsDefaultsConfig {
     pub prevent_empty: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct WebhookConfig {
     pub url: String,
-    #[serde(default)]
     pub format: Option<AlertFormat>,
-    #[serde(default, rename = "on")]
     pub on: Option<AlertOn>,
-    #[serde(default)]
     pub min_confidence: Option<ConfigConfidence>,
-    #[serde(default)]
     pub include_secret: Option<bool>,
     /// Per-webhook override of the global `--alert-report-url`. Useful when
     /// chat sinks should carry a pivot link but a SIEM-bound generic webhook
     /// shouldn't.
-    #[serde(default)]
     pub report_url: Option<String>,
     /// Per-webhook override of the global `--alert-detail` mode.
-    #[serde(default)]
     pub detail: Option<AlertDetail>,
     /// Per-webhook override of the global `--alert-finding-filter`.
-    #[serde(default)]
     pub finding_filter: Option<AlertFindingFilter>,
     /// Per-webhook override of the global `--alert-prevent-empty`.
-    #[serde(default)]
     pub prevent_empty: Option<bool>,
 }
 
 // ----------------------------------------------------------------------------
 // global: top-level GlobalArgs flags.
 // ----------------------------------------------------------------------------
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct GlobalConfig {
     pub tls_mode: Option<ConfigTlsMode>,
     pub allow_internal_ips: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_rule_internal_ips: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enable_internal_ips_for: Vec<String>,
     pub no_update_check: Option<bool>,
     pub user_agent_suffix: Option<String>,
     /// Additive — merged with `--endpoint`. Each entry is `provider=url`.
-    #[serde(default)]
     pub endpoints: Vec<String>,
     pub endpoint_config: Option<PathBuf>,
 }
@@ -289,8 +256,7 @@ pub struct GlobalConfig {
 // ----------------------------------------------------------------------------
 // git: clone behavior + provider API roots for git scans.
 // ----------------------------------------------------------------------------
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct GitConfig {
     pub clone_dir: Option<PathBuf>,
     pub keep_clones: Option<bool>,
@@ -310,16 +276,31 @@ pub struct GitConfig {
 }
 
 // ----------------------------------------------------------------------------
-// Enum mirrors. We define separate YAML-only enums for types whose CLI variant
-// uses kebab-case (clap) — this gives us snake_case_with_friendly_names in
-// YAML without coupling to clap's value-enum parsing.
+// Separate enums keep YAML names independent of the CLI's kebab-case values.
 // ----------------------------------------------------------------------------
-#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Copy, Clone)]
 pub enum ConfigConfidence {
     Low,
     Medium,
     High,
+}
+
+impl ConfigConfidence {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+    fn parse(s: &str) -> Result<Self> {
+        match s {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            _ => bail!("invalid confidence `{s}`, expected low, medium, or high"),
+        }
+    }
 }
 
 impl From<ConfigConfidence> for ConfidenceLevel {
@@ -342,12 +323,29 @@ impl From<ConfidenceLevel> for ConfigConfidence {
     }
 }
 
-#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Copy, Clone)]
 pub enum ConfigTlsMode {
     Strict,
     Lax,
     Off,
+}
+
+impl ConfigTlsMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Lax => "lax",
+            Self::Off => "off",
+        }
+    }
+    fn parse(s: &str) -> Result<Self> {
+        match s {
+            "strict" => Ok(Self::Strict),
+            "lax" => Ok(Self::Lax),
+            "off" => Ok(Self::Off),
+            _ => bail!("invalid tls_mode `{s}`, expected strict, lax, or off"),
+        }
+    }
 }
 
 impl From<ConfigTlsMode> for TlsMode {
@@ -370,8 +368,7 @@ impl From<TlsMode> for ConfigTlsMode {
     }
 }
 
-#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Copy, Clone)]
 pub enum ConfigReportFormat {
     Pretty,
     Json,
@@ -380,6 +377,32 @@ pub enum ConfigReportFormat {
     Toon,
     Sarif,
     Html,
+}
+
+impl ConfigReportFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pretty => "pretty",
+            Self::Json => "json",
+            Self::Jsonl => "jsonl",
+            Self::Bson => "bson",
+            Self::Toon => "toon",
+            Self::Sarif => "sarif",
+            Self::Html => "html",
+        }
+    }
+    fn parse(s: &str) -> Result<Self> {
+        match s {
+            "pretty" => Ok(Self::Pretty),
+            "json" => Ok(Self::Json),
+            "jsonl" => Ok(Self::Jsonl),
+            "bson" => Ok(Self::Bson),
+            "toon" => Ok(Self::Toon),
+            "sarif" => Ok(Self::Sarif),
+            "html" => Ok(Self::Html),
+            _ => bail!("invalid output format `{s}`"),
+        }
+    }
 }
 
 impl From<ConfigReportFormat> for ReportOutputFormat {
@@ -410,12 +433,929 @@ impl From<ReportOutputFormat> for ConfigReportFormat {
     }
 }
 
+fn opt_bool(v: Value, field: &str) -> Result<Option<bool>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => bail!("expected boolean for `{field}`"),
+    }
+}
+
+fn opt_u64(v: Value, field: &str) -> Result<Option<u64>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => Ok(Some(
+            n.as_u64().with_context(|| format!("expected unsigned integer for `{field}`"))?,
+        )),
+        _ => bail!("expected unsigned integer for `{field}`"),
+    }
+}
+
+fn opt_usize(v: Value, field: &str) -> Result<Option<usize>> {
+    match opt_u64(v, field)? {
+        None => Ok(None),
+        Some(n) => {
+            Ok(Some(usize::try_from(n).with_context(|| format!("integer overflow for `{field}`"))?))
+        }
+    }
+}
+
+fn opt_u32(v: Value, field: &str) -> Result<Option<u32>> {
+    match opt_u64(v, field)? {
+        None => Ok(None),
+        Some(n) => {
+            Ok(Some(u32::try_from(n).with_context(|| format!("integer overflow for `{field}`"))?))
+        }
+    }
+}
+
+fn opt_f64(v: Value, field: &str) -> Result<Option<f64>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            Ok(Some(n.as_f64().with_context(|| format!("expected number for `{field}`"))?))
+        }
+        _ => bail!("expected number for `{field}`"),
+    }
+}
+
+fn opt_string(v: Value, field: &str) -> Result<Option<String>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s)),
+        _ => bail!("expected string for `{field}`"),
+    }
+}
+
+fn opt_path(v: Value, field: &str) -> Result<Option<PathBuf>> {
+    Ok(opt_string(v, field)?.map(PathBuf::from))
+}
+
+fn vec_string(v: Value, field: &str) -> Result<Vec<String>> {
+    match v {
+        Value::Array(items) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::String(s) => Ok(s),
+                _ => bail!("expected string entry in `{field}`"),
+            })
+            .collect(),
+        _ => bail!("expected list for `{field}`"),
+    }
+}
+
+fn vec_path(v: Value, field: &str) -> Result<Vec<PathBuf>> {
+    Ok(vec_string(v, field)?.into_iter().map(PathBuf::from).collect())
+}
+
+fn expect_object(v: Value, section: &str) -> Result<Map<String, Value>> {
+    match v {
+        Value::Object(map) => Ok(map),
+        _ => bail!("expected mapping for `{section}`"),
+    }
+}
+
+fn parse_validation_filter(s: &str) -> Result<ValidationFilter> {
+    match s {
+        "all" => Ok(ValidationFilter::All),
+        "active" => Ok(ValidationFilter::Active),
+        "actionable" => Ok(ValidationFilter::Actionable),
+        _ => bail!("invalid validation_filter `{s}`"),
+    }
+}
+
+fn validation_filter_str(f: ValidationFilter) -> &'static str {
+    match f {
+        ValidationFilter::All => "all",
+        ValidationFilter::Active => "active",
+        ValidationFilter::Actionable => "actionable",
+    }
+}
+
+fn parse_alert_format(s: &str) -> Result<AlertFormat> {
+    match s {
+        "slack" => Ok(AlertFormat::Slack),
+        "teams" => Ok(AlertFormat::Teams),
+        "generic" => Ok(AlertFormat::Generic),
+        "discord" => Ok(AlertFormat::Discord),
+        "mattermost" => Ok(AlertFormat::Mattermost),
+        "googlechat" => Ok(AlertFormat::Googlechat),
+        _ => bail!("invalid alert format `{s}`"),
+    }
+}
+
+fn alert_format_str(f: AlertFormat) -> &'static str {
+    match f {
+        AlertFormat::Slack => "slack",
+        AlertFormat::Teams => "teams",
+        AlertFormat::Generic => "generic",
+        AlertFormat::Discord => "discord",
+        AlertFormat::Mattermost => "mattermost",
+        AlertFormat::Googlechat => "googlechat",
+    }
+}
+
+fn parse_alert_on(s: &str) -> Result<AlertOn> {
+    match s {
+        "findings" => Ok(AlertOn::Findings),
+        "always" => Ok(AlertOn::Always),
+        _ => bail!("invalid alert `on` value `{s}`"),
+    }
+}
+
+fn alert_on_str(v: AlertOn) -> &'static str {
+    match v {
+        AlertOn::Findings => "findings",
+        AlertOn::Always => "always",
+    }
+}
+
+fn parse_alert_detail(s: &str) -> Result<AlertDetail> {
+    match s {
+        "summary" => Ok(AlertDetail::Summary),
+        "detail" => Ok(AlertDetail::Detail),
+        "auto" => Ok(AlertDetail::Auto),
+        _ => bail!("invalid alert detail `{s}`"),
+    }
+}
+
+fn alert_detail_str(v: AlertDetail) -> &'static str {
+    match v {
+        AlertDetail::Summary => "summary",
+        AlertDetail::Detail => "detail",
+        AlertDetail::Auto => "auto",
+    }
+}
+
+fn parse_alert_finding_filter(s: &str) -> Result<AlertFindingFilter> {
+    match s {
+        "all" => Ok(AlertFindingFilter::All),
+        "exclude-inactive" => Ok(AlertFindingFilter::ExcludeInactive),
+        "only-active" => Ok(AlertFindingFilter::OnlyActive),
+        "access-map-only" => Ok(AlertFindingFilter::AccessMapOnly),
+        _ => bail!("invalid alert finding_filter `{s}`"),
+    }
+}
+
+fn alert_finding_filter_str(v: AlertFindingFilter) -> &'static str {
+    match v {
+        AlertFindingFilter::All => "all",
+        AlertFindingFilter::ExcludeInactive => "exclude-inactive",
+        AlertFindingFilter::OnlyActive => "only-active",
+        AlertFindingFilter::AccessMapOnly => "access-map-only",
+    }
+}
+
+fn parse_enum_opt<T>(v: Value, field: &str, f: fn(&str) -> Result<T>) -> Result<Option<T>> {
+    opt_string(v, field)?.map(|s| f(&s)).transpose()
+}
+
+fn parse_config_value(root: Value) -> Result<KingfisherConfig> {
+    let map = expect_object(root, "root")?;
+    let mut cfg = KingfisherConfig::default();
+    for (key, val) in map {
+        match key.as_str() {
+            "scan" => {
+                for (k, v) in expect_object(val, "scan")? {
+                    match k.as_str() {
+                        "confidence" => {
+                            cfg.scan.confidence =
+                                parse_enum_opt(v, "scan.confidence", ConfigConfidence::parse)?
+                        }
+                        "min_entropy" => {
+                            cfg.scan.min_entropy = opt_f64(v, "scan.min_entropy")?.map(|x| x as f32)
+                        }
+                        "no_validate" => cfg.scan.no_validate = opt_bool(v, "scan.no_validate")?,
+                        "no_limits" => cfg.scan.no_limits = opt_bool(v, "scan.no_limits")?,
+                        "no_timeouts" => cfg.scan.no_timeouts = opt_bool(v, "scan.no_timeouts")?,
+                        "only_valid" => cfg.scan.only_valid = opt_bool(v, "scan.only_valid")?,
+                        "validation_filter" => {
+                            cfg.scan.validation_filter = parse_enum_opt(
+                                v,
+                                "scan.validation_filter",
+                                parse_validation_filter,
+                            )?
+                        }
+                        "redact" => cfg.scan.redact = opt_bool(v, "scan.redact")?,
+                        "no_dedup" => cfg.scan.no_dedup = opt_bool(v, "scan.no_dedup")?,
+                        "turbo" => cfg.scan.turbo = opt_bool(v, "scan.turbo")?,
+                        "no_base64" => cfg.scan.no_base64 = opt_bool(v, "scan.no_base64")?,
+                        "access_map" => cfg.scan.access_map = opt_bool(v, "scan.access_map")?,
+                        "rule_stats" => cfg.scan.rule_stats = opt_bool(v, "scan.rule_stats")?,
+                        "jobs" => cfg.scan.jobs = opt_usize(v, "scan.jobs")?,
+                        "git_repo_timeout" => {
+                            cfg.scan.git_repo_timeout = opt_u64(v, "scan.git_repo_timeout")?
+                        }
+                        other => bail!("unknown field `{other}` in `scan`"),
+                    }
+                }
+            }
+            "redact" => {
+                if val.is_null() {
+                    continue;
+                }
+                let redact = &mut cfg.redact;
+                for (k, v) in expect_object(val, "redact")? {
+                    match k.as_str() {
+                        "mode" => {
+                            redact.mode = parse_enum_opt(v, "redact.mode", |s| match s {
+                                "stream" => Ok(Mode::Stream),
+                                "whole" => Ok(Mode::Whole),
+                                _ => bail!("invalid redact.mode `{s}`, expected stream or whole"),
+                            })?
+                        }
+                        "replacement" => redact.replacement = opt_string(v, "redact.replacement")?,
+                        "resilient" => redact.resilient = opt_bool(v, "redact.resilient")?,
+                        "confidence" => {
+                            redact.confidence =
+                                parse_enum_opt(v, "redact.confidence", ConfigConfidence::parse)?
+                        }
+                        "stats" => redact.stats = opt_bool(v, "redact.stats")?,
+                        "max_record_bytes" => {
+                            redact.max_record_bytes = opt_usize(v, "redact.max_record_bytes")?
+                        }
+                        "max_numbered_secrets" => {
+                            redact.max_numbered_secrets =
+                                opt_usize(v, "redact.max_numbered_secrets")?
+                        }
+                        "max_pem_lines" => {
+                            redact.max_pem_lines = opt_usize(v, "redact.max_pem_lines")?
+                        }
+                        "max_decode_depth" => {
+                            redact.max_decode_depth = opt_usize(v, "redact.max_decode_depth")?
+                        }
+                        "jobs" => redact.jobs = opt_usize(v, "redact.jobs")?,
+                        other => bail!("unknown field `{other}` in `redact`"),
+                    }
+                }
+            }
+            "rules" => {
+                let mut saw_disabled = false;
+                for (k, v) in expect_object(val, "rules")? {
+                    match k.as_str() {
+                        "enabled" => cfg.rules.enabled = vec_string(v, "rules.enabled")?,
+                        "disabled" | "exclude" | "excluded" => {
+                            if saw_disabled {
+                                bail!("duplicate field `disabled` in `rules`");
+                            }
+                            saw_disabled = true;
+                            cfg.rules.disabled = vec_string(v, "rules.disabled")?;
+                        }
+                        "paths" => cfg.rules.paths = vec_path(v, "rules.paths")?,
+                        "load_builtins" => {
+                            cfg.rules.load_builtins = opt_bool(v, "rules.load_builtins")?
+                        }
+                        "cache" => cfg.rules.cache = opt_bool(v, "rules.cache")?,
+                        "cache_dir" => cfg.rules.cache_dir = opt_path(v, "rules.cache_dir")?,
+                        other => bail!("unknown field `{other}` in `rules`"),
+                    }
+                }
+            }
+            "validation" => {
+                for (k, v) in expect_object(val, "validation")? {
+                    match k.as_str() {
+                        "timeout" => cfg.validation.timeout = opt_u64(v, "validation.timeout")?,
+                        "retries" => cfg.validation.retries = opt_u32(v, "validation.retries")?,
+                        "rps" => cfg.validation.rps = opt_f64(v, "validation.rps")?,
+                        "rps_per_rule" => {
+                            for (rk, rv) in expect_object(v, "validation.rps_per_rule")? {
+                                let n = match rv {
+                                    Value::Number(num) => num
+                                        .as_f64()
+                                        .context("expected number in validation.rps_per_rule")?,
+                                    _ => bail!("expected number for validation.rps_per_rule[{rk}]"),
+                                };
+                                match cfg
+                                    .validation
+                                    .rps_per_rule
+                                    .binary_search_by(|(k, _)| k.as_str().cmp(rk.as_str()))
+                                {
+                                    Ok(idx) => cfg.validation.rps_per_rule[idx].1 = n,
+                                    Err(idx) => cfg.validation.rps_per_rule.insert(idx, (rk, n)),
+                                }
+                            }
+                        }
+                        "full_response" => {
+                            cfg.validation.full_response = opt_bool(v, "validation.full_response")?
+                        }
+                        "max_response_length" => {
+                            cfg.validation.max_response_length =
+                                opt_usize(v, "validation.max_response_length")?
+                        }
+                        other => bail!("unknown field `{other}` in `validation`"),
+                    }
+                }
+            }
+            "filters" => {
+                for (k, v) in expect_object(val, "filters")? {
+                    match k.as_str() {
+                        "path_prefixes" => {
+                            cfg.filters.path_prefixes = vec_string(v, "filters.path_prefixes")?
+                        }
+                        "skip_path_prefixes" => {
+                            cfg.filters.skip_path_prefixes =
+                                vec_string(v, "filters.skip_path_prefixes")?
+                        }
+                        "file_extensions" => {
+                            cfg.filters.file_extensions = vec_string(v, "filters.file_extensions")?
+                        }
+                        "skip_file_extensions" => {
+                            cfg.filters.skip_file_extensions =
+                                vec_string(v, "filters.skip_file_extensions")?
+                        }
+                        "skip_words" => {
+                            cfg.filters.skip_words = vec_string(v, "filters.skip_words")?
+                        }
+                        "skip_regex" => {
+                            cfg.filters.skip_regex = vec_string(v, "filters.skip_regex")?
+                        }
+                        "exclude" => cfg.filters.exclude = vec_string(v, "filters.exclude")?,
+                        "exclude_vendor" => {
+                            cfg.filters.exclude_vendor = opt_bool(v, "filters.exclude_vendor")?
+                        }
+                        "exclude_tests" => {
+                            cfg.filters.exclude_tests = opt_bool(v, "filters.exclude_tests")?
+                        }
+                        "max_file_size_mb" => {
+                            cfg.filters.max_file_size_mb = opt_f64(v, "filters.max_file_size_mb")?
+                        }
+                        "no_binary" => cfg.filters.no_binary = opt_bool(v, "filters.no_binary")?,
+                        "no_extract_archives" => {
+                            cfg.filters.no_extract_archives =
+                                opt_bool(v, "filters.no_extract_archives")?
+                        }
+                        "extraction_depth" => {
+                            cfg.filters.extraction_depth = opt_usize(v, "filters.extraction_depth")?
+                        }
+                        "no_inline_ignore" => {
+                            cfg.filters.no_inline_ignore = opt_bool(v, "filters.no_inline_ignore")?
+                        }
+                        "no_ignore_if_contains" => {
+                            cfg.filters.no_ignore_if_contains =
+                                opt_bool(v, "filters.no_ignore_if_contains")?
+                        }
+                        "no_safe_list" => {
+                            cfg.filters.no_safe_list = opt_bool(v, "filters.no_safe_list")?
+                        }
+                        "ignore_expired_certs" => {
+                            cfg.filters.ignore_expired_certs =
+                                opt_bool(v, "filters.ignore_expired_certs")?
+                        }
+                        "extra_ignore_comments" => {
+                            cfg.filters.extra_ignore_comments =
+                                vec_string(v, "filters.extra_ignore_comments")?
+                        }
+                        "skip_aws_accounts" => {
+                            cfg.filters.skip_aws_accounts =
+                                vec_string(v, "filters.skip_aws_accounts")?
+                        }
+                        "skip_aws_account_file" => {
+                            cfg.filters.skip_aws_account_file =
+                                opt_path(v, "filters.skip_aws_account_file")?
+                        }
+                        other => bail!("unknown field `{other}` in `filters`"),
+                    }
+                }
+            }
+            "output" => {
+                for (k, v) in expect_object(val, "output")? {
+                    match k.as_str() {
+                        "format" => {
+                            cfg.output.format =
+                                parse_enum_opt(v, "output.format", ConfigReportFormat::parse)?
+                        }
+                        "path" => cfg.output.path = opt_path(v, "output.path")?,
+                        other => bail!("unknown field `{other}` in `output`"),
+                    }
+                }
+            }
+            "baseline" => {
+                for (k, v) in expect_object(val, "baseline")? {
+                    match k.as_str() {
+                        "file" => cfg.baseline.file = opt_path(v, "baseline.file")?,
+                        "manage" => cfg.baseline.manage = opt_bool(v, "baseline.manage")?,
+                        other => bail!("unknown field `{other}` in `baseline`"),
+                    }
+                }
+            }
+            "alerts" => {
+                for (k, v) in expect_object(val, "alerts")? {
+                    match k.as_str() {
+                        "defaults" => {
+                            for (dk, dv) in expect_object(v, "alerts.defaults")? {
+                                match dk.as_str() {
+                                    "format" => {
+                                        cfg.alerts.defaults.format = parse_enum_opt(
+                                            dv,
+                                            "alerts.defaults.format",
+                                            parse_alert_format,
+                                        )?
+                                    }
+                                    "on" => {
+                                        cfg.alerts.defaults.on = parse_enum_opt(
+                                            dv,
+                                            "alerts.defaults.on",
+                                            parse_alert_on,
+                                        )?
+                                    }
+                                    "min_confidence" => {
+                                        cfg.alerts.defaults.min_confidence = parse_enum_opt(
+                                            dv,
+                                            "alerts.defaults.min_confidence",
+                                            ConfigConfidence::parse,
+                                        )?
+                                    }
+                                    "include_secret" => {
+                                        cfg.alerts.defaults.include_secret =
+                                            opt_bool(dv, "alerts.defaults.include_secret")?
+                                    }
+                                    "report_url" => {
+                                        cfg.alerts.defaults.report_url =
+                                            opt_string(dv, "alerts.defaults.report_url")?
+                                    }
+                                    "detail" => {
+                                        cfg.alerts.defaults.detail = parse_enum_opt(
+                                            dv,
+                                            "alerts.defaults.detail",
+                                            parse_alert_detail,
+                                        )?
+                                    }
+                                    "finding_filter" => {
+                                        cfg.alerts.defaults.finding_filter = parse_enum_opt(
+                                            dv,
+                                            "alerts.defaults.finding_filter",
+                                            parse_alert_finding_filter,
+                                        )?
+                                    }
+                                    "prevent_empty" => {
+                                        cfg.alerts.defaults.prevent_empty =
+                                            opt_bool(dv, "alerts.defaults.prevent_empty")?
+                                    }
+                                    other => bail!("unknown field `{other}` in `alerts.defaults`"),
+                                }
+                            }
+                        }
+                        "webhooks" => {
+                            let Value::Array(items) = v else {
+                                bail!("expected list for `alerts.webhooks`");
+                            };
+                            for item in items {
+                                let mut url = None;
+                                let mut format = None;
+                                let mut on = None;
+                                let mut min_confidence = None;
+                                let mut include_secret = None;
+                                let mut report_url = None;
+                                let mut detail = None;
+                                let mut finding_filter = None;
+                                let mut prevent_empty = None;
+                                for (wk, wv) in expect_object(item, "alerts.webhooks[]")? {
+                                    match wk.as_str() {
+                                        "url" => url = opt_string(wv, "alerts.webhooks[].url")?,
+                                        "format" => {
+                                            format = parse_enum_opt(
+                                                wv,
+                                                "alerts.webhooks[].format",
+                                                parse_alert_format,
+                                            )?
+                                        }
+                                        "on" => {
+                                            on = parse_enum_opt(
+                                                wv,
+                                                "alerts.webhooks[].on",
+                                                parse_alert_on,
+                                            )?
+                                        }
+                                        "min_confidence" => {
+                                            min_confidence = parse_enum_opt(
+                                                wv,
+                                                "alerts.webhooks[].min_confidence",
+                                                ConfigConfidence::parse,
+                                            )?
+                                        }
+                                        "include_secret" => {
+                                            include_secret =
+                                                opt_bool(wv, "alerts.webhooks[].include_secret")?
+                                        }
+                                        "report_url" => {
+                                            report_url =
+                                                opt_string(wv, "alerts.webhooks[].report_url")?
+                                        }
+                                        "detail" => {
+                                            detail = parse_enum_opt(
+                                                wv,
+                                                "alerts.webhooks[].detail",
+                                                parse_alert_detail,
+                                            )?
+                                        }
+                                        "finding_filter" => {
+                                            finding_filter = parse_enum_opt(
+                                                wv,
+                                                "alerts.webhooks[].finding_filter",
+                                                parse_alert_finding_filter,
+                                            )?
+                                        }
+                                        "prevent_empty" => {
+                                            prevent_empty =
+                                                opt_bool(wv, "alerts.webhooks[].prevent_empty")?
+                                        }
+                                        other => {
+                                            bail!("unknown field `{other}` in `alerts.webhooks[]`")
+                                        }
+                                    }
+                                }
+                                let url = url.context(
+                                    "missing required field `url` in `alerts.webhooks[]`",
+                                )?;
+                                cfg.alerts.webhooks.push(WebhookConfig {
+                                    url,
+                                    format,
+                                    on,
+                                    min_confidence,
+                                    include_secret,
+                                    report_url,
+                                    detail,
+                                    finding_filter,
+                                    prevent_empty,
+                                });
+                            }
+                        }
+                        other => bail!("unknown field `{other}` in `alerts`"),
+                    }
+                }
+            }
+            "global" => {
+                for (k, v) in expect_object(val, "global")? {
+                    match k.as_str() {
+                        "tls_mode" => {
+                            cfg.global.tls_mode =
+                                parse_enum_opt(v, "global.tls_mode", ConfigTlsMode::parse)?
+                        }
+                        "allow_internal_ips" => {
+                            cfg.global.allow_internal_ips =
+                                opt_bool(v, "global.allow_internal_ips")?
+                        }
+                        "enable_rule_internal_ips" => {
+                            cfg.global.enable_rule_internal_ips =
+                                opt_bool(v, "global.enable_rule_internal_ips")?
+                        }
+                        "enable_internal_ips_for" => {
+                            cfg.global.enable_internal_ips_for =
+                                vec_string(v, "global.enable_internal_ips_for")?
+                        }
+                        "no_update_check" => {
+                            cfg.global.no_update_check = opt_bool(v, "global.no_update_check")?
+                        }
+                        "user_agent_suffix" => {
+                            cfg.global.user_agent_suffix =
+                                opt_string(v, "global.user_agent_suffix")?
+                        }
+                        "endpoints" => cfg.global.endpoints = vec_string(v, "global.endpoints")?,
+                        "endpoint_config" => {
+                            cfg.global.endpoint_config = opt_path(v, "global.endpoint_config")?
+                        }
+                        other => bail!("unknown field `{other}` in `global`"),
+                    }
+                }
+            }
+            "git" => {
+                for (k, v) in expect_object(val, "git")? {
+                    match k.as_str() {
+                        "clone_dir" => cfg.git.clone_dir = opt_path(v, "git.clone_dir")?,
+                        "keep_clones" => cfg.git.keep_clones = opt_bool(v, "git.keep_clones")?,
+                        "repo_clone_limit" => {
+                            cfg.git.repo_clone_limit = opt_usize(v, "git.repo_clone_limit")?
+                        }
+                        "include_contributors" => {
+                            cfg.git.include_contributors = opt_bool(v, "git.include_contributors")?
+                        }
+                        "github_api_url" => {
+                            cfg.git.github_api_url = opt_string(v, "git.github_api_url")?
+                        }
+                        "gitlab_api_url" => {
+                            cfg.git.gitlab_api_url = opt_string(v, "git.gitlab_api_url")?
+                        }
+                        other => bail!("unknown field `{other}` in `git`"),
+                    }
+                }
+            }
+            other => bail!("unknown field `{other}` in config"),
+        }
+    }
+    Ok(cfg)
+}
+
+fn put_opt(m: &mut Map<String, Value>, k: &str, v: Option<Value>) {
+    if let Some(val) = v {
+        m.insert(k.to_string(), val);
+    }
+}
+fn put_strs(m: &mut Map<String, Value>, k: &str, v: &[String]) {
+    if !v.is_empty() {
+        m.insert(k.to_string(), Value::Array(v.iter().cloned().map(Value::String).collect()));
+    }
+}
+fn put_paths(m: &mut Map<String, Value>, k: &str, v: &[PathBuf]) {
+    if !v.is_empty() {
+        m.insert(
+            k.to_string(),
+            Value::Array(
+                v.iter().map(|p| Value::String(p.to_string_lossy().into_owned())).collect(),
+            ),
+        );
+    }
+}
+fn put_opt_path(m: &mut Map<String, Value>, k: &str, v: &Option<PathBuf>) {
+    if let Some(p) = v {
+        m.insert(k.to_string(), Value::String(p.to_string_lossy().into_owned()));
+    }
+}
+fn put_opt_f64(m: &mut Map<String, Value>, k: &str, v: Option<f64>) {
+    if let Some(n) = v.and_then(serde_json::Number::from_f64) {
+        m.insert(k.to_string(), Value::Number(n));
+    }
+}
+
+impl KingfisherConfig {
+    pub fn to_json_value(&self) -> Value {
+        let mut root = Map::new();
+
+        let mut scan = Map::new();
+        put_opt(
+            &mut scan,
+            "confidence",
+            self.scan.confidence.map(|c| Value::String(c.as_str().into())),
+        );
+        put_opt_f64(&mut scan, "min_entropy", self.scan.min_entropy.map(f64::from));
+        put_opt(&mut scan, "no_validate", self.scan.no_validate.map(Value::Bool));
+        put_opt(&mut scan, "no_limits", self.scan.no_limits.map(Value::Bool));
+        put_opt(&mut scan, "no_timeouts", self.scan.no_timeouts.map(Value::Bool));
+        put_opt(&mut scan, "only_valid", self.scan.only_valid.map(Value::Bool));
+        put_opt(
+            &mut scan,
+            "validation_filter",
+            self.scan.validation_filter.map(|f| Value::String(validation_filter_str(f).into())),
+        );
+        put_opt(&mut scan, "redact", self.scan.redact.map(Value::Bool));
+        put_opt(&mut scan, "no_dedup", self.scan.no_dedup.map(Value::Bool));
+        put_opt(&mut scan, "turbo", self.scan.turbo.map(Value::Bool));
+        put_opt(&mut scan, "no_base64", self.scan.no_base64.map(Value::Bool));
+        put_opt(&mut scan, "access_map", self.scan.access_map.map(Value::Bool));
+        put_opt(&mut scan, "rule_stats", self.scan.rule_stats.map(Value::Bool));
+        put_opt(&mut scan, "jobs", self.scan.jobs.map(|n| Value::from(n as u64)));
+        put_opt(&mut scan, "git_repo_timeout", self.scan.git_repo_timeout.map(Value::from));
+        if !scan.is_empty() {
+            root.insert("scan".into(), Value::Object(scan));
+        }
+
+        let mut redact = Map::new();
+        let defaults = &self.redact;
+        put_opt(
+            &mut redact,
+            "mode",
+            defaults.mode.map(|m| {
+                Value::from(match m {
+                    Mode::Stream => "stream",
+                    Mode::Whole => "whole",
+                })
+            }),
+        );
+        put_opt(&mut redact, "replacement", defaults.replacement.clone().map(Value::String));
+        put_opt(&mut redact, "resilient", defaults.resilient.map(Value::Bool));
+        put_opt(&mut redact, "confidence", defaults.confidence.map(|c| Value::from(c.as_str())));
+        put_opt(&mut redact, "stats", defaults.stats.map(Value::Bool));
+        put_opt(&mut redact, "max_record_bytes", defaults.max_record_bytes.map(Value::from));
+        put_opt(
+            &mut redact,
+            "max_numbered_secrets",
+            defaults.max_numbered_secrets.map(Value::from),
+        );
+        put_opt(&mut redact, "max_pem_lines", defaults.max_pem_lines.map(Value::from));
+        put_opt(&mut redact, "max_decode_depth", defaults.max_decode_depth.map(Value::from));
+        put_opt(&mut redact, "jobs", defaults.jobs.map(Value::from));
+        if !redact.is_empty() {
+            root.insert("redact".into(), Value::Object(redact));
+        }
+
+        let mut rules = Map::new();
+        put_strs(&mut rules, "enabled", &self.rules.enabled);
+        put_strs(&mut rules, "disabled", &self.rules.disabled);
+        put_paths(&mut rules, "paths", &self.rules.paths);
+        put_opt(&mut rules, "load_builtins", self.rules.load_builtins.map(Value::Bool));
+        put_opt(&mut rules, "cache", self.rules.cache.map(Value::Bool));
+        put_opt_path(&mut rules, "cache_dir", &self.rules.cache_dir);
+        if !rules.is_empty() {
+            root.insert("rules".into(), Value::Object(rules));
+        }
+
+        let mut val = Map::new();
+        put_opt(&mut val, "timeout", self.validation.timeout.map(Value::from));
+        put_opt(&mut val, "retries", self.validation.retries.map(Value::from));
+        put_opt_f64(&mut val, "rps", self.validation.rps);
+        if !self.validation.rps_per_rule.is_empty() {
+            let mut m = Map::new();
+            for (k, v) in &self.validation.rps_per_rule {
+                if let Some(num) = serde_json::Number::from_f64(*v) {
+                    m.insert(k.clone(), Value::Number(num));
+                }
+            }
+            val.insert("rps_per_rule".into(), Value::Object(m));
+        }
+        put_opt(&mut val, "full_response", self.validation.full_response.map(Value::Bool));
+        put_opt(
+            &mut val,
+            "max_response_length",
+            self.validation.max_response_length.map(|n| Value::from(n as u64)),
+        );
+        if !val.is_empty() {
+            root.insert("validation".into(), Value::Object(val));
+        }
+
+        let mut flt = Map::new();
+        put_strs(&mut flt, "path_prefixes", &self.filters.path_prefixes);
+        put_strs(&mut flt, "skip_path_prefixes", &self.filters.skip_path_prefixes);
+        put_strs(&mut flt, "file_extensions", &self.filters.file_extensions);
+        put_strs(&mut flt, "skip_file_extensions", &self.filters.skip_file_extensions);
+        put_strs(&mut flt, "skip_words", &self.filters.skip_words);
+        put_strs(&mut flt, "skip_regex", &self.filters.skip_regex);
+        put_strs(&mut flt, "exclude", &self.filters.exclude);
+        put_opt(&mut flt, "exclude_vendor", self.filters.exclude_vendor.map(Value::Bool));
+        put_opt(&mut flt, "exclude_tests", self.filters.exclude_tests.map(Value::Bool));
+        put_opt_f64(&mut flt, "max_file_size_mb", self.filters.max_file_size_mb);
+        put_opt(&mut flt, "no_binary", self.filters.no_binary.map(Value::Bool));
+        put_opt(&mut flt, "no_extract_archives", self.filters.no_extract_archives.map(Value::Bool));
+        put_opt(
+            &mut flt,
+            "extraction_depth",
+            self.filters.extraction_depth.map(|n| Value::from(n as u64)),
+        );
+        put_opt(&mut flt, "no_inline_ignore", self.filters.no_inline_ignore.map(Value::Bool));
+        put_opt(
+            &mut flt,
+            "no_ignore_if_contains",
+            self.filters.no_ignore_if_contains.map(Value::Bool),
+        );
+        put_opt(&mut flt, "no_safe_list", self.filters.no_safe_list.map(Value::Bool));
+        put_opt(
+            &mut flt,
+            "ignore_expired_certs",
+            self.filters.ignore_expired_certs.map(Value::Bool),
+        );
+        put_strs(&mut flt, "extra_ignore_comments", &self.filters.extra_ignore_comments);
+        put_strs(&mut flt, "skip_aws_accounts", &self.filters.skip_aws_accounts);
+        put_opt_path(&mut flt, "skip_aws_account_file", &self.filters.skip_aws_account_file);
+        if !flt.is_empty() {
+            root.insert("filters".into(), Value::Object(flt));
+        }
+
+        let mut out = Map::new();
+        put_opt(&mut out, "format", self.output.format.map(|f| Value::String(f.as_str().into())));
+        put_opt_path(&mut out, "path", &self.output.path);
+        if !out.is_empty() {
+            root.insert("output".into(), Value::Object(out));
+        }
+
+        let mut base = Map::new();
+        put_opt_path(&mut base, "file", &self.baseline.file);
+        put_opt(&mut base, "manage", self.baseline.manage.map(Value::Bool));
+        if !base.is_empty() {
+            root.insert("baseline".into(), Value::Object(base));
+        }
+
+        let mut alerts = Map::new();
+        let mut defs = Map::new();
+        put_opt(
+            &mut defs,
+            "format",
+            self.alerts.defaults.format.map(|f| Value::String(alert_format_str(f).into())),
+        );
+        put_opt(
+            &mut defs,
+            "on",
+            self.alerts.defaults.on.map(|v| Value::String(alert_on_str(v).into())),
+        );
+        put_opt(
+            &mut defs,
+            "min_confidence",
+            self.alerts.defaults.min_confidence.map(|c| Value::String(c.as_str().into())),
+        );
+        put_opt(&mut defs, "include_secret", self.alerts.defaults.include_secret.map(Value::Bool));
+        put_opt(
+            &mut defs,
+            "report_url",
+            self.alerts.defaults.report_url.clone().map(Value::String),
+        );
+        put_opt(
+            &mut defs,
+            "detail",
+            self.alerts.defaults.detail.map(|v| Value::String(alert_detail_str(v).into())),
+        );
+        put_opt(
+            &mut defs,
+            "finding_filter",
+            self.alerts
+                .defaults
+                .finding_filter
+                .map(|v| Value::String(alert_finding_filter_str(v).into())),
+        );
+        put_opt(&mut defs, "prevent_empty", self.alerts.defaults.prevent_empty.map(Value::Bool));
+        if !defs.is_empty() {
+            alerts.insert("defaults".into(), Value::Object(defs));
+        }
+        if !self.alerts.webhooks.is_empty() {
+            let hooks = self
+                .alerts
+                .webhooks
+                .iter()
+                .map(|w| {
+                    let mut wm = Map::new();
+                    wm.insert("url".into(), Value::String(w.url.clone()));
+                    put_opt(
+                        &mut wm,
+                        "format",
+                        w.format.map(|f| Value::String(alert_format_str(f).into())),
+                    );
+                    put_opt(&mut wm, "on", w.on.map(|v| Value::String(alert_on_str(v).into())));
+                    put_opt(
+                        &mut wm,
+                        "min_confidence",
+                        w.min_confidence.map(|c| Value::String(c.as_str().into())),
+                    );
+                    put_opt(&mut wm, "include_secret", w.include_secret.map(Value::Bool));
+                    put_opt(&mut wm, "report_url", w.report_url.clone().map(Value::String));
+                    put_opt(
+                        &mut wm,
+                        "detail",
+                        w.detail.map(|v| Value::String(alert_detail_str(v).into())),
+                    );
+                    put_opt(
+                        &mut wm,
+                        "finding_filter",
+                        w.finding_filter.map(|v| Value::String(alert_finding_filter_str(v).into())),
+                    );
+                    put_opt(&mut wm, "prevent_empty", w.prevent_empty.map(Value::Bool));
+                    Value::Object(wm)
+                })
+                .collect();
+            alerts.insert("webhooks".into(), Value::Array(hooks));
+        }
+        if !alerts.is_empty() {
+            root.insert("alerts".into(), Value::Object(alerts));
+        }
+
+        let mut global = Map::new();
+        put_opt(
+            &mut global,
+            "tls_mode",
+            self.global.tls_mode.map(|m| Value::String(m.as_str().into())),
+        );
+        put_opt(&mut global, "allow_internal_ips", self.global.allow_internal_ips.map(Value::Bool));
+        put_opt(
+            &mut global,
+            "enable_rule_internal_ips",
+            self.global.enable_rule_internal_ips.map(Value::Bool),
+        );
+        put_strs(&mut global, "enable_internal_ips_for", &self.global.enable_internal_ips_for);
+        put_opt(&mut global, "no_update_check", self.global.no_update_check.map(Value::Bool));
+        put_opt(
+            &mut global,
+            "user_agent_suffix",
+            self.global.user_agent_suffix.clone().map(Value::String),
+        );
+        put_strs(&mut global, "endpoints", &self.global.endpoints);
+        put_opt_path(&mut global, "endpoint_config", &self.global.endpoint_config);
+        if !global.is_empty() {
+            root.insert("global".into(), Value::Object(global));
+        }
+
+        let mut git = Map::new();
+        put_opt_path(&mut git, "clone_dir", &self.git.clone_dir);
+        put_opt(&mut git, "keep_clones", self.git.keep_clones.map(Value::Bool));
+        put_opt(
+            &mut git,
+            "repo_clone_limit",
+            self.git.repo_clone_limit.map(|n| Value::from(n as u64)),
+        );
+        put_opt(&mut git, "include_contributors", self.git.include_contributors.map(Value::Bool));
+        put_opt(&mut git, "github_api_url", self.git.github_api_url.clone().map(Value::String));
+        put_opt(&mut git, "gitlab_api_url", self.git.gitlab_api_url.clone().map(Value::String));
+        if !git.is_empty() {
+            root.insert("git".into(), Value::Object(git));
+        }
+
+        Value::Object(root)
+    }
+}
+
 /// Parse YAML text into a config struct, validating webhook URLs, regex
 /// patterns, range-bounded scalars, and endpoint formats so config errors
 /// surface at the `--config` site rather than mid-scan.
 pub fn parse_str(yaml: &str) -> Result<KingfisherConfig> {
-    let cfg: KingfisherConfig =
-        crate::cli_yaml::parse(yaml.as_bytes()).context("failed to parse kingfisher.yaml")?;
+    let cfg = crate::cli_yaml::parse_with(yaml.as_bytes(), |json| {
+        let v: Value = serde_json::from_slice(json)?;
+        parse_config_value(v)
+    })
+    .context("failed to parse kingfisher.yaml")?;
     validate(&cfg)?;
     Ok(cfg)
 }
@@ -432,21 +1372,32 @@ fn validate(cfg: &KingfisherConfig) -> Result<()> {
         crate::alerts::validate_webhook_url(&w.url)
             .with_context(|| format!("alerts.webhooks[{idx}].url"))?;
         if let Some(report_url) = &w.report_url {
-            url::Url::parse(report_url)
+            kingfisher_core::url::Url::parse(report_url)
                 .with_context(|| format!("alerts.webhooks[{idx}].report_url is not a valid URL"))?;
         }
     }
     if let Some(report_url) = &cfg.alerts.defaults.report_url {
-        url::Url::parse(report_url).context("alerts.defaults.report_url is not a valid URL")?;
+        kingfisher_core::url::Url::parse(report_url)
+            .context("alerts.defaults.report_url is not a valid URL")?;
     }
 
     // filters.skip_regex
     for (idx, pattern) in cfg.filters.skip_regex.iter().enumerate() {
-        regex::Regex::new(pattern)
+        crate::safe_list::compile_user_regex(pattern)
             .with_context(|| format!("filters.skip_regex[{idx}] is not a valid regex"))?;
     }
 
     // Range-bounded scalars (mirror the CLI value_parser ranges).
+    if let Some(size) = cfg.redact.max_record_bytes
+        && !(1..=MAX_RECORD_LIMIT).contains(&size)
+    {
+        bail!("redact.max_record_bytes must be in 1..={MAX_RECORD_LIMIT} (got {size})");
+    }
+    if let Some(depth) = cfg.redact.max_decode_depth
+        && depth > 5
+    {
+        bail!("redact.max_decode_depth must be in 0..=5 (got {depth})");
+    }
     if let Some(r) = cfg.validation.retries
         && r > 5
     {
@@ -479,16 +1430,16 @@ fn validate(cfg: &KingfisherConfig) -> Result<()> {
         if provider.is_empty() {
             bail!("global.endpoints[{idx}] has empty provider name");
         }
-        url::Url::parse(url_str)
+        kingfisher_core::url::Url::parse(url_str)
             .with_context(|| format!("global.endpoints[{idx}] URL is not valid"))?;
     }
 
     // git.github_api_url / git.gitlab_api_url — must parse as URLs.
     if let Some(u) = &cfg.git.github_api_url {
-        url::Url::parse(u).context("git.github_api_url is not a valid URL")?;
+        kingfisher_core::url::Url::parse(u).context("git.github_api_url is not a valid URL")?;
     }
     if let Some(u) = &cfg.git.gitlab_api_url {
-        url::Url::parse(u).context("git.gitlab_api_url is not a valid URL")?;
+        kingfisher_core::url::Url::parse(u).context("git.gitlab_api_url is not a valid URL")?;
     }
 
     // alerts.defaults.report_url already checked above.
@@ -499,6 +1450,37 @@ fn validate(cfg: &KingfisherConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_policy_round_trips_without_adding_unset_defaults() {
+        let policy = serde_json::json!({
+            "redact": {
+                "mode": "whole", "replacement": "[MASK:{n}]", "resilient": false,
+                "confidence": "medium", "stats": true, "max_record_bytes": MAX_RECORD_LIMIT,
+                "max_numbered_secrets": 0, "max_pem_lines": 8, "max_decode_depth": 0, "jobs": 4
+            }
+        });
+        let yaml = crate::cli_yaml::to_yaml_string(&policy);
+        assert_eq!(parse_str(&yaml).unwrap().to_json_value(), policy);
+        assert!(parse_str("redact: {}\n").unwrap().to_json_value().get("redact").is_none());
+    }
+
+    #[test]
+    fn invalid_redact_policy_is_rejected() {
+        for field in [
+            "mode: auto",
+            "confidence: unknown",
+            "max_record_bytes: 0",
+            "max_record_bytes: 33554433",
+            "max_decode_depth: 6",
+            "max_pem_lines: -1",
+            "jobs: -1",
+            "stats: 1",
+            "output: path",
+        ] {
+            assert!(parse_str(&format!("redact:\n  {field}\n")).is_err(), "{field}");
+        }
+    }
 
     #[test]
     fn parse_minimal_alerts() {
@@ -523,6 +1505,8 @@ filters:
   skip_aws_accounts: [111122223333]
   skip_words: [true, 0xABC]
   exclude_vendor: false
+  exclude_tests: true
+  ignore_expired_certs: true
 rules:
   enabled: [123]
 "#;
@@ -530,6 +1514,8 @@ rules:
         assert_eq!(cfg.filters.skip_aws_accounts, ["111122223333"]);
         assert_eq!(cfg.filters.skip_words, ["true", "0xABC"]);
         assert_eq!(cfg.filters.exclude_vendor, Some(false));
+        assert_eq!(cfg.filters.exclude_tests, Some(true));
+        assert_eq!(cfg.filters.ignore_expired_certs, Some(true));
         assert_eq!(cfg.rules.enabled, ["123"]);
         assert!(parse_str(&format!("{yaml}scan: {{jobs: false}}")).is_err());
         assert!(parse_str(&format!("{yaml}filters: {{}}")).is_err());
@@ -540,6 +1526,8 @@ rules:
         let yaml = r#"
 scan:
   # jobs: 4
+redact:
+  # mode: stream
 rules:
   paths:
   enabled:

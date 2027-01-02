@@ -7,14 +7,12 @@ from . import _native
 
 
 class Rules:
-    """Load built-ins and/or custom YAML/TOML rules with a reusable disk cache.
+    """Load built-ins and/or custom YAML/TOML rules.
 
-    ``cache_dir`` overrides ``KF_RULE_CACHE_DIR`` and the OS cache directory.
-    Incompatible or unreadable entries are recompiled; cache writes are best effort.
-    Directories must be trusted; unsafe ownership/permissions disable caching.
-    The default never uses shared temporary storage. ``cache_status`` reports
-    loaded/stored/bypassed for operational checks.
-    ``cache=False`` disables both cache reads and writes, including env settings.
+    The pure-Rust SIMD Gate compiles in memory without writing legacy on-disk
+    Vectorscan ``.vscdb`` caches. ``cache``, ``cache_dir``, and
+    ``KF_RULE_CACHE_DIR`` are retained for backward compatibility, and
+    ``cache_status`` reports ``"bypassed"``.
     """
     def __init__(self, paths: Iterable[str | os.PathLike[str]] = (), *,
                  builtins: bool = True,

@@ -1,13 +1,14 @@
 //! Explicit, rule-driven credential revocation for embedding applications.
 use std::{collections::BTreeMap, time::Duration};
 
-use anyhow::{Context, Result, ensure};
-use kingfisher_rules::{Revocation, Rule};
-use liquid::{Object, ValueView, model::Value};
-use reqwest::Client;
-
+use super::http_client::{self, Client};
 use super::revocation::{
-    DirectRevocationResult, execute_http_revocation, execute_multi_step_revocation,
+    DirectRevocationResult, execute_http_revocation_sync, execute_multi_step_revocation_sync,
+};
+use anyhow::{Context, Result, ensure};
+use kingfisher_rules::{
+    Revocation, Rule,
+    liquid::{self, Object, ValueView, model::Value},
 };
 
 /// Reusable, explicitly invoked revocation runner (requires `validation`).
@@ -15,8 +16,8 @@ use super::revocation::{
 /// Scanning and validation never call this API. Reuse a validated credential
 /// snapshot, or supply a rule, secret, companion variables and endpoint overrides.
 /// HTTP rule requests are not retried. AWS STS identity lookup may retry transient
-/// failures, but IAM mutations retry only definitive throttling responses. Requires a Tokio runtime with
-/// I/O and time enabled.
+/// failures, but IAM mutations retry only definitive throttling responses.
+/// Async calls run blocking provider operations on worker threads.
 /// Provider responses in results and errors may contain sensitive information.
 pub struct Revoker {
     client: Client,
@@ -35,10 +36,10 @@ impl Revoker {
         if error.is::<super::SsrfBlockedError>() {
             return "target_blocked";
         }
-        if error.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
+        if error.downcast_ref::<super::limits::Elapsed>().is_some() {
             return "timeout";
         }
-        if let Some(error) = error.downcast_ref::<reqwest::Error>() {
+        if let Some(error) = error.downcast_ref::<http_client::Error>() {
             if error.is_timeout() {
                 "timeout"
             } else if error.is_connect() {
@@ -63,7 +64,9 @@ impl Revoker {
     ///
     /// Returns an error if the HTTP client or Liquid template parser cannot be initialized.
     pub fn new() -> Result<Self> {
-        Self::with_client(Client::builder().redirect(reqwest::redirect::Policy::none()).build()?)
+        Self::with_client(
+            Client::builder().redirect(http_client::redirect::Policy::none()).build()?,
+        )
     }
 
     /// Use an application-owned HTTP client. Configure TLS, proxies, and redirects
@@ -108,6 +111,21 @@ impl Revoker {
         &self,
         validated: &super::ValidatedFinding,
     ) -> Result<DirectRevocationResult> {
+        let revoker = Self {
+            client: self.client.clone(),
+            parser: self.parser.clone(),
+            timeout: self.timeout,
+        };
+        let validated = validated.clone();
+        http_client::spawn_blocking_future(move || revoker.revoke_validated_sync(&validated)).await
+    }
+
+    /// Synchronous counterpart to [`Self::revoke_validated`].
+    #[doc(hidden)]
+    pub fn revoke_validated_sync(
+        &self,
+        validated: &super::ValidatedFinding,
+    ) -> Result<DirectRevocationResult> {
         ensure!(
             validated.outcome.is_verified_active(),
             "Revocation requires verified_active validation"
@@ -118,11 +136,10 @@ impl Revoker {
             inputs.variables.get("VALIDATION_FALLBACK_ID").map(String::as_str),
         )?;
         if let Some(Revocation::Betterleaks(config)) = selected.as_deref() {
-            let mut globals: Object = inputs
-                .variables
-                .iter()
-                .map(|(name, value)| (name.clone().into(), Value::scalar(value.clone())))
-                .collect();
+            let mut globals = Object::new();
+            for (name, value) in &inputs.variables {
+                globals.insert(name.clone(), Value::scalar(value.clone()));
+            }
             globals.insert("TOKEN".into(), Value::scalar(inputs.secret.clone()));
             super::betterleaks::add_finding_globals(
                 &mut globals,
@@ -133,18 +150,18 @@ impl Revoker {
                 .iter()
                 .map(|(name, value)| (name.to_string(), value.to_kstr().to_string(), 0, 0))
                 .collect::<Vec<_>>();
-            let mut result = tokio::time::timeout(
-                self.timeout,
-                super::betterleaks::revoke(config, &captures, &globals, &self.client, true),
-            )
-            .await
+            let config = config.clone();
+            let client = self.client.clone();
+            let mut result = super::limits::timeout_sync(self.timeout, move || {
+                super::betterleaks::revoke_sync(&config, &captures, &globals, &client, true)
+            })
             .context(super::revocation::RevocationSubmitted)
             .context("Revocation timed out; the credential may already have been revoked")??;
             result.rule_id = validated.finding.rule_id.clone();
             result.rule_name = validated.finding.rule().name().to_string();
             return Ok(result);
         }
-        self.revoke_selected(validated.finding.rule(), &inputs.secret, &inputs.variables).await
+        self.revoke_selected(validated.finding.rule(), &inputs.secret, &inputs.variables)
     }
 
     /// Revoke a known secret using a built-in or custom rule, without scanning.
@@ -169,14 +186,34 @@ impl Revoker {
         secret: &str,
         variables: &BTreeMap<String, String>,
     ) -> Result<DirectRevocationResult> {
+        let revoker = Self {
+            client: self.client.clone(),
+            parser: self.parser.clone(),
+            timeout: self.timeout,
+        };
+        let rule = rule.clone();
+        let secret = secret.to_owned();
+        let variables = variables.clone();
+        http_client::spawn_blocking_future(move || revoker.revoke_sync(&rule, &secret, &variables))
+            .await
+    }
+
+    /// Synchronous counterpart to [`Self::revoke`].
+    #[doc(hidden)]
+    pub fn revoke_sync(
+        &self,
+        rule: &Rule,
+        secret: &str,
+        variables: &BTreeMap<String, String>,
+    ) -> Result<DirectRevocationResult> {
         ensure!(
             !variables.keys().any(|name| super::http_validation::is_validation_endpoint_var(name)),
             "HTTP endpoint selection variables are reserved; use revoke_validated for a selected environment"
         );
-        self.revoke_selected(rule, secret, variables).await
+        self.revoke_selected(rule, secret, variables)
     }
 
-    async fn revoke_selected(
+    fn revoke_selected(
         &self,
         rule: &Rule,
         secret: &str,
@@ -188,7 +225,8 @@ impl Revoker {
         let revocation = rule
             .syntax()
             .selected_revocation(fallback_id)?
-            .context("Selected environment has no revocation")?;
+            .context("Selected environment has no revocation")?
+            .into_owned();
         if fallback_id.is_some() {
             let mut values = variables.clone();
             values.insert("TOKEN".into(), secret.to_owned());
@@ -201,34 +239,33 @@ impl Revoker {
         }
         let mut globals = Object::new();
         for (name, value) in variables {
-            globals.insert(name.clone().into(), Value::scalar(value.clone()));
+            globals.insert(name.clone(), Value::scalar(value.clone()));
         }
         globals.insert("TOKEN".into(), Value::scalar(secret.to_owned()));
 
-        let operation = async {
-            let mut result = match revocation.as_ref() {
+        let client = self.client.clone();
+        let parser = self.parser.clone();
+        let timeout = self.timeout;
+        let secret = secret.to_owned();
+        let variables = variables.clone();
+        let rule_id = rule.id().to_owned();
+        let rule_name = rule.name().to_owned();
+
+        super::limits::timeout_sync(timeout, move || {
+            let mut result = match &revocation {
                 Revocation::Betterleaks(config) => {
                     let captures = globals
                         .iter()
                         .map(|(name, value)| (name.to_string(), value.to_kstr().to_string(), 0, 0))
                         .collect::<Vec<_>>();
-                    super::betterleaks::revoke(config, &captures, &globals, &self.client, true)
-                        .await?
+                    super::betterleaks::revoke_sync(config, &captures, &globals, &client, true)?
                 }
                 Revocation::Http(http) => {
                     ensure!(
                         http.request.response_matcher.as_ref().is_some_and(|m| !m.is_empty()),
                         "Revocation requires a response matcher"
                     );
-                    execute_http_revocation(
-                        http,
-                        &globals,
-                        &self.client,
-                        &self.parser,
-                        self.timeout,
-                        0,
-                    )
-                    .await?
+                    execute_http_revocation_sync(http, &globals, &client, &parser, timeout, 0)?
                 }
                 Revocation::HttpMultiStep(multi) => {
                     ensure!(
@@ -243,25 +280,23 @@ impl Revoker {
                             .is_some_and(|m| !m.is_empty()),
                         "Final revocation step requires a response matcher"
                     );
-                    execute_multi_step_revocation(
+                    execute_multi_step_revocation_sync(
                         multi,
                         &mut globals,
-                        &self.client,
-                        &self.parser,
-                        self.timeout,
+                        &client,
+                        &parser,
+                        timeout,
                         0,
-                    )
-                    .await?
+                    )?
                 }
                 Revocation::AWS => {
                     let akid = variables
                         .get("AKID")
                         .or_else(|| variables.get("ACCESS_KEY_ID"))
                         .context("AWS revocation requires AKID or ACCESS_KEY_ID")?;
-                    super::aws::validate_aws_credentials_input(akid, secret)
+                    super::aws::validate_aws_credentials_input(akid, &secret)
                         .map_err(anyhow::Error::msg)?;
-                    let (revoked, message) =
-                        super::aws::revoke_aws_access_key(akid, secret).await?;
+                    let (revoked, message) = super::aws::revoke_aws_access_key_sync(akid, &secret)?;
                     DirectRevocationResult {
                         rule_id: String::new(),
                         rule_name: String::new(),
@@ -273,11 +308,10 @@ impl Revoker {
                 Revocation::GCP => {
                     let key_id =
                         variables.get("KEY_ID").or_else(|| variables.get("PRIVATE_KEY_ID"));
-                    let outcome = super::gcp::revoke_gcp_service_account_key(
-                        secret,
+                    let outcome = super::gcp::revoke_gcp_service_account_key_sync(
+                        &secret,
                         key_id.map(String::as_str),
-                    )
-                    .await?;
+                    )?;
                     DirectRevocationResult {
                         rule_id: String::new(),
                         rule_name: String::new(),
@@ -287,13 +321,11 @@ impl Revoker {
                     }
                 }
             };
-            result.rule_id = rule.id().to_owned();
-            result.rule_name = rule.name().to_owned();
+            result.rule_id = rule_id;
+            result.rule_name = rule_name;
             Ok(result)
-        };
-        tokio::time::timeout(self.timeout, operation)
-            .await
-            .context(super::revocation::RevocationSubmitted)
-            .context("Revocation timed out; the credential may already have been revoked")?
+        })
+        .context(super::revocation::RevocationSubmitted)
+        .context("Revocation timed out; the credential may already have been revoked")?
     }
 }

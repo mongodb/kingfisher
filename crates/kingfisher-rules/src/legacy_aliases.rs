@@ -17,37 +17,35 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 
-/// Raw alias table, gzip-compressed at build time.
-const LEGACY_ALIASES_YAML_GZ: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/legacy-rule-aliases.yml.gz"));
+use crate::rule::jv;
 
 /// Prefix used by every Kingfisher 1.x rule ID.
 pub const LEGACY_RULE_PREFIX: &str = "kingfisher.";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyAliasFile {
-    version: u32,
-    #[serde(default)]
-    aliases: BTreeMap<String, Vec<String>>,
-}
-
 fn parse() -> Result<BTreeMap<String, Vec<String>>> {
-    use std::io::Read;
-    let mut yaml = Vec::new();
-    flate2::read::GzDecoder::new(LEGACY_ALIASES_YAML_GZ)
-        .read_to_end(&mut yaml)
-        .context("invalid gzipped legacy rule alias table")?;
+    let yaml = crate::defaults::read_rules_asset(crate::defaults::ASSET_LEGACY_ALIASES)
+        .context("invalid xz legacy rule alias table")?;
     let json =
         crate::rules::yaml_slice_to_json_vec(&yaml).context("invalid legacy rule alias table")?;
-    let parsed: LegacyAliasFile =
+    let value: serde_json::Value =
         serde_json::from_slice(&json).context("invalid legacy rule alias table")?;
-    if parsed.version != 1 {
-        bail!("unsupported legacy rule alias table version {}", parsed.version);
+    let mut obj = jv::expect_obj(value, "LegacyAliasFile").map_err(|e| anyhow::anyhow!(e))?;
+    let version = match obj.remove("version") {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| anyhow::anyhow!("invalid integer for `version`"))?,
+        Some(_) => bail!("expected integer for `version`"),
+        None => bail!("missing field `version`"),
+    };
+    let aliases = jv::opt_map(&mut obj, "aliases", |v| jv::expect_vec_str(v, "aliases"))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    jv::deny_unknown(&obj, "LegacyAliasFile").map_err(|e| anyhow::anyhow!(e))?;
+    if version != 1 {
+        bail!("unsupported legacy rule alias table version {}", version);
     }
-    Ok(parsed.aliases)
+    Ok(aliases)
 }
 
 /// The full table of legacy families and retired rule IDs to current selectors.

@@ -1,5 +1,6 @@
 //! Validation outcomes shared by scanning, reporting, and integrations.
 
+#[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -10,19 +11,9 @@ use serde::{Deserialize, Serialize};
 /// credential rejection are different outcomes even when all three have a
 /// false legacy `validation_success` value.
 #[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    JsonSchema,
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ValidationOutcome {
     /// A live or cryptographic validator proved the credential is usable.
@@ -46,6 +37,20 @@ pub enum ValidationOutcome {
 }
 
 impl ValidationOutcome {
+    /// Stable snake_case wire representation matching `#[serde(rename_all = "snake_case")]`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VerifiedActive => "verified_active",
+            Self::Assumed => "assumed",
+            Self::LocallyDerived => "locally_derived",
+            Self::InvalidMaterial => "invalid_material",
+            Self::VerifiedInactive => "verified_inactive",
+            Self::Unavailable => "unavailable",
+            Self::Skipped => "skipped",
+            Self::NotAttempted => "not_attempted",
+        }
+    }
+
     /// Whether this outcome is a verified-active credential.
     pub const fn is_verified_active(self) -> bool {
         matches!(self, Self::VerifiedActive)

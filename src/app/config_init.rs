@@ -4,24 +4,19 @@ use std::io::Write;
 
 use crate::cli::{self, GlobalArgs};
 use anyhow::{Context, Result};
-use tracing::info;
+use log::info;
 
 /// Run `kingfisher config <subcommand>`.
 pub(crate) fn run_config_command(
     config_args: crate::cli::commands::config_command::ConfigArgs,
     global_args: &GlobalArgs,
-    top_matches: &clap::ArgMatches,
+    sources: &cli::ArgSources,
 ) -> Result<()> {
     use crate::cli::commands::config_command::ConfigSubcommand;
 
     match config_args.command {
         ConfigSubcommand::Init(init_args) => {
-            let init_matches = top_matches
-                .subcommand_matches("config")
-                .and_then(|m| m.subcommand_matches("init"))
-                .ok_or_else(|| anyhow::anyhow!("internal: missing `config init` matches"))?;
-
-            let yaml = build_config_yaml(&init_args.scan_args, global_args, init_matches)?;
+            let yaml = build_config_yaml(&init_args.scan_args, global_args, sources)?;
 
             match init_args.out.as_deref() {
                 Some(path) => {
@@ -56,26 +51,21 @@ fn write_config_file(path: &std::path::Path, yaml: &str, force: bool) -> Result<
     Ok(())
 }
 
-/// Reverse of `apply_config`: walk the user-supplied flags from `ArgMatches`
+/// Reverse of `apply_config`: walk the user-supplied flags from `ArgSources`
 /// and emit a [`crate::cli::config::KingfisherConfig`] containing only the flags the user
 /// actually passed (CLI defaults are left out so the YAML stays minimal).
 pub(crate) fn build_config_yaml(
     scan_args: &cli::commands::scan::ScanArgs,
     global_args: &GlobalArgs,
-    sub_matches: &clap::ArgMatches,
+    sub_matches: &cli::ArgSources,
 ) -> Result<String> {
     use crate::cli::config::{
         AlertsConfig, AlertsDefaultsConfig, BaselineConfig, FiltersConfig, GitConfig, GlobalConfig,
         KingfisherConfig, OutputConfig, RulesConfig, ScanConfig, ValidationConfig, WebhookConfig,
     };
-    use clap::parser::ValueSource;
-    use std::collections::BTreeMap;
 
-    fn user_set(matches: &clap::ArgMatches, id: &str) -> bool {
-        matches!(
-            matches.value_source(id),
-            Some(ValueSource::CommandLine | ValueSource::EnvVariable)
-        )
+    fn user_set(sources: &cli::ArgSources, id: &str) -> bool {
+        sources.is_user_set(id)
     }
 
     let mut cfg = KingfisherConfig::default();
@@ -170,15 +160,19 @@ pub(crate) fn build_config_yaml(
         validation.rps = Some(rps);
     }
     if !scan_args.validation_rps_rule.is_empty() {
-        let mut map = BTreeMap::new();
+        let mut entries: Vec<(String, f64)> = Vec::new();
         for entry in &scan_args.validation_rps_rule {
             let (rule, rps) = entry
                 .split_once('=')
                 .ok_or_else(|| anyhow::anyhow!("invalid --validation-rps-rule entry: {entry:?}"))?;
             let rps: f64 = rps.parse().with_context(|| format!("invalid RPS in {entry:?}"))?;
-            map.insert(rule.trim().to_string(), rps);
+            let rule = rule.trim().to_string();
+            match entries.binary_search_by(|(k, _)| k.as_str().cmp(rule.as_str())) {
+                Ok(idx) => entries[idx].1 = rps,
+                Err(idx) => entries.insert(idx, (rule, rps)),
+            }
         }
-        validation.rps_per_rule = map;
+        validation.rps_per_rule = entries;
     }
     if user_set(sub_matches, "full_validation_response") {
         validation.full_response = Some(scan_args.full_validation_response);
@@ -207,6 +201,9 @@ pub(crate) fn build_config_yaml(
     if user_set(sub_matches, "exclude_vendor") {
         filters.exclude_vendor = Some(scan_args.content_filtering_args.exclude_vendor);
     }
+    if user_set(sub_matches, "exclude_tests") {
+        filters.exclude_tests = Some(scan_args.content_filtering_args.exclude_tests);
+    }
     if user_set(sub_matches, "max_file_size_mb") {
         filters.max_file_size_mb = Some(scan_args.content_filtering_args.max_file_size_mb);
     }
@@ -227,6 +224,9 @@ pub(crate) fn build_config_yaml(
     }
     if user_set(sub_matches, "no_safe_list") {
         filters.no_safe_list = Some(scan_args.no_safe_list);
+    }
+    if user_set(sub_matches, "ignore_expired_certs") {
+        filters.ignore_expired_certs = Some(scan_args.ignore_expired_certs);
     }
     if !scan_args.extra_ignore_comments.is_empty() {
         filters.extra_ignore_comments = scan_args.extra_ignore_comments.clone();
@@ -316,8 +316,12 @@ pub(crate) fn build_config_yaml(
 
     // ---------- global --------------------------------------------------
     let mut g = GlobalConfig::default();
-    if user_set(sub_matches, "tls_mode") {
-        g.tls_mode = Some(global_args.tls_mode.into());
+    if user_set(sub_matches, "tls_mode") || user_set(sub_matches, "ignore_certs") {
+        g.tls_mode = Some(if global_args.ignore_certs && !user_set(sub_matches, "tls_mode") {
+            crate::cli::config::ConfigTlsMode::Off
+        } else {
+            global_args.tls_mode.into()
+        });
     }
     if user_set(sub_matches, "allow_internal_ips") {
         g.allow_internal_ips = Some(global_args.allow_internal_ips);
@@ -369,8 +373,8 @@ pub(crate) fn build_config_yaml(
     // which would silently rewrite the user's input on every `config init`
     // round-trip. Pull the raw CLI/env string from `ArgMatches` instead so
     // the emitted YAML matches what the user actually passed.
-    fn raw_arg_string(matches: &clap::ArgMatches, id: &str) -> Option<String> {
-        matches.get_raw(id).and_then(|mut v| v.next()).and_then(|s| s.to_str()).map(str::to_owned)
+    fn raw_arg_string(sources: &cli::ArgSources, id: &str) -> Option<String> {
+        sources.raw_str(id).map(str::to_owned)
     }
     if user_set(sub_matches, "github_api_url") {
         git.github_api_url = raw_arg_string(sub_matches, "github_api_url");
@@ -381,10 +385,9 @@ pub(crate) fn build_config_yaml(
     cfg.git = git;
 
     // Serialize, then prune null/empty mappings so the YAML is concise.
-    let mut value =
-        serde_json::to_value(&cfg).context("serialize KingfisherConfig to JSON value")?;
+    let mut value = cfg.to_json_value();
     prune_empty(&mut value);
-    let mut yaml = yaml_serde::to_string(&value).context("emit YAML")?;
+    let mut yaml = crate::cli_yaml::to_yaml_string(&value);
 
     if yaml.trim() == "{}" || yaml.trim().is_empty() {
         // Avoid emitting "{}" — a no-op YAML is more confusing than empty.

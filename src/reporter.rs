@@ -9,10 +9,13 @@ use std::{
 use anyhow::Result;
 #[cfg(test)]
 use http::StatusCode;
+use kingfisher_core::json_de::JsonObj;
+use kingfisher_core::url::Url;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+#[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 use serde::Serialize;
-use url::Url;
+use serde_json::Value;
 
 use crate::{
     access_map::{
@@ -62,6 +65,34 @@ fn display_rule_id(rule_id: &str) -> String {
 
 fn finding_title(rule_id: &str) -> String {
     format!("{} => [{}]", display_rule_id(rule_id).to_uppercase(), rule_id.to_uppercase())
+}
+
+/// Validation also stores endpoint configuration in the capture map for
+/// follow-up actions. Only expose an endpoint when the rule or match uses it.
+fn report_dependent_captures(m: &Match) -> BTreeMap<String, String> {
+    use crate::provider_endpoints::{endpoint_var_names, is_reserved_trusted_endpoint_var};
+    use kingfisher_scanner::validation::http_validation::is_validation_endpoint_var;
+
+    let inputs = std::cell::LazyCell::new(|| commands::rule_input_vars(m.rule.syntax()));
+    kingfisher_core::collect_btree_map(
+        m.dependent_captures
+            .iter()
+            .filter(|(name, _)| {
+                let name = name.as_str();
+                if name.starts_with("__BETTERLEAKS_") || is_validation_endpoint_var(name) {
+                    return false;
+                }
+                if !endpoint_var_names().contains(&name) || inputs.contains(name) {
+                    return true;
+                }
+                // Non-reserved names can also be genuine named regex captures.
+                !is_reserved_trusted_endpoint_var(name)
+                    && m.groups.captures.iter().any(|capture| {
+                        capture.name.is_some_and(|key| key.eq_ignore_ascii_case(name))
+                    })
+            })
+            .map(|(name, value)| (name.clone(), value.clone())),
+    )
 }
 
 fn is_sensitive_arg_key(key: &str) -> bool {
@@ -419,10 +450,17 @@ impl DetailsReporter {
         if let Some(cs) = &prov.first_commit {
             let cmd = &cs.commit_metadata;
             let commit_id = cmd.commit_id.to_string();
-            let atime = cmd
-                .committer_timestamp
-                .format(gix::date::time::format::SHORT)
-                .unwrap_or_else(|_| cmd.committer_timestamp.seconds.to_string());
+            let atime = jiff::Timestamp::from_second(cmd.committer_timestamp.seconds)
+                .ok()
+                .and_then(|ts| {
+                    jiff::tz::Offset::from_seconds(cmd.committer_timestamp.offset).ok().map(
+                        |offset| {
+                            let dt = ts.to_zoned_datetime(jiff::tz::TimeZone::fixed(offset));
+                            format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day())
+                        },
+                    )
+                })
+                .unwrap_or_else(|| cmd.committer_timestamp.seconds.to_string());
 
             let mut git_metadata = serde_json::json!({
                 "commit": {
@@ -691,12 +729,14 @@ impl DetailsReporter {
                 || !m.ambiguous_dependencies.is_empty()
                 || !m.dependency_candidates.is_empty())
             .then(|| {
-                serde_json::to_string(&(
+                let mut hasher = blake3::Hasher::new();
+                crate::findings_store::update_dependency_maps_hash(
+                    &mut hasher,
                     &m.dependent_captures,
                     &m.ambiguous_dependencies,
                     &m.dependency_candidates,
-                ))
-                .expect("dependency maps serialize")
+                );
+                *hasher.finalize().as_bytes()
             });
             let repository = if Self::origin_set_contains_git(&rm.origin) {
                 self.datastore.lock().ok().and_then(|ds| ds.repository_dedup_scope(&rm.origin))
@@ -1009,21 +1049,7 @@ impl DetailsReporter {
                 dependent_captures: if args.redact {
                     BTreeMap::new()
                 } else {
-                    rm.m.dependent_captures
-                        .iter()
-                        .filter(|(name, _)| {
-                            !name.starts_with("__BETTERLEAKS_")
-                                && !matches!(
-                                    name.as_str(),
-                                    "VALIDATION_URL"
-                                        | "VALIDATION_FALLBACK_ID"
-                                        | "VALIDATION_ORIGIN"
-                                        | "VALIDATION_ENDPOINT_INDEX"
-                                        | "VALIDATION_ENDPOINT_COUNT"
-                                )
-                        })
-                        .map(|(name, value)| (name.clone(), value.clone()))
-                        .collect()
+                    report_dependent_captures(&rm.m)
                 },
                 ambiguous_dependencies: rm.m.ambiguous_dependencies.clone(),
                 snippet,
@@ -1442,14 +1468,15 @@ fn derive_scan_target(args: &cli::commands::scan::ScanArgs) -> Option<String> {
 
 /// A match produced by one of kingfisher's rules.
 /// This corresponds to a single location.
-#[derive(Serialize, JsonSchema, Clone)]
+#[derive(Clone)]
+#[cfg_attr(feature = "schemars", derive(Serialize, JsonSchema))]
 pub struct ReportMatch {
     pub origin: OriginSet,
 
-    #[serde(rename = "blob_metadata")]
+    #[cfg_attr(feature = "schemars", serde(rename = "blob_metadata"))]
     pub blob_metadata: BlobMetadata,
 
-    #[serde(flatten)]
+    #[cfg_attr(feature = "schemars", serde(flatten))]
     pub m: Match,
 
     /// An optional comment assigned to the match
@@ -1462,12 +1489,15 @@ pub struct ReportMatch {
     pub visible: bool,
 
     /// Validation Body
-    #[serde(
-        default,
-        serialize_with = "validation_body::serialize",
-        deserialize_with = "validation_body::deserialize"
+    #[cfg_attr(
+        feature = "schemars",
+        serde(
+            default,
+            serialize_with = "validation_body::serialize",
+            deserialize_with = "validation_body::deserialize"
+        )
     )]
-    #[schemars(schema_with = "validation_body::schema")]
+    #[cfg_attr(feature = "schemars", schemars(schema_with = "validation_body::schema"))]
     pub validation_response_body: ValidationResponseBody,
 
     /// Validation Status Code
@@ -1480,44 +1510,96 @@ pub struct ReportMatch {
     pub validation_outcome: kingfisher_core::ValidationOutcome,
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct FindingReporterRecord {
     pub rule: RuleMetadata,
     pub finding: FindingRecordData,
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+impl FindingReporterRecord {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.val("rule", self.rule.to_json());
+        o.val("finding", self.finding.to_json());
+        o.into_value()
+    }
+}
+
+impl Serialize for FindingReporterRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct AccessMapEntry {
     pub provider: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub account: Option<String>,
     pub groups: Vec<AccessMapResourceGroup>,
     /// Direct and reachable roles associated with the credential.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub roles: Vec<RoleBinding>,
-    #[serde(default)]
+    #[cfg_attr(feature = "schemars", serde(default))]
     pub token_details: Option<AccessTokenDetails>,
-    #[serde(default)]
+    #[cfg_attr(feature = "schemars", serde(default))]
     pub provider_metadata: Option<ProviderMetadata>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub fingerprint: Option<String>,
     /// Permissions classified by severity (admin / privilege_escalation / risky / read_only).
     /// Same shape as PermissionSummary; aggregated across all groups for this identity.
     /// Absent when the underlying provider didn't classify (e.g., imported reports).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub permissions_by_severity: Option<PermissionSummary>,
     /// Discriminator context to tell duplicate-named identities apart in the UI.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub context: Option<AccessIdentityContext>,
     /// Fingerprints of the scan findings that share this credential.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub finding_fingerprints: Vec<String>,
+}
+
+impl AccessMapEntry {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("provider", &self.provider);
+        o.opt_str("account", self.account.as_deref());
+        o.vals("groups", self.groups.iter().map(AccessMapResourceGroup::to_json).collect());
+        o.nonempty_vals("roles", self.roles.iter().map(RoleBinding::to_json).collect());
+        o.opt_val_null(
+            "token_details",
+            self.token_details.as_ref().map(AccessTokenDetails::to_json),
+        );
+        o.opt_val_null(
+            "provider_metadata",
+            self.provider_metadata.as_ref().map(ProviderMetadata::to_json),
+        );
+        o.opt_str("fingerprint", self.fingerprint.as_deref());
+        o.opt_val(
+            "permissions_by_severity",
+            self.permissions_by_severity.as_ref().map(PermissionSummary::to_json),
+        );
+        o.opt_val("context", self.context.as_ref().map(AccessIdentityContext::to_json));
+        o.nonempty_strs("finding_fingerprints", &self.finding_fingerprints);
+        o.into_value()
+    }
+}
+
+impl Serialize for AccessMapEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
 }
 
 /// Convert a provider result into the access-map shape consumed by report viewers.
 pub fn access_map_entry_from_result(result: &crate::access_map::AccessMapResult) -> AccessMapEntry {
     let account = summarize_account(&result.identity);
-    let mut grouped: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+    let mut grouped: std::collections::HashMap<Vec<String>, Vec<String>> =
+        std::collections::HashMap::new();
 
     if result.resources.is_empty() {
         grouped.insert(Vec::new(), vec![result.identity.id.clone()]);
@@ -1532,7 +1614,7 @@ pub fn access_map_entry_from_result(result: &crate::access_map::AccessMapResult)
     let mut groups: Vec<AccessMapResourceGroup> = grouped
         .into_iter()
         .map(|(permissions, mut resources)| {
-            resources.sort();
+            kingfisher_core::sort_stable(&mut resources);
             AccessMapResourceGroup { resources, permissions }
         })
         .collect();
@@ -1555,30 +1637,59 @@ pub fn access_map_entry_from_result(result: &crate::access_map::AccessMapResult)
     }
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct AccessMapResourceGroup {
     pub resources: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Vec::is_empty"))]
     pub permissions: Vec<String>,
+}
+
+impl AccessMapResourceGroup {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.strs("resources", &self.resources);
+        o.nonempty_strs("permissions", &self.permissions);
+        o.into_value()
+    }
+}
+
+impl Serialize for AccessMapResourceGroup {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
 }
 
 /// Optional identity context (project, tenant, account, host) used by the
 /// viewer to disambiguate duplicate-named identities.
-#[derive(Serialize, JsonSchema, Clone, Debug, Default)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct AccessIdentityContext {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub project: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub tenant: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub account_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub identity_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub access_type: Option<String>,
 }
 
 impl AccessIdentityContext {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.opt_str("project", self.project.as_deref());
+        o.opt_str("tenant", self.tenant.as_deref());
+        o.opt_str("account_id", self.account_id.as_deref());
+        o.opt_str("identity_id", self.identity_id.as_deref());
+        o.opt_str("access_type", self.access_type.as_deref());
+        o.into_value()
+    }
+
     fn from_summary(identity: &AccessSummary) -> Option<Self> {
         let project = identity.project.clone().filter(|s| !s.trim().is_empty());
         let tenant = identity.tenant.clone().filter(|s| !s.trim().is_empty());
@@ -1604,33 +1715,87 @@ impl AccessIdentityContext {
     }
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+impl Serialize for AccessIdentityContext {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct ReportEnvelope {
     pub findings: Vec<FindingReporterRecord>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub access_map: Option<Vec<AccessMapEntry>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub audit: Option<crate::scan_audit::ScanAuditManifest>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub metadata: Option<ScanReportMetadata>,
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+impl ReportEnvelope {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.vals("findings", self.findings.iter().map(FindingReporterRecord::to_json).collect());
+        o.opt_val(
+            "access_map",
+            self.access_map
+                .as_ref()
+                .map(|entries| Value::Array(entries.iter().map(AccessMapEntry::to_json).collect())),
+        );
+        o.opt_val("audit", self.audit.as_ref().map(crate::scan_audit::ScanAuditManifest::to_json));
+        o.opt_val("metadata", self.metadata.as_ref().map(ScanReportMetadata::to_json));
+        o.into_value()
+    }
+}
+
+impl Serialize for ReportEnvelope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct ScanReportMetadata {
     pub generated_at: String,
     pub scan_timestamp: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub target: Option<String>,
     pub command_line_args: Vec<String>,
     pub kingfisher_version: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub latest_version_available: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub update_check_status: Option<String>,
     pub summary: ScanReportSummary,
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+impl ScanReportMetadata {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("generated_at", &self.generated_at);
+        o.str("scan_timestamp", &self.scan_timestamp);
+        o.opt_str("target", self.target.as_deref());
+        o.strs("command_line_args", &self.command_line_args);
+        o.str("kingfisher_version", &self.kingfisher_version);
+        o.opt_str("latest_version_available", self.latest_version_available.as_deref());
+        o.opt_str("update_check_status", self.update_check_status.as_deref());
+        o.val("summary", self.summary.to_json());
+        o.into_value()
+    }
+}
+
+impl Serialize for ScanReportMetadata {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct ScanReportSummary {
     pub findings: usize,
     pub active_findings: usize,
@@ -1639,25 +1804,56 @@ pub struct ScanReportSummary {
     pub invalid_material_findings: usize,
     pub unknown_validation_findings: usize,
     pub access_map_identities: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub rules_applied: Option<usize>,
     pub confidence_level: String,
     pub custom_rules_used: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub successful_validations: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub failed_validations: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub skipped_validations: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub blobs_scanned: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub bytes_scanned: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub scan_duration_seconds: Option<f64>,
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+impl ScanReportSummary {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.usize("findings", self.findings);
+        o.usize("active_findings", self.active_findings);
+        o.usize("inactive_findings", self.inactive_findings);
+        o.usize("locally_derived_findings", self.locally_derived_findings);
+        o.usize("invalid_material_findings", self.invalid_material_findings);
+        o.usize("unknown_validation_findings", self.unknown_validation_findings);
+        o.usize("access_map_identities", self.access_map_identities);
+        o.opt_usize("rules_applied", self.rules_applied);
+        o.str("confidence_level", &self.confidence_level);
+        o.bool("custom_rules_used", self.custom_rules_used);
+        o.opt_usize("successful_validations", self.successful_validations);
+        o.opt_usize("failed_validations", self.failed_validations);
+        o.opt_usize("skipped_validations", self.skipped_validations);
+        o.opt_u64("blobs_scanned", self.blobs_scanned);
+        o.opt_u64("bytes_scanned", self.bytes_scanned);
+        o.opt_f64("scan_duration_seconds", self.scan_duration_seconds);
+        o.into_value()
+    }
+}
+
+impl Serialize for ScanReportSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct RuleMetadata {
     /// The display title combining the short and fully qualified rule IDs.
     pub title: String,
@@ -1669,19 +1865,56 @@ pub struct RuleMetadata {
     pub description: String,
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+impl RuleMetadata {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("title", &self.title);
+        o.str("name", &self.name);
+        o.str("id", &self.id);
+        o.str("description", &self.description);
+        o.into_value()
+    }
+}
+
+impl Serialize for RuleMetadata {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct ValidationInfo {
     pub outcome: kingfisher_core::ValidationOutcome,
     pub status: String,
     pub response: String,
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+impl ValidationInfo {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("outcome", self.outcome.as_str());
+        o.str("status", &self.status);
+        o.str("response", &self.response);
+        o.into_value()
+    }
+}
+
+impl Serialize for ValidationInfo {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct FindingRecordData {
     /// Resolved validation context, omitted from redacted reports.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "BTreeMap::is_empty"))]
     pub dependent_captures: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "BTreeMap::is_empty"))]
     pub ambiguous_dependencies: BTreeMap<String, usize>,
     pub snippet: String,
     pub fingerprint: String,
@@ -1696,23 +1929,55 @@ pub struct FindingRecordData {
     /// For downloaded sources (Jira, Confluence): where the match sits inside the item, relative
     /// to the download folder; a file inside an archive is `<archive>!<member>`, nested archives
     /// repeat the `!`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub source_file: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub encoding: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub git_metadata: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub validate_command: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub revoke_command: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub blast_radius_command: Option<String>,
     /// Extra location details used only by the SARIF writer; never serialized, so the
     /// JSON/TOON/BSON wire formats are unchanged.
-    #[serde(skip)]
-    #[schemars(skip)]
+    #[cfg_attr(feature = "schemars", serde(skip))]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
     pub source_region: SourceRegionHint,
+}
+
+impl FindingRecordData {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.nonempty_str_map("dependent_captures", &self.dependent_captures);
+        o.nonempty_usize_map("ambiguous_dependencies", &self.ambiguous_dependencies);
+        o.str("snippet", &self.snippet);
+        o.str("fingerprint", &self.fingerprint);
+        o.str("confidence", &self.confidence);
+        o.str("entropy", &self.entropy);
+        o.val("validation", self.validation.to_json());
+        o.str("language", &self.language);
+        o.u64("line", u64::from(self.line));
+        o.u64("column_start", u64::from(self.column_start));
+        o.u64("column_end", u64::from(self.column_end));
+        o.str("path", &self.path);
+        o.opt_str("source_file", self.source_file.as_deref());
+        o.opt_str("encoding", self.encoding.as_deref());
+        o.opt_val("git_metadata", self.git_metadata.clone());
+        o.opt_str("validate_command", self.validate_command.as_deref());
+        o.opt_str("revoke_command", self.revoke_command.as_deref());
+        o.opt_str("blast_radius_command", self.blast_radius_command.as_deref());
+        o.into_value()
+    }
+}
+
+impl Serialize for FindingRecordData {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
 }
 
 /// Location details that SARIF needs but the 2.x wire formats do not carry.
@@ -1945,6 +2210,7 @@ mod tests {
                 max_file_size_mb: 256.0,
                 exclude: Vec::new(),
                 exclude_vendor: false,
+                exclude_tests: false,
                 no_extract_archives: false,
                 extraction_depth: 2,
                 modified_after: None,
@@ -1978,6 +2244,7 @@ mod tests {
             no_inline_ignore: false,
             no_ignore_if_contains: false,
             no_safe_list: false,
+            ignore_expired_certs: false,
             view_report_port: 7890,
             view_report_address: "127.0.0.1".to_string(),
             validation_timeout: 10,
@@ -2213,6 +2480,61 @@ mod tests {
         assert_eq!(record.rule.name, "private.legacy-rule.1234");
         assert_eq!(record.rule.id, "private.legacy-rule.1234");
         assert_eq!(record.rule.description, "Legacy Custom YAML Rule Name");
+    }
+
+    #[test]
+    fn mongodb_report_omits_unrelated_validation_endpoints_but_preserves_captures() {
+        use crate::provider_endpoints::ProviderEndpointOverrides;
+        use kingfisher_rules::liquid::{Object, ValueView};
+
+        let temp = tempdir().unwrap();
+        let reporter = DetailsReporter {
+            datastore: Arc::new(Mutex::new(findings_store::FindingsStore::new(
+                temp.path().to_path_buf(),
+            ))),
+            styles: Styles::new(false),
+            validation_filter: cli::commands::scan::ValidationFilter::All,
+            audit_context: None,
+        };
+        let (mut report_match, _) = sample_report_match("", StatusCode::OK.as_u16(), true);
+        let mut rules = crate::defaults::get_builtin_rules(Some(Confidence::Low)).unwrap();
+        let syntax = rules.rules.remove("betterleaks.mongodb-connection-string").unwrap();
+        report_match.m.rule = Arc::new(Rule::new(syntax));
+        let mut globals = Object::new();
+        ProviderEndpointOverrides::default().apply_scan_overrides(&mut globals);
+        for (name, value) in &globals {
+            report_match.m.dependent_captures.insert(name.to_string(), value.to_kstr().to_string());
+        }
+        assert_eq!(report_match.m.dependent_captures.len(), 6);
+        // An explicit operator override is also irrelevant to this rule.
+        report_match
+            .m
+            .dependent_captures
+            .insert("JIRA_BASE_URL".into(), "https://jira.invalid".into());
+        let mut args = sample_scan_args();
+        args.rules.load_builtins = true;
+        let record = reporter.build_finding_record(&report_match, &args);
+        let json = serde_json::to_value(record).unwrap();
+        assert!(json["finding"].get("dependent_captures").is_none());
+        assert!(json["finding"]["validate_command"].is_string());
+
+        report_match.m.groups.captures.push(SerializableCapture {
+            name: Some("CONFLUENCE_BASE_URL"),
+            match_number: 1,
+            start: 0,
+            end: 7,
+            value: "fixture".into(),
+        });
+        report_match.m.dependent_captures.insert("CONFLUENCE_BASE_URL".into(), "fixture".into());
+        report_match.m.dependent_captures.insert("SERVICE_BASE_URL".into(), "fixture".into());
+        let record = reporter.build_finding_record(&report_match, &args);
+        assert_eq!(
+            record.finding.dependent_captures,
+            BTreeMap::from([
+                ("CONFLUENCE_BASE_URL".into(), "fixture".into()),
+                ("SERVICE_BASE_URL".into(), "fixture".into()),
+            ])
+        );
     }
 
     fn sample_aws_report_match() -> ReportMatch {
@@ -2705,7 +3027,7 @@ mod tests {
                     "incorrect file URL for {path:?}"
                 );
 
-                let parsed = url::Url::parse(&file_url).unwrap();
+                let parsed = kingfisher_core::url::Url::parse(&file_url).unwrap();
                 assert_eq!(parsed.query(), None);
                 assert_eq!(parsed.fragment(), Some("L7"));
             }
@@ -2754,7 +3076,7 @@ mod tests {
                     "incorrect Azure file URL for {path:?} on {repo}"
                 );
 
-                let parsed = url::Url::parse(&file_url).unwrap();
+                let parsed = kingfisher_core::url::Url::parse(&file_url).unwrap();
                 let params: Vec<(String, String)> =
                     parsed.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
                 assert_eq!(

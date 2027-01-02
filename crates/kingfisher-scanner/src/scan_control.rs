@@ -36,7 +36,7 @@ pub enum ScanAborted {
 
 /// Optional limits for one scan. Existing scan methods use unlimited controls.
 ///
-/// Checks run between matching/filtering operations and in Vectorscan callbacks.
+/// Checks run between matching/filtering operations and during gate/candidate sweeps.
 /// Individual native operations, file reads and decoding cannot be preempted, so
 /// a deadline is cooperative rather than a hard wall-clock execution limit.
 #[derive(Clone, Debug, Default)]

@@ -1,23 +1,18 @@
 //! Shared literal path selection for objects, files and repository contents.
 use anyhow::{Result, ensure};
-use clap::Args;
 
-#[derive(Args, Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PathSelection {
     /// Scan paths starting with this literal prefix (repeatable; end directory prefixes with '/')
-    #[arg(global = true, long = "path-prefix", value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub include_prefixes: Vec<String>,
 
     /// Skip paths starting with this literal prefix (repeatable; overrides selection)
-    #[arg(global = true, long = "skip-path-prefix", value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub exclude_prefixes: Vec<String>,
 
     /// Scan this filename extension, with or without a leading dot (repeatable)
-    #[arg(global = true, long = "file-extension", value_name = "EXT")]
     pub include_extensions: Vec<String>,
 
     /// Skip this filename extension (repeatable; overrides selection)
-    #[arg(global = true, long = "skip-file-extension", value_name = "EXT")]
     pub exclude_extensions: Vec<String>,
 }
 
@@ -46,7 +41,7 @@ impl PathSelection {
                 })
                 .collect()
         };
-        prefixes.sort();
+        kingfisher_core::sort_stable(&mut prefixes);
         let mut scopes: Vec<String> = Vec::new();
         for prefix in prefixes {
             if !scopes.last().is_some_and(|parent| prefix.starts_with(parent))
@@ -117,16 +112,12 @@ mod tests {
 
     #[test]
     fn empty_prefixes_are_rejected_by_clap_and_programmatic_validation() {
-        use clap::Parser;
-
-        #[derive(Parser)]
-        struct Cli {
-            #[command(flatten)]
-            selection: PathSelection,
-        }
+        use crate::cli::global::CommandLineArgs;
 
         for option in ["--path-prefix", "--skip-path-prefix"] {
-            assert!(Cli::try_parse_from(["test", option, ""]).is_err());
+            assert!(
+                CommandLineArgs::try_parse_from(["kingfisher", "scan", option, "", "."]).is_err()
+            );
         }
         for selection in [
             PathSelection { include_prefixes: vec![String::new()], ..Default::default() },

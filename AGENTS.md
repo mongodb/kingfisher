@@ -9,8 +9,9 @@ Guidance for coding agents working in this repository.
 
 ## Project
 
-Kingfisher scans for exposed secrets, validates credentials, maps access and supports
-explicit revocation. CLI scans validate by default. SDK detection runs offline.
+Kingfisher scans for exposed secrets, validates credentials, maps access, redacts text and
+log streams offline, and supports explicit revocation. CLI scans validate by default. SDK
+detection runs offline.
 
 **Adding a rule?** Start with the [agent prompt and examples](docs/RULES.md#ask-an-agent-to-add-a-rule)
 and the [rule authoring checklist](#rule-authoring) before choosing where to edit.
@@ -20,14 +21,14 @@ and the [rule authoring checklist](#rule-authoring) before choosing where to edi
 - `src/`: main CLI binary and application code.
 - `src/cli/commands/`: CLI arguments. `src/app/` dispatches commands, including rule inspection.
 - `src/rule_loader.rs`: CLI rule selectors, exclusions, confidence and dependency resolution.
-- `src/scanner/`: scan orchestration, input enumeration, repository/artifact fetching, validation phase.
+- `src/scanner/`: scan orchestration, input enumeration, pure-Rust Git pack scanning, repository/artifact fetching, validation phase.
 - `src/matcher/`: pattern matching, captures, filtering, deduplication.
 - `src/reporter/`: TOON, JSON, JSONL, SARIF, BSON, HTML, and pretty output.
-- `src/access_map/`: blast-radius and permission mapping.
-- `crates/kingfisher-core/`: shared core types.
-- `crates/kingfisher-rules/`: rule schema, rule loading, and bundled rule data.
+- `src/access_map/`: native blast-radius and permission mapping handlers.
+- `crates/kingfisher-core/`: shared core types and pure-Rust SIMD prefilter `Gate`.
+- `crates/kingfisher-rules/`: rule schema, HIR gate planner, rule loading, and bundled rule data.
 - `crates/kingfisher-rules/build_support/`: Betterleaks TOML import and expression parsing.
-- `crates/kingfisher-scanner/`: embeddable scanning API and shared validators.
+- `crates/kingfisher-scanner/`: embeddable scanning API, offline `Redactor`, and shared validators.
 - `tools/rule-bundle/`: maintainer tool that generates the embedded catalog and rule listing.
 - `crates/kingfisher-python/` and `python/`: PyO3 bridge, Python SDK, tests and examples.
 - `crates/kingfisher-node/`: native Node-API bridge to the shared core, rules, and scanner crates.
@@ -35,11 +36,10 @@ and the [rule authoring checklist](#rule-authoring) before choosing where to edi
 - `tests/` and `testdata/`: integration tests and fixtures.
 - `docs/` and `docs/viewer/`: source guides and report viewer. `docs-site/` includes both
   generated copies and hand-authored MkDocs pages. See [docs guidance](docs/AGENTS.md).
-- `third-party/kingfisher-vectorscan/`: Vectorscan attribution and license files.
 
 ## Toolchain
 
-- Workspace minimum Rust version is `1.99` in `Cargo.toml`; `make check-rust` enforces `>= 1.99.0` for build targets.
+- Workspace minimum Rust version is `1.101` in `Cargo.toml`; `make check-rust` enforces `>= 1.101.0` for build targets.
 - Rust formatting is defined by `rustfmt.toml` (`max_width = 100`, 4 spaces, Unix newlines, reordered imports).
 - Build scripts assume `bash` with `set -eu -o pipefail`.
 - Windows Makefile targets expect MSYS2 with `pacman`.
@@ -105,43 +105,105 @@ and the [rule authoring checklist](#rule-authoring) before choosing where to edi
   downloading rules. Keep one catalog and loader. See [bundle updates](#updating-the-bundled-catalog).
 - The CLI `--rules-path` option loads additional YAML and Betterleaks TOML rules through
   the shared rules crate. It accepts files, directories, and repeated paths.
-- Allocator feature flags live in root `Cargo.toml`: `use-mimalloc` default, `use-jemalloc`, and `system-alloc`.
+- Detection uses a pure-Rust SIMD engine (`Gate` + lazy `regex-automata` `MetaMatcher`).
+  Vectorscan and Nosey Parker code are retired; compile the gate in memory in milliseconds
+  without writing or reading `.vscdb` disk caches (keep legacy cache flags/commands and
+  `rules prune-cache` accepted for backward compatibility).
+- The CLI and `kingfisher-scanner` use a synchronous pure-Rust runtime (`std::thread`
+  pools, `crossbeam-channel`, and `ureq` + `rustls` with `aws-lc-rs`). Do not introduce an
+  async runtime into normal production dependencies.
+- Local Git history scanning uses pure-Rust pack-ordered `gix` streaming
+  (`src/scanner/git_packed.rs`, `src/scanner/git_history.rs`) with direct `.idx`/`.pack`
+  `mmap`, `.idx` OID reuse (`Blob::from_borrowed_with_id`), and bounded two-tier delta-base caches.
+- Offline redaction (`kingfisher redact` and `kingfisher_scanner::redact::Redactor`) must
+  never perform network requests. Both stdin and files default to line-by-line `--stream`
+  mode with multiline PEM tracking (`--whole` opts into full-record multiline detection up
+  to 32 MiB) and bounded parallel workers (`-j`/`--jobs`, `redact.jobs`, `StreamOptions::jobs`)
+  that preserve exact input order, `{n}` numbering, and live-pipe flushing.
+- Allocator feature flags live in root `Cargo.toml`: `use-mimalloc` default (keep C `override`
+  disabled so native libraries retain their allocator and glibc preinit stays safe, `#549`),
+  `use-jemalloc`, and `system-alloc` (Darwin-only).
 - `crates/kingfisher-scanner/Cargo.toml` gates validators and revokers behind `validation`.
   Legacy provider feature names enable the full feature.
 - Validation modules live primarily in `crates/kingfisher-scanner/src/validation/` and `src/validation.rs`.
+- Full Betterleaks v2 Expr support (`filter`, `analyze`, `validate`, `revoke`) is built in;
+  prefer upstream Betterleaks `analyze` and `validate` expressions over redundant custom Rust
+  `src/access_map/` handlers or validators whenever upstream covers the provider.
 
 ## Binary Size, Performance, And Memory
 
-Keep release binaries small across all six targets (`linux-x64`, `linux-arm64`, `darwin-x64`,
-`darwin-arm64`, `windows-x64`, `windows-arm64`) without removing features, meaningfully regressing
-scan throughput, or meaningfully expanding peak memory usage.
+Keep stripped release binaries **under 11 MB** across all six targets (`linux-x64`,
+`linux-arm64`, `darwin-x64`, `darwin-arm64`, `windows-x64`, `windows-arm64`) without removing features,
+regressing scan throughput, or meaningfully expanding peak memory usage. See
+[architecture and throughput](docs/PERFORMANCE.md) and [measured binary sizes](docs/COMPARISON.md#binary-size-comparison).
 
-- **Stable Rust only:** Release builds must use the workspace stable Rust toolchain (`rust-version`
-  in `Cargo.toml`). Do not require nightly `-Z build-std` or binary packers such as UPX.
-- **Release profile split (`Cargo.toml`):** Keep `[profile.release]` at `opt-level = "z"`,
-  `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, and `strip = "symbols"`. Pin
-  `[profile.release.package.*]` `opt-level = 3` only for proven hot scan-loop crates
-  (`aho-corasick`, `blake3`, `flate2`, `memchr`, `regex-automata`, `zstd`, `bzip2`, and similar
-  inner loops); keep cold rule loaders, validators, revokers, and `access_map` code at `"z"`.
-- **Dependency hygiene:** Prefer minimal feature sets (`default-features = false`) and avoid
-  pulling duplicate or heavyweight stacks when existing crates or compact pure-Rust implementations
-  suffice. Do not reintroduce AWS SDK/Smithy (`aws-config`, `aws-sdk-*`), full database or directory
-  client stacks (`mongodb`, `hickory-*`, `mysql_async`, `tokio-postgres`, `ldap3`, `gcloud-auth`),
-  `libsqlite3`/`rusqlite`, `lopdf`, `tree_magic_mini`/`petgraph`/`nom`, duplicate datetime crates
-  (`chrono`/`time` alongside `jiff`), or duplicate TLS/ASN.1/crypto stacks. Audit dependency and
-  size impact (`cargo tree`, `cargo bloat --release --crates`) before adding crates.
-- **Codegen and async footprint:** Avoid oversized `async fn` state machines and redundant generic
-  serde monomorphization on cold paths—share non-generic HTTP/JSON/error helpers, box large cold
-  futures, keep `schemars` derives opt-in, and transcode cold YAML through `yaml_serde::Value` to
-  `serde_json` instead of monomorphizing `yaml_serde` across large schemas.
-- **Embedded assets and ABI-safe linker flags:** Store embedded catalogs, wordlists, and static
-  assets compressed and deduplicated (such as hoisted rule filters). Keep release builds on
-  `lld --icf=safe` (`safe_thunks` on macOS arm64) and pass `--remap-path-prefix` via
-  `CARGO_ENCODED_RUSTFLAGS`. Strip Rust and C unwind tables on Linux/macOS while preserving
-  Vectorscan C++ exceptions (`CXXFLAGS`), and always preserve Windows SEH unwind tables in both
-  Rust and C objects on Windows x64/arm64.
-- **Measure before finishing:** For changes that affect dependencies, build flags, allocators, or
-  hot scan paths, verify stripped release binary size alongside scan throughput and memory usage.
+- **Stable and pure Rust:** Release builds must use the workspace stable Rust toolchain
+  (`rust-version` in `Cargo.toml`). Do not require nightly `-Z build-std` or binary packers
+  such as UPX. Keep Kingfisher as pure Rust as possible—do not reintroduce Vectorscan/Hyperscan,
+  Nosey Parker code, or unnecessary C/C++ dependencies beyond minimal proven native primitives
+  (`aws-lc-rs`, `mimalloc`).
+- **Release profile split (`Cargo.toml`):** Keep `[profile.release]` and
+  `[profile.release.package."*"]` at `opt-level = "z"`, with `lto = true` (fat LTO),
+  `codegen-units = 1`, `panic = "abort"`, and `strip = true`. Pin higher optimization only
+  for measured hot inner-loop crates:
+  - `opt-level = 2`: `kingfisher-core`, `aho-corasick`
+  - `opt-level = 3`: `regex-automata`, `memchr`, `wide`, `xxhash-rust`, `crc32fast`,
+    `zlib-rs`, `sirocco`, `mimalloc`, `libmimalloc-sys`
+  Keep `aws-lc-sys` on the default `"z"` (enables `OPENSSL_SMALL=1` and drops AVX-512 codegen
+  for TLS), and keep cold rule loaders, validators, revokers, CLI subcommands, and `access_map`
+  code at `"z"`.
+- **Dependency budget and hygiene:** Keep the CLI normal dependency graph minimal (baseline:
+  **149 normal crates** via `cargo tree -p kingfisher-bin -e normal --prefix none | awk '{print $1}' | sort -u | wc -l`).
+  Prefer minimal feature sets (`default-features = false`) and compact pure-Rust modules over
+  pulling duplicate or heavyweight stacks. Do not add async runtimes or heavyweight stacks to
+  normal production dependencies: no `tokio`, `reqwest`, `hyper`, `clap`, `liquid`, `url`,
+  `hex`, `quick-xml`, `toml`, `tracing`, `console`, `indicatif`, `dashmap`, `rayon`, `tl`,
+  `cfb`, AWS SDK/Smithy (`aws-config`, `aws-sdk-*`, `aws-smithy-*`), full database or directory
+  client stacks (`mongodb`, `hickory-*`, `mysql_async`, `tokio-postgres`, `ldap3`,
+  `gcloud-auth`), `libsqlite3`/`rusqlite`, `lopdf`, `tree_magic_mini`/`petgraph`/`nom`,
+  duplicate datetime crates (`chrono`/`time` alongside `jiff`), or duplicate TLS/ASN.1/crypto
+  stacks. Audit dependency count and size impact (`cargo tree`, `cargo bloat --release --crates`)
+  before adding crates or enabling features.
+- **Scan throughput and hot-path invariants:** Preserve multi-gigabyte-per-second scanning
+  ([Apple Silicon baselines](docs/PERFORMANCE.md#git-history-throughput))
+  and millisecond in-memory cold startup:
+  - Preserve the multi-stage pure-Rust pipeline: HIR literal/prefix/run extraction
+    (`crates/kingfisher-rules/src/gate.rs`), 6-lane interleaved dense Aho-Corasick DFA
+    (`crates/kingfisher-core/src/gate.rs`), 32-byte `wide::u8x32` byte-class/Base64 run
+    summaries (`crates/kingfisher-core/src/gate/runs.rs`), lazy `OnceLock` per-rule
+    `regex-automata` `MetaMatcher` compilation, cheap-first Betterleaks v2 `filter` execution
+    (`SecretPrefixPlan`, `LazyCaptures`), deferred hidden-helper confirmation, and SIMD
+    prefilters on safe-list (`src/safe_list.rs`) and inline-ignore checks.
+  - Keep hot loops allocation-free or strictly bounded: decode Git packfiles in ascending
+    pack-offset order, pass borrowed blobs with pre-verified `.idx` OIDs without cloning or
+    re-hashing, clear only touched rule indices in thread-local gate `Scratch` (`O(hits)`
+    instead of `O(rules)`), prefilter dense redaction chunks once with `Gate::scan_regions_into`
+    plus worker-local `RuleScratch` caches while confirming per line, and avoid per-candidate
+    heap allocations in filters and matchers.
+  - Always run `kingfisher scan --rule-stats` on a release build when changing rules,
+    catalogs, filters, or SIMD gating to catch per-rule confirmation/filter regressions.
+- **Memory usage and bounds:** Keep peak RSS bounded on multi-million-blob Git histories
+  ([peak RSS measurements](docs/PERFORMANCE.md#git-history-throughput)). Preserve `mimalloc` as the
+  default global allocator, keep lazy per-rule regex compilation so untriggered rules allocate
+  no DFA memory, keep fixed byte caps on Git pack delta caches (9 MiB per-thread LRU + 8-shard
+  × 6 MiB shared cache), keep parallel redaction bounded (`(workers * 2).max(4)` × 256 KiB
+  chunks and capped per-worker regex caches of 32 rules / 4 MiB), shrink/drop oversized
+  thread-local gate `Scratch` buffers, and enforce bounded parsing/output budgets in archive,
+  PDF, SQLite, bytecode, and `.hprof` extractors.
+- **Codegen, embedded assets, and ABI-safe linker flags:** Avoid redundant generic
+  `serde`/`yaml_serde` monomorphization on cold paths—share non-generic HTTP/JSON/error
+  helpers, keep `schemars` derives opt-in (`default-features = false` in CLI), and transcode
+  cold YAML through `yaml_serde::Value` to `serde_json` instead of monomorphizing `yaml_serde`
+  across large schemas. Store embedded catalogs, viewer assets (`viewer-assets.gz`), wordlists,
+  and static assets compressed and deduplicated (such as hoisted rule filters). Keep release
+  builds on `lld --icf=safe` (`safe_thunks` on macOS arm64), `RELEASE_LLVM_SIZE_FLAGS`
+  (machine outliner, merge-functions, global-merge, low inline thresholds), and
+  `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS`. Strip Rust and C unwind tables on
+  Linux/macOS (including `--emit-dwarf-unwind=no-compact-unwind` on macOS x86_64), and always
+  preserve Windows SEH unwind tables in both Rust and C objects on Windows x64/arm64.
+- **Measure before finishing:** For changes that affect dependencies, build flags, allocators,
+  rules/gating, or hot scan paths, verify stripped release binary size (`< 10 MB`), normal CLI
+  crate count, warm scan throughput with `--rule-stats`, and peak RSS before finishing.
 
 ## Validation And Revocation Policy
 
@@ -171,7 +233,7 @@ for custom rules, built-in detectors and schema changes. Check coverage with
    Record sources and distinguish heuristics from provider guarantees. Never commit live keys.
 2. Use Kingfisher YAML (`.yml`/`.yaml`) or Betterleaks TOML (`.toml`) for shared or private rules.
    Use organization-specific IDs. YAML IDs are literal, TOML IDs gain `custom.` automatically.
-3. Match bounded context in both Vectorscan and Rust regex. Avoid lookaround and backreferences.
+3. Match bounded context in Rust regex with strong literal anchors for the SIMD gate. Avoid lookaround and backreferences.
    Put the secret in one unnamed capture for `{{ TOKEN }}` and use `(?:...)` for structure.
    Use entropy, character requirements or checksums where justified.
 4. Use hidden helpers and bounded `depends_on_rule` or `components` for multi-part credentials.
@@ -268,12 +330,11 @@ for focused checks and `cargo test --workspace --all-targets` when practical.
 5. Review added/removed rule IDs, source and license changes, capability changes, and the
    generated rule listing. Update documented rule counts and release-dependent assertions
    when the catalog changes. Do not hide stale IDs or failed tests by deleting checks.
-   Verify Vectorscan compilation health (`cargo test -p kingfisher-rules proactive_gates`) and
-   compare release cold rule-cache compilation time, `.vscdb` size (default and
-   `--confidence low` with a fresh `KF_RULE_CACHE_DIR`), and warm scan throughput so new upstream
-   regex templates do not regress compile time or scan speed or introduce `ApproximateGate`
-   retries or default-confidence `ReplayGate` fallbacks; see
-   [Vectorscan compilation guidance](crates/kingfisher-rules/AGENTS.md#vectorscan-compilation-budget-and-proactive-gating).
+   Verify SIMD gate selectivity and confirmation performance (`cargo test -p kingfisher-rules`
+   and `kingfisher scan --rule-stats` on a release build) and compare cold startup time, peak RSS,
+   and warm scan throughput so new upstream regex templates do not regress scan speed or add
+   noisy gates; see
+   [SIMD gate guidance](crates/kingfisher-rules/AGENTS.md#simd-gate-budget-and-confirmation-performance).
 6. Commit inputs, `crates/kingfisher-rules/generated/`, generated crate licenses, and
    `docs-site/docs/rules/builtin-rules.md` together. Never hand-edit the bundle or its hashes.
    Run `python3 scripts/update-rule-bundle.py --check` after the final edits.
@@ -296,10 +357,10 @@ does not regenerate the catalog. See [publishing guidance](docs/PUBLISHING.md) f
 
 - Usage: `docs/USAGE.md`, `docs/ADVANCED.md`, `docs/INTEGRATIONS.md`
 - Rules: `docs/RULES.md`
-- Architecture: `docs/ARCHITECTURE.md`, `docs/BLAST_RADIUS.md`
+- Architecture & performance: `docs/ARCHITECTURE.md`, `docs/PERFORMANCE.md`, `docs/BLAST_RADIUS.md`
 - Deployment/install: `docs/INSTALLATION.md`, `docs/DEPLOYMENT.md`, `docs/PYPI.md`, [Node SDK guide](docs/JAVASCRIPT.md)
 - Rust embedding: [library guide](docs/LIBRARY.md), [runnable examples](crates/kingfisher-scanner/examples) (`kingfisher-scanner`; validation and revocation via `validation`)
 - Python embedding: [SDK guide](docs/PYPI.md), [runnable examples](python/examples) (install `kingfisher-secret-scanner`, import `kingfisher_sdk`)
-- JavaScript/TypeScript embedding: [Node SDK guide](docs/JAVASCRIPT.md), [runnable examples](javascript/examples) (`kingfisher-secret-scanner` on npm, with the independent stable **1.1.5** release prepared in this checkout)
+- JavaScript/TypeScript embedding: [Node SDK guide](docs/JAVASCRIPT.md), [runnable examples](javascript/examples) (`kingfisher-secret-scanner` on npm, with the independent stable **1.1.6** release prepared in this checkout)
 - Python SDK development: read [SDK contributor guidance](python/AGENTS.md) when changing Python-facing behavior, including changes implemented in shared Rust crates; [native binding guidance](crates/kingfisher-python/AGENTS.md) applies to the PyO3 bridge.
 - Node SDK development: read [SDK contributor guidance](javascript/AGENTS.md) when changing Node-facing behavior, including changes implemented in shared Rust crates or the [Node-API bridge](crates/kingfisher-node).

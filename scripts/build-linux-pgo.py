@@ -17,12 +17,26 @@ TARGETS = {
     "aarch64-unknown-linux-musl": ("aarch64", "AArch64"),
     "x86_64-unknown-linux-musl": ("x86_64", "Advanced Micro Devices X86-64"),
 }
+PREINLINE_FLAGS = (
+    "-Cllvm-args=--disable-preinline",
+)
 COLD_FLAGS = (
+    *PREINLINE_FLAGS,
     "-Cllvm-args=-pgso",
-    "-Cllvm-args=-pgso-cold-code-only",
+    "-Cllvm-args=-pgso-cold-code-only=false",
+    "-Cllvm-args=-pgso-cold-code-only-for-instr-pgo=false",
+    "-Cllvm-args=-pgso-lwss-only=false",
+    "-Cllvm-args=-pgso-cutoff-instr-prof=500000",
+    "-Cllvm-args=-profile-summary-cutoff-hot=500000",
+    "-Cllvm-args=-profile-summary-cutoff-cold=650000",
+    "-Cllvm-args=-icp-allow-hot-only",
     "-Cllvm-args=-enable-merge-functions",
+    "-Cllvm-args=-mergefunc-use-aliases",
     "-Cllvm-args=-hot-cold-split",
     "-Cllvm-args=-inline-cold-callsite-threshold=0",
+    "-Cllvm-args=--inlinehint-threshold=5",
+    "-Cllvm-args=--locally-hot-callsite-threshold=5",
+    "-Cllvm-args=--hot-callsite-threshold=15",
 )
 PROFILE_ERROR = re.compile(
     r"hash mismatch|control flow change detected|profile data (?:may be out of date|is inconsistent)|"
@@ -84,17 +98,17 @@ def build(args, work):
              "--target", args.target, "--jobs", str(args.jobs), "-p", "kingfisher-bin", "--bin", "kingfisher"]
     if args.offline:
         cargo.append("--offline")
-        common["VECTORSCAN_OFFLINE"] = "1"
     (args.output_dir / "rustc.txt").write_text(version, encoding="utf-8")
 
-    def compile_phase(name, profile_flag):
+    def compile_phase(name, extra_flags):
         print(f"Building {name} {args.target} CLI with {lto} LTO (codegen units {codegen_units}).", flush=True)
-        env = {**common, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join((*flags, profile_flag))}
+        env = {**common, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join((*flags, *extra_flags))}
         log = args.output_dir / f"{name}.log"
         run_build(cargo, env, log, args.output_dir / f"{name}-memory.txt")
         return log
 
-    compile_phase("instrumented", f"-Cprofile-generate={raw}")
+    inst_flags = (f"-Cprofile-generate={raw}", *PREINLINE_FLAGS) if args.cold_code else (f"-Cprofile-generate={raw}",)
+    compile_phase("instrumented", inst_flags)
     corpus = work / "corpus"
     corpus.mkdir()
     train(release, corpus, {**common, "LLVM_PROFILE_FILE": str(raw / "%m-%p.profraw"),
@@ -108,7 +122,7 @@ def build(args, work):
     shutil.rmtree(raw)
     shutil.rmtree(target_dir)
 
-    log = compile_phase("optimized", f"-Cprofile-use={profile}")
+    log = compile_phase("optimized", (f"-Cprofile-use={profile}",))
     if PROFILE_ERROR.search(log.read_text(encoding="utf-8", errors="replace")):
         raise SystemExit(f"LLVM reported an incompatible profile. See {log}.")
     verify_elf(release, args.target, common)

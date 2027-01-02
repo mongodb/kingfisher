@@ -7,69 +7,45 @@
 //! with a `textParagraph` widget. Text is HTML-escaped before inserting the
 //! supported `<b>`, `<code>`, and `<br>` formatting tags.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::alerts::{AlertDetail, AlertSummary};
+use crate::alerts::{
+    AlertDetail, AlertSummary, format_header, format_summary_suppressed, format_version_label,
+    json_obj, truncate_chars,
+};
 use crate::reporter::FindingReporterRecord;
 
 const PER_FINDING_LIMIT: usize = 10;
 
+#[inline(never)]
 pub fn build_payload(
     summary: &AlertSummary,
     findings: &[&FindingReporterRecord],
     include_secret: bool,
 ) -> Value {
-    let title = if summary.total == 0 {
-        if summary.unfiltered_total > 0 {
-            format!(
-                "Kingfisher: scan complete — 0 of {} finding{} matched this alert's filters",
-                summary.unfiltered_total,
-                plural(summary.unfiltered_total)
-            )
-        } else {
-            "Kingfisher: scan complete — no findings".to_string()
-        }
-    } else {
-        let prefix = if summary.active > 0 { "🚨 " } else { "" };
-        if summary.impacted_resources > 0 {
-            format!(
-                "{}Kingfisher: {} finding{} ({} active, {} inactive, {} unknown, {} impacted resource{})",
-                prefix,
-                summary.total,
-                plural(summary.total),
-                summary.active,
-                summary.inactive,
-                summary.unknown,
-                summary.impacted_resources,
-                plural(summary.impacted_resources)
-            )
-        } else {
-            format!(
-                "{}Kingfisher: {} finding{} ({} active, {} inactive, {} unknown)",
-                prefix,
-                summary.total,
-                plural(summary.total),
-                summary.active,
-                summary.inactive,
-                summary.unknown
-            )
-        }
+    let title = format_header(summary, true, true);
+
+    let decorated = |label: &str, text: String| -> Value {
+        json_obj(&mut [(
+            "decoratedText",
+            json_obj(&mut [("topLabel", Value::from(label)), ("text", Value::from(text))]),
+        )])
+    };
+    let paragraph = |text: String| -> Value {
+        json_obj(&mut [("textParagraph", json_obj(&mut [("text", Value::from(text))]))])
     };
 
     let mut summary_widgets: Vec<Value> = vec![
-        json!({ "decoratedText": { "topLabel": "Active",   "text": summary.active.to_string() } }),
-        json!({ "decoratedText": { "topLabel": "Inactive", "text": summary.inactive.to_string() } }),
-        json!({ "decoratedText": { "topLabel": "Unknown",  "text": summary.unknown.to_string() } }),
+        decorated("Active", summary.active.to_string()),
+        decorated("Inactive", summary.inactive.to_string()),
+        decorated("Unknown", summary.unknown.to_string()),
     ];
     if summary.impacted_resources > 0 {
-        summary_widgets.push(json!({
-            "decoratedText": { "topLabel": "Impacted resources", "text": summary.impacted_resources.to_string() }
-        }));
+        summary_widgets
+            .push(decorated("Impacted resources", summary.impacted_resources.to_string()));
     }
     if let Some(t) = &summary.target {
-        summary_widgets.push(json!({
-            "decoratedText": { "topLabel": "Target", "text": escape_html(t) }
-        }));
+        summary_widgets.push(decorated("Target", escape_html(t)));
     }
     if !summary.by_rule.is_empty() {
         let lines: Vec<String> = summary
@@ -77,22 +53,20 @@ pub fn build_payload(
             .iter()
             .map(|(rule, count)| format!("• <code>{}</code> — {count}", escape_html(rule)))
             .collect();
-        summary_widgets.push(json!({
-            "textParagraph": { "text": format!("<b>Top rules</b><br>{}", lines.join("<br>")) }
-        }));
+        summary_widgets.push(paragraph(format!("<b>Top rules</b><br>{}", lines.join("<br>"))));
     }
 
-    let mut sections: Vec<Value> = vec![json!({
-        "header": "Summary",
-        "widgets": summary_widgets,
-    })];
+    let mut sections: Vec<Value> = vec![json_obj(&mut [
+        ("header", Value::from("Summary")),
+        ("widgets", Value::Array(summary_widgets)),
+    ])];
 
     if !findings.is_empty() && summary.detail == AlertDetail::Detail {
         let take = findings.len().min(PER_FINDING_LIMIT);
         let mut detail = String::new();
         for f in findings.iter().take(take) {
             let snippet = if include_secret {
-                escape_html(&truncate(&f.finding.snippet, 32))
+                escape_html(&truncate_chars(&f.finding.snippet, 32))
             } else {
                 "redacted".to_string()
             };
@@ -109,59 +83,70 @@ pub fn build_payload(
         if findings.len() > take {
             detail.push_str(&format!("<i>…{} more findings omitted</i>", findings.len() - take));
         }
-        sections.push(json!({
-            "header": "Findings",
-            "widgets": [{ "textParagraph": { "text": detail } }],
-        }));
+        sections.push(json_obj(&mut [
+            ("header", Value::from("Findings")),
+            ("widgets", Value::Array(vec![paragraph(detail)])),
+        ]));
     } else if summary.detail == AlertDetail::Summary && summary.total > 0 {
-        sections.push(json!({
-            "header": "Findings",
-            "widgets": [{ "textParagraph": { "text": format!(
-                "<i>{} findings — per-finding detail suppressed (summary mode). See full report for specifics.</i>",
-                summary.total
-            ) }}],
-        }));
+        sections.push(json_obj(&mut [
+            ("header", Value::from("Findings")),
+            (
+                "widgets",
+                Value::Array(vec![paragraph(format_summary_suppressed(
+                    summary.total,
+                    "<i>",
+                    "</i>",
+                ))]),
+            ),
+        ]));
     }
 
     if let Some(url) = &summary.report_url {
         // `buttonList` widget gives a tappable "Full report" button below the
         // card body — Google Chat's idiomatic way to render a pivot link.
-        sections.push(json!({
-            "widgets": [{
-                "buttonList": {
-                    "buttons": [{
-                        "text": "Full report",
-                        "onClick": { "openLink": { "url": url } }
-                    }]
-                }
-            }]
-        }));
+        sections.push(json_obj(&mut [(
+            "widgets",
+            Value::Array(vec![json_obj(&mut [(
+                "buttonList",
+                json_obj(&mut [(
+                    "buttons",
+                    Value::Array(vec![json_obj(&mut [
+                        ("text", Value::from("Full report")),
+                        (
+                            "onClick",
+                            json_obj(&mut [(
+                                "openLink",
+                                json_obj(&mut [("url", Value::from(url.as_str()))]),
+                            )]),
+                        ),
+                    ])]),
+                )]),
+            )])]),
+        )]));
     }
 
-    json!({
-        "cardsV2": [{
-            "cardId": "kingfisher-alert",
-            "card": {
-                "header": {
-                    "title": title,
-                    "subtitle": format!("kingfisher v{}", summary.kingfisher_version),
-                },
-                "sections": sections,
-            }
-        }]
-    })
-}
-
-fn plural(n: usize) -> &'static str {
-    if n == 1 { "" } else { "s" }
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        return s.to_string();
-    }
-    let prefix: String = s.chars().take(n).collect();
-    format!("{prefix}…")
+    json_obj(&mut [(
+        "cardsV2",
+        Value::Array(vec![json_obj(&mut [
+            ("cardId", Value::from("kingfisher-alert")),
+            (
+                "card",
+                json_obj(&mut [
+                    (
+                        "header",
+                        json_obj(&mut [
+                            ("title", Value::from(title)),
+                            (
+                                "subtitle",
+                                Value::from(format_version_label(&summary.kingfisher_version)),
+                            ),
+                        ]),
+                    ),
+                    ("sections", Value::Array(sections)),
+                ]),
+            ),
+        ])]),
+    )])
 }
 
 /// Google Chat `textParagraph.text` is HTML-ish — `<b>`, `<code>`, `<br>`, etc.

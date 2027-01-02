@@ -126,6 +126,7 @@ nav:
   - Reference:
     - Documentation Index: reference/documentation-index.md
     - Architecture: reference/architecture.md
+    - Why Kingfisher Is Fast: reference/performance.md
     - Rust Library Crates: reference/library.md
     - Python Bindings: reference/python-bindings.md
     - JavaScript and TypeScript SDK: reference/javascript-bindings.md

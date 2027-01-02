@@ -1,4 +1,5 @@
-use kingfisher_scanner::validation::limits::ResourceTimeout;
+use kingfisher_core::url::{Url, form_urlencoded};
+use kingfisher_scanner::validation::{http_client, limits::ResourceTimeout};
 use std::{
     collections::{HashMap, HashSet},
     env,
@@ -9,12 +10,11 @@ use std::{
 
 // Use direct REST requests to select the API versions needed for repository discovery.
 
+use crate::progress::{ProgressBar, ProgressStyle};
 use anyhow::{Context, Result, anyhow};
-use indicatif::{ProgressBar, ProgressStyle};
+use kingfisher_core::json_de::Obj;
+use log::warn;
 use percent_encoding::percent_decode_str;
-use serde::Deserialize;
-use tracing::warn;
-use url::{Url, form_urlencoded};
 
 use crate::{findings_store, git_host, git_url::GitUrl};
 
@@ -179,27 +179,35 @@ fn should_exclude_repo(repo_url: &str, excludes: &git_host::ExcludeMatcher) -> b
     git_host::should_exclude_repo(repo_url, excludes, parse_repo_identifier_from_url)
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Default)]
 struct AzureRepository {
     id: Option<String>,
-    #[serde(rename = "remoteUrl")]
     remote_url: Option<String>,
-    #[serde(rename = "webUrl")]
     web_url: Option<String>,
-    #[serde(rename = "isFork", default)]
     is_fork: bool,
-    #[serde(default)]
     project: AzureProjectRef,
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct AzureProjectRef {
-    name: Option<String>,
+impl AzureRepository {
+    fn from_value(v: serde_json::Value) -> Result<Self> {
+        let mut obj = Obj::from_value(v)?;
+        let project = match obj.opt_obj("project")? {
+            Some(mut p) => AzureProjectRef { name: p.opt_str("name")? },
+            None => AzureProjectRef::default(),
+        };
+        Ok(Self {
+            id: obj.opt_str("id")?,
+            remote_url: obj.opt_str("remoteUrl")?,
+            web_url: obj.opt_str("webUrl")?,
+            is_fork: obj.bool_or_default("isFork")?,
+            project,
+        })
+    }
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct AzureListResponse<T> {
-    value: Vec<T>,
+#[derive(Debug, Default)]
+struct AzureProjectRef {
+    name: Option<String>,
 }
 
 struct AzureAuth {
@@ -214,7 +222,7 @@ impl AzureAuth {
         Self { username, token }
     }
 
-    fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    fn apply(&self, request: http_client::RequestBuilder) -> http_client::RequestBuilder {
         if let Some(token) = &self.token {
             let username = self.username.as_deref().unwrap_or("pat");
             request.basic_auth(username, Some(token))
@@ -243,7 +251,7 @@ fn repository_id_lookup_url(repo_url: &GitUrl, base_url: &Url) -> Result<Option<
     Ok(Some(url))
 }
 
-pub(crate) async fn fetch_repository_id(
+pub(crate) fn fetch_repository_id(
     repo_url: &GitUrl,
     base_url: &Url,
     ignore_certs: bool,
@@ -253,7 +261,7 @@ pub(crate) async fn fetch_repository_id(
     };
     let client = git_host::repository_metadata_client(ignore_certs)?;
     let request = AzureAuth::from_environment().apply(client.get(url));
-    git_host::repository_id_response(request, "id").await
+    git_host::repository_id_response(request, "id")
 }
 
 fn sanitize_remote_url(raw: &str) -> Option<String> {
@@ -267,8 +275,8 @@ fn sanitize_remote_url(raw: &str) -> Option<String> {
     Some(url.to_string())
 }
 
-async fn fetch_repositories_for_org(
-    client: &reqwest::Client,
+fn fetch_repositories_for_org(
+    client: &http_client::Client,
     base_url: &Url,
     organization: &str,
     auth: &AzureAuth,
@@ -277,19 +285,18 @@ async fn fetch_repositories_for_org(
     let encoded_org = encode_segment(organization);
     let url = format!("{base}/{encoded_org}/_apis/git/repositories?api-version={API_VERSION}");
     let request = auth.apply(client.get(&url));
-    let response = request.send().await?;
+    let response = request.send()?;
     let status = response.status();
     let headers = response.headers().clone();
 
     if !status.is_success() {
         let body =
             crate::util::read_response_text_prefix(response, crate::util::ERROR_BODY_MAX_BYTES)
-                .await
                 .trim()
                 .to_string();
         let auth_hint = if matches!(
             status,
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            http_client::StatusCode::UNAUTHORIZED | http_client::StatusCode::FORBIDDEN
         ) {
             if auth.token.is_some() {
                 "Verify that the Azure token or PAT has access to the requested organization and has not expired."
@@ -310,7 +317,7 @@ async fn fetch_repositories_for_org(
     }
 
     let is_json = headers
-        .get(reqwest::header::CONTENT_TYPE)
+        .get(http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(|value| {
             value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json")
@@ -319,8 +326,7 @@ async fn fetch_repositories_for_org(
 
     if !is_json {
         let body =
-            crate::util::read_response_text_prefix(response, crate::util::ERROR_BODY_MAX_BYTES)
-                .await;
+            crate::util::read_response_text_prefix(response, crate::util::ERROR_BODY_MAX_BYTES);
         return Err(anyhow!(
             "Azure Repos API response for organization '{organization}' did not include JSON: {body}"
         ));
@@ -330,12 +336,11 @@ async fn fetch_repositories_for_org(
         response,
         crate::util::DEFAULT_API_RESPONSE_MAX_BYTES,
     )
-    .await
     .with_context(|| {
         format!("Azure Repos API response for organization '{organization}' exceeded size limit")
     })?;
-    let payload: AzureListResponse<AzureRepository> = serde_json::from_slice(&body_bytes)?;
-    Ok(payload.value)
+    let mut payload = Obj::from_slice(&body_bytes)?;
+    payload.req_array("value")?.into_iter().map(AzureRepository::from_value).collect()
 }
 
 fn parse_project_specifiers(projects: &[String]) -> HashMap<String, HashSet<String>> {
@@ -372,7 +377,7 @@ fn canonicalize_organizations(spec: &RepoSpecifiers) -> HashMap<String, String> 
     org_lookup
 }
 
-pub async fn enumerate_repo_urls(
+pub fn enumerate_repo_urls(
     repo_specifiers: &RepoSpecifiers,
     base_url: Url,
     ignore_certs: bool,
@@ -385,10 +390,9 @@ pub async fn enumerate_repo_urls(
         progress,
         &mut |_, _| Ok(()),
     )
-    .await
 }
 
-pub(crate) async fn enumerate_repo_urls_with_metadata(
+pub(crate) fn enumerate_repo_urls_with_metadata(
     repo_specifiers: &RepoSpecifiers,
     base_url: Url,
     ignore_certs: bool,
@@ -396,7 +400,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
     on_repo: &mut (dyn FnMut(&str, Option<String>) -> Result<()> + Send),
 ) -> Result<Vec<String>> {
     let auth = AzureAuth::from_environment();
-    let client = reqwest::Client::builder()
+    let client = http_client::Client::builder()
         .danger_accept_invalid_certs(ignore_certs)
         .resource_timeout(Duration::from_secs(30))
         .build()?;
@@ -411,8 +415,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
     }
 
     let mut organizations: Vec<String> = org_lookup.values().cloned().collect();
-    organizations.sort();
-    organizations.dedup();
+    kingfisher_core::sort_dedup(&mut organizations);
 
     let mut repo_urls = Vec::new();
 
@@ -421,9 +424,9 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
             pb.set_message(format!("Fetching Azure repositories for {org}..."));
         }
         let repos =
-            fetch_repositories_for_org(&client, &base_url, &org, &auth).await.with_context(
-                || format!("Failed to fetch repositories for Azure organization '{org}'"),
-            )?;
+            fetch_repositories_for_org(&client, &base_url, &org, &auth).with_context(|| {
+                format!("Failed to fetch repositories for Azure organization '{org}'")
+            })?;
 
         let org_key = org.to_lowercase();
         let project_filter = project_filters.get(&org_key);
@@ -477,13 +480,12 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
         }
     }
 
-    repo_urls.sort();
-    repo_urls.dedup();
+    kingfisher_core::sort_dedup(&mut repo_urls);
     Ok(repo_urls)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn list_repositories(
+pub fn list_repositories(
     base_url: Url,
     ignore_certs: bool,
     progress_enabled: bool,
@@ -518,7 +520,7 @@ pub async fn list_repositories(
     };
 
     let repo_urls =
-        enumerate_repo_urls(&repo_specifiers, base_url, ignore_certs, Some(&mut progress)).await?;
+        enumerate_repo_urls(&repo_specifiers, base_url, ignore_certs, Some(&mut progress))?;
 
     for url in repo_urls {
         println!("{}", url);
@@ -562,7 +564,7 @@ pub fn wiki_url(repo_url: &GitUrl) -> Option<GitUrl> {
     GitUrl::try_from(new_url).ok()
 }
 
-pub async fn fetch_repo_items(
+pub fn fetch_repo_items(
     _repo_url: &GitUrl,
     _ignore_certs: bool,
     _output_root: &Path,
@@ -610,7 +612,7 @@ mod tests {
             format!("{}/org/proj%25%23%3F/_git/repo%25%23%3F.git", server.uri()).parse().unwrap();
         let api = Url::parse(&server.uri()).unwrap();
         assert_eq!(
-            fetch_repository_id(&repo, &api, false).await.unwrap(),
+            fetch_repository_id(&repo, &api, false).unwrap(),
             Some("repo-id".to_owned().into())
         );
         let requests = server.received_requests().await.unwrap();

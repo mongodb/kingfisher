@@ -1,6 +1,6 @@
 //! Lambda ListFunctions protocol fields consumed by access-map inventory.
 
-use aws_smithy_runtime_api::{box_error::BoxError, client::orchestrator::HttpRequest};
+use kingfisher_scanner::validation::aws_types::{BoxError, HttpRequest};
 
 use super::inventory::{
     EndpointRules, Operation, aws_opt_object_vec, aws_opt_string, parse_aws_json_object,

@@ -3,7 +3,7 @@ use kingfisher_scanner::validation::{
     limits::{NetworkLimits, ResourceConnectTimeout, ResourceTimeout},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     panic::AssertUnwindSafe,
     sync::Arc,
     time::{Duration, Instant},
@@ -15,21 +15,18 @@ use std::sync::{
 };
 
 use anyhow::Result;
-use dashmap::DashMap;
-use futures::FutureExt;
 use http::StatusCode;
 use kingfisher_core::ValidationOutcome;
-use liquid::{Object, ValueView, model::Value};
-use parking_lot::Mutex;
-use reqwest::Client;
+use kingfisher_core::fx_hash::FxHashMap;
+use kingfisher_rules::liquid::{self, Object, ValueView, model::Value};
+use kingfisher_scanner::validation::http_client::{self, Client};
 #[cfg(test)]
-use reqwest::{
+use kingfisher_scanner::validation::http_client::{
     header,
     header::{HeaderMap, HeaderValue},
 };
-use rustc_hash::FxHashMap;
-use tokio::sync::Notify;
-use tracing::{debug, warn};
+use log::{debug, warn};
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::{
     cli::global::TlsMode,
@@ -102,7 +99,7 @@ static NEXT_VALIDATION_PHASE: AtomicU64 = AtomicU64::new(1);
 struct ValidationPhaseProfile {
     phase: u64,
     started: Instant,
-    by_rule: Mutex<BTreeMap<String, ValidationCheckTimings>>,
+    by_rule: Mutex<HashMap<String, ValidationCheckTimings>>,
 }
 
 #[derive(Default)]
@@ -133,26 +130,11 @@ impl ValidationPhaseProfile {
         if by_rule.is_empty() {
             return;
         }
-        debug!(
-            target: VALIDATION_TIMING_TARGET,
-            phase,
-            elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0,
-            "Secret validation phase timing"
-        );
+        debug!(target: VALIDATION_TIMING_TARGET, "Secret validation phase timing phase={} elapsed_ms={:?}", phase, self.started.elapsed().as_secs_f64() * 1000.0);
         crate::util::sort_stable_by(&mut by_rule, |(_, a), (_, b)| b.total.cmp(&a.total));
         for (rule_id, timing) in by_rule {
             // Concurrent checks overlap. The total sums individual check durations.
-            debug!(
-                target: VALIDATION_TIMING_TARGET,
-                phase,
-                rule_id,
-                checks = timing.checks,
-                unavailable = timing.unavailable,
-                interrupted = timing.interrupted,
-                total_check_ms = timing.total.as_secs_f64() * 1000.0,
-                slowest_check_ms = timing.slowest.as_secs_f64() * 1000.0,
-                "Secret validation rule timing"
-            );
+            debug!(target: VALIDATION_TIMING_TARGET, "Secret validation rule timing phase={} rule_id={} checks={} unavailable={} interrupted={} total_check_ms={} slowest_check_ms={}", phase, rule_id, timing.checks, timing.unavailable, timing.interrupted, timing.total.as_secs_f64() * 1000.0, timing.slowest.as_secs_f64() * 1000.0);
         }
     }
 }
@@ -323,9 +305,8 @@ impl ValidationClients {
     }
 
     pub(crate) fn for_scan_run(&self) -> Self {
-        let phase_profile =
-            tracing::enabled!(target: VALIDATION_TIMING_TARGET, tracing::Level::DEBUG)
-                .then(|| Arc::new(ValidationPhaseProfile::new()));
+        let phase_profile = log::log_enabled!(target: VALIDATION_TIMING_TARGET, log::Level::Debug)
+            .then(|| Arc::new(ValidationPhaseProfile::new()));
         Self {
             phase_profile,
             host_scheduler: Some(Arc::new(
@@ -429,7 +410,7 @@ pub(crate) fn build_credential_uri_client_with_ssrf(
 }
 
 fn build_validation_http_client(
-    builder: reqwest::ClientBuilder,
+    builder: http_client::ClientBuilder,
     timeout: Duration,
     use_lax_tls: bool,
     allow_internal_ips: bool,
@@ -437,7 +418,7 @@ fn build_validation_http_client(
     let connect_timeout = timeout.min(Duration::from_secs(5));
     Ok(builder
         .danger_accept_invalid_certs(use_lax_tls)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(http_client::redirect::Policy::none())
         .resource_connect_timeout(connect_timeout)
         .resource_timeout(timeout)
         .dns_resolver(Arc::new(kingfisher_scanner::validation::SsrfSafeResolver::new(
@@ -457,11 +438,10 @@ type Cache = kingfisher_scanner::validation::Cache;
 /// Include primary-rule captures as well as nearby dependency values, using the
 /// same dependency precedence as request rendering. Do not include source offsets.
 pub(crate) fn validation_context_values(m: &OwnedBlobMatch) -> Vec<(String, Option<String>)> {
-    let mut values: std::collections::BTreeMap<String, Option<String>> =
-        utils::process_captures(&m.captures)
-            .into_iter()
-            .map(|(name, value, ..)| (name, Some(value)))
-            .collect();
+    let mut values: HashMap<String, Option<String>> = HashMap::new();
+    for (name, value, ..) in utils::process_captures(&m.captures) {
+        values.insert(name, Some(value));
+    }
     for dep in m.rule.syntax().depends_on_rule.iter().flatten() {
         if dep.variable.eq_ignore_ascii_case("TOKEN") {
             continue;
@@ -487,11 +467,13 @@ pub(crate) fn validation_context_values(m: &OwnedBlobMatch) -> Vec<(String, Opti
             ),
         );
     }
-    values.into_iter().collect()
+    let mut out: Vec<(String, Option<String>)> = values.into_iter().collect();
+    crate::util::sort_stable_by(&mut out, |a, b| a.0.cmp(&b.0));
+    out
 }
 
 type ValidationPatternMetadata = std::result::Result<BTreeSet<String>, String>;
-static VALIDATION_PATTERN_CACHE: OnceLock<DashMap<String, ValidationPatternMetadata>> =
+static VALIDATION_PATTERN_CACHE: OnceLock<RwLock<FxHashMap<String, ValidationPatternMetadata>>> =
     OnceLock::new();
 
 fn with_validation_pattern_metadata<T>(
@@ -500,32 +482,28 @@ fn with_validation_pattern_metadata<T>(
 ) -> T {
     // Validation only needs the compile result and the original capture names.
     // Key by pattern so a custom rule can reuse an ID without sharing metadata.
-    let cache = VALIDATION_PATTERN_CACHE.get_or_init(DashMap::new);
-    if let Some(metadata) = cache.get(&syntax.pattern) {
-        return read(&metadata);
+    let cache = VALIDATION_PATTERN_CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
+    if let Some(metadata) = cache.read().get(&syntax.pattern) {
+        return read(metadata);
     }
-    let metadata = cache.entry(syntax.pattern.clone()).or_insert_with(|| {
-        syntax
-            .as_anchored_regex()
-            .map(|regex| regex.capture_names().flatten().map(str::to_owned).collect())
-            .map_err(|error| error.to_string())
-    });
-    read(&metadata)
+    let compiled = syntax
+        .as_anchored_regex()
+        .map(|regex| regex.capture_names().flatten().map(str::to_owned).collect())
+        .map_err(|error| error.to_string());
+    let mut guard = cache.write();
+    let metadata = guard.entry(syntax.pattern.clone()).or_insert(compiled);
+    read(metadata)
 }
 
 fn original_named_captures(m: &OwnedBlobMatch) -> BTreeMap<String, String> {
     with_validation_pattern_metadata(m.rule.syntax(), |metadata| {
         let Ok(names) = metadata else { return BTreeMap::new() };
-        m.captures
-            .captures
-            .iter()
-            .filter_map(|capture| {
-                capture
-                    .name
-                    .filter(|name| names.contains(*name))
-                    .map(|name| (name.to_owned(), capture.raw_value().to_owned()))
-            })
-            .collect()
+        kingfisher_core::collect_btree_map(m.captures.captures.iter().filter_map(|capture| {
+            capture
+                .name
+                .filter(|name| names.contains(*name))
+                .map(|name| (name.to_owned(), capture.raw_value().to_owned()))
+        }))
     })
 }
 
@@ -643,24 +621,26 @@ fn hash_key_part(hasher: &mut blake3::Hasher, part: &[u8]) {
     hasher.update(part);
 }
 
-static VALIDATION_CACHE: OnceLock<DashMap<[u8; 32], CachedResponse>> = OnceLock::new();
+static VALIDATION_CACHE: OnceLock<RwLock<FxHashMap<[u8; 32], CachedResponse>>> = OnceLock::new();
 #[derive(Clone)]
 pub(crate) struct CachedBetterleaksValidation {
     pub result: serde_json::Value,
     pub evidence: Option<BetterleaksAnalysisEvidence>,
 }
 // Private provider evidence for the opt-in Expr analysis stage. Never store it in a finding.
-static BETTERLEAKS_ANALYSIS_CACHE: OnceLock<DashMap<[u8; 32], CachedBetterleaksValidation>> =
-    OnceLock::new();
+static BETTERLEAKS_ANALYSIS_CACHE: OnceLock<
+    RwLock<FxHashMap<[u8; 32], CachedBetterleaksValidation>>,
+> = OnceLock::new();
 
 pub(crate) fn cached_betterleaks_validation(
     m: &OwnedBlobMatch,
 ) -> Option<CachedBetterleaksValidation> {
-    BETTERLEAKS_ANALYSIS_CACHE.get()?.get(&validation_dedup_key(m)).map(|value| value.clone())
+    BETTERLEAKS_ANALYSIS_CACHE.get()?.read().get(&validation_dedup_key(m)).cloned()
 }
 
 pub(crate) fn cached_fastly_token_usage(m: &OwnedBlobMatch) -> Option<Option<String>> {
-    let evidence = BETTERLEAKS_ANALYSIS_CACHE.get()?.get(&validation_dedup_key(m))?;
+    let guard = BETTERLEAKS_ANALYSIS_CACHE.get()?.read();
+    let evidence = guard.get(&validation_dedup_key(m))?;
     kingfisher_scanner::validation::betterleaks::fastly_token_usage(&evidence.result)
         .map(|timestamp| timestamp.map(str::to_owned))
 }
@@ -668,21 +648,22 @@ pub(crate) fn cached_fastly_token_usage(m: &OwnedBlobMatch) -> Option<Option<Str
 pub(crate) fn endpoint_variables(
     captures: &std::collections::BTreeMap<String, String>,
 ) -> std::collections::BTreeMap<String, String> {
-    captures
-        .iter()
-        .filter(|(name, _)| {
-            endpoint_var_names().contains(&name.as_str())
-                || matches!(
-                    name.as_str(),
-                    "VALIDATION_URL"
-                        | "VALIDATION_FALLBACK_ID"
-                        | "VALIDATION_ORIGIN"
-                        | "VALIDATION_ENDPOINT_INDEX"
-                        | "VALIDATION_ENDPOINT_COUNT"
-                )
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+    kingfisher_core::collect_btree_map(
+        captures
+            .iter()
+            .filter(|(name, _)| {
+                endpoint_var_names().contains(&name.as_str())
+                    || matches!(
+                        name.as_str(),
+                        "VALIDATION_URL"
+                            | "VALIDATION_FALLBACK_ID"
+                            | "VALIDATION_ORIGIN"
+                            | "VALIDATION_ENDPOINT_INDEX"
+                            | "VALIDATION_ENDPOINT_COUNT"
+                    )
+            })
+            .map(|(name, value)| (name.clone(), value.clone())),
+    )
 }
 
 /// Replay trusted execution state without retaining finding-controlled selections.
@@ -702,20 +683,82 @@ pub(crate) fn is_validation_cached_or_in_flight(m: &OwnedBlobMatch, http_fallbac
         return true;
     }
     let fp = validation_dedup_key_with_policy(m, http_fallbacks);
-    VALIDATION_CACHE.get().is_some_and(|cache| cache.contains_key(&fp))
-        || IN_FLIGHT.get().is_some_and(|in_flight| in_flight.contains_key(&fp))
+    VALIDATION_CACHE.get().is_some_and(|cache| cache.read().contains_key(&fp))
+        || IN_FLIGHT.get().is_some_and(|in_flight| in_flight.read().contains_key(&fp))
 }
 
 struct InFlightValidation {
-    notify: Notify,
+    state: Mutex<bool>,
+    condvar: Condvar,
     completed: AtomicBool,
 }
 
-#[cfg(test)]
-pub(crate) static VALIDATION_CACHE_TEST_LOCK: std::sync::LazyLock<tokio::sync::RwLock<()>> =
-    std::sync::LazyLock::new(|| tokio::sync::RwLock::new(()));
+impl InFlightValidation {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(false),
+            condvar: Condvar::new(),
+            completed: AtomicBool::new(false),
+        }
+    }
 
-static IN_FLIGHT: OnceLock<DashMap<[u8; 32], Arc<InFlightValidation>>> = OnceLock::new();
+    fn complete(&self) {
+        self.completed.store(true, Ordering::Release);
+        let mut guard = self.state.lock();
+        *guard = true;
+        self.condvar.notify_all();
+    }
+
+    fn wait_until_or_cancel(
+        self: &Arc<Self>,
+        deadline: Option<Instant>,
+        cancel: Option<&Arc<kingfisher_scanner::__cli_internals::validation_cancel::CancelSignal>>,
+    ) -> Result<bool, ValidationAbort> {
+        if self.completed.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(ValidationAbort::Canceled);
+        }
+        let _cancel_guard = match cancel {
+            Some(signal) => {
+                let this = Arc::clone(self);
+                match signal.register_wakeup(move || {
+                    let _g = this.state.lock();
+                    this.condvar.notify_all();
+                }) {
+                    Some(guard) => Some(guard),
+                    None => return Err(ValidationAbort::Canceled),
+                }
+            }
+            None => None,
+        };
+        let mut guard = self.state.lock();
+        while !*guard {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err(ValidationAbort::Canceled);
+            }
+            match deadline {
+                Some(d) => {
+                    if self.condvar.wait_until(&mut guard, d).timed_out() {
+                        if cancel.is_some_and(|c| c.is_cancelled()) {
+                            return Err(ValidationAbort::Canceled);
+                        }
+                        return Ok(*guard);
+                    }
+                }
+                None => self.condvar.wait(&mut guard),
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+pub(crate) static VALIDATION_CACHE_TEST_LOCK: std::sync::LazyLock<RwLock<()>> =
+    std::sync::LazyLock::new(|| RwLock::new(()));
+
+static IN_FLIGHT: OnceLock<RwLock<FxHashMap<[u8; 32], Arc<InFlightValidation>>>> = OnceLock::new();
 
 /// Ensures an owned `IN_FLIGHT` entry is always removed and waiters notified even
 /// if the validation future is dropped/aborted externally before completion.
@@ -762,7 +805,7 @@ impl Drop for InFlightOwnerGuard {
 }
 
 fn cache_validation_result(fp: [u8; 32], m: &OwnedBlobMatch) {
-    VALIDATION_CACHE.get_or_init(DashMap::new).insert(
+    VALIDATION_CACHE.get_or_init(|| RwLock::new(FxHashMap::default())).write().insert(
         fp,
         CachedResponse {
             body: m.validation_response_body.clone(),
@@ -777,18 +820,20 @@ fn cache_validation_result(fp: [u8; 32], m: &OwnedBlobMatch) {
 
 fn clear_in_flight_validation(fp: [u8; 32], state: &Arc<InFlightValidation>) {
     if let Some(in_flight) = IN_FLIGHT.get() {
-        in_flight.remove_if(&fp, |_, current| Arc::ptr_eq(current, state));
+        let mut map = in_flight.write();
+        if map.get(&fp).is_some_and(|current| Arc::ptr_eq(current, state)) {
+            map.remove(&fp);
+        }
     }
     // Always mark our own state completed and wake waiters even if the map
     // entry was already evicted by `clear_validation_caches()`.
-    state.completed.store(true, Ordering::Release);
-    state.notify.notify_waiters();
+    state.complete();
 }
 
 /// Call this once near program start (e.g. in `main()`)
 pub fn init_validation_caches() {
-    VALIDATION_CACHE.set(DashMap::new()).ok();
-    IN_FLIGHT.set(DashMap::new()).ok();
+    VALIDATION_CACHE.set(RwLock::new(FxHashMap::default())).ok();
+    IN_FLIGHT.set(RwLock::new(FxHashMap::default())).ok();
     aws::set_aws_validation_concurrency(15);
 }
 
@@ -796,24 +841,26 @@ pub fn init_validation_caches() {
 /// prevent validation results from leaking into a later scan.
 pub fn clear_validation_caches() {
     if let Some(c) = VALIDATION_PATTERN_CACHE.get() {
-        c.clear();
-        c.shrink_to_fit();
+        let mut guard = c.write();
+        guard.clear();
+        guard.shrink_to_fit();
     }
     if let Some(c) = BETTERLEAKS_ANALYSIS_CACHE.get() {
-        c.clear();
-        c.shrink_to_fit();
+        let mut guard = c.write();
+        guard.clear();
+        guard.shrink_to_fit();
     }
     if let Some(c) = VALIDATION_CACHE.get() {
-        c.clear();
-        c.shrink_to_fit();
+        let mut guard = c.write();
+        guard.clear();
+        guard.shrink_to_fit();
     }
     if let Some(c) = IN_FLIGHT.get() {
-        c.retain(|_, in_flight| {
-            in_flight.completed.store(true, Ordering::Release);
-            in_flight.notify.notify_waiters();
-            false
-        });
-        c.shrink_to_fit();
+        let mut guard = c.write();
+        for (_, in_flight) in guard.drain() {
+            in_flight.complete();
+        }
+        guard.shrink_to_fit();
     }
     kingfisher_scanner::__cli_internals::clear_dns_cache();
 }
@@ -901,7 +948,7 @@ pub(crate) fn collect_missing_dependencies(
 
 /// Resolve candidate inputs and run the shared validation engine with scan-scoped caching.
 #[allow(clippy::too_many_arguments)]
-pub async fn validate_single_match(
+pub fn validate_single_match(
     m: &mut OwnedBlobMatch,
     parser: &liquid::Parser,
     clients: &ValidationClients,
@@ -926,12 +973,11 @@ pub async fn validate_single_match(
         rate_limiter,
         provider_endpoints,
         max_body_len,
-    )
-    .await;
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn validate_scan_match(
+pub(crate) fn validate_scan_match(
     m: &mut OwnedBlobMatch,
     parser: &liquid::Parser,
     clients: &ValidationClients,
@@ -942,77 +988,116 @@ pub(crate) async fn validate_scan_match(
     provider_endpoints: &ProviderEndpointOverrides,
     max_body_len: usize,
 ) {
+    validate_scan_match_with_cancel(
+        m,
+        parser,
+        clients,
+        missing_dependencies,
+        validation_timeout,
+        validation_retries,
+        rate_limiter,
+        provider_endpoints,
+        max_body_len,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_scan_match_with_cancel(
+    m: &mut OwnedBlobMatch,
+    parser: &liquid::Parser,
+    clients: &ValidationClients,
+    missing_dependencies: &FxHashMap<String, Vec<String>>,
+    validation_timeout: Duration,
+    validation_retries: u32,
+    rate_limiter: Option<&crate::validation_rate_limit::ValidationRateLimiter>,
+    provider_endpoints: &ProviderEndpointOverrides,
+    max_body_len: usize,
+    cancel: Option<&Arc<kingfisher_scanner::__cli_internals::validation_cancel::CancelSignal>>,
+) {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return;
+    }
     // Cover ordinary checks and candidate searches alike, including cache and
     // rate-limit waits before the shared engine starts the provider request.
-    NetworkLimits {
-        no_timeouts: validation_timeout.is_zero(),
-        unlimited_response: clients.unlimited_response,
-        unlimited_results: clients.unlimited_results,
-    }
-    .scope(async {
-        if candidates::ready_with_fallbacks(m, clients.http_fallbacks) {
-            candidates::run(m, validation_timeout, |mut attempt, remaining| async move {
-                // Preserve endpoint inputs for generated commands on cache hits as well
-                // as misses. Fixed validation URLs may still use these in headers/body.
-                let mut globals = Object::new();
-                populate_globals_from_captures(
-                    &mut globals,
-                    &utils::process_captures(&attempt.captures),
-                );
-                for dep in attempt.rule.syntax().depends_on_rule.iter().flatten() {
-                    let name = dep.variable.to_uppercase();
-                    if name != "TOKEN"
-                        && let Some(value) = attempt.dependent_captures.get(&name)
-                    {
-                        globals.insert(name.into(), Value::scalar(value.clone()));
-                    }
-                }
-                hydrate_endpoint_globals_for_rule(attempt.rule.id(), &mut globals);
-                provider_endpoints.apply_scan_overrides(&mut globals);
-                for name in endpoint_var_names() {
-                    if let Some(value) = globals.get(*name).and_then(|v| v.as_scalar()) {
+    kingfisher_scanner::__cli_internals::validation_cancel::with_cancel_scope(
+        cancel.cloned(),
+        || {
+            NetworkLimits {
+                no_timeouts: validation_timeout.is_zero(),
+                unlimited_response: clients.unlimited_response,
+                unlimited_results: clients.unlimited_results,
+            }
+            .sync_scope(|| {
+                if candidates::ready_with_fallbacks(m, clients.http_fallbacks) {
+                    candidates::run(m, validation_timeout, |mut attempt, remaining| {
+                        // Preserve endpoint inputs for generated commands on cache hits as well
+                        // as misses. Fixed validation URLs may still use these in headers/body.
+                        let mut globals = Object::new();
+                        populate_globals_from_captures(
+                            &mut globals,
+                            &utils::process_captures(&attempt.captures),
+                        );
+                        for dep in attempt.rule.syntax().depends_on_rule.iter().flatten() {
+                            let name = dep.variable.to_uppercase();
+                            if name != "TOKEN"
+                                && let Some(value) = attempt.dependent_captures.get(&name)
+                            {
+                                globals.insert(name, Value::scalar(value.clone()));
+                            }
+                        }
+                        hydrate_endpoint_globals_for_rule(attempt.rule.id(), &mut globals);
+                        provider_endpoints.apply_scan_overrides(&mut globals);
+                        for name in endpoint_var_names() {
+                            if let Some(value) = globals.get(*name).and_then(|v| v.as_scalar()) {
+                                attempt
+                                    .dependent_captures
+                                    .entry((*name).to_string())
+                                    .or_insert_with(|| value.to_kstr().to_string());
+                            }
+                        }
+                        validate_resolved_match(
+                            &mut attempt,
+                            parser,
+                            clients,
+                            missing_dependencies,
+                            remaining,
+                            validation_retries,
+                            rate_limiter,
+                            provider_endpoints,
+                            max_body_len,
+                            cancel,
+                        );
                         attempt
-                            .dependent_captures
-                            .entry((*name).to_string())
-                            .or_insert_with(|| value.to_kstr().to_string());
-                    }
+                    });
+                } else {
+                    validate_resolved_match(
+                        m,
+                        parser,
+                        clients,
+                        missing_dependencies,
+                        validation_timeout,
+                        validation_retries,
+                        rate_limiter,
+                        provider_endpoints,
+                        max_body_len,
+                        cancel,
+                    );
                 }
-                validate_resolved_match(
-                    &mut attempt,
-                    parser,
-                    clients,
-                    missing_dependencies,
-                    remaining,
-                    validation_retries,
-                    rate_limiter,
-                    provider_endpoints,
-                    max_body_len,
-                )
-                .await;
-                attempt
-            })
-            .await;
-        } else {
-            validate_resolved_match(
-                m,
-                parser,
-                clients,
-                missing_dependencies,
-                validation_timeout,
-                validation_retries,
-                rate_limiter,
-                provider_endpoints,
-                max_body_len,
-            )
-            .await;
-        }
-    })
-    .await;
+            });
+        },
+    );
+}
+
+#[derive(Debug)]
+enum ValidationAbort {
+    TimedOut,
+    Canceled,
 }
 
 /// Validate a single match with a configurable timeout.
 #[allow(clippy::too_many_arguments)]
-async fn validate_resolved_match(
+fn validate_resolved_match(
     m: &mut OwnedBlobMatch,
     parser: &liquid::Parser,
     clients: &ValidationClients,
@@ -1022,7 +1107,11 @@ async fn validate_resolved_match(
     rate_limiter: Option<&crate::validation_rate_limit::ValidationRateLimiter>,
     provider_endpoints: &ProviderEndpointOverrides,
     max_body_len: usize,
+    cancel: Option<&Arc<kingfisher_scanner::__cli_internals::validation_cancel::CancelSignal>>,
 ) {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return;
+    }
     if matches!(m.rule.syntax().validation, Some(Validation::Betterleaks(_)))
         || matches!(m.rule.syntax().revocation, Some(crate::rules::Revocation::Betterleaks(_)))
     {
@@ -1044,42 +1133,39 @@ async fn validate_resolved_match(
         return;
     }
     let fp = validation_dedup_key_with_policy(m, clients.http_fallbacks);
+    let deadline = (!validation_timeout.is_zero() && !NetworkLimits::current().no_timeouts)
+        .then(|| Instant::now() + validation_timeout);
     // Keep the unwind boundary inside this module so the process-wide
     // validation de-dupe state is cleared before the caller observes a panic.
     // The panic branch below overwrites the match with a deterministic failure.
     // A waiter can time out before the owner; only the owner may publish a failure
-    // and remove the shared entry. Keep the RAII guard outside the canceled future
-    // so even external cancellation/abort clears IN_FLIGHT cleanly.
+    // and remove the shared entry.
     let mut in_flight_guard = InFlightOwnerGuard::new(fp);
-    let timeout_result = kingfisher_scanner::validation::limits::timeout(
-        validation_timeout,
-        AssertUnwindSafe(
-            timed_validate_single_match(
-                &mut in_flight_guard,
-                fp,
-                m,
-                parser,
-                clients,
-                missing_dependencies,
-                validation_timeout,
-                validation_retries,
-                rate_limiter,
-                provider_endpoints,
-                max_body_len,
-            )
-            .boxed(),
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        timed_validate_single_match(
+            &mut in_flight_guard,
+            fp,
+            m,
+            parser,
+            clients,
+            missing_dependencies,
+            deadline,
+            validation_retries,
+            rate_limiter,
+            provider_endpoints,
+            max_body_len,
+            cancel,
         )
-        .catch_unwind(),
-    )
-    .await;
+    }));
 
-    match timeout_result {
+    match outcome {
         Ok(Ok(())) => {}
-        Ok(Err(_panic_payload)) => {
-            warn!(
-                rule_id = %m.rule.syntax().id,
-                "validator panicked; marking match as failed",
-            );
+        Ok(Err(ValidationAbort::Canceled)) => {
+            // Drop `in_flight_guard` without caching so subsequent callers can
+            // claim ownership and validate normally.
+        }
+        Err(_panic_payload) => {
+            warn!("validator panicked; marking match as failed rule_id={}", m.rule.syntax().id);
             m.validation_success = false;
             m.validation_response_body = validation_body::from_string(format!(
                 "Validation panicked for rule {}",
@@ -1091,7 +1177,7 @@ async fn validate_resolved_match(
                 in_flight_guard.commit_and_clear(m);
             }
         }
-        Err(_) => {
+        Ok(Err(ValidationAbort::TimedOut)) => {
             m.validation_success = false;
             m.validation_response_body = validation_body::from_string(format!(
                 "Validation timed out after {} seconds",
@@ -1110,19 +1196,20 @@ async fn validate_resolved_match(
 /// Concurrent occurrences share one request for the same rule, validation input,
 /// and resolved capture context, including when `--no-dedup` is enabled.
 #[allow(clippy::too_many_arguments)]
-async fn timed_validate_single_match(
+fn timed_validate_single_match(
     in_flight_guard: &mut InFlightOwnerGuard,
     fp: [u8; 32],
     m: &mut OwnedBlobMatch,
     parser: &liquid::Parser,
     clients: &ValidationClients,
     missing_dependencies: &FxHashMap<String, Vec<String>>,
-    validation_timeout: Duration,
+    deadline: Option<Instant>,
     validation_retries: u32,
     rate_limiter: Option<&crate::validation_rate_limit::ValidationRateLimiter>,
     provider_endpoints: &ProviderEndpointOverrides,
     max_body_len: usize,
-) {
+    cancel: Option<&Arc<kingfisher_scanner::__cli_internals::validation_cancel::CancelSignal>>,
+) -> Result<(), ValidationAbort> {
     // Select the appropriate HTTP client based on rule's TLS mode and internal-IP policy
     let rule_tls_mode = m.rule.tls_mode();
     let allow_internal_ips = clients.allows_internal_ips_for_rule(&m.rule);
@@ -1138,7 +1225,9 @@ async fn timed_validate_single_match(
     // remain valid for the full scan even when a large scan runs longer than
     // the provider-specific cache TTL.
     loop {
-        if let Some(entry) = VALIDATION_CACHE.get_or_init(DashMap::new).get(&fp) {
+        if let Some(entry) =
+            VALIDATION_CACHE.get_or_init(|| RwLock::new(FxHashMap::default())).read().get(&fp)
+        {
             m.validation_success = entry.is_valid;
             m.validation_response_body = entry.body.clone();
             m.validation_response_status = entry.status;
@@ -1148,54 +1237,48 @@ async fn timed_validate_single_match(
                 &mut m.dependent_captures,
                 entry.endpoint_variables.clone(),
             );
-            return;
+            return Ok(());
         }
         // Claim the key atomically. A separate get followed by insert allows two
         // parallel repository phases to observe a miss and both hit the provider.
-        let in_flight = Arc::new(InFlightValidation {
-            notify: Notify::new(),
-            completed: AtomicBool::new(false),
-        });
-        let wait = match IN_FLIGHT.get_or_init(DashMap::new).entry(fp) {
-            dashmap::mapref::entry::Entry::Occupied(entry) => Some(entry.get().clone()),
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                entry.insert(Arc::clone(&in_flight));
-                in_flight_guard.claim(in_flight);
-                None
+        let in_flight = Arc::new(InFlightValidation::new());
+        let wait = {
+            let mut map = IN_FLIGHT.get_or_init(|| RwLock::new(FxHashMap::default())).write();
+            match map.entry(fp) {
+                std::collections::hash_map::Entry::Occupied(entry) => Some(entry.get().clone()),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(Arc::clone(&in_flight));
+                    in_flight_guard.claim(in_flight);
+                    None
+                }
             }
         };
         let Some(wait) = wait else {
             // Re-check VALIDATION_CACHE after claiming IN_FLIGHT to close the
             // TOCTOU window where an owner inserts into VALIDATION_CACHE and
             // removes IN_FLIGHT between our initial miss and entry(fp).
-            if let Some(entry) = VALIDATION_CACHE.get_or_init(DashMap::new).get(&fp) {
+            let cached = VALIDATION_CACHE
+                .get_or_init(|| RwLock::new(FxHashMap::default()))
+                .read()
+                .get(&fp)
+                .cloned();
+            if let Some(entry) = cached {
                 m.validation_success = entry.is_valid;
-                m.validation_response_body = entry.body.clone();
+                m.validation_response_body = entry.body;
                 m.validation_response_status = entry.status;
                 m.validation_outcome = entry.outcome;
                 apply_endpoint_variables(
                     &m.rule,
                     &mut m.dependent_captures,
-                    entry.endpoint_variables.clone(),
+                    entry.endpoint_variables,
                 );
-                drop(entry);
                 in_flight_guard.clear_without_caching();
-                return;
+                return Ok(());
             }
             break;
         };
-        // `Notify::notify_waiters` does not retain a permit when nobody is
-        // waiting yet. Track completion separately and enable the Notified
-        // future before checking it so an owner finishing concurrently cannot
-        // strand this waiter.
-        loop {
-            let notified = wait.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if wait.completed.load(Ordering::Acquire) {
-                break;
-            }
-            notified.await;
+        if !wait.wait_until_or_cancel(deadline, cancel)? {
+            return Err(ValidationAbort::TimedOut);
         }
         // Owner finished. Re-check VALIDATION_CACHE on the next iteration; if
         // the prior owner was cancelled before caching a result, we will claim
@@ -1219,7 +1302,7 @@ async fn timed_validate_single_match(
         m.validation_response_status = StatusCode::PRECONDITION_REQUIRED;
         m.validation_outcome = ValidationOutcome::Skipped;
         in_flight_guard.commit_and_clear(m);
-        return;
+        return Ok(());
     }
 
     // 3. capture processing
@@ -1232,7 +1315,7 @@ async fn timed_validate_single_match(
         m.validation_response_status = StatusCode::INTERNAL_SERVER_ERROR;
         m.validation_outcome = ValidationOutcome::Unavailable;
         in_flight_guard.commit_and_clear(m);
-        return;
+        return Ok(());
     }
     let mut captured_values = utils::process_captures(&m.captures);
 
@@ -1298,10 +1381,26 @@ async fn timed_validate_single_match(
         if let (Some(limiter), Some(validation)) = (rate_limiter, rule_syntax.validation.as_ref())
             && should_rate_limit_validation(validation)
             && !matches!(validation, Validation::Http(_) | Validation::Betterleaks(_))
+            && !limiter.wait_for_rule_until(m.rule.id(), deadline)
         {
-            limiter.wait_for_rule(m.rule.id()).await;
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err(ValidationAbort::Canceled);
+            }
+            return Err(ValidationAbort::TimedOut);
         }
     }
+
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(ValidationAbort::Canceled);
+    }
+
+    let remaining_timeout = match deadline {
+        Some(d) => match d.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => rem,
+            _ => return Err(ValidationAbort::TimedOut),
+        },
+        None => Duration::ZERO,
+    };
 
     let http_gate = rate_limiter.map(|limiter| limiter.http_gate(m.rule.id()));
     let mut result = kingfisher_scanner::validation::ValidationEngine::new(client, parser)
@@ -1310,7 +1409,7 @@ async fn timed_validate_single_match(
         .credential_uri_client(
             clients.credential_uri_client_policy(rule_tls_mode, allow_internal_ips),
         )
-        .timeout(validation_timeout)
+        .timeout(remaining_timeout)
         .retries(validation_retries)
         .http_fallbacks(clients.http_fallbacks)
         .http_request_gate(
@@ -1321,21 +1420,27 @@ async fn timed_validate_single_match(
         .max_response_bytes(if clients.unlimited_response { 0 } else { 1 << 20 })
         .allow_internal_ips(allow_internal_ips)
         .use_lax_tls(use_lax_tls)
-        .validate(&m.rule, &globals)
-        .await;
+        .cancel(cancel.cloned())
+        .validate_sync(&m.rule, &globals);
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(ValidationAbort::Canceled);
+    }
     if let Some(timer) = timer {
         timer.finish(result.outcome);
     }
     m.validation_outcome = result.outcome;
     apply_endpoint_variables(&m.rule, &mut m.dependent_captures, result.endpoint_variables());
     if let Some(validation) = result.analysis_data.take() {
-        BETTERLEAKS_ANALYSIS_CACHE.get_or_init(DashMap::new).insert(
-            fp,
-            CachedBetterleaksValidation {
-                result: validation,
-                evidence: result.take_betterleaks_evidence(),
-            },
-        );
+        BETTERLEAKS_ANALYSIS_CACHE
+            .get_or_init(|| RwLock::new(FxHashMap::default()))
+            .write()
+            .insert(
+                fp,
+                CachedBetterleaksValidation {
+                    result: validation,
+                    evidence: result.take_betterleaks_evidence(),
+                },
+            );
     }
     m.validation_success = result.outcome.is_verified_active();
     m.validation_response_status = result
@@ -1354,6 +1459,7 @@ async fn timed_validate_single_match(
 
     // 5. persist result for success path
     in_flight_guard.commit_and_clear(m);
+    Ok(())
 }
 
 pub(crate) use kingfisher_scanner::validation::engine::is_aws_session_token_rule;
@@ -1374,7 +1480,7 @@ fn populate_globals_from_captures(
             if is_reserved_trusted_endpoint_var(&upper) {
                 continue;
             }
-            globals.insert(upper.into(), Value::scalar(v.clone()));
+            globals.insert(upper, Value::scalar(v.clone()));
         }
     }
 
@@ -1636,11 +1742,32 @@ mod tests {
             .unwrap()
         });
 
+        let blocked = tokio::task::spawn_blocking(move || {
+            build_credential_uri_client(Duration::from_secs(5), false)
+                .unwrap()
+                .get(format!("http://{address}/challenge"))
+                .send()
+                .unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert!(kingfisher_scanner::validation::error_contains_ssrf_block(&blocked));
+
         for use_lax_tls in [false, true] {
-            let client = build_credential_uri_client(Duration::from_secs(5), use_lax_tls).unwrap();
-            let response = client.get(format!("http://{address}/challenge")).send().await.unwrap();
-            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
-            assert_eq!(response.url().path(), "/challenge");
+            let (status, path) = tokio::task::spawn_blocking(move || {
+                let client = build_credential_uri_client_with_ssrf(
+                    Duration::from_secs(5),
+                    use_lax_tls,
+                    true,
+                )
+                .unwrap();
+                let response = client.get(format!("http://{address}/challenge")).send().unwrap();
+                (response.status(), response.url().path().to_string())
+            })
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+            assert_eq!(path, "/challenge");
         }
         server.abort();
     }
@@ -1666,7 +1793,8 @@ mod tests {
 
     #[tokio::test]
     async fn http_credential_uri_rejects_plaintext_transport() {
-        let client = Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let client =
+            Client::builder().redirect(http_client::redirect::Policy::none()).build().unwrap();
         let result = validate_http_credential_uri(
             "http://alice:hunter2@service.internal/health",
             &client,
@@ -1682,7 +1810,8 @@ mod tests {
 
     #[tokio::test]
     async fn http_credential_uri_rejects_ambiguous_or_invalid_userinfo() {
-        let client = Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let client =
+            Client::builder().redirect(http_client::redirect::Policy::none()).build().unwrap();
         let cases = [
             (
                 "https://alice%3Aadmin:hunter2@service.invalid/protected",
@@ -1807,7 +1936,7 @@ mod tests {
 
         for mode in [TlsMode::Strict, TlsMode::Lax, TlsMode::Off] {
             let clients = ValidationClients::new(mode, true).unwrap();
-            let response = clients.client_for_rule(None).get(server.uri()).send().await.unwrap();
+            let response = clients.client_for_rule(None).get(server.uri()).send().unwrap();
             assert_eq!(response.status(), StatusCode::OK);
         }
     }
@@ -1916,23 +2045,25 @@ mod tests {
                 .unwrap()
         });
         for client in [
-            clients.pool.get_http(false, false),
-            clients.pool.get_http(true, false),
-            clients.pool.get_uri(false, false),
-            clients.pool.get_uri(true, false),
+            clients.pool.get_http(false, true).clone(),
+            clients.pool.get_http(true, true).clone(),
+            clients.pool.get_uri(false, true).clone(),
+            clients.pool.get_uri(true, true).clone(),
         ] {
-            let response =
-                tokio::time::timeout(Duration::from_secs(2), client.get(server.uri()).send())
-                    .await
-                    .expect("the HTTP client's own validation timeout must remain finite");
+            let uri = server.uri();
+            let response = kingfisher_scanner::validation::limits::timeout_sync(
+                Duration::from_secs(2),
+                move || client.get(uri).send(),
+            )
+            .expect("the HTTP client's own validation timeout must remain finite");
             assert!(response.unwrap_err().is_timeout());
         }
         assert!(clients.unlimited_response);
         assert!(!NetworkLimits::current().no_timeouts);
     }
 
-    #[tokio::test]
-    async fn waiter_timeout_preserves_owner_and_cached_result() {
+    #[test]
+    fn waiter_timeout_preserves_owner_and_cached_result() {
         let mut matched = OwnedBlobMatch {
             rule: Arc::new(aws_rule("test.waiter-timeout", false)),
             blob_id: crate::blob::BlobId::new(b"waiter-timeout"),
@@ -1949,19 +2080,19 @@ mod tests {
             ambiguous_dependencies: Default::default(),
             dependency_candidates: Default::default(),
         };
-        let _cache_lock = VALIDATION_CACHE_TEST_LOCK.read().await;
+        let _cache_lock = VALIDATION_CACHE_TEST_LOCK.read();
         let variables = FxHashMap::default();
         let fp = validation_dedup_key(&matched);
-        let owner = Arc::new(InFlightValidation {
-            notify: Notify::new(),
-            completed: AtomicBool::new(false),
-        });
-        IN_FLIGHT.get_or_init(DashMap::new).insert(fp, owner.clone());
+        let owner = Arc::new(InFlightValidation::new());
+        IN_FLIGHT
+            .get_or_init(|| RwLock::new(FxHashMap::default()))
+            .write()
+            .insert(fp, owner.clone());
         let parser = liquid::ParserBuilder::with_stdlib().build().unwrap();
         let clients = ValidationClients::new(TlsMode::Strict, true).unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            NetworkLimits { no_timeouts: true, ..Default::default() }.scope(validate_single_match(
+        let started = Instant::now();
+        NetworkLimits { no_timeouts: true, ..Default::default() }.sync_scope(|| {
+            validate_single_match(
                 &mut matched,
                 &parser,
                 &clients,
@@ -1973,14 +2104,16 @@ mod tests {
                 None,
                 &ProviderEndpointOverrides::default(),
                 1024,
-            )),
-        )
-        .await
-        .expect("a validation cache waiter must keep its own deadline");
+            );
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a validation cache waiter must keep its own deadline"
+        );
         assert_eq!(matched.validation_response_status, StatusCode::REQUEST_TIMEOUT);
-        assert!(Arc::ptr_eq(IN_FLIGHT.get().unwrap().get(&fp).unwrap().value(), &owner));
+        assert!(Arc::ptr_eq(IN_FLIGHT.get().unwrap().read().get(&fp).unwrap(), &owner));
         assert!(!owner.completed.load(Ordering::Acquire));
-        assert!(!VALIDATION_CACHE.get().unwrap().contains_key(&fp));
+        assert!(!VALIDATION_CACHE.get().unwrap().read().contains_key(&fp));
 
         // The owner can still publish its result, which a later occurrence reuses.
         matched.validation_success = true;
@@ -2001,11 +2134,10 @@ mod tests {
             None,
             &ProviderEndpointOverrides::default(),
             1024,
-        )
-        .await;
+        );
         assert!(matched.validation_success);
         assert_eq!(matched.validation_response_status, StatusCode::OK);
-        VALIDATION_CACHE.get().unwrap().remove(&fp);
+        VALIDATION_CACHE.get().unwrap().write().remove(&fp);
     }
 
     #[test]
@@ -2030,7 +2162,7 @@ mod tests {
         let mut globals = Object::new();
         populate_globals_from_captures(&mut globals, &captured_values);
 
-        assert!(globals.get("TOKEN").is_none());
+        assert!(!globals.contains_key("TOKEN"));
         assert_eq!(globals.get("CHECKSUM"), Some(Value::scalar("123456")).as_ref());
     }
 
@@ -2327,44 +2459,49 @@ mod tests {
             ));
         }
 
-        #[tokio::test]
-        async fn in_flight_owner_guard_preserves_newer_entry_and_clear_wakes_waiters() {
-            let _cache_lock = VALIDATION_CACHE_TEST_LOCK.write().await;
+        #[test]
+        fn in_flight_owner_guard_preserves_newer_entry_and_clear_wakes_waiters() {
+            let _cache_lock = VALIDATION_CACHE_TEST_LOCK.write();
             let fp = *blake3::hash(b"in-flight-identity-isolation-test").as_bytes();
-            let old_state = Arc::new(InFlightValidation {
-                notify: Notify::new(),
-                completed: AtomicBool::new(false),
-            });
-            let new_state = Arc::new(InFlightValidation {
-                notify: Notify::new(),
-                completed: AtomicBool::new(false),
-            });
+            let old_state = Arc::new(InFlightValidation::new());
+            let new_state = Arc::new(InFlightValidation::new());
 
             let mut old_guard = InFlightOwnerGuard::new(fp);
-            IN_FLIGHT.get_or_init(DashMap::new).insert(fp, Arc::clone(&old_state));
+            IN_FLIGHT
+                .get_or_init(|| RwLock::new(FxHashMap::default()))
+                .write()
+                .insert(fp, Arc::clone(&old_state));
             old_guard.claim(Arc::clone(&old_state));
 
             // Simulate a scan-boundary cache clear while a waiter is listening on old_state.
-            let old_wait = old_state.notify.notified();
-            tokio::pin!(old_wait);
-            old_wait.as_mut().enable();
+            let old_state_for_waiter = Arc::clone(&old_state);
+            let waiter = std::thread::spawn(move || {
+                old_state_for_waiter
+                    .wait_until_or_cancel(Some(Instant::now() + Duration::from_secs(1)), None)
+                    .unwrap()
+            });
             clear_validation_caches();
             assert!(old_state.completed.load(Ordering::Acquire));
-            tokio::time::timeout(Duration::from_secs(1), old_wait)
-                .await
-                .expect("clear_validation_caches must wake waiters on removed IN_FLIGHT entries");
+            assert!(
+                waiter.join().unwrap(),
+                "clear_validation_caches must wake waiters on removed IN_FLIGHT entries"
+            );
 
             // A newer scan inserts its own entry for the same fingerprint; dropping
             // the stale owner guard must NOT remove the newer entry.
-            IN_FLIGHT.get_or_init(DashMap::new).insert(fp, Arc::clone(&new_state));
+            IN_FLIGHT
+                .get_or_init(|| RwLock::new(FxHashMap::default()))
+                .write()
+                .insert(fp, Arc::clone(&new_state));
             drop(old_guard);
             let current = IN_FLIGHT
                 .get()
                 .unwrap()
+                .read()
                 .get(&fp)
+                .cloned()
                 .expect("dropping stale guard must not remove newer scan's IN_FLIGHT entry");
-            assert!(Arc::ptr_eq(current.value(), &new_state));
-            drop(current);
+            assert!(Arc::ptr_eq(&current, &new_state));
             clear_in_flight_validation(fp, &new_state);
         }
     }

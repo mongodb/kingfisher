@@ -1,9 +1,8 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 use anyhow::{Context, Result, anyhow, bail};
-use liquid::{Object, ValueView, model::Value};
-use serde::Deserialize;
-use url::Url;
+use kingfisher_core::url::Url;
+use kingfisher_rules::liquid::{Object, ValueView, model::Value};
 
 use crate::cli::global::GlobalArgs;
 
@@ -29,14 +28,24 @@ struct EndpointVars {
     values: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct EndpointConfigFile {
-    #[serde(default)]
-    endpoints: BTreeMap<String, String>,
-    #[serde(default)]
-    provider_endpoints: BTreeMap<String, String>,
-    #[serde(default)]
-    providers: BTreeMap<String, String>,
+fn parse_endpoint_config(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
+    let root: serde_json::Value = serde_json::from_slice(bytes)?;
+    let obj = root.as_object().ok_or_else(|| anyhow!("expected mapping at document root"))?;
+    let mut merged = BTreeMap::new();
+    for section in ["endpoints", "provider_endpoints", "providers"] {
+        let Some(value) = obj.get(section) else {
+            continue;
+        };
+        let entries =
+            value.as_object().ok_or_else(|| anyhow!("expected mapping for `{section}`"))?;
+        for (key, val) in entries {
+            let s = val
+                .as_str()
+                .ok_or_else(|| anyhow!("expected string value for `{section}.{key}`"))?;
+            merged.insert(key.clone(), s.to_owned());
+        }
+    }
+    Ok(merged)
 }
 
 impl ProviderEndpointOverrides {
@@ -73,12 +82,8 @@ impl EndpointVars {
             .with_context(|| format!("Failed to read endpoint config from {}", path.display()))?;
         let json = kingfisher_rules::yaml_slice_to_json_vec(&raw)
             .with_context(|| format!("Failed to parse endpoint config {}", path.display()))?;
-        let parsed: EndpointConfigFile = serde_json::from_slice(&json)
+        let merged = parse_endpoint_config(&json)
             .with_context(|| format!("Failed to parse endpoint config {}", path.display()))?;
-
-        let mut merged = parsed.endpoints;
-        merged.extend(parsed.provider_endpoints);
-        merged.extend(parsed.providers);
         Self::from_map(merged)
     }
 
@@ -140,7 +145,7 @@ impl EndpointVars {
     fn apply(&self, globals: &mut Object, overwrite_existing: bool) {
         for (name, value) in &self.values {
             if overwrite_existing || !globals.contains_key(name.as_str()) {
-                globals.insert(name.clone().into(), Value::scalar(value.clone()));
+                globals.insert(name.clone(), Value::scalar(value.clone()));
             }
         }
     }
@@ -439,7 +444,7 @@ pub(crate) fn access_map_api_url(provider: &str, raw: &str) -> Result<Url> {
 fn parse_url_or_assume_https(raw: &str) -> Result<Url> {
     match Url::parse(raw.trim()) {
         Ok(url) => Ok(url),
-        Err(url::ParseError::RelativeUrlWithoutBase) => {
+        Err(err) if err.is_relative_without_base() => {
             Url::parse(&format!("https://{}", raw.trim())).with_context(|| {
                 format!("Invalid endpoint URL '{}'. Use a full URL or hostname", raw)
             })

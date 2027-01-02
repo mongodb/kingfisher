@@ -5,7 +5,7 @@
 //! work, page count, and aggregate UTF-8 output.
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fs::File,
     io::Read,
     path::Path,
@@ -54,7 +54,8 @@ pub fn extract_pdf_text_with_limits(
     resources: ResourceLimits,
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let mut bytes = Vec::new();
-    resources.reader(File::open(path)?, MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    let mut file = File::open(path)?;
+    resources.read_to_end_limited(&mut file, MAX_BYTES as u64 + 1, &mut bytes)?;
     extract_pdf_text_from_bytes_with_limits(&bytes, resources)
 }
 
@@ -492,7 +493,7 @@ struct PdfDoc<'a> {
 impl<'a> PdfDoc<'a> {
     fn parse(data: &'a [u8], max_bytes: Option<usize>, control: &ScanControl) -> Result<Self> {
         let startxref = find_startxref(data, control)?.ok_or_else(|| {
-            tracing::debug!("Object load error: missing startxref");
+            log::debug!("Object load error: missing startxref");
             invalid_pdf()
         })?;
         let max_xref_entries =
@@ -773,7 +774,7 @@ impl<'a> PdfDoc<'a> {
         }
         if offset >= self.data.len() {
             if let Some(id) = expected {
-                tracing::debug!(
+                log::debug!(
                     "Object load error for {} {} at out-of-range offset {}",
                     id.0,
                     id.1,
@@ -789,7 +790,7 @@ impl<'a> PdfDoc<'a> {
             Some(n) => n,
             None => {
                 if let Some(id) = expected {
-                    tracing::debug!(
+                    log::debug!(
                         "Object load error for {} {} at offset {}: invalid object number",
                         id.0,
                         id.1,
@@ -805,7 +806,7 @@ impl<'a> PdfDoc<'a> {
             Some(g) => g,
             None => {
                 if let Some(id) = expected {
-                    tracing::debug!(
+                    log::debug!(
                         "Object load error for {} {} at offset {}: invalid generation",
                         id.0,
                         id.1,
@@ -818,7 +819,7 @@ impl<'a> PdfDoc<'a> {
         lex.skip_ws_and_comments();
         if lex.read_word() != b"obj" {
             if let Some(id) = expected {
-                tracing::debug!(
+                log::debug!(
                     "Object load error for {} {} at offset {}: missing obj keyword",
                     id.0,
                     id.1,
@@ -830,7 +831,7 @@ impl<'a> PdfDoc<'a> {
         if let Some(exp) = expected
             && (obj_num, generation) != exp
         {
-            tracing::debug!(
+            log::debug!(
                 "Object load error for {} {} at offset {}: found {} {}",
                 exp.0,
                 exp.1,
@@ -1756,22 +1757,26 @@ impl ToUnicodeMap {
     }
 
     fn insert_disjoint_range(
-        by_len: &mut BTreeMap<usize, BTreeMap<u32, BfRange>>,
+        by_len: &mut [Vec<BfRange>; 5],
         range: BfRange,
         total_ranges: &mut usize,
     ) -> Result<()> {
-        let map = by_len.entry(range.code_len).or_default();
+        let Some(vec) = by_len.get_mut(range.code_len) else {
+            return Ok(());
+        };
         // Collect overlapping existing intervals so first-seen entries preserve precedence while
         // keeping the stored intervals strictly disjoint for O(log R) binary search.
-        let mut overlaps: Vec<(u32, u32)> = Vec::new();
-        if let Some((&s, r)) = map.range(..=range.start).next_back()
-            && r.end >= range.start
-        {
-            overlaps.push((s, r.end));
+        let mut start_idx = vec.partition_point(|r| r.start <= range.start);
+        if start_idx > 0 && vec[start_idx - 1].end >= range.start {
+            start_idx -= 1;
         }
-        for (&s, r) in map.range(range.start..=range.end) {
-            if overlaps.last().is_none_or(|&(ls, _)| ls != s) {
-                overlaps.push((s, r.end));
+        let mut overlaps: Vec<(u32, u32)> = Vec::new();
+        for r in &vec[start_idx..] {
+            if r.start > range.end {
+                break;
+            }
+            if r.end >= range.start {
+                overlaps.push((r.start, r.end));
             }
         }
         if overlaps.is_empty() {
@@ -1779,29 +1784,33 @@ impl ToUnicodeMap {
                 return Err(ExtractionLimitExceeded::Bytes.into());
             }
             *total_ranges += 1;
-            map.insert(range.start, range);
+            vec.insert(start_idx, range);
             return Ok(());
         }
 
         let mut cur = range.start;
+        let mut insert_segment = |seg_start: u32, seg_end: u32| -> Result<()> {
+            if *total_ranges >= MAX_CMAP_ENTRIES {
+                return Err(ExtractionLimitExceeded::Bytes.into());
+            }
+            let offset = (seg_start - range.start) as usize;
+            let seg_len = (seg_end - seg_start) as usize + 1;
+            *total_ranges += 1;
+            let pos = vec.partition_point(|r| r.start < seg_start);
+            vec.insert(
+                pos,
+                BfRange {
+                    code_len: range.code_len,
+                    start: seg_start,
+                    end: seg_end,
+                    target: Self::slice_target(&range.target, offset, seg_len),
+                },
+            );
+            Ok(())
+        };
         for (ov_start, ov_end) in overlaps {
             if cur < ov_start {
-                let seg_end = ov_start - 1;
-                if *total_ranges >= MAX_CMAP_ENTRIES {
-                    return Err(ExtractionLimitExceeded::Bytes.into());
-                }
-                let offset = (cur - range.start) as usize;
-                let seg_len = (seg_end - cur) as usize + 1;
-                *total_ranges += 1;
-                map.insert(
-                    cur,
-                    BfRange {
-                        code_len: range.code_len,
-                        start: cur,
-                        end: seg_end,
-                        target: Self::slice_target(&range.target, offset, seg_len),
-                    },
-                );
+                insert_segment(cur, ov_start - 1)?;
             }
             if ov_end >= range.end {
                 return Ok(());
@@ -1812,21 +1821,7 @@ impl ToUnicodeMap {
             }
         }
         if cur <= range.end {
-            if *total_ranges >= MAX_CMAP_ENTRIES {
-                return Err(ExtractionLimitExceeded::Bytes.into());
-            }
-            let offset = (cur - range.start) as usize;
-            let seg_len = (range.end - cur) as usize + 1;
-            *total_ranges += 1;
-            map.insert(
-                cur,
-                BfRange {
-                    code_len: range.code_len,
-                    start: cur,
-                    end: range.end,
-                    target: Self::slice_target(&range.target, offset, seg_len),
-                },
-            );
+            insert_segment(cur, range.end)?;
         }
         Ok(())
     }
@@ -1834,7 +1829,7 @@ impl ToUnicodeMap {
     fn parse(bytes: &[u8], control: &ScanControl) -> Result<Self> {
         let mut map = Self::default();
         let tokens = tokenize_cmap(bytes, control)?;
-        let mut ranges_by_len: BTreeMap<usize, BTreeMap<u32, BfRange>> = BTreeMap::new();
+        let mut ranges_by_len: [Vec<BfRange>; 5] = std::array::from_fn(|_| Vec::new());
         let mut total_entries = 0usize;
         let mut total_ranges = 0usize;
         let mut i = 0usize;
@@ -1952,9 +1947,9 @@ impl ToUnicodeMap {
                 _ => i += 1,
             }
         }
-        map.bf_ranges = ranges_by_len.into_values().flat_map(|m| m.into_values()).collect();
+        map.bf_ranges = ranges_by_len.into_iter().flatten().collect();
         // Sort and coalesce codespace intervals per code length for fast binary search.
-        map.codespaces.sort_unstable();
+        kingfisher_core::sort_stable(&mut map.codespaces);
         let mut merged_cs: Vec<(usize, u32, u32)> = Vec::with_capacity(map.codespaces.len());
         for (len, lo, hi) in map.codespaces {
             if lo > hi {
@@ -1970,7 +1965,7 @@ impl ToUnicodeMap {
             }
         }
         map.codespaces = merged_cs;
-        map.code_lengths.sort_unstable();
+        kingfisher_core::sort_stable(&mut map.code_lengths);
         Ok(map)
     }
 

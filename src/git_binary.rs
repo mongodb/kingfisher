@@ -23,14 +23,15 @@ use gix::{
     },
     remote::{Direction, fetch::Tags},
 };
-use tracing::debug;
-use url::Url;
+use kingfisher_core::url::Url;
+use log::debug;
 
 use crate::{git_auth::GitAuth, git_url::GitUrl};
 
 mod http;
 mod local;
 mod ssh;
+mod wire;
 
 const DEFAULT_GIT_CLONE_TIMEOUT_SECS: u64 = 1200;
 const DEFAULT_GIT_UPDATE_TIMEOUT_SECS: u64 = 600;
@@ -300,11 +301,7 @@ impl Git {
         );
         let mut cleanup = None;
         let result = (|| -> Result<()> {
-            let kind = if matches!(mode, CloneMode::Checkout) {
-                gix::create::Kind::WithWorktree
-            } else {
-                gix::create::Kind::Bare
-            };
+            let bare = !matches!(mode, CloneMode::Checkout);
             let absolute = std::path::absolute(output_dir)?;
             ensure!(absolute.parent().is_some(), "Cannot clone into a filesystem root");
             if let Ok(metadata) = std::fs::symlink_metadata(&absolute) {
@@ -321,16 +318,7 @@ impl Git {
             std::fs::create_dir_all(absolute.parent().context("Clone destination has no parent")?)
                 .context("Failed to create clone parent directories")?;
             operation.check()?;
-            let mut repo = gix::ThreadSafeRepository::init_opts(
-                &absolute,
-                kind,
-                gix::create::Options {
-                    destination_must_be_empty: Some(true),
-                    ..Default::default()
-                },
-                open_options(),
-            )?
-            .to_thread_local();
+            let mut repo = init_empty_repository(&absolute, bare)?;
             // Only arm cleanup after init has verified an empty destination. Resolve
             // the actual target once; never delete a caller's preexisting repository.
             cleanup = Some(CloneDestination::new(&absolute)?);
@@ -455,7 +443,7 @@ impl Git {
         initial: bool,
     ) -> Result<RemoteHead> {
         operation.check()?;
-        let (mut url, version) = remote.sanitized_url_and_version(Direction::Fetch)?;
+        let (mut url, version) = sanitized_url_and_version(repo, remote)?;
         // HTTP credentials never enter URLs, including URL rewrites. An SSH
         // username is routing information and must be retained (e.g. git@host).
         if matches!(url.scheme, gix::url::Scheme::Http | gix::url::Scheme::Https) {
@@ -463,7 +451,7 @@ impl Git {
             url.set_password(None);
         }
         if url.scheme == gix::url::Scheme::Ssh {
-            let (transport, process) = ssh::connect(
+            let (mut conn, process) = ssh::connect(
                 repo,
                 url,
                 version,
@@ -471,8 +459,10 @@ impl Git {
                 Arc::clone(&operation.interrupt),
                 Arc::clone(&operation.budget),
             )?;
+            let mut transport =
+                wire::Transport::Stream { reader: &mut conn.reader, writer: &mut conn.writer };
             return self
-                .receive(repo, remote, Box::new(transport), extra, initial, operation)
+                .receive(repo, remote, &mut transport, version, extra, initial, operation)
                 .map_err(|error| process.explain(error));
         }
         if url.scheme == gix::url::Scheme::File {
@@ -524,17 +514,18 @@ impl Git {
             matches!(url.scheme, gix::url::Scheme::Http | gix::url::Scheme::Https),
             "Only HTTP(S), SSH and filesystem Git transports are supported"
         );
-        let backend = http::Http::new(
+        let mut backend = http::Http::new(
             repo,
             remote,
+            &url,
+            self.auth.clone(),
             self.ignore_certs,
             operation.deadline,
+            Arc::clone(&operation.interrupt),
             Arc::clone(&operation.budget),
         )?;
-        let transport = gix::protocol::transport::client::blocking_io::http::Transport::new_http(
-            backend, url, version, false,
-        );
-        self.receive(repo, remote, Box::new(transport), extra, initial, operation)
+        let mut transport = wire::Transport::Http(&mut backend);
+        self.receive(repo, remote, &mut transport, version, extra, initial, operation)
     }
 
     fn fetch_tag_clone(
@@ -561,83 +552,79 @@ impl Git {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn receive(
         &self,
         repo: &gix::Repository,
         remote: &gix::Remote<'_>,
-        transport: Box<dyn gix::protocol::transport::client::blocking_io::Transport + Send>,
+        transport: &mut wire::Transport<'_>,
+        version: wire::Protocol,
         extra: &[gix::refspec::RefSpec],
         initial: bool,
         operation: &Operation,
     ) -> Result<RemoteHead> {
-        let auth = self.auth.clone();
-        let connection = remote
-            .to_connection_with_transport(transport)
-            .with_credentials(move |action| auth.credentials(action))
-            // Suppress gix's default option resolution, which could install proxy helpers.
-            .with_transport_options(Box::new(()));
         let selected = narrow_clone_ref(remote, initial);
-        let mut fetch_extra = extra.to_vec();
-        if initial && selected.is_none() {
-            fetch_extra.push(parse_refspec("HEAD")?);
-        }
-        let prepared = connection.prepare_fetch(
-            gix::progress::Discard,
-            gix::remote::ref_map::Options {
-                prefix_from_spec_as_filter_on_remote: false,
-                extra_refspecs: fetch_extra,
-                ..Default::default()
-            },
-        )?;
+        let handshake = wire::handshake(transport, version, &operation.interrupt)?;
         if let Some(name) = selected
             && let Some(short) = name.strip_prefix(b"refs/heads/")
-            && !prepared.ref_map().remote_refs.iter().any(|reference| reference.unpack().0 == name)
+            && !handshake.has_ref(name)
         {
             let mut tag = BString::from("refs/tags/");
             tag.extend_from_slice(short);
             ensure!(
-                prepared.ref_map().remote_refs.iter().any(|reference| reference.unpack().0 == tag),
+                handshake.has_ref(tag.as_bstr()),
                 "Remote branch or tag '{short}' was not found",
                 short = short.as_bstr(),
             );
-            // Preparation only advertises refs. Reconnect with the exact tag
-            // selection before importing any objects or updating references.
-            drop(prepared);
+            // Preparation only advertises refs. Close any stateful stream and reconnect
+            // with the exact tag selection before importing any objects or updating refs.
+            wire::close_without_fetch(transport);
             return self.fetch_tag_clone(repo, remote, tag.as_bstr(), extra, operation);
         }
-        // Like Git's and gix's clone implementations, store the initial refs in one
-        // packed-refs transaction instead of thousands of loose files. Fetches into
-        // existing repositories keep the normal loose-ref/reflog behavior.
-        let outcome = prepared
-            .with_write_packed_refs_only(initial)
-            .receive(gix::progress::Discard, &operation.interrupt)?;
+        let head = wire::fetch_from_handshake(
+            repo,
+            remote,
+            transport,
+            &handshake,
+            extra,
+            initial,
+            initial && selected.is_none(),
+            &operation.interrupt,
+        )?;
         operation.check()?;
-        check_fetch_updates(&outcome, remote)?;
-        let names = outcome
-            .ref_map
-            .remote_refs
-            .iter()
-            .map(|reference| reference.unpack().0.to_owned())
-            .collect::<Vec<_>>();
-        local::prune(repo, remote.refspecs(Direction::Fetch), &names)?;
-        let mut head = RemoteHead::default();
-        for reference in outcome.ref_map.remote_refs {
-            use gix::protocol::handshake::Ref;
-            if reference.unpack().0 != "HEAD" {
-                continue;
-            }
-            head = match reference {
-                Ref::Symbolic { target, object, .. } => {
-                    RemoteHead { target: Some(target), id: Some(object) }
-                }
-                Ref::Unborn { target, .. } => RemoteHead { target: Some(target), id: None },
-                Ref::Direct { object, .. } | Ref::Peeled { object, .. } => {
-                    RemoteHead { target: None, id: Some(object) }
-                }
-            };
-        }
         Ok(head)
     }
+}
+
+fn sanitized_url_and_version(
+    repo: &gix::Repository,
+    remote: &gix::Remote<'_>,
+) -> Result<(gix::Url, wire::Protocol)> {
+    let version = wire::Protocol::from_config(repo)?;
+    let url = remote
+        .url(Direction::Fetch)
+        .context("The fetch url was missing - cannot establish a connection")?
+        .to_owned();
+    let config = repo.config_snapshot();
+    let scheme_name = url.scheme.as_str();
+    let policy = config
+        .string(&format!("protocol.{scheme_name}.allow"))
+        .or_else(|| config.string("protocol.allow"));
+    let allowed = match policy.as_deref() {
+        Some(value) if value.eq_ignore_ascii_case(b"always") => true,
+        Some(value) if value.eq_ignore_ascii_case(b"never") => false,
+        Some(value) if value.eq_ignore_ascii_case(b"user") => true,
+        _ => matches!(
+            url.scheme,
+            gix::url::Scheme::Http
+                | gix::url::Scheme::Https
+                | gix::url::Scheme::Ssh
+                | gix::url::Scheme::File
+                | gix::url::Scheme::Git
+        ),
+    };
+    ensure!(allowed, "Protocol {:?} is denied per configuration", url.scheme);
+    Ok((url, version))
 }
 
 /// Only initial single-ref clones use an exact source-to-itself mapping. Tags
@@ -660,41 +647,6 @@ fn narrow_clone_ref<'a>(remote: &'a gix::Remote<'_>, initial: bool) -> Option<&'
         }
         _ => None,
     }
-}
-
-fn check_fetch_updates(
-    outcome: &gix::remote::fetch::Outcome,
-    remote: &gix::Remote<'_>,
-) -> Result<()> {
-    use gix::remote::fetch::{Status, refs::update::Mode};
-    let updates = match &outcome.status {
-        Status::NoPackReceived { update_refs, .. } | Status::Change { update_refs, .. } => {
-            update_refs
-        }
-    };
-    for (update, mapping, spec, _) in updates.iter_mapping_updates(
-        &outcome.ref_map.mappings,
-        &outcome.ref_map.refspecs,
-        &outcome.ref_map.extra_refspecs,
-    ) {
-        match &update.mode {
-            Mode::NoChangeNeeded
-            | Mode::FastForward
-            | Mode::Forced
-            | Mode::New
-            | Mode::ImplicitTagNotSentByRemote => {}
-            // Like Git's auto-follow, retain existing local tags even if the
-            // advertised tag moved. Explicit --tags/refspec updates still fail.
-            Mode::RejectedTagUpdate
-                if remote.fetch_tags() == Tags::Included
-                    && mapping.spec_index.implicit_index().is_some()
-                    && spec
-                        .is_some_and(|spec| Some(spec.to_ref()) == Tags::Included.to_refspec()) => {
-            }
-            mode => anyhow::bail!("Git fetch rejected reference update: {mode}"),
-        }
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -814,38 +766,159 @@ fn checkout(repo: &gix::Repository, interrupt: &AtomicBool) -> Result<()> {
         return Ok(());
     };
     let tree = id.object()?.peel_to_tree()?.id;
-    let mut index = repo.index_from_tree(&tree)?;
-    let mut options =
-        repo.checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)?;
-    options.destination_is_initially_empty = true;
-    // Repository attributes may name external smudge/process drivers. Native
-    // checkout keeps built-in conversions without executing arbitrary helpers.
-    options.filters.options_mut().drivers.clear();
-    let outcome = gix::worktree::state::checkout(
-        &mut index,
-        repo.workdir().context("Clone has no working tree")?,
-        repo.objects.clone().into_arc()?,
-        &gix::progress::Discard,
-        &gix::progress::Discard,
-        interrupt,
-        options,
-    )?;
-    ensure!(
-        outcome.errors.is_empty(),
-        "Git checkout did not complete: {} errors",
-        outcome.errors.len()
-    );
+    let entries = crate::git_index::collect_tree_entries(repo, tree)?;
+    let workdir = repo.workdir().context("Clone has no working tree")?;
+    let mut collisions = 0usize;
+
+    for entry in &entries {
+        ensure!(!interrupt.load(Ordering::Relaxed), "Git checkout interrupted");
+        let mode = entry.mode;
+        if !matches!(
+            mode,
+            crate::git_index::MODE_FILE
+                | crate::git_index::MODE_FILE_EXECUTABLE
+                | crate::git_index::MODE_SYMLINK
+        ) {
+            continue;
+        }
+        let rel_path = gix::path::from_bstr(entry.path.as_bstr())?;
+        if rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                ) || matches!(c, std::path::Component::Normal(name) if is_unsafe_checkout_component(name))
+            })
+        {
+            anyhow::bail!("Git checkout refused unsafe path: {}", rel_path.display());
+        }
+        // Walk and create parent directories one component at a time so a
+        // previously checked-out symlink or file at an ancestor path cannot
+        // redirect writes outside the working tree.
+        let mut cur = workdir.to_path_buf();
+        let mut ancestor_collided = false;
+        let components: Vec<_> = rel_path.components().collect();
+        for comp in &components[..components.len().saturating_sub(1)] {
+            cur.push(comp);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    collisions += 1;
+                    ancestor_collided = true;
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&cur)?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if ancestor_collided {
+            continue;
+        }
+        let dest = workdir.join(rel_path.as_ref());
+
+        let blob = repo.find_blob(entry.id)?;
+        if mode == crate::git_index::MODE_SYMLINK {
+            let target = gix::path::from_bstr(blob.data.as_bstr())?;
+            let link_result = checkout_symlink(target.as_ref(), &dest);
+            match link_result {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    collisions += 1;
+                }
+                Err(err) => return Err(err.into()),
+            }
+            continue;
+        }
+
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                file.write_all(&blob.data)?;
+                #[cfg(unix)]
+                if mode == crate::git_index::MODE_FILE_EXECUTABLE {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mut perms = file.metadata()?.permissions();
+                    perms.set_mode(perms.mode() | 0o111);
+                    file.set_permissions(perms)?;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                collisions += 1;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
     // Like `git clone`, keep the checkout when paths differ only by case on a
     // case-insensitive filesystem; one of the colliding paths is still scanned.
-    if !outcome.collisions.is_empty() {
-        debug!(
-            "Git checkout skipped {} path(s) colliding on this filesystem",
-            outcome.collisions.len()
-        );
+    if collisions > 0 {
+        debug!("Git checkout skipped {} path(s) colliding on this filesystem", collisions);
     }
     ensure!(!interrupt.load(Ordering::Relaxed), "Git checkout interrupted");
-    index.write(Default::default(), Default::default())?;
+    crate::git_index::write_index_v2(&repo.index_path(), repo.object_hash(), &entries)?;
     Ok(())
+}
+
+fn is_hfs_ignorable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Reject `.git` and NTFS / HFS+ filesystem aliases that resolve to `.git`
+/// (trailing dots/spaces, Windows 8.3 `GIT~<digits>` short names, HFS+ default-ignorable
+/// Unicode code points, and embedded NUL or directory separators).
+fn is_unsafe_checkout_component(name: &std::ffi::OsStr) -> bool {
+    let raw = name.to_string_lossy();
+    if raw.contains(['\0', '/', '\\']) {
+        return true;
+    }
+    let normalized: String = raw.chars().filter(|&ch| !is_hfs_ignorable(ch)).collect();
+    let trimmed = normalized.trim_end_matches(['.', ' ']);
+    if trimmed.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    // Windows NTFS 8.3 short-name alias for `.git` (e.g. `GIT~1`, `git~1234`, `git~1.`).
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("git~")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn checkout_symlink(target: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, dest)
+    }
+    #[cfg(windows)]
+    {
+        // On Windows without Developer Mode, symlink creation fails with ERROR_PRIVILEGE_NOT_HELD;
+        // match Git's `core.symlinks = false` fallback by writing the link target as a plain file.
+        match std::os::windows::fs::symlink_file(target, dest) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
+            Err(_) => {
+                use std::io::Write as _;
+                let mut file =
+                    std::fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
+                file.write_all(target.to_string_lossy().as_bytes())
+            }
+        }
+    }
 }
 
 /// Remove credentials embedded by older Bitbucket clones before opening any remote.
@@ -973,6 +1046,49 @@ impl Drop for Operation {
     }
 }
 
+/// Initialize an empty bare or worktree Git repository directly without calling
+/// `gix::create`, avoiding embedding Git's sample hook scripts in the binary.
+fn init_empty_repository(path: &Path, bare: bool) -> Result<gix::Repository> {
+    if path.exists() {
+        ensure!(
+            path.is_dir(),
+            "Refusing to initialize non-directory path '{}' as a Git repository",
+            path.display()
+        );
+        ensure!(
+            std::fs::read_dir(path)?.next().is_none(),
+            "Refusing to initialize non-empty directory '{}' as a Git repository",
+            path.display()
+        );
+    } else {
+        std::fs::create_dir(path)
+            .with_context(|| format!("Failed to create repository directory {}", path.display()))?;
+    }
+
+    let git_dir = if bare { path.to_path_buf() } else { path.join(".git") };
+    for rel in ["objects/info", "objects/pack", "refs/heads", "refs/tags", "info"] {
+        std::fs::create_dir_all(git_dir.join(rel))?;
+    }
+    std::fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n")?;
+
+    let mut config = String::from("[core]\n\trepositoryformatversion = 0\n");
+    config.push_str(if cfg!(unix) { "\tfilemode = true\n" } else { "\tfilemode = false\n" });
+    config.push_str(if bare {
+        "\tbare = true\n"
+    } else {
+        "\tbare = false\n\tlogallrefupdates = true\n"
+    });
+    if cfg!(any(target_os = "macos", windows)) {
+        config.push_str("\tignorecase = true\n");
+    }
+    if cfg!(target_os = "macos") {
+        config.push_str("\tprecomposeunicode = true\n");
+    }
+    std::fs::write(git_dir.join("config"), config.as_bytes())?;
+
+    Ok(gix::ThreadSafeRepository::open_opts(path, open_options())?.to_thread_local())
+}
+
 struct CloneDestination {
     path: PathBuf,
     keep: bool,
@@ -997,6 +1113,34 @@ impl Drop for CloneDestination {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkout_rejects_dotgit_ntfs_and_hfs_aliases() {
+        for bad in [
+            ".git",
+            ".GIT",
+            ".git.",
+            ".git ",
+            ".git. ",
+            "GIT~1",
+            "git~1234",
+            "GIT~1.",
+            ".g\u{200C}it",
+            ".git\u{FEFF}",
+            "sub\\evil",
+        ] {
+            assert!(
+                is_unsafe_checkout_component(std::ffi::OsStr::new(bad)),
+                "expected unsafe component for {bad:?}"
+            );
+        }
+        for ok in [".gitignore", ".github", "git", "git~backup", "normal.txt"] {
+            assert!(
+                !is_unsafe_checkout_component(std::ffi::OsStr::new(ok)),
+                "expected safe component for {ok:?}"
+            );
+        }
+    }
 
     #[test]
     fn provider_hosts_are_normalized_and_github_matching_is_exact() {

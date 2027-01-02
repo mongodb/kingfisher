@@ -1,17 +1,19 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use futures::{StreamExt, stream};
+use kingfisher_scanner::validation::{
+    http_client::{self, Client, StatusCode},
+    limits::{run_bounded_unordered_sync, timeout_sync},
+};
+use log::{debug, warn};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::{Client, StatusCode};
 use serde_json::Value;
-use tracing::{debug, warn};
 
 macro_rules! verbose_warn {
     ($($arg:tt)*) => {
-        if tracing::level_enabled!(tracing::Level::DEBUG) {
+        if log::log_enabled!(log::Level::Debug) {
             warn!($($arg)*);
         }
     };
@@ -61,16 +63,16 @@ use super::{
     build_recommendations,
 };
 
-pub async fn map_access_with_options(
+pub fn map_access_with_options(
     credential_path: Option<&Path>,
     options: &BlastRadiusOptions,
 ) -> Result<AccessMapResult> {
     let path = credential_path.ok_or_else(|| anyhow!("GCP access-map requires a key.json path"))?;
     let data = std::fs::read_to_string(path).context("Failed to read credential file")?;
-    map_access_from_json_with_options(&data, options).await
+    map_access_from_json_with_options(&data, options)
 }
 
-pub async fn map_access_from_json_with_options(
+pub fn map_access_from_json_with_options(
     data: &str,
     options: &BlastRadiusOptions,
 ) -> Result<AccessMapResult> {
@@ -83,8 +85,7 @@ pub async fn map_access_from_json_with_options(
     )?;
     let validator = GcpValidator::global()?;
     let token_context = validator
-        .get_access_token_from_sa_json(data)
-        .await
+        .get_access_token_from_sa_json_sync(data)
         .context("Failed to mint GCP access token")?;
     let http_client = validator.client().clone();
 
@@ -94,7 +95,7 @@ pub async fn map_access_from_json_with_options(
         if token_context.project_id.is_empty() { None } else { Some(token_context.project_id) };
 
     let sa_metadata =
-        match fetch_service_account_metadata(&http_client, &access_token, &client_email).await {
+        match fetch_service_account_metadata(&http_client, &access_token, &client_email) {
             Ok(meta) => meta,
             Err(err) => {
                 verbose_warn!("GCP access-map: failed to fetch service account metadata: {err}");
@@ -115,7 +116,6 @@ pub async fn map_access_from_json_with_options(
                     &client_email,
                     key_id,
                 )
-                .await
             }
             _ => None,
         };
@@ -127,8 +127,8 @@ pub async fn map_access_from_json_with_options(
     let mut roles = Vec::new();
     let mut role_entries: Vec<(String, String)> = Vec::new();
     let mut iam_bindings = Vec::new();
-    let mut role_permissions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut scope_projects: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+    let mut role_permissions: HashMap<String, Vec<String>> = HashMap::new();
+    let mut scope_projects: HashMap<String, HashSet<String>> = HashMap::new();
     let mut principal_attributes = BTreeMap::new();
     if let Some(unique_id) = sa_metadata.unique_id.as_ref() {
         principal_attributes.insert("unique_id".into(), unique_id.clone());
@@ -168,8 +168,7 @@ pub async fn map_access_from_json_with_options(
             .hierarchy
             .push(HierarchyScope { kind: "project".into(), id: format!("projects/{project}") });
     }
-    let policy = Box::pin(fetch_project_policy(&http_client, &access_token, project_id.as_deref()))
-        .await
+    let policy = fetch_project_policy(&http_client, &access_token, project_id.as_deref())
         .unwrap_or_else(|_| {
             authorization_evidence.limitations.push(
                 "The project IAM policy lookup failed; continuing with partial access evidence."
@@ -197,7 +196,6 @@ pub async fn map_access_from_json_with_options(
 
     if let Some(project) = project_id.as_deref() {
         let ancestors = fetch_project_ancestry(&http_client, &access_token, project)
-            .await
             .unwrap_or_else(|e| {
                 verbose_warn!("GCP access-map: failed to fetch project ancestry: {e}");
                 authorization_evidence
@@ -216,7 +214,6 @@ pub async fn map_access_from_json_with_options(
                 .hierarchy
                 .push(HierarchyScope { kind: ancestor.kind.clone(), id: scope.clone() });
             if let Some(policy) = fetch_ancestor_policy(&http_client, &access_token, &ancestor)
-                .await
                 .unwrap_or_else(|_| {
                     authorization_evidence.limitations.push(format!(
                         "The {} IAM policy lookup for {} failed; continuing with partial access evidence.",
@@ -258,7 +255,6 @@ pub async fn map_access_from_json_with_options(
             (permissions.clone(), false)
         } else {
             let permissions = fetch_role_permissions(&http_client, &access_token, &role_name)
-                .await
                 .unwrap_or_else(|e| {
                     verbose_warn!("Failed to expand permissions for {role_name}: {e}");
                     authorization_evidence.limitations.push(format!(
@@ -294,7 +290,6 @@ pub async fn map_access_from_json_with_options(
         && let Some(project) = project_id.as_deref()
     {
         let mut tested_permissions = test_project_permissions(&http_client, &access_token, project)
-            .await
             .unwrap_or_else(|e| {
                 verbose_warn!("GCP access-map: failed testIamPermissions fallback: {e}");
                 Vec::new()
@@ -309,7 +304,6 @@ pub async fn map_access_from_json_with_options(
                 project,
                 &client_email,
             )
-            .await
             .unwrap_or_else(|e| {
                 verbose_warn!(
                     "GCP access-map: failed serviceAccount testIamPermissions fallback: {e}"
@@ -352,7 +346,6 @@ pub async fn map_access_from_json_with_options(
 
     if let Some(project) = project_id.as_deref() {
         match fetch_service_account_iam_policy(&http_client, &access_token, project, &client_email)
-            .await
         {
             Ok(Some(policy)) => collect_iam_bindings(
                 &policy,
@@ -374,15 +367,14 @@ pub async fn map_access_from_json_with_options(
     crate::util::stable_partition_vec(&mut iam_bindings, |binding| {
         binding.kind == "service_account_binding"
     });
-    let impersonation_notes = Box::pin(add_incoming_impersonation_evidence(
+    let impersonation_notes = add_incoming_impersonation_evidence(
         &http_client,
         &access_token,
         &client_email,
         &iam_bindings,
         &mut role_permissions,
         &mut authorization_evidence,
-    ))
-    .await;
+    );
 
     let mut resources = Vec::new();
     let project_scopes = select_project_scopes(project_id.as_deref(), &options.gcp_projects)?;
@@ -390,7 +382,7 @@ pub async fn map_access_from_json_with_options(
         let scoped_roles = if project_id.as_deref() == Some(project.as_str()) {
             roles.clone()
         } else {
-            let (scoped_roles, bindings) = Box::pin(collect_additional_project_roles(
+            let (scoped_roles, bindings) = collect_additional_project_roles(
                 &http_client,
                 &access_token,
                 project,
@@ -398,45 +390,39 @@ pub async fn map_access_from_json_with_options(
                 &mut role_permissions,
                 &mut authorization_evidence,
                 &mut scope_projects,
-            ))
-            .await;
+            );
             iam_bindings.extend(bindings);
             roles.extend(scoped_roles.iter().cloned());
             scoped_roles
         };
-        resources.extend(
-            Box::pin(enumerate_resources(
-                &http_client,
-                &access_token,
-                project,
-                &classify_permissions(&scoped_roles),
-                &scoped_roles,
-                &mut authorization_evidence,
-            ))
-            .await,
-        );
+        resources.extend(enumerate_resources(
+            &http_client,
+            &access_token,
+            project,
+            &classify_permissions(&scoped_roles),
+            &scoped_roles,
+            &mut authorization_evidence,
+        ));
     }
     let mut seen_policies = HashSet::new();
     authorization_evidence.policies.retain(|policy| seen_policies.insert(policy.id.clone()));
     let mut seen_bindings = HashSet::new();
     iam_bindings.retain(|binding| seen_bindings.insert(binding.id.clone()));
-    let target_bindings = Box::pin(fetch_visible_service_account_bindings(
+    let target_bindings = fetch_visible_service_account_bindings(
         &http_client,
         &access_token,
         &client_email,
         &resources,
         &roles,
         &mut authorization_evidence,
-    ))
-    .await;
-    Box::pin(add_impersonation_binding_policy_evidence(
+    );
+    add_impersonation_binding_policy_evidence(
         &http_client,
         &access_token,
         &target_bindings,
         &mut role_permissions,
         &mut authorization_evidence,
-    ))
-    .await;
+    );
     iam_bindings.extend(target_bindings);
     let reachable_targets = add_outgoing_impersonation_paths_with_scopes(
         &client_email,
@@ -444,15 +430,14 @@ pub async fn map_access_from_json_with_options(
         &mut authorization_evidence,
         &scope_projects,
     );
-    let impersonated = Box::pin(build_outgoing_impersonation_impacts(
+    let impersonated = build_outgoing_impersonation_impacts(
         &http_client,
         &access_token,
         &reachable_targets,
         &iam_bindings,
         &mut role_permissions,
         &mut authorization_evidence,
-    ))
-    .await;
+    );
     roles.extend(impersonated.roles);
     resources.extend(impersonated.resources);
     authorization_evidence.role_impacts = impersonated.impacts;
@@ -512,7 +497,7 @@ pub async fn map_access_from_json_with_options(
     })
 }
 
-async fn fetch_service_account_key_last_used(
+fn fetch_service_account_key_last_used(
     client: &Client,
     token: &str,
     endpoint: &str,
@@ -544,13 +529,15 @@ async fn fetch_service_account_key_last_used(
         .query(&[("filter", filter.as_str()), ("pageSize", "1")])
         .timeout(KEY_USAGE_LOOKUP_TIMEOUT)
         .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
+        .and_then(http_client::Response::error_for_status)
         .inspect_err(|error| {
-            debug!(status = ?error.status(), "GCP access-map: service account key usage lookup failed");
+            debug!(
+                "GCP access-map: service account key usage lookup failed status={:?}",
+                error.status()
+            );
         })
         .ok()?;
-    let body: Value = response.json().await.ok()?;
+    let body: Value = response.json().ok()?;
     let activity = body["activities"].as_array()?.iter().find(|activity| {
         activity["activityType"].as_str() == Some(SERVICE_ACCOUNT_KEY_ACTIVITY)
             && activity["fullResourceName"].as_str() == Some(resource.as_str())
@@ -564,7 +551,7 @@ async fn fetch_service_account_key_last_used(
         .map(|(ts, offset)| offset.to_datetime(ts).date().to_string())
 }
 
-async fn fetch_project_policy(
+fn fetch_project_policy(
     client: &Client,
     token: &str,
     project_id: Option<&str>,
@@ -577,10 +564,9 @@ async fn fetch_project_policy(
         .post(&url)
         .bearer_auth(token)
         .json(&serde_json::json!({ "options": { "requestedPolicyVersion": 3 } }))
-        .send()
-        .await?;
+        .send()?;
     let status_v3 = resp_v3.status();
-    let body_v3 = resp_v3.bytes().await?;
+    let body_v3 = resp_v3.bytes()?;
 
     if status_v3.is_success() {
         let json = serde_json::from_slice(&body_v3)?;
@@ -595,10 +581,9 @@ async fn fetch_project_policy(
     }
 
     if status_v3 == StatusCode::FORBIDDEN || status_v3 == StatusCode::BAD_REQUEST {
-        let resp_v1 =
-            client.post(&url).bearer_auth(token).json(&serde_json::json!({})).send().await?;
+        let resp_v1 = client.post(&url).bearer_auth(token).json(&serde_json::json!({})).send()?;
         let status_v1 = resp_v1.status();
-        let body_v1 = resp_v1.bytes().await?;
+        let body_v1 = resp_v1.bytes()?;
 
         if status_v1.is_success() {
             let json = serde_json::from_slice(&body_v1)?;
@@ -633,19 +618,15 @@ async fn fetch_project_policy(
     ))
 }
 
-async fn fetch_project_ancestry(
-    client: &Client,
-    token: &str,
-    project_id: &str,
-) -> Result<Vec<Ancestor>> {
+fn fetch_project_ancestry(client: &Client, token: &str, project_id: &str) -> Result<Vec<Ancestor>> {
     let url = format!(
         "https://cloudresourcemanager.googleapis.com/v1/projects/{}:getAncestry",
         project_id
     );
 
-    let resp = client.post(url).bearer_auth(token).json(&serde_json::json!({})).send().await?;
+    let resp = client.post(url).bearer_auth(token).json(&serde_json::json!({})).send()?;
     let status = resp.status();
-    let body = resp.bytes().await?;
+    let body = resp.bytes()?;
 
     if let Some(disabled) = service_disabled_message(&body)? {
         verbose_warn!(
@@ -683,7 +664,7 @@ async fn fetch_project_ancestry(
     Ok(ancestors)
 }
 
-async fn fetch_ancestor_policy(
+fn fetch_ancestor_policy(
     client: &Client,
     token: &str,
     ancestor: &Ancestor,
@@ -704,10 +685,9 @@ async fn fetch_ancestor_policy(
         .post(&url)
         .bearer_auth(token)
         .json(&serde_json::json!({ "options": { "requestedPolicyVersion": 3 } }))
-        .send()
-        .await?;
+        .send()?;
     let status_v3 = resp_v3.status();
-    let body_v3 = resp_v3.bytes().await?;
+    let body_v3 = resp_v3.bytes()?;
 
     if status_v3.is_success() {
         let json = serde_json::from_slice(&body_v3)?;
@@ -724,10 +704,9 @@ async fn fetch_ancestor_policy(
     }
 
     if status_v3 == StatusCode::FORBIDDEN || status_v3 == StatusCode::BAD_REQUEST {
-        let resp_v1 =
-            client.post(&url).bearer_auth(token).json(&serde_json::json!({})).send().await?;
+        let resp_v1 = client.post(&url).bearer_auth(token).json(&serde_json::json!({})).send()?;
         let status_v1 = resp_v1.status();
-        let body_v1 = resp_v1.bytes().await?;
+        let body_v1 = resp_v1.bytes()?;
 
         if status_v1.is_success() {
             let json = serde_json::from_slice(&body_v1)?;
@@ -775,7 +754,7 @@ struct ServiceAccountMetadata {
     is_disabled: Option<bool>,
 }
 
-async fn fetch_service_account_metadata(
+fn fetch_service_account_metadata(
     client: &Client,
     token: &str,
     client_email: &str,
@@ -783,9 +762,9 @@ async fn fetch_service_account_metadata(
     let encoded_email = utf8_percent_encode(client_email, NON_ALPHANUMERIC);
     let url = format!("https://iam.googleapis.com/v1/projects/-/serviceAccounts/{}", encoded_email);
 
-    let resp = client.get(url).bearer_auth(token).send().await?;
+    let resp = client.get(url).bearer_auth(token).send()?;
     let status = resp.status();
-    let body = resp.bytes().await?;
+    let body = resp.bytes()?;
 
     if let Some(disabled) = service_disabled_message(&body)? {
         verbose_warn!(
@@ -837,7 +816,7 @@ fn collect_iam_bindings(policy: &Value, scope: &str, kind: &str, out: &mut Vec<G
             .and_then(Value::as_object)
             .map(|condition| {
                 let mut keys: Vec<String> = condition.keys().cloned().collect();
-                keys.sort();
+                kingfisher_core::sort_stable(&mut keys);
                 keys
             })
             .unwrap_or_default();
@@ -880,7 +859,7 @@ fn collect_roles(
                 .and_then(Value::as_object)
                 .map(|condition| {
                     let mut keys: Vec<String> = condition.keys().cloned().collect();
-                    keys.sort();
+                    kingfisher_core::sort_stable(&mut keys);
                     keys
                 })
                 .unwrap_or_default();
@@ -915,7 +894,7 @@ struct RolePermissions {
     disabled: bool,
 }
 
-async fn fetch_role_permissions(
+fn fetch_role_permissions(
     client: &Client,
     token: &str,
     role_name: &str,
@@ -929,9 +908,9 @@ async fn fetch_role_permissions(
         format!("https://iam.googleapis.com/v1/roles/{role_name}")
     };
 
-    let resp = client.get(url).bearer_auth(token).send().await?;
+    let resp = client.get(url).bearer_auth(token).send()?;
     let status = resp.status();
-    let body = resp.bytes().await?;
+    let body = resp.bytes()?;
 
     if let Some(disabled) = service_disabled_message(&body)? {
         verbose_warn!("GCP access-map: IAM API disabled while expanding {role_name}: {disabled}");
@@ -1034,7 +1013,7 @@ fn matching_permissions(perm_set: &HashSet<String>, prefixes: &[&str]) -> Vec<St
         .cloned()
         .collect();
 
-    matches.sort();
+    kingfisher_core::sort_stable(&mut matches);
     matches
 }
 
@@ -1060,20 +1039,20 @@ fn select_project_scopes(home: Option<&str>, additional: &[String]) -> Result<Ve
     Ok(projects)
 }
 
-async fn collect_additional_project_roles(
+fn collect_additional_project_roles(
     client: &Client,
     token: &str,
     project: &str,
     client_email: &str,
-    role_permissions: &mut BTreeMap<String, Vec<String>>,
+    role_permissions: &mut HashMap<String, Vec<String>>,
     evidence: &mut AuthorizationEvidence,
-    scope_projects: &mut BTreeMap<String, HashSet<String>>,
+    scope_projects: &mut HashMap<String, HashSet<String>>,
 ) -> (Vec<RoleBinding>, Vec<GcpIamBinding>) {
     let mut entries = Vec::new();
     let mut bindings = Vec::new();
     let scope = format!("projects/{project}");
     evidence.hierarchy.push(HierarchyScope { kind: "project".into(), id: scope.clone() });
-    match fetch_project_policy(client, token, Some(project)).await {
+    match fetch_project_policy(client, token, Some(project)) {
         Ok(Some(policy)) => {
             collect_roles(&policy, client_email, &scope, &scope, &mut entries, evidence);
             collect_iam_bindings(&policy, &scope, "iam_binding", &mut bindings);
@@ -1082,7 +1061,7 @@ async fn collect_additional_project_roles(
             .limitations
             .push(format!("The project IAM policy for {scope} could not be read.")),
     }
-    match fetch_project_ancestry(client, token, project).await {
+    match fetch_project_ancestry(client, token, project) {
         Ok(ancestors) => {
             for ancestor in ancestors {
                 if ancestor.kind == "project" {
@@ -1096,7 +1075,7 @@ async fn collect_additional_project_roles(
                         id: ancestor_scope.clone(),
                     });
                 }
-                match fetch_ancestor_policy(client, token, &ancestor).await {
+                match fetch_ancestor_policy(client, token, &ancestor) {
                     Ok(Some(policy)) => {
                         collect_roles(
                             &policy,
@@ -1127,7 +1106,7 @@ async fn collect_additional_project_roles(
         let permissions = if let Some(permissions) = role_permissions.get(&name) {
             permissions.clone()
         } else {
-            match fetch_role_permissions(client, token, &name).await {
+            match fetch_role_permissions(client, token, &name) {
                 Ok(fetched) if !fetched.disabled => {
                     role_permissions.insert(name.clone(), fetched.permissions.clone());
                     fetched.permissions
@@ -1158,7 +1137,7 @@ async fn collect_additional_project_roles(
         roles.push(RoleBinding { name, source, permissions });
     }
     if roles.iter().all(|role| role.permissions.is_empty()) {
-        match test_project_permissions(client, token, project).await {
+        match test_project_permissions(client, token, project) {
             Ok(permissions) if !permissions.is_empty() => {
                 let id = format!("gcp:testIamPermissions:{scope}");
                 evidence.policies.push(PolicyEvidence {
@@ -1193,7 +1172,7 @@ async fn collect_additional_project_roles(
 
 /// Follow only opaque page tokens on the original URL. A later page failure never erases
 /// earlier pages, and a failing service never prevents independent service inventories.
-async fn fetch_inventory_pages(
+fn fetch_inventory_pages(
     client: &Client,
     token: &str,
     url: &str,
@@ -1205,34 +1184,40 @@ async fn fetch_inventory_pages(
     let mut page_token: Option<String> = None;
     let mut seen_tokens = HashSet::new();
     for page in 0..MAX_INVENTORY_PAGES {
-        let mut request = client.get(url).bearer_auth(token).timeout(INVENTORY_PAGE_TIMEOUT);
-        if let Some(page_token) = page_token.as_deref() {
-            request = request.query(&[("pageToken", page_token)]);
-        }
-        let response = async {
-            let response = request.send().await.map_err(|_| "transport_error")?;
-            let status = response.status();
-            let mut body = Vec::new();
-            let mut chunks = response.bytes_stream();
-            while let Some(chunk) = chunks.next().await {
-                let chunk = chunk.map_err(|_| "response_error")?;
-                if body.len().saturating_add(chunk.len()) > MAX_INVENTORY_PAGE_BYTES {
-                    return Err("response_size_limit");
-                }
-                body.extend_from_slice(&chunk);
+        let client_req = client.clone();
+        let token_req = token.to_owned();
+        let url_req = url.to_owned();
+        let page_token_req = page_token.clone();
+        let outcome = timeout_sync(INVENTORY_PAGE_TIMEOUT, move || {
+            let mut request =
+                client_req.get(&url_req).bearer_auth(&token_req).timeout(INVENTORY_PAGE_TIMEOUT);
+            if let Some(page_token) = page_token_req.as_deref() {
+                request = request.query(&[("pageToken", page_token)]);
             }
+            let response = request.send().map_err(|_| "transport_error")?;
+            let status = response.status();
+            let body = response.read_limited_strict(MAX_INVENTORY_PAGE_BYTES).map_err(|err| {
+                if err.to_string().contains("size limit") {
+                    "response_size_limit"
+                } else {
+                    "response_error"
+                }
+            })?;
             Ok((status, body))
-        };
-        let outcome = tokio::time::timeout(INVENTORY_PAGE_TIMEOUT, response).await;
+        });
         let mut probe = AccessProbeEvidence {
-            service: reqwest::Url::parse(url)
+            service: http_client::Url::parse(url)
                 .ok()
                 .and_then(|url| url.host_str().map(str::to_owned))
                 .unwrap_or_default(),
             method: operation.into(),
             resource: Some(format!("projects/{project}")),
             status: "inconclusive".into(),
-            attributes: BTreeMap::from([("page".into(), (page + 1).to_string())]),
+            attributes: {
+                let mut m = BTreeMap::new();
+                m.insert("page".into(), (page + 1).to_string());
+                m
+            },
             ..Default::default()
         };
         let (status, body) = match outcome {
@@ -1317,7 +1302,7 @@ async fn fetch_inventory_pages(
     pages
 }
 
-async fn enumerate_resources(
+fn enumerate_resources(
     client: &Client,
     token: &str,
     project_id: &str,
@@ -1400,7 +1385,6 @@ async fn enumerate_resources(
         let url = format!("https://storage.googleapis.com/storage/v1/b?project={}", project_id);
         for json in
             fetch_inventory_pages(client, token, &url, "storage.buckets.list", project_id, evidence)
-                .await
         {
             if let Some(items) = json.get("items").and_then(|i| i.as_array()) {
                 let writable = perm_set.iter().any(|p| {
@@ -1442,9 +1426,7 @@ async fn enumerate_resources(
             "compute.instances.aggregatedList",
             project_id,
             evidence,
-        )
-        .await
-        {
+        ) {
             if let Some(items) = json.get("items").and_then(|i| i.as_object()) {
                 let writable = perm_set.iter().any(|p| {
                     p.starts_with("compute.instances.insert")
@@ -1490,9 +1472,7 @@ async fn enumerate_resources(
             "cloudsql.instances.list",
             project_id,
             evidence,
-        )
-        .await
-        {
+        ) {
             if let Some(items) = json.get("items").and_then(|i| i.as_array()) {
                 let writable = perm_set.iter().any(|p| {
                     p.starts_with("cloudsql.instances.update")
@@ -1544,8 +1524,7 @@ async fn enumerate_resources(
             } else {
                 "pubsub.subscriptions.list"
             };
-            for json in
-                fetch_inventory_pages(client, token, &url, operation, project_id, evidence).await
+            for json in fetch_inventory_pages(client, token, &url, operation, project_id, evidence)
             {
                 let key = if resource_type == "pubsub_topic" { "topics" } else { "subscriptions" };
                 if let Some(items) = json.get(key).and_then(|i| i.as_array()) {
@@ -1578,7 +1557,6 @@ async fn enumerate_resources(
             format!("https://run.googleapis.com/v2/projects/{}/locations/-/services", project_id);
         for json in
             fetch_inventory_pages(client, token, &url, "run.services.list", project_id, evidence)
-                .await
         {
             if let Some(items) = json.get("services").and_then(|i| i.as_array()) {
                 let writable = perm_set.iter().any(|p| {
@@ -1616,9 +1594,7 @@ async fn enumerate_resources(
             "artifactregistry.repositories.list",
             project_id,
             evidence,
-        )
-        .await
-        {
+        ) {
             if let Some(items) = json.get("repositories").and_then(|i| i.as_array()) {
                 let writable = perm_set.iter().any(|p| {
                     p.starts_with("artifactregistry.repositories.uploadArtifacts")
@@ -1658,9 +1634,7 @@ async fn enumerate_resources(
             "container.clusters.list",
             project_id,
             evidence,
-        )
-        .await
-        {
+        ) {
             if let Some(items) = json.get("clusters").and_then(|i| i.as_array()) {
                 let writable = perm_set.iter().any(|p| {
                     p.starts_with("container.clusters.update")
@@ -1696,9 +1670,7 @@ async fn enumerate_resources(
             "bigquery.datasets.list",
             project_id,
             evidence,
-        )
-        .await
-        {
+        ) {
             if let Some(items) = json.get("datasets").and_then(|i| i.as_array()) {
                 let writable = perm_set.iter().any(|p| {
                     p.starts_with("bigquery.tables.update")
@@ -1744,9 +1716,7 @@ async fn enumerate_resources(
             "secretmanager.secrets.list",
             project_id,
             evidence,
-        )
-        .await
-        {
+        ) {
             if let Some(items) = json.get("secrets").and_then(|i| i.as_array()) {
                 let can_access_values =
                     perm_set.iter().any(|p| p.contains("secretmanager.versions.access"));
@@ -1796,9 +1766,7 @@ async fn enumerate_resources(
             "cloudkms.keyRings.list",
             project_id,
             evidence,
-        )
-        .await
-        {
+        ) {
             if let Some(key_rings) = json.get("keyRings").and_then(|k| k.as_array()) {
                 let can_decrypt = perm_set
                     .iter()
@@ -1860,9 +1828,7 @@ async fn enumerate_resources(
             "cloudfunctions.functions.list",
             project_id,
             evidence,
-        )
-        .await
-        {
+        ) {
             if let Some(items) = json.get("functions").and_then(|f| f.as_array()) {
                 let writable = perm_set.iter().any(|p| {
                     p.starts_with("cloudfunctions.functions.create")
@@ -1901,9 +1867,7 @@ async fn enumerate_resources(
             "iam.serviceAccounts.list",
             project_id,
             evidence,
-        )
-        .await
-        {
+        ) {
             if let Some(accounts) = json.get("accounts").and_then(|a| a.as_array()) {
                 let can_impersonate = perm_set.iter().any(|p| {
                     p.contains("serviceAccounts.getAccessToken")
@@ -1948,9 +1912,7 @@ async fn enumerate_resources(
             "firestore.databases.list",
             project_id,
             evidence,
-        )
-        .await
-        {
+        ) {
             if let Some(databases) = json.get("databases").and_then(|d| d.as_array()) {
                 let writable = perm_set.iter().any(|p| {
                     p.starts_with("datastore.entities.create")
@@ -1989,9 +1951,7 @@ async fn enumerate_resources(
             "spanner.instances.list",
             project_id,
             evidence,
-        )
-        .await
-        {
+        ) {
             if let Some(instances) = json.get("instances").and_then(|i| i.as_array()) {
                 let writable = perm_set.iter().any(|p| {
                     p.starts_with("spanner.instances.update")
@@ -2024,7 +1984,7 @@ async fn enumerate_resources(
     resources
 }
 
-async fn fetch_service_account_iam_policy(
+fn fetch_service_account_iam_policy(
     client: &Client,
     token: &str,
     project_id: &str,
@@ -2040,10 +2000,9 @@ async fn fetch_service_account_iam_policy(
         .post(&url)
         .bearer_auth(token)
         .json(&serde_json::json!({ "options": { "requestedPolicyVersion": 3 } }))
-        .send()
-        .await?;
+        .send()?;
     let status = resp.status();
-    let body = resp.bytes().await?;
+    let body = resp.bytes()?;
 
     if let Some(disabled) = service_disabled_message(&body)? {
         verbose_warn!(
@@ -2069,7 +2028,7 @@ async fn fetch_service_account_iam_policy(
     Ok(Some(policy))
 }
 
-async fn fetch_visible_service_account_bindings(
+fn fetch_visible_service_account_bindings(
     client: &Client,
     token: &str,
     source: &str,
@@ -2080,7 +2039,7 @@ async fn fetch_visible_service_account_bindings(
     if !collect_permission_set(roles).contains("iam.serviceAccounts.getIamPolicy") {
         return Vec::new();
     }
-    let mut targets = BTreeMap::<String, (String, String)>::new();
+    let mut targets = HashMap::<String, (String, String)>::new();
     for resource in resources.iter().filter(|resource| resource.resource_type == "service_account")
     {
         let Some((project, email)) = parse_service_account_resource(&resource.name) else {
@@ -2100,14 +2059,18 @@ async fn fetch_visible_service_account_bindings(
         ));
     }
 
-    let requests = targets.into_iter().take(MAX_SERVICE_ACCOUNT_POLICY_PROBES).map(
-        |(scope, (project, email))| async move {
-            let result = fetch_service_account_iam_policy(client, token, &project, &email).await;
+    let mut targets: Vec<(String, (String, String))> = targets.into_iter().collect();
+    crate::util::sort_stable_by(&mut targets, |a, b| a.0.cmp(&b.0));
+    let mut results = Vec::new();
+    run_bounded_unordered_sync(
+        targets.into_iter().take(MAX_SERVICE_ACCOUNT_POLICY_PROBES),
+        SERVICE_ACCOUNT_POLICY_CONCURRENCY,
+        |(scope, (project, email))| {
+            let result = fetch_service_account_iam_policy(client, token, &project, &email);
             (scope, result)
         },
+        |item| results.push(item),
     );
-    let mut results: Vec<_> =
-        stream::iter(requests).buffer_unordered(SERVICE_ACCOUNT_POLICY_CONCURRENCY).collect().await;
     crate::util::sort_stable_by(&mut results, |left, right| left.0.cmp(&right.0));
 
     let mut bindings = Vec::new();
@@ -2144,11 +2107,11 @@ fn parse_service_account_resource(resource: &str) -> Option<(&str, &str)> {
     }
 }
 
-async fn add_impersonation_binding_policy_evidence(
+fn add_impersonation_binding_policy_evidence(
     client: &Client,
     token: &str,
     bindings: &[GcpIamBinding],
-    role_permissions: &mut BTreeMap<String, Vec<String>>,
+    role_permissions: &mut HashMap<String, Vec<String>>,
     evidence: &mut AuthorizationEvidence,
 ) {
     let mut expanded = 0usize;
@@ -2159,7 +2122,7 @@ async fn add_impersonation_binding_policy_evidence(
         } else if expanded < MAX_IMPERSONATION_ROLE_EXPANSIONS {
             expanded += 1;
             let fetched =
-                fetch_role_permissions(client, token, &binding.role).await.unwrap_or_else(|err| {
+                fetch_role_permissions(client, token, &binding.role).unwrap_or_else(|err| {
                     verbose_warn!(
                         "GCP access-map: failed to expand direct impersonation role {}: {err}",
                         binding.role
@@ -2194,12 +2157,12 @@ async fn add_impersonation_binding_policy_evidence(
     }
 }
 
-async fn add_incoming_impersonation_evidence(
+fn add_incoming_impersonation_evidence(
     client: &Client,
     token: &str,
     service_account: &str,
     bindings: &[GcpIamBinding],
-    role_permissions: &mut BTreeMap<String, Vec<String>>,
+    role_permissions: &mut HashMap<String, Vec<String>>,
     evidence: &mut AuthorizationEvidence,
 ) -> Vec<String> {
     let mut notes = Vec::new();
@@ -2210,7 +2173,7 @@ async fn add_incoming_impersonation_evidence(
         } else if expanded < MAX_IMPERSONATION_ROLE_EXPANSIONS {
             expanded += 1;
             let permissions =
-                fetch_role_permissions(client, token, &binding.role).await.unwrap_or_else(|err| {
+                fetch_role_permissions(client, token, &binding.role).unwrap_or_else(|err| {
                     verbose_warn!(
                         "GCP access-map: failed to expand impersonation role {}: {err}",
                         binding.role
@@ -2294,16 +2257,16 @@ fn add_outgoing_impersonation_paths(
     resources: &[ResourceExposure],
     evidence: &mut AuthorizationEvidence,
 ) -> Vec<ReachableServiceAccount> {
-    add_outgoing_impersonation_paths_with_scopes(source, resources, evidence, &BTreeMap::new())
+    add_outgoing_impersonation_paths_with_scopes(source, resources, evidence, &HashMap::new())
 }
 
 fn add_outgoing_impersonation_paths_with_scopes(
     source: &str,
     resources: &[ResourceExposure],
     evidence: &mut AuthorizationEvidence,
-    scope_projects: &BTreeMap<String, HashSet<String>>,
+    scope_projects: &HashMap<String, HashSet<String>>,
 ) -> Vec<ReachableServiceAccount> {
-    let mut reachable = BTreeMap::<String, ReachableServiceAccount>::new();
+    let mut reachable = HashMap::<String, ReachableServiceAccount>::new();
     let candidates: Vec<(String, Vec<String>, Vec<String>, String)> = evidence
         .policies
         .iter()
@@ -2354,7 +2317,9 @@ fn add_outgoing_impersonation_paths_with_scopes(
                 }
                 if evidence.paths.len() >= MAX_AUTHORIZATION_PATHS {
                     record_gcp_path_cap(evidence);
-                    return reachable.into_values().collect();
+                    let mut out: Vec<_> = reachable.into_values().collect();
+                    crate::util::sort_stable_by(&mut out, |a, b| a.email.cmp(&b.email));
+                    return out;
                 }
                 let target = resource.name.rsplit('/').next().unwrap_or(&resource.name);
                 if target == source {
@@ -2394,7 +2359,9 @@ fn add_outgoing_impersonation_paths_with_scopes(
             }
         }
     }
-    reachable.into_values().collect()
+    let mut out: Vec<_> = reachable.into_values().collect();
+    crate::util::sort_stable_by(&mut out, |a, b| a.email.cmp(&b.email));
+    out
 }
 
 fn gcp_scope_contains_service_account(scope: &str, target: &str) -> bool {
@@ -2419,15 +2386,15 @@ fn gcp_path_status_rank(status: &str) -> u8 {
     }
 }
 
-async fn build_outgoing_impersonation_impacts(
+fn build_outgoing_impersonation_impacts(
     client: &Client,
     token: &str,
     reachable: &[ReachableServiceAccount],
     bindings: &[GcpIamBinding],
-    role_permissions: &mut BTreeMap<String, Vec<String>>,
+    role_permissions: &mut HashMap<String, Vec<String>>,
     evidence: &mut AuthorizationEvidence,
 ) -> GcpImpersonationDiscovery {
-    let mut impacts = BTreeMap::<(String, String), RoleImpact>::new();
+    let mut impacts = HashMap::<(String, String), RoleImpact>::new();
     let mut expanded = 0usize;
     let mut expansion_limited = false;
     let mut impact_limited = false;
@@ -2448,7 +2415,6 @@ async fn build_outgoing_impersonation_impacts(
             } else if expanded < MAX_IMPERSONATION_ROLE_EXPANSIONS {
                 expanded += 1;
                 let fetched = fetch_role_permissions(client, token, &binding.role)
-                    .await
                     .unwrap_or_else(|err| {
                         verbose_warn!(
                             "GCP access-map: failed to expand role {} for impersonated service account {}: {err}",
@@ -2497,7 +2463,7 @@ async fn build_outgoing_impersonation_impacts(
                 impact.status = status.into();
             }
             impact.permissions.extend(permissions.iter().cloned());
-            impact.permissions.sort();
+            impact.permissions.sort_unstable();
             impact.permissions.dedup();
             impact.grants.push(AuthorizationGrant {
                 permissions,
@@ -2710,15 +2676,11 @@ fn derive_risk_notes(roles: &[RoleBinding], permissions: &PermissionSummary) -> 
 
 fn sorted(items: HashSet<String>) -> Vec<String> {
     let mut v: Vec<_> = items.into_iter().collect();
-    v.sort();
+    v.sort_unstable();
     v
 }
 
-async fn test_project_permissions(
-    client: &Client,
-    token: &str,
-    project_id: &str,
-) -> Result<Vec<String>> {
+fn test_project_permissions(client: &Client, token: &str, project_id: &str) -> Result<Vec<String>> {
     let candidates = vec![
         "resourcemanager.projects.getIamPolicy",
         "resourcemanager.projects.setIamPolicy",
@@ -2761,8 +2723,7 @@ async fn test_project_permissions(
         .post(url)
         .bearer_auth(token)
         .json(&serde_json::json!({ "permissions": candidates }))
-        .send()
-        .await?;
+        .send()?;
 
     if resp.status() == StatusCode::FORBIDDEN {
         verbose_warn!("GCP access-map: testIamPermissions forbidden for project {project_id}");
@@ -2770,7 +2731,7 @@ async fn test_project_permissions(
     }
 
     let resp = resp.error_for_status()?;
-    let json: Value = resp.json().await?;
+    let json: Value = resp.json()?;
     let permissions = json
         .get("permissions")
         .and_then(|p| p.as_array())
@@ -2780,7 +2741,7 @@ async fn test_project_permissions(
     Ok(permissions)
 }
 
-async fn test_service_account_permissions(
+fn test_service_account_permissions(
     client: &Client,
     token: &str,
     project_id: &str,
@@ -2807,8 +2768,7 @@ async fn test_service_account_permissions(
         .post(url)
         .bearer_auth(token)
         .json(&serde_json::json!({ "permissions": candidates }))
-        .send()
-        .await?;
+        .send()?;
 
     if resp.status() == StatusCode::FORBIDDEN {
         verbose_warn!(
@@ -2818,7 +2778,7 @@ async fn test_service_account_permissions(
     }
 
     let resp = resp.error_for_status()?;
-    let json: Value = resp.json().await?;
+    let json: Value = resp.json()?;
     let permissions = json
         .get("permissions")
         .and_then(|p| p.as_array())
@@ -2926,8 +2886,7 @@ mod tests {
                 PROJECT,
                 EMAIL,
                 KEY_ID,
-            )
-            .await;
+            );
             assert_eq!(date.as_deref(), expected);
         }
         let date = fetch_service_account_key_last_used(
@@ -2937,8 +2896,7 @@ mod tests {
             PROJECT,
             EMAIL,
             "malformed\"",
-        )
-        .await;
+        );
         assert_eq!(date, None);
         assert_eq!(server.received_requests().await.unwrap().len(), 4);
     }
@@ -2976,8 +2934,7 @@ mod tests {
             "storage.buckets.list",
             "example",
             &mut evidence,
-        )
-        .await;
+        );
 
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[1]["items"][0]["name"], "second");
@@ -3025,8 +2982,7 @@ mod tests {
             "iam.serviceAccounts.list",
             "example",
             &mut evidence,
-        )
-        .await;
+        );
         let secrets = fetch_inventory_pages(
             &client,
             "test-token",
@@ -3034,8 +2990,7 @@ mod tests {
             "secretmanager.secrets.list",
             "example",
             &mut evidence,
-        )
-        .await;
+        );
 
         assert_eq!(accounts.len(), 1);
         assert_eq!(secrets.len(), 1);
@@ -3081,16 +3036,20 @@ mod tests {
                 connection.shutdown().await.unwrap();
             }
         });
-        let mut evidence = AuthorizationEvidence::default();
-        let pages = fetch_inventory_pages(
-            &Client::new(),
-            "test-token",
-            &format!("http://{address}/accounts"),
-            "iam.serviceAccounts.list",
-            "example",
-            &mut evidence,
-        )
-        .await;
+        let (pages, evidence) = tokio::task::spawn_blocking(move || {
+            let mut evidence = AuthorizationEvidence::default();
+            let pages = fetch_inventory_pages(
+                &Client::new(),
+                "test-token",
+                &format!("http://{address}/accounts"),
+                "iam.serviceAccounts.list",
+                "example",
+                &mut evidence,
+            );
+            (pages, evidence)
+        })
+        .await
+        .unwrap();
         tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
 
         assert_eq!(pages.len(), 1);
@@ -3136,8 +3095,7 @@ mod tests {
             "storage.buckets.list",
             "example",
             &mut evidence,
-        )
-        .await;
+        );
         let repeated = fetch_inventory_pages(
             &client,
             "test-token",
@@ -3145,8 +3103,7 @@ mod tests {
             "iam.serviceAccounts.list",
             "example",
             &mut evidence,
-        )
-        .await;
+        );
         assert_eq!(bounded.len(), MAX_INVENTORY_PAGES);
         assert_eq!(repeated.len(), 2);
         assert!(evidence.limitations.iter().any(|note| note.contains("limited to")));
@@ -3177,8 +3134,7 @@ mod tests {
                 "iam.serviceAccounts.list",
                 project,
                 &mut evidence,
-            )
-            .await;
+            );
         }
         assert_eq!(
             evidence
@@ -3232,8 +3188,8 @@ mod tests {
         assert!(!serialized.contains("2030-01-01"));
     }
 
-    #[tokio::test]
-    async fn service_account_policy_creates_conditional_incoming_path() {
+    #[test]
+    fn service_account_policy_creates_conditional_incoming_path() {
         let policy = serde_json::json!({
             "bindings": [{
                 "role": "roles/iam.serviceAccountTokenCreator",
@@ -3248,7 +3204,7 @@ mod tests {
             "service_account_binding",
             &mut bindings,
         );
-        let mut role_permissions = BTreeMap::from([(
+        let mut role_permissions = HashMap::from([(
             "roles/iam.serviceAccountTokenCreator".into(),
             vec!["iam.serviceAccounts.getAccessToken".into()],
         )]);
@@ -3261,8 +3217,7 @@ mod tests {
             &bindings,
             &mut role_permissions,
             &mut evidence,
-        )
-        .await;
+        );
 
         assert_eq!(notes.len(), 1);
         assert_eq!(evidence.paths.len(), 1);
@@ -3345,7 +3300,7 @@ mod tests {
             ..Default::default()
         };
         let scope_projects =
-            BTreeMap::from([("folders/123".into(), HashSet::from(["home".into()]))]);
+            HashMap::from([("folders/123".into(), HashSet::from(["home".into()]))]);
         let reachable = add_outgoing_impersonation_paths_with_scopes(
             source,
             &resources,
@@ -3431,8 +3386,8 @@ mod tests {
         assert_eq!(evidence.paths[0].hops[0].relationship, "can_sign_jwt");
     }
 
-    #[tokio::test]
-    async fn impersonatable_service_account_roles_expose_their_hierarchy_scope() {
+    #[test]
+    fn impersonatable_service_account_roles_expose_their_hierarchy_scope() {
         let source = "source@example.iam.gserviceaccount.com";
         let target = "target@example.iam.gserviceaccount.com";
         let resources = vec![ResourceExposure {
@@ -3471,7 +3426,7 @@ mod tests {
             version: Some("3".into()),
             condition_keys: vec!["expression".into()],
         }];
-        let mut role_permissions = BTreeMap::from([(
+        let mut role_permissions = HashMap::from([(
             "roles/storage.objectAdmin".into(),
             vec!["storage.objects.get".into(), "storage.objects.create".into()],
         )]);
@@ -3483,8 +3438,7 @@ mod tests {
             &bindings,
             &mut role_permissions,
             &mut evidence,
-        )
-        .await;
+        );
 
         assert_eq!(reachable.len(), 1);
         assert_eq!(discovery.impacts.len(), 1);
@@ -3501,8 +3455,8 @@ mod tests {
         assert!(discovery.resources[0].reason.contains(target));
     }
 
-    #[tokio::test]
-    async fn target_specific_binding_creates_outgoing_impersonation_path() {
+    #[test]
+    fn target_specific_binding_creates_outgoing_impersonation_path() {
         let source = "source@example.iam.gserviceaccount.com";
         let target = "target@example.iam.gserviceaccount.com";
         let resources = vec![ResourceExposure {
@@ -3521,7 +3475,7 @@ mod tests {
             version: Some("3".into()),
             condition_keys: Vec::new(),
         }];
-        let mut role_permissions = BTreeMap::from([(
+        let mut role_permissions = HashMap::from([(
             "roles/iam.serviceAccountTokenCreator".into(),
             vec!["iam.serviceAccounts.getAccessToken".into()],
         )]);
@@ -3533,8 +3487,7 @@ mod tests {
             &bindings,
             &mut role_permissions,
             &mut evidence,
-        )
-        .await;
+        );
         let reachable = add_outgoing_impersonation_paths(source, &resources, &mut evidence);
 
         assert_eq!(reachable.len(), 1);

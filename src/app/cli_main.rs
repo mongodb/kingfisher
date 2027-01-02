@@ -19,18 +19,11 @@ use crate::{
     reporter::{DetailsReporter, ScanAuditContext, filtered_validation_outcome, styles::Styles},
     scanner::{load_and_record_rules, run_scan_with_pre_commit_files, write_scan_preview},
     update::{UpdateCheckStatus, check_for_update_async, rewrite_argv_for_reexec},
-    util::tokio_blocking_threads_limit,
     validation::set_user_agent_suffix,
 };
 use anyhow::{Context, Result};
-use clap::CommandFactory;
+use log::{LevelFilter, error, info, warn};
 use tempfile::TempDir;
-use tokio::runtime::Builder;
-use tracing::level_filters::LevelFilter;
-use tracing::{error, info, warn};
-use tracing_subscriber::{
-    self, fmt, prelude::__tracing_subscriber_SubscriberExt, registry, util::SubscriberInitExt,
-};
 
 use crate::cli::commands::{
     scan::{ListRepositoriesCommand, ScanArgs, ScanOperation, ValidationFilter},
@@ -40,8 +33,8 @@ use crate::cli::commands::{
 #[cfg(test)]
 use super::build_config_yaml;
 use super::{
-    apply_config, load_project_config, run_config_command, run_rules_check,
-    run_rules_compile_cache, run_rules_list, run_rules_prune_cache,
+    apply_config, apply_redact_config, load_project_config, run_config_command, run_redact,
+    run_rules_check, run_rules_compile_cache, run_rules_list, run_rules_prune_cache,
 };
 
 fn scan_tempdir() -> std::io::Result<TempDir> {
@@ -67,7 +60,7 @@ pub(crate) fn cli_main() -> anyhow::Result<std::process::ExitCode> {
         .stack_size(STACK_SIZE)
         .spawn(parse_command_line)
         .context("Failed to spawn argument parser thread")?;
-    let (args, matches, pre_commit_files) =
+    let (args, sources, pre_commit_files) =
         parser.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
     if pre_commit_files.as_ref().is_some_and(Vec::is_empty)
         && !matches!(&args.command, Command::Scan(scan) if scan.preview)
@@ -82,7 +75,7 @@ pub(crate) fn cli_main() -> anyhow::Result<std::process::ExitCode> {
         std::thread::Builder::new().name("kingfisher-main".to_string()).stack_size(STACK_SIZE);
 
     let handler = builder
-        .spawn(move || run(*args, matches, pre_commit_files.as_deref()))
+        .spawn(move || run(args, sources, pre_commit_files.as_deref()))
         .expect("failed to spawn main thread");
     let result = handler.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
     if let Err(error) = &result
@@ -94,18 +87,16 @@ pub(crate) fn cli_main() -> anyhow::Result<std::process::ExitCode> {
     result
 }
 
-type ParsedCommandLine = (Box<CommandLineArgs>, clap::ArgMatches, Option<Vec<PathBuf>>);
+type ParsedCommandLine = (Box<CommandLineArgs>, cli::ArgSources, Option<Vec<PathBuf>>);
 
 fn parse_command_line() -> Result<ParsedCommandLine> {
     let mut argv: Vec<_> = std::env::args_os().collect();
     let pre_commit_files = split_pre_commit_files(&mut argv);
-    let (mut args, matches) = CommandLineArgs::parse_args_from_with_matches(argv);
+    let (mut args, sources) = CommandLineArgs::parse_args_from_with_sources(argv);
     let pre_commit_files = match (pre_commit_files, &mut args.command) {
         (Some(files), Command::Scan(scan)) => {
             let input = &scan.scan_args.input_specifier_args;
-            let scan_matches = matches.subcommand_matches("scan").expect("parsed scan command");
-            let explicit =
-                |id| scan_matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+            let explicit = |id| sources.is_cli(id);
             anyhow::ensure!(
                 !explicit("git_history")
                     || input.git_history == cli::commands::github::GitHistoryMode::None,
@@ -119,7 +110,7 @@ fn parse_command_line() -> Result<ParsedCommandLine> {
         }
         _ => None,
     };
-    Ok((Box::new(args), matches, pre_commit_files))
+    Ok((Box::new(args), sources, pre_commit_files))
 }
 
 /// The framework appends filenames to configured arguments. An empty argument
@@ -129,23 +120,21 @@ fn split_pre_commit_files(argv: &mut Vec<OsString>) -> Option<Vec<PathBuf>> {
     if !matches!(argv.get(1..3), Some([command, mode]) if command == "scan" && mode == "--pre-commit-files")
     {
         if argv.iter().skip(1).any(|arg| arg == "--pre-commit-files") {
-            CommandLineArgs::command()
-                .error(
-                    clap::error::ErrorKind::ArgumentConflict,
-                    "--pre-commit-files must immediately follow `scan` (for example: kingfisher scan --pre-commit-files --quiet '')",
-                )
-                .exit();
+            cli::CliParseError::new(
+                cli::CliErrorKind::ArgumentConflict,
+                "--pre-commit-files must immediately follow `scan` (for example: kingfisher scan --pre-commit-files --quiet '')",
+            )
+            .exit();
         }
         return None;
     }
     let Some(boundary) = argv[3..].iter().rposition(|arg| arg.is_empty()).map(|index| index + 3)
     else {
-        CommandLineArgs::command()
-            .error(
-                clap::error::ErrorKind::MissingRequiredArgument,
-                "pre-commit file hooks require an empty string at the end of args (for example: args: [--redact, ''])",
-            )
-            .exit();
+        cli::CliParseError::new(
+            cli::CliErrorKind::MissingRequiredArgument,
+            "pre-commit file hooks require an empty string at the end of args (for example: args: [--redact, ''])",
+        )
+        .exit();
     };
     let files = argv.drain(boundary + 1..).map(PathBuf::from).collect();
     argv.pop();
@@ -153,9 +142,9 @@ fn split_pre_commit_files(argv: &mut Vec<OsString>) -> Option<Vec<PathBuf>> {
     Some(files)
 }
 
-/// Outcome of `async_main`. Command exit codes must reach the OS main thread
-/// after the runtime and worker threads have shut down, before allocator teardown.
-enum AsyncMainOutcome {
+/// Outcome of `run_main`. Command exit codes must reach the OS main thread
+/// before allocator teardown.
+enum MainOutcome {
     Done,
     Exit(u8),
     Reexec,
@@ -188,10 +177,18 @@ fn raise_nproc_soft_limit() {
 fn raise_nproc_soft_limit() {}
 
 fn run(
-    args: CommandLineArgs,
-    matches: clap::ArgMatches,
+    mut args: Box<CommandLineArgs>,
+    sources: cli::ArgSources,
     pre_commit_files: Option<&[PathBuf]>,
 ) -> anyhow::Result<std::process::ExitCode> {
+    if let Command::Redact(redact_args) = &mut args.command {
+        // Keep redaction offline, including when sharing a scan configuration.
+        if let Some(cfg) = load_project_config(args.global_args.config.as_deref())? {
+            apply_redact_config(redact_args, &cfg, &sources);
+        }
+        return run_redact(redact_args);
+    }
+
     // Install the AWS-LC Rustls provider before initializing any TLS clients.
     match rustls::crypto::aws_lc_rs::default_provider().install_default() {
         Ok(()) => {}
@@ -203,41 +200,12 @@ fn run(
     }
     set_user_agent_suffix(args.global_args.user_agent_suffix.clone());
 
-    // Select runtime parallelism for the command; scans use their resolved job count.
-    let num_jobs = match &args.command {
-        Command::Scan(scan_args) => scan_args.scan_args.num_jobs,
-        Command::SelfUpdate => 1, // Self-update doesn't need a thread pool
-        Command::Rules(_) => std::thread::available_parallelism().map_or(1, |n| n.get()), // Default for Rules commands
-        Command::Validate(_) => 1, // Single validation request
-        Command::Revoke(_) => 1,   // Single revocation request
-        Command::BlastRadius(_) => 1,
-        Command::View(_) | Command::Diff(_) => 1,
-        Command::Config(_) => 1,
-    };
-
-    // Set up the Tokio runtime with the specified number of threads.
-    // Validation futures can produce large poll stack frames, so worker threads
-    // use an 8 MiB stack.
-    // Bound the blocking-thread pool. Tokio's default is 512 per runtime; the
-    // helper scales with --jobs but caps each runtime below that default so the
-    // main and artifact-fetcher runtimes cannot both grow huge blocking pools.
-    let max_blocking = tokio_blocking_threads_limit(num_jobs);
-    let runtime = Builder::new_multi_thread()
-        .worker_threads(num_jobs)
-        .max_blocking_threads(max_blocking)
-        .thread_stack_size(8 * 1024 * 1024) // 8 MiB per worker
-        .enable_all()
-        .build()
-        .context("Failed to create Tokio runtime")?;
-    let outcome = runtime.block_on(async_main(args, matches, pre_commit_files))?;
-    // Drain the runtime before exiting or re-execing. Calling process::exit from
-    // a worker leaves other threads running during Windows CRT/allocator teardown.
-    drop(runtime);
+    let outcome = run_main(args, sources, pre_commit_files)?;
 
     match outcome {
-        AsyncMainOutcome::Done => Ok(std::process::ExitCode::SUCCESS),
-        AsyncMainOutcome::Exit(code) => Ok(std::process::ExitCode::from(code)),
-        AsyncMainOutcome::Reexec => {
+        MainOutcome::Done => Ok(std::process::ExitCode::SUCCESS),
+        MainOutcome::Exit(code) => Ok(std::process::ExitCode::from(code)),
+        MainOutcome::Reexec => {
             // On Unix, a successful exec() never returns; on Windows, reexec_with_new_binary
             // calls process::exit. We only reach here if the re-exec failed before transferring
             // control. The on-disk binary is now the updated version, so re-running the same
@@ -321,50 +289,129 @@ fn reexec_with_new_binary() -> std::io::Result<()> {
     }
 }
 
-fn logging_filter(global_args: &GlobalArgs) -> tracing_subscriber::filter::Targets {
+struct CliLogFilter {
+    default: LevelFilter,
+    targets: Vec<(&'static str, LevelFilter)>,
+}
+
+impl CliLogFilter {
+    fn new(default: LevelFilter) -> Self {
+        Self { default, targets: Vec::new() }
+    }
+
+    fn with_target(mut self, target: &'static str, level: LevelFilter) -> Self {
+        self.targets.push((target, level));
+        self
+    }
+
+    fn would_enable(&self, target: &str, level: &log::Level) -> bool {
+        let mut effective = self.default;
+        let mut best_len = 0usize;
+        for &(prefix, prefix_level) in &self.targets {
+            // Prefix semantics so `"kingfisher"` covers `kingfisher::*`,
+            // `kingfisher_scanner::*`, `kingfisher_rules::*`, and
+            // `kingfisher_core::*`, while longer prefixes (such as
+            // `kingfisher_scanner::extraction::pdf`) still override it.
+            if target.starts_with(prefix) && prefix.len() >= best_len {
+                best_len = prefix.len();
+                effective = prefix_level;
+            }
+        }
+        level.to_level_filter() <= effective
+    }
+
+    fn max_level(&self) -> LevelFilter {
+        self.targets.iter().fold(self.default, |acc, &(_, lvl)| acc.max(lvl))
+    }
+}
+
+struct CliLogger {
+    filter: CliLogFilter,
+    ansi: bool,
+}
+
+impl log::Log for CliLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        self.filter.would_enable(metadata.target(), &metadata.level())
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        use std::fmt::Write as _;
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let mut line = String::with_capacity(128);
+        let level_str = match (record.level(), self.ansi) {
+            (log::Level::Error, true) => "\x1b[31mERROR\x1b[0m",
+            (log::Level::Warn, true) => "\x1b[33m WARN\x1b[0m",
+            (log::Level::Info, true) => "\x1b[32m INFO\x1b[0m",
+            (log::Level::Debug, true) => "\x1b[34mDEBUG\x1b[0m",
+            (log::Level::Trace, true) => "\x1b[35mTRACE\x1b[0m",
+            (log::Level::Error, false) => "ERROR",
+            (log::Level::Warn, false) => " WARN",
+            (log::Level::Info, false) => " INFO",
+            (log::Level::Debug, false) => "DEBUG",
+            (log::Level::Trace, false) => "TRACE",
+        };
+        if self.ansi {
+            let _ =
+                writeln!(line, "{level_str} \x1b[2m{}:\x1b[0m {}", record.target(), record.args());
+        } else {
+            let _ = writeln!(line, "{level_str} {}: {}", record.target(), record.args());
+        }
+        let _ = crate::util::progress_log_writer().write_all(line.as_bytes());
+    }
+
+    fn flush(&self) {
+        let _ = crate::util::progress_log_writer().flush();
+    }
+}
+
+fn logging_filter(global_args: &GlobalArgs) -> CliLogFilter {
     // Determine log level based on global verbosity
     let (level, all_targets) = if global_args.quiet {
-        (LevelFilter::ERROR, false)
+        (LevelFilter::Error, false)
     } else {
         let level = match global_args.verbose {
-            0 => LevelFilter::INFO,  // Default level if no `-v` is provided
-            1 => LevelFilter::DEBUG, // `-v`
-            2 => LevelFilter::TRACE, // `-vv`
-            _ => LevelFilter::TRACE, // `-vvv` or more
+            0 => LevelFilter::Info,  // Default level if no `-v` is provided
+            1 => LevelFilter::Debug, // `-v`
+            2 => LevelFilter::Trace, // `-vv`
+            _ => LevelFilter::Trace, // `-vvv` or more
         };
         let all_targets = global_args.verbose > 2; // Enable all targets for `-vvv` or more
         (level, all_targets)
     };
     let filter = if all_targets {
         // Enable TRACE for all modules
-        tracing_subscriber::filter::Targets::new().with_default(LevelFilter::TRACE)
+        CliLogFilter::new(LevelFilter::Trace)
     } else {
         // Limit non-Kingfisher targets to errors at normal verbosity.
-        tracing_subscriber::filter::Targets::new()
-            .with_default(LevelFilter::ERROR) // Default for all modules
+        CliLogFilter::new(LevelFilter::Error) // Default for all modules
             .with_target("kingfisher", level)
     };
     // Blast-radius mapping is best-effort; provider diagnostics should not flood
     // normal scan or standalone output. Expose them only with --debug/--verbose/-v.
     let filter = filter.with_target(
         "kingfisher::access_map",
-        if global_args.verbose > 0 && !global_args.quiet { level } else { LevelFilter::OFF },
+        if global_args.verbose > 0 && !global_args.quiet { level } else { LevelFilter::Off },
     );
     // PDF reader diagnostics are recoverable extraction details. Expose them
     // only with --debug/--verbose/-v.
     filter.with_target(
         "kingfisher_scanner::extraction::pdf",
-        if global_args.verbose > 0 && !global_args.quiet { level } else { LevelFilter::OFF },
+        if global_args.verbose > 0 && !global_args.quiet { level } else { LevelFilter::Off },
     )
 }
 
 fn setup_logging(global_args: &GlobalArgs) {
-    let fmt_layer = fmt::layer()
-        .with_writer(crate::util::progress_log_writer)
-        .with_target(true) // Include the tracing target in each log line
-        .with_ansi(std::io::stderr().is_terminal()) // Emit ANSI colours when stderr is a TTY
-        .without_time();
-    registry().with(fmt_layer).with(logging_filter(global_args)).init();
+    static CLI_LOGGER: std::sync::OnceLock<CliLogger> = std::sync::OnceLock::new();
+    let filter = logging_filter(global_args);
+    let max_level = filter.max_level();
+    let logger =
+        CLI_LOGGER.get_or_init(|| CliLogger { filter, ansi: std::io::stderr().is_terminal() });
+    if log::set_logger(logger).is_ok() {
+        log::set_max_level(max_level);
+    }
 }
 
 /// Describe the first configured scan target, in priority order, for alert payloads.
@@ -592,10 +639,10 @@ fn determine_exit_code(datastore: &FindingsStore, filter: ValidationFilter) -> u
 fn effective_scan_args(
     mut scan_args: ScanArgs,
     mut global_args: GlobalArgs,
-    matches: &clap::ArgMatches,
+    sources: &cli::ArgSources,
 ) -> Result<(ScanArgs, GlobalArgs)> {
     if let Some(cfg) = load_project_config(global_args.config.as_deref())? {
-        apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+        apply_config(&mut scan_args, &mut global_args, &cfg, Some(sources));
     }
     // A configured output path can collide with the audit log after argument parsing.
     scan_args.validate_audit_log_collisions(
@@ -605,68 +652,28 @@ fn effective_scan_args(
     Ok((scan_args, global_args))
 }
 
-async fn async_main(
-    args: CommandLineArgs,
-    matches: clap::ArgMatches,
+fn run_main(
+    args: Box<CommandLineArgs>,
+    sources: cli::ArgSources,
     pre_commit_files: Option<&[PathBuf]>,
-) -> Result<AsyncMainOutcome> {
-    setup_logging(&args.global_args);
-    let global_args = args.global_args.clone();
+) -> Result<MainOutcome> {
+    let CommandLineArgs { command, global_args } = *args;
+    setup_logging(&global_args);
 
-    match args.command {
-        Command::SelfUpdate => {
-            // The explicit `kingfisher self-update` subcommand intentionally does NOT
-            // re-exec after updating: it has no further work to do, so simply exiting
-            // is the correct end-of-run behavior. The re-exec path is reserved for the
-            // global `--self-update` flag combined with another command (e.g. `scan`).
-            let mut g = global_args;
-            g.self_update = true;
-            g.no_update_check = false;
-            let status = Box::pin(check_for_update_async(&g, None)).await;
-            // The updater already printed why it failed; report it through the exit code
-            // so scripts do not mistake a failed check or a skipped replacement for success.
-            let failed = status.check_status == UpdateCheckStatus::Failed
-                || (status.is_outdated && !status.was_self_updated);
-            Ok(if failed { AsyncMainOutcome::Exit(1) } else { AsyncMainOutcome::Done })
-        }
-        Command::View(view_args) => {
-            Box::pin(view::run(view_args)).await.map(|_| AsyncMainOutcome::Done)
-        }
-        Command::Diff(args) => super::diff::run(args).map(|_| AsyncMainOutcome::Done),
+    match command {
+        Command::SelfUpdate => run_self_update_command(global_args),
+        Command::View(view_args) => view::run(view_args).map(|_| MainOutcome::Done),
+        Command::Diff(args) => super::diff::run(args).map(|_| MainOutcome::Done),
+        Command::Redact(_) => unreachable!("redact runs before run_main"),
         Command::BlastRadius(blast_radius_args) => {
-            Box::pin(run_blast_radius_command(blast_radius_args, &global_args)).await
+            run_blast_radius_command(blast_radius_args, &global_args)
         }
         Command::Config(config_args) => {
-            run_config_command(config_args, &global_args, &matches)?;
-            Ok(AsyncMainOutcome::Done)
+            run_config_command(config_args, &global_args, &sources)?;
+            Ok(MainOutcome::Done)
         }
-        Command::Validate(validate_args) => {
-            let results =
-                Box::pin(direct_validate::run_direct_validation(&validate_args, &global_args))
-                    .await?;
-            let use_color = global_args.use_color(std::io::stdout());
-            direct_validate::print_results(&results, &validate_args.format, use_color);
-            // Offline local derivation is a successful validation operation even though it does
-            // not claim the material is an active credential.
-            if direct_validate::any_actionable(&results) {
-                Ok(AsyncMainOutcome::Done)
-            } else {
-                Ok(AsyncMainOutcome::Exit(1))
-            }
-        }
-        Command::Revoke(revoke_args) => {
-            let results =
-                Box::pin(direct_revoke::run_direct_revocation_detailed(&revoke_args, &global_args))
-                    .await?;
-            let use_color = global_args.use_color(std::io::stdout());
-            direct_revoke::print_detailed_results(&results, &revoke_args.format, use_color);
-            // Exit with code 0 if any result revoked, 1 if all failed
-            if direct_revoke::any_detailed_revoked(&results) {
-                Ok(AsyncMainOutcome::Done)
-            } else {
-                Ok(AsyncMainOutcome::Exit(1))
-            }
-        }
+        Command::Validate(validate_args) => run_validate_command(validate_args, global_args),
+        Command::Revoke(revoke_args) => run_revoke_command(revoke_args, global_args),
         Command::Scan(scan_command) if scan_command.preview => {
             anyhow::ensure!(
                 !global_args.self_update,
@@ -675,256 +682,293 @@ async fn async_main(
             let ScanOperation::Scan(scan_args) = scan_command.into_operation()? else {
                 anyhow::bail!("--preview cannot be used with --list-only");
             };
-            let (scan_args, global_args) = effective_scan_args(scan_args, global_args, &matches)?;
+            let (scan_args, global_args) = effective_scan_args(scan_args, global_args, &sources)?;
             write_scan_preview(
                 &mut std::io::stdout().lock(),
                 &scan_args,
                 &global_args,
                 pre_commit_files,
             )?;
-            Ok(AsyncMainOutcome::Done)
+            Ok(MainOutcome::Done)
         }
         command => {
-            let update_status = Box::pin(check_for_update_async(&global_args, None)).await;
-            // If the on-disk binary was just replaced by --self-update, return early so
-            // fn run() can drop the runtime and re-exec into the new binary. The current
-            // invocation will resume with the new code (e.g. updated rule set).
-            if update_status.was_self_updated {
-                return Ok(AsyncMainOutcome::Reexec);
-            }
-            match command {
-                Command::Scan(scan_command) => match scan_command.into_operation()? {
-                    ScanOperation::Scan(scan_args) => {
-                        let (mut scan_args, global_args) =
-                            effective_scan_args(scan_args, global_args, &matches)?;
-                        set_user_agent_suffix(global_args.user_agent_suffix.clone());
-                        warn_on_alert_misconfiguration(&scan_args);
-                        if scan_args.view_report {
-                            view::ensure_port_available(
-                                scan_args.view_report_port,
-                                &scan_args.view_report_address,
-                                "--view-report-port",
-                            )?;
-                        }
-                        let view_scan_started_at = jiff::ZonedDateTime::now();
-                        let view_scan_start_time = Instant::now();
-                        let temp_dir =
-                            scan_tempdir().context("Failed to create temporary directory")?;
-                        let temp_dir_path = temp_dir.path().to_path_buf();
-                        let clone_dir = if let Some(clone_dir) =
-                            scan_args.input_specifier_args.git_clone_dir.as_ref()
-                        {
-                            std::fs::create_dir_all(clone_dir)?;
-                            clone_dir.to_path_buf()
-                        } else {
-                            temp_dir_path.clone()
-                        };
-                        let keep_clones = scan_args.input_specifier_args.keep_clones
-                            && scan_args.input_specifier_args.git_clone_dir.is_none();
-                        // When clones go into the temp dir and the user hasn't asked to
-                        // keep them, delete each clone as soon as it has been scanned so
-                        // disk usage stays bounded for very large fan-outs (e.g.
-                        // --include-contributors expanding to thousands of repos).
-                        let auto_cleanup_clones = !scan_args.input_specifier_args.keep_clones
-                            && scan_args.input_specifier_args.git_clone_dir.is_none();
-
-                        let datastore = Arc::new(Mutex::new(FindingsStore::new(clone_dir)));
-                        info!(
-                            "Launching with {} concurrent scan jobs. Use --jobs to override.",
-                            &scan_args.num_jobs
-                        );
-                        if scan_args.content_filtering_args.modified_after.is_some()
-                            && scan_args
-                                .input_specifier_args
-                                .path_inputs
-                                .iter()
-                                .any(is_stdin_placeholder)
-                        {
-                            anyhow::bail!(
-                                "--modified-after only applies to local filesystem files and cannot be used with stdin ('-')"
-                            );
-                        }
-                        if should_stage_stdin(
-                            &scan_args.input_specifier_args,
-                            std::io::stdin().is_terminal(),
-                        ) {
-                            let mut buf = Vec::new();
-                            std::io::stdin().read_to_end(&mut buf)?;
-                            let stdin_file = temp_dir_path.join("stdin_input");
-                            std::fs::write(&stdin_file, buf)?;
-                            replace_stdin_placeholders(
-                                &mut scan_args.input_specifier_args.path_inputs,
-                                stdin_file,
-                            );
-                        }
-
-                        let rules_db = Arc::new(load_and_record_rules(
-                            &scan_args,
-                            &datastore,
-                            global_args.use_progress(),
-                        )?);
-                        Box::pin(run_scan_with_pre_commit_files(
-                            &global_args,
-                            &scan_args,
-                            &rules_db,
-                            Arc::clone(&datastore),
-                            &update_status,
-                            auto_cleanup_clones,
-                            pre_commit_files,
-                        ))
-                        .await
-                        .context("Failed to run scan command")?;
-                        if update_status.is_outdated
-                            && let Some(styled) = &update_status.styled_message
-                        {
-                            let _ = writeln!(std::io::stderr(), "{}", styled);
-                        }
-                        let exit_code = determine_exit_code(
-                            &datastore.lock().unwrap(),
-                            scan_args.effective_validation_filter(),
-                        );
-
-                        // Dispatch alert webhooks (best-effort; failures are warned, not fatal).
-                        if !scan_args.alert_webhook.is_empty() {
-                            let alert_reporter = DetailsReporter {
-                                datastore: Arc::clone(&datastore),
-                                styles: Styles::new(global_args.use_color(std::io::stdout())),
-                                validation_filter: scan_args.effective_validation_filter(),
-                                audit_context: None,
-                            };
-                            match alert_reporter.build_finding_records(&scan_args) {
-                                Ok(records) => {
-                                    let target =
-                                        describe_scan_target(&scan_args.input_specifier_args);
-                                    let access_map =
-                                        alert_reporter.build_alert_access_map_entries(&scan_args);
-                                    let sinks: Vec<_> = build_alert_sinks(&scan_args)
-                                        .into_iter()
-                                        .filter(|sink| {
-                                            match crate::alerts::validate_webhook_url(&sink.url) {
-                                                Ok(()) => true,
-                                                Err(e) => {
-                                                    warn!("alert dispatch: skipping sink: {}", e);
-                                                    false
-                                                }
-                                            }
-                                        })
-                                        .collect();
-                                    Box::pin(crate::alerts::dispatch_with_context(
-                                        &sinks,
-                                        &records,
-                                        &access_map,
-                                        target,
-                                        scan_args.alert_dry_run,
-                                    ))
-                                    .await;
-                                }
-                                Err(e) => warn!("alert dispatch: failed to build findings: {}", e),
-                            }
-                        }
-
-                        if scan_args.view_report {
-                            let audit_context = ScanAuditContext {
-                                scan_timestamp: Some(crate::util::format_zoned_rfc3339(
-                                    &view_scan_started_at,
-                                )),
-                                scan_duration_seconds: Some(
-                                    view_scan_start_time.elapsed().as_secs_f64(),
-                                ),
-                                rules_applied: Some(rules_db.num_rules()),
-                                successful_validations: None,
-                                failed_validations: None,
-                                skipped_validations: None,
-                                blobs_scanned: None,
-                                bytes_scanned: None,
-                                running_version: Some(update_status.running_version.clone()),
-                                latest_version: update_status.latest_version.clone(),
-                                update_check_status: Some(
-                                    update_status.check_status.as_str().to_string(),
-                                ),
-                                pre_commit_files: pre_commit_files.is_some(),
-                            };
-                            let reporter = DetailsReporter {
-                                datastore: Arc::clone(&datastore),
-                                styles: Styles::new(global_args.use_color(std::io::stdout())),
-                                validation_filter: scan_args.effective_validation_filter(),
-                                audit_context: Some(audit_context),
-                            };
-                            let envelope = reporter.build_report_envelope(&scan_args)?;
-                            let mut report_bytes = Vec::new();
-                            let value = serde_json::to_value(&envelope)?;
-                            serde_json::to_writer_pretty(
-                                &mut report_bytes as &mut dyn std::io::Write,
-                                &value,
-                            )?;
-                            let view_args = view::ViewArgs {
-                                reports: vec![],
-                                port: scan_args.view_report_port,
-                                address: scan_args.view_report_address.clone(),
-                                open_browser: true,
-                                report_bytes: Some(report_bytes),
-                            };
-                            Box::pin(view::run(view_args)).await?;
-                        }
-
-                        if keep_clones {
-                            let _kept_path = temp_dir.keep(); // consumes TempDir; prevents auto-delete
-                        } else if let Err(e) = temp_dir.close() {
-                            eprintln!("Failed to close temporary directory: {}", e);
-                        }
-
-                        return Ok(AsyncMainOutcome::Exit(exit_code));
-                    }
-                    ScanOperation::ListRepositories(list_command) => {
-                        Box::pin(run_list_repositories_command(list_command, &global_args)).await?;
-                    }
-                },
-                Command::Rules(ref rule_args) => match &rule_args.command {
-                    RulesCommand::Check(check_args) => {
-                        run_rules_check(check_args)?;
-                    }
-                    RulesCommand::CompileCache(cache_args) => {
-                        run_rules_compile_cache(cache_args)?;
-                    }
-                    RulesCommand::PruneCache(prune_args) => {
-                        run_rules_prune_cache(prune_args)?;
-                    }
-                    RulesCommand::List(list_args) => {
-                        run_rules_list(list_args)?;
-                    }
-                },
-                Command::View(_) | Command::Diff(_) => {
-                    anyhow::bail!("Offline report command should not reach this branch")
-                }
-                Command::BlastRadius(_) => {
-                    anyhow::bail!("BlastRadius command should not reach this branch")
-                }
-                Command::Validate(_) => {
-                    anyhow::bail!("Validate command should not reach this branch")
-                }
-                Command::Revoke(_) => {
-                    anyhow::bail!("Revoke command should not reach this branch")
-                }
-                Command::SelfUpdate => {
-                    anyhow::bail!("SelfUpdate command should not reach this branch")
-                }
-                Command::Config(_) => {
-                    anyhow::bail!("Config command should not reach this branch")
-                }
-            }
-            if let Some(message) = &update_status.message {
-                info!("{}", message);
-            }
-            Ok(AsyncMainOutcome::Done)
+            run_command_with_update_check(Box::new(command), global_args, sources, pre_commit_files)
         }
     }
 }
 
 #[inline(never)]
-async fn run_blast_radius_command(
+fn run_self_update_command(mut global_args: GlobalArgs) -> Result<MainOutcome> {
+    // The explicit `kingfisher self-update` subcommand intentionally does NOT
+    // re-exec after updating: it has no further work to do, so simply exiting
+    // is the correct end-of-run behavior. The re-exec path is reserved for the
+    // global `--self-update` flag combined with another command (e.g. `scan`).
+    global_args.self_update = true;
+    global_args.no_update_check = false;
+    let status = check_for_update_async(&global_args, None);
+    // The updater already printed why it failed; report it through the exit code
+    // so scripts do not mistake a failed check or a skipped replacement for success.
+    let failed = status.check_status == UpdateCheckStatus::Failed
+        || (status.is_outdated && !status.was_self_updated);
+    Ok(if failed { MainOutcome::Exit(1) } else { MainOutcome::Done })
+}
+
+#[inline(never)]
+fn run_validate_command(
+    validate_args: cli::commands::validate::ValidateArgs,
+    global_args: GlobalArgs,
+) -> Result<MainOutcome> {
+    let results = direct_validate::run_direct_validation(&validate_args, &global_args)?;
+    let use_color = global_args.use_color(std::io::stdout());
+    direct_validate::print_results(&results, &validate_args.format, use_color);
+    // Offline local derivation is a successful validation operation even though it does
+    // not claim the material is an active credential.
+    if direct_validate::any_actionable(&results) {
+        Ok(MainOutcome::Done)
+    } else {
+        Ok(MainOutcome::Exit(1))
+    }
+}
+
+#[inline(never)]
+fn run_revoke_command(
+    revoke_args: cli::commands::revoke::RevokeArgs,
+    global_args: GlobalArgs,
+) -> Result<MainOutcome> {
+    let results = direct_revoke::run_direct_revocation_detailed(&revoke_args, &global_args)?;
+    let use_color = global_args.use_color(std::io::stdout());
+    direct_revoke::print_detailed_results(&results, &revoke_args.format, use_color);
+    // Exit with code 0 if any result revoked, 1 if all failed
+    if direct_revoke::any_detailed_revoked(&results) {
+        Ok(MainOutcome::Done)
+    } else {
+        Ok(MainOutcome::Exit(1))
+    }
+}
+
+#[inline(never)]
+fn run_command_with_update_check(
+    command: Box<Command>,
+    global_args: GlobalArgs,
+    sources: cli::ArgSources,
+    pre_commit_files: Option<&[PathBuf]>,
+) -> Result<MainOutcome> {
+    let update_status = check_for_update_async(&global_args, None);
+    // If the on-disk binary was just replaced by --self-update, return early so
+    // fn run() can re-exec into the new binary. The current invocation will
+    // resume with the new code (e.g. updated rule set).
+    if update_status.was_self_updated {
+        return Ok(MainOutcome::Reexec);
+    }
+    match *command {
+        Command::Scan(scan_command) => match scan_command.into_operation()? {
+            ScanOperation::Scan(scan_args) => {
+                return run_scan_subcommand(
+                    scan_args,
+                    global_args,
+                    &sources,
+                    &update_status,
+                    pre_commit_files,
+                );
+            }
+            ScanOperation::ListRepositories(list_command) => {
+                run_list_repositories_command(list_command, &global_args)?;
+            }
+        },
+        Command::Rules(ref rule_args) => match &rule_args.command {
+            RulesCommand::Check(check_args) => {
+                run_rules_check(check_args)?;
+            }
+            RulesCommand::CompileCache(cache_args) => {
+                run_rules_compile_cache(cache_args)?;
+            }
+            RulesCommand::PruneCache(prune_args) => {
+                run_rules_prune_cache(prune_args)?;
+            }
+            RulesCommand::List(list_args) => {
+                run_rules_list(list_args)?;
+            }
+        },
+        Command::View(_) | Command::Diff(_) | Command::Redact(_) => {
+            anyhow::bail!("Offline report command should not reach this branch")
+        }
+        Command::BlastRadius(_) => {
+            anyhow::bail!("BlastRadius command should not reach this branch")
+        }
+        Command::Validate(_) => {
+            anyhow::bail!("Validate command should not reach this branch")
+        }
+        Command::Revoke(_) => {
+            anyhow::bail!("Revoke command should not reach this branch")
+        }
+        Command::SelfUpdate => {
+            anyhow::bail!("SelfUpdate command should not reach this branch")
+        }
+        Command::Config(_) => {
+            anyhow::bail!("Config command should not reach this branch")
+        }
+    }
+    if let Some(message) = &update_status.message {
+        info!("{}", message);
+    }
+    Ok(MainOutcome::Done)
+}
+
+#[inline(never)]
+fn run_scan_subcommand(
+    scan_args: ScanArgs,
+    global_args: GlobalArgs,
+    sources: &cli::ArgSources,
+    update_status: &crate::update::UpdateStatus,
+    pre_commit_files: Option<&[PathBuf]>,
+) -> Result<MainOutcome> {
+    let (mut scan_args, global_args) = effective_scan_args(scan_args, global_args, sources)?;
+    set_user_agent_suffix(global_args.user_agent_suffix.clone());
+    warn_on_alert_misconfiguration(&scan_args);
+    if scan_args.view_report {
+        view::ensure_port_available(
+            scan_args.view_report_port,
+            &scan_args.view_report_address,
+            "--view-report-port",
+        )?;
+    }
+    let view_scan_started_at = jiff::ZonedDateTime::now();
+    let view_scan_start_time = Instant::now();
+    let temp_dir = scan_tempdir().context("Failed to create temporary directory")?;
+    let temp_dir_path = temp_dir.path().to_path_buf();
+    let clone_dir = if let Some(clone_dir) = scan_args.input_specifier_args.git_clone_dir.as_ref() {
+        std::fs::create_dir_all(clone_dir)?;
+        clone_dir.to_path_buf()
+    } else {
+        temp_dir_path.clone()
+    };
+    let keep_clones = scan_args.input_specifier_args.keep_clones
+        && scan_args.input_specifier_args.git_clone_dir.is_none();
+    // When clones go into the temp dir and the user hasn't asked to
+    // keep them, delete each clone as soon as it has been scanned so
+    // disk usage stays bounded for very large fan-outs (e.g.
+    // --include-contributors expanding to thousands of repos).
+    let auto_cleanup_clones = !scan_args.input_specifier_args.keep_clones
+        && scan_args.input_specifier_args.git_clone_dir.is_none();
+
+    let datastore = Arc::new(Mutex::new(FindingsStore::new(clone_dir)));
+    info!("Launching with {} concurrent scan jobs. Use --jobs to override.", scan_args.num_jobs);
+    if scan_args.content_filtering_args.modified_after.is_some()
+        && scan_args.input_specifier_args.path_inputs.iter().any(is_stdin_placeholder)
+    {
+        anyhow::bail!(
+            "--modified-after only applies to local filesystem files and cannot be used with stdin ('-')"
+        );
+    }
+    if should_stage_stdin(&scan_args.input_specifier_args, std::io::stdin().is_terminal()) {
+        let mut buf = Vec::new();
+        std::io::stdin().read_to_end(&mut buf)?;
+        let stdin_file = temp_dir_path.join("stdin_input");
+        std::fs::write(&stdin_file, buf)?;
+        replace_stdin_placeholders(&mut scan_args.input_specifier_args.path_inputs, stdin_file);
+    }
+
+    let rules_db =
+        Arc::new(load_and_record_rules(&scan_args, &datastore, global_args.use_progress())?);
+    run_scan_with_pre_commit_files(
+        &global_args,
+        &scan_args,
+        &rules_db,
+        Arc::clone(&datastore),
+        update_status,
+        auto_cleanup_clones,
+        pre_commit_files,
+    )
+    .context("Failed to run scan command")?;
+    if update_status.is_outdated
+        && let Some(styled) = &update_status.styled_message
+    {
+        let _ = writeln!(std::io::stderr(), "{}", styled);
+    }
+    let exit_code =
+        determine_exit_code(&datastore.lock().unwrap(), scan_args.effective_validation_filter());
+
+    // Dispatch alert webhooks (best-effort; failures are warned, not fatal).
+    if !scan_args.alert_webhook.is_empty() {
+        let alert_reporter = DetailsReporter {
+            datastore: Arc::clone(&datastore),
+            styles: Styles::new(global_args.use_color(std::io::stdout())),
+            validation_filter: scan_args.effective_validation_filter(),
+            audit_context: None,
+        };
+        match alert_reporter.build_finding_records(&scan_args) {
+            Ok(records) => {
+                let target = describe_scan_target(&scan_args.input_specifier_args);
+                let access_map = alert_reporter.build_alert_access_map_entries(&scan_args);
+                let sinks: Vec<_> = build_alert_sinks(&scan_args)
+                    .into_iter()
+                    .filter(|sink| match crate::alerts::validate_webhook_url(&sink.url) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            warn!("alert dispatch: skipping sink: {}", e);
+                            false
+                        }
+                    })
+                    .collect();
+                crate::alerts::dispatch_with_context(
+                    &sinks,
+                    &records,
+                    &access_map,
+                    target,
+                    scan_args.alert_dry_run,
+                );
+            }
+            Err(e) => warn!("alert dispatch: failed to build findings: {}", e),
+        }
+    }
+
+    if scan_args.view_report {
+        let audit_context = ScanAuditContext {
+            scan_timestamp: Some(crate::util::format_zoned_rfc3339(&view_scan_started_at)),
+            scan_duration_seconds: Some(view_scan_start_time.elapsed().as_secs_f64()),
+            rules_applied: Some(rules_db.num_rules()),
+            successful_validations: None,
+            failed_validations: None,
+            skipped_validations: None,
+            blobs_scanned: None,
+            bytes_scanned: None,
+            running_version: Some(update_status.running_version.clone()),
+            latest_version: update_status.latest_version.clone(),
+            update_check_status: Some(update_status.check_status.as_str().to_string()),
+            pre_commit_files: pre_commit_files.is_some(),
+        };
+        let reporter = DetailsReporter {
+            datastore: Arc::clone(&datastore),
+            styles: Styles::new(global_args.use_color(std::io::stdout())),
+            validation_filter: scan_args.effective_validation_filter(),
+            audit_context: Some(audit_context),
+        };
+        let envelope = reporter.build_report_envelope(&scan_args)?;
+        let report_bytes = kingfisher_core::json_de::to_json_vec(&envelope.to_json(), true)?;
+        let view_args = view::ViewArgs {
+            reports: vec![],
+            port: scan_args.view_report_port,
+            address: scan_args.view_report_address.clone(),
+            open_browser: true,
+            report_bytes: Some(report_bytes),
+        };
+        view::run(view_args)?;
+    }
+
+    if keep_clones {
+        let _kept_path = temp_dir.keep(); // consumes TempDir; prevents auto-delete
+    } else if let Err(e) = temp_dir.close() {
+        eprintln!("Failed to close temporary directory: {}", e);
+    }
+
+    Ok(MainOutcome::Exit(exit_code))
+}
+
+#[inline(never)]
+fn run_blast_radius_command(
     blast_radius_args: cli::commands::blast_radius::BlastRadiusArgs,
     global_args: &GlobalArgs,
-) -> Result<AsyncMainOutcome> {
+) -> Result<MainOutcome> {
     if blast_radius_args.rule.is_none() {
         let view_report = blast_radius_args.view_report;
         let provider = blast_radius_args
@@ -957,8 +1001,7 @@ async fn run_blast_radius_command(
                 &access_map_args,
                 global_args.tls_mode,
                 global_args.allow_internal_ips,
-            )
-            .await?;
+            )?;
             let report_bytes = direct_access_map::build_viewer_report_bytes(&[
                 direct_access_map::DirectAccessMapResult {
                     rule_id: format!("standalone.{}", result.cloud),
@@ -972,19 +1015,17 @@ async fn run_blast_radius_command(
                 address: view::DEFAULT_ADDRESS.to_string(),
                 open_browser: true,
                 report_bytes: Some(report_bytes),
-            })
-            .await?;
+            })?;
         } else {
             access_map::run_with_policy(
                 access_map_args,
                 global_args.tls_mode,
                 global_args.allow_internal_ips,
-            )
-            .await?;
+            )?;
         }
-        return Ok(AsyncMainOutcome::Done);
+        return Ok(MainOutcome::Done);
     }
-    let results = direct_access_map::run_direct_access_map(&blast_radius_args, global_args).await?;
+    let results = direct_access_map::run_direct_access_map(&blast_radius_args, global_args)?;
     if blast_radius_args.view_report {
         let report_bytes = direct_access_map::build_viewer_report_bytes(&results)?;
         view::run(view::ViewArgs {
@@ -993,8 +1034,7 @@ async fn run_blast_radius_command(
             address: view::DEFAULT_ADDRESS.to_string(),
             open_browser: true,
             report_bytes: Some(report_bytes),
-        })
-        .await?;
+        })?;
     } else {
         direct_access_map::print_results(
             &results,
@@ -1002,11 +1042,11 @@ async fn run_blast_radius_command(
             blast_radius_args.output.as_deref(),
         )?;
     }
-    Ok(AsyncMainOutcome::Done)
+    Ok(MainOutcome::Done)
 }
 
 #[inline(never)]
-async fn run_list_repositories_command(
+fn run_list_repositories_command(
     list_command: ListRepositoriesCommand,
     global_args: &GlobalArgs,
 ) -> Result<()> {
@@ -1022,8 +1062,7 @@ async fn run_list_repositories_command(
                 specifiers.all_organizations,
                 &specifiers.exclude_repos,
                 specifiers.repo_type.into(),
-            )
-            .await?;
+            )?;
         }
         ListRepositoriesCommand::Gitlab { api_url, specifiers } => {
             crate::gitlab::list_repositories(
@@ -1037,8 +1076,7 @@ async fn run_list_repositories_command(
                 specifiers.include_subgroups,
                 &specifiers.exclude_repos,
                 specifiers.repo_type.into(),
-            )
-            .await?;
+            )?;
         }
         ListRepositoriesCommand::Gitea { api_url, specifiers } => {
             gitea::list_repositories(
@@ -1050,8 +1088,7 @@ async fn run_list_repositories_command(
                 specifiers.all_organizations,
                 &specifiers.exclude_repos,
                 specifiers.repo_type.into(),
-            )
-            .await?;
+            )?;
         }
         ListRepositoriesCommand::Bitbucket { api_url, specifiers } => {
             let auth_config = bitbucket::AuthConfig::from_env();
@@ -1067,8 +1104,7 @@ async fn run_list_repositories_command(
                 specifiers.all_workspaces,
                 &specifiers.exclude_repos,
                 specifiers.repo_type.into(),
-            )
-            .await?;
+            )?;
         }
         ListRepositoriesCommand::Azure { base_url, specifiers } => {
             azure::list_repositories(
@@ -1080,8 +1116,7 @@ async fn run_list_repositories_command(
                 specifiers.all_projects,
                 &specifiers.exclude_repos,
                 specifiers.repo_type.into(),
-            )
-            .await?;
+            )?;
         }
         ListRepositoriesCommand::Huggingface { specifiers } => {
             let repo_specifiers = huggingface::RepoSpecifiers {
@@ -1099,8 +1134,7 @@ async fn run_list_repositories_command(
                 &auth,
                 global_args.ignore_certs,
                 global_args.use_progress(),
-            )
-            .await?;
+            )?;
         }
     }
     Ok(())
@@ -1126,11 +1160,11 @@ mod logging_tests {
                     "kingfisher::access_map::gcp::api_key",
                 ] {
                     for level in [
-                        tracing::Level::ERROR,
-                        tracing::Level::WARN,
-                        tracing::Level::INFO,
-                        tracing::Level::DEBUG,
-                        tracing::Level::TRACE,
+                        log::Level::Error,
+                        log::Level::Warn,
+                        log::Level::Info,
+                        log::Level::Debug,
+                        log::Level::Trace,
                     ] {
                         assert_eq!(
                             filter.would_enable(target, &level),
@@ -1140,11 +1174,8 @@ mod logging_tests {
                     }
                 }
                 // Unrelated scan diagnostics must retain their existing visibility.
-                assert!(filter.would_enable("kingfisher::scanner", &tracing::Level::ERROR));
-                assert_eq!(
-                    filter.would_enable("kingfisher::scanner", &tracing::Level::WARN),
-                    !quiet
-                );
+                assert!(filter.would_enable("kingfisher::scanner", &log::Level::Error));
+                assert_eq!(filter.would_enable("kingfisher::scanner", &log::Level::Warn), !quiet);
             }
         }
     }
@@ -1158,7 +1189,7 @@ mod logging_tests {
                     "kingfisher_scanner::extraction::pdf",
                     "kingfisher_scanner::extraction::pdf::reader",
                 ] {
-                    for level in [tracing::Level::ERROR, tracing::Level::WARN] {
+                    for level in [log::Level::Error, log::Level::Warn] {
                         assert_eq!(
                             filter.would_enable(target, &level),
                             verbose > 0 && !quiet,
@@ -1167,8 +1198,8 @@ mod logging_tests {
                     }
                 }
                 // Other error diagnostics must retain their existing visibility.
-                assert!(filter.would_enable("kingfisher", &tracing::Level::ERROR));
-                assert!(filter.would_enable("other_dependency", &tracing::Level::ERROR));
+                assert!(filter.would_enable("kingfisher", &log::Level::Error));
+                assert!(filter.would_enable("other_dependency", &log::Level::Error));
             }
         }
     }

@@ -241,6 +241,34 @@ fn required_vars_for_revocation(revocation: &Revocation) -> BTreeSet<String> {
     vars
 }
 
+/// The validation cache also stores trusted provider configuration alongside
+/// captures. Only expose endpoint variables used by this rule in the report.
+pub(super) fn rule_input_vars(rule: &crate::rules::rule::RuleSyntax) -> BTreeSet<String> {
+    use crate::rules::Validation;
+
+    if !rule.fallbacks.is_empty()
+        && let Ok(inputs) = crate::direct_revoke::fallback_input_vars(rule)
+    {
+        return inputs;
+    }
+    let mut inputs = match &rule.validation {
+        Some(Validation::Betterleaks(config)) => {
+            let mut vars = config.expression.env_input_vars();
+            if let Some(analyze) = &config.analyze {
+                vars.extend(analyze.env_input_vars());
+            }
+            vars
+        }
+        Some(validation) => required_vars_for_validation(validation),
+        None => BTreeSet::new(),
+    };
+    if let Some(action) = &rule.revocation {
+        inputs.extend(required_vars_for_revocation(action));
+    }
+    inputs.extend(rule.depends_on_rule.iter().flatten().map(|dep| dep.variable.to_uppercase()));
+    inputs
+}
+
 /// Build the --var arguments string from dependent captures, but only for variables that are
 /// required by the validation/revocation templates.
 fn build_var_args(
@@ -683,7 +711,7 @@ pub(super) fn extract_akid_from_validation_body(body: &ValidationResponseBody) -
     static AKID_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             // IAM user/role/group/policy identifiers (AIDA/AROA/etc.) are not keys.
-            r"(?xi)\b(?:A3T[A-Z0-9]|AKIA|ASIA)[0-9A-Z]{16}\b",
+            r"(?xi-u)\b(?:A3T[A-Z0-9]|AKIA|ASIA)[0-9A-Z]{16}\b",
         )
         .expect("AKID regex should compile")
     });

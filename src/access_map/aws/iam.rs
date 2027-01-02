@@ -1,14 +1,8 @@
 //! Lightweight IAM Query and S3 ListBuckets protocol clients for AWS access-map.
 
-use aws_smithy_runtime_api::{
-    box_error::BoxError,
-    client::{
-        orchestrator::{HttpRequest, HttpResponse},
-        result::SdkError,
-    },
+use kingfisher_scanner::validation::aws_types::{
+    BoxError, HttpRequest, HttpResponse, SdkConfig, SdkError,
 };
-use aws_smithy_types::date_time::{DateTime, Format};
-use aws_types::SdkConfig;
 
 use super::inventory::{
     Client, EndpointRules, Operation, QueryFormWriter, ServiceError, post, rest_page_request,
@@ -164,6 +158,7 @@ impl PolicyEntity {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct IamClient {
     inner: Client<Vec<u8>, IamQueryRequest>,
 }
@@ -173,17 +168,17 @@ impl IamClient {
         Self { inner: Client::new(config, IAM_QUERY) }
     }
 
-    async fn call<T>(
+    fn call<T>(
         &self,
         action: &'static str,
         params: Vec<(&'static str, String)>,
         parse: fn(&[u8]) -> Result<T, XmlDecodeError>,
     ) -> Result<T, IamError> {
-        let body = self.inner.send(IamQueryRequest { action, params }).await?;
+        let body = self.inner.send(IamQueryRequest { action, params })?;
         parse(&body).map_err(|err| Box::new(SdkError::construction_failure(err)))
     }
 
-    pub(super) async fn get_access_key_last_used(
+    pub(super) fn get_access_key_last_used(
         &self,
         access_key_id: &str,
     ) -> Result<Option<String>, IamError> {
@@ -192,14 +187,13 @@ impl IamClient {
             vec![("AccessKeyId", access_key_id.to_owned())],
             parse_access_key_last_used,
         )
-        .await
     }
 
-    pub(super) async fn get_user(&self, user_name: &str) -> Result<Option<IamUser>, IamError> {
-        self.call("GetUser", vec![("UserName", user_name.to_owned())], parse_get_user).await
+    pub(super) fn get_user(&self, user_name: &str) -> Result<Option<IamUser>, IamError> {
+        self.call("GetUser", vec![("UserName", user_name.to_owned())], parse_get_user)
     }
 
-    pub(super) async fn list_groups_for_user(
+    pub(super) fn list_groups_for_user(
         &self,
         user_name: &str,
         marker: Option<&str>,
@@ -208,14 +202,14 @@ impl IamClient {
         if let Some(marker) = marker {
             params.push(("Marker", marker.to_owned()));
         }
-        self.call("ListGroupsForUser", params, parse_list_groups_for_user).await
+        self.call("ListGroupsForUser", params, parse_list_groups_for_user)
     }
 
-    pub(super) async fn get_role(&self, role_name: &str) -> Result<Option<IamRole>, IamError> {
-        self.call("GetRole", vec![("RoleName", role_name.to_owned())], parse_get_role).await
+    pub(super) fn get_role(&self, role_name: &str) -> Result<Option<IamRole>, IamError> {
+        self.call("GetRole", vec![("RoleName", role_name.to_owned())], parse_get_role)
     }
 
-    pub(super) async fn list_roles(
+    pub(super) fn list_roles(
         &self,
         marker: Option<&str>,
     ) -> Result<(Vec<IamRole>, Option<String>), IamError> {
@@ -223,10 +217,10 @@ impl IamClient {
         if let Some(marker) = marker {
             params.push(("Marker", marker.to_owned()));
         }
-        self.call("ListRoles", params, parse_list_roles).await
+        self.call("ListRoles", params, parse_list_roles)
     }
 
-    pub(super) async fn list_attached_policies(
+    pub(super) fn list_attached_policies(
         &self,
         entity: PolicyEntity,
         entity_name: &str,
@@ -236,10 +230,10 @@ impl IamClient {
         if let Some(marker) = marker {
             params.push(("Marker", marker.to_owned()));
         }
-        self.call(entity.list_attached_action(), params, parse_list_attached_policies).await
+        self.call(entity.list_attached_action(), params, parse_list_attached_policies)
     }
 
-    pub(super) async fn list_inline_policies(
+    pub(super) fn list_inline_policies(
         &self,
         entity: PolicyEntity,
         entity_name: &str,
@@ -249,10 +243,10 @@ impl IamClient {
         if let Some(marker) = marker {
             params.push(("Marker", marker.to_owned()));
         }
-        self.call(entity.list_inline_action(), params, parse_list_inline_policies).await
+        self.call(entity.list_inline_action(), params, parse_list_inline_policies)
     }
 
-    pub(super) async fn get_inline_policy(
+    pub(super) fn get_inline_policy(
         &self,
         entity: PolicyEntity,
         entity_name: &str,
@@ -266,10 +260,9 @@ impl IamClient {
             ],
             parse_inline_policy_document,
         )
-        .await
     }
 
-    pub(super) async fn get_policy_default_version(
+    pub(super) fn get_policy_default_version(
         &self,
         policy_arn: &str,
     ) -> Result<Option<String>, IamError> {
@@ -278,10 +271,9 @@ impl IamClient {
             vec![("PolicyArn", policy_arn.to_owned())],
             parse_policy_default_version,
         )
-        .await
     }
 
-    pub(super) async fn get_policy_version_document(
+    pub(super) fn get_policy_version_document(
         &self,
         policy_arn: &str,
         version_id: &str,
@@ -291,7 +283,6 @@ impl IamClient {
             vec![("PolicyArn", policy_arn.to_owned()), ("VersionId", version_id.to_owned())],
             parse_policy_version_document,
         )
-        .await
     }
 }
 
@@ -364,9 +355,8 @@ fn parse_access_key_last_used(body: &[u8]) -> Result<Option<String>, XmlDecodeEr
                 while let Some(mut field) = tag.next_tag() {
                     if field.start_el().local() == "LastUsedDate" {
                         let raw = try_data(&mut field)?;
-                        return Ok(DateTime::from_str(raw.trim(), Format::DateTime)
-                            .ok()
-                            .and_then(|dt| dt.fmt(Format::DateTime).ok()));
+                        return Ok(crate::util::parse_rfc3339_timestamp(raw.trim())
+                            .map(crate::util::format_rfc3339_auto_si));
                     }
                 }
             }

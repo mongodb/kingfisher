@@ -17,6 +17,138 @@ use aws_lc_rs::{
 };
 use zeroize::Zeroizing;
 
+/// Minimal RFC 7468 PEM parser and encoder (replaces the external `pem` crate).
+pub mod pem {
+    use anyhow::{Result, bail};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Pem {
+        tag: String,
+        contents: Vec<u8>,
+    }
+
+    impl Pem {
+        pub fn new(tag: impl Into<String>, contents: impl Into<Vec<u8>>) -> Self {
+            Self { tag: tag.into(), contents: contents.into() }
+        }
+
+        pub fn tag(&self) -> &str {
+            &self.tag
+        }
+
+        pub fn contents(&self) -> &[u8] {
+            &self.contents
+        }
+
+        pub fn into_contents(self) -> Vec<u8> {
+            self.contents
+        }
+    }
+
+    pub fn parse(input: &[u8]) -> Result<Pem> {
+        let text = std::str::from_utf8(input).map_err(|_| anyhow::anyhow!("invalid PEM UTF-8"))?;
+        let mut lines = text.lines();
+        let tag = loop {
+            let Some(line) = lines.next() else {
+                bail!("missing PEM BEGIN marker");
+            };
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("-----BEGIN ")
+                && let Some(tag) = rest.strip_suffix("-----")
+                && !tag.is_empty()
+                && !tag.contains("-----")
+            {
+                break tag.to_owned();
+            }
+        };
+        let end_marker = format!("-----END {tag}-----");
+        let mut b64 = Vec::new();
+        let mut found_end = false;
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed == end_marker {
+                found_end = true;
+                break;
+            }
+            if trimmed.starts_with("-----END ") && trimmed.ends_with("-----") {
+                bail!("mismatched PEM END marker");
+            }
+            b64.extend(trimmed.bytes().filter(|b| !b.is_ascii_whitespace()));
+        }
+        if !found_end {
+            bail!("missing PEM END marker");
+        }
+        let contents = STANDARD.decode(&b64).map_err(|_| anyhow::anyhow!("invalid PEM base64"))?;
+        Ok(Pem { tag, contents })
+    }
+
+    pub fn encode(pem: &Pem) -> String {
+        let b64 = STANDARD.encode(&pem.contents);
+        let mut out = String::with_capacity(pem.tag.len() * 2 + b64.len() + 48);
+        out.push_str("-----BEGIN ");
+        out.push_str(&pem.tag);
+        out.push_str("-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
+            out.push('\n');
+        }
+        out.push_str("-----END ");
+        out.push_str(&pem.tag);
+        out.push_str("-----\n");
+        out
+    }
+}
+
+/// Generate a random RFC 4122 UUID v4 string using `aws-lc-rs`.
+pub fn uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    SystemRandom::new().fill(&mut b).expect("system RNG failed");
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex = kingfisher_core::hex::encode(b);
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
+/// Return whether `s` is a valid hyphenated or simple 32-hex UUID string.
+pub fn is_valid_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() == 36 {
+        b[8] == b'-'
+            && b[13] == b'-'
+            && b[18] == b'-'
+            && b[23] == b'-'
+            && b.iter()
+                .enumerate()
+                .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+    } else if b.len() == 32 {
+        b.iter().all(u8::is_ascii_hexdigit)
+    } else {
+        false
+    }
+}
+
+/// Generate `len` unbiased random ASCII alphanumeric characters (`0-9A-Za-z`).
+pub fn random_alphanumeric(len: usize) -> String {
+    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    const LIMIT: u8 = 248; // 62 * 4
+    let rng = SystemRandom::new();
+    let mut out = String::with_capacity(len);
+    let mut buf = [0u8; 64];
+    while out.len() < len {
+        rng.fill(&mut buf).expect("system RNG failed");
+        for &byte in &buf {
+            if byte < LIMIT {
+                out.push(ALPHABET[(byte % 62) as usize] as char);
+                if out.len() == len {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 const MAX_OUTPUT_LENGTH: usize = 65_536;
 const MAX_HKDF_LENGTH: usize = 255 * 32;
 const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
@@ -509,13 +641,18 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 mod tests {
     use std::{fs, path::Path};
 
-    use rand::random;
     use serde::Deserialize;
 
     use super::*;
 
+    fn random_array<const N: usize>() -> [u8; N] {
+        let mut out = [0u8; N];
+        SystemRandom::new().fill(&mut out).unwrap();
+        out
+    }
+
     fn bytes(hex: &str) -> Vec<u8> {
-        hex::decode(hex).unwrap()
+        kingfisher_core::hex::decode(hex).unwrap()
     }
 
     #[derive(Deserialize)]
@@ -571,8 +708,8 @@ mod tests {
 
     #[test]
     fn aes_gcm_rejects_tampering_wrong_key_nonce_and_aad() {
-        let key = random::<[u8; 32]>();
-        let nonce = random::<[u8; 12]>();
+        let key = random_array::<32>();
+        let nonce = random_array::<12>();
         let message = b"\0\xffsecret plaintext\x80";
         let sealed = aes_gcm_encrypt(&key, &nonce, message, b"metadata").unwrap();
         assert_eq!(
@@ -595,7 +732,7 @@ mod tests {
             aes_gcm_decrypt(&key, &nonce, &sealed[..15], b"metadata"),
             aes_gcm_decrypt(&key, &nonce[..11], &sealed, b"metadata"),
             aes_gcm_encrypt(&key[..24], &nonce, message, b""),
-            aes_gcm_encrypt(&key, &random::<[u8; 13]>(), message, b""),
+            aes_gcm_encrypt(&key, &random_array::<13>(), message, b""),
         ] {
             let error = result.unwrap_err().to_string();
             assert!(!error.contains("secret plaintext"));
@@ -888,9 +1025,9 @@ mod tests {
 
     #[test]
     fn output_and_iteration_limits_are_checked() {
-        let ikm = random::<[u8; 32]>();
-        let password = random::<[u8; 32]>();
-        let salt = random::<[u8; 32]>();
+        let ikm = random_array::<32>();
+        let password = random_array::<32>();
+        let salt = random_array::<32>();
         assert!(hkdf_sha256(&ikm, &salt, b"", 8160).is_ok());
         assert!(hkdf_sha256(&ikm, &salt, b"", 8161).is_err());
         assert!(hkdf_sha256(&ikm, &salt, b"", usize::MAX).is_err());
@@ -987,9 +1124,9 @@ mod tests {
     fn kdf_primitives_reject_excessive_repeated_inputs_before_backend_work() {
         // Small allocations suffice to exceed the budget once repeated across output
         // blocks. Neither test executes the historical 32 GiB derivation.
-        let ikm = random::<[u8; 3]>();
-        let password = random::<[u8; 1]>();
-        let salt = random::<[u8; 4]>();
+        let ikm = random_array::<3>();
+        let password = random_array::<1>();
+        let salt = random_array::<4>();
         let long_salt = salt.repeat(40 * 1024 / salt.len());
         let info = vec![0; 384 * 1024];
         let error = pbkdf2_sha256(&password, &long_salt, 1, 65_536).unwrap_err().to_string();

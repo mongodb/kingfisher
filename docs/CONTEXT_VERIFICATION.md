@@ -10,7 +10,7 @@ This pass can remove findings but cannot discover secrets the regex scan missed.
 ## Where It Runs
 
 The CLI matcher calls `maybe_apply_markup_context_gate`
-after the Vectorscan/Hyperscan and regex checks, before associating component
+after the SIMD gate and confirmation regex checks, before associating component
 matches. Other languages bypass this step. For example, it does not suppress
 matches in Python comments or docstrings.
 

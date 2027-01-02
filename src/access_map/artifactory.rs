@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
-use reqwest::{Client, Url, header};
+use kingfisher_scanner::validation::http_client::{self, Client, Url, header};
+use log::warn;
 use serde_json::Value;
-use tracing::warn;
 
 use crate::cli::commands::access_map::AccessMapArgs;
 
@@ -26,7 +26,7 @@ struct ArtifactoryRepo {
 }
 
 /// Entry point when invoked via the CLI `access-map jfrog-art` subcommand.
-pub(super) async fn map_access_with_policy(
+pub(super) fn map_access_with_policy(
     args: &AccessMapArgs,
     allow_internal_ips: bool,
 ) -> Result<AccessMapResult> {
@@ -37,23 +37,21 @@ pub(super) async fn map_access_with_policy(
     )?;
     let (token, base_url) = parse_artifactory_credentials(&raw)?;
     match base_url {
-        Some(url) => {
-            map_access_from_token_and_url_with_policy(&token, &url, allow_internal_ips).await
-        }
-        None => map_access_from_token(&token).await,
+        Some(url) => map_access_from_token_and_url_with_policy(&token, &url, allow_internal_ips),
+        None => map_access_from_token(&token),
     }
 }
 
 /// Maps an Artifactory token without a known base URL.
 /// Probes the shared JFrog cloud endpoint; instance-specific mapping requires a base URL.
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     // A shared-endpoint probe cannot discover the token's Artifactory instance.
     // Return its observed ping result without claiming complete access mapping.
     let client = jfrog::build_client(false, false)?;
     let cloud_url = Url::parse("https://access.jfrog.io").context("Invalid JFrog cloud URL")?;
 
     // Try the JFrog cloud ping endpoint as a basic validation
-    let ping_ok = ping_artifactory(&client, token, &cloud_url).await;
+    let ping_ok = ping_artifactory(&client, token, &cloud_url);
 
     let mut risk_notes = Vec::new();
     let mut permissions = PermissionSummary::default();
@@ -98,30 +96,30 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
 
 /// Maps an Artifactory token with a known base URL to an access profile.
 #[cfg(test)]
-pub async fn map_access_from_token_and_url(token: &str, base_url: &str) -> Result<AccessMapResult> {
-    map_access_from_token_and_url_with_policy(token, base_url, false).await
+pub fn map_access_from_token_and_url(token: &str, base_url: &str) -> Result<AccessMapResult> {
+    map_access_from_token_and_url_with_policy(token, base_url, false)
 }
 
-pub(super) async fn map_access_from_token_and_url_with_policy(
+pub(super) fn map_access_from_token_and_url_with_policy(
     token: &str,
     base_url: &str,
     allow_internal_ips: bool,
 ) -> Result<AccessMapResult> {
-    let base_url = jfrog::validate_instance_url(base_url, allow_internal_ips).await?;
+    let base_url = jfrog::validate_instance_url(base_url, allow_internal_ips)?;
     let display_base_url = base_url.as_str().trim_end_matches('/').to_string();
     let client = jfrog::build_client(allow_internal_ips, jfrog::is_loopback_http(&base_url))?;
 
     let mut risk_notes = Vec::new();
     let mut permissions = PermissionSummary::default();
 
-    let last_used_at = jfrog::fetch_token_last_used(&client, token, &base_url).await;
+    let last_used_at = jfrog::fetch_token_last_used(&client, token, &base_url);
     let provider_metadata = last_used_at.as_ref().map(|_| ProviderMetadata {
         credential_last_used_source: Some(jfrog::LAST_USED_SOURCE.into()),
         ..ProviderMetadata::default()
     });
 
     // Fetch current user info
-    let user = fetch_current_user(&client, token, &base_url).await?;
+    let user = fetch_current_user(&client, token, &base_url)?;
 
     let username = user.name.clone().unwrap_or_default();
     let user_email = user.email.clone();
@@ -150,7 +148,7 @@ pub(super) async fn map_access_from_token_and_url_with_policy(
     }
 
     // Fetch repositories
-    let repos = fetch_repositories(&client, token, &base_url).await.unwrap_or_else(|err| {
+    let repos = fetch_repositories(&client, token, &base_url).unwrap_or_else(|err| {
         warn!("Artifactory access-map: repository listing failed: {err}");
         risk_notes.push(format!("Repository listing failed: {err}"));
         Vec::new()
@@ -282,28 +280,23 @@ fn parse_artifactory_credentials(raw: &str) -> Result<(String, Option<String>)> 
     }
 }
 
-async fn ping_artifactory(client: &Client, token: &str, base_url: &Url) -> bool {
+fn ping_artifactory(client: &Client, token: &str, base_url: &Url) -> bool {
     let Ok(url) = jfrog::endpoint_url(base_url, &["artifactory", "api", "system", "ping"]) else {
         return false;
     };
-    let resp = client.get(url).bearer_auth(token).send().await;
+    let resp = client.get(url).bearer_auth(token).send();
 
     matches!(resp, Ok(r) if r.status().is_success())
 }
 
-async fn fetch_current_user(
-    client: &Client,
-    token: &str,
-    base_url: &Url,
-) -> Result<ArtifactoryUser> {
+fn fetch_current_user(client: &Client, token: &str, base_url: &Url) -> Result<ArtifactoryUser> {
     let url = jfrog::endpoint_url(base_url, &["artifactory", "api", "security", "current"])?;
     let resp = client
         .get(url)
         .bearer_auth(token)
         .header(header::ACCEPT, "application/json")
         .send()
-        .await
-        .map_err(reqwest::Error::without_url)
+        .map_err(http_client::Error::without_url)
         .context("Artifactory access-map: failed to query security/current endpoint")?;
 
     if !resp.status().is_success() {
@@ -313,11 +306,11 @@ async fn fetch_current_user(
         ));
     }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(reqwest::Error::without_url)
-        .context("Artifactory access-map: invalid security/current JSON")?;
+    let bytes = super::read_bounded_response_bytes(
+        resp,
+        super::MAX_ACCESS_MAP_RESPONSE_BYTES,
+        "Artifactory access-map: failed to read security/current response",
+    )?;
     let v =
         super::parse_json_value(&bytes, "Artifactory access-map: invalid security/current JSON")?;
     Ok(ArtifactoryUser {
@@ -328,7 +321,7 @@ async fn fetch_current_user(
     })
 }
 
-async fn fetch_repositories(
+fn fetch_repositories(
     client: &Client,
     token: &str,
     base_url: &Url,
@@ -339,8 +332,7 @@ async fn fetch_repositories(
         .bearer_auth(token)
         .header(header::ACCEPT, "application/json")
         .send()
-        .await
-        .map_err(reqwest::Error::without_url)
+        .map_err(http_client::Error::without_url)
         .context("Artifactory access-map: failed to query repositories endpoint")?;
 
     if !resp.status().is_success() {
@@ -350,11 +342,11 @@ async fn fetch_repositories(
         ));
     }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(reqwest::Error::without_url)
-        .context("Artifactory access-map: invalid repositories JSON")?;
+    let bytes = super::read_bounded_response_bytes(
+        resp,
+        super::MAX_ACCESS_MAP_RESPONSE_BYTES,
+        "Artifactory access-map: failed to read repositories response",
+    )?;
     let v = super::parse_json_value(&bytes, "Artifactory access-map: invalid repositories JSON")?;
     let arr =
         v.as_array().ok_or_else(|| anyhow!("Artifactory access-map: invalid repositories JSON"))?;

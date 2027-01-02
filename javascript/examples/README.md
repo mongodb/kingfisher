@@ -3,7 +3,7 @@
 These examples teach **in-process Node.js scanning**, not the Kingfisher CLI.
 They use the public SDK API and work from the checkout before npm publication.
 The distribution is `kingfisher-secret-scanner`. These examples target the
-prepared stable release **1.1.5**.
+prepared stable release **1.1.6**.
 
 ## Showcase: Kingfisher Workbench
 
@@ -39,7 +39,7 @@ recipes:** [JavaScript/TypeScript guide](https://github.com/mongodb/kingfisher/b
 
 **Working directory:** the repository's `javascript/` directory.
 **Requirements:** Node **22, 24 or 26 only**, tested minimum **22.13.0**, plus
-Rust 1.99 and the
+Rust 1.101 and the
 [native build prerequisites](https://github.com/mongodb/kingfisher/blob/main/docs/LIBRARY.md#build-and-deployment).
 First follow the canonical
 [checkout build/test steps](https://github.com/mongodb/kingfisher/blob/main/CONTRIBUTING.md#javascripttypescript-sdk-development)
@@ -66,7 +66,7 @@ Consumers receive native binaries and do **not** need Rust or a local Kingfisher
 
 ```sh
 npm init -y
-npm install kingfisher-secret-scanner@1.1.5 --ignore-scripts
+npm install kingfisher-secret-scanner@1.1.6 --ignore-scripts
 ```
 
 Copy the chosen example **and its `fixtures/` dependencies**, preserving their

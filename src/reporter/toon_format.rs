@@ -9,9 +9,9 @@ struct ToonReportEnvelope {
     #[serde(serialize_with = "serialize_findings")]
     findings: Vec<FindingReporterRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    access_map: Option<Vec<AccessMapEntry>>,
+    access_map: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    audit: Option<crate::scan_audit::ScanAuditManifest>,
+    audit: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -140,8 +140,10 @@ impl DetailsReporter {
                 summary: metadata.summary,
             },
             findings: envelope.findings,
-            access_map: envelope.access_map,
-            audit: envelope.audit,
+            access_map: envelope.access_map.as_ref().map(|entries| {
+                serde_json::Value::Array(entries.iter().map(AccessMapEntry::to_json).collect())
+            }),
+            audit: envelope.audit.as_ref().map(crate::scan_audit::ScanAuditManifest::to_json),
         };
 
         write!(writer, "{}", crate::toon::encode_llm_friendly(&payload)?)?;

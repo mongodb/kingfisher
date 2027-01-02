@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.99.0-alpine3.23@sha256:42c2519fdf75d9e34cc61a1aaf34b1a684da9bfd65fe5daefef98d92a801b001 AS builder
+FROM rust:1.101.0-alpine3.23@sha256:bb23459397cc77c1f1ba3b01b2ec60ac88b97ca4b8070f722828f49027aad1bd AS builder
 
 # Use the compiler shipped in the pinned image.
 ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
@@ -56,7 +56,6 @@ RUN apk add --no-cache ca-certificates curl openssh-client tar \
 
 COPY --from=builder /out/kingfisher /usr/local/bin/kingfisher
 COPY --chmod=0644 LICENSE NOTICE third-party/cli/THIRD_PARTY_NOTICES /usr/share/doc/kingfisher/
-COPY --chmod=0644 third-party/kingfisher-vectorscan/NOTICE /usr/share/doc/kingfisher/kingfisher-vectorscan-NOTICE
 
 WORKDIR /app
 USER 10001:10001

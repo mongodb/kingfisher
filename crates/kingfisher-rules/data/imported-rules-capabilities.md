@@ -194,10 +194,12 @@ pattern. This is a source-controlled build overlay, not a runtime custom-rule op
 ## Placeholder exclusions
 
 The `private-key` overlay explicitly opts into Kingfisher's offline
-`malformedPrivateKey(secret)` finding-filter helper. It checks matching PEM labels, Base64,
-and decoded container structure rather than a minimum text length. Empty containers, explicit
-`PRIVATE_KEY` placeholders, cleanly decoded malformed containers, and non-key nested PEM
-markers such as `CERTIFICATE` with bogus bodies are rejected. Known unencrypted ASN.1
+`malformedPrivateKey(secret)` and `testPrivateKey(secret, fragment_raw)` finding-filter helpers.
+`malformedPrivateKey` checks matching PEM labels, Base64, and decoded container structure rather
+than a minimum text length. Empty containers, explicit `PRIVATE_KEY` placeholders, cleanly
+decoded malformed containers, periodic repeated-motif filler bodies, and non-key nested PEM
+markers such as `CERTIFICATE` with bogus bodies or prose between separate PEM headers are
+rejected. Known unencrypted ASN.1
 containers with fewer than four Base64 bytes or an intact first quartet that cannot begin a
 SEQUENCE are rejected when the remaining encoding is malformed, excluding short tokens (`xxx`,
 `key`) and repeated `foo`/`bar` fixtures. Non-armor ASN.1 checks also reject mid-identifier
@@ -237,29 +239,52 @@ Rust/Python SDK scans. No network, decryption, signing, key derivation or expens
 key-consistency tests are performed. Retained candidates still use `Assumed`, not proof of active
 access; compact Ed25519 PKCS#8 keys remain detectable.
 
+`testPrivateKey(secret, fragment_raw)` filters keys that carry unambiguous offline test or
+RFC 2606 example metadata without relying on filenames or comments:
+
+- OpenPGP secret keys whose embedded Tag 13 User ID packets are all valid UTF-8 (up to 16 UIDs;
+  more or non-UTF-8 UIDs fail closed) and contain only RFC 2606/6761 reserved domains
+  (`example.com`, `example.org`, `example.net`, `.example`, `.invalid`, `.test`, `.localhost`).
+- Unencrypted private keys cryptographically paired via exact SubjectPublicKeyInfo (SPKI) match
+  with one or more inline X.509 certificates in the same blob (`fragment_raw`), deriving public
+  keys for PKCS#8 Ed25519/X25519 and PKCS#8/SEC1 P-256/P-384/P-521 keys when `[1] publicKey` is
+  omitted, where every matching certificate carries unambiguous test/dummy/RFC 2606 metadata (such
+  as `O=Internet Widgits Pty Ltd`, self-signed loopback/RFC 2606 subjects/SANs, or an explicit
+  test/dummy CA in the Issuer DN) and binds no non-reserved domain, URI, email, uninspectable SAN
+  extension/GeneralName, or non-loopback/non-documentation IP address. Encrypted keys and bundles
+  exceeding 32 certificates in the scan window fail closed and are never auto-suppressed.
+
 Additional narrow `filter_override` exclusions reduce placeholder and non-credential noise
 without hiding real secrets. Review and renew these overrides whenever new rules are added or
 the pinned Betterleaks import is updated:
 
+- `gcp-service-account` applies `malformedPrivateKey` to the embedded PEM private key inside
+  service-account JSON payloads so synthetic JSON fixtures with placeholder keys are discarded.
 - `jwt` opts into Kingfisher's offline `malformedJwt(secret)` finding-filter helper, rejecting
   structurally invalid Base64URL/JSON tokens, unsigned (`alg: "none"`) tokens, short or
-  placeholder signatures, and canonical `jwt.io` sample payloads while preserving real signed
-  JWTs.
+  placeholder signatures, canonical `jwt.io` sample payloads (including single-character claim
+  variants using `jwt.io`'s hardcoded `iat`), and trivial single-claim placeholder `sub` tokens
+  while preserving real signed JWTs.
 - `mongodb-connection-string` excludes wholly unresolved variable/template passwords
   (`$(NAME)`, `${NAME}`, `$NAME`, `{{ NAME }}`, `{name}`, `&lt;...&gt;`), masked placeholders
-  (`****`, `XXXX`, `...`, `REDACTED`), `SCREAMING_SNAKE`/`SCREAMING-KEBAB` secret constants,
-  unencoded JSON/code delimiters (`"`, `'`, `{`, `}`, `/`, `?`) in the password slot,
-  and common dummy/leetspeak password literals. Literal passwords paired with templated
-  usernames/hosts or mixed literal text remain findings.
+  (`****`, `XXXX`, `...`, `REDACTED`), `SCREAMING_SNAKE`/`SCREAMING-KEBAB` and `__DUNDER__`
+  secret constants, unencoded JSON/code delimiters (`"`, `'`, `{`, `}`, `/`, `?`) in the password
+  slot, common dummy/leetspeak password literals, RFC 2606 `example.{com,org,net}` hosts, and
+  classic loopback fixture pairs (`hello:world`, `barney:rubble`, `needs%20encoding`). Literal
+  passwords paired with templated usernames/hosts or mixed literal text remain findings.
 - `generic-credential-uri` combines Veles Git-credential precedence with narrow exclusions for
-  placeholder/dummy/leetspeak passwords, `SCREAMING_SNAKE`/`SCREAMING-KEBAB` secret variable
-  names, escaped/composite angle-bracket placeholders, regex wildcards (`.*`), and trailing
-  template-closing syntax.
+  placeholder/dummy/leetspeak passwords, `SCREAMING_SNAKE`/`SCREAMING-KEBAB` and `__DUNDER__`
+  secret variable names, escaped/composite angle-bracket placeholders, regex wildcards (`.*`),
+  trailing template-closing syntax, SSRF parser-confusion URLs (`host:port%2F...`), trivial
+  loopback pairs (`u1:p1@localhost`, `foo:b%40r@`, `oof:rab@`), single-label
+  `admin:admin@<host>` fixtures, and parity exclusions for RFC 2606 / loopback MongoDB fixture URIs
+  filtered by `mongodb-connection-string`.
 - `aws-access-token` excludes obvious English-word placeholder access key IDs (such as
   `AKIASOMEAWSACCESSKEY` or `AKIAFAKE...`).
 - `gitlab-pat`, `gitlab-rrt`, `gitlab-runner-authentication-token`, and
   `gitlab-incoming-mail-address-token` exclude documented fixture placeholders (`JUST20LETTERS`,
-  `nonexistenttoken`, `00112233445566778899`, `abc123_x-yzABCDEF`, `token12345678`).
+  `nonexistenttoken`, `00112233445566778899`, `abc123_x-yzABCDEF`, including `t<N>_` token
+  prefixes, and `token12345678`).
 - `ibm-cloud-user-api-key` rejects accidental `bx` keyword matches embedded inside longer
   alphanumeric identifiers.
 - `vercel-api-token` excludes non-secret Vercel resource/user identifier assignments (such as

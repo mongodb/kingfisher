@@ -8,10 +8,10 @@ description: "Embed secret detection, live validation, and explicit revocation i
 For in-process Python detection, validation and revocation, see the [Python SDK](../reference/python-bindings.md).
 For native JavaScript/TypeScript and VS Code embedding, see the [Node SDK](../reference/javascript-bindings.md).
 
-The prepared library releases are **kingfisher-core 3.0.1**,
-**kingfisher-rules 5.0.1**, and **kingfisher-scanner 6.0.1**.
-They require Rust **1.99** or newer and are versioned independently of the
-`kingfisher-bin` CLI (**2.25.0** in this checkout). See [publishing](https://github.com/mongodb/kingfisher/blob/main/docs/PUBLISHING.md) and the
+The prepared library releases are **kingfisher-core 4.0.0**,
+**kingfisher-rules 6.0.0**, and **kingfisher-scanner 7.0.0**.
+They require Rust **1.101** or newer and are versioned independently of the
+`kingfisher-bin` CLI (**2.26.0** in this checkout). See [publishing](https://github.com/mongodb/kingfisher/blob/main/docs/PUBLISHING.md) and the
 [dependency modernization migration](#dependency-modernization-migration).
 
 ## Crate Overview
@@ -55,16 +55,8 @@ with `JiraFetchOptions` or `confluence::download_pages_to_dir_with_options` with
 `ConfluenceFetchOptions`. Each accepts an optional query. Passing `Some("")`
 still performs a search, while `None` skips the query.
 
-For lower-level matching, `kingfisher_scanner::primitives::CandidateMatchIndex::new_in_range`
-indexes a byte range while retaining offsets relative to the complete input. Confirmation
-windows outside that range use the original regex search, allowing segment-sized indexes
-without limiting match length. `CandidateMatchCache::get_or_insert_with` defers index construction
-until repeated endpoints justify the work; consider each distinct endpoint once, before widening
-its confirmation window. These existing low-level embedding APIs retain their signatures
-and original confirmation enum. The CLI's additional indexes and opaque optimized iterator
-are exposed only through `__cli-internals`, an unsupported feature whose API may change
-without notice. The rule crate's `__scanner-internals` feature is likewise an unsupported
-implementation detail enabled by the scanner crate.
+The `__cli-internals` and `__scanner-internals` features are reserved for
+workspace integration. Their APIs may change without notice.
 
 All scanners use configured rule confidence for selection and reporting, with no dynamic
 upgrades, demotions, or runtime confidence variants. Existing custom YAML/TOML files still load;
@@ -86,7 +78,7 @@ Add the scanner crate to your application's `Cargo.toml`:
 
 ```toml
 [dependencies]
-kingfisher-scanner = "6.0.1"
+kingfisher-scanner = "7.0.0"
 anyhow = "1"
 ```
 
@@ -120,6 +112,7 @@ Each publishable package includes runnable source examples. Run these from the r
 | `kingfisher-rules` | [Load and compile rules](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-rules/examples/load_rules.rs) | `cargo run -p kingfisher-rules --example load_rules` |
 | `kingfisher-scanner` | [Inspect rules, regexes and configured actions](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-scanner/examples/inspect_rules.rs) | `cargo run -p kingfisher-scanner --example inspect_rules -- --with-revocation` |
 | `kingfisher-scanner` | [Scan, redact, and share across threads](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-scanner/examples/scan_content.rs) | `cargo run -p kingfisher-scanner --example scan_content` |
+| `kingfisher-scanner` | [Redact UTF-8 text and log streams offline](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-scanner/examples/redact.rs) | `cargo run -p kingfisher-scanner --example redact` |
 | `kingfisher-scanner` | [CLI-compatible detection with explicit limits](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-scanner/examples/detection_policy.rs) | `cargo run -p kingfisher-scanner --features context --example detection_policy` |
 | `kingfisher-scanner` | [Read-only Git scopes and provenance](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-scanner/examples/git_inputs.rs) | `cargo run -p kingfisher-scanner --features git --example git_inputs -- path/to/repo` |
 | `kingfisher-scanner` | [Explicit local validation](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-scanner/examples/local_validation.rs) | `cargo run -p kingfisher-scanner --example local_validation --features validation` |
@@ -149,7 +142,7 @@ kingfisher scan path/to/project --no-validate --redact --format json --no-update
 ```
 
 For the `kingfisher-bin` library example in your own application, use
-`kingfisher = { package = "kingfisher-bin", version = "2.25.0" }` and `anyhow = "1"`.
+`kingfisher = { package = "kingfisher-bin", version = "2.26.0" }` and `anyhow = "1"`.
 The focused library examples use the crate versions listed above;
 `kingfisher-rules` and `kingfisher-scanner` examples also use `anyhow = "1"`.
 
@@ -158,25 +151,25 @@ The focused library examples use the crate versions listed above;
 Start with a complete example above and copy it into `src/main.rs` in a small Rust
 application. These are public-API consumers; no CLI process or private Kingfisher
 module is required. Choose dependencies from this table in addition to
-`kingfisher-scanner = "6.0.1"` and `anyhow = "1"`:
+`kingfisher-scanner = "7.0.0"` and `anyhow = "1"`:
 
 | Recipe | Additional dependencies / features |
 | ------ | ---------------------------------- |
 | `scan_content` | None |
 | `detection_policy` | Scanner feature `context` and `base64 = "0.23"` |
 | `pdf` | Scanner feature `extraction` |
-| `inspect_rules` | `serde_json = "1"`; `kingfisher-rules = "5.0.1"` for loading custom YAML/TOML |
+| `inspect_rules` | `serde_json = "1"`; `kingfisher-rules = "6.0.0"` for loading custom YAML/TOML |
 | `scan_files` | `serde_json = "1"` |
-| `scan_custom_rules` | `kingfisher-rules = "5.0.1"` |
+| `scan_custom_rules` | `kingfisher-rules = "6.0.0"` |
 | `scan_async` | `tokio = { version = "1.53", features = ["macros", "rt", "sync"] }` |
-| `local_validation` | Scanner feature `validation`; `kingfisher-rules = "5.0.1"` |
+| `local_validation` | Scanner feature `validation`; `kingfisher-rules = "6.0.0"` |
 | `http_validation` | Complete manifest below; also copy `fixtures/acme-http.yml` and `support/mod.rs` into `src/fixtures/` and `src/support/` |
 | `validate_file` | Scanner feature `validation`; `serde_json = "1"`; `tokio = { version = "1.53", features = ["macros", "rt"] }` |
 | `git_inputs` | Scanner feature `git` |
 
 The examples use the published crate versions. For local development, replace each
 Kingfisher dependency version with a `path` to the corresponding crate in a local
-checkout, preserving its features. Use Rust 1.99+ and the native build prerequisites
+checkout, preserving its features. Use Rust 1.101+ and the native build prerequisites
 in [Build and Deployment](#build-and-deployment).
 
 ### Inspect catalog rules and validation/revocation definitions
@@ -317,8 +310,8 @@ Another thread can call `cancellation.cancel()`. Cancellation is permanent for
 that token. An interrupted call returns an error containing `ScanAborted::TimedOut`
 or `ScanAborted::Cancelled`; it does not return partial results or update the dedup
 cache. Existing methods remain unlimited. Deadlines are cooperative: checks run
-between matching/filtering operations, in Vectorscan callbacks, and during Base64
-enumeration. File reads, decoding, rule compilation and individual native operations
+between matching/filtering operations, during SIMD gate sweeps, and during Base64
+enumeration. File reads, decoding, and rule compilation
 cannot be preempted. Use a separate process if your service needs a hard execution
 limit. A deadline starts when the control is constructed and covers the entire call.
 
@@ -368,12 +361,12 @@ to `src/fixtures/acme-http.yml`. Use this `Cargo.toml`.
 name = "secret-check"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.101"
 
 [dependencies]
 anyhow = "1"
-kingfisher-scanner = { version = "6.0.1", features = ["validation"] }
-kingfisher-rules = "5.0.1"
+kingfisher-scanner = { version = "7.0.0", features = ["validation"] }
+kingfisher-rules = "6.0.0"
 serde_json = "1"
 tokio = { version = "1.53", features = ["macros", "rt", "net", "io-util", "time"] }
 ```
@@ -497,7 +490,7 @@ no detached validation tasks are created by the batch runner.
 | `timeout(duration)` | 10 seconds per started check, including waiting for a shared permit, DNS, and multi-step requests; zero disables Kingfisher timeouts |
 | `retries(n)` | Zero YAML HTTP retries by default; retries share the total deadline and rebuild multipart bodies |
 | `max_response_bytes(n)` | 1 MiB for YAML HTTP responses; oversized bodies yield `Unavailable`; zero disables YAML HTTP, Betterleaks, and gRPC body caps |
-| `client(reqwest_client)` | Default client verifies TLS and disables redirects; injected clients must supply their own TLS, proxy, and no-redirect policy |
+| `client(http_client)` | Default `ureq` + `rustls` client verifies TLS and disables redirects; injected `http_client::Client` instances supply their own TLS, proxy, and no-redirect policy |
 | `variable(name, value)` | Trusted template/Betterleaks environment variable, for example `GITHUB_API_BASE_URL`; capture/component values take precedence |
 | `allow_internal_ips(true)` | Opt in for trusted local/private services; false by default |
 
@@ -596,7 +589,7 @@ Compile once and share the database. Preserve catalog metadata with
 `RulesDatabase::from_rule_collection`; converting the loaded collection into a
 `Vec<Rule>` loses its database-level source prefilter.
 
-For custom files, add `kingfisher-rules = "5.0.1"` and use:
+For custom files, add `kingfisher-rules = "6.0.0"` and use:
 
 ```rust
 use kingfisher_rules::{Confidence, Rules, RulesDatabase};
@@ -625,7 +618,7 @@ let database = RulesDatabase::from_rules(vec![Rule::new(syntax)])?;
 
 Construction supplies medium confidence, visibility, and no validators, filters,
 or entropy threshold. Compilation validates the pattern. Use one capture for the
-reported secret; Vectorscan patterns cannot use lookaround.
+reported secret; patterns use Rust `regex` syntax without lookaround or backreferences.
 
 ## Scanner Configuration
 
@@ -657,19 +650,12 @@ services or when every file occurrence must be reported.
 
 ## Scanning Methods
 
-For reuse across processes, add `kingfisher-rules = "5.0.1"` to your dependencies and load the collection with
-`kingfisher_rules::RulesDatabase::from_rule_collection_with_cache` and
-`kingfisher_rules::RuleCacheConfig::from_dir_or_env(None)` (or `RuleCacheConfig::new(path)`).
-This is the CLI/Python compiled content-database cache and honors `KF_RULE_CACHE_DIR`.
-Entries require the same native engine build and exact binding versions, plus
-compatible architecture, pointer width and endianness. Cache read failures and native CPU/version rejection fall back to
-compilation; writes are best effort. Confirmation regexes and path/finding filters
-still initialize per database. Existing uncached Rust constructors remain uncached.
-`RulesDatabase::cache_status()` reports `Loaded`, `Stored` or `Bypassed`, so
-applications can require persistence when prewarming. Cache directories must be
-trusted; unsafe ownership, permissions or symlinks bypass caching. Without a
-per-user directory, automatic cache configuration disables disk use. SHA-256
-checks payload integrity before native deserialization.
+Kingfisher's pure-Rust SIMD `RulesDatabase` compiles in memory in milliseconds without
+requiring a disk cache; build it once with `RulesDatabase::from_rule_collection` and share
+it via `Arc`. For source compatibility with earlier Vectorscan-based releases,
+`kingfisher_rules::RulesDatabase::from_rule_collection_with_cache`, `RuleCacheConfig`, and
+`RulesDatabase::cache_status()` remain available (compiles directly in memory and reports
+`RuleCacheStatus::Bypassed`). See [Why Kingfisher Is Fast Without Vectorscan](../reference/performance.md).
 
 The four methods below return `anyhow::Result<Vec<Finding>>`.
 `scan_blob_with_context` returns `anyhow::Result<ScanOutput>` with both
@@ -746,7 +732,7 @@ No validator features are enabled by default:
 
 ```toml
 [dependencies]
-kingfisher-scanner = { version = "6.0.1", features = ["validation"] }
+kingfisher-scanner = { version = "7.0.0", features = ["validation"] }
 ```
 
 `validation` enables all supported validators and revocation: HTTP, gRPC,
@@ -763,7 +749,7 @@ logging or serializing it:
 ```toml
 [dependencies]
 anyhow = "1"
-kingfisher-scanner = { version = "6.0.1", features = ["validation"] }
+kingfisher-scanner = { version = "7.0.0", features = ["validation"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -862,7 +848,7 @@ retained credential inputs. Validation never calls revocation automatically.
 ```toml
 [dependencies]
 anyhow = "1"
-kingfisher-scanner = { version = "6.0.1", features = ["validation"] }
+kingfisher-scanner = { version = "7.0.0", features = ["validation"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -925,33 +911,51 @@ state before retrying.
 
 See the [runnable example](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-scanner/examples/revoke.rs).
 
+## Offline Text and Stream Redaction
+
+`kingfisher-scanner` exposes `redact::Redactor` for rewriting UTF-8 text and
+long-running log streams offline. This example constructs a synthetic token and checks
+both the single-string and streaming output.
+
+```rust
+use kingfisher_scanner::redact::{Redactor, StreamOptions};
+
+let redactor = Redactor::new()?;
+let line = format!("token=ghp_{} request=42\n", "M8t6Ry3dB9qF2cK7hJ4vL5pN1xZ0sU6wE8aD");
+let cleaned = redactor.redact(&line)?;
+assert_eq!(cleaned, "token=[REDACTED] request=42\n");
+
+let mut out = Vec::new();
+let stats = redactor.redact_reader(
+    "", // Anonymous stream without a source path
+    line.as_bytes(),
+    &mut out,
+    &StreamOptions::resilient_stream(),
+)?;
+assert_eq!(out, cleaned.as_bytes());
+assert_eq!(stats.redactions, 1);
+```
+
+`Redactor` ignores repository scan exclusions even when you reuse a `RulesDatabase`.
+Pass the source path to `redact_reader` so individual rules can apply their path
+restrictions and finding filters.
+
+`StreamOptions::resilient_stream()` keeps reading through invalid UTF-8, NUL bytes,
+oversized lines and unclosed PEM blocks. Set `StreamOptions::jobs` to control worker
+concurrency in `Mode::Stream` (`0` = automatic up to 16 workers, `1` = single-threaded);
+parallel streaming preserves exact input order, `{n}` numbering, and low-latency
+flushing on live pipes. See the [runnable example](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-scanner/examples/redact.rs)
+and [log redaction](../usage/basic-scanning.md#stream-live-application-logs) for stream limits and
+numbered placeholders.
+
 ## Build and Deployment
 
-The native Vectorscan backend is pinned to published **0.1.4**, supporting x64 and
-ARM64 on macOS, Linux GNU/musl, and Windows GNU/LLVM or MSVC. Cargo downloads and
-verifies the matching native archive on supported targets. The existing CLI
-Makefile Windows release recipes remain GNU/LLVM-MinGW; Rust embedding and the
-Node SDK also use the MSVC targets. For offline builds, cache
-Cargo dependencies and native prerequisites, configure `VECTORSCAN_PREBUILT_DIR`
-or `HYPERSCAN_ROOT`, and set `VECTORSCAN_OFFLINE=1`. See [publishing](https://github.com/mongodb/kingfisher/blob/main/docs/PUBLISHING.md)
-for extracted-package verification. `--offline` alone does not sandbox build scripts.
-
-MSVC consumers need the matching Microsoft target SDK/linker and C++ runtime.
-The published x64/ARM64 archives use the **MSVC 14.44 (Visual Studio 2022)** STL/CRT
-baseline and support newer compatible toolsets, including VS 2026. Deployed
-MSVC binaries using the dynamic CRT need the architecture-matched **VC++ v14
-Redistributable 14.44 or newer**, independent of build-tool installation. Select a
-developer environment with the matching target's C++ tools; updating only Windows
-SDK headers or adding MinGW libraries cannot supply the Microsoft C++ runtime.
-To explicitly compile the bundled source, set `VECTORSCAN_BUILD_FROM_SOURCE=1`.
-No local `HYPERSCAN_ROOT` override is required for normal archive builds. Source
-builds use clang-cl, Ninja and standalone Boost headers with Microsoft's SDK/STL;
-cl.exe cannot compile Vectorscan's GNU extensions. MSVC archives use the dynamic
-CRT (`/MD`); `crt-static` consumers select matching `/MT` source builds. Installed
-library overrides must match the target ABI, architecture and CRT.
-
-The rules and scanner crates configure docs.rs to compile vendored Vectorscan source
-for Linux x64, avoiding archive downloads in its network-blocked build environment.
+Kingfisher's matching engine is pure Rust (`wide`, `memchr`, `aho-corasick`, and
+`regex-automata`) with no external C++ Vectorscan dependency or prebuilt native
+regex archives. `RulesDatabase` builds its SIMD `Gate` and `Probe` tables in
+milliseconds at startup, and confirmation `MetaMatcher` regexes compile lazily on
+first gate trigger. `from_rule_collection_with_cache` and `RuleCacheConfig` remain
+available for API compatibility.
 
 Large files can be memory-mapped by `Blob::from_file`; the application must ensure
 mapped files are not modified or truncated while in use. Set application-level
@@ -960,7 +964,7 @@ input limits and bound worker counts for untrusted or large workloads.
 The full application's library is available separately:
 
 ```toml
-kingfisher = { package = "kingfisher-bin", version = "2.25.0" }
+kingfisher = { package = "kingfisher-bin", version = "2.26.0" }
 ```
 
 It carries CLI dependencies and all validator features. The stable embedding
@@ -979,10 +983,15 @@ Timestamp types in the application crate also migrated from `chrono`/`time` to `
 `datetime_to_system_time` (`jiff::Timestamp -> Option<SystemTime>`), and
 `JiraComment.created` / `JiraComment.updated` (`Option<jiff::ZonedDateTime>`).
 
+For 2.26.0, also set `ContentFilteringArgs.exclude_tests` and
+`ScanArgs.ignore_expired_certs` to `false`, and `FiltersConfig.exclude_tests`
+and `FiltersConfig.ignore_expired_certs` to `None` to preserve default scan
+coverage.
+
 ## API Stability
 
-The focused crates follow semantic versioning. Pair core 3.x (`gix` 0.91),
-rules 5.x (`BetterleaksValidation::expr_semantics`) and scanner 6.x when
+The focused crates follow semantic versioning. Pair core 4.x,
+rules 6.x and scanner 7.x when
 sharing public types. See the [migration guide](#dependency-modernization-migration)
 before crossing major versions. Within a stable major, these guarantees apply.
 
@@ -996,7 +1005,7 @@ before crossing major versions. Within a stable major, these guarantees apply.
   are behavioral contracts covered by regression tests.
 - Existing documented serialized field names and enum spellings are retained. New
   optional data may be added where compatible; consumers should accept unknown fields.
-- Rust 1.99 is the minimum supported compiler for this release. Dependency updates must
+- Rust 1.101 is the minimum supported compiler for this release. Dependency updates must
   preserve that minimum and pass feature and consumer checks.
 
 Catalog content, match counts, provider responses, diagnostics, finding order,
@@ -1013,7 +1022,19 @@ behavior; review and behavioral tests remain required.
 
 ### Dependency modernization migration
 
-Upgrade direct dependencies to core `3.0.1`, rules `5.0.0`, and scanner `6.0.0`.
+Upgrade direct dependencies to core `4.0.0`, rules `6.0.0` and scanner `7.0.0` together.
+Existing YAML and TOML rules still load without edits.
+
+- Core's `Error::HexDecode` now wraps `kingfisher_core::hex::FromHexError`.
+  Keep the default `schemars` feature for JSON Schema implementations.
+- Rules replaces the Vectorscan database and scanner pool with `RulesDatabase::gate`
+  and `RulesDatabase::matcher`. Use `kingfisher_rules::liquid` for template types.
+- Scanner removes `CandidateMatchIndex`, `CandidateMatchCache` and `ConfirmationCaptures`.
+  Use `Scanner::new` with a shared `Arc<RulesDatabase>` for detection. Low-level validation
+  helpers now use synchronous calls and Kingfisher's HTTP types. Prefer `Validator`
+  and `Revoker` for provider operations.
+
+#### Earlier releases
 
 Rules 5.0 marks `BetterleaksAccessMapHandler` `#[non_exhaustive]` and adds new
 provider variants (`Digitalocean`, `Terraform`); add a wildcard arm when matching
@@ -1030,7 +1051,7 @@ The full application package follows the CLI version (`kingfisher-bin`).
 Focused-crate major bumps cover exposed Rust dependency and schema types, not a rule-file
 migration: existing Kingfisher YAML, Betterleaks TOML, CLI flags, and Python/npm runtime
 APIs remain compatible. TOON report compatibility is described below.
-The focused crates still require Rust 1.99+.
+The focused crates require Rust 1.101 or newer.
 
 - **Git types (`gix` 0.91):** core `3.0.0` and scanner `5.0.0` now use `gix` 0.91
   (upgraded from `gix` 0.90 in core 2.x / scanner 4.x). Align any direct `gix`
@@ -1251,6 +1272,10 @@ extracting and propagate `ExtractionLimitExceeded` without partial text.
 The SQLite reader parses database pages and committed frames in an adjacent
 write-ahead log without executing SQL or acquiring SQLite locks. Use a stable
 snapshot if writers are active. The reader checks controls during traversal.
+`extraction::hprof::extract_hprof_file` and `extract_hprof` parse Java heap dumps
+(never executing them) into `hprof-credentials.txt` and `hprof-strings.txt` text
+blobs, with the same `ResourceLimits` and `ScanControl` arguments; a dump past the
+object caps fails with `ExtractionLimitExceeded::HeapObjects`.
 The bytecode helper borrows input bytes and checks controls during parsing. Extraction is explicit and
 separate from scanning; findings refer to extracted content. The Python
 `expand_content()` adapter stages a separate copy and adds per-input budgets and

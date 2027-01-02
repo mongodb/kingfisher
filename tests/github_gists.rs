@@ -1,7 +1,7 @@
 #[path = "../src/git_test_fixture.rs"]
 mod fixture;
 
-use clap::Parser;
+use kingfisher::kingfisher_core::url::Url;
 use kingfisher::{
     cli::{
         commands::{
@@ -13,7 +13,6 @@ use kingfisher::{
     github::{RepoSpecifiers, RepoType, enumerate_repo_urls},
 };
 use serde_json::json;
-use url::Url;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path, query_param},
@@ -88,7 +87,7 @@ async fn gists_are_opt_in_paginated_and_deduplicated() {
     let server = MockServer::start().await;
     mock_repos(&server).await;
     let base = Url::parse(&format!("{}/api/v3", server.uri())).unwrap();
-    let repos = enumerate_repo_urls(&specifiers(false), base.clone(), false, None).await.unwrap();
+    let repos = enumerate_repo_urls(&specifiers(false), base.clone(), false, None).unwrap();
     assert_eq!(repos, vec!["https://github.com/alice/repo.git", "https://github.com/bob/repo.git"]);
     assert!(
         server.received_requests().await.unwrap().iter().all(|r| !r.url.path().ends_with("/gists"))
@@ -124,7 +123,7 @@ async fn gists_are_opt_in_paginated_and_deduplicated() {
         .expect(1)
         .mount(&server)
         .await;
-    let urls = enumerate_repo_urls(&specifiers(true), base, false, None).await.unwrap();
+    let urls = enumerate_repo_urls(&specifiers(true), base, false, None).unwrap();
     assert_eq!(
         urls,
         vec![
@@ -162,7 +161,6 @@ async fn gists_reject_cross_origin_and_repeated_pagination() {
             false,
             None,
         )
-        .await
         .unwrap_err();
         let message = if cross_origin { "different origin" } else { "repeated a page" };
         assert!(err.to_string().contains(message), "{err:#}");
@@ -189,7 +187,6 @@ async fn gist_api_long_rate_limit_is_reported() {
         false,
         None,
     )
-    .await
     .unwrap_err();
     assert!(err.to_string().contains("listing user gists: HTTP 403"));
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -6,16 +6,17 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as b64, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use hmac::{Hmac, KeyInit, Mac};
 use jiff::Timestamp;
-use quick_xml::{Reader, events::Event};
-use reqwest::{Client, Url, header::HeaderValue};
+use kingfisher_core::xml::{XmlEvent, XmlReader};
+use kingfisher_scanner::__cli_internals::crypto_hash;
+use kingfisher_scanner::validation::{
+    http_client::{self, Client, Url, header::HeaderValue},
+    limits::timeout_sync,
+};
+use log::{debug, warn};
 use serde_json::Value as JsonValue;
-use sha2::Sha256;
-use tracing::{debug, warn};
-use uuid::Uuid;
 
-use crate::cli::commands::access_map::AccessMapArgs;
+use crate::{cli::commands::access_map::AccessMapArgs, util::Uuid};
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, AuthorizationEvidence,
@@ -72,7 +73,7 @@ impl StorageService {
     }
 }
 
-pub(super) async fn map_access(
+pub(super) fn map_access(
     args: &AccessMapArgs,
     activity_before: Timestamp,
 ) -> Result<AccessMapResult> {
@@ -81,10 +82,10 @@ pub(super) async fn map_access(
         .as_deref()
         .ok_or_else(|| anyhow!("Azure access-map requires a credential JSON path"))?;
     let data = std::fs::read_to_string(path).context("Failed to read credential file")?;
-    map_access_from_json_before(&data, None, activity_before).await
+    map_access_from_json_before(&data, None, activity_before)
 }
 
-pub(super) async fn map_access_from_json_before(
+pub(super) fn map_access_from_json_before(
     data: &str,
     containers_hint: Option<&[String]>,
     activity_before: Timestamp,
@@ -92,13 +93,13 @@ pub(super) async fn map_access_from_json_before(
     let credential = parse_azure_credentials(data)?;
     match credential {
         AzureCredential::Storage { storage_account, storage_key } => {
-            map_storage_access(storage_account, storage_key, containers_hint).await
+            map_storage_access(storage_account, storage_key, containers_hint)
         }
-        AzureCredential::Enterprise(config) => map_enterprise_access(config, activity_before).await,
+        AzureCredential::Enterprise(config) => map_enterprise_access(config, activity_before),
     }
 }
 
-async fn map_storage_access(
+fn map_storage_access(
     storage_account: String,
     storage_key: String,
     containers_hint: Option<&[String]>,
@@ -108,7 +109,7 @@ async fn map_storage_access(
 
     let containers = match containers_hint {
         Some(list) if !list.is_empty() => list.to_vec(),
-        _ => match list_service_items(&storage_account, &storage_key, StorageService::Blob).await {
+        _ => match list_service_items(&storage_account, &storage_key, StorageService::Blob) {
             Ok(list) => list,
             Err(err) => {
                 risk_notes.push(format!("Container enumeration failed: {err}"));
@@ -116,22 +117,21 @@ async fn map_storage_access(
             }
         },
     };
-    let file_shares =
-        match list_service_items(&storage_account, &storage_key, StorageService::File).await {
-            Ok(list) => list,
-            Err(err) => {
-                risk_notes.push(format!("File share enumeration failed: {err}"));
-                Vec::new()
-            }
-        };
-    let queues =
-        match list_service_items(&storage_account, &storage_key, StorageService::Queue).await {
-            Ok(list) => list,
-            Err(err) => {
-                risk_notes.push(format!("Queue enumeration failed: {err}"));
-                Vec::new()
-            }
-        };
+    let file_shares = match list_service_items(&storage_account, &storage_key, StorageService::File)
+    {
+        Ok(list) => list,
+        Err(err) => {
+            risk_notes.push(format!("File share enumeration failed: {err}"));
+            Vec::new()
+        }
+    };
+    let queues = match list_service_items(&storage_account, &storage_key, StorageService::Queue) {
+        Ok(list) => list,
+        Err(err) => {
+            risk_notes.push(format!("Queue enumeration failed: {err}"));
+            Vec::new()
+        }
+    };
 
     let severity = Severity::Critical;
     let permissions =
@@ -250,8 +250,7 @@ impl TokenClaims {
     fn permissions(&self) -> Vec<String> {
         let mut values = self.roles.clone();
         values.extend(self.scopes.clone());
-        values.sort();
-        values.dedup();
+        kingfisher_core::sort_dedup(&mut values);
         values
     }
 
@@ -565,10 +564,11 @@ fn parse_azure_credentials(data: &str) -> Result<AzureCredential> {
 
 fn parse_credential_values(data: &str) -> Result<BTreeMap<String, String>> {
     if let Ok(JsonValue::Object(object)) = serde_json::from_slice::<JsonValue>(data.as_bytes()) {
-        return Ok(object
-            .into_iter()
-            .filter_map(|(key, value)| value.as_str().map(|value| (key, value.to_string())))
-            .collect());
+        return Ok(kingfisher_core::collect_btree_map(
+            object
+                .into_iter()
+                .filter_map(|(key, value)| value.as_str().map(|value| (key, value.to_string()))),
+        ));
     }
 
     let mut values = BTreeMap::new();
@@ -602,7 +602,7 @@ fn find_value(values: &BTreeMap<String, String>, keys: &[&str]) -> Option<String
     })
 }
 
-async fn map_enterprise_access(
+fn map_enterprise_access(
     config: EnterpriseCredential,
     activity_before: Timestamp,
 ) -> Result<AccessMapResult> {
@@ -615,19 +615,18 @@ async fn map_enterprise_access(
     let mut last_used_at = if let (Some((key_id, app_id)), Some(observer)) =
         (activity_ids, config.graph_activity_access_token.as_deref())
     {
-        Box::pin(fetch_client_secret_last_used(
+        fetch_client_secret_last_used(
             &client,
             &config.graph_base_url,
             observer,
             app_id,
             key_id,
             activity_before,
-        ))
-        .await
+        )
     } else {
         None
     };
-    let tokens = Box::pin(acquire_enterprise_tokens(&client, &config, &mut risk_notes)).await?;
+    let tokens = acquire_enterprise_tokens(&client, &config, &mut risk_notes)?;
 
     let graph_claims = tokens.graph.as_deref().map(decode_token_claims).unwrap_or_default();
     let management_claims =
@@ -651,15 +650,14 @@ async fn map_enterprise_access(
         } else if config.graph_activity_access_token.is_none()
             && let Some(graph_token) = tokens.graph.as_deref()
         {
-            last_used_at = Box::pin(fetch_client_secret_last_used(
+            last_used_at = fetch_client_secret_last_used(
                 &client,
                 &config.graph_base_url,
                 graph_token,
                 app_id,
                 key_id,
                 activity_before,
-            ))
-            .await;
+            );
         }
     }
     let credential_last_used_source =
@@ -667,14 +665,13 @@ async fn map_enterprise_access(
 
     let mut graph = GraphMapping::default();
     if let Some(graph_token) = tokens.graph.as_deref() {
-        graph = Box::pin(map_graph_access(
+        graph = map_graph_access(
             &client,
             &config.graph_base_url,
             graph_token,
             &claims,
             &mut risk_notes,
-        ))
-        .await;
+        );
     } else {
         risk_notes.push(
             "No Microsoft Graph token was available; Entra directory enumeration was skipped"
@@ -715,14 +712,13 @@ async fn map_enterprise_access(
 
     let mut arm = ArmMapping::default();
     if let Some(management_token) = tokens.management.as_deref() {
-        arm = Box::pin(map_arm_access(
+        arm = map_arm_access(
             &client,
             &config.management_base_url,
             management_token,
             &rbac_principals,
             &mut risk_notes,
-        ))
-        .await;
+        );
     } else {
         risk_notes.push(
             "No Azure Resource Manager token was available; subscription and RBAC enumeration \
@@ -795,7 +791,8 @@ async fn map_enterprise_access(
 
     // Collection diagnostics are coverage limitations. Capture them before
     // informational identity/inventory notes, without parsing English wording.
-    let limitations = risk_notes.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+    let mut limitations: Vec<String> = risk_notes.clone();
+    kingfisher_core::sort_dedup(&mut limitations);
     let principal = graph.principal.as_ref();
     let identity_id = principal
         .and_then(|value| {
@@ -857,14 +854,18 @@ async fn map_enterprise_access(
                 .filter(|principal| principal.source != "direct principal")
                 .map(|principal| principal.id.clone())
                 .collect(),
-            attributes: BTreeMap::from([(
-                "identity_source".into(),
-                if graph.principal.is_some() {
-                    "microsoft_graph".into()
-                } else {
-                    "token_claims".into()
-                },
-            )]),
+            attributes: {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "identity_source".into(),
+                    if graph.principal.is_some() {
+                        "microsoft_graph".into()
+                    } else {
+                        "token_claims".into()
+                    },
+                );
+                m
+            },
             ..Default::default()
         }),
         policies: arm.policies.clone(),
@@ -947,7 +948,7 @@ async fn map_enterprise_access(
     })
 }
 
-async fn acquire_enterprise_tokens(
+fn acquire_enterprise_tokens(
     client: &Client,
     config: &EnterpriseCredential,
     risk_notes: &mut Vec<String>,
@@ -975,9 +976,7 @@ async fn acquire_enterprise_tokens(
             client_id,
             client_secret,
             &scope,
-        )
-        .await
-        {
+        ) {
             Ok(token) => tokens.graph = Some(token),
             Err(err) => {
                 warn!("Azure access-map: Microsoft Graph token acquisition failed: {err}");
@@ -995,9 +994,7 @@ async fn acquire_enterprise_tokens(
             client_id,
             client_secret,
             &scope,
-        )
-        .await
-        {
+        ) {
             Ok(token) => tokens.management = Some(token),
             Err(err) => {
                 warn!("Azure access-map: Resource Manager token acquisition failed: {err}");
@@ -1012,7 +1009,7 @@ async fn acquire_enterprise_tokens(
     Ok(tokens)
 }
 
-async fn fetch_client_secret_last_used(
+fn fetch_client_secret_last_used(
     client: &Client,
     graph_base_url: &str,
     access_token: &str,
@@ -1020,19 +1017,19 @@ async fn fetch_client_secret_last_used(
     key_id: Uuid,
     activity_before: Timestamp,
 ) -> Option<String> {
-    match tokio::time::timeout(
-        CREDENTIAL_ACTIVITY_TIMEOUT,
+    let client = client.clone();
+    let graph_base_url = graph_base_url.to_owned();
+    let access_token = access_token.to_owned();
+    match timeout_sync(CREDENTIAL_ACTIVITY_TIMEOUT, move || {
         read_client_secret_activity(
-            client,
-            graph_base_url,
-            access_token,
+            &client,
+            &graph_base_url,
+            &access_token,
             app_id,
             key_id,
             activity_before,
-        ),
-    )
-    .await
-    {
+        )
+    }) {
         Ok(Ok(last_used_at)) => last_used_at,
         Ok(Err(err)) => {
             debug!("Azure access-map: client secret activity unavailable: {err}");
@@ -1045,7 +1042,7 @@ async fn fetch_client_secret_last_used(
     }
 }
 
-async fn read_client_secret_activity(
+fn read_client_secret_activity(
     client: &Client,
     graph_base_url: &str,
     access_token: &str,
@@ -1061,25 +1058,17 @@ async fn read_client_secret_activity(
 
     let mut last_used_at = None;
     for page_number in 1..=MAX_CREDENTIAL_ACTIVITY_PAGES {
-        let mut response = client
+        let response = client
             .get(url)
             .bearer_auth(access_token)
             .send()
-            .await
             .context("Microsoft Graph credential activity request failed")?;
         let status = response.status();
         ensure!(status.is_success(), "Microsoft Graph credential activity returned HTTP {status}");
 
-        let mut bytes = Vec::new();
-        while let Some(chunk) =
-            response.chunk().await.context("Could not read credential activity")?
-        {
-            ensure!(
-                chunk.len() <= MAX_CREDENTIAL_ACTIVITY_BYTES.saturating_sub(bytes.len()),
-                "Microsoft Graph credential activity response exceeded its size limit"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = response
+            .read_limited(MAX_CREDENTIAL_ACTIVITY_BYTES)
+            .context("Could not read credential activity")?;
         let page: JsonValue = serde_json::from_slice(&bytes)
             .context("Invalid Microsoft Graph credential activity JSON")?;
         // The documented filtered result can be a single object or an OData collection.
@@ -1120,7 +1109,7 @@ async fn read_client_secret_activity(
     Ok(last_used_at.map(crate::util::format_rfc3339_auto_si))
 }
 
-async fn request_client_token(
+fn request_client_token(
     client: &Client,
     authority_host: &str,
     tenant_id: &str,
@@ -1138,9 +1127,8 @@ async fn request_client_token(
             ("grant_type", "client_credentials"),
         ])
         .send()
-        .await
         .context("Azure OAuth2 token request failed")?;
-    let bytes = read_ok_response_bytes(response, "Azure OAuth2 token request").await?;
+    let bytes = read_ok_response_bytes(response, "Azure OAuth2 token request")?;
     let val = super::parse_json_value(&bytes, "Azure OAuth2 token request returned invalid JSON")?;
     val_string(&val, "access_token")
         .ok_or_else(|| anyhow!("Azure OAuth2 token request returned invalid JSON"))
@@ -1217,7 +1205,7 @@ struct GraphMapping {
     resources: Vec<ResourceExposure>,
 }
 
-async fn map_graph_access(
+fn map_graph_access(
     client: &Client,
     graph_base_url: &str,
     access_token: &str,
@@ -1247,9 +1235,7 @@ async fn map_graph_access(
             access_token,
             &path,
             "Microsoft Graph request",
-        )
-        .await
-        {
+        ) {
             Ok(val) => {
                 let principal = GraphPrincipal::from_value(&val);
                 let display_name = principal
@@ -1300,9 +1286,7 @@ async fn map_graph_access(
         access_token,
         "v1.0/organization?$select=id,displayName",
         risk_notes,
-    )
-    .await
-    {
+    ) {
         Ok(organizations) => {
             if let Some(organization) = organizations.first().map(GraphOrganization::from_value) {
                 mapping.resources.push(ResourceExposure {
@@ -1332,9 +1316,7 @@ async fn map_graph_access(
         Some("v1.0/me/transitiveMemberOf?$select=id,displayName".to_string())
     };
     if let Some(path) = membership_path {
-        match graph_get_collection_values(client, graph_base_url, access_token, &path, risk_notes)
-            .await
-        {
+        match graph_get_collection_values(client, graph_base_url, access_token, &path, risk_notes) {
             Ok(values) => {
                 let memberships: Vec<GraphDirectoryObject> =
                     values.iter().map(GraphDirectoryObject::from_value).collect();
@@ -1403,7 +1385,7 @@ async fn map_graph_access(
     mapping
 }
 
-async fn graph_get_collection_values(
+fn graph_get_collection_values(
     client: &Client,
     graph_base_url: &str,
     access_token: &str,
@@ -1420,7 +1402,6 @@ async fn graph_get_collection_values(
         "@odata.nextLink",
         limitations,
     )
-    .await
 }
 
 #[derive(Default)]
@@ -1432,7 +1413,7 @@ struct ArmMapping {
     policies: Vec<PolicyEvidence>,
 }
 
-async fn map_arm_access(
+fn map_arm_access(
     client: &Client,
     management_base_url: &str,
     access_token: &str,
@@ -1446,9 +1427,7 @@ async fn map_arm_access(
         access_token,
         "subscriptions?api-version=2022-12-01",
         risk_notes,
-    )
-    .await
-    {
+    ) {
         Ok(values) => values.iter().map(ArmSubscription::from_value).collect(),
         Err(err) => {
             warn!("Azure access-map: subscription enumeration failed: {err}");
@@ -1474,7 +1453,7 @@ async fn map_arm_access(
     let rbac_principals: Vec<&RbacPrincipal> =
         rbac_principals.iter().take(MAX_RBAC_PRINCIPALS).collect();
 
-    let mut role_definitions = BTreeMap::<String, ArmRoleDefinition>::new();
+    let mut role_definitions = std::collections::HashMap::<String, ArmRoleDefinition>::new();
     for subscription in &mapping.subscriptions {
         let subscription_name = subscription
             .display_name
@@ -1504,9 +1483,7 @@ async fn map_arm_access(
             access_token,
             &resource_group_path,
             risk_notes,
-        )
-        .await
-        {
+        ) {
             Ok(values) => {
                 for group in values.iter().map(ArmResourceGroup::from_value) {
                     mapping.resources.push(ResourceExposure {
@@ -1548,9 +1525,7 @@ async fn map_arm_access(
                 access_token,
                 &role_path,
                 risk_notes,
-            )
-            .await
-            {
+            ) {
                 Ok(values) => values.iter().map(ArmRoleAssignment::from_value).collect(),
                 Err(err) => {
                     warn!(
@@ -1578,9 +1553,7 @@ async fn map_arm_access(
                         access_token,
                         &format!("{role_definition_id}?api-version=2022-04-01"),
                         "Azure Resource Manager request",
-                    )
-                    .await
-                    {
+                    ) {
                         Ok(val) => {
                             role_definitions.insert(
                                 role_definition_id.clone(),
@@ -1709,7 +1682,7 @@ async fn map_arm_access(
     mapping
 }
 
-async fn arm_get_collection_values(
+fn arm_get_collection_values(
     client: &Client,
     management_base_url: &str,
     access_token: &str,
@@ -1726,11 +1699,10 @@ async fn arm_get_collection_values(
         "nextLink",
         limitations,
     )
-    .await
 }
 
 #[inline(never)]
-async fn bearer_get_path_json(
+fn bearer_get_path_json(
     client: &Client,
     base_url: &str,
     access_token: &str,
@@ -1738,19 +1710,19 @@ async fn bearer_get_path_json(
     operation: &str,
 ) -> Result<JsonValue> {
     let url = append_url(base_url, path)?;
-    let response = client.get(url).bearer_auth(access_token).send().await?;
-    let bytes = read_ok_response_bytes(response, operation).await?;
+    let response = client.get(url).bearer_auth(access_token).send()?;
+    let bytes = read_ok_response_bytes(response, operation)?;
     super::parse_json_value(&bytes, &format!("{operation} returned invalid JSON"))
 }
 
 enum PageFetchOutcome {
-    Bytes(bytes::Bytes),
-    TransportErr(reqwest::Error),
+    Bytes(Vec<u8>),
+    TransportErr(http_client::Error),
     ResponseErr(anyhow::Error),
 }
 
 #[inline(never)]
-async fn fetch_collection_page(
+fn fetch_collection_page(
     client: &Client,
     base: &Url,
     url: Url,
@@ -1759,12 +1731,12 @@ async fn fetch_collection_page(
 ) -> Result<PageFetchOutcome> {
     let pagination_label = format!("{service} pagination");
     ensure_same_origin(base, &url, &pagination_label)?;
-    let response = match client.get(url).bearer_auth(access_token).send().await {
+    let response = match client.get(url).bearer_auth(access_token).send() {
         Ok(response) => response,
         Err(err) => return Ok(PageFetchOutcome::TransportErr(err)),
     };
     let op_label = format!("{service} collection request");
-    match read_ok_response_bytes(response, &op_label).await {
+    match read_ok_response_bytes(response, &op_label) {
         Ok(bytes) => Ok(PageFetchOutcome::Bytes(bytes)),
         Err(err) => Ok(PageFetchOutcome::ResponseErr(err)),
     }
@@ -1772,7 +1744,7 @@ async fn fetch_collection_page(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-async fn fetch_paginated_values(
+fn fetch_paginated_values(
     client: &Client,
     base_url: &str,
     access_token: &str,
@@ -1791,7 +1763,7 @@ async fn fetch_paginated_values(
         let Some(url) = next.take() else {
             break;
         };
-        let bytes = match fetch_collection_page(client, &base, url, access_token, service).await? {
+        let bytes = match fetch_collection_page(client, &base, url, access_token, service)? {
             PageFetchOutcome::Bytes(bytes) => bytes,
             PageFetchOutcome::TransportErr(_) if !values.is_empty() => {
                 limitations.push(format!(
@@ -1847,15 +1819,12 @@ async fn fetch_paginated_values(
 }
 
 #[inline(never)]
-async fn read_ok_response_bytes(
-    response: reqwest::Response,
-    operation: &str,
-) -> Result<bytes::Bytes> {
+fn read_ok_response_bytes(response: http_client::Response, operation: &str) -> Result<Vec<u8>> {
     let status = response.status();
     if !status.is_success() {
         bail!("{operation} failed with HTTP {status}");
     }
-    response.bytes().await.with_context(|| format!("{operation} returned invalid JSON"))
+    response.bytes().with_context(|| format!("{operation} returned invalid JSON"))
 }
 
 fn append_url(base_url: &str, path: &str) -> Result<Url> {
@@ -1947,7 +1916,10 @@ fn role_definition_permissions(definition: &ArmRoleDefinition) -> Vec<String> {
 
 fn arm_action_matches(pattern: &str, action: &str) -> bool {
     let pattern = format!("(?i)^{}$", regex::escape(pattern).replace("\\*", ".*"));
-    regex::Regex::new(&pattern).is_ok_and(|regex| regex.is_match(action))
+    regex::bytes::RegexBuilder::new(&pattern)
+        .unicode(false)
+        .build()
+        .is_ok_and(|regex| regex.is_match(action.as_bytes()))
 }
 
 fn classify_arm_role(
@@ -2013,8 +1985,7 @@ fn sort_permission_summary(summary: &mut PermissionSummary) {
 }
 
 fn sort_dedup(values: &mut Vec<String>) {
-    values.sort();
-    values.dedup();
+    kingfisher_core::sort_dedup(values);
 }
 
 fn derive_enterprise_severity(
@@ -2075,20 +2046,19 @@ fn push_storage_resources(
 const MAX_STORAGE_LIST_PAGES: usize = 100;
 const MAX_STORAGE_LIST_ITEMS: usize = 10_000;
 
-async fn list_service_items(
+fn list_service_items(
     storage_account: &str,
     storage_key: &str,
     service: StorageService,
 ) -> Result<Vec<String>> {
-    let mut items = std::collections::BTreeSet::new();
+    let mut items = std::collections::HashSet::new();
     let mut seen_markers = std::collections::HashSet::new();
     let mut marker: Option<String> = None;
     let client = super::build_http_client("Azure storage", Some(20))?;
 
     for _page in 0..MAX_STORAGE_LIST_PAGES {
-        let now_rfc = jiff::fmt::rfc2822::DateTimePrinter::new()
-            .timestamp_to_rfc9110_string(&Timestamp::now())?;
-        let mut url = reqwest::Url::parse(&format!(
+        let now_rfc = kingfisher_core::time_fmt::format_http_gmt(Timestamp::now().as_second());
+        let mut url = Url::parse(&format!(
             "https://{account}.{suffix}/",
             account = storage_account,
             suffix = service.endpoint_suffix()
@@ -2113,12 +2083,9 @@ async fn list_service_items(
         );
 
         let key_bytes = b64.decode(storage_key)?;
-        let mut mac = Hmac::<Sha256>::new_from_slice(&key_bytes)
-            .map_err(|_| anyhow!("invalid key length"))?;
-        mac.update(string_to_sign.as_bytes());
-        let signature = b64.encode(mac.finalize().into_bytes());
+        let signature = b64.encode(crypto_hash::hmac_sha256(&key_bytes, string_to_sign.as_bytes()));
 
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http_client::header::HeaderMap::new();
         headers.insert("x-ms-date", HeaderValue::from_str(&now_rfc)?);
         headers.insert("x-ms-version", HeaderValue::from_static("2023-11-03"));
         headers.insert(
@@ -2130,14 +2097,13 @@ async fn list_service_items(
             ))?,
         );
 
-        let resp = client.get(url).headers(headers).send().await?;
+        let resp = client.get(url).headers(headers).send()?;
         let status = resp.status();
         let body_bytes = super::read_bounded_response_bytes(
             resp,
             super::MAX_ACCESS_MAP_RESPONSE_BYTES,
             "Azure Storage list response",
-        )
-        .await?;
+        )?;
         let body_txt = String::from_utf8_lossy(&body_bytes);
 
         if !status.is_success() {
@@ -2149,24 +2115,22 @@ async fn list_service_items(
             ));
         }
 
-        let mut reader = Reader::from_str(&body_txt);
-        reader.config_mut().trim_text(true);
-        let mut buf = Vec::new();
+        let mut reader = XmlReader::new(&body_txt).trim_text(true);
         let mut next_marker: Option<String> = None;
 
         loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Eof) => break,
-                Ok(Event::Start(e)) if e.name().as_ref().eq_ignore_ascii_case("name") => {
-                    let text = reader.read_text(e.name())?;
-                    let name = text.into_inner().into_owned();
+            match reader.read_event() {
+                Ok(XmlEvent::Eof) => break,
+                Ok(XmlEvent::Start(e)) if e.name().eq_ignore_ascii_case("name") => {
+                    let name =
+                        reader.read_text(e.name()).map_err(|e| anyhow!("XML parse error: {e}"))?;
                     if !name.is_empty() && items.len() < MAX_STORAGE_LIST_ITEMS {
                         items.insert(name);
                     }
                 }
-                Ok(Event::Start(e)) if e.name().as_ref().eq_ignore_ascii_case("nextmarker") => {
-                    let text = reader.read_text(e.name())?;
-                    let value = text.into_inner().into_owned();
+                Ok(XmlEvent::Start(e)) if e.name().eq_ignore_ascii_case("nextmarker") => {
+                    let value =
+                        reader.read_text(e.name()).map_err(|e| anyhow!("XML parse error: {e}"))?;
                     if !value.trim().is_empty() {
                         next_marker = Some(value);
                     }
@@ -2174,7 +2138,6 @@ async fn list_service_items(
                 Err(e) => return Err(anyhow!("XML parse error: {e}")),
                 _ => {}
             }
-            buf.clear();
         }
 
         if items.len() >= MAX_STORAGE_LIST_ITEMS {
@@ -2189,7 +2152,9 @@ async fn list_service_items(
         marker = Some(next);
     }
 
-    Ok(items.into_iter().collect())
+    let mut items: Vec<String> = items.into_iter().collect();
+    crate::util::sort_stable_by(&mut items, |a, b| a.cmp(b));
+    Ok(items)
 }
 
 #[cfg(test)]
@@ -2336,7 +2301,6 @@ mod tests {
             "v1.0/organization",
             &mut limitations,
         )
-        .await
         .unwrap();
         assert_eq!(values.len(), 1);
         assert!(limitations.iter().any(|note| note.contains("partial")));
@@ -2357,7 +2321,6 @@ mod tests {
             "v1.0/organization",
             &mut limitations,
         )
-        .await
         .unwrap();
         assert_eq!(values.len(), MAX_GRAPH_PAGES);
         assert!(limitations.iter().any(|note| note.contains("capped")));
@@ -2445,7 +2408,6 @@ mod tests {
             key_id,
             cutoff,
         )
-        .await
         .unwrap();
         assert_eq!(date.as_deref(), Some("2026-01-02T07:00:00Z"));
         assert_eq!(server.received_requests().await.unwrap().len(), MAX_CREDENTIAL_ACTIVITY_PAGES);
@@ -2506,7 +2468,7 @@ mod tests {
         .unwrap() else {
             panic!("expected enterprise credential");
         };
-        let result = map_enterprise_access(config, Timestamp::now()).await.unwrap();
+        let result = map_enterprise_access(config, Timestamp::now()).unwrap();
         assert_eq!(result.identity.account_id.as_deref(), Some(client_id));
         assert_eq!(
             result.token_details.unwrap().last_used_at.as_deref(),
@@ -2752,9 +2714,8 @@ mod tests {
             "graph_base_url": graph_base_url,
             "management_base_url": management_base_url
         });
-        let result = map_access_from_json_before(&credential.to_string(), None, Timestamp::now())
-            .await
-            .unwrap();
+        let result =
+            map_access_from_json_before(&credential.to_string(), None, Timestamp::now()).unwrap();
 
         assert_eq!(result.identity.id, "Kingfisher Enterprise App");
         assert_eq!(result.identity.tenant.as_deref(), Some(tenant_id));

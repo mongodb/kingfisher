@@ -8,13 +8,31 @@ use anyhow::{Result, bail};
 use zip::ZipArchive;
 
 use super::{
-    ScanArchive, ScanArchiveBuffer, ScanArchiveMember,
+    HPROF_MAGIC, ReadSeek, ScanArchive, ScanArchiveBuffer, ScanArchiveMember,
     decompress::{
         MAX_INMEM_ZIP_ARCHIVE_BYTES, MAX_INMEM_ZIP_DECOMPRESSED_BYTES, MAX_ZIP_ARCHIVE_ENTRIES,
         is_safe_extract_path,
     },
     limits::ResourceLimits,
 };
+
+/// A Java heap dump member is read up to this size even when it exceeds the aggregate budget,
+/// and the dumps of one archive share the second limit. They spill to a temporary file.
+const MAX_HPROF_MEMBER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_HPROF_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Read until `buffer` is full or the reader ends; returns the bytes read.
+#[inline(never)]
+fn peek(reader: &mut dyn Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..])? {
+            0 => break,
+            count => filled += count,
+        }
+    }
+    Ok(filled)
+}
 
 /// Read ZIP members from a seekable source. The iterator retains only the current
 /// member's storage and uses the same decoded-byte budget as CLI extraction.
@@ -26,8 +44,8 @@ pub fn scan_zip<R: Read + Seek + Send + 'static>(
     magic_only: bool,
     resources: ResourceLimits,
 ) -> Result<ScanArchive> {
-    scan_zip_with_budget(
-        reader,
+    scan_zip_with_budget_dyn(
+        Box::new(BufReader::new(reader)),
         path,
         file_size,
         magic_only,
@@ -36,6 +54,7 @@ pub fn scan_zip<R: Read + Seek + Send + 'static>(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn scan_zip_with_budget<R: Read + Seek + Send + 'static>(
     reader: R,
     path: &Path,
@@ -44,57 +63,116 @@ pub(crate) fn scan_zip_with_budget<R: Read + Seek + Send + 'static>(
     resources: ResourceLimits,
     max_decompressed_bytes: u64,
 ) -> Result<ScanArchive> {
+    scan_zip_with_budget_dyn(
+        Box::new(BufReader::new(reader)),
+        path,
+        file_size,
+        magic_only,
+        resources,
+        max_decompressed_bytes,
+    )
+}
+
+#[inline(never)]
+fn scan_zip_with_budget_dyn(
+    reader: Box<dyn ReadSeek + Send>,
+    path: &Path,
+    file_size: u64,
+    magic_only: bool,
+    resources: ResourceLimits,
+    max_decompressed_bytes: u64,
+) -> Result<ScanArchive> {
     let small_sniffed = magic_only && file_size <= MAX_INMEM_ZIP_ARCHIVE_BYTES as u64;
     let label = path.display().to_string();
-    let mut zip = ZipArchive::new(BufReader::new(reader))?;
+    let mut zip = ZipArchive::new(reader)?;
     let entry_limit =
         if resources.unlimited { zip.len() } else { zip.len().min(MAX_ZIP_ARCHIVE_ENTRIES) };
     preflight(&mut zip, &label, small_sniffed, entry_limit)?;
 
     let mut index = 0;
     let mut total = 0u64;
+    let mut hprof_total = 0u64;
     let mut members = std::iter::from_fn(move || {
-        while index < entry_limit && !resources.reached(total, max_decompressed_bytes) {
+        while index < entry_limit
+            && (!resources.reached(total, max_decompressed_bytes)
+                || !resources.reached(hprof_total, MAX_HPROF_TOTAL_BYTES))
+        {
             let i = index;
             index += 1;
             let mut entry = match zip.by_index(i) {
                 Ok(entry) => entry,
                 Err(error) => {
-                    tracing::debug!(archive = %label, entry = i, %error, "ZIP entry open failed");
+                    log::debug!(
+                        "ZIP entry open failed archive={} entry={} error={}",
+                        label,
+                        i,
+                        error
+                    );
                     continue;
                 }
             };
             if !entry.is_file() {
                 continue;
             }
-            let name = match entry.name() {
-                Ok(name) => {
-                    let normalized = name.replace('\\', "/");
-                    if is_safe_extract_path(Path::new(&normalized)) {
-                        normalized
-                    } else {
-                        tracing::debug!(archive = %label, member = %name, "Unsafe ZIP member path");
-                        continue;
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(archive = %label, entry = i, %error, "ZIP entry name decoding failed");
-                    continue;
-                }
+            let raw_name = entry.name();
+            let normalized = raw_name.replace('\\', "/");
+            let name = if is_safe_extract_path(Path::new(&normalized)) {
+                normalized
+            } else {
+                log::debug!("Unsafe ZIP member path archive={} member={}", label, raw_name);
+                continue;
             };
             let remaining = resources
                 .limit(max_decompressed_bytes)
                 .map_or(u64::MAX, |limit| limit.saturating_sub(total));
+            let mut prefix = [0u8; HPROF_MAGIC.len()];
+            let peeked = match peek(&mut entry, &mut prefix) {
+                Ok(peeked) => peeked,
+                Err(error) => {
+                    log::debug!(
+                        "ZIP member decoding failed archive={} member={} error={}",
+                        label,
+                        name,
+                        error
+                    );
+                    continue;
+                }
+            };
+            let hprof_room = resources
+                .limit(MAX_HPROF_TOTAL_BYTES)
+                .map_or(u64::MAX, |limit| limit.saturating_sub(hprof_total));
+            let is_hprof = &prefix[..peeked] == HPROF_MAGIC && hprof_room > 0;
+            if !is_hprof && resources.reached(total, max_decompressed_bytes) {
+                continue;
+            }
+            let limit = if is_hprof {
+                resources.limit(MAX_HPROF_MEMBER_BYTES.min(hprof_room)).unwrap_or(u64::MAX)
+            } else {
+                remaining
+            };
             let mut output = ScanArchiveBuffer::default();
-            let decoded = io::copy(&mut resources.reader(&mut entry, remaining), &mut output)
+            let mut chained = (&prefix[..peeked]).chain(&mut entry);
+            let mut source = resources.reader(&mut chained as &mut dyn Read, limit);
+            let decoded = io::copy(&mut source, &mut output)
                 .and_then(|count| output.finish().map(|data| (count, data)));
             match decoded {
                 Ok((count, data)) => {
-                    total = total.saturating_add(count);
+                    // A heap dump is parsed rather than scanned as text and must not use up the
+                    // budget of the members that follow it.
+                    if is_hprof {
+                        hprof_total = hprof_total.saturating_add(count);
+                    } else {
+                        total = total.saturating_add(count);
+                    }
                     return Some(ScanArchiveMember { name: format!("{label}!{name}"), data });
                 }
                 Err(error) => {
-                    tracing::debug!(archive = %label, member = %name, %error, "ZIP member decoding failed");
+                    log::debug!(
+                        "ZIP member decoding failed archive={} member={} error={}",
+                        label,
+                        name,
+                        error
+                    );
                 }
             }
         }
@@ -112,8 +190,9 @@ pub(crate) fn scan_zip_with_budget<R: Read + Seek + Send + 'static>(
     Ok(ScanArchive::Members(Box::new(members)))
 }
 
-fn preflight<R: Read + Seek>(
-    zip: &mut ZipArchive<R>,
+#[inline(never)]
+fn preflight(
+    zip: &mut ZipArchive<Box<dyn ReadSeek + Send>>,
     label: &str,
     small_sniffed: bool,
     entry_limit: usize,
@@ -133,11 +212,7 @@ fn preflight<R: Read + Seek>(
         if !entry.is_file() {
             continue;
         }
-        let name = match entry.name() {
-            Ok(name) => name.replace('\\', "/"),
-            Err(_) if small_sniffed => continue,
-            Err(error) => return Err(error.into()),
-        };
+        let name = entry.name().replace('\\', "/");
         let path = Path::new(&name);
         if !is_safe_extract_path(path) {
             continue;
@@ -181,10 +256,6 @@ fn preflight<R: Read + Seek>(
 /// to an anonymous file. A long component must not force extraction to disk
 /// under that same name, where it may exceed the filesystem's limit.
 pub(super) fn can_be_file_path(path: &Path) -> bool {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    if path.file_name().is_none() || bytes.contains(&0) || bytes.ends_with(b"/.") {
-        return false;
-    }
     #[cfg(windows)]
     for component in path.components() {
         let component = component.as_os_str().as_encoded_bytes();
@@ -196,7 +267,8 @@ pub(super) fn can_be_file_path(path: &Path) -> bool {
             return false;
         }
     }
-    true
+    let bytes = path.as_os_str().as_encoded_bytes();
+    path.file_name().is_some() && !bytes.contains(&0) && !bytes.ends_with(b"/.")
 }
 
 #[cfg(windows)]
@@ -240,7 +312,7 @@ mod tests {
             ("after.txt", b"good after"),
         ])?;
         let mut zip = ZipArchive::new(file.try_clone()?)?;
-        let data_start = zip.by_index(1)?.data_start().expect("local entry data offset");
+        let data_start = zip.by_index(1)?.data_start();
         drop(zip);
         file.seek(SeekFrom::Start(data_start))?;
         file.write_all(b"D")?;
@@ -367,6 +439,77 @@ mod tests {
                 ("unlimited.zip!one.txt".to_owned(), b"0123456789".to_vec()),
                 ("unlimited.zip!two.txt".to_owned(), b"abcdefghij".to_vec()),
                 ("unlimited.zip!three.txt".to_owned(), b"klmnopqrst".to_vec()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_heap_dump_member_is_read_in_full_and_does_not_spend_the_archive_budget() -> Result<()> {
+        let mut dump = HPROF_MAGIC.to_vec();
+        dump.extend_from_slice(&[b'x'; 100]);
+        let after = b"after-the-dump";
+        let file = zip_with_entries(&[("heap-dump.dmp", &dump), ("config.properties", after)])?;
+        let size = file.metadata()?.len();
+        let ScanArchive::Members(members) = scan_zip_with_budget(
+            file,
+            Path::new("support.zip"),
+            size,
+            false,
+            ResourceLimits::default(),
+            20,
+        )?
+        else {
+            panic!("expected ZIP members");
+        };
+        let members: Vec<_> = members
+            .map(|member| match member.data {
+                ScanArchiveData::Bytes(bytes) => (member.name, bytes),
+                _ => panic!("small member spilled to disk"),
+            })
+            .collect();
+        assert_eq!(
+            members,
+            [
+                ("support.zip!heap-dump.dmp".to_owned(), dump),
+                ("support.zip!config.properties".to_owned(), after.to_vec()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_heap_dump_member_after_exhausted_ordinary_budget_is_still_extracted() -> Result<()> {
+        let mut dump = HPROF_MAGIC.to_vec();
+        dump.extend_from_slice(&[b'y'; 80]);
+        let file = zip_with_entries(&[
+            ("large-log.txt", &[b'L'; 40]),
+            ("skipped-log.txt", b"should-be-skipped"),
+            ("later-heap.dmp", &dump),
+        ])?;
+        let size = file.metadata()?.len();
+        let ScanArchive::Members(members) = scan_zip_with_budget(
+            file,
+            Path::new("bundle.zip"),
+            size,
+            false,
+            ResourceLimits::default(),
+            20,
+        )?
+        else {
+            panic!("expected ZIP members");
+        };
+        let members: Vec<_> = members
+            .map(|member| match member.data {
+                ScanArchiveData::Bytes(bytes) => (member.name, bytes),
+                _ => panic!("small member spilled to disk"),
+            })
+            .collect();
+        assert_eq!(
+            members,
+            [
+                ("bundle.zip!large-log.txt".to_owned(), vec![b'L'; 20]),
+                ("bundle.zip!later-heap.dmp".to_owned(), dump),
             ]
         );
         Ok(())

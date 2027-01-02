@@ -1,11 +1,11 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
+use log::{debug, error, info, trace, warn};
 use thiserror::Error;
-use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     cli,
@@ -87,8 +87,8 @@ impl RuleLoader {
         self.load_with_confidence(confidence)
     }
 
-    fn load_with_confidence(&self, confidence: Confidence) -> Result<LoadedRules> {
-        let mut id_to_rule: BTreeMap<String, Rule> = BTreeMap::new();
+    pub fn load_with_confidence(&self, confidence: Confidence) -> Result<LoadedRules> {
+        let mut id_to_rule: HashMap<String, Rule> = HashMap::new();
         let mut betterleaks_prefilter = None;
 
         if self.load_builtins {
@@ -160,7 +160,7 @@ impl RuleLoader {
 }
 
 pub struct LoadedRules {
-    id_to_rule: BTreeMap<String, Rule>,
+    id_to_rule: HashMap<String, Rule>,
     betterleaks_prefilter: Option<BetterleaksExpr>,
     minimum_confidence: Confidence,
     enabled_rule_ids: Option<Vec<String>>,
@@ -180,7 +180,7 @@ impl LoadedRules {
 
     /// Get a reference to the underlying rule map (rule ID -> Rule).
     #[inline]
-    pub fn id_to_rule(&self) -> &BTreeMap<String, Rule> {
+    pub fn id_to_rule(&self) -> &HashMap<String, Rule> {
         &self.id_to_rule
     }
 
@@ -278,18 +278,20 @@ impl LoadedRules {
 
     pub fn resolve_enabled_rules(&self) -> Result<Vec<&Rule>> {
         let (selected_ids, _) = self.resolved_rule_ids()?;
-        Ok(self
+        let mut resolved_rules: Vec<&Rule> = self
             .id_to_rule
             .iter()
             .filter(|(id, _)| selected_ids.contains(*id))
             .map(|(_, rule)| rule)
-            .collect())
+            .collect();
+        kingfisher_core::sort_stable_by(&mut resolved_rules, |a, b| a.id().cmp(b.id()));
+        Ok(resolved_rules)
     }
 
     pub fn resolve_enabled_rules_owned(&self) -> Result<Vec<Rule>> {
         let (selected_ids, helper_ids) = self.resolved_rule_ids()?;
 
-        let resolved_rules: Vec<Rule> = self
+        let mut resolved_rules: Vec<Rule> = self
             .id_to_rule
             .iter()
             .filter(|(id, _)| selected_ids.contains(*id))
@@ -302,6 +304,7 @@ impl LoadedRules {
                 rule
             })
             .collect();
+        kingfisher_core::sort_stable_by(&mut resolved_rules, |a, b| a.id().cmp(b.id()));
 
         info!("Loaded {}", Counted::regular(resolved_rules.len(), "rule"));
         for rule in &resolved_rules {
@@ -401,7 +404,7 @@ impl LoadedRules {
 /// Family-level aliases are scan-only and may change the validation contract.
 pub(crate) fn resolve_retired_rule_id<'a>(
     selector: &str,
-    rules: &'a BTreeMap<String, Rule>,
+    rules: &'a HashMap<String, Rule>,
 ) -> Option<&'a Rule> {
     let prefix = kingfisher_rules::LEGACY_RULE_PREFIX;
     let aliases = kingfisher_rules::legacy_aliases();
@@ -492,7 +495,7 @@ mod tests {
     }
 
     fn loaded_rules(enabled: Option<Vec<&str>>, excluded: Vec<&str>) -> LoadedRules {
-        let mut id_to_rule = BTreeMap::new();
+        let mut id_to_rule = HashMap::new();
         for id in
             ["betterleaks.demo-1", "betterleaks.demo-2", "custom.other.1", "kingfisher.legacy.1"]
         {
@@ -509,7 +512,7 @@ mod tests {
 
     /// Rules named the way the real 2.x catalog names them, for legacy-alias tests.
     fn catalog_shaped_rules(enabled: Option<Vec<&str>>) -> LoadedRules {
-        let mut id_to_rule = BTreeMap::new();
+        let mut id_to_rule = HashMap::new();
         for id in [
             "betterleaks.aws-access-token",
             "betterleaks.aws-secret-access-key",

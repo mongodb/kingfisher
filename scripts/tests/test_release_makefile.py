@@ -27,6 +27,17 @@ class ReleaseMakefileTests(unittest.TestCase):
         self.assertIn('python3 scripts/release.py --version "$KINGFISHER_RELEASE_VERSION"', result.stdout)
         self.assertNotIn("scripts/release-packages.py", result.stdout)
 
+    def test_windows_release_only_forces_machine_outlining_on_arm64(self):
+        # Forced machine outlining can produce invalid SEH epilogues on x64.
+        for arch in ("x64", "arm64"):
+            with self.subTest(arch=arch):
+                result = self.run_make(f"windows-{arch}", "IS_WINDOWS_HOST=1")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("-enable-machine-outliner" in result.stdout, arch == "arm64")
+                self.assertIn("-enable-merge-functions", result.stdout)
+                self.assertIn("--icf=safe", result.stdout)
+                self.assertNotIn("force-unwind-tables=no", result.stdout)
+
     def test_package_selectors_infer_versions_and_execute_only_once_in_parallel(self):
         for package in ("crates", "kingfisher-secret-scanner", "npm"):
             for goals in (("release", package), (package, "release")):

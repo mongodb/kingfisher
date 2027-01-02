@@ -1,7 +1,7 @@
 #[path = "../src/git_test_fixture.rs"]
 mod fixture;
 
-use clap::Parser;
+use kingfisher::kingfisher_core::url::Url;
 use kingfisher::{
     bitbucket,
     cli::{
@@ -14,7 +14,6 @@ use kingfisher::{
     gitlab,
 };
 use serde_json::{Value, json};
-use url::Url;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{body_partial_json, header, method, path, query_param},
@@ -149,7 +148,7 @@ async fn gitlab_enumerates_personal_and_project_snippets_with_pagination_and_exc
     specs.include_subgroups = true;
     specs.exclude_repos.push("alice/excluded".into());
     let base = Url::parse(&format!("{}/gitlab", server.uri())).unwrap();
-    let repos = gitlab::enumerate_repo_urls(&specs, base.clone(), false, None).await.unwrap();
+    let repos = gitlab::enumerate_repo_urls(&specs, base.clone(), false, None).unwrap();
     assert_eq!(repos.len(), 3);
     assert!(server.received_requests().await.unwrap().iter().all(|r| r.method.as_str() == "GET"));
     Mock::given(method("POST")).and(path("/gitlab/api/graphql"))
@@ -167,7 +166,7 @@ async fn gitlab_enumerates_personal_and_project_snippets_with_pagination_and_exc
             .expect(1).mount(&server).await;
     }
     specs.include_snippets = true;
-    let urls = gitlab::enumerate_repo_urls(&specs, base, false, None).await.unwrap();
+    let urls = gitlab::enumerate_repo_urls(&specs, base, false, None).unwrap();
     assert_eq!(
         urls,
         vec![
@@ -212,7 +211,6 @@ async fn gitlab_rejects_graphql_errors_and_broken_pagination() {
             false,
             None,
         )
-        .await
         .unwrap_err();
         assert!(err.to_string().contains(message), "{err:#}");
     }
@@ -256,7 +254,6 @@ async fn gitlab_snippet_errors_identify_user_and_project_scopes() {
                 false,
                 None,
             )
-            .await
             .unwrap_err();
             let scope = if project_scope { "project 10" } else { "user 7" };
             assert!(err.to_string().contains(scope), "{err:#}");
@@ -285,7 +282,6 @@ async fn bitbucket_project_only_does_not_request_snippets() {
         false,
         None,
     )
-    .await
     .unwrap();
     assert!(urls.is_empty());
     let requests = server.received_requests().await.unwrap();
@@ -310,7 +306,6 @@ async fn bitbucket_enumerates_workspace_snippets_with_auth_pagination_and_dedupl
         bitbucket::AuthConfig { bearer_token: Some("test-token".into()), ..Default::default() };
     assert!(
         bitbucket::enumerate_repo_urls(&bitbucket_specs(false), base.clone(), &auth, false, None)
-            .await
             .unwrap()
             .is_empty()
     );
@@ -368,7 +363,7 @@ async fn bitbucket_enumerates_workspace_snippets_with_auth_pagination_and_dedupl
         .mount(&server)
         .await;
     specs.repo_filter = bitbucket::RepoType::Fork; // Does not filter snippets.
-    let urls = bitbucket::enumerate_repo_urls(&specs, base, &auth, false, None).await.unwrap();
+    let urls = bitbucket::enumerate_repo_urls(&specs, base, &auth, false, None).unwrap();
     assert_eq!(urls, vec![a, b]);
 }
 
@@ -382,7 +377,6 @@ async fn bitbucket_snippets_reject_server_and_report_api_errors() {
         false,
         None,
     )
-    .await
     .unwrap_err();
     assert!(err.to_string().contains("only for Bitbucket Cloud"));
     assert!(server.received_requests().await.unwrap().is_empty());
@@ -403,7 +397,6 @@ async fn bitbucket_snippets_reject_server_and_report_api_errors() {
         false,
         None,
     )
-    .await
     .unwrap_err();
     assert!(format!("{err:#}").contains("403"));
 }
@@ -435,7 +428,6 @@ async fn bitbucket_rejects_cross_origin_and_repeated_pagination_links() {
             false,
             None,
         )
-        .await
         .unwrap_err();
         assert!(err.to_string().contains(message), "{err:#}");
         drop(mock);

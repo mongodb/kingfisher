@@ -8,8 +8,9 @@
 //!
 //! Non-empty files are memory-mapped; empty files use owned bytes.
 
+#[cfg(feature = "schemars")]
+use std::borrow::Cow;
 use std::{
-    borrow::Cow,
     convert::TryInto,
     fs::File,
     io::Read,
@@ -23,16 +24,18 @@ use std::{
 use bstr::{BString, ByteSlice};
 use gix::ObjectId;
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+#[cfg(feature = "schemars")]
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "schemars")]
 use serde_json::json;
-use sha1::{Digest, Sha1};
 use smallvec::SmallVec;
 
 use crate::encoding;
 use crate::error::Result;
+use crate::fx_hash::FxHashMap;
 use crate::git_commit_metadata::CommitMetadata;
+use crate::hex;
 
 /// Files larger than this threshold are memory-mapped; zero maps every non-empty file.
 const LARGE_FILE_THRESHOLD: u64 = 0;
@@ -250,6 +253,21 @@ impl<'a> Blob<'a> {
             Blob { id: OnceLock::new(), data: BlobData::Borrowed(bytes), temp_id }
         }
     }
+
+    /// Create a new `Blob` from borrowed bytes with a pre-computed ID.
+    ///
+    /// Avoids lazily re-hashing the blob when the caller already has its
+    /// content identifier (such as a Git object ID during pack-ordered scans).
+    #[inline]
+    pub fn from_borrowed_with_id(id: BlobId, bytes: &'a [u8]) -> Self {
+        let temp_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let cell = OnceLock::from(id);
+        let data = match encoding::decode(bytes) {
+            Some(decoded) => BlobData::Owned(decoded),
+            None => BlobData::Borrowed(bytes),
+        };
+        Blob { id: cell, data, temp_id }
+    }
 }
 
 impl Drop for Blob<'_> {
@@ -294,8 +312,7 @@ impl BlobId {
             hasher.update(&input[..CHUNK]);
             hasher.update(&input[input.len() - CHUNK..]);
         }
-        let digest: [u8; 20] = hasher.finalize().into();
-        BlobId(digest)
+        BlobId(hasher.finalize())
     }
 
     /// Computes a `BlobId` from the complete bytes (no truncation).
@@ -303,8 +320,7 @@ impl BlobId {
         let mut hasher = Sha1::new();
         update_git_blob_header(&mut hasher, bytes.len());
         hasher.update(bytes);
-        let digest: [u8; 20] = hasher.finalize().into();
-        BlobId(digest)
+        BlobId(hasher.finalize())
     }
 
     /// Parses a `BlobId` from a hex string.
@@ -326,6 +342,150 @@ impl BlobId {
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// Creates a `BlobId` directly from its 20 raw SHA-1 bytes.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 20]) -> Self {
+        BlobId(bytes)
+    }
+}
+
+/// Minimal pure-Rust RFC 3174 SHA-1 for Git blob identity hashing.
+struct Sha1 {
+    state: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha1 {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0],
+            buf: [0; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
+        for &wi in &w[0..20] {
+            let f = (b & c) | ((!b) & d);
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(0x5a82_7999)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for &wi in &w[20..40] {
+            let f = b ^ c ^ d;
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(0x6ed9_eba1)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for &wi in &w[40..60] {
+            let f = (b & c) | (b & d) | (c & d);
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(0x8f1b_bcdc)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for &wi in &w[60..80] {
+            let f = b ^ c ^ d;
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(0xca62_c1d6)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress(&mut self.state, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+
+        let mut out = [0u8; 20];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
     }
 }
 
@@ -384,6 +544,7 @@ impl std::fmt::Display for BlobId {
     }
 }
 
+#[cfg(feature = "schemars")]
 impl JsonSchema for BlobId {
     fn schema_name() -> Cow<'static, str> {
         "BlobId".into()
@@ -404,12 +565,20 @@ impl From<BlobId> for String {
     }
 }
 
+impl std::str::FromStr for BlobId {
+    type Err = crate::Error;
+
+    fn from_str(s: &str) -> crate::Result<Self> {
+        Self::from_hex(s)
+    }
+}
+
 impl TryFrom<&str> for BlobId {
     type Error = crate::Error;
 
     #[inline]
     fn try_from(s: &str) -> std::result::Result<Self, Self::Error> {
-        BlobId::from_hex(s)
+        s.parse()
     }
 }
 
@@ -507,7 +676,8 @@ impl<V> Default for BlobIdMap<V> {
 }
 
 /// Metadata about a blob.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct BlobMetadata {
     /// The blob's content-based ID.
     pub id: BlobId,
@@ -548,11 +718,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blob_id_string_conversions_agree() {
+        let id = BlobId::from_bytes([0xab; 20]);
+        let hex = id.to_string();
+        assert_eq!(hex.parse::<BlobId>().unwrap(), id);
+        assert_eq!(BlobId::try_from(hex.as_str()).unwrap(), id);
+        assert!(hex[..39].parse::<BlobId>().is_err());
+        assert!(BlobId::try_from(&hex[..39]).is_err());
+    }
+
+    #[test]
     fn test_blob_from_bytes() {
         let blob = Blob::from_bytes(b"hello world".to_vec());
         assert_eq!(blob.len(), 11);
         assert_eq!(blob.bytes(), b"hello world");
         assert_eq!(blob.id(), BlobId::new(b"hello world"));
+    }
+
+    #[test]
+    fn test_blob_from_borrowed_with_id_preserves_precomputed_id() {
+        let preset = BlobId::from_bytes([0x42; 20]);
+        let payload = vec![b'a'; 200 * 1024];
+        let blob = Blob::from_borrowed_with_id(preset, &payload);
+        assert_eq!(blob.len(), payload.len());
+        assert_eq!(*blob.id_ref(), preset);
+        assert_eq!(blob.id(), preset);
     }
 
     #[test]

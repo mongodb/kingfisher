@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use reqwest::Url;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use super::http_client::{self, Url};
+use super::limits::{OwnedSyncSemaphorePermit, SyncSemaphore};
 
 /// Default maximum concurrent validation requests targeting the same `(host, port)`.
 pub const DEFAULT_PER_HOST_CONCURRENCY: usize = 8;
@@ -19,6 +20,12 @@ const DEFAULT_DEAD_HOST_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Hard upper bound on tracked hosts to keep scan memory bounded.
 const MAX_TRACKED_HOSTS: usize = 4096;
+
+/// RAII permit bounding concurrent requests targeting one `(host, port)`.
+#[derive(Debug)]
+pub struct HostPermit {
+    _permit: OwnedSyncSemaphorePermit,
+}
 
 /// Typed marker for pre-handshake TCP connect failures (connection refused,
 /// unreachable, connect timeout). Used by database and raw validators so
@@ -52,7 +59,7 @@ pub struct HostScheduler {
     dead_host_cooldown: Duration,
     skip_loopback_breaker: bool,
     max_tracked_hosts: usize,
-    semaphores: Mutex<HashMap<(String, u16), Arc<Semaphore>>>,
+    semaphores: Mutex<HashMap<(String, u16), Arc<SyncSemaphore>>>,
     health: Mutex<HashMap<(String, u16), HostHealth>>,
 }
 
@@ -92,6 +99,17 @@ impl std::fmt::Display for HostAcquireError {
 }
 
 impl StdError for HostAcquireError {}
+
+/// Outcome of a bounded per-host permit acquisition attempt.
+#[derive(Debug)]
+pub enum HostAcquireOutcome {
+    /// Permit acquired (or host key not applicable).
+    Acquired(Option<HostPermit>),
+    /// Host skipped due to open circuit breaker or saturated host table.
+    Skipped(HostAcquireError),
+    /// Deadline expired while waiting for a concurrency permit.
+    TimedOut,
+}
 
 impl HostScheduler {
     /// Create a scheduler with production defaults.
@@ -184,40 +202,48 @@ impl HostScheduler {
 
     /// Acquire a per-host concurrency permit for `url`.
     #[cfg(test)]
-    pub async fn acquire_host(
-        &self,
-        url: &Url,
-    ) -> Result<Option<OwnedSemaphorePermit>, HostAcquireError> {
+    pub fn acquire_host(&self, url: &Url) -> Result<Option<HostPermit>, HostAcquireError> {
         let Some(key) = host_key(url) else {
             return Ok(None);
         };
-        self.acquire_key(key).await.map(Some)
+        self.acquire_key(key).map(Some)
     }
 
-    async fn acquire_key(
+    #[cfg(test)]
+    fn try_acquire_key_for(
         &self,
         key: (String, u16),
-    ) -> Result<OwnedSemaphorePermit, HostAcquireError> {
-        let semaphore = {
-            let mut map = self.semaphores.lock();
-            if let Some(sem) = map.get(&key) {
-                Arc::clone(sem)
-            } else {
-                if map.len() >= self.max_tracked_hosts {
-                    let limit = self.per_host_limit;
-                    map.retain(|_, sem| {
-                        Arc::strong_count(sem) > 1 || sem.available_permits() < limit
-                    });
-                }
-                if map.len() >= self.max_tracked_hosts {
-                    return Err(HostAcquireError::LimitUnavailable);
-                }
-                let sem = Arc::new(Semaphore::new(self.per_host_limit));
-                map.insert(key, Arc::clone(&sem));
-                sem
-            }
-        };
-        semaphore.acquire_owned().await.map_err(|_| HostAcquireError::LimitUnavailable)
+        timeout: Duration,
+    ) -> Result<Option<HostPermit>, HostAcquireError> {
+        let semaphore = self.get_or_insert_semaphore(key)?;
+        Ok(semaphore
+            .try_acquire_owned_until(Instant::now() + timeout)
+            .map(|permit| HostPermit { _permit: permit }))
+    }
+
+    fn get_or_insert_semaphore(
+        &self,
+        key: (String, u16),
+    ) -> Result<Arc<SyncSemaphore>, HostAcquireError> {
+        let mut map = self.semaphores.lock();
+        if let Some(sem) = map.get(&key) {
+            return Ok(Arc::clone(sem));
+        }
+        if map.len() >= self.max_tracked_hosts {
+            let limit = self.per_host_limit;
+            map.retain(|_, sem| Arc::strong_count(sem) > 1 || sem.available_permits() < limit);
+        }
+        if map.len() >= self.max_tracked_hosts {
+            return Err(HostAcquireError::LimitUnavailable);
+        }
+        let sem = Arc::new(SyncSemaphore::new(self.per_host_limit));
+        map.insert(key, Arc::clone(&sem));
+        Ok(sem)
+    }
+
+    fn acquire_key(&self, key: (String, u16)) -> Result<HostPermit, HostAcquireError> {
+        let semaphore = self.get_or_insert_semaphore(key)?;
+        Ok(HostPermit { _permit: semaphore.acquire_owned() })
     }
 
     /// Acquire a per-host concurrency permit if the host remains healthy both
@@ -227,37 +253,63 @@ impl HostScheduler {
     /// tripped, or `Err(HostAcquireError::LimitUnavailable)` when the tracked
     /// host table is saturated with active hosts so throttling cannot be
     /// enforced for a new host.
-    pub async fn acquire_if_healthy(
-        &self,
-        url: &Url,
-    ) -> Result<Option<OwnedSemaphorePermit>, HostAcquireError> {
+    pub fn acquire_if_healthy(&self, url: &Url) -> Result<Option<HostPermit>, HostAcquireError> {
         let Some(key) = host_key(url) else {
             return Ok(None);
         };
-        self.acquire_key_if_healthy(key).await.map(Some)
+        self.acquire_key_if_healthy(key).map(Some)
     }
 
     /// Acquire a per-host concurrency permit for `(host, port)` if it remains
     /// healthy both before and immediately after waiting in the queue.
-    pub async fn acquire_host_port_if_healthy(
+    pub fn acquire_host_port_if_healthy(
         &self,
         host: &str,
         port: u16,
-    ) -> Result<Option<OwnedSemaphorePermit>, HostAcquireError> {
+    ) -> Result<Option<HostPermit>, HostAcquireError> {
         let Some(key) = host_key_from_parts(host, port) else {
             return Ok(None);
         };
-        self.acquire_key_if_healthy(key).await.map(Some)
+        self.acquire_key_if_healthy(key).map(Some)
     }
 
-    async fn acquire_key_if_healthy(
+    /// Acquire a per-host concurrency permit for `(host, port)` bounded by an
+    /// optional `deadline`, checking health before and after waiting.
+    pub fn acquire_host_port_if_healthy_until(
         &self,
-        key: (String, u16),
-    ) -> Result<OwnedSemaphorePermit, HostAcquireError> {
+        host: &str,
+        port: u16,
+        deadline: Option<Instant>,
+    ) -> HostAcquireOutcome {
+        let Some(key) = host_key_from_parts(host, port) else {
+            return HostAcquireOutcome::Acquired(None);
+        };
+        if !self.check_key(&key) {
+            return HostAcquireOutcome::Skipped(HostAcquireError::Unhealthy);
+        }
+        let semaphore = match self.get_or_insert_semaphore(key.clone()) {
+            Ok(sem) => sem,
+            Err(err) => return HostAcquireOutcome::Skipped(err),
+        };
+        let permit = match deadline {
+            Some(deadline) => match semaphore.try_acquire_owned_until(deadline) {
+                Some(permit) => HostPermit { _permit: permit },
+                None => return HostAcquireOutcome::TimedOut,
+            },
+            None => HostPermit { _permit: semaphore.acquire_owned() },
+        };
+        if !self.check_key(&key) {
+            drop(permit);
+            return HostAcquireOutcome::Skipped(HostAcquireError::Unhealthy);
+        }
+        HostAcquireOutcome::Acquired(Some(permit))
+    }
+
+    fn acquire_key_if_healthy(&self, key: (String, u16)) -> Result<HostPermit, HostAcquireError> {
         if !self.check_key(&key) {
             return Err(HostAcquireError::Unhealthy);
         }
-        let permit = self.acquire_key(key.clone()).await?;
+        let permit = self.acquire_key(key.clone())?;
         if !self.check_key(&key) {
             drop(permit);
             return Err(HostAcquireError::Unhealthy);
@@ -287,10 +339,10 @@ impl HostScheduler {
         health.remove(key);
     }
 
-    /// Record a `reqwest` error. Only transport-level connect failures (never
+    /// Record an HTTP client error. Only transport-level connect failures (never
     /// TLS certificate mismatches, SSRF blocks, or response read timeouts)
     /// count toward tripping the dead-host circuit breaker.
-    pub fn record_reqwest_error(&self, url: &Url, error: &reqwest::Error) {
+    pub fn record_http_error(&self, url: &Url, error: &http_client::Error) {
         if !is_transport_connect_failure(error) {
             return;
         }
@@ -359,9 +411,9 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Returns `true` when `error`'s causal chain indicates a TLS/certificate
-/// failure (skipping the outer `reqwest::Error` display string, which embeds
+/// failure (skipping the outer `http_client::Error` display string, which embeds
 /// the request URL and could falsely match hostnames containing `"ssl"`/`"tls"`).
-pub(crate) fn is_tls_error(error: &reqwest::Error) -> bool {
+pub(crate) fn is_tls_error(error: &http_client::Error) -> bool {
     let mut current: Option<&(dyn StdError + 'static)> = error.source();
     while let Some(err) = current {
         if err.downcast_ref::<rustls::Error>().is_some() {
@@ -389,7 +441,7 @@ pub(crate) fn is_tls_error(error: &reqwest::Error) -> bool {
 /// Returns `true` for transport-level connect failures (connection refused,
 /// unreachable host/network, connect timeout, DNS lookup failure), and `false`
 /// for SSRF blocks, TLS/certificate errors, or post-connect read timeouts.
-pub(crate) fn is_transport_connect_failure(error: &reqwest::Error) -> bool {
+pub(crate) fn is_transport_connect_failure(error: &http_client::Error) -> bool {
     if super::http_validation::error_contains_ssrf_block(error) {
         return false;
     }
@@ -403,14 +455,13 @@ pub(crate) fn is_transport_connect_failure(error: &reqwest::Error) -> bool {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn is_transport_connect_failure_ignores_tls_keywords_in_url() {
-        let listener =
-            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    #[test]
+    fn is_transport_connect_failure_ignores_tls_keywords_in_url() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let client = reqwest::Client::builder()
+        let client = http_client::Client::builder()
             .no_proxy()
             .resolve(
                 "api-ssl.example.invalid",
@@ -421,7 +472,6 @@ mod tests {
         let err = client
             .get(format!("http://api-ssl.example.invalid:{closed_port}/tls/certificate/handshake"))
             .send()
-            .await
             .expect_err("connection to closed port must fail");
         assert!(
             is_transport_connect_failure(&err),
@@ -429,24 +479,23 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn acquire_if_healthy_rejects_queued_waiters_after_breaker_trips() {
+    #[test]
+    fn acquire_if_healthy_rejects_queued_waiters_after_breaker_trips() {
         let scheduler = Arc::new(HostScheduler::for_test(1, 2, Duration::from_secs(60)));
         let url = Url::parse("https://dead.example.invalid/check").unwrap();
 
-        let p1 = scheduler.acquire_if_healthy(&url).await.unwrap().unwrap();
+        let p1 = scheduler.acquire_if_healthy(&url).unwrap().unwrap();
         let waiter_scheduler = Arc::clone(&scheduler);
         let waiter_url = url.clone();
-        let waiter =
-            tokio::spawn(async move { waiter_scheduler.acquire_if_healthy(&waiter_url).await });
-        tokio::task::yield_now().await;
+        let waiter = std::thread::spawn(move || waiter_scheduler.acquire_if_healthy(&waiter_url));
+        std::thread::sleep(Duration::from_millis(20));
 
         scheduler.record_connect_failure(&url);
         scheduler.record_connect_failure(&url);
         assert!(!scheduler.check_host(&url));
         drop(p1);
 
-        let result = waiter.await.unwrap();
+        let result = waiter.join().unwrap();
         assert!(result.is_err(), "queued waiter must fast-fail once breaker trips");
     }
 
@@ -491,97 +540,92 @@ mod tests {
         assert!(scheduler.check_host(&url));
     }
 
-    #[tokio::test]
-    async fn per_host_semaphore_caps_concurrency() {
+    #[test]
+    fn per_host_semaphore_caps_concurrency() {
         let scheduler = Arc::new(HostScheduler::with_per_host_limit(2));
         let url = Url::parse("https://api.example.com/v1").unwrap();
+        let key = host_key(&url).unwrap();
 
-        let p1 = scheduler.acquire_host(&url).await.unwrap().unwrap();
-        let p2 = scheduler.acquire_host(&url).await.unwrap().unwrap();
+        let p1 = scheduler.acquire_host(&url).unwrap().unwrap();
+        let p2 = scheduler.acquire_host(&url).unwrap().unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_millis(30), scheduler.acquire_host(&url))
-                .await
-                .is_err(),
+            scheduler
+                .try_acquire_key_for(key.clone(), Duration::from_millis(30))
+                .unwrap()
+                .is_none(),
             "3rd concurrent acquisition for same host should wait"
         );
         // Distinct host is unaffected.
         let other = Url::parse("https://other.example.com/v1").unwrap();
-        let _p_other =
-            tokio::time::timeout(Duration::from_millis(30), scheduler.acquire_host(&other))
-                .await
-                .expect("distinct host should not block")
-                .unwrap()
-                .unwrap();
-        drop(p1);
-        let _p3 = tokio::time::timeout(Duration::from_millis(30), scheduler.acquire_host(&url))
-            .await
-            .expect("releasing a permit should unblock waiter")
+        let _p_other = scheduler
+            .try_acquire_key_for(host_key(&other).unwrap(), Duration::from_millis(30))
             .unwrap()
-            .unwrap();
+            .expect("distinct host should not block");
+        drop(p1);
+        let _p3 = scheduler
+            .try_acquire_key_for(key, Duration::from_millis(30))
+            .unwrap()
+            .expect("releasing a permit should unblock waiter");
         drop(p2);
     }
 
-    #[tokio::test]
-    async fn saturated_host_map_returns_limit_unavailable_instead_of_unbounded_none() {
+    #[test]
+    fn saturated_host_map_returns_limit_unavailable_instead_of_unbounded_none() {
         let scheduler = HostScheduler::for_test_with_capacity(2, 3, Duration::from_secs(60), 2);
         let url1 = Url::parse("https://host1.example.com/check").unwrap();
         let url2 = Url::parse("https://host2.example.com/check").unwrap();
         let url3 = Url::parse("https://host3.example.com/check").unwrap();
 
-        let p1 = scheduler.acquire_if_healthy(&url1).await.unwrap().unwrap();
-        let _p2 = scheduler.acquire_if_healthy(&url2).await.unwrap().unwrap();
+        let p1 = scheduler.acquire_if_healthy(&url1).unwrap().unwrap();
+        let _p2 = scheduler.acquire_if_healthy(&url2).unwrap().unwrap();
 
         // New host must NOT receive Ok(None) while the table is saturated.
         assert_eq!(
-            scheduler.acquire_if_healthy(&url3).await.unwrap_err(),
+            scheduler.acquire_if_healthy(&url3).unwrap_err(),
             HostAcquireError::LimitUnavailable
         );
         assert_eq!(
-            scheduler.acquire_host_port_if_healthy("host3.example.com", 5432).await.unwrap_err(),
+            scheduler.acquire_host_port_if_healthy("host3.example.com", 5432).unwrap_err(),
             HostAcquireError::LimitUnavailable
         );
 
         // Existing tracked host can still acquire a remaining permit.
-        let _p1_second = scheduler.acquire_if_healthy(&url1).await.unwrap().unwrap();
+        let _p1_second = scheduler.acquire_if_healthy(&url1).unwrap().unwrap();
 
         // Dropping all active permits for host1 makes its slot reclaimable on prune.
         drop(p1);
         drop(_p1_second);
         let _p3 = scheduler
             .acquire_if_healthy(&url3)
-            .await
             .expect("idle entry should be pruned once permits drop")
             .expect("new host must receive a real permit");
     }
 
-    #[tokio::test]
-    async fn host_port_api_normalizes_keys_and_isolates_ports() {
+    #[test]
+    fn host_port_api_normalizes_keys_and_isolates_ports() {
         let scheduler = Arc::new(HostScheduler::for_test(1, 2, Duration::from_secs(60)));
 
         // Different spellings of the same host+port share both permit and breaker state.
-        let p1 = scheduler
-            .acquire_host_port_if_healthy("DB.EXAMPLE.INVALID.", 5432)
-            .await
-            .unwrap()
-            .unwrap();
+        let p1 =
+            scheduler.acquire_host_port_if_healthy("DB.EXAMPLE.INVALID.", 5432).unwrap().unwrap();
         assert!(
-            tokio::time::timeout(
-                Duration::from_millis(30),
-                scheduler.acquire_host_port_if_healthy("db.example.invalid", 5432),
-            )
-            .await
-            .is_err(),
+            scheduler
+                .try_acquire_key_for(
+                    host_key_from_parts("db.example.invalid", 5432).unwrap(),
+                    Duration::from_millis(30),
+                )
+                .unwrap()
+                .is_none(),
             "same normalized (host, port) must share the per-host permit"
         );
         // Different port on the same host has its own permit and health state.
-        let _p_other_port = tokio::time::timeout(
-            Duration::from_millis(30),
-            scheduler.acquire_host_port_if_healthy("db.example.invalid", 3306),
-        )
-        .await
-        .expect("distinct port must not share semaphore")
-        .unwrap()
-        .unwrap();
+        let _p_other_port = scheduler
+            .try_acquire_key_for(
+                host_key_from_parts("db.example.invalid", 3306).unwrap(),
+                Duration::from_millis(30),
+            )
+            .unwrap()
+            .expect("distinct port must not share semaphore");
 
         scheduler.record_host_port_connect_failure("DB.EXAMPLE.INVALID.", 5432);
         scheduler.record_host_port_connect_failure("db.example.invalid", 5432);
@@ -592,7 +636,7 @@ mod tests {
         );
         drop(p1);
         assert!(
-            scheduler.acquire_host_port_if_healthy("db.example.invalid", 5432).await.is_err(),
+            scheduler.acquire_host_port_if_healthy("db.example.invalid", 5432).is_err(),
             "tripped (host, port) must reject new acquisitions"
         );
 

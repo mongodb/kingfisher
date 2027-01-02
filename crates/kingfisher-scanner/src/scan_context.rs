@@ -1,10 +1,8 @@
 //! Optional compact association metadata; retains no input payload or secret values.
 use crate::{Finding, FindingLocation, ScanControl, scanner::ScanFinding};
+use kingfisher_core::fx_hash::{FxHashMap, FxHashSet};
 use kingfisher_core::{LocationMapping, OffsetSpan};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 /// Findings plus source context for exact component windows and candidate ranking.
 /// Public finding locations and serialization retain their existing meaning.
@@ -17,8 +15,8 @@ pub struct ScanOutput {
 /// Keep this with its findings and pass it to `Validator::with_scan_context`.
 #[derive(Default)]
 pub struct ScanContext {
-    matches: BTreeMap<String, BTreeMap<(u64, usize), MatchContext>>,
-    needed_rules: BTreeSet<String>,
+    matches: FxHashMap<String, FxHashMap<(u64, usize), MatchContext>>,
+    needed_rules: FxHashSet<String>,
 }
 
 pub(crate) struct MatchContext {
@@ -34,14 +32,14 @@ pub(crate) struct MatchContext {
 
 impl ScanContext {
     pub(crate) fn new(rules: &kingfisher_rules::RulesDatabase) -> Self {
-        let mut needed_rules = BTreeSet::new();
+        let mut needed_rules = FxHashSet::default();
         for rule in rules.rules() {
             for dependency in rule.syntax().depends_on_rule.iter().flatten() {
                 needed_rules.insert(rule.id().to_string());
                 needed_rules.insert(dependency.rule_id.clone());
             }
         }
-        Self { matches: BTreeMap::new(), needed_rules }
+        Self { matches: FxHashMap::default(), needed_rules }
     }
 
     pub(crate) fn get(&self, finding: &Finding) -> Option<&MatchContext> {

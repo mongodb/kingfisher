@@ -3,13 +3,12 @@
 use std::path::Path;
 
 use anyhow::Result;
-use rayon::iter::ParallelIterator;
 use serde_json::json;
 
-use super::{Content, EnumeratorFileResult, LoadedBlob, Origin, ParallelBlobIterator};
+use super::{BlobStream, Content, EnumeratorFileResult, LoadedBlob, Origin, ParallelBlobIterator};
 
 fn enumerate(path: &Path) -> Vec<Result<LoadedBlob<'static>>> {
-    EnumeratorFileResult { path: path.to_owned() }.into_blob_iter().unwrap().unwrap().collect()
+    EnumeratorFileResult { path: path.to_owned() }.into_blob_iter().unwrap().unwrap().collect_all()
 }
 
 #[test]
@@ -114,7 +113,7 @@ fn path_selection_filters_origins_without_hiding_parse_errors() {
         include_extensions: vec!["env".into()],
         ..Default::default()
     };
-    let rows = iter.collect::<Vec<_>>();
+    let rows = iter.collect_all();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows.iter().filter_map(|row| row.as_ref().ok()).next().unwrap().1.bytes(), b"keep");
     assert!(rows.iter().any(|row| row.as_ref().err().is_some_and(

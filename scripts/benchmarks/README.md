@@ -39,10 +39,9 @@ the broader Linux size experiment, run `make linux-x64 SKIP_TESTS=1 LINUX_RELEAS
 
 ### Experimental Linux PGO
 
-Run in a Linux musl build environment with the release toolchain and Vectorscan inputs
-used for the standard build. Install `llvm-tools` in that Rust toolchain and make
-Python 3, Git, GNU time, and `readelf` available. Set `target` to
-`aarch64-unknown-linux-musl` or `x86_64-unknown-linux-musl`.
+Run in a Linux musl build environment with the release toolchain used for the standard
+build. Install `llvm-tools` in that Rust toolchain and make Python 3, Git, GNU time, and
+`readelf` available. Set `target` to `aarch64-unknown-linux-musl` or `x86_64-unknown-linux-musl`.
 
 ```sh
 python3 scripts/build-linux-pgo.py --target "$target" \
@@ -64,6 +63,48 @@ the candidate outside the release build.
 
 Qualify speed and peak RSS on native hardware. An x64 executable running in QEMU on
 ARM64 can check compatibility and findings parity. Its timing is an emulated result.
+
+## Offline log redaction
+
+Run the release CLI against a real stdin pipe and a regular file. The pipe
+cases feed the same log through strict and resilient streaming, with stdout
+redirected to a file. The file case uses `--output`. Use Python 3.10
+or newer. Linux requires GNU time in `PATH`. On Windows, use native Python and
+pass the path to `kingfisher.exe`.
+
+Run these commands in sequence to reproduce the
+[redaction benchmarks](../../docs/PERFORMANCE.md#offline-log-redaction).
+
+```sh
+python3 scripts/benchmarks/redact.py target/release/kingfisher --mode pipe --mib 16 --every 1 --vary-tokens
+python3 scripts/benchmarks/redact.py target/release/kingfisher --mode pipe --mib 32 --every 0
+python3 scripts/benchmarks/redact.py target/release/kingfisher --mode pipe --mib 32 --every 8
+python3 scripts/benchmarks/redact.py target/release/kingfisher --mode pipe --mib 32 --every 8 --vary-tokens
+python3 scripts/benchmarks/redact.py target/release/kingfisher
+python3 scripts/benchmarks/redact.py target/release/kingfisher --mode file --mib 1024
+python3 scripts/benchmarks/redact.py target/release/kingfisher --mode file --mib 1024 --every 8
+python3 scripts/benchmarks/redact.py target/release/kingfisher --latency --repeats 5
+```
+
+Each MiB has 8,192 synthetic 128-byte log lines. By default, every 128th line
+contains the same synthetic GitHub token. Use `--vary-tokens` for a seeded
+sequence of different token values or `--every 0` for clean input.
+To measure a different rule selection, add `--config logs.yaml` with the
+default replacement and a rule that catches the fixture. The harness checks
+every output byte after each run, including unchanged text.
+
+Timings include process startup, rule loading, input and output. They exclude
+fixture generation and verification. The script reports throughput from the
+median wall time and the highest CLI peak RSS (peak working set on Windows)
+across three runs by default.
+Allow temporary space for both input and output. Generation and verification
+use a fixed amount of memory as the log grows.
+
+`--latency` measures a live pipe separately. It waits for a complete output
+line after each write. The first line includes process startup. The next
+200 round trips per process give the warm median and 95th percentile.
+Each write repeats the first 128-byte record, which contains a token unless
+you pass `--every 0`.
 
 ## Dense-finding benchmarks (#537)
 

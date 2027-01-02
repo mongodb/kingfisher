@@ -15,7 +15,7 @@ pub enum Error {
 
     /// A hex decoding error occurred.
     #[error("Hex decode error: {0}")]
-    HexDecode(#[from] hex::FromHexError),
+    HexDecode(#[from] crate::hex::FromHexError),
 
     /// Failed to open or read a Git repository.
     #[error("Git error: {0}")]

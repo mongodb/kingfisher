@@ -25,7 +25,6 @@ pub mod binary;
 pub mod bitbucket;
 pub mod blob;
 pub mod bstring_escape;
-pub mod bstring_table;
 pub mod cli;
 mod cli_yaml;
 pub mod confluence;
@@ -35,6 +34,7 @@ pub mod defaults;
 pub mod direct_access_map;
 pub mod direct_revoke;
 pub mod direct_validate;
+mod embedded_assets;
 pub mod entropy;
 pub mod finding_data;
 pub mod findings_store;
@@ -42,14 +42,9 @@ mod formatting;
 pub mod gcs;
 mod git_auth;
 pub mod git_binary;
-mod git_candidate_summaries;
-mod git_candidates;
 pub mod git_commit_metadata;
 pub mod git_host;
-pub mod git_metadata_graph;
-pub(crate) mod git_pack_cache;
-pub(crate) mod git_pack_dfs;
-mod git_repo_enumerator;
+pub(crate) mod git_index;
 #[cfg(test)]
 mod git_test_fixture;
 pub mod git_url;
@@ -72,6 +67,7 @@ pub mod origin;
 pub mod parser;
 pub mod path_selection;
 pub mod postman;
+pub mod progress;
 pub mod provider_endpoints;
 pub mod pyc;
 pub mod reporter;
@@ -101,9 +97,8 @@ mod input;
 pub(crate) use input::build_exclude_globset;
 pub use input::{
     DirectoryResult, EnumeratorFileResult, FileResult, FilesystemEnumerator, FoundInput,
-    GitBlobSource, GitDiffConfig, GitRepoEnumerator, GitRepoResult, GitRepoWithMetadataEnumerator,
-    Gitignore, GitignoreBuilder, Output, Repository, ThreadSafeRepository, gix, open_git_repo,
-    open_git_repo_with_options,
+    GitDiffConfig, Gitignore, GitignoreBuilder, Output, Repository, ThreadSafeRepository, gix,
+    open_git_repo, open_git_repo_with_options,
 };
 
 mod scan_progress;

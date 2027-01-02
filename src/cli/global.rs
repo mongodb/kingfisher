@@ -3,27 +3,26 @@ use std::path::PathBuf;
 
 use std::sync::LazyLock;
 
-use clap::{
-    ArgAction, ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
-};
-use tracing::Level;
+use log::Level;
 
-use crate::cli::commands::{
-    blast_radius::BlastRadiusArgs, config_command::ConfigArgs, diff::DiffArgs, revoke::RevokeArgs,
-    rules::RulesArgs, scan::ScanCommandArgs, validate::ValidateArgs, view::ViewArgs,
+use crate::cli::{
+    commands::{
+        blast_radius::BlastRadiusArgs, config_command::ConfigArgs, diff::DiffArgs,
+        redact::RedactArgs, revoke::RevokeArgs, rules::RulesArgs, scan::ScanCommandArgs,
+        validate::ValidateArgs, view::ViewArgs,
+    },
+    parser::{CliParseError, parse_cli_from},
+    sources::ArgSources,
 };
 
-#[deny(missing_docs)]
-#[derive(Parser, Debug)]
-#[command(name = "kingfisher", version = env!("CARGO_PKG_VERSION"))]
 /// Kingfisher - Detect and validate secrets across files and full Git history
+#[deny(missing_docs)]
+#[derive(Debug)]
 pub struct CommandLineArgs {
     /// The command to execute
-    #[command(subcommand)]
     pub command: Command,
 
     /// Global arguments that apply to all subcommands
-    #[command(flatten)]
     pub global_args: GlobalArgs,
 }
 impl CommandLineArgs {
@@ -31,25 +30,23 @@ impl CommandLineArgs {
     ///
     /// Automatically respects `NO_COLOR` and maps `--quiet` into disabling progress bars.
     pub fn parse_args() -> Self {
-        Self::parse_args_with_matches().0
+        Self::parse_args_with_sources().0
     }
 
-    /// Parse command-line arguments and also return the raw [`ArgMatches`] so
-    /// callers can use [`ArgMatches::value_source`] to distinguish "user
-    /// supplied this flag" from "clap filled in a default" — required for
+    /// Parse command-line arguments and also return [`ArgSources`] so callers can
+    /// distinguish "user supplied this flag" from "built-in default" — required for
     /// project-config precedence (`CLI > env > config > built-in default`).
-    pub fn parse_args_with_matches() -> (Self, ArgMatches) {
-        Self::parse_args_from_with_matches(std::env::args_os())
+    pub fn parse_args_with_sources() -> (Self, ArgSources) {
+        Self::parse_args_from_with_sources(std::env::args_os())
     }
 
     /// Parse supplied arguments with the same normalization as the command line.
     #[doc(hidden)]
-    pub fn parse_args_from_with_matches(
+    pub fn parse_args_from_with_sources(
         argv: impl IntoIterator<Item = std::ffi::OsString>,
-    ) -> (Self, ArgMatches) {
-        let matches = CommandLineArgs::command().get_matches_from(argv);
-        let mut args = CommandLineArgs::from_arg_matches(&matches)
-            .expect("clap-derive guarantees a successful round-trip");
+    ) -> (Self, ArgSources) {
+        let (mut args, sources) =
+            Self::try_parse_from_with_sources(argv).unwrap_or_else(|err| err.exit());
 
         // Apply NO_COLOR environment variable
         if std::env::var("NO_COLOR").is_ok() {
@@ -75,19 +72,51 @@ impl CommandLineArgs {
             }
         }
 
-        (args, matches)
+        (args, sources)
+    }
+
+    /// Parse supplied arguments without exiting or applying `NO_COLOR`/`quiet` normalization.
+    #[doc(hidden)]
+    pub fn try_parse_from_with_sources<I, T>(argv: I) -> Result<(Self, ArgSources), CliParseError>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString>,
+    {
+        parse_cli_from(argv)
+    }
+
+    pub fn try_parse() -> Result<Self, CliParseError> {
+        Self::try_parse_from(std::env::args_os())
+    }
+
+    pub fn parse_from<I, T>(itr: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString>,
+    {
+        Self::try_parse_from(itr).unwrap_or_else(|e| e.exit())
+    }
+
+    pub fn try_parse_from<I, T>(itr: I) -> Result<Self, CliParseError>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString>,
+    {
+        Self::try_parse_from_with_sources(itr).map(|(args, _)| args)
     }
 }
 
 /// Top-level subcommands
 #[allow(clippy::large_enum_variant)]
-#[derive(Subcommand, Debug)]
+#[derive(Debug)]
 pub enum Command {
     /// Scan content for secrets and sensitive information
     Scan(ScanCommandArgs),
 
+    /// Redact detected secrets from UTF-8 files or live log streams offline
+    Redact(RedactArgs),
+
     /// Manage rules
-    #[command(alias = "rule")]
     Rules(RulesArgs),
 
     /// Directly validate a known secret against a rule's validator (bypasses pattern matching)
@@ -97,7 +126,6 @@ pub enum Command {
     Revoke(RevokeArgs),
 
     /// Map a credential's identity, permissions, and blast radius, including risk and coverage
-    #[command(name = "blast-radius", visible_alias = "access-map", aliases = ["blast_radius", "access_map"])]
     BlastRadius(BlastRadiusArgs),
 
     /// View JSON, JSONL, and SARIF reports in a local web UI
@@ -110,7 +138,6 @@ pub enum Command {
     Config(ConfigArgs),
 
     /// Update the Kingfisher binary
-    #[command(name = "update", alias = "self-update")]
     SelfUpdate,
 }
 
@@ -178,15 +205,12 @@ fn physical_memory_bytes() -> Option<u64> {
 }
 
 /// Top-level global CLI arguments
-#[derive(Args, Debug, Clone)]
-#[command(next_help_heading = "Global Options")]
+#[derive(Debug, Clone)]
 pub struct GlobalArgs {
     /// Enable verbose output (up to 3 times for more detail)
-    #[arg(global = true, long = "verbose", alias = "debug", short = 'v', action = ArgAction::Count)]
     pub verbose: u8,
 
     /// Suppress non-error messages and disable progress bars
-    #[arg(global = true, long, short)]
     pub quiet: bool,
 
     /// TLS certificate validation mode for secret validation requests.
@@ -194,7 +218,6 @@ pub struct GlobalArgs {
     /// - strict: Full WebPKI validation (default)
     /// - lax: Bypass certificate verification for rules that explicitly opt in
     /// - off: Disable all certificate validation
-    #[arg(global = true, long, value_enum, default_value = "strict")]
     pub tls_mode: TlsMode,
 
     /// Allow all validators to use internal/private IP addresses.
@@ -202,46 +225,36 @@ pub struct GlobalArgs {
     /// By default, Kingfisher blocks HTTP requests to loopback, private,
     /// and link-local addresses during credential validation to prevent SSRF.
     /// Use --enable-rule-internal-ips or --enable-internal-ips-for for rule-level grants.
-    #[arg(global = true, long = "allow-internal-ips", default_value_t = false)]
     pub allow_internal_ips: bool,
 
     /// Allow internal IPs for custom YAML rules with `allow_internal_ips: true`.
-    #[arg(global = true, long)]
     pub enable_rule_internal_ips: bool,
 
     /// Allow internal IPs for validators whose full rule ID matches GLOB. Repeatable.
-    #[arg(global = true, long, value_name = "GLOB")]
     pub enable_internal_ips_for: Vec<String>,
 
     /// Enable configured fallback environments; revoke validates first and acts only on the verified environment.
     /// Primary only by default; scan/validate never revoke automatically, and revocation never fails over mutations.
-    #[arg(global = true, long = "fallbacks", default_value_t = false)]
     pub http_fallbacks: bool,
 
     /// Disable TLS certificate validation (deprecated: use --tls-mode=off)
-    #[arg(global = true, long, hide = true)]
     pub ignore_certs: bool,
 
     /// Update the Kingfisher binary to the latest release
-    #[arg(global = true, long = "self-update", alias = "update", default_value_t = false)]
     pub self_update: bool,
 
     /// Disable automatic update checks
-    #[arg(global = true, long = "no-update-check", default_value_t = false)]
     pub no_update_check: bool,
 
     /// Append a custom suffix to the default Kingfisher user-agent string
-    #[arg(global = true, long = "user-agent-suffix", value_name = "SUFFIX")]
     pub user_agent_suffix: Option<String>,
 
     /// Override provider API endpoints for validation/revocation (PROVIDER=URL), repeatable.
     ///
     /// Supported providers: github, gitlab, gitea, jira, jira-cloud, confluence, artifactory.
-    #[arg(global = true, long = "endpoint", value_name = "PROVIDER=URL")]
     pub endpoint: Vec<String>,
 
     /// YAML file containing provider endpoint overrides.
-    #[arg(global = true, long = "endpoint-config", value_name = "FILE")]
     pub endpoint_config: Option<PathBuf>,
 
     /// Path to a `kingfisher.yaml` project config file.
@@ -251,14 +264,11 @@ pub struct GlobalArgs {
     /// matching CLI flags; scalar config values are applied only when the
     /// matching `--flag` was not passed (precedence: CLI > env > config >
     /// built-in default). See `docs/CONFIG.md` for the full schema.
-    #[arg(global = true, long = "config", value_name = "FILE")]
     pub config: Option<PathBuf>,
 
     // Internal fields (not CLI arguments)
-    #[clap(skip)]
     pub color: Mode,
 
-    #[clap(skip)]
     pub progress: Mode,
 }
 
@@ -304,13 +314,13 @@ impl GlobalArgs {
 
     pub fn log_level(&self) -> Level {
         if self.quiet {
-            Level::INFO
+            Level::Info
         } else {
             match self.verbose {
-                0 => Level::INFO,  // Default level if no `-v` is provided
-                1 => Level::DEBUG, // `-v`
-                2 => Level::TRACE, // `-vv`
-                _ => Level::TRACE, // `-vvv` or more
+                0 => Level::Info,  // Default level if no `-v` is provided
+                1 => Level::Debug, // `-v`
+                2 => Level::Trace, // `-vv`
+                _ => Level::Trace, // `-vvv` or more
             }
         }
     }
@@ -318,7 +328,7 @@ impl GlobalArgs {
 
 /// Mode for enabling or disabling features based on terminal capabilities
 /// Generic mode with `auto/never/always`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Default)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum Mode {
     #[default]
     Auto,
@@ -330,7 +340,7 @@ pub enum Mode {
 ///
 /// Controls how TLS certificates are validated when connecting to endpoints
 /// during credential validation (e.g., database connections, API calls).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Default)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum TlsMode {
     /// Full WebPKI certificate validation: trusted CA chain, hostname match, not expired.
     /// This is the default and most secure mode.
@@ -347,11 +357,106 @@ pub enum TlsMode {
     Off,
 }
 
-crate::cli::impl_value_enum_display!(Mode, TlsMode);
+crate::cli::impl_cli_enum!(Mode {
+    Auto => "auto",
+    Never => "never",
+    Always => "always",
+});
+
+crate::cli::impl_cli_enum!(TlsMode {
+    Strict => "strict",
+    Lax => "lax",
+    Off => "off",
+});
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_values_do_not_consume_scan_safeguards() {
+        for flag in ["-n", "-r", "-nr", "--no-validate", "--redact"] {
+            for option in ["--output", "-o", "--skip-word"] {
+                let err = CommandLineArgs::try_parse_from(["kingfisher", "scan", option, flag])
+                    .expect_err("expected a missing option value");
+                assert_eq!(err.kind(), crate::cli::CliErrorKind::InvalidValue);
+                assert!(err.message.contains(option));
+            }
+        }
+    }
+
+    #[test]
+    fn direct_commands_reject_ambiguous_credential_targets() {
+        for cmd in ["validate", "revoke", "blast-radius"] {
+            let err = CommandLineArgs::try_parse_from([
+                "kingfisher",
+                cmd,
+                "--rule",
+                "first",
+                "--rule=second",
+            ])
+            .unwrap_err();
+            assert_eq!(err.kind(), crate::cli::CliErrorKind::ArgumentConflict);
+            assert!(err.message.contains("--rule"));
+        }
+        for (flag, first, second) in [
+            ("--aws-action", "deactivate", "delete"),
+            ("--aws-profile", "one", "two"),
+            ("--aws-user-name", "one", "two"),
+            ("--aws-region", "us-east-1", "us-west-2"),
+            ("--tls-mode", "strict", "off"),
+        ] {
+            let err = CommandLineArgs::try_parse_from([
+                "kingfisher",
+                "revoke",
+                "--rule",
+                "aws",
+                flag,
+                first,
+                flag,
+                second,
+            ])
+            .unwrap_err();
+            assert_eq!(err.kind(), crate::cli::CliErrorKind::ArgumentConflict);
+            assert!(err.message.contains(flag));
+        }
+    }
+
+    #[test]
+    fn extra_credentials_are_omitted_from_parse_errors() {
+        for cmd in ["validate", "revoke", "blast-radius"] {
+            let mut argv = vec!["kingfisher", cmd, "--rule", "example", "first-secret"];
+            if cmd == "blast-radius" {
+                argv.push("credential-path");
+            }
+            argv.push("second-secret");
+            let err = CommandLineArgs::try_parse_from(argv).unwrap_err();
+            assert_eq!(err.kind(), crate::cli::CliErrorKind::UnknownArgument);
+            assert!(!err.message.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn short_options_accept_equals_and_explicit_hyphen_values() {
+        let args = CommandLineArgs::try_parse_from([
+            "kingfisher",
+            "scan",
+            "-nj=2",
+            "-f=toon",
+            "-o=-report",
+            "--skip-word=-r",
+            "-",
+        ])
+        .unwrap();
+        let Command::Scan(cmd) = args.command else { panic!("expected scan") };
+        let scan = cmd.scan_args;
+        assert!(scan.no_validate);
+        assert_eq!(scan.num_jobs, 2);
+        assert_eq!(scan.output_args.format.to_string(), "toon");
+        assert_eq!(scan.output_args.output, Some(PathBuf::from("-report")));
+        assert_eq!(scan.skip_word, ["-r"]);
+        assert_eq!(scan.input_specifier_args.path_inputs, [PathBuf::from("-")]);
+    }
 
     #[cfg(any(
         windows,

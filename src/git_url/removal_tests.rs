@@ -4,7 +4,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use url::Url;
+use kingfisher_core::url::Url;
 
 use super::{GIT_URL_ERROR_MESSAGE, GitUrl};
 

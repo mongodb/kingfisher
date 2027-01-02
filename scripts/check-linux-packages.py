@@ -20,8 +20,6 @@ NOTICE_ASSETS = {
     "LICENSE": "/usr/share/doc/kingfisher/LICENSE",
     "NOTICE": "/usr/share/doc/kingfisher/NOTICE",
     "third-party/cli/THIRD_PARTY_NOTICES": "/usr/share/doc/kingfisher/THIRD_PARTY_NOTICES",
-    "third-party/kingfisher-vectorscan/NOTICE":
-        "/usr/share/doc/kingfisher/kingfisher-vectorscan-NOTICE",
 }
 REQUIRED_ASSETS = {"target/release/kingfisher": "/usr/bin/kingfisher", **NOTICE_ASSETS}
 

@@ -14,6 +14,8 @@ Choose a task below or jump to the [automation guidance](#guidance-for-llms-and-
 | Practice investigating a leaked credential | [Synthetic investigation tutorial](../docs-site/docs/blog/posts/2026-11-23-investigate-a-leaked-credential.md) |
 | Install or upgrade Kingfisher | [Installation](INSTALLATION.md) |
 | Run a first scan or understand scan output | [Usage](USAGE.md) |
+| Redact secrets from files or live log streams offline | [Offline redaction](USAGE.md#offline-text-and-log-stream-redaction-with-kingfisher-redact) |
+| Understand why Kingfisher is fast without Vectorscan | [Performance](PERFORMANCE.md) |
 | Scan a hosted service or developer platform | [Integrations](INTEGRATIONS.md) |
 | Configure project-wide defaults | [Project configuration](CONFIG.md) |
 | Follow detection through containment | [Defender workflow](DEFENDER_WORKFLOW.md) |
@@ -73,6 +75,7 @@ Choose a task below or jump to the [automation guidance](#guidance-for-llms-and-
 ## Development and Project Reference
 
 - [Architecture](ARCHITECTURE.md) — crates, CLI paths, scanner pipeline, validation, and reporters.
+- [Performance](PERFORMANCE.md) — how Kingfisher scans Git history, limits memory use and keeps the CLI small.
 - [Rust library API](LIBRARY.md) — embedding the scanner and selecting validation features.
 - [Python/PyPI](PYPI.md) — Native Python detection, validation, revocation, runnable uv examples, wheels, and publishing.
 - [JavaScript/TypeScript](JAVASCRIPT.md) — native Node SDK, typed subpaths,

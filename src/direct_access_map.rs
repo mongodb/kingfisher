@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
+use log::debug;
 use serde::Serialize;
-use tracing::debug;
 
 use crate::{
     access_map::{AccessMapAttempt, AccessMapResult},
@@ -61,7 +61,7 @@ pub struct DirectAccessMapResult {
     pub result: AccessMapResult,
 }
 
-pub async fn run_direct_access_map(
+pub fn run_direct_access_map(
     args: &BlastRadiusArgs,
     global_args: &GlobalArgs,
 ) -> Result<Vec<DirectAccessMapResult>> {
@@ -111,17 +111,15 @@ pub async fn run_direct_access_map(
             &endpoint_overrides,
         )?;
         crate::direct_validate::backfill_named_captures_from_secret(rule, &secret, &mut globals);
-        let variables = globals
-            .iter()
-            .filter(|(name, _)| name.as_str() != "TOKEN")
-            .filter_map(|(name, value)| {
-                serde_json::to_value(value).ok().map(|value| {
-                    let value =
-                        value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
-                    (name.to_string(), value)
-                })
-            })
-            .collect::<BTreeMap<_, _>>();
+        let mut variables = BTreeMap::new();
+        for (name, value) in &globals {
+            if name.as_str() != "TOKEN"
+                && let Ok(value) = serde_json::to_value(value)
+            {
+                let value = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
+                variables.insert(name.to_string(), value);
+            }
+        }
 
         let requests = direct_access_map_requests_with_options(
             Arc::new(rule.clone()),
@@ -138,9 +136,7 @@ pub async fn run_direct_access_map(
             requests,
             &args.analysis,
             activity_before,
-        )
-        .await
-        {
+        ) {
             record_mapping_attempt(rule.id(), rule.name(), attempt, &mut results, &mut failures);
         }
     }
@@ -160,9 +156,8 @@ pub async fn run_direct_access_map(
     }
     if !failures.is_empty() {
         debug!(
-            selector = rule_selector,
-            failures = ?failures,
-            "Some matching rules failed blast-radius mapping"
+            "Some matching rules failed blast-radius mapping selector={} failures={:?}",
+            rule_selector, failures
         );
     }
 
@@ -177,7 +172,11 @@ pub fn print_results(
     let mut writer = get_writer_for_file_or_stdout(output)?;
     match format {
         "json" => {
-            serde_json::to_writer_pretty(&mut *writer, &serde_json::to_value(results)?)?;
+            kingfisher_core::json_de::write_json(
+                &mut *writer,
+                &serde_json::to_value(results)?,
+                true,
+            )?;
             writeln!(writer)?;
         }
         "toon" => writeln!(
@@ -200,7 +199,7 @@ pub fn print_results(
                     writeln!(writer)?;
                 }
                 writeln!(writer, "Rule: {} ({})", result.rule_name, result.rule_id)?;
-                serde_json::to_writer_pretty(&mut *writer, &serde_json::to_value(&result.result)?)?;
+                kingfisher_core::json_de::write_json(&mut *writer, &result.result.to_json(), true)?;
                 writeln!(writer)?;
             }
         }
@@ -289,10 +288,7 @@ pub fn build_viewer_report_bytes(results: &[DirectAccessMapResult]) -> Result<Ve
         }),
     };
 
-    let mut bytes = Vec::new();
-    let value = serde_json::to_value(&envelope)?;
-    serde_json::to_writer_pretty(&mut bytes as &mut dyn std::io::Write, &value)?;
-    Ok(bytes)
+    Ok(kingfisher_core::json_de::to_json_vec(&envelope.to_json(), true)?)
 }
 
 #[cfg(test)]

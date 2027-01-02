@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::Result;
+use kingfisher::kingfisher_core::url::Url;
 use kingfisher::{
     cli::{
         GlobalArgs,
@@ -28,8 +29,6 @@ use kingfisher::{
     update::UpdateStatus,
 };
 use tempfile::TempDir;
-use tokio::runtime::Runtime;
-use url::Url;
 
 static USER_FILTER_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -46,7 +45,6 @@ fn run_skiplist(skip_regex: Vec<String>, skip_skipword: Vec<String>) -> Result<u
     safe_list::clear_user_filters_for_tests();
     let _reset = UserFilterReset;
 
-    let rt = Runtime::new().unwrap();
     let work = TempDir::new()?;
     let rules_dir = work.path().join("rules");
     fs::create_dir_all(&rules_dir)?;
@@ -179,6 +177,7 @@ fn run_skiplist(skip_regex: Vec<String>, skip_skipword: Vec<String>) -> Result<u
             max_file_size_mb: 5.0,
             exclude: Vec::new(),
             exclude_vendor: false,
+            exclude_tests: false,
             no_extract_archives: false,
             extraction_depth: 1,
             modified_after: None,
@@ -212,6 +211,7 @@ fn run_skiplist(skip_regex: Vec<String>, skip_skipword: Vec<String>) -> Result<u
         no_inline_ignore: false,
         no_ignore_if_contains: false,
         no_safe_list: false,
+        ignore_expired_certs: false,
         view_report_port: 7890,
         view_report_address: "127.0.0.1".to_string(),
         validation_retries: 1,
@@ -258,14 +258,14 @@ fn run_skiplist(skip_regex: Vec<String>, skip_skipword: Vec<String>) -> Result<u
 
     let datastore = Arc::new(Mutex::new(FindingsStore::new(work.path().join("store"))));
 
-    rt.block_on(run_async_scan(
+    run_async_scan(
         &global_args,
         &scan_args,
         Arc::clone(&datastore),
         &rules_db,
         &update_status,
         false,
-    ))?;
+    )?;
 
     Ok(datastore.lock().unwrap().get_matches().len())
 }

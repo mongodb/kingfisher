@@ -2,10 +2,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use kingfisher_scanner::validation::{
-    limits::timeout,
+    limits::{effective_timeout, timeout_sync},
     mysql::{MysqlClient, parse_mysql_url},
 };
-use tracing::warn;
+use log::warn;
 
 use crate::cli::commands::access_map::AccessMapArgs;
 
@@ -26,7 +26,7 @@ const READ_GRANTS: &[&str] = &["SELECT", "SHOW DATABASES", "SHOW VIEW"];
 // ─── Public entry points ────────────────────────────────────────────────────
 
 /// Entry point when invoked via `kingfisher access-map mysql <CREDENTIAL>`.
-pub(super) async fn map_access_with_policy(
+pub(super) fn map_access_with_policy(
     args: &AccessMapArgs,
     lax_tls: bool,
     allow_internal_ips: bool,
@@ -37,42 +37,39 @@ pub(super) async fn map_access_with_policy(
         "MySQL access-map requires a credential file containing the connection URI",
     )?;
     let uri = raw.trim().to_string();
-    map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips).await
+    map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips)
 }
 
 /// Map access for a MySQL connection URI with explicit TLS and SSRF policy.
-pub(super) async fn map_access_from_uri_with_policy(
+pub(super) fn map_access_from_uri_with_policy(
     uri: &str,
     lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<AccessMapResult> {
     let opts = parse_mysql_url(uri).map_err(|e| anyhow!("Failed to parse MySQL URI: {e}"))?;
 
-    let mut conn = timeout(
-        CONNECT_TIMEOUT,
-        MysqlClient::connect_with_policy(&opts, lax_tls, allow_internal_ips),
-    )
-    .await
+    let mut conn = timeout_sync(CONNECT_TIMEOUT, move || {
+        MysqlClient::connect_with_policy_sync(&opts, lax_tls, allow_internal_ips)
+    })
     .map_err(|_| anyhow!("MySQL connection timed out after {CONNECT_TIMEOUT:?}"))?
     .context("MySQL connection failed")?;
+    conn.set_io_timeout(effective_timeout(QUERY_TIMEOUT));
 
     let mut risk_notes: Vec<String> = Vec::new();
 
     // ── 1. Identity ─────────────────────────────────────────────────────────
     let current_user: String = query_first_col(&mut conn, "SELECT CURRENT_USER()")
-        .await
         .context("Failed to query CURRENT_USER()")?
         .unwrap_or_else(|| "unknown".to_string());
 
     // ── 2. Server version ───────────────────────────────────────────────────
     let server_version: String = query_first_col(&mut conn, "SELECT VERSION()")
-        .await
         .unwrap_or(Some("unknown".to_string()))
         .unwrap_or_else(|| "unknown".to_string());
 
     // ── 3. Grants ───────────────────────────────────────────────────────────
-    let grant_rows: Vec<String> =
-        query_single_col(&mut conn, "SHOW GRANTS FOR CURRENT_USER()").await.unwrap_or_else(|e| {
+    let grant_rows: Vec<String> = query_single_col(&mut conn, "SHOW GRANTS FOR CURRENT_USER()")
+        .unwrap_or_else(|e| {
             warn!("MySQL access-map: failed to query grants: {e}");
             risk_notes.push(format!("Grant enumeration failed: {e}"));
             Vec::new()
@@ -80,14 +77,14 @@ pub(super) async fn map_access_from_uri_with_policy(
 
     // ── 4. Databases (resources) ────────────────────────────────────────────
     let databases: Vec<String> =
-        query_single_col(&mut conn, "SHOW DATABASES").await.unwrap_or_else(|e| {
+        query_single_col(&mut conn, "SHOW DATABASES").unwrap_or_else(|e| {
             warn!("MySQL access-map: failed to list databases: {e}");
             risk_notes.push(format!("Database enumeration failed: {e}"));
             Vec::new()
         });
 
     // Done with the connection — disconnect cleanly.
-    conn.disconnect().await.ok();
+    conn.disconnect_sync().ok();
 
     // ── Parse grants ────────────────────────────────────────────────────────
     let parsed_grants = parse_grants(&grant_rows);
@@ -112,10 +109,8 @@ pub(super) async fn map_access_from_uri_with_policy(
         }
     }
 
-    permissions.risky.sort();
-    permissions.risky.dedup();
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    kingfisher_core::sort_dedup(&mut permissions.risky);
+    kingfisher_core::sort_dedup(&mut permissions.read_only);
 
     // ── Build roles ─────────────────────────────────────────────────────────
     let mut roles = Vec::new();
@@ -218,17 +213,13 @@ pub(super) async fn map_access_from_uri_with_policy(
     })
 }
 
-async fn query_first_col(conn: &mut MysqlClient, sql: &str) -> Result<Option<String>> {
-    let rows = timeout(QUERY_TIMEOUT, conn.query_rows(sql))
-        .await
-        .map_err(|_| anyhow!("MySQL query timed out after {QUERY_TIMEOUT:?}"))??;
+fn query_first_col(conn: &mut MysqlClient, sql: &str) -> Result<Option<String>> {
+    let rows = conn.query_rows_sync(sql)?;
     Ok(rows.into_iter().next().and_then(|mut r| r.drain(..).next().flatten()))
 }
 
-async fn query_single_col(conn: &mut MysqlClient, sql: &str) -> Result<Vec<String>> {
-    let rows = timeout(QUERY_TIMEOUT, conn.query_rows(sql))
-        .await
-        .map_err(|_| anyhow!("MySQL query timed out after {QUERY_TIMEOUT:?}"))??;
+fn query_single_col(conn: &mut MysqlClient, sql: &str) -> Result<Vec<String>> {
+    let rows = conn.query_rows_sync(sql)?;
     Ok(rows.into_iter().filter_map(|mut r| r.drain(..).next().flatten()).collect())
 }
 

@@ -1,9 +1,7 @@
 use anyhow::{Result, anyhow};
-use reqwest::{Client, header};
+use kingfisher_scanner::validation::http_client::{Client, header};
+use log::warn;
 use serde_json::{Value, json};
-use tracing::warn;
-
-use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -13,20 +11,10 @@ use super::{
 
 const MONDAY_API: &str = "https://api.monday.com/v2";
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = super::read_credential_file(
-        args,
-        "monday.com token",
-        "monday.com access-map requires a validated token from scan results",
-    )?;
-
-    map_access_from_token(&token).await
-}
-
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     let client = super::build_http_client("monday.com", None)?;
 
-    let me = fetch_me(&client, token).await?;
+    let me = fetch_me(&client, token)?;
 
     let me_name = json_string(&me, "name");
     let me_email = json_string(&me, "email");
@@ -108,7 +96,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         });
     }
 
-    let workspaces = list_workspaces(&client, token).await.unwrap_or_else(|err| {
+    let workspaces = list_workspaces(&client, token).unwrap_or_else(|err| {
         warn!("monday.com access-map: workspace enumeration failed: {err}");
         Vec::new()
     });
@@ -135,7 +123,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         });
     }
 
-    let boards = list_boards(&client, token).await.unwrap_or_else(|err| {
+    let boards = list_boards(&client, token).unwrap_or_else(|err| {
         warn!("monday.com access-map: board enumeration failed: {err}");
         Vec::new()
     });
@@ -230,7 +218,7 @@ fn graphql_error_message(body: &Value) -> Option<String> {
     Some(errors.iter().filter_map(|e| json_str(e, "message")).collect::<Vec<_>>().join("; "))
 }
 
-async fn fetch_me(client: &Client, token: &str) -> Result<Value> {
+fn fetch_me(client: &Client, token: &str) -> Result<Value> {
     let query = r#"
         query {
             me {
@@ -248,7 +236,7 @@ async fn fetch_me(client: &Client, token: &str) -> Result<Value> {
         }
     "#;
 
-    let body = send_query(client, token, query).await?;
+    let body = send_query(client, token, query)?;
     if let Some(message) = graphql_error_message(&body) {
         return Err(anyhow!("monday.com access-map: me query failed: {message}"));
     }
@@ -260,7 +248,7 @@ async fn fetch_me(client: &Client, token: &str) -> Result<Value> {
         .ok_or_else(|| anyhow!("monday.com access-map: me query returned no data"))
 }
 
-async fn list_workspaces(client: &Client, token: &str) -> Result<Vec<Value>> {
+fn list_workspaces(client: &Client, token: &str) -> Result<Vec<Value>> {
     let query = r#"
         query {
             workspaces(limit: 100) {
@@ -272,7 +260,7 @@ async fn list_workspaces(client: &Client, token: &str) -> Result<Vec<Value>> {
         }
     "#;
 
-    let body = send_query(client, token, query).await?;
+    let body = send_query(client, token, query)?;
     if let Some(message) = graphql_error_message(&body) {
         warn!("monday.com access-map: workspaces query reported errors: {message}");
         return Ok(Vec::new());
@@ -281,7 +269,7 @@ async fn list_workspaces(client: &Client, token: &str) -> Result<Vec<Value>> {
     Ok(body.get("data").map(|d| json_array(d, "workspaces").to_vec()).unwrap_or_default())
 }
 
-async fn list_boards(client: &Client, token: &str) -> Result<Vec<Value>> {
+fn list_boards(client: &Client, token: &str) -> Result<Vec<Value>> {
     let query = r#"
         query {
             boards(limit: 50) {
@@ -293,7 +281,7 @@ async fn list_boards(client: &Client, token: &str) -> Result<Vec<Value>> {
         }
     "#;
 
-    let body = send_query(client, token, query).await?;
+    let body = send_query(client, token, query)?;
     if let Some(message) = graphql_error_message(&body) {
         warn!("monday.com access-map: boards query reported errors: {message}");
         return Ok(Vec::new());
@@ -303,7 +291,7 @@ async fn list_boards(client: &Client, token: &str) -> Result<Vec<Value>> {
 }
 
 #[inline(never)]
-async fn send_query(client: &Client, token: &str, query: &str) -> Result<Value> {
+fn send_query(client: &Client, token: &str, query: &str) -> Result<Value> {
     let req = client
         .post(MONDAY_API)
         .header(header::AUTHORIZATION, token)
@@ -316,7 +304,6 @@ async fn send_query(client: &Client, token: &str, query: &str) -> Result<Value> 
         "monday.com access-map: GraphQL request failed with",
         "monday.com access-map: invalid GraphQL response JSON",
     )
-    .await
 }
 
 fn derive_severity(

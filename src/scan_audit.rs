@@ -1,7 +1,7 @@
 //! Repository coverage auditing for multi-asset scans.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs::File,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
@@ -10,23 +10,26 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use kingfisher_core::json_de::{self, JsonObj};
+use log::debug;
 use regex::Regex;
+#[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 use serde::Serialize;
-use serde_json::json;
-use tracing::debug;
-use uuid::Uuid;
+use serde_json::{Value, json};
 
 use crate::{
     cli::commands::{github::GitHistoryMode, scan},
     matcher::MatcherStats,
+    util::Uuid,
 };
 
 const AUDIT_SCHEMA: &str = "kingfisher.repository-audit.v1";
 
 pub type SharedScanAudit = Arc<Mutex<ScanAuditCollector>>;
 
-#[derive(Serialize, JsonSchema, Clone, Debug, Default)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct RepositoryAuditSummary {
     pub discovered: usize,
     pub fetch_succeeded: usize,
@@ -37,20 +40,58 @@ pub struct RepositoryAuditSummary {
     pub pending: usize,
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+impl RepositoryAuditSummary {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.usize("discovered", self.discovered);
+        o.usize("fetch_succeeded", self.fetch_succeeded);
+        o.usize("fetch_failed", self.fetch_failed);
+        o.usize("scan_succeeded", self.scan_succeeded);
+        o.usize("scan_partial", self.scan_partial);
+        o.usize("scan_failed", self.scan_failed);
+        o.usize("pending", self.pending);
+        o.into_value()
+    }
+}
+
+impl Serialize for RepositoryAuditSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct ScanAuditManifest {
     pub schema: String,
     pub run_id: String,
     pub started_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub completed_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub duration_seconds: Option<f64>,
     pub summary: RepositoryAuditSummary,
     pub repositories: Vec<RepositoryAuditRecord>,
 }
 
 impl ScanAuditManifest {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("schema", &self.schema);
+        o.str("run_id", &self.run_id);
+        o.str("started_at", &self.started_at);
+        o.opt_str("completed_at", self.completed_at.as_deref());
+        o.opt_f64("duration_seconds", self.duration_seconds);
+        o.val("summary", self.summary.to_json());
+        o.vals(
+            "repositories",
+            self.repositories.iter().map(RepositoryAuditRecord::to_json).collect(),
+        );
+        o.into_value()
+    }
+
     pub fn for_repository(&self, repository_key: &str) -> Self {
         let repositories = self
             .repositories
@@ -75,7 +116,14 @@ impl ScanAuditManifest {
     }
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+impl Serialize for ScanAuditManifest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct RepositoryAuditRecord {
     /// Stable normalized key used to correlate lifecycle events.
     pub key: String,
@@ -85,28 +133,63 @@ pub struct RepositoryAuditRecord {
     pub discovered_at: String,
     pub fetch: AuditPhase,
     pub scan: AuditPhase,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub git: Option<GitAuditSnapshot>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub stats: Option<RepositoryScanStats>,
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+impl RepositoryAuditRecord {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("key", &self.key);
+        o.str("repository", &self.repository);
+        o.str("source", &self.source);
+        o.str("discovered_at", &self.discovered_at);
+        o.val("fetch", self.fetch.to_json());
+        o.val("scan", self.scan.to_json());
+        o.opt_val("git", self.git.as_ref().map(GitAuditSnapshot::to_json));
+        o.opt_val("stats", self.stats.as_ref().map(RepositoryScanStats::to_json));
+        o.into_value()
+    }
+}
+
+impl Serialize for RepositoryAuditRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct AuditPhase {
     pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub started_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub completed_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub duration_seconds: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub method: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub error: Option<String>,
 }
 
 impl AuditPhase {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("status", &self.status);
+        o.opt_str("started_at", self.started_at.as_deref());
+        o.opt_str("completed_at", self.completed_at.as_deref());
+        o.opt_f64("duration_seconds", self.duration_seconds);
+        o.opt_str("method", self.method.as_deref());
+        o.opt_str("error", self.error.as_deref());
+        o.into_value()
+    }
+
     fn pending() -> Self {
         Self {
             status: "pending".to_string(),
@@ -123,53 +206,124 @@ impl AuditPhase {
     }
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+impl Serialize for AuditPhase {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct GitAuditSnapshot {
     pub scope: String,
     pub tip_ref: String,
     /// Inclusive committer timestamp bounds (Unix seconds) for --since-hours.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub since_timestamp: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub until_timestamp: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub tip_sha: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub base_ref: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub base_sha: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub inclusive_root_ref: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub inclusive_root_sha: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub clone_mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub shallow: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub fetched_commit_count: Option<u64>,
     /// Individual snapshots when one repository was scanned for multiple
     /// selectors, such as several GitHub event commits or branches.
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Vec::is_empty", default))]
     pub target_snapshots: Vec<GitAuditTargetSnapshot>,
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug)]
+impl GitAuditSnapshot {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("scope", &self.scope);
+        o.str("tip_ref", &self.tip_ref);
+        o.opt_i64("since_timestamp", self.since_timestamp);
+        o.opt_i64("until_timestamp", self.until_timestamp);
+        o.opt_str("tip_sha", self.tip_sha.as_deref());
+        o.opt_str("base_ref", self.base_ref.as_deref());
+        o.opt_str("base_sha", self.base_sha.as_deref());
+        o.opt_str("inclusive_root_ref", self.inclusive_root_ref.as_deref());
+        o.opt_str("inclusive_root_sha", self.inclusive_root_sha.as_deref());
+        o.opt_str("clone_mode", self.clone_mode.as_deref());
+        o.opt_bool("shallow", self.shallow);
+        o.opt_u64("fetched_commit_count", self.fetched_commit_count);
+        o.nonempty_vals(
+            "target_snapshots",
+            self.target_snapshots.iter().map(GitAuditTargetSnapshot::to_json).collect(),
+        );
+        o.into_value()
+    }
+}
+
+impl Serialize for GitAuditSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct GitAuditTargetSnapshot {
     pub selector: String,
     pub snapshot: Box<GitAuditSnapshot>,
 }
 
-#[derive(Serialize, JsonSchema, Clone, Debug, Default)]
+impl GitAuditTargetSnapshot {
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("selector", &self.selector);
+        o.val("snapshot", self.snapshot.to_json());
+        o.into_value()
+    }
+}
+
+impl Serialize for GitAuditTargetSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct RepositoryScanStats {
     pub findings: usize,
     pub blobs_scanned: u64,
     pub bytes_scanned: u64,
 }
 
+impl RepositoryScanStats {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.usize("findings", self.findings);
+        o.u64("blobs_scanned", self.blobs_scanned);
+        o.u64("bytes_scanned", self.bytes_scanned);
+        o.into_value()
+    }
+}
+
+impl Serialize for RepositoryScanStats {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 pub struct ScanAuditCollector {
     manifest: ScanAuditManifest,
-    records: BTreeMap<String, RepositoryAuditRecord>,
+    records: HashMap<String, RepositoryAuditRecord>,
     roots: HashMap<PathBuf, String>,
     fetch_started: HashMap<String, Instant>,
     scan_started: HashMap<String, Instant>,
@@ -180,7 +334,7 @@ pub struct ScanAuditCollector {
 
 impl ScanAuditCollector {
     pub fn new(started_at: String, audit_log: Option<&Path>) -> Result<Self> {
-        let run_id = Uuid::new_v4().to_string();
+        let run_id = Uuid::new_v4();
         let log_writer = match audit_log {
             Some(path) => {
                 Some(BufWriter::new(crate::util::create_no_follow(path).with_context(|| {
@@ -203,7 +357,7 @@ impl ScanAuditCollector {
         };
         let mut collector = Self {
             manifest,
-            records: BTreeMap::new(),
+            records: HashMap::new(),
             roots: HashMap::new(),
             fetch_started: HashMap::new(),
             scan_started: HashMap::new(),
@@ -335,6 +489,19 @@ impl ScanAuditCollector {
         self.write_event("repository_scan_partial", Some(key));
     }
 
+    pub fn has_log_writer(&self) -> bool {
+        self.log_writer.is_some()
+    }
+
+    pub fn set_fetched_commit_count(&mut self, key: &str, count: u64) {
+        if let Some(record) = self.records.get_mut(key)
+            && let Some(git) = record.git.as_mut()
+            && git.fetched_commit_count.is_none()
+        {
+            git.fetched_commit_count = Some(count);
+        }
+    }
+
     pub fn scan_completed(&mut self, key: &str, stats: RepositoryScanStats) {
         let elapsed = self.scan_started.remove(key).map(|started| started.elapsed().as_secs_f64());
         if let Some(record) = self.records.get_mut(key) {
@@ -397,6 +564,7 @@ impl ScanAuditCollector {
 
     fn refresh_manifest(&mut self) {
         self.manifest.repositories = self.records.values().cloned().collect();
+        crate::util::sort_stable_by(&mut self.manifest.repositories, |a, b| a.key.cmp(&b.key));
         self.manifest.summary = summarize(&self.manifest.repositories);
     }
 
@@ -407,18 +575,26 @@ impl ScanAuditCollector {
         if self.log_error.is_some() {
             return;
         }
-        let repository = repository_key.and_then(|key| self.records.get(key)).cloned();
+        let repository = repository_key
+            .and_then(|key| self.records.get(key))
+            .map(RepositoryAuditRecord::to_json);
+        let summary = if matches!(event, "run_completed" | "run_failed") {
+            let all: Vec<_> = self.records.values().cloned().collect();
+            Some(summarize(&all).to_json())
+        } else {
+            None
+        };
         let payload = json!({
             "schema": AUDIT_SCHEMA,
             "event": event,
             "run_id": self.manifest.run_id,
             "timestamp": now(),
             "repository": repository,
-            "summary": if matches!(event, "run_completed" | "run_failed") { Some(summarize(&self.records.values().cloned().collect::<Vec<_>>())) } else { None },
+            "summary": summary,
         });
-        let result = serde_json::to_writer(&mut *writer, &payload)
-            .and_then(|_| writer.write_all(b"\n").map_err(serde_json::Error::io))
-            .and_then(|_| writer.flush().map_err(serde_json::Error::io));
+        let result = json_de::write_json(&mut *writer, &payload, false)
+            .and_then(|_| Ok(writer.write_all(b"\n")?))
+            .and_then(|_| Ok(writer.flush()?));
         if let Err(error) = result {
             self.log_error = Some(error.to_string());
         }
@@ -458,10 +634,11 @@ fn now() -> String {
     crate::util::format_rfc3339_millis(jiff::Timestamp::now())
 }
 
-static URL_CREDENTIAL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(https?://)[^/@\s]+@").expect("valid URL credential regex"));
+static URL_CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"((?i-u:https?://))[^/@\s]+@").expect("valid URL credential regex")
+});
 static AUTHORIZATION_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(authorization:\s*)(?:(?:bearer|basic)\s+)?[^\s,;]+")
+    Regex::new(r"((?i-u:authorization:)\s*)(?:(?i-u:bearer|basic)\s+)?[^\s,;]+")
         .expect("valid authorization header regex")
 });
 
@@ -478,11 +655,31 @@ fn sanitize_error(error: &str) -> String {
 /// shared with other scan workers (see [`ScanAuditCollector::scan_started_with_snapshot`]).
 /// Operations share the repository timeout from `args`; zero or `--no-timeouts` disables it.
 pub fn git_snapshot(root: &Path, args: &scan::ScanArgs, fetched: bool) -> GitAuditSnapshot {
+    git_snapshot_inner(root, args, fetched, false)
+}
+
+/// Like [`git_snapshot`], but defers the expensive `fetched_commit_count` graph
+/// traversal when the upcoming full-history scan will walk the exact same commit
+/// graph and report the count back via [`ScanAuditCollector::set_fetched_commit_count`].
+pub(crate) fn git_snapshot_deferred_commit_count(
+    root: &Path,
+    args: &scan::ScanArgs,
+    fetched: bool,
+) -> GitAuditSnapshot {
+    git_snapshot_inner(root, args, fetched, true)
+}
+
+fn git_snapshot_inner(
+    root: &Path,
+    args: &scan::ScanArgs,
+    fetched: bool,
+    defer_commit_count: bool,
+) -> GitAuditSnapshot {
     let deadline = args.repository_timeout().and_then(|budget| Instant::now().checked_add(budget));
     // Open once for all metadata queries. Isolated options match the scanner and
     // avoid consulting unrelated user/system configuration or executing helpers.
     let pack_cache_bytes =
-        crate::input::gix_pack_cache_bytes_for_threads(rayon::current_num_threads());
+        crate::input::gix_pack_cache_bytes_for_threads(crate::util::current_scan_threads());
     let options = gix::open::Options::isolated()
         .config_overrides([format!("gitoxide.core.deltaBaseCacheLimit={pack_cache_bytes}")]);
     let repository = gix::discover_opts(root, Default::default(), options)
@@ -552,7 +749,21 @@ pub fn git_snapshot(root: &Path, args: &scan::ScanArgs, fetched: bool) -> GitAud
             input.git_clone.to_string()
         }
     });
-    let fetched_commit_count = if scope == "all_fetched_git_objects" {
+    let can_defer_commit_count = defer_commit_count
+        && match scope {
+            "branch_history" => true,
+            "all_fetched_git_objects" => {
+                (input.commit_metadata || !args.content_filtering_args.path_selection.is_empty())
+                    && repository.is_some_and(|repo| {
+                        repo.git_dir() == repo.common_dir()
+                            && repo.worktrees().ok().is_some_and(|w| w.is_empty())
+                    })
+            }
+            _ => false,
+        };
+    let fetched_commit_count = if can_defer_commit_count {
+        None
+    } else if scope == "all_fetched_git_objects" {
         repository.and_then(|repo| git_commit_count(repo, deadline, None))
     } else if scope == "branch_history" {
         repository.zip(tip_sha.as_deref()).and_then(|(repo, tip)| {
@@ -632,8 +843,7 @@ fn git_commit_sha(
         if !audit_before_deadline(deadline) {
             return None;
         }
-        let commit = repository
-            .rev_parse_single(candidate.as_bytes())
+        let commit = crate::git_index::resolve_rev_single(repository, &candidate)
             .ok()?
             .object()
             .ok()?
@@ -686,7 +896,9 @@ fn git_count_tips(
     // rather than silently reporting an incomplete total.
     for worktree in repository
         .worktrees()
-        .inspect_err(|error| debug!(%error, "Cannot enumerate worktrees for audit commit count"))
+        .inspect_err(|error| {
+            debug!("Cannot enumerate worktrees for audit commit count error={}", error)
+        })
         .ok()?
     {
         if !audit_before_deadline(deadline) {
@@ -695,7 +907,9 @@ fn git_count_tips(
         if worktree.git_dir() != repository.git_dir() {
             let repo = worktree
                 .into_repo_with_possibly_inaccessible_worktree()
-                .inspect_err(|error| debug!(%error, "Cannot open worktree for audit commit count"))
+                .inspect_err(|error| {
+                    debug!("Cannot open worktree for audit commit count error={}", error)
+                })
                 .ok()?;
             add_head(&repo)?;
         }
@@ -716,36 +930,20 @@ fn git_commit_count(
         None => git_count_tips(repository, deadline)?,
     };
     let mut count = 0;
-    if let Some(shallow) = repository.shallow_commits().ok()? {
-        // gix's walker skips shallow parents globally, which can hide history
-        // still reachable from another tip or merge parent. Stop only the edges
-        // of each shallow commit, as Git does.
-        let mut pending = tips;
-        let mut seen = gix::hashtable::HashSet::default();
-        while let Some(id) = pending.pop() {
-            if !audit_before_deadline(deadline) {
-                return None;
-            }
-            if !seen.insert(id) {
-                continue;
-            }
-            let commit = repository.find_commit(id).ok()?;
-            count += 1;
-            if shallow.binary_search(&id).is_err() {
-                pending.extend(commit.parent_ids().map(|parent| parent.detach()));
-            }
+    let shallow = repository.shallow_commits().ok().flatten();
+    let mut pending = tips;
+    let mut seen = gix::hashtable::HashSet::default();
+    while let Some(id) = pending.pop() {
+        if !audit_before_deadline(deadline) {
+            return None;
         }
-    } else {
-        // Keep the walk streaming and let gix use the commit-graph cache when
-        // present. Counting never needs tree/blob data or full commit metadata.
-        let mut commits = repository.rev_walk(tips).all().ok()?;
-        loop {
-            if !audit_before_deadline(deadline) {
-                return None;
-            }
-            let Some(commit) = commits.next() else { break };
-            commit.ok()?;
-            count += 1;
+        if !seen.insert(id) {
+            continue;
+        }
+        let commit = repository.find_commit(id).ok()?;
+        count += 1;
+        if shallow.as_deref().is_none_or(|ids| ids.binary_search(&id).is_err()) {
+            pending.extend(commit.parent_ids().map(|parent| parent.detach()));
         }
     }
     audit_before_deadline(deadline).then_some(count)
@@ -800,8 +998,6 @@ mod tests {
 
     #[test]
     fn content_limits_and_repository_timeouts_preserve_audit_boundaries() {
-        use clap::Parser;
-
         let temp = tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let repo = gix::init(&root).unwrap();
@@ -857,8 +1053,6 @@ mod tests {
     }
 
     fn scan_args(options: &[&str]) -> scan::ScanArgs {
-        use clap::Parser;
-
         let command = crate::cli::CommandLineArgs::try_parse_from(
             ["kingfisher", "scan", "."].into_iter().chain(options.iter().copied()),
         )
@@ -897,23 +1091,27 @@ mod tests {
     }
 
     // MSYS2 Git writes POSIX absolute paths into worktree links, which native
-    // gix cannot resolve on Windows. Use native fixture creation (without hooks)
-    // while keeping Git as the independent commit-count oracle.
+    // gix cannot resolve on Windows. Write standard native worktree link files
+    // directly while keeping Git as the independent commit-count oracle.
     fn add_worktree(repo: &gix::Repository, path: &Path, head: gix::ObjectId) {
-        let repo = gix::open_opts(
-            repo.git_dir(),
-            gix::open::Options::isolated()
-                .config_overrides(["user.name=tester", "user.email=tester@example.com"]),
-        )
-        .unwrap();
-        repo.prepare_add_worktree(
-            path,
-            gix::worktree::add::Head::Detached(head),
-            &std::sync::atomic::AtomicBool::new(false),
-        )
-        .unwrap()
-        .persist()
-        .unwrap();
+        let name: String = path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect();
+        let wt_git_dir = repo.common_dir().join("worktrees").join(&name);
+        std::fs::create_dir_all(&wt_git_dir).unwrap();
+        std::fs::create_dir_all(path).unwrap();
+        let dot_git = path.join(".git");
+        let gitdir_str = dot_git.to_str().unwrap().replace('\\', "/");
+        let wt_git_dir_str = wt_git_dir.to_str().unwrap().replace('\\', "/");
+        std::fs::write(wt_git_dir.join("gitdir"), format!("{gitdir_str}\n")).unwrap();
+        std::fs::write(wt_git_dir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_git_dir.join("HEAD"), format!("{head}\n")).unwrap();
+        std::fs::write(&dot_git, format!("gitdir: {wt_git_dir_str}\n")).unwrap();
     }
 
     fn assert_count_matches_git(root: &Path, branch: Option<&str>, expected: u64) {
@@ -1158,7 +1356,7 @@ mod tests {
         add_worktree(&repo, &linked, initial);
         let linked_repo = gix::open(&linked).unwrap();
         fixture::detach_head(&linked_repo, detached).unwrap();
-        linked_repo.worktree().unwrap().set_lock(Some("offline worktree".into())).unwrap();
+        std::fs::write(linked_repo.git_dir().join("locked"), "offline worktree\n").unwrap();
         assert_count_matches_git(root, None, 2);
 
         // Close handles before removing the checkout, especially on Windows.

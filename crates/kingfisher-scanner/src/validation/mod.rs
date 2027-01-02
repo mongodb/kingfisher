@@ -9,7 +9,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! kingfisher-scanner = { version = "6.0.1", features = ["validation"] }
+//! kingfisher-scanner = { version = "7.0.0", features = ["validation"] }
 //! ```
 //!
 //! Prefer `Validator` for automatic rule dispatch, credential association,
@@ -29,10 +29,13 @@
 //! - **SMTP**: TLS-protected AUTH PLAIN/LOGIN without sending messages, via CredentialUri or Raw
 //! - **Ethereum**: network-free key parsing and address derivation
 
+pub mod http_client;
 pub mod limits;
 
 pub(crate) mod candidates;
+pub(crate) mod crypto_hash;
 pub(crate) mod host_scheduler;
+pub(crate) mod saslprep;
 mod utils;
 mod validation_body;
 
@@ -49,6 +52,7 @@ mod revoker;
 pub use revoker::Revoker;
 
 pub mod aws;
+pub mod aws_types;
 
 pub mod azure;
 
@@ -83,7 +87,16 @@ pub use http_validation::{
     retry_multipart_request, retry_request, validate_response, with_request_template_globals,
 };
 
+#[doc(hidden)]
+pub use http_validation::{
+    check_host_resolvable_sync, check_url_resolvable_sync, retry_multipart_request_sync,
+    retry_request_sync,
+};
+
 pub use raw::{RawValidationOutcome, required_vars as raw_required_vars, validate_raw};
+
+#[doc(hidden)]
+pub use raw::validate_raw_sync;
 
 #[expect(deprecated)]
 pub use http_validation::check_url_resolvable_safe;
@@ -96,13 +109,20 @@ pub use aws::{
     validate_aws_credentials_input,
 };
 
+#[doc(hidden)]
+pub use aws::{
+    revoke_aws_access_key_sync, revoke_aws_access_key_with_options_sync,
+    validate_aws_credentials_sync,
+};
+
 use std::sync::{LazyLock, OnceLock};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use crossbeam_skiplist::SkipMap;
+use kingfisher_core::fx_hash::FxHashMap;
+use parking_lot::RwLock;
 
 /// User agent string used for HTTP validation requests.
 pub static GLOBAL_USER_AGENT: LazyLock<String> = LazyLock::new(build_user_agent);
@@ -140,8 +160,69 @@ pub fn set_user_agent_suffix<S: Into<String>>(suffix: Option<S>) {
 /// Cache duration for validation results (20 minutes).
 pub const VALIDATION_CACHE_SECONDS: u64 = 1200;
 
+/// Concurrent memoization map for validation results.
+#[derive(Default)]
+pub struct ValidationCache {
+    entries: RwLock<FxHashMap<String, CachedResponse>>,
+}
+
+/// Snapshot entry returned by [`ValidationCache::get`].
+pub struct CacheEntry {
+    value: CachedResponse,
+}
+
+impl CacheEntry {
+    /// Borrow the cached response.
+    pub fn value(&self) -> &CachedResponse {
+        &self.value
+    }
+}
+
+impl ValidationCache {
+    /// Create an empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Look up a cached validation response by key.
+    pub fn get(&self, key: &str) -> Option<CacheEntry> {
+        self.entries.read().get(key).cloned().map(|value| CacheEntry { value })
+    }
+
+    /// Insert or replace a cached validation response.
+    pub fn insert(&self, key: String, value: CachedResponse) -> CacheEntry {
+        self.entries.write().insert(key, value.clone());
+        CacheEntry { value }
+    }
+
+    /// Return the number of cached entries.
+    pub fn len(&self) -> usize {
+        self.entries.read().len()
+    }
+
+    /// Return whether the cache has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.read().is_empty()
+    }
+
+    /// Check whether `key` is currently cached.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.entries.read().contains_key(key)
+    }
+
+    /// Remove and return the cached entry for `key`, if present.
+    pub fn remove(&self, key: &str) -> Option<(String, CachedResponse)> {
+        self.entries.write().remove_entry(key)
+    }
+
+    /// Remove all cached entries.
+    pub fn clear(&self) {
+        self.entries.write().clear();
+    }
+}
+
 /// Cache type used for validation memoization.
-pub type Cache = Arc<SkipMap<String, CachedResponse>>;
+pub type Cache = Arc<ValidationCache>;
 
 /// A cached validation response.
 #[derive(Clone)]

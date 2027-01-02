@@ -4,14 +4,13 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD as b64};
 use jiff::Timestamp;
+use kingfisher_scanner::__cli_internals::crypto_hash;
+use kingfisher_scanner::validation::http_client::{self, Client, Method, Url, header};
+use log::debug;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use reqwest::{Client, Method, Url, header};
 use serde_json::Value;
-use sha1::{Digest, Sha1};
-use tracing::debug;
-use uuid::Uuid;
 
-use crate::cli::commands::access_map::AccessMapArgs;
+use crate::util::Uuid;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -54,17 +53,13 @@ struct CallerIdentity {
     role_id: Option<String>,
 }
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let raw = super::read_credential_file(
-        args,
-        "Alibaba credential file",
-        "Alibaba access-map requires a credential file with an access key pair",
-    )?;
-    let (access_key, secret_key, session_token) = parse_alibaba_credentials(&raw)?;
-    map_access_with_credentials(&access_key, &secret_key, session_token.as_deref()).await
+#[inline(never)]
+pub(super) fn map_access_from_credential_str(raw: &str) -> Result<AccessMapResult> {
+    let (access_key, secret_key, session_token) = parse_alibaba_credentials(raw)?;
+    map_access_with_credentials(&access_key, &secret_key, session_token.as_deref())
 }
 
-pub async fn map_access_with_credentials(
+pub fn map_access_with_credentials(
     access_key: &str,
     secret_key: &str,
     session_token: Option<&str>,
@@ -73,7 +68,7 @@ pub async fn map_access_with_credentials(
 
     let last_used_at = if session_token.is_none() {
         // Read activity before making the mapper's other requests with this key.
-        match fetch_key_last_used(&client, RAM_API, access_key, secret_key).await {
+        match fetch_key_last_used(&client, RAM_API, access_key, secret_key) {
             Ok(timestamp) => timestamp,
             Err(err) => {
                 debug!("Alibaba access-map: RAM GetAccessKeyLastUsed failed: {err}");
@@ -83,7 +78,7 @@ pub async fn map_access_with_credentials(
     } else {
         None
     };
-    let caller = fetch_caller_identity(&client, access_key, secret_key, session_token).await?;
+    let caller = fetch_caller_identity(&client, access_key, secret_key, session_token)?;
     let identity_type = caller.identity_type.clone().unwrap_or_else(|| "Unknown".to_string());
     let severity = derive_severity(&identity_type, session_token);
 
@@ -209,16 +204,15 @@ pub async fn map_access_with_credentials(
     })
 }
 
-async fn fetch_caller_identity(
+fn fetch_caller_identity(
     client: &Client,
     access_key: &str,
     secret_key: &str,
     session_token: Option<&str>,
 ) -> Result<CallerIdentity> {
-    let mut params = BTreeMap::from([
-        ("Action".to_string(), "GetCallerIdentity".to_string()),
-        ("Version".to_string(), "2015-04-01".to_string()),
-    ]);
+    let mut params = BTreeMap::new();
+    params.insert("Action".to_string(), "GetCallerIdentity".to_string());
+    params.insert("Version".to_string(), "2015-04-01".to_string());
     if let Some(token) = session_token {
         params.insert("SecurityToken".to_string(), token.to_string());
     }
@@ -228,8 +222,7 @@ async fn fetch_caller_identity(
         "Alibaba access-map: failed to call STS GetCallerIdentity",
         "Alibaba access-map: STS GetCallerIdentity failed with",
         "Alibaba access-map: invalid STS GetCallerIdentity JSON",
-    )
-    .await?;
+    )?;
     Ok(CallerIdentity {
         identity_type: super::json_string(&v, "IdentityType"),
         account_id: super::json_string(&v, "AccountId"),
@@ -240,27 +233,25 @@ async fn fetch_caller_identity(
     })
 }
 
-async fn fetch_key_last_used(
+fn fetch_key_last_used(
     client: &Client,
     endpoint: &str,
     access_key: &str,
     secret_key: &str,
 ) -> Result<Option<String>> {
-    let params = BTreeMap::from([
-        ("Action".to_string(), "GetAccessKeyLastUsed".to_string()),
-        ("Version".to_string(), "2015-05-01".to_string()),
-        ("UserAccessKeyId".to_string(), access_key.to_string()),
-    ]);
+    let mut params = BTreeMap::new();
+    params.insert("Action".to_string(), "GetAccessKeyLastUsed".to_string());
+    params.insert("Version".to_string(), "2015-05-01".to_string());
+    params.insert("UserAccessKeyId".to_string(), access_key.to_string());
     let url = signed_rpc_url(endpoint, Method::POST, access_key, secret_key, params);
     let response = client
         .post(url)
         .header(header::ACCEPT, "application/json")
         .timeout(Duration::from_secs(5))
         .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(reqwest::Error::without_url)?;
-    let bytes = response.bytes().await.map_err(reqwest::Error::without_url)?;
+        .and_then(http_client::Response::error_for_status)
+        .map_err(http_client::Error::without_url)?;
+    let bytes = response.bytes().map_err(http_client::Error::without_url)?;
     let usage =
         super::parse_json_value(&bytes, "Alibaba access-map: invalid GetAccessKeyLastUsed JSON")?;
 
@@ -282,7 +273,7 @@ fn signed_rpc_url(
         ("AccessKeyId".to_string(), access_key.to_string()),
         ("Format".to_string(), "JSON".to_string()),
         ("SignatureMethod".to_string(), "HMAC-SHA1".to_string()),
-        ("SignatureNonce".to_string(), Uuid::new_v4().to_string().to_uppercase()),
+        ("SignatureNonce".to_string(), Uuid::new_v4().to_uppercase()),
         ("SignatureVersion".to_string(), "1.0".to_string()),
         ("Timestamp".to_string(), crate::util::format_rfc3339_secs(Timestamp::now())),
     ]);
@@ -312,29 +303,8 @@ fn encode_openapi(value: &str) -> String {
     utf8_percent_encode(value, ALIBABA_ENCODE_SET).to_string()
 }
 
-fn hmac_sha1(key: &[u8], message: &[u8]) -> Vec<u8> {
-    const BLOCK_SIZE: usize = 64;
-
-    let mut normalized_key =
-        if key.len() > BLOCK_SIZE { Sha1::digest(key).to_vec() } else { key.to_vec() };
-    normalized_key.resize(BLOCK_SIZE, 0);
-
-    let mut inner_pad = [0x36u8; BLOCK_SIZE];
-    let mut outer_pad = [0x5cu8; BLOCK_SIZE];
-    for (index, byte) in normalized_key.iter().enumerate() {
-        inner_pad[index] ^= *byte;
-        outer_pad[index] ^= *byte;
-    }
-
-    let mut inner = Sha1::new();
-    inner.update(inner_pad);
-    inner.update(message);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha1::new();
-    outer.update(outer_pad);
-    outer.update(inner_hash);
-    outer.finalize().to_vec()
+fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
+    crypto_hash::hmac_sha1(key, message)
 }
 
 fn parse_alibaba_credentials(raw: &str) -> Result<(String, String, Option<String>)> {
@@ -519,9 +489,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let last_used = fetch_key_last_used(&Client::new(), &server.uri(), key, "example-secret")
-            .await
-            .unwrap();
+        let last_used =
+            fetch_key_last_used(&Client::new(), &server.uri(), key, "example-secret").unwrap();
         assert_eq!(last_used.as_deref(), Some("2025-02-03T03:05:06Z"));
     }
 

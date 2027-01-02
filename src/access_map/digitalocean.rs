@@ -1,9 +1,7 @@
 use anyhow::{Result, anyhow};
-use reqwest::Client;
+use kingfisher_scanner::validation::http_client::Client;
+use log::warn;
 use serde_json::Value;
-use tracing::warn;
-
-use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, AuthorizationEvidence, PermissionSummary,
@@ -13,32 +11,18 @@ use super::{
 
 const DIGITALOCEAN_API: &str = "https://api.digitalocean.com";
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = super::read_credential_file(
-        args,
-        "DigitalOcean token",
-        "DigitalOcean access-map requires a validated token from scan results",
-    )?;
-
-    map_access_from_token(&token).await
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+    map_access_from_token_at(token, DIGITALOCEAN_API)
 }
 
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_at(token, DIGITALOCEAN_API).await
-}
-
-async fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessMapResult> {
+fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessMapResult> {
     let client = super::build_http_client("DigitalOcean", None)?;
 
-    map_access_with_client(&client, token, api_base).await
+    map_access_with_client(&client, token, api_base)
 }
 
-async fn map_access_with_client(
-    client: &Client,
-    token: &str,
-    api_base: &str,
-) -> Result<AccessMapResult> {
-    let account = fetch_account(client, token, api_base).await?;
+fn map_access_with_client(client: &Client, token: &str, api_base: &str) -> Result<AccessMapResult> {
+    let account = fetch_account(client, token, api_base)?;
 
     let email = json_string(&account, "email");
     let uuid = json_string(&account, "uuid");
@@ -63,7 +47,7 @@ async fn map_access_with_client(
     let mut has_kubernetes = false;
 
     let projects = inventory_result(
-        list_inventory(client, token, api_base, "/v2/projects", "projects", "projects").await,
+        list_inventory(client, token, api_base, "/v2/projects", "projects", "projects"),
         "project:list",
         &mut permissions,
         &mut risk_notes,
@@ -89,7 +73,7 @@ async fn map_access_with_client(
     }
 
     let droplets = inventory_result(
-        list_inventory(client, token, api_base, "/v2/droplets", "droplets", "droplets").await,
+        list_inventory(client, token, api_base, "/v2/droplets", "droplets", "droplets"),
         "droplet:list",
         &mut permissions,
         &mut risk_notes,
@@ -122,7 +106,7 @@ async fn map_access_with_client(
     }
 
     let databases = inventory_result(
-        list_inventory(client, token, api_base, "/v2/databases", "databases", "databases").await,
+        list_inventory(client, token, api_base, "/v2/databases", "databases", "databases"),
         "database:list",
         &mut permissions,
         &mut risk_notes,
@@ -160,8 +144,7 @@ async fn map_access_with_client(
             "/v2/kubernetes/clusters",
             "kubernetes_clusters",
             "kubernetes",
-        )
-        .await,
+        ),
         "kubernetes:list",
         &mut permissions,
         &mut risk_notes,
@@ -270,7 +253,7 @@ fn inventory_result(
     }
 }
 
-async fn fetch_account(client: &Client, token: &str, api_base: &str) -> Result<Value> {
+fn fetch_account(client: &Client, token: &str, api_base: &str) -> Result<Value> {
     let body = super::bearer_get_json(
         client,
         &format!("{api_base}/v2/account"),
@@ -278,8 +261,7 @@ async fn fetch_account(client: &Client, token: &str, api_base: &str) -> Result<V
         "DigitalOcean access-map: failed to fetch account info",
         "DigitalOcean access-map: account lookup failed with",
         "DigitalOcean access-map: invalid account JSON",
-    )
-    .await?;
+    )?;
     body.get("account")
         .filter(|v| v.is_object())
         .cloned()
@@ -287,7 +269,7 @@ async fn fetch_account(client: &Client, token: &str, api_base: &str) -> Result<V
 }
 
 #[inline(never)]
-async fn list_inventory(
+fn list_inventory(
     client: &Client,
     token: &str,
     api_base: &str,
@@ -302,8 +284,7 @@ async fn list_inventory(
         &format!("DigitalOcean access-map: failed to list {label}"),
         &format!("{label} enumeration failed with"),
         &format!("DigitalOcean access-map: invalid {label} JSON"),
-    )
-    .await?;
+    )?;
     body.get(field)
         .and_then(Value::as_array)
         .cloned()
@@ -350,7 +331,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        assert!(super::map_access_from_token_at("test-token", &server.uri()).await.is_err());
+        assert!(super::map_access_from_token_at("test-token", &server.uri()).is_err());
         assert!(destination.received_requests().await.unwrap().is_empty());
     }
 
@@ -389,8 +370,7 @@ mod tests {
                     .mount(&server)
                     .await;
             }
-            let result =
-                map_access_with_client(&Client::new(), "token", &server.uri()).await.unwrap();
+            let result = map_access_with_client(&Client::new(), "token", &server.uri()).unwrap();
             if status == 200 && valid_body {
                 assert_eq!(
                     result.permissions.read_only,
@@ -425,7 +405,7 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let result = map_access_with_client(&Client::new(), "token", &server.uri()).await.unwrap();
+        let result = map_access_with_client(&Client::new(), "token", &server.uri()).unwrap();
         assert!(
             result
                 .roles

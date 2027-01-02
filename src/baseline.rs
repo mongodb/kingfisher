@@ -1,18 +1,18 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use bstr::ByteSlice;
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
+use kingfisher_core::url::Url;
+use log::debug;
+use serde_json::Value;
 use smallvec::{SmallVec, smallvec};
-use tracing::debug;
-use url::Url;
 
 use crate::{
     blob::Blob,
@@ -31,30 +31,25 @@ type FingerprintForms = SmallVec<[u64; 2]>;
 ///
 /// Version 2 scopes findings to a canonical repository identifier. The legacy
 /// `ExactFindings` field remains readable so existing files continue to work.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BaselineFile {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint_algorithm: Option<String>,
 
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repositories: Vec<RepositoryBaseline>,
 
-    #[serde(rename = "ExactFindings", default, skip_serializing_if = "ExactFindings::is_empty")]
     pub exact_findings: ExactFindings,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepositoryBaseline {
     pub id: String,
 
-    #[serde(default)]
     pub findings: Vec<RepositoryBaselineFinding>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryBaselineFinding {
     pub path: String,
     pub fingerprint: String,
@@ -64,9 +59,8 @@ pub struct RepositoryBaselineFinding {
     pub last_updated_at: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExactFindings {
-    #[serde(default)]
     pub matches: Vec<BaselineFinding>,
 }
 
@@ -77,7 +71,7 @@ impl ExactFindings {
 }
 
 /// A finding in the unversioned v1 baseline format.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaselineFinding {
     pub filepath: String,
     pub fingerprint: String,
@@ -85,9 +79,146 @@ pub struct BaselineFinding {
     pub lastupdated: String,
 }
 
+fn value_usize_req(v: &Value, key: &str) -> Result<usize> {
+    crate::util::json_val::u64_opt(v, key)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| anyhow!("missing integer field `{key}`"))
+}
+
+impl BaselineFile {
+    fn from_value(v: &Value) -> Result<Self> {
+        let Some(obj) = v.as_object() else {
+            bail!("expected baseline YAML mapping");
+        };
+        let version = match obj.get("version") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(
+                val.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| anyhow!("invalid `version`"))?,
+            ),
+        };
+        let fingerprint_algorithm = match obj.get("fingerprint_algorithm") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(
+                val.as_str().ok_or_else(|| anyhow!("invalid `fingerprint_algorithm`"))?.to_owned(),
+            ),
+        };
+        let mut repositories = Vec::new();
+        if let Some(repos_val) = obj.get("repositories")
+            && !repos_val.is_null()
+        {
+            let arr = repos_val.as_array().ok_or_else(|| anyhow!("invalid `repositories`"))?;
+            for repo_val in arr {
+                let id = crate::util::json_val::str_req(repo_val, "id")?;
+                let mut findings = Vec::new();
+                if let Some(f_val) = repo_val.get("findings")
+                    && !f_val.is_null()
+                {
+                    let f_arr = f_val.as_array().ok_or_else(|| anyhow!("invalid `findings`"))?;
+                    for item in f_arr {
+                        findings.push(RepositoryBaselineFinding {
+                            path: crate::util::json_val::str_req(item, "path")?,
+                            fingerprint: crate::util::json_val::str_req(item, "fingerprint")?,
+                            rule_id: crate::util::json_val::str_req(item, "rule_id")?,
+                            line: value_usize_req(item, "line")?,
+                            first_seen_at: crate::util::json_val::str_req(item, "first_seen_at")?,
+                            last_updated_at: crate::util::json_val::str_req(
+                                item,
+                                "last_updated_at",
+                            )?,
+                        });
+                    }
+                }
+                repositories.push(RepositoryBaseline { id, findings });
+            }
+        }
+        let mut exact_matches = Vec::new();
+        if let Some(ef_val) = obj.get("ExactFindings")
+            && !ef_val.is_null()
+        {
+            let ef_obj = ef_val.as_object().ok_or_else(|| anyhow!("invalid `ExactFindings`"))?;
+            if let Some(m_val) = ef_obj.get("matches")
+                && !m_val.is_null()
+            {
+                let m_arr = m_val.as_array().ok_or_else(|| anyhow!("invalid `matches`"))?;
+                for item in m_arr {
+                    exact_matches.push(BaselineFinding {
+                        filepath: crate::util::json_val::str_req(item, "filepath")?,
+                        fingerprint: crate::util::json_val::str_req(item, "fingerprint")?,
+                        linenum: value_usize_req(item, "linenum")?,
+                        lastupdated: crate::util::json_val::str_req(item, "lastupdated")?,
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            version,
+            fingerprint_algorithm,
+            repositories,
+            exact_findings: ExactFindings { matches: exact_matches },
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        if let Some(version) = self.version {
+            map.insert("version".into(), Value::from(version));
+        }
+        if let Some(ref alg) = self.fingerprint_algorithm {
+            map.insert("fingerprint_algorithm".into(), Value::String(alg.clone()));
+        }
+        if !self.repositories.is_empty() {
+            let repos = self
+                .repositories
+                .iter()
+                .map(|r| {
+                    let findings = r
+                        .findings
+                        .iter()
+                        .map(|f| {
+                            serde_json::json!({
+                                "path": f.path,
+                                "fingerprint": f.fingerprint,
+                                "rule_id": f.rule_id,
+                                "line": f.line,
+                                "first_seen_at": f.first_seen_at,
+                                "last_updated_at": f.last_updated_at,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    serde_json::json!({ "id": r.id, "findings": findings })
+                })
+                .collect::<Vec<_>>();
+            map.insert("repositories".into(), Value::Array(repos));
+        }
+        if !self.exact_findings.is_empty() {
+            let matches = self
+                .exact_findings
+                .matches
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "filepath": m.filepath,
+                        "fingerprint": m.fingerprint,
+                        "linenum": m.linenum,
+                        "lastupdated": m.lastupdated,
+                    })
+                })
+                .collect::<Vec<_>>();
+            map.insert("ExactFindings".into(), serde_json::json!({ "matches": matches }));
+        }
+        Value::Object(map)
+    }
+}
+
 pub fn load_baseline(path: &Path) -> Result<BaselineFile> {
     let data = fs::read(path).context("read baseline file")?;
-    let baseline: BaselineFile = crate::cli_yaml::parse(&data).context("parse baseline yaml")?;
+    let baseline = crate::cli_yaml::parse_with(&data, |json| {
+        let value = crate::util::json_val::parse_slice(json)?;
+        BaselineFile::from_value(&value)
+    })
+    .context("parse baseline yaml")?;
     validate_baseline(&baseline)?;
     Ok(baseline)
 }
@@ -157,8 +288,8 @@ fn parse_fingerprint(s: &str) -> FingerprintForms {
 /// Atomically writes a baseline in the same directory as its destination.
 pub fn save_baseline(path: &Path, baseline: &BaselineFile) -> Result<()> {
     validate_baseline(baseline)?;
-    let value = serde_json::to_value(baseline).context("serialize baseline")?;
-    let data = yaml_serde::to_string(&value).context("serialize baseline")?;
+    let value = baseline.to_value();
+    let data = crate::cli_yaml::to_yaml_string(&value);
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -186,13 +317,15 @@ struct ScanScope {
 
 struct ScopeResolver {
     scopes: Vec<ScanScope>,
-    repo_links: BTreeMap<PathBuf, String>,
+    repo_links: HashMap<PathBuf, String>,
 }
 
 impl ScopeResolver {
     fn new(store: &FindingsStore, roots: &[PathBuf]) -> Self {
-        let repo_links: BTreeMap<_, _> =
-            store.repo_links().iter().map(|(path, url)| (path.clone(), url.clone())).collect();
+        let mut repo_links = HashMap::new();
+        for (path, url) in store.repo_links() {
+            repo_links.insert(path.clone(), url.clone());
+        }
         let mut scopes: Vec<_> = roots
             .iter()
             .map(|root| ScanScope {
@@ -212,7 +345,7 @@ impl ScopeResolver {
         Self { scopes, repo_links }
     }
 
-    fn scanned_repository_ids(&self) -> BTreeSet<String> {
+    fn scanned_repository_ids(&self) -> HashSet<String> {
         self.scopes.iter().map(|scope| scope.repository_id.clone()).collect()
     }
 
@@ -221,7 +354,7 @@ impl ScopeResolver {
         origins: &OriginSet,
         worktree_root: Option<&Path>,
     ) -> Vec<FindingContext> {
-        let mut unique = BTreeSet::<(String, String)>::new();
+        let mut unique = HashSet::<(String, String)>::new();
         for origin in origins.iter() {
             if let Some(context) = self.context_for_origin(origin, worktree_root) {
                 unique.insert((context.repository_id, context.path));
@@ -234,10 +367,14 @@ impl ScopeResolver {
             unique.insert((scope.repository_id.clone(), String::new()));
         }
 
-        unique
+        let mut contexts: Vec<_> = unique
             .into_iter()
             .map(|(repository_id, path)| FindingContext { repository_id, path })
-            .collect()
+            .collect();
+        crate::util::sort_stable_by(&mut contexts, |a, b| {
+            a.repository_id.cmp(&b.repository_id).then_with(|| a.path.cmp(&b.path))
+        });
+        contexts
     }
 
     fn context_for_origin(
@@ -295,7 +432,7 @@ fn normalize_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn repository_id_for_root(root: &Path, repo_links: &BTreeMap<PathBuf, String>) -> String {
+fn repository_id_for_root(root: &Path, repo_links: &HashMap<PathBuf, String>) -> String {
     if let Some(remote) = repo_links.get(root)
         && let Some(id) = canonical_remote_repository_id(remote)
     {
@@ -346,23 +483,21 @@ fn legacy_fingerprints(baseline: &BaselineFile) -> HashSet<u64> {
 
 fn repository_finding_keys(
     baseline: &BaselineFile,
-) -> BTreeMap<&str, HashSet<(u64, &str, &str, usize)>> {
-    baseline
-        .repositories
-        .iter()
-        .map(|repository| {
-            let entries = repository
-                .findings
-                .iter()
-                .flat_map(|finding| {
-                    parse_fingerprint(&finding.fingerprint).into_iter().map(|fingerprint| {
-                        (fingerprint, finding.path.as_str(), finding.rule_id.as_str(), finding.line)
-                    })
+) -> HashMap<&str, HashSet<(u64, &str, &str, usize)>> {
+    let mut by_repo = HashMap::new();
+    for repository in &baseline.repositories {
+        let entries = repository
+            .findings
+            .iter()
+            .flat_map(|finding| {
+                parse_fingerprint(&finding.fingerprint).into_iter().map(|fingerprint| {
+                    (fingerprint, finding.path.as_str(), finding.rule_id.as_str(), finding.line)
                 })
-                .collect();
-            (repository.id.as_str(), entries)
-        })
-        .collect()
+            })
+            .collect();
+        by_repo.insert(repository.id.as_str(), entries);
+    }
+    by_repo
 }
 
 struct StagedBaselineFile {
@@ -373,17 +508,17 @@ struct StagedBaselineFile {
 impl StagedBaselineFile {
     fn load(
         repo: &gix::Repository,
-        index: &gix::index::File,
+        index: &[crate::git_index::GitIndexEntry],
         path: &Path,
         checkout_size: usize,
     ) -> Option<Self> {
-        use gix::index::entry::{Mode, Stage};
-
         let path = gix::path::into_bstr(path).ok()?;
         let path = gix::path::to_unix_separators_on_windows(path);
-        let entry = index.entry_by_path_and_stage(&path, Stage::Unconflicted)?;
-        if !matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
-            || repo.find_header(entry.id).ok()?.size() > checkout_size as u64
+        let entry = crate::git_index::find_unconflicted(index, path.as_ref())?;
+        if !matches!(
+            entry.mode,
+            crate::git_index::MODE_FILE | crate::git_index::MODE_FILE_EXECUTABLE
+        ) || repo.find_header(entry.id).ok()?.size() > checkout_size as u64
         {
             return None;
         }
@@ -417,14 +552,14 @@ impl StagedBaselineFile {
     }
 }
 
-fn open_baseline_index(root: &Path) -> Option<(gix::Repository, gix::index::File)> {
+fn open_baseline_index(
+    root: &Path,
+) -> Option<(gix::Repository, Vec<crate::git_index::GitIndexEntry>)> {
     let repo = crate::input::open_git_repo_with_options(root, false).ok()??;
     let index_path = std::env::var_os("GIT_INDEX_FILE")
         .map(|index| root.join(index))
         .unwrap_or_else(|| repo.index_path());
-    let index =
-        gix::index::File::at_or_default(index_path, repo.object_hash(), false, Default::default())
-            .ok()?;
+    let index = crate::git_index::read_index(&index_path, repo.object_hash()).ok()?;
     Some((repo, index))
 }
 
@@ -540,10 +675,10 @@ pub fn build_managed_baseline_with_options(
     let resolver = ScopeResolver::new(store, roots);
     let mut scanned = resolver.scanned_repository_ids();
     type ObservationKey = (String, String, String, usize, u64);
-    let mut observations = BTreeMap::<ObservationKey, RepositoryBaselineFinding>::new();
+    let mut observations = HashMap::<ObservationKey, RepositoryBaselineFinding>::new();
     let now = crate::util::format_rfc3339_utc_offset(Timestamp::now());
 
-    let mut existing = BTreeMap::<ObservationKey, RepositoryBaselineFinding>::new();
+    let mut existing = HashMap::<ObservationKey, RepositoryBaselineFinding>::new();
     for repository in &baseline.repositories {
         for finding in &repository.findings {
             for fingerprint in parse_fingerprint(&finding.fingerprint) {
@@ -597,7 +732,7 @@ pub fn build_managed_baseline_with_options(
         }
     }
 
-    let mut repositories = BTreeMap::<String, Vec<RepositoryBaselineFinding>>::new();
+    let mut repositories = HashMap::<String, Vec<RepositoryBaselineFinding>>::new();
     for repository in &baseline.repositories {
         if !scanned.contains(&repository.id) {
             repositories.insert(repository.id.clone(), repository.findings.clone());
@@ -607,7 +742,7 @@ pub fn build_managed_baseline_with_options(
         repositories.entry(repository_id).or_default().push(finding);
     }
 
-    let repositories = repositories
+    let mut repositories: Vec<_> = repositories
         .into_iter()
         .filter_map(|(id, mut findings)| {
             crate::util::sort_stable_by(&mut findings, |a, b| {
@@ -626,6 +761,7 @@ pub fn build_managed_baseline_with_options(
             (!findings.is_empty()).then_some(RepositoryBaseline { id, findings })
         })
         .collect();
+    crate::util::sort_stable_by(&mut repositories, |a, b| a.id.cmp(&b.id));
 
     Ok(BaselineFile {
         version: Some(BASELINE_VERSION),

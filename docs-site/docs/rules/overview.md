@@ -1429,10 +1429,12 @@ HTTP validation honors `--tls-mode off`; scan-time `lax` requires the rule's
 
 ## Regex Authoring
 
-Vectorscan finds candidates; Rust's byte regex confirms them and extracts
-captures. Patterns must work in both engines. Start with the documented token
+Kingfisher's pure-Rust SIMD gate extracts literal anchors, prefixes, and character-run
+bounds from each rule's HIR to find candidates, and `regex-automata` lazily compiles
+Rust byte regexes to confirm captures. Start with the documented token
 alphabet, prefix, and length. If a format is shared or generic, require enough
-context to identify the credential before sending it to a verifier.
+context to identify the credential before sending it to a verifier. See
+[Why Kingfisher Is Fast Without Vectorscan](../reference/performance.md) for how anchors affect scan speed.
 
 - Start multi-line patterns with `(?x)` for free-spacing mode. Use `(?xi)` only when the entire
   expression is intentionally case-insensitive; otherwise scope it to contextual text, for example
@@ -1457,7 +1459,7 @@ context to identify the credential before sending it to a verifier.
 
 ### POSIX Character Classes
 
-Hyperscan/Vectorscan supports POSIX character classes inside bracket expressions, written as
+Kingfisher's Rust regex engine supports POSIX character classes inside bracket expressions, written as
 `[[:name:]]`. These are the classes relevant to rule authoring:
 
 | Class        | Matches                         | ASCII equivalent          |

@@ -1,40 +1,33 @@
 use std::{
     cmp::Reverse,
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{LazyLock, Mutex},
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
+use super::aws_types::Credentials;
 use anyhow::{Result, anyhow};
-use aws_credential_types::Credentials;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use futures::{
-    future::join_all,
-    stream::{FuturesUnordered, StreamExt},
-};
-use hmac::{Hmac, KeyInit, Mac};
-use md5::Md5;
-use rand::{Rng, RngExt};
+use kingfisher_core::hex;
+use log::debug;
 use rustls::pki_types::ServerName;
-use sha1::Sha1;
-use sha2::{Digest, Sha256};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
-    sync::OwnedSemaphorePermit,
-};
-use tracing::debug;
 
 use super::{
     aws::sign_aws_v4_headers,
     bson_lite::{BsonDoc, BsonValue},
-    host_scheduler::HostScheduler,
+    host_scheduler::{HostAcquireOutcome, HostPermit, HostScheduler},
+    http_client,
     http_validation::{
-        PermanentDnsError, SSRF_BLOCKED_MESSAGE, SsrfBlockedError, resolve_host_addresses,
+        PermanentDnsError, SSRF_BLOCKED_MESSAGE, SsrfBlockedError, resolve_host_addresses_sync,
     },
-    limits::timeout,
-    raw::tls_connector,
+    limits::effective_timeout,
+    raw::{DynStream, SyncStream, connect_rustls_stream, tls_client_config},
 };
 
 const DEFAULT_MONGO_PORT: u16 = 27017;
@@ -48,8 +41,13 @@ const SRV_PARSE_MS: u64 = 2_000;
 const SRV_CONNECT_MS: u64 = 2_500;
 const SRV_SELECT_MS: u64 = 2_500;
 
-trait MongoStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> MongoStream for T {}
+fn is_io_timeout(err: &std::io::Error) -> bool {
+    matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+}
+
+fn remaining_until(deadline: Option<Instant>) -> Option<Duration> {
+    deadline.map(|dl| dl.saturating_duration_since(Instant::now()))
+}
 
 /// Options controlling how [`MongoClient::connect`] dials a MongoDB URI.
 #[derive(Debug, Clone)]
@@ -140,25 +138,31 @@ impl std::fmt::Display for MongoWireError {
 
 impl std::error::Error for MongoWireError {}
 
-/// Lightweight async MongoDB wire-protocol (`OP_MSG`) client supporting
+/// Lightweight synchronous MongoDB wire-protocol (`OP_MSG`) client supporting
 /// `mongodb://`, `mongodb+srv://`, TLS, `SCRAM-SHA-256`, `SCRAM-SHA-1`,
 /// `PLAIN`, and `MONGODB-AWS`.
 pub struct MongoClient {
-    stream: Box<dyn MongoStream>,
+    stream: Option<DynStream>,
     next_request_id: i32,
     io_timeout: Option<Duration>,
     connected_target: (String, u16),
-    _host_permit: Option<OwnedSemaphorePermit>,
+    _host_permit: Option<HostPermit>,
 }
 
 impl MongoClient {
     /// Parse a MongoDB URI, resolve SRV records if applicable, connect,
     /// complete the `hello` handshake, and authenticate.
     pub async fn connect(uri: &str, opts: MongoConnectOptions) -> Result<Self> {
-        Self::connect_inner(uri, opts, None).await.map_err(|e| anyhow!("{e}"))
+        let uri = uri.to_string();
+        http_client::spawn_blocking_future(move || Self::connect_sync(&uri, opts)).await
     }
 
-    async fn connect_inner(
+    /// Synchronous counterpart to [`Self::connect`].
+    pub fn connect_sync(uri: &str, opts: MongoConnectOptions) -> Result<Self> {
+        Self::connect_inner(uri, opts, None).map_err(|e| anyhow!("{e}"))
+    }
+
+    fn connect_inner(
         uri: &str,
         opts: MongoConnectOptions,
         host_scheduler: Option<&HostScheduler>,
@@ -181,16 +185,9 @@ impl MongoClient {
                     "MongoDB validation skipped: host circuit breaker is open".to_string(),
                 ));
             }
-            let lookup = resolve_mongodb_srv(&srv_host);
-            let srv_result = match opts.srv_timeout {
-                Some(d) => match timeout(d, lookup).await {
-                    Ok(res) => res,
-                    Err(_) => {
-                        Err(MongoWireError::ConnectTimeout("DNS SRV lookup timed out".to_string()))
-                    }
-                },
-                None => lookup.await,
-            };
+            let srv_deadline =
+                opts.srv_timeout.and_then(effective_timeout).map(|d| Instant::now() + d);
+            let srv_result = resolve_mongodb_srv(&srv_host, srv_deadline);
             let (srv_hosts, txt_opts) = match srv_result {
                 Ok(res) => res,
                 Err(e @ (MongoWireError::Connect(_) | MongoWireError::ConnectTimeout(_))) => {
@@ -224,19 +221,18 @@ impl MongoClient {
             opts.allow_internal_ips,
             connect_timeout,
             host_scheduler,
-        )
-        .await?;
+        )?;
 
         let (stream, connected_target, host_permit) =
-            dial_any_target(&targets, use_tls, lax_tls, connect_timeout, host_scheduler).await?;
+            dial_any_target(&targets, use_tls, lax_tls, connect_timeout, host_scheduler)?;
         let mut client = Self {
-            stream,
+            stream: Some(stream),
             next_request_id: 1,
             io_timeout,
             connected_target,
             _host_permit: host_permit,
         };
-        if let Err(err) = client.handshake_and_auth(&parsed, use_tls).await {
+        if let Err(err) = client.handshake_and_auth(&parsed, use_tls) {
             if matches!(err, MongoWireError::AuthOrCommand(_))
                 && let Some(scheduler) = host_scheduler
             {
@@ -253,10 +249,33 @@ impl MongoClient {
     /// Execute a command document against `db_name` via `OP_MSG` and return
     /// the server reply document (failing if `ok != 1`).
     pub async fn run_command(&mut self, db_name: &str, command: BsonDoc) -> Result<BsonDoc> {
-        self.run_command_inner(db_name, command).await.map_err(|e| anyhow!("{e}"))
+        let Some(stream) = self.stream.take() else {
+            return Err(anyhow!("MongoDB connection is closed or unavailable"));
+        };
+        let mut temp = Self {
+            stream: Some(stream),
+            next_request_id: self.next_request_id,
+            io_timeout: self.io_timeout,
+            connected_target: self.connected_target.clone(),
+            _host_permit: None,
+        };
+        let db_name = db_name.to_owned();
+        let (temp, result) = http_client::spawn_blocking_future(move || {
+            let result = temp.run_command_sync(&db_name, command);
+            (temp, result)
+        })
+        .await;
+        self.stream = temp.stream;
+        self.next_request_id = temp.next_request_id;
+        result
     }
 
-    async fn run_command_inner(
+    /// Synchronous counterpart to [`Self::run_command`].
+    pub fn run_command_sync(&mut self, db_name: &str, command: BsonDoc) -> Result<BsonDoc> {
+        self.run_command_inner(db_name, command).map_err(|e| anyhow!("{e}"))
+    }
+
+    fn run_command_inner(
         &mut self,
         db_name: &str,
         mut command: BsonDoc,
@@ -264,12 +283,35 @@ impl MongoClient {
         if !command.contains_key("$db") {
             command.insert("$db", db_name);
         }
-        let reply = self.send_op_msg(&command).await?;
+        let reply = self.send_op_msg(&command)?;
         check_command_ok(&reply)?;
         Ok(reply)
     }
 
-    async fn send_op_msg(&mut self, doc: &BsonDoc) -> std::result::Result<BsonDoc, MongoWireError> {
+    fn apply_io_deadline(
+        &self,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<(), MongoWireError> {
+        let stream = self.stream.as_ref().ok_or_else(|| {
+            MongoWireError::WireIo("MongoDB connection is closed or unavailable".to_string())
+        })?;
+        match deadline {
+            None => {
+                stream.set_io_timeout(None);
+                Ok(())
+            }
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(MongoWireError::Timeout("MongoDB command timed out".to_string()));
+                }
+                stream.set_io_timeout(Some((dl - now).max(Duration::from_millis(1))));
+                Ok(())
+            }
+        }
+    }
+
+    fn send_op_msg(&mut self, doc: &BsonDoc) -> std::result::Result<BsonDoc, MongoWireError> {
         let bson_bytes = doc
             .to_bytes()
             .map_err(|e| MongoWireError::AuthOrCommand(format!("BSON encode failed: {e}")))?;
@@ -293,69 +335,101 @@ impl MongoClient {
         frame.push(0u8); // section kind 0 (body)
         frame.extend_from_slice(&bson_bytes);
 
-        let io_fut = async {
-            self.stream
-                .write_all(&frame)
-                .await
-                .map_err(|e| MongoWireError::WireIo(format!("OP_MSG write failed: {e}")))?;
-            self.stream
-                .flush()
-                .await
-                .map_err(|e| MongoWireError::WireIo(format!("OP_MSG flush failed: {e}")))?;
+        let deadline = self.io_timeout.and_then(effective_timeout).map(|d| Instant::now() + d);
 
-            let mut header = [0u8; 16];
-            self.stream
-                .read_exact(&mut header)
-                .await
-                .map_err(|e| MongoWireError::WireIo(format!("OP_MSG header read failed: {e}")))?;
+        self.apply_io_deadline(deadline)?;
+        self.stream
+            .as_mut()
+            .ok_or_else(|| {
+                MongoWireError::WireIo("MongoDB connection is closed or unavailable".to_string())
+            })?
+            .write_all(&frame)
+            .map_err(|e| {
+                if is_io_timeout(&e) {
+                    MongoWireError::Timeout("MongoDB command timed out".to_string())
+                } else {
+                    MongoWireError::WireIo(format!("OP_MSG write failed: {e}"))
+                }
+            })?;
+        self.apply_io_deadline(deadline)?;
+        self.stream
+            .as_mut()
+            .ok_or_else(|| {
+                MongoWireError::WireIo("MongoDB connection is closed or unavailable".to_string())
+            })?
+            .flush()
+            .map_err(|e| {
+                if is_io_timeout(&e) {
+                    MongoWireError::Timeout("MongoDB command timed out".to_string())
+                } else {
+                    MongoWireError::WireIo(format!("OP_MSG flush failed: {e}"))
+                }
+            })?;
 
-            let msg_len = i32::from_le_bytes(header[0..4].try_into().unwrap());
-            let op_code = i32::from_le_bytes(header[12..16].try_into().unwrap());
-            if msg_len < 21 || (msg_len as usize) > MAX_WIRE_MESSAGE_BYTES {
-                return Err(MongoWireError::AuthOrCommand(format!(
-                    "invalid MongoDB response length: {msg_len}"
-                )));
-            }
-            if op_code != OP_MSG {
-                return Err(MongoWireError::AuthOrCommand(format!(
-                    "unexpected MongoDB response opcode: {op_code}"
-                )));
-            }
+        let mut header = [0u8; 16];
+        self.apply_io_deadline(deadline)?;
+        self.stream
+            .as_mut()
+            .ok_or_else(|| {
+                MongoWireError::WireIo("MongoDB connection is closed or unavailable".to_string())
+            })?
+            .read_exact(&mut header)
+            .map_err(|e| {
+                if is_io_timeout(&e) {
+                    MongoWireError::Timeout("MongoDB command timed out".to_string())
+                } else {
+                    MongoWireError::WireIo(format!("OP_MSG header read failed: {e}"))
+                }
+            })?;
 
-            let body_len = (msg_len as usize) - 16;
-            let mut body = vec![0u8; body_len];
-            self.stream
-                .read_exact(&mut body)
-                .await
-                .map_err(|e| MongoWireError::WireIo(format!("OP_MSG body read failed: {e}")))?;
-
-            // Skip 4-byte flagBits; first section must be kind 0 (single BSON doc).
-            if body.len() < 10 || body[4] != 0 {
-                return Err(MongoWireError::AuthOrCommand(
-                    "malformed OP_MSG response body".to_string(),
-                ));
-            }
-            let doc_bytes = &body[5..];
-            let doc_len = i32::from_le_bytes(doc_bytes[0..4].try_into().unwrap()) as usize;
-            if doc_len < 5 || doc_len > doc_bytes.len() {
-                return Err(MongoWireError::AuthOrCommand(
-                    "truncated BSON document in OP_MSG response".to_string(),
-                ));
-            }
-            BsonDoc::from_bytes(&doc_bytes[..doc_len])
-                .map_err(|e| MongoWireError::AuthOrCommand(format!("BSON decode failed: {e}")))
-        };
-
-        match self.io_timeout {
-            Some(d) => match timeout(d, io_fut).await {
-                Ok(res) => res,
-                Err(_) => Err(MongoWireError::Timeout("MongoDB command timed out".to_string())),
-            },
-            None => io_fut.await,
+        let msg_len = i32::from_le_bytes(header[0..4].try_into().unwrap());
+        let op_code = i32::from_le_bytes(header[12..16].try_into().unwrap());
+        if msg_len < 21 || (msg_len as usize) > MAX_WIRE_MESSAGE_BYTES {
+            return Err(MongoWireError::AuthOrCommand(format!(
+                "invalid MongoDB response length: {msg_len}"
+            )));
         }
+        if op_code != OP_MSG {
+            return Err(MongoWireError::AuthOrCommand(format!(
+                "unexpected MongoDB response opcode: {op_code}"
+            )));
+        }
+
+        let body_len = (msg_len as usize) - 16;
+        let mut body = vec![0u8; body_len];
+        self.apply_io_deadline(deadline)?;
+        self.stream
+            .as_mut()
+            .ok_or_else(|| {
+                MongoWireError::WireIo("MongoDB connection is closed or unavailable".to_string())
+            })?
+            .read_exact(&mut body)
+            .map_err(|e| {
+                if is_io_timeout(&e) {
+                    MongoWireError::Timeout("MongoDB command timed out".to_string())
+                } else {
+                    MongoWireError::WireIo(format!("OP_MSG body read failed: {e}"))
+                }
+            })?;
+
+        // Skip 4-byte flagBits; first section must be kind 0 (single BSON doc).
+        if body.len() < 10 || body[4] != 0 {
+            return Err(MongoWireError::AuthOrCommand(
+                "malformed OP_MSG response body".to_string(),
+            ));
+        }
+        let doc_bytes = &body[5..];
+        let doc_len = i32::from_le_bytes(doc_bytes[0..4].try_into().unwrap()) as usize;
+        if doc_len < 5 || doc_len > doc_bytes.len() {
+            return Err(MongoWireError::AuthOrCommand(
+                "truncated BSON document in OP_MSG response".to_string(),
+            ));
+        }
+        BsonDoc::from_bytes(&doc_bytes[..doc_len])
+            .map_err(|e| MongoWireError::AuthOrCommand(format!("BSON decode failed: {e}")))
     }
 
-    async fn handshake_and_auth(
+    fn handshake_and_auth(
         &mut self,
         parsed: &ParsedMongoUri,
         use_tls: bool,
@@ -384,7 +458,7 @@ impl MongoClient {
             hello.insert("saslSupportedMechs", format!("{auth_source}.{user}"));
         }
 
-        let hello_reply = match self.send_op_msg(&hello).await {
+        let hello_reply = match self.send_op_msg(&hello) {
             Ok(doc) if is_ok_doc(&doc) => doc,
             Ok(doc) if doc.get_i32("code").ok() == Some(59) => {
                 // Legacy MongoDB < 4.4 fallback: `isMaster`.
@@ -396,7 +470,7 @@ impl MongoClient {
                 {
                     legacy.insert("saslSupportedMechs", format!("{auth_source}.{user}"));
                 }
-                let reply = self.send_op_msg(&legacy).await?;
+                let reply = self.send_op_msg(&legacy)?;
                 check_command_ok(&reply)?;
                 reply
             }
@@ -418,12 +492,12 @@ impl MongoClient {
                 AuthMechanism::ScramSha256 => {
                     let user = parsed.username.as_deref().unwrap_or("");
                     let pass = parsed.password.as_deref().unwrap_or("");
-                    self.auth_scram(&auth_source, user, pass, true).await?;
+                    self.auth_scram(&auth_source, user, pass, true)?;
                 }
                 AuthMechanism::ScramSha1 => {
                     let user = parsed.username.as_deref().unwrap_or("");
                     let pass = parsed.password.as_deref().unwrap_or("");
-                    self.auth_scram(&auth_source, user, pass, false).await?;
+                    self.auth_scram(&auth_source, user, pass, false)?;
                 }
                 AuthMechanism::Plain => {
                     if !use_tls {
@@ -433,10 +507,10 @@ impl MongoClient {
                     }
                     let user = parsed.username.as_deref().unwrap_or("");
                     let pass = parsed.password.as_deref().unwrap_or("");
-                    self.auth_plain(&auth_source, user, pass).await?;
+                    self.auth_plain(&auth_source, user, pass)?;
                 }
                 AuthMechanism::MongoDbAws => {
-                    self.auth_mongodb_aws(parsed).await?;
+                    self.auth_mongodb_aws(parsed)?;
                 }
             }
         }
@@ -444,7 +518,7 @@ impl MongoClient {
         Ok(())
     }
 
-    async fn auth_plain(
+    fn auth_plain(
         &mut self,
         auth_source: &str,
         username: &str,
@@ -462,11 +536,11 @@ impl MongoClient {
         cmd.insert("payload", BsonValue::Binary { subtype: 0, bytes: payload });
         cmd.insert("autoAuthorize", 1i32);
         cmd.insert("$db", auth_source);
-        let reply = self.send_op_msg(&cmd).await?;
+        let reply = self.send_op_msg(&cmd)?;
         check_command_ok(&reply)
     }
 
-    async fn auth_scram(
+    fn auth_scram(
         &mut self,
         auth_source: &str,
         username: &str,
@@ -476,7 +550,7 @@ impl MongoClient {
         let mechanism = if sha256 { "SCRAM-SHA-256" } else { "SCRAM-SHA-1" };
 
         let mut nonce_raw = [0u8; 24];
-        rand::rng().fill_bytes(&mut nonce_raw);
+        super::crypto_hash::fill_random(&mut nonce_raw);
         let client_nonce = B64.encode(nonce_raw);
 
         let gs2_header = "n,,";
@@ -493,7 +567,7 @@ impl MongoClient {
         start_cmd.insert("autoAuthorize", 1i32);
         start_cmd.insert("options", opts_doc);
         start_cmd.insert("$db", auth_source);
-        let start_reply = self.send_op_msg(&start_cmd).await?;
+        let start_reply = self.send_op_msg(&start_cmd)?;
         check_command_ok(&start_reply)?;
 
         let conv_id = start_reply
@@ -518,7 +592,7 @@ impl MongoClient {
         let (client_proof, expected_server_sig) = if sha256 {
             let salted = derive_scram_sha256_salted_password(password, &salt, iterations)?;
             let client_key = hmac_sha256(&salted, b"Client Key");
-            let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+            let stored_key: [u8; 32] = super::crypto_hash::sha256(&client_key);
             let client_sig = hmac_sha256(&stored_key, auth_message.as_bytes());
             let mut proof = [0u8; 32];
             for i in 0..32 {
@@ -528,11 +602,12 @@ impl MongoClient {
             let server_sig = hmac_sha256(&server_key, auth_message.as_bytes());
             (proof.to_vec(), server_sig.to_vec())
         } else {
-            let mongo_pass =
-                hex::encode(Md5::digest(format!("{username}:mongo:{password}").as_bytes()));
+            let mongo_pass = hex::encode(super::crypto_hash::md5(
+                format!("{username}:mongo:{password}").as_bytes(),
+            ));
             let salted = pbkdf2_hmac_sha1(mongo_pass.as_bytes(), &salt, iterations);
             let client_key = hmac_sha1(&salted, b"Client Key");
-            let stored_key: [u8; 20] = Sha1::digest(client_key).into();
+            let stored_key: [u8; 20] = super::crypto_hash::sha1(&client_key);
             let client_sig = hmac_sha1(&stored_key, auth_message.as_bytes());
             let mut proof = [0u8; 20];
             for i in 0..20 {
@@ -550,7 +625,7 @@ impl MongoClient {
         cont_cmd
             .insert("payload", BsonValue::Binary { subtype: 0, bytes: client_final.into_bytes() });
         cont_cmd.insert("$db", auth_source);
-        let mut cont_reply = self.send_op_msg(&cont_cmd).await?;
+        let mut cont_reply = self.send_op_msg(&cont_cmd)?;
         check_command_ok(&cont_reply)?;
 
         let server_final_bytes = extract_binary_payload(&cont_reply)?;
@@ -565,7 +640,7 @@ impl MongoClient {
             empty_cmd.insert("conversationId", conv_id);
             empty_cmd.insert("payload", BsonValue::Binary { subtype: 0, bytes: Vec::new() });
             empty_cmd.insert("$db", auth_source);
-            cont_reply = self.send_op_msg(&empty_cmd).await?;
+            cont_reply = self.send_op_msg(&empty_cmd)?;
             check_command_ok(&cont_reply)?;
             if !cont_reply.get_bool("done").unwrap_or(false) {
                 return Err(MongoWireError::AuthOrCommand(
@@ -577,7 +652,7 @@ impl MongoClient {
         Ok(())
     }
 
-    async fn auth_mongodb_aws(
+    fn auth_mongodb_aws(
         &mut self,
         parsed: &ParsedMongoUri,
     ) -> std::result::Result<(), MongoWireError> {
@@ -594,7 +669,7 @@ impl MongoClient {
             .filter(|s| !s.is_empty());
 
         let mut client_nonce = [0u8; 32];
-        rand::rng().fill_bytes(&mut client_nonce);
+        super::crypto_hash::fill_random(&mut client_nonce);
 
         let mut start_inner = BsonDoc::new();
         start_inner.insert("r", BsonValue::Binary { subtype: 0, bytes: client_nonce.to_vec() });
@@ -608,7 +683,7 @@ impl MongoClient {
         start_msg.insert("mechanism", "MONGODB-AWS");
         start_msg.insert("payload", BsonValue::Binary { subtype: 0, bytes: start_payload });
         start_msg.insert("$db", "$external");
-        let start_reply = self.send_op_msg(&start_msg).await?;
+        let start_reply = self.send_op_msg(&start_msg)?;
         check_command_ok(&start_reply)?;
 
         let conv_id = start_reply
@@ -692,154 +767,260 @@ impl MongoClient {
         cont_msg.insert("conversationId", conv_id);
         cont_msg.insert("payload", BsonValue::Binary { subtype: 0, bytes: cont_payload });
         cont_msg.insert("$db", "$external");
-        let cont_reply = self.send_op_msg(&cont_msg).await?;
+        let cont_reply = self.send_op_msg(&cont_msg)?;
         check_command_ok(&cont_reply)
     }
 }
 
+#[derive(Clone)]
 struct ResolvedTarget {
     host: String,
     port: u16,
     addrs: Vec<SocketAddr>,
 }
 
-async fn dial_target(
+fn dial_target(
     target: &ResolvedTarget,
     use_tls: bool,
     lax_tls: bool,
-    tcp_connected: &std::sync::atomic::AtomicBool,
-) -> std::result::Result<Box<dyn MongoStream>, MongoWireError> {
-    let tcp = TcpStream::connect(target.addrs.as_slice())
-        .await
-        .map_err(|e| MongoWireError::Connect(format!("TCP connect failed: {e}")))?;
-    tcp_connected.store(true, std::sync::atomic::Ordering::Release);
+    deadline: Option<Instant>,
+    tcp_connected: &AtomicBool,
+) -> std::result::Result<DynStream, MongoWireError> {
+    let connect_rem = match deadline {
+        None => None,
+        Some(dl) => {
+            let now = Instant::now();
+            if now >= dl {
+                return Err(MongoWireError::ConnectTimeout(
+                    "MongoDB connect timed out".to_string(),
+                ));
+            }
+            Some((dl - now).max(Duration::from_millis(1)))
+        }
+    };
+    let tcp = http_client::connect_tcp_with_timeout(target.addrs.as_slice(), connect_rem).map_err(
+        |e| {
+            if is_io_timeout(&e) {
+                MongoWireError::ConnectTimeout("MongoDB connect timed out".to_string())
+            } else {
+                MongoWireError::Connect(format!("TCP connect failed: {e}"))
+            }
+        },
+    )?;
+    tcp_connected.store(true, Ordering::Release);
     let _ = tcp.set_nodelay(true);
 
     if use_tls {
-        let connector = tls_connector(lax_tls)
+        let tls_rem = match deadline {
+            None => None,
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(MongoWireError::Tls("MongoDB TLS handshake timed out".to_string()));
+                }
+                Some((dl - now).max(Duration::from_millis(1)))
+            }
+        };
+        tcp.set_io_timeout(tls_rem);
+        let config = tls_client_config(lax_tls)
             .map_err(|e| MongoWireError::Tls(format!("TLS init failed: {e}")))?;
         let server_name = ServerName::try_from(target.host.clone())
             .map_err(|e| MongoWireError::Tls(format!("invalid TLS server name: {e}")))?;
-        let tls = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| MongoWireError::Tls(format!("TLS handshake failed: {e}")))?;
-        Ok(Box::new(tls) as Box<dyn MongoStream>)
+        let tls = connect_rustls_stream(config, server_name, tcp, deadline).map_err(|e| {
+            if e.downcast_ref::<std::io::Error>().is_some_and(is_io_timeout) {
+                MongoWireError::Tls("MongoDB TLS handshake timed out".to_string())
+            } else {
+                MongoWireError::Tls(format!("TLS handshake failed: {e}"))
+            }
+        })?;
+        Ok(Box::new(tls) as DynStream)
     } else {
-        Ok(Box::new(tcp) as Box<dyn MongoStream>)
+        Ok(Box::new(tcp) as DynStream)
     }
 }
 
-async fn dial_any_target(
+type DialedMongoTarget = (DynStream, (String, u16), Option<HostPermit>);
+
+fn dial_any_target(
     targets: &[ResolvedTarget],
     use_tls: bool,
     lax_tls: bool,
     connect_timeout: Option<Duration>,
     host_scheduler: Option<&HostScheduler>,
-) -> std::result::Result<
-    (Box<dyn MongoStream>, (String, u16), Option<OwnedSemaphorePermit>),
-    MongoWireError,
-> {
-    let target_tcp_connected: Vec<std::sync::atomic::AtomicBool> =
-        (0..targets.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-    let target_attempted: Vec<std::sync::atomic::AtomicBool> =
-        (0..targets.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+) -> std::result::Result<DialedMongoTarget, MongoWireError> {
+    let deadline = connect_timeout.and_then(effective_timeout).map(|d| Instant::now() + d);
 
-    let dial_fut = async {
-        let mut futs = FuturesUnordered::new();
-        for (idx, target) in targets.iter().enumerate() {
-            let tcp_flag = &target_tcp_connected[idx];
-            let attempted_flag = &target_attempted[idx];
-            futs.push(async move {
-                let permit = match host_scheduler {
-                    Some(scheduler) => {
-                        match scheduler
-                            .acquire_host_port_if_healthy(&target.host, target.port)
-                            .await
-                        {
-                            Ok(permit) => permit,
-                            Err(err) => {
-                                return (
-                                    target,
-                                    Err(MongoWireError::CircuitOpen(format!(
-                                        "MongoDB validation skipped: {}",
-                                        err.skip_reason()
-                                    ))),
-                                    None,
-                                );
-                            }
-                        }
+    if targets.len() == 1 {
+        let target = &targets[0];
+        let permit = match host_scheduler {
+            Some(scheduler) => {
+                match scheduler.acquire_host_port_if_healthy_until(
+                    &target.host,
+                    target.port,
+                    deadline,
+                ) {
+                    HostAcquireOutcome::Acquired(permit) => permit,
+                    HostAcquireOutcome::Skipped(err) => {
+                        return Err(MongoWireError::CircuitOpen(format!(
+                            "MongoDB validation skipped: {}",
+                            err.skip_reason()
+                        )));
                     }
-                    None => None,
-                };
-                attempted_flag.store(true, std::sync::atomic::Ordering::Release);
-                let res = dial_target(target, use_tls, lax_tls, tcp_flag).await;
-                (target, res, permit)
-            });
-        }
-        let mut last_err: Option<MongoWireError> = None;
-        let mut tls_err: Option<MongoWireError> = None;
-        let mut skipped_by_breaker = 0usize;
-        let mut last_skip_msg: Option<String> = None;
-        while let Some((target, res, permit)) = futs.next().await {
-            match res {
-                Ok(stream) => {
-                    return Ok((stream, (target.host.clone(), target.port), permit));
-                }
-                Err(MongoWireError::CircuitOpen(msg)) => {
-                    skipped_by_breaker += 1;
-                    last_skip_msg = Some(msg);
-                }
-                Err(e) => {
-                    debug!("MongoDB connect to {}:{} failed: {e}", target.host, target.port);
-                    if matches!(e, MongoWireError::Connect(_))
-                        && let Some(scheduler) = host_scheduler
-                    {
-                        scheduler.record_host_port_connect_failure(&target.host, target.port);
-                    }
-                    if matches!(e, MongoWireError::Tls(_)) {
-                        tls_err = Some(e);
-                    } else {
-                        last_err = Some(e);
+                    HostAcquireOutcome::TimedOut => {
+                        return Err(MongoWireError::ConnectTimeout(
+                            "MongoDB connect timed out".to_string(),
+                        ));
                     }
                 }
             }
-        }
-        if tls_err.is_none() && last_err.is_none() && skipped_by_breaker == targets.len() {
-            return Err(MongoWireError::CircuitOpen(last_skip_msg.unwrap_or_else(|| {
-                "MongoDB validation skipped: host circuit breaker is open".to_string()
-            })));
-        }
-        Err(tls_err.or(last_err).unwrap_or_else(|| {
-            MongoWireError::Connect("no reachable MongoDB seed hosts".to_string())
-        }))
-    };
+            None => None,
+        };
+        let tcp_connected = AtomicBool::new(false);
+        return match dial_target(target, use_tls, lax_tls, deadline, &tcp_connected) {
+            Ok(stream) => Ok((stream, (target.host.clone(), target.port), permit)),
+            Err(e) => {
+                debug!("MongoDB connect to {}:{} failed: {e}", target.host, target.port);
+                if matches!(e, MongoWireError::Connect(_) | MongoWireError::ConnectTimeout(_))
+                    && let Some(scheduler) = host_scheduler
+                {
+                    scheduler.record_host_port_connect_failure(&target.host, target.port);
+                }
+                Err(e)
+            }
+        };
+    }
 
-    match connect_timeout {
-        Some(d) => match timeout(d, dial_fut).await {
-            Ok(res) => res,
-            Err(_) => {
-                let any_tcp_connected = target_tcp_connected
-                    .iter()
-                    .any(|f| f.load(std::sync::atomic::Ordering::Acquire));
+    // Acquire permits in canonical sorted (normalized_host, port) order so concurrent
+    // multi-host URIs with reversed host lists cannot AB-BA deadlock, and bound waits
+    // by `deadline`. Targets are already deduplicated by normalized (host, port).
+    let mut acquire_order: Vec<usize> = (0..targets.len()).collect();
+    acquire_order.sort_by(|&a, &b| {
+        canonical_host_port_key(&targets[a].host, targets[a].port)
+            .cmp(&canonical_host_port_key(&targets[b].host, targets[b].port))
+    });
+
+    let mut permits: Vec<Option<HostPermit>> = (0..targets.len()).map(|_| None).collect();
+    let mut healthy_indices: Vec<usize> = Vec::with_capacity(targets.len());
+    let mut skipped_by_breaker = 0usize;
+    let mut last_skip_msg: Option<String> = None;
+
+    for idx in acquire_order {
+        let target = &targets[idx];
+        match host_scheduler {
+            Some(scheduler) => {
+                match scheduler.acquire_host_port_if_healthy_until(
+                    &target.host,
+                    target.port,
+                    deadline,
+                ) {
+                    HostAcquireOutcome::Acquired(permit) => {
+                        permits[idx] = permit;
+                        healthy_indices.push(idx);
+                    }
+                    HostAcquireOutcome::Skipped(err) => {
+                        skipped_by_breaker += 1;
+                        last_skip_msg =
+                            Some(format!("MongoDB validation skipped: {}", err.skip_reason()));
+                    }
+                    HostAcquireOutcome::TimedOut => {
+                        return Err(MongoWireError::ConnectTimeout(
+                            "MongoDB connect timed out".to_string(),
+                        ));
+                    }
+                }
+            }
+            None => {
+                healthy_indices.push(idx);
+            }
+        }
+    }
+
+    if healthy_indices.is_empty() {
+        return Err(MongoWireError::CircuitOpen(last_skip_msg.unwrap_or_else(|| {
+            "MongoDB validation skipped: host circuit breaker is open".to_string()
+        })));
+    }
+
+    let tcp_flags: Vec<Arc<AtomicBool>> =
+        (0..targets.len()).map(|_| Arc::new(AtomicBool::new(false))).collect();
+    let mut finished = vec![false; targets.len()];
+    let (tx, rx) = mpsc::channel();
+
+    for &idx in &healthy_indices {
+        let target = targets[idx].clone();
+        let flag = Arc::clone(&tcp_flags[idx]);
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let res = dial_target(&target, use_tls, lax_tls, deadline, &flag);
+            let _ = tx.send((idx, res));
+        });
+    }
+    drop(tx);
+
+    let mut remaining = healthy_indices.len();
+    let mut last_err: Option<MongoWireError> = None;
+    let mut tls_err: Option<MongoWireError> = None;
+
+    while remaining > 0 {
+        let recv_res = match remaining_until(deadline) {
+            Some(rem) if rem.is_zero() => Err(mpsc::RecvTimeoutError::Timeout),
+            Some(rem) => rx.recv_timeout(rem),
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match recv_res {
+            Ok((idx, Ok(stream))) => {
+                let target = &targets[idx];
+                let permit = permits[idx].take();
+                return Ok((stream, (target.host.clone(), target.port), permit));
+            }
+            Ok((idx, Err(e))) => {
+                remaining -= 1;
+                finished[idx] = true;
+                let target = &targets[idx];
+                debug!("MongoDB connect to {}:{} failed: {e}", target.host, target.port);
+                if matches!(e, MongoWireError::Connect(_) | MongoWireError::ConnectTimeout(_))
+                    && let Some(scheduler) = host_scheduler
+                {
+                    scheduler.record_host_port_connect_failure(&target.host, target.port);
+                }
+                if matches!(e, MongoWireError::Tls(_)) {
+                    tls_err = Some(e);
+                } else {
+                    last_err = Some(e);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let any_tcp_connected =
+                    healthy_indices.iter().any(|&i| tcp_flags[i].load(Ordering::Acquire));
                 if let Some(scheduler) = host_scheduler {
-                    for (idx, target) in targets.iter().enumerate() {
-                        if target_attempted[idx].load(std::sync::atomic::Ordering::Acquire)
-                            && !target_tcp_connected[idx].load(std::sync::atomic::Ordering::Acquire)
-                        {
-                            scheduler.record_host_port_connect_failure(&target.host, target.port);
+                    for &idx in &healthy_indices {
+                        if !finished[idx] && !tcp_flags[idx].load(Ordering::Acquire) {
+                            scheduler.record_host_port_connect_failure(
+                                &targets[idx].host,
+                                targets[idx].port,
+                            );
                         }
                     }
                 }
                 if any_tcp_connected {
-                    Err(MongoWireError::Tls("MongoDB TLS handshake timed out".to_string()))
-                } else {
-                    Err(MongoWireError::ConnectTimeout("MongoDB connect timed out".to_string()))
+                    return Err(MongoWireError::Tls("MongoDB TLS handshake timed out".to_string()));
                 }
+                return Err(MongoWireError::ConnectTimeout(
+                    "MongoDB connect timed out".to_string(),
+                ));
             }
-        },
-        None => dial_fut.await,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
+
+    if tls_err.is_none() && last_err.is_none() && skipped_by_breaker == targets.len() {
+        return Err(MongoWireError::CircuitOpen(last_skip_msg.unwrap_or_else(|| {
+            "MongoDB validation skipped: host circuit breaker is open".to_string()
+        })));
+    }
+    Err(tls_err
+        .or(last_err)
+        .unwrap_or_else(|| MongoWireError::Connect("no reachable MongoDB seed hosts".to_string())))
 }
 
 fn is_ok_doc(doc: &BsonDoc) -> bool {
@@ -983,15 +1164,11 @@ pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub(super) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key");
-    mac.update(data);
-    mac.finalize().into_bytes().into()
+    super::crypto_hash::hmac_sha256(key, data)
 }
 
 fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
-    let mut mac = <Hmac<Sha1> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key");
-    mac.update(data);
-    mac.finalize().into_bytes().into()
+    super::crypto_hash::hmac_sha1(key, data)
 }
 
 fn derive_scram_sha256_salted_password(
@@ -999,7 +1176,7 @@ fn derive_scram_sha256_salted_password(
     salt: &[u8],
     iterations: u32,
 ) -> std::result::Result<[u8; 32], MongoWireError> {
-    let prepared = stringprep::saslprep(password).map_err(|e| {
+    let prepared = super::saslprep::saslprep(password).map_err(|e| {
         MongoWireError::AuthOrCommand(format!("SCRAM-SHA-256 password failed SASLprep: {e}"))
     })?;
     Ok(pbkdf2_hmac_sha256(prepared.as_bytes(), salt, iterations))
@@ -1324,7 +1501,7 @@ fn parse_port(p_str: &str) -> std::result::Result<u16, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal RFC 1035 / RFC 2782 Async DNS SRV + TXT Resolver
+// Minimal RFC 1035 / RFC 2782 Sync DNS SRV + TXT Resolver
 // ---------------------------------------------------------------------------
 
 const DNS_TYPE_TXT: u16 = 16;
@@ -1338,14 +1515,15 @@ struct SrvRecord {
     target: String,
 }
 
-async fn resolve_mongodb_srv(
+fn resolve_mongodb_srv(
     hostname: &str,
+    deadline: Option<Instant>,
 ) -> std::result::Result<(Vec<MongoHost>, HashMap<String, String>), MongoWireError> {
     let parent_domain = srv_parent_domain(hostname)
         .ok_or_else(|| MongoWireError::InvalidUri(format!("invalid SRV hostname: {hostname}")))?;
-    let nameservers = system_nameservers().await;
+    let nameservers = system_nameservers();
     let srv_name = format!("_mongodb._tcp.{hostname}");
-    let srv_packet = dns_query_any(&nameservers, &srv_name, DNS_TYPE_SRV).await?;
+    let srv_packet = dns_query_any(&nameservers, &srv_name, DNS_TYPE_SRV, deadline)?;
     let mut records = parse_dns_srv_response(&srv_packet)?;
 
     if records.is_empty() {
@@ -1363,7 +1541,9 @@ async fn resolve_mongodb_srv(
         }
     }
 
-    records.sort_by_key(|r| (r.priority, Reverse(r.weight)));
+    kingfisher_core::sort_stable_by(&mut records, |a, b| {
+        (a.priority, Reverse(a.weight)).cmp(&(b.priority, Reverse(b.weight)))
+    });
     let hosts: Vec<MongoHost> = records
         .into_iter()
         .map(|r| MongoHost::Tcp { host: r.target, port: Some(r.port) })
@@ -1374,7 +1554,7 @@ async fn resolve_mongodb_srv(
     // while DNS failures, non-NXDOMAIN error responses, malformed TXT packets,
     // multiple TXT records, malformed pairs, unknown keys, and invalid option
     // values must fail closed.
-    let txt_packet = dns_query_any(&nameservers, hostname, DNS_TYPE_TXT).await?;
+    let txt_packet = dns_query_any(&nameservers, hostname, DNS_TYPE_TXT, deadline)?;
     let txt_strings = parse_dns_txt_response(&txt_packet)?;
     let txt_opts = parse_srv_txt_options(&txt_strings)?;
 
@@ -1509,7 +1689,7 @@ type CachedNameservers = (Instant, Vec<SocketAddr>);
 static SYSTEM_NAMESERVERS_CACHE: LazyLock<Mutex<Option<CachedNameservers>>> =
     LazyLock::new(|| Mutex::new(None));
 
-async fn system_nameservers() -> Vec<SocketAddr> {
+fn system_nameservers() -> Vec<SocketAddr> {
     if let Ok(guard) = SYSTEM_NAMESERVERS_CACHE.lock()
         && let Some((cached_at, ref servers)) = *guard
         && cached_at.elapsed() < SYSTEM_NAMESERVERS_TTL
@@ -1517,9 +1697,7 @@ async fn system_nameservers() -> Vec<SocketAddr> {
         return servers.clone();
     }
 
-    let servers = tokio::task::spawn_blocking(load_system_nameservers)
-        .await
-        .unwrap_or_else(|_| fallback_nameservers());
+    let servers = load_system_nameservers();
 
     if let Ok(mut guard) = SYSTEM_NAMESERVERS_CACHE.lock() {
         *guard = Some((Instant::now(), servers.clone()));
@@ -1626,54 +1804,91 @@ fn build_dns_query(
     Ok(buf)
 }
 
-async fn dns_query_any(
+fn dns_query_any(
     nameservers: &[SocketAddr],
     name: &str,
     qtype: u16,
+    deadline: Option<Instant>,
 ) -> std::result::Result<Vec<u8>, MongoWireError> {
-    let tx_id: u16 = rand::rng().random();
+    let tx_id: u16 = super::crypto_hash::random_u16();
     let query = build_dns_query(tx_id, name, qtype)?;
     let mut last_err = None;
+    let base_ns_timeout = effective_timeout(Duration::from_secs(2));
 
     for &ns in nameservers {
-        match timeout(Duration::from_secs(2), dns_exchange(ns, &query, tx_id)).await {
-            Ok(Ok(resp)) => return Ok(resp),
-            Ok(Err(e)) => last_err = Some(e),
-            Err(_) => {
+        let per_ns_timeout = match (base_ns_timeout, deadline) {
+            (Some(base), Some(dl)) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(MongoWireError::ConnectTimeout(
+                        "DNS SRV lookup timed out".to_string(),
+                    ));
+                }
+                Some(base.min(dl - now).max(Duration::from_millis(1)))
+            }
+            (None, Some(dl)) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(MongoWireError::ConnectTimeout(
+                        "DNS SRV lookup timed out".to_string(),
+                    ));
+                }
+                Some((dl - now).max(Duration::from_millis(1)))
+            }
+            (Some(base), None) => Some(base),
+            (None, None) => None,
+        };
+        match dns_exchange(ns, &query, tx_id, per_ns_timeout) {
+            Ok(resp) => return Ok(resp),
+            Err(MongoWireError::ConnectTimeout(_)) => {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(MongoWireError::ConnectTimeout(
+                        "DNS SRV lookup timed out".to_string(),
+                    ));
+                }
                 last_err = Some(MongoWireError::Connect(format!("DNS query to {ns} timed out")));
             }
+            Err(e) => last_err = Some(e),
         }
     }
 
     Err(last_err.unwrap_or_else(|| MongoWireError::Connect("DNS query failed".to_string())))
 }
 
-async fn dns_exchange(
+fn dns_exchange(
     nameserver: SocketAddr,
     query: &[u8],
     tx_id: u16,
+    io_timeout: Option<Duration>,
 ) -> std::result::Result<Vec<u8>, MongoWireError> {
     let bind_addr: SocketAddr = match nameserver {
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
     let sock = UdpSocket::bind(bind_addr)
-        .await
         .map_err(|e| MongoWireError::Connect(format!("DNS UDP bind failed: {e}")))?;
+    let _ = sock.set_read_timeout(io_timeout);
+    let _ = sock.set_write_timeout(io_timeout);
     // Connect the UDP socket to the queried nameserver so the kernel filters out
     // packets from any other source address.
     sock.connect(nameserver)
-        .await
         .map_err(|e| MongoWireError::Connect(format!("DNS UDP connect failed: {e}")))?;
-    sock.send(query)
-        .await
-        .map_err(|e| MongoWireError::Connect(format!("DNS UDP send failed: {e}")))?;
+    sock.send(query).map_err(|e| {
+        if is_io_timeout(&e) {
+            MongoWireError::ConnectTimeout(format!("DNS query to {nameserver} timed out"))
+        } else {
+            MongoWireError::Connect(format!("DNS UDP send failed: {e}"))
+        }
+    })?;
 
     let mut resp = vec![0u8; 4096];
-    let n = sock
-        .recv(&mut resp)
-        .await
-        .map_err(|e| MongoWireError::Connect(format!("DNS UDP recv failed: {e}")))?;
+    let n = sock.recv(&mut resp).map_err(|e| {
+        if is_io_timeout(&e) {
+            MongoWireError::ConnectTimeout(format!("DNS query to {nameserver} timed out"))
+        } else {
+            MongoWireError::Connect(format!("DNS UDP recv failed: {e}"))
+        }
+    })?;
     resp.truncate(n);
 
     if resp.len() < 12 || u16::from_be_bytes([resp[0], resp[1]]) != tx_id {
@@ -1685,37 +1900,60 @@ async fn dns_exchange(
     }
     if (flags & 0x0200) != 0 {
         // Truncated (TC=1): retry over TCP.
-        return dns_exchange_tcp(nameserver, query, tx_id).await;
+        return dns_exchange_tcp(nameserver, query, tx_id, io_timeout);
     }
     Ok(resp)
 }
 
-async fn dns_exchange_tcp(
+fn dns_exchange_tcp(
     nameserver: SocketAddr,
     query: &[u8],
     tx_id: u16,
+    io_timeout: Option<Duration>,
 ) -> std::result::Result<Vec<u8>, MongoWireError> {
-    let mut tcp = TcpStream::connect(nameserver)
-        .await
-        .map_err(|e| MongoWireError::Connect(format!("DNS TCP connect failed: {e}")))?;
+    let mut tcp =
+        http_client::connect_tcp_with_timeout(&[nameserver], io_timeout).map_err(|e| {
+            if is_io_timeout(&e) {
+                MongoWireError::ConnectTimeout(format!("DNS TCP query to {nameserver} timed out"))
+            } else {
+                MongoWireError::Connect(format!("DNS TCP connect failed: {e}"))
+            }
+        })?;
+    tcp.set_io_timeout(io_timeout);
     let len = u16::try_from(query.len())
         .map_err(|_| MongoWireError::Connect("DNS query too large".to_string()))?;
-    tcp.write_all(&len.to_be_bytes())
-        .await
-        .map_err(|e| MongoWireError::Connect(format!("DNS TCP write failed: {e}")))?;
-    tcp.write_all(query)
-        .await
-        .map_err(|e| MongoWireError::Connect(format!("DNS TCP write failed: {e}")))?;
+    tcp.write_all(&len.to_be_bytes()).map_err(|e| {
+        if is_io_timeout(&e) {
+            MongoWireError::ConnectTimeout(format!("DNS TCP query to {nameserver} timed out"))
+        } else {
+            MongoWireError::Connect(format!("DNS TCP write failed: {e}"))
+        }
+    })?;
+    tcp.write_all(query).map_err(|e| {
+        if is_io_timeout(&e) {
+            MongoWireError::ConnectTimeout(format!("DNS TCP query to {nameserver} timed out"))
+        } else {
+            MongoWireError::Connect(format!("DNS TCP write failed: {e}"))
+        }
+    })?;
 
     let mut len_buf = [0u8; 2];
-    tcp.read_exact(&mut len_buf)
-        .await
-        .map_err(|e| MongoWireError::Connect(format!("DNS TCP read failed: {e}")))?;
+    tcp.read_exact(&mut len_buf).map_err(|e| {
+        if is_io_timeout(&e) {
+            MongoWireError::ConnectTimeout(format!("DNS TCP query to {nameserver} timed out"))
+        } else {
+            MongoWireError::Connect(format!("DNS TCP read failed: {e}"))
+        }
+    })?;
     let resp_len = u16::from_be_bytes(len_buf) as usize;
     let mut resp = vec![0u8; resp_len];
-    tcp.read_exact(&mut resp)
-        .await
-        .map_err(|e| MongoWireError::Connect(format!("DNS TCP read failed: {e}")))?;
+    tcp.read_exact(&mut resp).map_err(|e| {
+        if is_io_timeout(&e) {
+            MongoWireError::ConnectTimeout(format!("DNS TCP query to {nameserver} timed out"))
+        } else {
+            MongoWireError::Connect(format!("DNS TCP read failed: {e}"))
+        }
+    })?;
     if resp.len() < 12 || u16::from_be_bytes([resp[0], resp[1]]) != tx_id {
         return Err(MongoWireError::Connect("invalid DNS TCP response".to_string()));
     }
@@ -1964,10 +2202,24 @@ pub async fn validate_mongodb(
     lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<(bool, String)> {
-    validate_mongodb_with_scheduler(uri, lax_tls, allow_internal_ips, None).await
+    let uri = uri.to_string();
+    http_client::spawn_blocking_future(move || {
+        validate_mongodb_sync(&uri, lax_tls, allow_internal_ips)
+    })
+    .await
 }
 
-pub(crate) async fn validate_mongodb_with_scheduler(
+/// Synchronous counterpart to [`validate_mongodb`].
+#[doc(hidden)]
+pub fn validate_mongodb_sync(
+    uri: &str,
+    lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<(bool, String)> {
+    validate_mongodb_with_scheduler_sync(uri, lax_tls, allow_internal_ips, None)
+}
+
+pub(crate) fn validate_mongodb_with_scheduler_sync(
     uri: &str,
     lax_tls: bool,
     allow_internal_ips: bool,
@@ -2008,7 +2260,7 @@ pub(crate) async fn validate_mongodb_with_scheduler(
         allow_internal_ips,
     };
 
-    let mut client = match MongoClient::connect_inner(uri, opts, host_scheduler).await {
+    let mut client = match MongoClient::connect_inner(uri, opts, host_scheduler) {
         Ok(c) => c,
         Err(MongoWireError::SsrfBlocked(e)) => {
             debug!("Skipping MongoDB validation: {e}");
@@ -2033,7 +2285,7 @@ pub(crate) async fn validate_mongodb_with_scheduler(
 
     let mut ping = BsonDoc::new();
     ping.insert("ping", 1i32);
-    match client.run_command_inner("admin", ping).await {
+    match client.run_command_inner("admin", ping) {
         Ok(_) => {
             if let Some(scheduler) = host_scheduler {
                 scheduler.record_host_port_success(
@@ -2065,7 +2317,7 @@ pub(crate) async fn validate_mongodb_with_scheduler(
 ///
 /// Fails closed: an empty seed list, a Unix-socket target, or *any* seed host
 /// resolving to a blocked IP refuses the entire URI.
-async fn resolve_server_addresses(
+fn resolve_server_addresses(
     hosts: &[MongoHost],
     allow_internal_ips: bool,
     resolve_timeout: Option<Duration>,
@@ -2089,28 +2341,58 @@ async fn resolve_server_addresses(
         }
     }
 
-    let resolve_fut = join_all(tcp_hosts.into_iter().map(|(host, port)| async move {
-        let res = resolve_host_addresses(host, port, allow_internal_ips).await;
-        (host, port, res)
-    }));
+    type ResolveResult =
+        std::result::Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>>;
+    let deadline = resolve_timeout.and_then(effective_timeout).map(|d| Instant::now() + d);
+    let results: Vec<(String, u16, ResolveResult)> = if tcp_hosts.len() == 1
+        && (deadline.is_none() || tcp_hosts[0].0.parse::<IpAddr>().is_ok())
+    {
+        let (host, port) = tcp_hosts[0];
+        vec![(host.to_string(), port, resolve_host_addresses_sync(host, port, allow_internal_ips))]
+    } else {
+        let (tx, rx) = mpsc::channel();
+        let total = tcp_hosts.len();
+        for (idx, (host, port)) in tcp_hosts.into_iter().enumerate() {
+            let host = host.to_string();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let res = resolve_host_addresses_sync(&host, port, allow_internal_ips);
+                let _ = tx.send((idx, host, port, res));
+            });
+        }
+        drop(tx);
 
-    let results = match resolve_timeout {
-        Some(d) => match timeout(d, resolve_fut).await {
-            Ok(res) => res,
-            Err(_) => {
-                return Err(MongoWireError::ConnectTimeout(
-                    "MongoDB DNS resolution timed out".to_string(),
-                ));
+        let mut collected: Vec<(usize, String, u16, ResolveResult)> = Vec::with_capacity(total);
+        for _ in 0..total {
+            let recv_res = match remaining_until(deadline) {
+                Some(rem) if rem.is_zero() => Err(mpsc::RecvTimeoutError::Timeout),
+                Some(rem) => rx.recv_timeout(rem),
+                None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+            match recv_res {
+                Ok(item) => collected.push(item),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(MongoWireError::ConnectTimeout(
+                        "MongoDB DNS resolution timed out".to_string(),
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-        },
-        None => resolve_fut.await,
+        }
+        kingfisher_core::sort_stable_by_key(&mut collected, |(idx, _, _, _)| *idx);
+        collected.into_iter().map(|(_, host, port, res)| (host, port, res)).collect()
     };
 
     let mut targets = Vec::with_capacity(results.len());
+    let mut seen_targets = std::collections::HashSet::with_capacity(results.len());
     let mut first_connect_err: Option<String> = None;
     for (host, port, res) in results {
         match res {
-            Ok(addrs) => targets.push(ResolvedTarget { host: host.to_string(), port, addrs }),
+            Ok(addrs) => {
+                if seen_targets.insert(canonical_host_port_key(&host, port)) {
+                    targets.push(ResolvedTarget { host, port, addrs });
+                }
+            }
             Err(e) => {
                 if e.downcast_ref::<SsrfBlockedError>().is_some() {
                     return Err(MongoWireError::SsrfBlocked(e.to_string()));
@@ -2118,7 +2400,7 @@ async fn resolve_server_addresses(
                 if e.downcast_ref::<PermanentDnsError>().is_some()
                     && let Some(scheduler) = host_scheduler
                 {
-                    scheduler.record_host_port_connect_failure(host, port);
+                    scheduler.record_host_port_connect_failure(&host, port);
                 }
                 debug!("MongoDB DNS resolution for {host}:{port} failed: {e}");
                 if first_connect_err.is_none() {
@@ -2137,17 +2419,24 @@ async fn resolve_server_addresses(
     Ok(targets)
 }
 
+fn canonical_host_port_key(host: &str, port: u16) -> (String, u16) {
+    let normalized = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (normalized, port)
+}
+
 /// Return a stable cache key for the given MongoDB URI.
 pub fn generate_mongodb_cache_key(mongodb_uri: &str) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(mongodb_uri.as_bytes());
-    format!("MongoDB:{}", hex::encode(hasher.finalize()))
+    format!("MongoDB:{}", hex::encode(super::crypto_hash::sha1(mongodb_uri.as_bytes())))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
 
     #[test]
     fn debug_omits_connection_secrets() {
@@ -2155,56 +2444,68 @@ mod tests {
         assert!(!format!("{parsed:?}").contains("synthetic-secret"));
     }
 
-    #[tokio::test]
-    async fn rejects_private_ipv4_host() {
-        let (valid, msg) =
-            validate_mongodb("mongodb://user:pass@172.17.0.1:27017/admin", false, false)
-                .await
-                .unwrap();
-        assert!(!valid);
-        assert_eq!(msg, SSRF_BLOCKED_MESSAGE);
-    }
-
-    #[tokio::test]
-    async fn rejects_link_local_metadata_host() {
-        let (valid, msg) =
-            validate_mongodb("mongodb://user:pass@169.254.169.254:27017/admin", false, false)
-                .await
-                .unwrap();
-        assert!(!valid);
-        assert_eq!(msg, SSRF_BLOCKED_MESSAGE);
-    }
-
-    #[tokio::test]
-    async fn rejects_when_any_host_in_the_seed_list_is_internal() {
-        // The gate must consider every seed, not just the first one.
-        let (valid, msg) = validate_mongodb(
-            "mongodb://user:pass@8.8.8.8:27017,10.1.2.3:27017/admin",
+    #[test]
+    fn rejects_private_ipv4_host() {
+        let (valid, msg) = validate_mongodb_with_scheduler_sync(
+            "mongodb://user:pass@172.17.0.1:27017/admin",
             false,
             false,
+            None,
         )
-        .await
         .unwrap();
         assert!(!valid);
         assert_eq!(msg, SSRF_BLOCKED_MESSAGE);
     }
 
-    #[tokio::test]
-    async fn rejects_ipv6_unique_local_host() {
-        let (valid, msg) =
-            validate_mongodb("mongodb://user:pass@[fd00::1]:27017/admin", false, false)
-                .await
-                .unwrap();
+    #[test]
+    fn rejects_link_local_metadata_host() {
+        let (valid, msg) = validate_mongodb_with_scheduler_sync(
+            "mongodb://user:pass@169.254.169.254:27017/admin",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
         assert!(!valid);
         assert_eq!(msg, SSRF_BLOCKED_MESSAGE);
     }
 
-    #[tokio::test]
-    async fn still_refuses_loopback_with_the_dedicated_message() {
-        let (valid, msg) =
-            validate_mongodb("mongodb://user:pass@127.0.0.1:27017/admin", false, false)
-                .await
-                .unwrap();
+    #[test]
+    fn rejects_when_any_host_in_the_seed_list_is_internal() {
+        // The gate must consider every seed, not just the first one.
+        let (valid, msg) = validate_mongodb_with_scheduler_sync(
+            "mongodb://user:pass@8.8.8.8:27017,10.1.2.3:27017/admin",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!valid);
+        assert_eq!(msg, SSRF_BLOCKED_MESSAGE);
+    }
+
+    #[test]
+    fn rejects_ipv6_unique_local_host() {
+        let (valid, msg) = validate_mongodb_with_scheduler_sync(
+            "mongodb://user:pass@[fd00::1]:27017/admin",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!valid);
+        assert_eq!(msg, SSRF_BLOCKED_MESSAGE);
+    }
+
+    #[test]
+    fn still_refuses_loopback_with_the_dedicated_message() {
+        let (valid, msg) = validate_mongodb_with_scheduler_sync(
+            "mongodb://user:pass@127.0.0.1:27017/admin",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
         assert!(!valid);
         assert_eq!(msg, "Refusing to validate localhost/loopback MongoDB URIs.");
     }
@@ -2275,21 +2576,21 @@ mod tests {
         assert!(!matches_parent_domain("evil.other.com", "example.com"));
     }
 
-    async fn read_mock_op_msg(stream: &mut TcpStream) -> (i32, BsonDoc) {
+    fn read_mock_op_msg(stream: &mut TcpStream) -> (i32, BsonDoc) {
         let mut hdr = [0u8; 16];
-        stream.read_exact(&mut hdr).await.unwrap();
+        stream.read_exact(&mut hdr).unwrap();
         let len = i32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
         let req_id = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
         let op = i32::from_le_bytes(hdr[12..16].try_into().unwrap());
         assert_eq!(op, OP_MSG);
         let mut body = vec![0u8; len - 16];
-        stream.read_exact(&mut body).await.unwrap();
+        stream.read_exact(&mut body).unwrap();
         assert_eq!(body[4], 0);
         let doc = BsonDoc::from_bytes(&body[5..]).unwrap();
         (req_id, doc)
     }
 
-    async fn write_mock_op_msg(stream: &mut TcpStream, resp_to: i32, doc: &BsonDoc) {
+    fn write_mock_op_msg(stream: &mut TcpStream, resp_to: i32, doc: &BsonDoc) {
         let bson_bytes = doc.to_bytes().unwrap();
         let total_len = (16 + 4 + 1 + bson_bytes.len()) as i32;
         let mut frame = Vec::new();
@@ -2300,27 +2601,27 @@ mod tests {
         frame.extend_from_slice(&0u32.to_le_bytes());
         frame.push(0u8);
         frame.extend_from_slice(&bson_bytes);
-        stream.write_all(&frame).await.unwrap();
+        stream.write_all(&frame).unwrap();
     }
 
-    #[tokio::test]
-    async fn op_msg_scram_sha256_roundtrip_and_command() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    #[test]
+    fn op_msg_scram_sha256_roundtrip_and_command() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
 
             // 1. hello
-            let (req_id, hello) = read_mock_op_msg(&mut sock).await;
+            let (req_id, hello) = read_mock_op_msg(&mut sock);
             assert_eq!(hello.get_i32("hello").unwrap(), 1);
             let mut hello_resp = BsonDoc::new();
             hello_resp.insert("ok", 1.0f64);
             hello_resp.insert("saslSupportedMechs", vec![BsonValue::from("SCRAM-SHA-256")]);
-            write_mock_op_msg(&mut sock, req_id, &hello_resp).await;
+            write_mock_op_msg(&mut sock, req_id, &hello_resp);
 
             // 2. saslStart
-            let (req_id, start) = read_mock_op_msg(&mut sock).await;
+            let (req_id, start) = read_mock_op_msg(&mut sock);
             assert_eq!(start.get_str("mechanism").unwrap(), "SCRAM-SHA-256");
             let client_first = String::from_utf8(extract_binary_payload(&start).unwrap()).unwrap();
             let client_first_bare = client_first.strip_prefix("n,,").unwrap();
@@ -2337,16 +2638,16 @@ mod tests {
                 "payload",
                 BsonValue::Binary { subtype: 0, bytes: server_first.as_bytes().to_vec() },
             );
-            write_mock_op_msg(&mut sock, req_id, &start_resp).await;
+            write_mock_op_msg(&mut sock, req_id, &start_resp);
 
             // 3. saslContinue
-            let (req_id, cont) = read_mock_op_msg(&mut sock).await;
+            let (req_id, cont) = read_mock_op_msg(&mut sock);
             let client_final = String::from_utf8(extract_binary_payload(&cont).unwrap()).unwrap();
             let (without_proof, proof_b64) = client_final.split_once(",p=").unwrap();
             let auth_msg = format!("{client_first_bare},{server_first},{without_proof}");
             let salted = pbkdf2_hmac_sha256(b"s3cr3t", salt, iterations);
             let client_key = hmac_sha256(&salted, b"Client Key");
-            let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+            let stored_key: [u8; 32] = crate::validation::crypto_hash::sha256(&client_key);
             let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
             let mut expected_proof = [0u8; 32];
             for idx in 0..32 {
@@ -2365,18 +2666,18 @@ mod tests {
                 "payload",
                 BsonValue::Binary { subtype: 0, bytes: server_final.into_bytes() },
             );
-            write_mock_op_msg(&mut sock, req_id, &cont_resp).await;
+            write_mock_op_msg(&mut sock, req_id, &cont_resp);
 
             // 4. ping
-            let (req_id, ping) = read_mock_op_msg(&mut sock).await;
+            let (req_id, ping) = read_mock_op_msg(&mut sock);
             assert_eq!(ping.get_i32("ping").unwrap(), 1);
             let mut ping_resp = BsonDoc::new();
             ping_resp.insert("ok", 1.0f64);
-            write_mock_op_msg(&mut sock, req_id, &ping_resp).await;
+            write_mock_op_msg(&mut sock, req_id, &ping_resp);
         });
 
         let uri = format!("mongodb://alice:s3cr3t@127.0.0.1:{}/admin", addr.port());
-        let mut client = MongoClient::connect(
+        let mut client = MongoClient::connect_sync(
             &uri,
             MongoConnectOptions {
                 force_lax_tls: false,
@@ -2386,13 +2687,12 @@ mod tests {
                 allow_internal_ips: true,
             },
         )
-        .await
         .unwrap();
         let mut ping_cmd = BsonDoc::new();
         ping_cmd.insert("ping", 1i32);
-        let reply = client.run_command("admin", ping_cmd).await.unwrap();
+        let reply = client.run_command_sync("admin", ping_cmd).unwrap();
         assert!(is_ok_doc(&reply));
-        server.await.unwrap();
+        server.join().unwrap();
     }
 
     #[test]
@@ -2411,32 +2711,32 @@ mod tests {
         assert!(read_dns_name(&[0x80, b'a', 0], 0).is_err());
     }
 
-    #[tokio::test]
-    async fn concurrent_multihost_dial_races_seeds_and_fails_over() {
-        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    #[test]
+    fn concurrent_multihost_dial_races_seeds_and_fails_over() {
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_port = closed_listener.local_addr().unwrap().port();
         drop(closed_listener);
 
-        let live_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let live_port = live_listener.local_addr().unwrap().port();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = live_listener.accept().await.unwrap();
-            let (req_id, hello) = read_mock_op_msg(&mut sock).await;
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = live_listener.accept().unwrap();
+            let (req_id, hello) = read_mock_op_msg(&mut sock);
             assert_eq!(hello.get_i32("hello").unwrap(), 1);
             let mut hello_resp = BsonDoc::new();
             hello_resp.insert("ok", 1.0f64);
-            write_mock_op_msg(&mut sock, req_id, &hello_resp).await;
+            write_mock_op_msg(&mut sock, req_id, &hello_resp);
 
-            let (req_id, ping) = read_mock_op_msg(&mut sock).await;
+            let (req_id, ping) = read_mock_op_msg(&mut sock);
             assert_eq!(ping.get_i32("ping").unwrap(), 1);
             let mut ping_resp = BsonDoc::new();
             ping_resp.insert("ok", 1.0f64);
-            write_mock_op_msg(&mut sock, req_id, &ping_resp).await;
+            write_mock_op_msg(&mut sock, req_id, &ping_resp);
         });
 
         let uri = format!("mongodb://127.0.0.1:{closed_port},127.0.0.1:{live_port}/admin");
-        let mut client = MongoClient::connect(
+        let mut client = MongoClient::connect_sync(
             &uri,
             MongoConnectOptions {
                 force_lax_tls: false,
@@ -2446,13 +2746,12 @@ mod tests {
                 allow_internal_ips: true,
             },
         )
-        .await
         .unwrap();
         let mut ping_cmd = BsonDoc::new();
         ping_cmd.insert("ping", 1i32);
-        let reply = client.run_command("admin", ping_cmd).await.unwrap();
+        let reply = client.run_command_sync("admin", ping_cmd).unwrap();
         assert!(is_ok_doc(&reply));
-        server.await.unwrap();
+        server.join().unwrap();
 
         let unix_err = resolve_server_addresses(
             &[MongoHost::Unix("/tmp/mongodb.sock".to_string())],
@@ -2460,14 +2759,13 @@ mod tests {
             Some(Duration::from_secs(1)),
             None,
         )
-        .await
         .err()
         .expect("unix socket must be rejected");
         assert!(matches!(unix_err, MongoWireError::SsrfBlocked(_)));
     }
 
-    #[tokio::test]
-    async fn mongodb_post_connect_tls_or_wire_failure_is_not_connect_failure() {
+    #[test]
+    fn mongodb_post_connect_tls_or_wire_failure_is_not_connect_failure() {
         // Windows retries TCP SYN to a closed loopback port for ~2s before
         // returning WSAECONNREFUSED, so allow enough time to observe `Connect`.
         let opts = MongoConnectOptions {
@@ -2479,12 +2777,11 @@ mod tests {
         };
 
         // 1. Refused port is a pre-handshake Connect failure.
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_port = closed.local_addr().unwrap().port();
         drop(closed);
         let refused_uri = format!("mongodb://127.0.0.1:{closed_port}/admin");
         let refused_err = MongoClient::connect_inner(&refused_uri, opts.clone(), None)
-            .await
             .err()
             .expect("refused port must fail");
         assert!(
@@ -2494,22 +2791,21 @@ mod tests {
 
         // 2. TLS server failing after TCP accept must yield MongoWireError::Tls
         // (Neutral health), never Connect/ConnectTimeout.
-        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let tls_port = tls_listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = tls_listener.accept().await.unwrap();
-            let _ = sock.write_all(b"not-a-tls-record").await;
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = tls_listener.accept().unwrap();
+            let _ = sock.write_all(b"not-a-tls-record");
         });
         let tls_uri = format!("mongodb://127.0.0.1:{tls_port}/admin?tls=true");
         let tls_err = MongoClient::connect_inner(&tls_uri, opts, None)
-            .await
             .err()
             .expect("invalid TLS response must fail");
         assert!(
             matches!(tls_err, MongoWireError::Tls(_)),
             "post-connect TLS failure must not be classified as Connect, got {tls_err:?}"
         );
-        server.await.unwrap();
+        server.join().unwrap();
     }
 
     #[test]
@@ -2544,19 +2840,18 @@ Ethernet adapter Deutsch:
         );
     }
 
-    #[tokio::test]
-    async fn mongodb_ssrf_runs_before_circuit_breaker() {
+    #[test]
+    fn mongodb_ssrf_runs_before_circuit_breaker() {
         let scheduler = HostScheduler::for_test(8, 1, Duration::from_secs(60));
         scheduler.record_host_port_connect_failure("10.0.0.1", 27017);
         assert!(!scheduler.check_host_port("10.0.0.1", 27017));
 
-        let (valid, msg) = validate_mongodb_with_scheduler(
+        let (valid, msg) = validate_mongodb_with_scheduler_sync(
             "mongodb://user:pass@10.0.0.1:27017/admin",
             false,
             false,
             Some(&scheduler),
         )
-        .await
         .unwrap();
         assert!(!valid);
         assert_eq!(msg, SSRF_BLOCKED_MESSAGE);

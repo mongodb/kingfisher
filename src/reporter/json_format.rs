@@ -1,8 +1,7 @@
 use super::*;
 
 fn write_json_value(writer: &mut dyn std::io::Write, value: &serde_json::Value) -> Result<()> {
-    serde_json::to_writer(writer, value)?;
-    Ok(())
+    kingfisher_core::json_de::write_json(writer, value, false)
 }
 
 fn scan_scope(args: &cli::commands::scan::ScanArgs) -> Result<String> {
@@ -48,6 +47,12 @@ fn scan_scope(args: &cli::commands::scan::ScanArgs) -> Result<String> {
     if files.exclude_vendor {
         settings.extend_from_slice(b"\0exclude_vendor");
     }
+    if files.exclude_tests {
+        settings.extend_from_slice(b"\0exclude_tests");
+    }
+    if args.ignore_expired_certs {
+        settings.extend_from_slice(b"\0ignore_expired_certs");
+    }
     Ok(blake3::hash(&settings).to_hex().to_string())
 }
 
@@ -77,7 +82,7 @@ impl DetailsReporter {
         let envelope = self.build_report_envelope(args)?;
         let (rules, scan_scope, filtered_results) = self.snapshot_meta(args)?;
         let mut rule_ids: Vec<_> = rules.iter().map(|rule| rule.id()).collect();
-        rule_ids.sort_unstable();
+        kingfisher_core::sort_stable(&mut rule_ids);
         // Emit one compact report, including when no findings were found.
         // JSONL has a separate writer for streaming individual records.
         //
@@ -99,27 +104,27 @@ impl DetailsReporter {
             if idx > 0 {
                 buf.push(b',');
             }
-            let val = serde_json::to_value(record)?;
-            write_json_value(&mut buf, &val)?;
+            write_json_value(&mut buf, &record.to_json())?;
         }
         buf.push(b']');
         if let Some(access_map) = envelope.access_map.as_ref() {
             buf.extend_from_slice(br#","access_map":"#);
-            let val = serde_json::to_value(access_map)?;
+            let val =
+                serde_json::Value::Array(access_map.iter().map(AccessMapEntry::to_json).collect());
             write_json_value(&mut buf, &val)?;
         }
         if let Some(audit) = envelope.audit.as_ref() {
             buf.extend_from_slice(br#","audit":"#);
-            let val = serde_json::to_value(audit)?;
-            write_json_value(&mut buf, &val)?;
+            write_json_value(&mut buf, &audit.to_json())?;
         }
         if let Some(metadata) = envelope.metadata.as_ref() {
             buf.extend_from_slice(br#","metadata":"#);
-            let val = serde_json::to_value(metadata)?;
-            write_json_value(&mut buf, &val)?;
+            write_json_value(&mut buf, &metadata.to_json())?;
         }
         buf.extend_from_slice(br#","rule_ids":"#);
-        let val = serde_json::to_value(&rule_ids)?;
+        let val = serde_json::Value::Array(
+            rule_ids.into_iter().map(|id| serde_json::Value::String(id.to_owned())).collect(),
+        );
         write_json_value(&mut buf, &val)?;
         buf.extend_from_slice(br#","scan_scope":"#);
         write_json_value(&mut buf, &serde_json::Value::String(scan_scope))?;
@@ -145,30 +150,32 @@ impl DetailsReporter {
     ) -> Result<()> {
         let envelope = self.build_report_records(args)?;
         for record in envelope.findings {
-            let val = serde_json::to_value(&record)?;
-            write_json_value(writer, &val)?;
+            write_json_value(writer, &record.to_json())?;
             writeln!(writer)?;
         }
 
         if let Some(access_map) = envelope.access_map {
-            let payload = serde_json::json!({ "access_map": access_map });
+            let val =
+                serde_json::Value::Array(access_map.iter().map(AccessMapEntry::to_json).collect());
+            let payload = serde_json::json!({ "access_map": val });
             write_json_value(writer, &payload)?;
             writeln!(writer)?;
         }
 
         if let Some(audit) = envelope.audit {
+            let audit_val = audit.to_json();
             let payload = if audit.completed_at.is_some() {
                 let (rules, scan_scope, filtered_results) = self.snapshot_meta(args)?;
                 let mut rule_ids: Vec<_> = rules.iter().map(|rule| rule.id()).collect();
-                rule_ids.sort_unstable();
+                kingfisher_core::sort_stable(&mut rule_ids);
                 serde_json::json!({
-                    "audit": audit,
+                    "audit": audit_val,
                     "rule_ids": rule_ids,
                     "scan_scope": scan_scope,
                     "filtered_results": filtered_results,
                 })
             } else {
-                serde_json::json!({ "audit": audit })
+                serde_json::json!({ "audit": audit_val })
             };
             write_json_value(writer, &payload)?;
             writeln!(writer)?;
@@ -210,13 +217,13 @@ mod tests {
         reporter::styles::Styles,
         validation_body,
     };
+    use kingfisher_core::url::Url;
     use smallvec::smallvec;
     use std::{
         io::Cursor,
         path::PathBuf,
         sync::{Arc, Mutex},
     };
-    use url::Url;
 
     #[test]
     fn scan_scope_preserves_legacy_snapshots_until_new_filters_are_enabled() -> Result<()> {
@@ -227,6 +234,10 @@ mod tests {
         assert_eq!(scan_scope(&args)?, legacy);
         let mut scopes = std::collections::HashSet::from([legacy]);
         args.content_filtering_args.exclude_vendor = true;
+        assert!(scopes.insert(scan_scope(&args)?));
+        args.content_filtering_args.exclude_tests = true;
+        assert!(scopes.insert(scan_scope(&args)?));
+        args.ignore_expired_certs = true;
         assert!(scopes.insert(scan_scope(&args)?));
         Ok(())
     }
@@ -370,6 +381,7 @@ mod tests {
                 extraction_depth: 2,
                 exclude: Vec::new(), // Exclude patterns
                 exclude_vendor: false,
+                exclude_tests: false,
                 modified_after: None,
                 no_binary: true,
             },
@@ -399,6 +411,7 @@ mod tests {
             no_inline_ignore: false,
             no_ignore_if_contains: false,
             no_safe_list: false,
+            ignore_expired_certs: false,
             view_report_port: 7890,
             view_report_address: "127.0.0.1".to_string(),
             validation_timeout: 10,

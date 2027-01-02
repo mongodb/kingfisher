@@ -49,7 +49,7 @@ impl YamlTestFile {
     fn with_extension(content: &[u8], extension: &str) -> Self {
         use std::io::Write;
         let path = std::env::temp_dir()
-            .join(format!("kingfisher-yaml-loader-{}.{extension}", uuid::Uuid::new_v4()));
+            .join(format!("kingfisher-yaml-loader-{}.{extension}", crate::crypto::uuid_v4()));
         let mut file =
             std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
         file.write_all(content).unwrap();

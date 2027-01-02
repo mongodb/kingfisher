@@ -5,7 +5,7 @@ import { mkdir, open, stat } from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { renderReport } from './report.mjs';
-import { errorForReport, WorkbenchInputError, writePrivateFile } from './safety.mjs';
+import { assertDistinctOutputs, errorForReport, sameFile, WorkbenchInputError, writePrivateFile } from './safety.mjs';
 
 function json(response, status, body) {
   const payload = JSON.stringify(body);
@@ -53,19 +53,20 @@ export async function startReportServer({ entries, meta, revokeEntry, outPath, a
   auditPath = meta.revokeEnabled && meta.validate
     ? path.resolve(auditPath ?? path.join(path.dirname(outPath), `revocations-${crypto.randomUUID()}.jsonl`))
     : null;
-  if (auditPath === path.resolve(outPath)) throw new WorkbenchInputError('OUTPUT_COLLISION');
-  if (auditPath) await mkdir(path.dirname(auditPath), { recursive: true });
+  if (auditPath) {
+    await assertDistinctOutputs([outPath, auditPath]);
+    await mkdir(path.dirname(auditPath), { recursive: true });
+  }
   const auditHandle = auditPath ? await open(auditPath, 'ax', 0o600).catch((error) => {
     if (error.code === 'EEXIST') throw new WorkbenchInputError('AUDIT_EXISTS', { cause: error });
     throw error;
   }) : null;
   if (auditHandle) {
     try {
-      // Resolve filesystem aliases too (directory links and case-insensitive
-      // names), before a snapshot could replace this newly owned audit file.
+      // Recheck against the open handle in case the paths changed after preflight.
       const output = await stat(outPath, { bigint: true }).catch((error) => { if (error.code !== 'ENOENT') throw error; });
       const owned = output && await auditHandle.stat({ bigint: true });
-      if (output && output.dev === owned.dev && output.ino === owned.ino) throw new WorkbenchInputError('OUTPUT_COLLISION');
+      if (output && sameFile(output, owned)) throw new WorkbenchInputError('OUTPUT_COLLISION');
     } catch (error) { await auditHandle.close(); throw error; }
   }
   let auditWrites = Promise.resolve();

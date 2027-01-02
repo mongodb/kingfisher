@@ -1,8 +1,6 @@
 use anyhow::{Result, anyhow};
-use reqwest::{Client, StatusCode, header};
-use tracing::warn;
-
-use crate::cli::commands::access_map::AccessMapArgs;
+use kingfisher_scanner::validation::http_client::{Client, StatusCode, header};
+use log::warn;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
@@ -50,37 +48,26 @@ impl PlaidEnvironment {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let raw = super::read_credential_file(
-        args,
-        "Plaid credential file",
-        "Plaid access-map requires a credential file with client_id and secret",
-    )?;
+#[inline(never)]
+pub(super) fn map_access_from_credential_str(raw: &str) -> Result<AccessMapResult> {
     let json = super::parse_json_value(
         raw.as_bytes(),
         "Plaid credential file must be valid JSON with client_id and secret",
     )?;
+    let client_id = super::require_json_str(&json, "Plaid", "client_id")?;
+    let secret = super::require_json_str(&json, "Plaid", "secret")?;
 
-    let client_id = json
-        .get("client_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("Plaid credential JSON missing 'client_id'"))?;
-    let secret = json
-        .get("secret")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("Plaid credential JSON missing 'secret'"))?;
-
-    map_access_from_credentials(client_id, secret).await
+    map_access_from_credentials(client_id, secret)
 }
 
-pub async fn map_access_from_credentials(client_id: &str, secret: &str) -> Result<AccessMapResult> {
+pub fn map_access_from_credentials(client_id: &str, secret: &str) -> Result<AccessMapResult> {
     let client = super::build_http_client("Plaid", None)?;
 
     let mut risk_notes: Vec<String> = Vec::new();
     let mut permissions = PermissionSummary::default();
 
     // Detect environment by trying production -> development -> sandbox
-    let (env, institutions_total) = detect_environment(&client, client_id, secret).await?;
+    let (env, institutions_total) = detect_environment(&client, client_id, secret)?;
 
     risk_notes.push(format!("Plaid environment: {}", env.label()));
 
@@ -105,7 +92,7 @@ pub async fn map_access_from_credentials(client_id: &str, secret: &str) -> Resul
     }
 
     // Try item/get (will likely fail without an access_token, but that's fine)
-    match try_item_get(&client, client_id, secret, env).await {
+    match try_item_get(&client, client_id, secret, env) {
         Ok(()) => {
             risk_notes.push("item/get endpoint is reachable".to_string());
         }
@@ -168,7 +155,7 @@ pub async fn map_access_from_credentials(client_id: &str, secret: &str) -> Resul
 // API helpers
 // ---------------------------------------------------------------------------
 
-async fn detect_environment(
+fn detect_environment(
     client: &Client,
     client_id: &str,
     secret: &str,
@@ -176,7 +163,7 @@ async fn detect_environment(
     for env in
         [PlaidEnvironment::Production, PlaidEnvironment::Development, PlaidEnvironment::Sandbox]
     {
-        if let Ok(total) = try_institutions_get(client, client_id, secret, env).await {
+        if let Ok(total) = try_institutions_get(client, client_id, secret, env) {
             return Ok((env, Some(total)));
         }
     }
@@ -184,7 +171,7 @@ async fn detect_environment(
     Err(anyhow!("Plaid access-map: credentials not valid for production, development, or sandbox"))
 }
 
-async fn try_institutions_get(
+fn try_institutions_get(
     client: &Client,
     client_id: &str,
     secret: &str,
@@ -204,7 +191,7 @@ async fn try_institutions_get(
         .header(header::ACCEPT, "application/json")
         .json(&body);
     let (status, _, bytes) =
-        super::send_for_bytes(req, "Plaid access-map: failed to query institutions/get").await?;
+        super::send_for_bytes(req, "Plaid access-map: failed to query institutions/get")?;
 
     if status != StatusCode::OK {
         return Err(anyhow!(
@@ -218,7 +205,7 @@ async fn try_institutions_get(
     Ok(super::json_i64(&v, "total").unwrap_or(0))
 }
 
-async fn try_item_get(
+fn try_item_get(
     client: &Client,
     client_id: &str,
     secret: &str,
@@ -235,8 +222,7 @@ async fn try_item_get(
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/json")
         .json(&body);
-    let (status, _, _) =
-        super::send_for_bytes(req, "Plaid access-map: failed to query item/get").await?;
+    let (status, _, _) = super::send_for_bytes(req, "Plaid access-map: failed to query item/get")?;
 
     if status.is_success() {
         Ok(())

@@ -10,17 +10,19 @@ impl DetailsReporter {
     ) -> Result<()> {
         let envelope = self.build_report_records(args)?;
         for record in envelope.findings {
-            let bytes = encode_json_object_to_bson(&serde_json::to_value(&record)?)?;
+            let bytes = encode_json_object_to_bson(&record.to_json())?;
             writer.write_all(&bytes)?;
         }
 
         if let Some(access_map) = envelope.access_map {
-            let bytes =
-                encode_json_object_to_bson(&serde_json::json!({ "access_map": access_map }))?;
+            let val =
+                serde_json::Value::Array(access_map.iter().map(AccessMapEntry::to_json).collect());
+            let bytes = encode_json_object_to_bson(&serde_json::json!({ "access_map": val }))?;
             writer.write_all(&bytes)?;
         }
         if let Some(audit) = envelope.audit {
-            let bytes = encode_json_object_to_bson(&serde_json::json!({ "audit": audit }))?;
+            let bytes =
+                encode_json_object_to_bson(&serde_json::json!({ "audit": audit.to_json() }))?;
             writer.write_all(&bytes)?;
         }
         Ok(())

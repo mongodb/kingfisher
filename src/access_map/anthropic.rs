@@ -2,11 +2,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use jiff::{SignedDuration, Timestamp};
-use reqwest::{Client, header};
+use kingfisher_scanner::validation::http_client::{Client, Response, header};
+use log::warn;
 use serde_json::Value;
-use tracing::warn;
-
-use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -141,33 +139,29 @@ struct KeyIntrospection {
     created_at: Option<String>,
 }
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args.credential_path.as_deref().context(
-        "Anthropic access-map requires a credential file or a validated token from scan results",
-    )?;
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read Anthropic token from {}", path.display()))?;
-    map_access_from_credential_at(&raw, ANTHROPIC_API).await
+#[inline(never)]
+pub(super) fn map_access_from_credential_str(raw: &str) -> Result<AccessMapResult> {
+    map_access_from_credential_at(raw, ANTHROPIC_API)
 }
 
-async fn map_access_from_credential_at(raw: &str, api_base: &str) -> Result<AccessMapResult> {
+fn map_access_from_credential_at(raw: &str, api_base: &str) -> Result<AccessMapResult> {
     let raw = raw.trim();
     if !raw.starts_with('{') {
-        return map_access_from_token_at(raw, None, api_base).await;
+        return map_access_from_token_at(raw, None, api_base);
     }
     let credential = super::parse_json_value(raw.as_bytes(), "")
         .and_then(|v| AnthropicCredentialFile::from_value(&v))
         .map_err(|_| {
             anyhow!("Invalid Anthropic credential JSON; expected a token and optional audit fields")
         })?;
-    map_access_from_token_at(credential.token.trim(), credential.key_history()?, api_base).await
+    map_access_from_token_at(credential.token.trim(), credential.key_history()?, api_base)
 }
 
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_at(token, None, ANTHROPIC_API).await
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+    map_access_from_token_at(token, None, ANTHROPIC_API)
 }
 
-async fn map_access_from_token_at(
+fn map_access_from_token_at(
     token: &str,
     key_history: Option<AnthropicKeyHistory<'_>>,
     api_base: &str,
@@ -175,10 +169,10 @@ async fn map_access_from_token_at(
     let client = super::build_http_client("Anthropic", None)?;
 
     let usage = match &key_history {
-        Some(history) => fetch_recent_key_usage(&client, api_base, token, history).await,
+        Some(history) => fetch_recent_key_usage(&client, api_base, token, history),
         None => None,
     };
-    let mut result = map_access_with_client(&client, token, api_base).await?;
+    let mut result = map_access_with_client(&client, token, api_base)?;
     if let (Some(history), Some((bucket_start, source)), Some(details)) =
         (key_history, usage, &mut result.token_details)
         && details.user_id.as_deref().is_none_or(|id| id == history.key_id)
@@ -192,7 +186,7 @@ async fn map_access_from_token_at(
     Ok(result)
 }
 
-async fn fetch_recent_key_usage(
+fn fetch_recent_key_usage(
     client: &Client,
     api_base: &str,
     token: &str,
@@ -216,9 +210,8 @@ async fn fetch_recent_key_usage(
         .header("anthropic-version", AUDIT_API_VERSION)
         .timeout(AUDIT_REQUEST_TIMEOUT)
         .send()
-        .await
         .ok()?;
-    let key = read_audit_json(response).await?;
+    let key = read_audit_json(response)?;
     let (prefix, suffix) = json_str(&key, "partial_key_hint")?.split_once("...")?;
     if json_str(&key, "id") != Some(history.key_id)
         || prefix.is_empty()
@@ -238,8 +231,7 @@ async fn fetch_recent_key_usage(
         starting_at,
         ending_at,
         &HOURLY_USAGE,
-    )
-    .await?;
+    )?;
     let minute = fetch_usage_bucket(
         client,
         api_base,
@@ -248,12 +240,11 @@ async fn fetch_recent_key_usage(
         hour,
         hour + HOURLY_USAGE.duration,
         &MINUTE_USAGE,
-    )
-    .await;
+    );
     Some(minute.map_or((hour, HOURLY_USAGE.source), |start| (start, MINUTE_USAGE.source)))
 }
 
-async fn fetch_usage_bucket(
+fn fetch_usage_bucket(
     client: &Client,
     api_base: &str,
     audit_token: &header::HeaderValue,
@@ -279,9 +270,8 @@ async fn fetch_usage_bucket(
             ("limit", "1"),
         ])
         .send()
-        .await
         .ok()?;
-    let report = read_audit_json(response).await?;
+    let report = read_audit_json(response)?;
     let [row] = report.get("data").and_then(Value::as_array)?.as_slice() else { return None };
     let bucket_start: Timestamp = json_str(row, "starting_at")?.parse().ok()?;
     let bucket_end: Timestamp = json_str(row, "ending_at")?.parse().ok()?;
@@ -301,41 +291,31 @@ async fn fetch_usage_bucket(
 }
 
 #[inline(never)]
-async fn read_audit_json(mut response: reqwest::Response) -> Option<Value> {
+fn read_audit_json(response: Response) -> Option<Value> {
     if !response.status().is_success() {
         return None;
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if body.len().saturating_add(chunk.len()) > MAX_AUDIT_RESPONSE_BYTES {
-            return None;
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = response.read_limited(MAX_AUDIT_RESPONSE_BYTES).ok()?;
     super::parse_json_value(&body, "").ok()
 }
 
-async fn map_access_with_client(
-    client: &Client,
-    token: &str,
-    api_base: &str,
-) -> Result<AccessMapResult> {
+fn map_access_with_client(client: &Client, token: &str, api_base: &str) -> Result<AccessMapResult> {
     let mut risk_notes = Vec::new();
     let mut roles = Vec::new();
     let mut permissions = PermissionSummary::default();
     let mut resources = Vec::new();
-    let key_info = fetch_key_permissions(client, token, api_base).await.unwrap_or_else(|err| {
+    let key_info = fetch_key_permissions(client, token, api_base).unwrap_or_else(|err| {
         warn!("Anthropic access-map: key permission lookup failed: {err}");
         risk_notes.push(format!("Current key identity and permissions are unknown: {err}"));
         KeyIntrospection::default()
     });
-    let visible_api_keys = list_api_keys(client, token, api_base).await.unwrap_or_else(|err| {
+    let visible_api_keys = list_api_keys(client, token, api_base).unwrap_or_else(|err| {
         warn!("Anthropic access-map: API key inventory lookup failed: {err}");
         Vec::new()
     });
     let mut token_scopes = key_info.permissions.clone();
 
-    let models = match list_models(client, token, api_base).await {
+    let models = match list_models(client, token, api_base) {
         Ok(models) => {
             permissions.read_only.push("models:list".to_string());
             models
@@ -354,8 +334,7 @@ async fn map_access_with_client(
         permissions: vec![format!("token:{token_kind}")],
     });
 
-    token_scopes.sort();
-    token_scopes.dedup();
+    kingfisher_core::sort_dedup(&mut token_scopes);
     for scope in &token_scopes {
         roles.push(RoleBinding {
             name: format!("permission:{scope}"),
@@ -431,8 +410,7 @@ async fn map_access_with_client(
         risk_notes.push("No models were enumerable for this key".to_string());
     }
 
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    kingfisher_core::sort_dedup(&mut permissions.read_only);
 
     let severity = derive_severity(&permissions);
 
@@ -472,7 +450,7 @@ async fn map_access_with_client(
 }
 
 #[inline(never)]
-async fn anthropic_get_optional_json(
+fn anthropic_get_optional_json(
     client: &Client,
     url: &str,
     token: &str,
@@ -486,15 +464,14 @@ async fn anthropic_get_optional_json(
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header(header::ACCEPT, "application/json"),
         fetch_err,
-    )
-    .await?;
+    )?;
     if !status.is_success() {
         return Ok(None);
     }
     super::parse_json_value(&body, parse_err).map(Some)
 }
 
-async fn list_models(client: &Client, token: &str, api_base: &str) -> Result<Vec<AnthropicModel>> {
+fn list_models(client: &Client, token: &str, api_base: &str) -> Result<Vec<AnthropicModel>> {
     let body = super::send_for_json(
         client
             .get(format!("{api_base}/models"))
@@ -504,8 +481,7 @@ async fn list_models(client: &Client, token: &str, api_base: &str) -> Result<Vec
         "Anthropic access-map: failed to list models",
         "Anthropic access-map: model listing failed with",
         "Anthropic access-map: invalid model list JSON",
-    )
-    .await?;
+    )?;
     Ok(json_array(&body, "data")
         .iter()
         .map(|item| AnthropicModel {
@@ -525,18 +501,12 @@ fn detect_token_type(token: &str) -> &'static str {
     }
 }
 
-async fn fetch_key_permissions(
-    client: &Client,
-    token: &str,
-    api_base: &str,
-) -> Result<KeyIntrospection> {
+fn fetch_key_permissions(client: &Client, token: &str, api_base: &str) -> Result<KeyIntrospection> {
     if let Ok(Some(key)) = fetch_permissions_from_endpoint(
         client,
         token,
         &format!("{api_base}/organizations/api_keys/me"),
-    )
-    .await
-    {
+    ) {
         return Ok(KeyIntrospection {
             permissions: key.permissions,
             id: key.id,
@@ -546,7 +516,7 @@ async fn fetch_key_permissions(
     }
 
     if let Ok(Some(key)) =
-        fetch_permissions_from_endpoint(client, token, &format!("{api_base}/api_keys/me")).await
+        fetch_permissions_from_endpoint(client, token, &format!("{api_base}/api_keys/me"))
     {
         return Ok(KeyIntrospection {
             permissions: key.permissions,
@@ -563,34 +533,28 @@ async fn fetch_key_permissions(
     ))
 }
 
-async fn list_api_keys(
-    client: &Client,
-    token: &str,
-    api_base: &str,
-) -> Result<Vec<AnthropicApiKey>> {
+fn list_api_keys(client: &Client, token: &str, api_base: &str) -> Result<Vec<AnthropicApiKey>> {
     let Some(body) = anthropic_get_optional_json(
         client,
         &format!("{api_base}/organizations/api_keys"),
         token,
         "Anthropic access-map: failed to list organization API keys",
         "Anthropic access-map: invalid organization API key list JSON",
-    )
-    .await?
+    )?
     else {
         return Ok(Vec::new());
     };
     Ok(json_array(&body, "data").iter().map(AnthropicApiKey::from_value).collect())
 }
 
-async fn fetch_permissions_from_endpoint(
+fn fetch_permissions_from_endpoint(
     client: &Client,
     token: &str,
     url: &str,
 ) -> Result<Option<AnthropicApiKey>> {
     let fetch_err = format!("Anthropic access-map: failed to query {url}");
     let parse_err = format!("Anthropic access-map: invalid API key JSON from {url}");
-    let Some(body) =
-        anthropic_get_optional_json(client, url, token, &fetch_err, &parse_err).await?
+    let Some(body) = anthropic_get_optional_json(client, url, token, &fetch_err, &parse_err)?
     else {
         return Ok(None);
     };
@@ -627,7 +591,7 @@ mod tests {
             .mount(&server)
             .await;
         // Anthropic retains a partial result when optional inventory calls fail.
-        super::map_access_from_token_at("test-token", None, &server.uri()).await.unwrap();
+        super::map_access_from_token_at("test-token", None, &server.uri()).unwrap();
         assert!(!server.received_requests().await.unwrap().is_empty());
         assert!(destination.received_requests().await.unwrap().is_empty());
     }
@@ -758,7 +722,7 @@ mod tests {
         .await;
         let raw =
             json!({"token": "test-key", "key_id": TEST_KEY_ID, "audit_token": TEST_AUDIT_TOKEN});
-        let result = map_access_from_credential_at(&raw.to_string(), &server.uri()).await.unwrap();
+        let result = map_access_from_credential_at(&raw.to_string(), &server.uri()).unwrap();
         assert_eq!(
             result.token_details.as_ref().unwrap().last_used_at.as_deref(),
             Some(crate::util::format_rfc3339_secs(minute).as_str())
@@ -812,8 +776,7 @@ mod tests {
             mount_audit_key(&server, matching_audit_key()).await;
             mount_usage(&server, "1h", response).await;
             let raw = json!({"token": "test-key", "key_id": TEST_KEY_ID, "audit_token": TEST_AUDIT_TOKEN});
-            let result =
-                map_access_from_credential_at(&raw.to_string(), &server.uri()).await.unwrap();
+            let result = map_access_from_credential_at(&raw.to_string(), &server.uri()).unwrap();
             assert!(result.token_details.unwrap().last_used_at.is_none());
             assert!(result.provider_metadata.is_none());
             assert!(result.resources.iter().any(|resource| resource.name == "test-model"));
@@ -846,8 +809,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let raw = json!({"token": "test-key", "key_id": TEST_KEY_ID, "audit_token": TEST_AUDIT_TOKEN});
-            let result =
-                map_access_from_credential_at(&raw.to_string(), &server.uri()).await.unwrap();
+            let result = map_access_from_credential_at(&raw.to_string(), &server.uri()).unwrap();
             let token = result.token_details.unwrap();
             assert!(token.user_id.is_none());
             assert!(token.last_used_at.is_none());
@@ -864,7 +826,7 @@ mod tests {
             json!({"data": []}),
         )
         .await;
-        let result = map_access_from_credential_at("test-key\n", &server.uri()).await.unwrap();
+        let result = map_access_from_credential_at("test-key\n", &server.uri()).unwrap();
         assert!(result.token_details.unwrap().last_used_at.is_none());
         assert_eq!(server.received_requests().await.unwrap().len(), 4);
         server.verify().await;
@@ -878,8 +840,7 @@ mod tests {
             ResponseTemplate::new(200).set_body_string("invalid JSON"),
         ] {
             let server = inventory_server(response, json!({"data": []})).await;
-            let result =
-                map_access_with_client(&Client::new(), "test-key", &server.uri()).await.unwrap();
+            let result = map_access_with_client(&Client::new(), "test-key", &server.uri()).unwrap();
 
             assert!(!result.permissions.read_only.iter().any(|value| value == "models:list"));
             assert!(!result.resources.iter().any(|resource| resource.resource_type == "model"));
@@ -900,8 +861,7 @@ mod tests {
             json!({"data": []}),
         )
         .await;
-        let result =
-            map_access_with_client(&Client::new(), "test-key", &server.uri()).await.unwrap();
+        let result = map_access_with_client(&Client::new(), "test-key", &server.uri()).unwrap();
 
         assert!(result.permissions.read_only.iter().any(|value| value == "models:list"));
         assert!(!result.resources.iter().any(|resource| resource.resource_type == "model"));
@@ -923,8 +883,7 @@ mod tests {
             }]}),
         )
         .await;
-        let result =
-            map_access_with_client(&Client::new(), "test-key", &server.uri()).await.unwrap();
+        let result = map_access_with_client(&Client::new(), "test-key", &server.uri()).unwrap();
 
         let token = result.token_details.as_ref().unwrap();
         assert!(token.user_id.is_none());
@@ -973,8 +932,7 @@ mod tests {
             ResponseTemplate::new(200).set_body_json(json!({"data": []})),
         )
         .await;
-        let result =
-            map_access_with_client(&Client::new(), "test-key", &server.uri()).await.unwrap();
+        let result = map_access_with_client(&Client::new(), "test-key", &server.uri()).unwrap();
 
         let token = result.token_details.as_ref().unwrap();
         assert_eq!(token.user_id.as_deref(), Some("current-key"));

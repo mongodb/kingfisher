@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 
-use clap::{Args, ValueHint};
-use tracing::warn;
-use url::Url;
+use kingfisher_core::url::Url;
+use log::warn;
 
 use crate::{
     cli::commands::{
@@ -22,379 +21,239 @@ const DEFAULT_BITBUCKET_API_URL: &str = "https://api.bitbucket.org/2.0/";
 const DEFAULT_AZURE_BASE_URL: &str = "https://dev.azure.com/";
 const DEFAULT_SLACK_API_URL: &str = "https://slack.com/api/";
 const DEFAULT_TEAMS_API_URL: &str = "https://graph.microsoft.com/";
-const DEFAULT_POSTMAN_API_URL: &str = "https://api.getpostman.com/";
 
 // -----------------------------------------------------------------------------
 // Inputs
 // -----------------------------------------------------------------------------
-#[derive(Args, Debug, Clone)]
-#[command(group(
-    clap::ArgGroup::new("jira_selection")
-        .args(["jql", "jira_walk_projects"])
-        .multiple(true)
-))]
+#[derive(Debug, Clone)]
 pub struct InputSpecifierArgs {
     /// Scan a file, directory, local Git repository, or HTTP(S)/SSH repository URL
-    #[arg(num_args = 0.., value_hint = ValueHint::AnyPath)]
     pub path_inputs: Vec<PathBuf>,
 
     /// Deprecated: clone an HTTP(S) or SSH repository URL. Prefer positional targets.
     /// SSH accepts ssh:// or git@host:path and requires OpenSSH with configured keys/agent.
-    #[arg(long = "git-url", value_hint = ValueHint::Url)]
     pub git_url: Vec<GitUrl>,
 
     /// Parent directory for cloned Git repositories and scan artifacts
-    #[arg(long = "git-clone-dir", value_hint = ValueHint::DirPath, help_heading = "Git Options")]
     pub git_clone_dir: Option<PathBuf>,
 
     /// Keep cloned Git repositories on disk after the scan completes
-    #[arg(long = "keep-clones", default_value_t = false, help_heading = "Git Options")]
     pub keep_clones: bool,
 
     /// Limit the number of GitHub/GitLab repositories cloned during enumeration
-    #[arg(long = "repo-clone-limit", value_name = "COUNT")]
     pub repo_clone_limit: Option<usize>,
 
     /// Include contributor repositories when scanning GitHub or GitLab git URLs
-    #[arg(long = "include-contributors", default_value_t = false)]
     pub include_contributors: bool,
 
     // Hidden legacy provider flags (kept for backward compatibility; prefer `scan <provider>`).
-    #[arg(long, hide = true)]
     pub github_user: Vec<String>,
 
     /// Include public gists when enumerating GitHub users.
-    #[arg(skip)]
     pub github_include_gists: bool,
 
-    #[arg(long, alias = "github-org", hide = true)]
     pub github_organization: Vec<String>,
 
-    #[arg(
-        long = "github-exclude",
-        alias = "github-exclude-repo",
-        value_name = "OWNER/REPO",
-        hide = true
-    )]
     pub github_exclude: Vec<String>,
 
-    #[arg(long, alias = "all-github-orgs", requires = "github_api_url", hide = true)]
     pub all_github_organizations: bool,
 
-    #[arg(long, alias = "api-url", default_value = DEFAULT_GITHUB_API_URL, hide = true)]
     pub github_api_url: Url,
 
-    #[arg(long, default_value_t = GitHubRepoType::Source, hide = true)]
     pub github_repo_type: GitHubRepoType,
 
     /// Scan public GitHub events for these users.
-    #[arg(skip)]
     pub github_event_user: Vec<String>,
 
     /// Look back this many hours when scanning public GitHub events.
-    #[arg(skip)]
     pub github_event_lookback_hours: u64,
 
     // GitLab Options
-    #[arg(long, hide = true)]
     pub gitlab_user: Vec<String>,
 
     /// Include snippets when enumerating GitLab sources.
-    #[arg(skip)]
     pub gitlab_include_snippets: bool,
 
-    #[arg(long, alias = "gitlab-group", hide = true)]
     pub gitlab_group: Vec<String>,
 
-    #[arg(
-        long = "gitlab-exclude",
-        alias = "gitlab-exclude-project",
-        alias = "gitlab-exclude-repo",
-        value_name = "GROUP/PROJECT",
-        hide = true
-    )]
     pub gitlab_exclude: Vec<String>,
 
-    #[arg(long, alias = "all-gitlab-groups", requires = "gitlab_api_url", hide = true)]
     pub all_gitlab_groups: bool,
 
-    #[arg(long, alias = "gitlab-api-url", default_value = DEFAULT_GITLAB_API_URL, hide = true)]
     pub gitlab_api_url: Url,
 
-    #[arg(long, default_value_t = GitLabRepoType::All, hide = true)]
     pub gitlab_repo_type: GitLabRepoType,
 
-    #[arg(long, alias = "include-subgroups", hide = true)]
     pub gitlab_include_subgroups: bool,
 
     // Hugging Face Options
-    #[arg(long = "huggingface-user", hide = true)]
     pub huggingface_user: Vec<String>,
 
-    #[arg(long = "huggingface-organization", alias = "huggingface-org", hide = true)]
     pub huggingface_organization: Vec<String>,
 
-    #[arg(long = "huggingface-model", hide = true)]
     pub huggingface_model: Vec<String>,
 
-    #[arg(long = "huggingface-dataset", hide = true)]
     pub huggingface_dataset: Vec<String>,
 
-    #[arg(long = "huggingface-space", hide = true)]
     pub huggingface_space: Vec<String>,
 
-    #[arg(long = "huggingface-bucket", alias = "hf-bucket", hide = true)]
     pub huggingface_bucket: Vec<String>,
 
-    #[arg(long = "huggingface-exclude", value_name = "IDENTIFIER", hide = true)]
     pub huggingface_exclude: Vec<String>,
 
     // Gitea Options
-    #[arg(long, hide = true)]
     pub gitea_user: Vec<String>,
 
-    #[arg(long, alias = "gitea-org", hide = true)]
     pub gitea_organization: Vec<String>,
 
-    #[arg(
-        long = "gitea-exclude",
-        alias = "gitea-exclude-repo",
-        value_name = "OWNER/REPO",
-        hide = true
-    )]
     pub gitea_exclude: Vec<String>,
 
-    #[arg(long, alias = "all-gitea-orgs", hide = true)]
     pub all_gitea_organizations: bool,
 
-    #[arg(long, alias = "gitea-api-url", default_value = DEFAULT_GITEA_API_URL, hide = true)]
     pub gitea_api_url: Url,
 
-    #[arg(long, default_value_t = GiteaRepoType::Source, hide = true)]
     pub gitea_repo_type: GiteaRepoType,
 
     // Bitbucket Options
-    #[arg(long, hide = true)]
     pub bitbucket_user: Vec<String>,
 
     /// Include snippets when enumerating Bitbucket sources.
-    #[arg(skip)]
     pub bitbucket_include_snippets: bool,
 
-    #[arg(long, alias = "bitbucket-workspace", alias = "bitbucket-team", hide = true)]
     pub bitbucket_workspace: Vec<String>,
 
-    #[arg(long, alias = "bitbucket-project", hide = true)]
     pub bitbucket_project: Vec<String>,
 
-    #[arg(long = "bitbucket-exclude", value_name = "OWNER/REPO", hide = true)]
     pub bitbucket_exclude: Vec<String>,
 
-    #[arg(long, alias = "all-bitbucket-workspaces", requires = "bitbucket_api_url", hide = true)]
     pub all_bitbucket_workspaces: bool,
 
-    #[arg(long, default_value = DEFAULT_BITBUCKET_API_URL, hide = true)]
     pub bitbucket_api_url: Url,
 
-    #[arg(long, default_value_t = BitbucketRepoType::Source, hide = true)]
     pub bitbucket_repo_type: BitbucketRepoType,
 
-    #[command(flatten)]
     pub bitbucket_auth: BitbucketAuthArgs,
 
     // Azure DevOps Options
-    #[arg(long = "azure-organization", hide = true)]
     pub azure_organization: Vec<String>,
 
-    #[arg(long = "azure-project", value_name = "ORGANIZATION/PROJECT", hide = true)]
     pub azure_project: Vec<String>,
 
-    #[arg(
-        long = "azure-exclude",
-        alias = "azure-exclude-repo",
-        value_name = "ORGANIZATION/PROJECT/REPOSITORY",
-        hide = true
-    )]
     pub azure_exclude: Vec<String>,
 
-    #[arg(long = "all-azure-projects", hide = true)]
     pub all_azure_projects: bool,
 
-    #[arg(long = "azure-base-url", default_value = DEFAULT_AZURE_BASE_URL, hide = true)]
     pub azure_base_url: Url,
 
-    #[arg(long = "azure-repo-type", default_value_t = AzureRepoType::Source, hide = true)]
     pub azure_repo_type: AzureRepoType,
 
     // Jira / Confluence / Slack / Teams / Postman / Object storage / Docker legacy flags
-    #[arg(long, requires = "jira_selection", hide = true)]
     pub jira_url: Option<Url>,
 
-    #[arg(long, requires = "jira_url", hide = true)]
     pub jql: Option<String>,
 
-    #[arg(long = "jira-include-comments", requires = "jira_url", hide = true)]
     pub jira_include_comments: bool,
 
-    #[arg(long = "jira-include-changelog", requires = "jira_url", hide = true)]
     pub jira_include_changelog: bool,
 
-    #[arg(long = "jira-include-attachments", requires = "jira_url", hide = true)]
     pub jira_include_attachments: bool,
 
-    #[arg(long = "jira-include-project-properties", requires = "jira_url", hide = true)]
     pub jira_include_project_properties: bool,
 
-    #[arg(long = "jira-walk-project", requires = "jira_url", hide = true)]
     pub jira_walk_projects: Vec<String>,
 
-    #[arg(long = "jira-max-issue-number", requires = "jira_walk_projects", hide = true)]
     pub jira_max_issue_number: Option<u64>,
 
-    #[arg(long, requires = "cql", hide = true)]
     pub confluence_url: Option<Url>,
 
-    #[arg(long, requires = "confluence_url", hide = true)]
     pub cql: Option<String>,
 
     /// Extra Confluence content to fetch for each page; set by `scan confluence`.
-    #[arg(skip)]
     pub confluence_options: crate::confluence::ConfluenceFetchOptions,
 
-    #[arg(long, hide = true)]
     pub slack_query: Option<String>,
 
-    #[arg(long, default_value = DEFAULT_SLACK_API_URL, hide = true)]
     pub slack_api_url: Url,
 
-    #[arg(long, hide = true)]
     pub teams_query: Option<String>,
 
-    #[arg(long, default_value = DEFAULT_TEAMS_API_URL, hide = true)]
     pub teams_api_url: Url,
 
-    #[arg(long = "postman-workspace", value_name = "ID_OR_URL", hide = true)]
     pub postman_workspaces: Vec<String>,
 
-    #[arg(long = "postman-collection", value_name = "UID_OR_URL", hide = true)]
     pub postman_collections: Vec<String>,
 
-    #[arg(long = "postman-environment", value_name = "UID", hide = true)]
     pub postman_environments: Vec<String>,
 
-    #[arg(
-        long = "postman-all",
-        hide = true,
-        conflicts_with_all = ["postman_workspaces", "postman_collections", "postman_environments"],
-    )]
     pub postman_all: bool,
 
-    #[arg(long = "postman-include-mocks-monitors", hide = true)]
     pub postman_include_mocks_monitors: bool,
 
-    #[arg(long = "postman-api-url", default_value = DEFAULT_POSTMAN_API_URL, hide = true)]
     pub postman_api_url: Url,
 
-    #[arg(long, default_value_t = 100, hide = true)]
     pub max_results: usize,
 
-    #[arg(long, hide = true)]
     pub s3_bucket: Option<String>,
 
-    #[arg(long, requires = "s3_bucket", hide = true)]
     pub s3_prefix: Option<String>,
 
     /// Optional bucket listing checkpoints and content cache
-    #[arg(skip)]
     pub object_cache_dir: Option<PathBuf>,
 
-    #[arg(long, requires = "s3_bucket", hide = true)]
     pub role_arn: Option<String>,
 
-    #[arg(long, requires = "s3_bucket", hide = true)]
     pub aws_local_profile: Option<String>,
 
-    #[arg(long, hide = true)]
     pub gcs_bucket: Option<String>,
 
-    #[arg(long, requires = "gcs_bucket", hide = true)]
     pub gcs_prefix: Option<String>,
 
-    #[arg(long, requires = "gcs_bucket", hide = true)]
     pub gcs_service_account: Option<PathBuf>,
 
     /// Azure Blob Storage container URL
-    #[arg(skip)]
     pub azure_blob: Option<Url>,
 
-    #[arg(long = "docker-image", hide = true)]
     pub docker_image: Vec<String>,
 
     /// Docker image archives provided by the docker subcommand
-    #[arg(skip)]
     pub docker_archive: Vec<PathBuf>,
 
     /// Select how to clone Git repositories
-    #[arg(long, default_value_t=GitCloneMode::Bare, alias="git-clone-mode")]
     pub git_clone: GitCloneMode,
 
     /// Scan full Git history (restricted to --branch when set), or only the selected
     /// snapshot/working tree with "none". --since-commit bounds the history range;
     /// staged and branch-root options retain their diff scope.
-    #[arg(long, default_value_t=GitHistoryMode::Full)]
     pub git_history: GitHistoryMode,
 
     /// Include detailed Git commit context (author, committer and date) for findings.
     /// Set to 'false' to omit those details; repository links, commit IDs and file paths remain.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, help_heading = "Git Options")]
     pub commit_metadata: bool,
 
     /// Also scan repository host artifacts like issues, wikis, and gists/snippets
-    #[arg(long, help_heading = "Git Options")]
     pub repo_artifacts: bool,
 
     /// Enable or disable scanning nested git repositories
-    #[arg(long, default_value_t = true)]
     pub scan_nested_repos: bool,
 
     /// Scan commits reachable from all refs and HEAD (or only --branch when set),
     /// excluding this ref and its ancestors. With --git-history none, scan only
     /// the net tree diff to --branch (default HEAD) instead.
-    #[arg(long = "since-commit", value_name = "GIT-REF", help_heading = "Git Options")]
     pub since_commit: Option<String>,
 
     /// Scan Git commits from the last N whole hours, using committer timestamps.
     /// Walk all refs and HEAD unless --branch is set. Requires --git-history full.
-    #[arg(
-        long, value_name = "HOURS", help_heading = "Git Options",
-        value_parser = clap::value_parser!(u32).range(1..),
-        conflicts_with_all = ["since_commit", "staged", "branch_root", "branch_root_commit"]
-    )]
     pub since_hours: Option<u32>,
 
     /// Inclusive Unix timestamp bounds, fixed once at scan start for every repository.
-    #[arg(skip)]
     pub history_time_range: Option<(i64, i64)>,
 
     /// Scan only staged changes by synthesizing a temporary commit and diffing it
     /// against the current HEAD (or an empty tree when no commits exist).
-    #[arg(
-        long,
-        help_heading = "Git Options",
-        conflicts_with = "branch_root",
-        conflicts_with = "branch_root_commit"
-    )]
     pub staged: bool,
 
     /// Branch, tag, or commit whose reachable history to scan or to compare against.
     /// Use --git-history none to scan only its snapshot. Diff comparisons default to HEAD.
-    #[arg(
-        long,
-        value_name = "GIT-REF",
-        help_heading = "Git Options",
-        alias = "ref",
-        visible_alias = "ref"
-    )]
     pub branch: Option<String>,
 
     /// Treat the `--branch` commit or ref as the inclusive root for the scan.
@@ -403,24 +262,11 @@ pub struct InputSpecifierArgs {
     /// through the current HEAD of the repository, ensuring the chosen commit
     /// and every descendant is scanned exactly once. Providing
     /// `--branch-root-commit` will also enable this behaviour automatically.
-    #[arg(
-        long = "branch-root",
-        help_heading = "Git Options",
-        requires = "branch",
-        conflicts_with = "since_commit",
-        action = clap::ArgAction::SetTrue
-    )]
     pub branch_root: bool,
 
     /// Explicit commit or ref to use as the inclusive branch root. Supplying
     /// this flag implicitly enables branch-root scanning even if `--branch-root`
     /// is omitted.
-    #[arg(
-        long = "branch-root-commit",
-        value_name = "GIT-REF",
-        help_heading = "Git Options",
-        conflicts_with = "since_commit"
-    )]
     pub branch_root_commit: Option<String>,
 }
 
@@ -459,6 +305,34 @@ impl InputSpecifierArgs {
             || !self.azure_organization.is_empty()
             || !self.azure_project.is_empty()
             || self.all_azure_projects
+    }
+
+    /// Whether any remote provider, cloud bucket, container image, or remote Git URL is configured.
+    pub fn has_remote_inputs(&self) -> bool {
+        self.has_repository_discovery()
+            || !self.git_url.is_empty()
+            || !self.github_event_user.is_empty()
+            || !self.huggingface_bucket.is_empty()
+            || self.jira_url.is_some()
+            || self.confluence_url.is_some()
+            || self.slack_query.is_some()
+            || self.teams_query.is_some()
+            || !self.postman_workspaces.is_empty()
+            || !self.postman_collections.is_empty()
+            || !self.postman_environments.is_empty()
+            || self.postman_all
+            || self.s3_bucket.is_some()
+            || self.gcs_bucket.is_some()
+            || self.azure_blob.is_some()
+            || !self.docker_image.is_empty()
+            || self.path_inputs.iter().any(|p| {
+                p.to_str().is_some_and(|s| {
+                    s.starts_with("http://")
+                        || s.starts_with("https://")
+                        || s.starts_with("ssh://")
+                        || s.starts_with("git@")
+                })
+            })
     }
 
     /// Return true when any non-local scan source has been configured.
@@ -695,30 +569,19 @@ fn warn_deprecated_provider(provider: &str, guidance: &str) {
 // -----------------------------------------------------------------------------
 // Content Filtering
 // -----------------------------------------------------------------------------
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct ContentFilteringArgs {
-    #[command(flatten)]
     pub path_selection: crate::path_selection::PathSelection,
     /// Ignore files and Git history blobs larger than the given size in MB (0 = unlimited)
-    #[arg(
-        global = true,
-        long = "max-file-size",
-        visible_alias = "max-filesize",      // also show in --help
-        default_value_t = 256.0,
-        value_parser = parse_max_file_size,
-        value_name = "MB"
-    )]
     pub max_file_size_mb: f64,
 
     /// Disable scan content-size, depth, and count limits. Overrides individual content limits.
     /// Network, subprocess, and repository timeouts remain enabled, along with concurrency,
     /// rate limits, exclusions, and extraction path checks.
-    #[arg(global = true, long, default_value_t = false)]
     pub no_limits: bool,
 
     /// Skip any file or directory whose path matches this glob pattern. Multiple
     /// patterns may be provided by repeating the flag.
-    #[arg(global = true, long, value_name = "PATTERN")]
     pub exclude: Vec<String>,
 
     /// Opt-in preset excluding common third-party dependency directories, package
@@ -726,31 +589,28 @@ pub struct ContentFilteringArgs {
     /// `vendor/`, `Cargo.lock`, `package-lock.json`, and `*.png`). In Git scans,
     /// blobs appearing exclusively under excluded paths are pruned before prepass
     /// inflation and scanning.
-    #[arg(global = true, long = "exclude-vendor", default_value_t = false)]
     pub exclude_vendor: bool,
 
+    /// Opt-in preset excluding common test, specification, and fixture directories
+    /// and language-conventional test source files (such as `test/`, `tests/`,
+    /// `testdata/`, `fixtures/`, `*_test.go`, `test_*.py`, and `*.test.ts`). In Git
+    /// scans, blobs appearing exclusively under excluded paths are pruned before
+    /// prepass inflation and scanning.
+    pub exclude_tests: bool,
+
     /// Disable archive and SQLite, Python bytecode, and PDF text extraction
-    #[arg(global = true, long = "no-extract-archives", default_value_t = false)]
     pub no_extract_archives: bool,
 
     /// Maximum allowed depth for extracting nested archives (0 = unlimited)
-    #[arg(global = true, long = "extraction-depth", default_value_t = 2, value_parser = clap::value_parser!(usize))]
     pub extraction_depth: usize,
 
     /// Only scan local files modified after this timestamp (requires --git-history none).
     /// Accepts RFC 3339 / ISO 8601 timestamps (e.g. 2026-04-01T12:00:00Z, 2026-04-01)
     /// or Unix epoch seconds (e.g. 1775044800). Naive dates and timestamps use UTC.
     /// Checked via filesystem metadata before opening files.
-    #[arg(
-        global = true,
-        long = "modified-after",
-        value_name = "TIMESTAMP",
-        value_parser = parse_modified_after
-    )]
     pub modified_after: Option<jiff::Timestamp>,
 
     /// If true, do NOT scan binary files
-    #[arg(global = true, long = "no-binary", default_value_t = false)]
     pub no_binary: bool,
 }
 
@@ -809,18 +669,62 @@ pub const VENDOR_EXCLUDE_PATTERNS: &[&str] = &[
     "*.eot",
 ];
 
+/// Curated opt-in preset for `--exclude-tests`: common test, specification,
+/// and fixture directories and language-conventional test source files.
+pub const TEST_EXCLUDE_PATTERNS: &[&str] = &[
+    // Test & fixture directories
+    "test/",
+    "tests/",
+    "__tests__/",
+    "spec/",
+    "specs/",
+    "jstests/",
+    "testdata/",
+    "fixtures/",
+    "src/unit/",
+    // Language-conventional test source files
+    "*_test.go",
+    "*_spec.rb",
+    "**/test_*.py",
+    "*_test.py",
+    "*.test.js",
+    "*.test.ts",
+    "*.test.jsx",
+    "*.test.tsx",
+    "*.spec.js",
+    "*.spec.ts",
+    "*.spec.jsx",
+    "*.spec.tsx",
+    "*UnitTests.java",
+    "*IntTests.java",
+    "*Test.java",
+    "*Tests.java",
+];
+
 impl ContentFilteringArgs {
     /// Effective `--exclude` patterns, appending `VENDOR_EXCLUDE_PATTERNS` when
-    /// `--exclude-vendor` is enabled.
+    /// `--exclude-vendor` is enabled and `TEST_EXCLUDE_PATTERNS` when
+    /// `--exclude-tests` is enabled.
     pub fn effective_exclude_patterns(&self) -> Vec<String> {
-        if !self.exclude_vendor {
+        if !self.exclude_vendor && !self.exclude_tests {
             return self.exclude.clone();
         }
-        let mut patterns = Vec::with_capacity(self.exclude.len() + VENDOR_EXCLUDE_PATTERNS.len());
+        let extra_cap = usize::from(self.exclude_vendor) * VENDOR_EXCLUDE_PATTERNS.len()
+            + usize::from(self.exclude_tests) * TEST_EXCLUDE_PATTERNS.len();
+        let mut patterns = Vec::with_capacity(self.exclude.len() + extra_cap);
         patterns.extend(self.exclude.iter().cloned());
-        for &preset in VENDOR_EXCLUDE_PATTERNS {
-            if !patterns.iter().any(|existing| existing == preset) {
-                patterns.push(preset.to_string());
+        if self.exclude_vendor {
+            for &preset in VENDOR_EXCLUDE_PATTERNS {
+                if !patterns.iter().any(|existing| existing == preset) {
+                    patterns.push(preset.to_string());
+                }
+            }
+        }
+        if self.exclude_tests {
+            for &preset in TEST_EXCLUDE_PATTERNS {
+                if !patterns.iter().any(|existing| existing == preset) {
+                    patterns.push(preset.to_string());
+                }
             }
         }
         patterns
@@ -841,7 +745,7 @@ impl ContentFilteringArgs {
     }
 }
 
-fn parse_max_file_size(value: &str) -> Result<f64, String> {
+pub(crate) fn parse_max_file_size(value: &str) -> Result<f64, String> {
     let value: f64 = value.parse().map_err(|_| "file size must be a number")?;
     if !value.is_finite() || value < 0.0 {
         return Err("file size must be finite and nonnegative (0 = unlimited)".into());
@@ -895,16 +799,14 @@ fn parse_modified_after_datetime(s: &str) -> Option<jiff::Timestamp> {
         return Some(ts);
     }
 
-    if let Ok(date) = jiff::fmt::strtime::parse("%Y-%m-%d", s).and_then(|tm| tm.to_date()) {
-        return jiff::tz::Offset::UTC.to_timestamp(date.at(0, 0, 0, 0)).ok();
+    if let Some((y, m, d)) = kingfisher_core::time_fmt::parse_yyyy_mm_dd(s)
+        && let Some(secs) = kingfisher_core::time_fmt::unix_secs_from_civil(y, m, d, 0, 0, 0)
+    {
+        return jiff::Timestamp::new(secs, 0).ok();
     }
 
-    if let Ok(pieces) = jiff::fmt::temporal::Pieces::parse(s)
-        && let Some(time) = pieces.time()
-        && pieces.offset().is_none()
-        && pieces.time_zone_annotation().is_none()
-    {
-        return jiff::tz::Offset::UTC.to_timestamp(pieces.date().to_datetime(time)).ok();
+    if let Some((secs, nanos)) = kingfisher_core::time_fmt::parse_naive_iso_datetime(s) {
+        return jiff::Timestamp::new(secs, nanos).ok();
     }
 
     parse_unix_epoch_seconds(s)
@@ -958,6 +860,26 @@ mod tests {
 
     fn utc_ts(year: i16, month: i8, day: i8, hour: i8, min: i8, sec: i8) -> Timestamp {
         Offset::UTC.to_timestamp(date(year, month, day).at(hour, min, sec, 0)).unwrap()
+    }
+
+    #[test]
+    fn all_azure_projects_counts_as_repository_discovery() {
+        let parse = |argv: &[&str]| match crate::cli::CommandLineArgs::try_parse_from(argv)
+            .unwrap()
+            .command
+        {
+            crate::cli::global::Command::Scan(scan) => scan.scan_args.input_specifier_args,
+            other => panic!("expected Scan command, got {other:?}"),
+        };
+
+        let empty = parse(&["kingfisher", "scan"]);
+        assert!(!empty.has_repository_discovery());
+        assert!(!empty.has_non_local_inputs());
+
+        let with_flag = parse(&["kingfisher", "scan", "--all-azure-projects"]);
+        assert!(with_flag.has_repository_discovery());
+        assert!(with_flag.has_remote_inputs());
+        assert!(with_flag.has_non_local_inputs());
     }
 
     #[test]
@@ -1037,6 +959,7 @@ mod tests {
             no_extract_archives: false,
             exclude: vec!["node_modules/".to_string(), "*.custom".to_string()],
             exclude_vendor: false,
+            exclude_tests: false,
             modified_after: None,
         };
         assert_eq!(
@@ -1064,5 +987,61 @@ mod tests {
         assert!(!globset.is_match("assets/img/diagram.svg"));
         assert!(!VENDOR_EXCLUDE_PATTERNS.contains(&"*.svg"));
         assert!(!globset.is_match("src/main.rs"));
+    }
+
+    #[test]
+    fn exclude_tests_expands_preset_and_preserves_production_paths() {
+        let mut filtering = ContentFilteringArgs {
+            path_selection: Default::default(),
+            no_limits: false,
+            max_file_size_mb: 256.0,
+            extraction_depth: 2,
+            no_binary: true,
+            no_extract_archives: false,
+            exclude: vec!["tests/".to_string(), "*.custom".to_string()],
+            exclude_vendor: false,
+            exclude_tests: true,
+            modified_after: None,
+        };
+        let effective = filtering.effective_exclude_patterns();
+        assert_eq!(effective.iter().filter(|p| p.as_str() == "tests/").count(), 1);
+        let globset = crate::input::build_exclude_globset(&effective)
+            .expect("valid globset")
+            .expect("non-empty globset");
+        for excluded in [
+            "test/fixtures/key.pem",
+            "src/test/java/Certs.java",
+            "tests/certs/server.pem",
+            "web/__tests__/auth.spec.ts",
+            "spec/support/tls.pem",
+            "jstests/ssl/client.pem",
+            "pkg/testdata/cert.key",
+            "app/fixtures/rsa.pem",
+            "src/unit/tls_test.c",
+            "pkg/tls/server_test.go",
+            "lib/auth_spec.rb",
+            "test_auth.py",
+            "pkg/test_auth.py",
+            "pkg/auth_test.py",
+            "web/login.test.ts",
+            "web/login.spec.jsx",
+            "src/FooUnitTests.java",
+            "src/FooIntTests.java",
+            "src/FooTest.java",
+            "src/FooTests.java",
+        ] {
+            assert!(globset.is_match(excluded), "expected --exclude-tests to match {excluded}");
+        }
+        for kept in [
+            "src/main.rs",
+            "src/contest/key.pem",
+            "pkg/attest_auth.py",
+            "src/TestUtils.java",
+            "config/production.pem",
+        ] {
+            assert!(!globset.is_match(kept), "expected --exclude-tests to keep {kept}");
+        }
+        filtering.exclude_vendor = true;
+        assert!(filtering.effective_exclude_patterns().iter().any(|p| p == "node_modules/"));
     }
 }

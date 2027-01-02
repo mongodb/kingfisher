@@ -2,18 +2,18 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use aws_lc_rs::signature::KeyPair;
 use aws_lc_rs::{rand, signature};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jiff::Timestamp;
-use pem::parse;
+use kingfisher_core::hex;
+use kingfisher_rules::crypto::pem::parse;
+use log::debug;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::{Client, Proxy};
 use serde_json::Value as JsonValue;
-use tokio::sync::Semaphore;
-use tracing::debug;
 
-use super::{GLOBAL_USER_AGENT, limits::ResourceTimeout};
+use super::GLOBAL_USER_AGENT;
+use super::http_client::{self, Client, Proxy};
+use super::limits::{ResourceTimeout, SyncSemaphore};
 
 const GCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const GCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,7 +31,7 @@ fn allowed_token_uri(token_uri: &str) -> Result<&'static str> {
 }
 
 pub struct GcpValidator {
-    semaphore: Arc<Semaphore>,
+    semaphore: Arc<SyncSemaphore>,
     client: Client,
     no_timeout_client: OnceLock<Client>,
 }
@@ -74,10 +74,12 @@ impl GcpValidator {
         &self.client
     }
 
-    /// Given a service account key JSON blob, mint an OAuth2 access token and return
-    /// the token alongside basic identity details.
-    pub async fn get_access_token_from_sa_json(&self, gcp_json: &str) -> Result<GcpTokenContext> {
-        let _permit = self.semaphore.acquire().await?;
+    fn exchange_token_sync(
+        semaphore: &SyncSemaphore,
+        client: &Client,
+        gcp_json: &str,
+    ) -> Result<GcpTokenContext> {
+        let _permit = semaphore.acquire();
         let token_info: JsonValue = serde_json::from_slice(gcp_json.as_bytes())?;
 
         let project_id = token_info["project_id"].as_str().unwrap_or("").to_string();
@@ -98,20 +100,18 @@ impl GcpValidator {
         // Credential files are untrusted scanner input. Never send the signed
         // assertion to an arbitrary token_uri embedded in a finding.
         let token_uri = allowed_token_uri(token_uri)?;
-        let jwt = self.create_jwt(&client_email, &private_key, token_uri)?;
-        let response = self
-            .client()
+        let jwt = create_gcp_jwt(&client_email, &private_key, token_uri)?;
+        let response = client
             .post(token_uri)
             .resource_timeout(GCP_REQUEST_TIMEOUT)
             .form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
                 ("assertion", &jwt),
             ])
-            .send()
-            .await?
+            .send()?
             .error_for_status()?;
 
-        let json: JsonValue = response.json().await?;
+        let json: JsonValue = response.json()?;
         let access_token = json["access_token"]
             .as_str()
             .ok_or_else(|| anyhow!("Missing access_token in GCP response"))?
@@ -119,10 +119,27 @@ impl GcpValidator {
 
         Ok(GcpTokenContext { access_token, project_id, client_email })
     }
+
+    /// Synchronously mint an OAuth2 access token from a service account key JSON blob.
+    pub fn get_access_token_from_sa_json_sync(&self, gcp_json: &str) -> Result<GcpTokenContext> {
+        Self::exchange_token_sync(&self.semaphore, self.client(), gcp_json)
+    }
+
+    /// Given a service account key JSON blob, mint an OAuth2 access token and return
+    /// the token alongside basic identity details.
+    pub async fn get_access_token_from_sa_json(&self, gcp_json: &str) -> Result<GcpTokenContext> {
+        let semaphore = Arc::clone(&self.semaphore);
+        let client = self.client().clone();
+        let gcp_json = gcp_json.to_owned();
+        http_client::spawn_blocking_future(move || {
+            Self::exchange_token_sync(&semaphore, &client, &gcp_json)
+        })
+        .await
+    }
 }
 
-/// Revoke a GCP service account key using the IAM API.
-pub async fn revoke_gcp_service_account_key(
+/// Synchronously revoke a GCP service account key using the IAM API.
+pub fn revoke_gcp_service_account_key_sync(
     gcp_json: &str,
     key_id_override: Option<&str>,
 ) -> Result<GcpRevocationOutcome> {
@@ -142,7 +159,7 @@ pub async fn revoke_gcp_service_account_key(
         return Err(anyhow!("Missing required GCP fields: project_id/client_email/private_key_id"));
     }
 
-    let ctx = validator.get_access_token_from_sa_json(gcp_json).await?;
+    let ctx = validator.get_access_token_from_sa_json_sync(gcp_json)?;
     let encode = |value: &str| utf8_percent_encode(value, NON_ALPHANUMERIC).to_string();
     let url = format!(
         "https://iam.googleapis.com/v1/projects/{}/serviceAccounts/{}/keys/{}",
@@ -157,12 +174,10 @@ pub async fn revoke_gcp_service_account_key(
         .resource_timeout(GCP_REQUEST_TIMEOUT)
         .bearer_auth(&ctx.access_token)
         .send()
-        .await
         .context(super::revocation::RevocationSubmitted)?;
 
     let status = response.status();
-    let body =
-        response.text().await.unwrap_or_else(|e| format!("Failed to read response body: {}", e));
+    let body = response.text().unwrap_or_else(|e| format!("Failed to read response body: {}", e));
     let message = if body.trim().is_empty() { status.to_string() } else { body };
 
     Ok(GcpRevocationOutcome {
@@ -172,17 +187,27 @@ pub async fn revoke_gcp_service_account_key(
     })
 }
 
+/// Revoke a GCP service account key using the IAM API.
+pub async fn revoke_gcp_service_account_key(
+    gcp_json: &str,
+    key_id_override: Option<&str>,
+) -> Result<GcpRevocationOutcome> {
+    let gcp_json = gcp_json.to_owned();
+    let key_id_override = key_id_override.map(str::to_owned);
+    http_client::spawn_blocking_future(move || {
+        revoke_gcp_service_account_key_sync(&gcp_json, key_id_override.as_deref())
+    })
+    .await
+}
+
 /// Generate a standardized cache key for GCP validation attempts.
 pub fn generate_gcp_cache_key(gcp_json: &str) -> String {
-    use sha1::{Digest, Sha1};
-    let mut hasher = Sha1::new();
-    hasher.update(gcp_json.as_bytes());
-    format!("GCP:{}", hex::encode(hasher.finalize()))
+    format!("GCP:{}", hex::encode(super::crypto_hash::sha1(gcp_json.as_bytes())))
 }
 
 impl GcpValidator {
     fn build_client(connect_timeout: Option<Duration>) -> Result<Client> {
-        let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
+        let mut builder = Client::builder().redirect(http_client::redirect::Policy::none());
         if let Some(timeout) = connect_timeout {
             builder = builder.connect_timeout(timeout);
         }
@@ -194,9 +219,28 @@ impl GcpValidator {
 
     pub fn new() -> Result<Self> {
         const MAX_CONCURRENT_VALIDATIONS: usize = 500;
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_VALIDATIONS));
+        let semaphore = Arc::new(SyncSemaphore::new(MAX_CONCURRENT_VALIDATIONS));
         let client = Self::build_client(Some(GCP_CONNECT_TIMEOUT))?;
         Ok(Self { semaphore, client, no_timeout_client: OnceLock::new() })
+    }
+
+    pub fn validate_gcp_credentials_sync(&self, gcp_json: &[u8]) -> Result<(bool, Vec<String>)> {
+        let gcp_json_str = String::from_utf8_lossy(gcp_json);
+        let ctx = match self.get_access_token_from_sa_json_sync(&gcp_json_str) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                debug!("Missing required GCP fields: {err}");
+                return Ok((false, vec![]));
+            }
+        };
+
+        let metadata = vec![
+            "GCP Credential Type == service_account".to_string(),
+            format!("GCP Project ID == {}", ctx.project_id),
+            format!("GCP Client Email == {}", ctx.client_email),
+        ];
+
+        Ok((true, metadata))
     }
 
     pub async fn validate_gcp_credentials(&self, gcp_json: &[u8]) -> Result<(bool, Vec<String>)> {
@@ -217,42 +261,38 @@ impl GcpValidator {
 
         Ok((true, metadata))
     }
+}
 
-    fn create_jwt(
-        &self,
-        client_email: &str,
-        private_key_pem: &str,
-        token_uri: &str,
-    ) -> Result<String> {
-        let iat = Timestamp::now().as_second();
-        let exp = iat + 3600;
+fn create_gcp_jwt(client_email: &str, private_key_pem: &str, token_uri: &str) -> Result<String> {
+    let iat = Timestamp::now().as_second();
+    let exp = iat + 3600;
 
-        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
-        let claims = format!(
-            r#"{{
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+    let claims = format!(
+        r#"{{
                 "iss": "{}",
                 "scope": "https://www.googleapis.com/auth/cloud-platform",
                 "aud": "{}",
                 "exp": {},
                 "iat": {}
             }}"#,
-            client_email, token_uri, exp, iat
-        );
-        let claims_encoded = URL_SAFE_NO_PAD.encode(claims);
-        let message = format!("{}.{}", header, claims_encoded);
+        client_email, token_uri, exp, iat
+    );
+    let claims_encoded = URL_SAFE_NO_PAD.encode(claims);
+    let message = format!("{}.{}", header, claims_encoded);
 
-        let pem = parse(private_key_pem).map_err(|e| anyhow!("Failed to parse PEM: {}", e))?;
-        let key_pair = signature::RsaKeyPair::from_pkcs8(pem.contents())
-            .map_err(|_| anyhow!("Invalid RSA private key"))?;
+    let pem =
+        parse(private_key_pem.as_bytes()).map_err(|e| anyhow!("Failed to parse PEM: {}", e))?;
+    let key_pair = signature::RsaKeyPair::from_pkcs8(pem.contents())
+        .map_err(|_| anyhow!("Invalid RSA private key"))?;
 
-        let rng = rand::SystemRandom::new();
-        let mut signature = vec![0; key_pair.public_key().modulus_len()];
-        key_pair
-            .sign(&signature::RSA_PKCS1_SHA256, &rng, message.as_bytes(), &mut signature)
-            .map_err(|_| anyhow!("Failed to sign JWT"))?;
-        let signature_encoded = URL_SAFE_NO_PAD.encode(&signature);
-        Ok(format!("{}.{}.{}", header, claims_encoded, signature_encoded))
-    }
+    let rng = rand::SystemRandom::new();
+    let mut signature = vec![0; key_pair.public_modulus_len()];
+    key_pair
+        .sign(&signature::RSA_PKCS1_SHA256, &rng, message.as_bytes(), &mut signature)
+        .map_err(|_| anyhow!("Failed to sign JWT"))?;
+    let signature_encoded = URL_SAFE_NO_PAD.encode(&signature);
+    Ok(format!("{}.{}.{}", header, claims_encoded, signature_encoded))
 }
 
 #[cfg(test)]

@@ -215,7 +215,7 @@ fn pdf_raw_and_extracted_representations_do_not_inflate_occurrences() {
         include_str!("../crates/kingfisher-scanner/src/extraction/testdata/pages.pdf.hex")
             .split_whitespace()
             .collect();
-    let mut pdf = hex::decode(encoded).unwrap();
+    let mut pdf = kingfisher_core::hex::decode(&encoded).unwrap();
     // Preserve stream length/xref offsets while exposing page 1 in both raw bytes
     // and extracted text. Page 2 remains extraction-only; metadata is raw-only.
     let start = pdf.windows(7).position(|bytes| bytes == b"stream\n").unwrap() + 7;
@@ -251,7 +251,8 @@ fn retired_progress_environment_does_not_change_duplicate_pdf_reports() {
     for text in [token.to_owned(), token.to_owned(), format!("prefix {token}")] {
         let page = objects.len() + 1;
         objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>", page + 1));
-        let stream = format!("BT /F1 12 Tf 72 720 Td <{}> Tj ET\n", hex::encode(text));
+        let stream =
+            format!("BT /F1 12 Tf 72 720 Td <{}> Tj ET\n", kingfisher_core::hex::encode(&text));
         objects.push(format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()));
     }
     let mut pdf = format!("%PDF-1.4\n% {token}\n% {token}\n");

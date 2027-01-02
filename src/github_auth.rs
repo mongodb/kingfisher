@@ -2,15 +2,20 @@ use std::{
     collections::HashMap,
     env, fs,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Once},
+    sync::{Arc, LazyLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
+use http::{StatusCode, header};
 use jiff::{SignedDuration, Timestamp};
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use reqwest::{Url, header};
-use serde::{Deserialize, Serialize};
+use kingfisher_core::url::Url;
+use kingfisher_scanner::validation::{
+    http_client,
+    jwt::RsaSigningKey,
+    limits::{ResourceConnectTimeout, ResourceTimeout},
+};
+use serde_json::Value;
 
 use crate::validation::GLOBAL_USER_AGENT;
 
@@ -24,14 +29,13 @@ const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TOKEN_REFRESH_MARGIN: SignedDuration = SignedDuration::from_secs(60);
 const TOKEN_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 
-static JWT_CRYPTO_PROVIDER: Once = Once::new();
 // API discovery and clone workers construct separate auth sources. Share only
 // installation tokens for the exact same endpoint, credentials and TLS policy;
 // neither tokens nor signing keys are persisted to disk.
 static TOKEN_CACHES: LazyLock<parking_lot::Mutex<HashMap<TokenCacheKey, Arc<TokenCache>>>> =
     LazyLock::new(Default::default);
 
-type TokenCache = tokio::sync::Mutex<InstallationTokenCache>;
+type TokenCache = parking_lot::Mutex<InstallationTokenCache>;
 
 #[derive(Hash, PartialEq, Eq)]
 struct TokenCacheKey {
@@ -103,9 +107,9 @@ impl InstallationTokenCache {
                     .filter(|error| {
                         matches!(
                             error.status,
-                            reqwest::StatusCode::UNAUTHORIZED
-                                | reqwest::StatusCode::FORBIDDEN
-                                | reqwest::StatusCode::TOO_MANY_REQUESTS
+                            StatusCode::UNAUTHORIZED
+                                | StatusCode::FORBIDDEN
+                                | StatusCode::TOO_MANY_REQUESTS
                         ) || error.status.is_server_error()
                     })
                     .map(|failure| CachedTokenFailure {
@@ -124,23 +128,17 @@ impl InstallationTokenCache {
 #[derive(Debug, thiserror::Error)]
 #[error("GitHub App installation-token request failed: HTTP {status} ({url}): {body}")]
 struct InstallationTokenError {
-    status: reqwest::StatusCode,
+    status: StatusCode,
     url: Url,
     body: String,
     cooldown: Duration,
-}
-
-fn ensure_jwt_crypto_provider() {
-    JWT_CRYPTO_PROVIDER.call_once(|| {
-        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
-    });
 }
 
 #[derive(Clone)]
 struct GitHubAppCredentials {
     app_id: u64,
     installation_id: u64,
-    encoding_key: Arc<EncodingKey>,
+    signing_key: Arc<RsaSigningKey>,
     token_cache: Arc<TokenCache>,
 }
 
@@ -164,20 +162,29 @@ struct AuthOptions {
     private_key_path: Option<PathBuf>,
 }
 
-#[derive(Serialize)]
-struct GitHubAppClaims {
-    iat: u64,
-    exp: u64,
-    iss: String,
-}
-
-#[derive(Deserialize)]
 struct InstallationTokenResponse {
     token: String,
     expires_at: String,
 }
 
 impl InstallationTokenResponse {
+    fn from_value(value: &Value) -> Result<Self> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("expected JSON object for installation token"))?;
+        let token = obj
+            .get("token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("missing string field `token`"))?
+            .to_owned();
+        let expires_at = obj
+            .get("expires_at")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("missing string field `expires_at`"))?
+            .to_owned();
+        Ok(Self { token, expires_at })
+    }
+
     fn into_cached(self) -> Result<CachedInstallationToken> {
         let token = validate_installation_token(self.token)?;
         let expires_at = crate::util::parse_rfc3339_timestamp(&self.expires_at)
@@ -240,8 +247,7 @@ impl GitHubAuth {
             ),
         };
 
-        ensure_jwt_crypto_provider();
-        let encoding_key = EncodingKey::from_rsa_pem(&private_key)
+        let signing_key = RsaSigningKey::from_pem(&private_key)
             .context("Failed to parse GitHub App RSA private key as PEM")?;
 
         let cache_key = TokenCacheKey {
@@ -258,7 +264,7 @@ impl GitHubAuth {
             app: Some(GitHubAppCredentials {
                 app_id,
                 installation_id,
-                encoding_key: Arc::new(encoding_key),
+                signing_key: Arc::new(signing_key),
                 token_cache,
             }),
             api_base,
@@ -266,19 +272,19 @@ impl GitHubAuth {
         })
     }
 
-    /// Get a token for asynchronous GitHub API work.
-    pub(crate) async fn token(&self, client: &reqwest::Client) -> Result<Option<String>> {
+    /// Get a token for GitHub API work.
+    pub(crate) fn token(&self, client: &http_client::Client) -> Result<Option<String>> {
         let Some(app) = &self.app else {
             return Ok(self.fixed_token.clone());
         };
 
-        let mut cache = app.token_cache.lock().await;
+        let mut cache = app.token_cache.lock();
         if let Some(token) = cache.cached_token()? {
             return Ok(Some(token));
         }
-        // Keep the guard through retries and response decoding: other async or
-        // blocking workers must wait for this refresh instead of minting again.
-        let result = async {
+        // Keep the guard through retries and response decoding: other workers
+        // must wait for this refresh instead of minting again.
+        let result = (|| {
             let jwt = app_jwt(app)?;
             let url = installation_token_url(&self.api_base, app.installation_id)?;
             let request = client
@@ -288,55 +294,31 @@ impl GitHubAuth {
                 .header(header::USER_AGENT, GLOBAL_USER_AGENT.as_str())
                 .bearer_auth(jwt);
             let response = crate::github::retry::send(request, "minting an installation token")
-                .await
                 .context("Failed to request a GitHub App installation token")?;
-            let response = ensure_token_success_async(response).await?;
-            let token: InstallationTokenResponse = response
+            let response = ensure_token_success(response)?;
+            let value: Value = response
                 .json()
-                .await
                 .context("Failed to decode GitHub App installation token response")?;
-            token.into_cached()
-        }
-        .await;
-        cache.finish_refresh(result)
-    }
-
-    /// Get a cached token from a synchronous clone worker, refreshing once near expiry.
-    /// Must be called outside an async runtime, just like reqwest's blocking client.
-    pub(crate) fn token_blocking(&self) -> Result<Option<String>> {
-        let Some(app) = &self.app else {
-            return Ok(self.fixed_token.clone());
-        };
-
-        let mut cache = app.token_cache.blocking_lock();
-        if let Some(token) = cache.cached_token()? {
-            return Ok(Some(token));
-        }
-        let result = (|| {
-            let jwt = app_jwt(app)?;
-            let url = installation_token_url(&self.api_base, app.installation_id)?;
-            let client = reqwest::blocking::Client::builder()
-                .danger_accept_invalid_certs(self.ignore_certs)
-                .resource_connect_timeout(TOKEN_CONNECT_TIMEOUT)
-                .resource_timeout(TOKEN_REQUEST_TIMEOUT)
-                .build()
-                .context("Failed to build GitHub App HTTP client")?;
-            let request = client
-                .post(url)
-                .header(header::ACCEPT, "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .header(header::USER_AGENT, GLOBAL_USER_AGENT.as_str())
-                .bearer_auth(jwt);
-            let response =
-                crate::github::retry::send_blocking(request, "minting an installation token")
-                    .context("Failed to request a GitHub App installation token")?;
-            let response = ensure_token_success_blocking(response)?;
-            let token: InstallationTokenResponse = response
-                .json()
+            let token = InstallationTokenResponse::from_value(&value)
                 .context("Failed to decode GitHub App installation token response")?;
             token.into_cached()
         })();
         cache.finish_refresh(result)
+    }
+
+    /// Get a cached token from a synchronous clone worker, refreshing once near expiry.
+    pub(crate) fn token_blocking(&self) -> Result<Option<String>> {
+        if self.app.is_none() {
+            return Ok(self.fixed_token.clone());
+        }
+
+        let client = http_client::Client::builder()
+            .danger_accept_invalid_certs(self.ignore_certs)
+            .resource_connect_timeout(TOKEN_CONNECT_TIMEOUT)
+            .resource_timeout(TOKEN_REQUEST_TIMEOUT)
+            .build()
+            .context("Failed to build GitHub App HTTP client")?;
+        self.token(&client)
     }
 
     /// Whether this auth source may be used for a repository on `clone_host`.
@@ -575,49 +557,32 @@ fn installation_token_url(api_base: &Url, installation_id: u64) -> Result<Url> {
 }
 
 fn app_jwt(app: &GitHubAppCredentials) -> Result<String> {
-    ensure_jwt_crypto_provider();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("System clock is before the Unix epoch")?
         .as_secs();
-    let claims = GitHubAppClaims {
+    let claims = serde_json::json!({
         // GitHub recommends backdating iat by 60 seconds for clock drift.
-        iat: now.saturating_sub(60),
+        "iat": now.saturating_sub(60),
         // Keep below GitHub's ten-minute maximum JWT lifetime.
-        exp: now.saturating_add(9 * 60),
-        iss: app.app_id.to_string(),
-    };
-    encode(&Header::new(Algorithm::RS256), &claims, &app.encoding_key)
-        .context("Failed to sign GitHub App JWT")
+        "exp": now.saturating_add(9 * 60),
+        "iss": app.app_id.to_string(),
+    });
+    app.signing_key.sign_rs256(None, &claims).context("Failed to sign GitHub App JWT")
 }
 
-async fn ensure_token_success_async(mut response: reqwest::Response) -> Result<reqwest::Response> {
+fn ensure_token_success(mut response: http_client::Response) -> Result<http_client::Response> {
     if response.status().is_success() {
         return Ok(response);
     }
     let mut error = installation_token_error(response.status(), response.url(), response.headers());
-    let body = crate::github::retry::read_body_prefix(&mut response, 512).await.unwrap_or_default();
-    error.body = truncated(String::from_utf8_lossy(&body).into_owned());
-    Err(error.into())
-}
-
-fn ensure_token_success_blocking(
-    mut response: reqwest::blocking::Response,
-) -> Result<reqwest::blocking::Response> {
-    use std::io::Read;
-
-    if response.status().is_success() {
-        return Ok(response);
-    }
-    let mut error = installation_token_error(response.status(), response.url(), response.headers());
-    let mut body = Vec::new();
-    let _ = (&mut response).take(512).read_to_end(&mut body);
+    let body = crate::github::retry::read_body_prefix(&mut response, 512).unwrap_or_default();
     error.body = truncated(String::from_utf8_lossy(&body).into_owned());
     Err(error.into())
 }
 
 fn installation_token_error(
-    status: reqwest::StatusCode,
+    status: StatusCode,
     url: &Url,
     headers: &header::HeaderMap,
 ) -> InstallationTokenError {
@@ -645,27 +610,6 @@ fn validate_installation_token(token: String) -> Result<String> {
         bail!("GitHub App installation-token response contained an empty token")
     }
     Ok(token)
-}
-
-trait BlockingResourceTimeout {
-    fn resource_timeout(self, duration: Duration) -> Self;
-    fn resource_connect_timeout(self, duration: Duration) -> Self;
-}
-impl BlockingResourceTimeout for reqwest::blocking::ClientBuilder {
-    fn resource_timeout(self, duration: Duration) -> Self {
-        if kingfisher_scanner::validation::limits::NetworkLimits::current().no_timeouts {
-            self.timeout(None)
-        } else {
-            self.timeout(duration)
-        }
-    }
-    fn resource_connect_timeout(self, duration: Duration) -> Self {
-        if kingfisher_scanner::validation::limits::NetworkLimits::current().no_timeouts {
-            self
-        } else {
-            self.connect_timeout(duration)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -874,8 +818,8 @@ mod tests {
 
         let api_url = Url::parse(&format!("{}/", server.uri())).unwrap();
         let auth = app_auth(&api_url, test_private_key());
-        let client = reqwest::Client::new();
-        assert_eq!(auth.token(&client).await.unwrap().as_deref(), Some("ghs_async-token"));
+        let client = http_client::Client::new();
+        assert_eq!(auth.token(&client).unwrap().as_deref(), Some("ghs_async-token"));
     }
 
     #[tokio::test]
@@ -883,7 +827,7 @@ mod tests {
         let server = MockServer::start().await;
         let auth = app_auth(&Url::parse(&server.uri()).unwrap(), test_private_key());
         let cache = auth.app.as_ref().unwrap().token_cache.clone();
-        cache.lock().await.token = Some(CachedInstallationToken {
+        cache.lock().token = Some(CachedInstallationToken {
             token: "ghs_before-wait".into(),
             expires_at: Timestamp::now() + SignedDuration::from_hours(1),
         });
@@ -918,14 +862,13 @@ mod tests {
             .mount(&server)
             .await;
         let response = crate::github::github_get(
-            &reqwest::Client::new(),
+            &http_client::Client::new(),
             Url::parse(&format!("{}/repos?page=2", server.uri())).unwrap(),
             &auth,
             "testing token refresh after a quota wait",
         )
-        .await
         .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::OK);
         let requests = server.received_requests().await.unwrap();
         let gets: Vec<_> = requests.iter().filter(|request| request.method == "GET").collect();
         assert_eq!(gets.len(), 2);
@@ -969,11 +912,13 @@ mod tests {
                 if index % 2 == 0 {
                     tokio::task::spawn_blocking(move || auth.token_blocking()).await.unwrap()
                 } else {
-                    auth.token(&reqwest::Client::new()).await
+                    tokio::task::spawn_blocking(move || auth.token(&http_client::Client::new()))
+                        .await
+                        .unwrap()
                 }
             })
         });
-        futures::future::join_all(tasks).await.into_iter().map(Result::unwrap).collect()
+        futures_util::future::join_all(tasks).await.into_iter().map(Result::unwrap).collect()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -996,16 +941,8 @@ mod tests {
         let auth = Arc::new(app_auth(&api_url, key.clone()));
         for offset in [None, Some(30), Some(-1)] {
             if let Some(seconds) = offset {
-                auth.app
-                    .as_ref()
-                    .unwrap()
-                    .token_cache
-                    .lock()
-                    .await
-                    .token
-                    .as_mut()
-                    .unwrap()
-                    .expires_at = Timestamp::now() + SignedDuration::from_secs(seconds);
+                auth.app.as_ref().unwrap().token_cache.lock().token.as_mut().unwrap().expires_at =
+                    Timestamp::now() + SignedDuration::from_secs(seconds);
             }
             for result in concurrent_token_requests(Arc::clone(&auth)).await {
                 assert_eq!(result.unwrap().as_deref(), Some("ghs_shared-token"));
@@ -1014,7 +951,7 @@ mod tests {
             // must reuse the clone workers' token, including after refresh.
             let separate = app_auth(&api_url, key.clone());
             assert_eq!(
-                separate.token(&reqwest::Client::new()).await.unwrap().as_deref(),
+                separate.token(&http_client::Client::new()).unwrap().as_deref(),
                 Some("ghs_shared-token")
             );
         }
@@ -1033,7 +970,7 @@ mod tests {
             assert!(result.unwrap_err().to_string().contains("HTTP 429"));
         }
         {
-            let mut cache = auth.app.as_ref().unwrap().token_cache.lock().await;
+            let mut cache = auth.app.as_ref().unwrap().token_cache.lock();
             let failure = cache.failure.as_mut().unwrap();
             assert_eq!(failure.cooldown, Duration::from_secs(3600));
             failure.failed_at = Instant::now() - failure.cooldown;
@@ -1074,7 +1011,9 @@ mod tests {
             let token = if blocking {
                 tokio::task::spawn_blocking(move || auth.token_blocking()).await.unwrap()
             } else {
-                auth.token(&reqwest::Client::new()).await
+                tokio::task::spawn_blocking(move || auth.token(&http_client::Client::new()))
+                    .await
+                    .unwrap()
             };
             assert_eq!(token.unwrap().as_deref(), Some("ghs_retried"));
         }
@@ -1084,7 +1023,9 @@ mod tests {
         if blocking {
             tokio::task::spawn_blocking(move || auth.token_blocking()).await.unwrap()
         } else {
-            auth.token(&reqwest::Client::new()).await
+            tokio::task::spawn_blocking(move || auth.token(&http_client::Client::new()))
+                .await
+                .unwrap()
         }
     }
 
@@ -1099,7 +1040,7 @@ mod tests {
                     Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
                 let auth = Arc::new(app_auth(&api_url, test_private_key()));
                 if cached {
-                    auth.app.as_ref().unwrap().token_cache.lock().await.token =
+                    auth.app.as_ref().unwrap().token_cache.lock().token =
                         Some(CachedInstallationToken {
                             token: "ghs_still-valid".into(),
                             expires_at: Timestamp::now() + SignedDuration::from_secs(30),
@@ -1114,9 +1055,9 @@ mod tests {
                 if cached {
                     assert_eq!(result.unwrap().as_deref(), Some("ghs_still-valid"));
                 } else {
-                    assert!(result.unwrap_err().downcast_ref::<reqwest::Error>().is_some());
+                    assert!(result.unwrap_err().downcast_ref::<http_client::Error>().is_some());
                 }
-                assert!(auth.app.as_ref().unwrap().token_cache.lock().await.failure.is_none());
+                assert!(auth.app.as_ref().unwrap().token_cache.lock().failure.is_none());
 
                 let server = MockServer::builder().listener(listener).start().await;
                 Mock::given(method("POST"))
@@ -1144,11 +1085,10 @@ mod tests {
                 .mount(&server)
                 .await;
             let auth = Arc::new(app_auth(&Url::parse(&server.uri()).unwrap(), test_private_key()));
-            auth.app.as_ref().unwrap().token_cache.lock().await.token =
-                Some(CachedInstallationToken {
-                    token: "ghs_still-valid".into(),
-                    expires_at: Timestamp::now() + SignedDuration::from_secs(30),
-                });
+            auth.app.as_ref().unwrap().token_cache.lock().token = Some(CachedInstallationToken {
+                token: "ghs_still-valid".into(),
+                expires_at: Timestamp::now() + SignedDuration::from_secs(30),
+            });
 
             for _ in 0..2 {
                 assert_eq!(
@@ -1156,16 +1096,8 @@ mod tests {
                     Some("ghs_still-valid")
                 );
             }
-            auth.app
-                .as_ref()
-                .unwrap()
-                .token_cache
-                .lock()
-                .await
-                .token
-                .as_mut()
-                .unwrap()
-                .expires_at = Timestamp::now() - SignedDuration::from_secs(1);
+            auth.app.as_ref().unwrap().token_cache.lock().token.as_mut().unwrap().expires_at =
+                Timestamp::now() - SignedDuration::from_secs(1);
             assert!(
                 request_token(auth, blocking)
                     .await
@@ -1193,7 +1125,7 @@ mod tests {
         ] {
             let mut cache = InstallationTokenCache::default();
             let error = installation_token_error(
-                reqwest::StatusCode::from_u16(code).unwrap(),
+                StatusCode::from_u16(code).unwrap(),
                 &url,
                 &header::HeaderMap::new(),
             );
@@ -1279,8 +1211,7 @@ mod tests {
                 crate::util::format_rfc3339_secs(Timestamp::now() + SignedDuration::from_secs(30))}),
             serde_json::json!({"token":"  ", "expires_at":"2099-01-01T00:00:00Z"}),
         ] {
-            let result = serde_json::from_value::<InstallationTokenResponse>(body)
-                .map_err(anyhow::Error::from)
+            let result = InstallationTokenResponse::from_value(&body)
                 .and_then(InstallationTokenResponse::into_cached);
             assert!(result.is_err());
         }
@@ -1321,8 +1252,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn fixed_token_and_anonymous_auth_do_not_exchange_tokens() {
+    #[test]
+    fn fixed_token_and_anonymous_auth_do_not_exchange_tokens() {
         for fixed_token in [None, Some("fixed-token".to_string())] {
             let auth = GitHubAuth::from_options(
                 &Url::parse("https://api.github.com/").unwrap(),
@@ -1336,7 +1267,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(auth.token(&reqwest::Client::new()).await.unwrap(), fixed_token);
+            assert_eq!(auth.token(&http_client::Client::new()).unwrap(), fixed_token);
             assert_eq!(auth.token_blocking().unwrap(), fixed_token);
         }
     }

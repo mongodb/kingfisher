@@ -4,16 +4,16 @@
 //! a rule's revocation configuration, bypassing the normal pattern-matching phase.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeSet, HashMap},
     io::{self, Read},
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use aws_types::SdkConfig;
-use liquid::{Object, ValueView, model::Value};
-use reqwest::Client;
-use tracing::debug;
+use kingfisher_rules::liquid::{self, Object, ValueView, model::Value};
+use kingfisher_scanner::validation::aws_types::SdkConfig;
+use kingfisher_scanner::validation::http_client::{self, Client};
+use log::debug;
 
 use crate::{
     cli::{
@@ -27,9 +27,9 @@ use crate::{
     validation::GLOBAL_USER_AGENT,
     validation::aws::{
         AwsRevocationAction, AwsRevocationOptions, AwsRevocationResult, AwsRevocationStatus,
-        revoke_aws_access_key_with_options, validate_aws_credentials_input,
+        revoke_aws_access_key_with_options_sync, validate_aws_credentials_input,
     },
-    validation::gcp::revoke_gcp_service_account_key,
+    validation::gcp::revoke_gcp_service_account_key_sync,
     validation::internal_ip_policy::RuleInternalIpPolicy,
 };
 
@@ -39,8 +39,8 @@ use kingfisher_rules::{
 
 pub use kingfisher_scanner::validation::revocation::DirectRevocationResult;
 use kingfisher_scanner::validation::revocation::{
-    RevocationSubmitted, execute_http_revocation_with_policy,
-    execute_multi_step_revocation_with_policy,
+    RevocationSubmitted, execute_http_revocation_with_policy_sync,
+    execute_multi_step_revocation_with_policy_sync,
 };
 
 fn has_non_default_aws_options(args: &RevokeArgs) -> bool {
@@ -51,26 +51,20 @@ fn has_non_default_aws_options(args: &RevokeArgs) -> bool {
         || args.aws_action.is_some()
 }
 
-async fn load_aws_responder_config(args: &RevokeArgs) -> Option<SdkConfig> {
+fn load_aws_responder_config(args: &RevokeArgs) -> Option<SdkConfig> {
     if let Some(profile) = args.aws_profile.as_deref() {
-        Some(
-            crate::aws_auth::load_aws_sdk_config(crate::aws_auth::AwsLoadOptions {
-                profile: Some(profile.to_owned()),
-                profile_only: true,
-                region: args.aws_region.clone(),
-                prefer_profile_region: true,
-                ..Default::default()
-            })
-            .await,
-        )
+        Some(crate::aws_auth::load_aws_sdk_config(crate::aws_auth::AwsLoadOptions {
+            profile: Some(profile.to_owned()),
+            profile_only: true,
+            region: args.aws_region.clone(),
+            prefer_profile_region: true,
+            ..Default::default()
+        }))
     } else if args.aws_use_default_credentials {
-        Some(
-            crate::aws_auth::load_aws_sdk_config(crate::aws_auth::AwsLoadOptions {
-                region: args.aws_region.clone(),
-                ..Default::default()
-            })
-            .await,
-        )
+        Some(crate::aws_auth::load_aws_sdk_config(crate::aws_auth::AwsLoadOptions {
+            region: args.aws_region.clone(),
+            ..Default::default()
+        }))
     } else {
         None
     }
@@ -216,7 +210,7 @@ fn betterleaks_revocation_outcome(
 /// Returns all matching rules, or an error if no rules match.
 fn find_rules_by_selector<'a>(
     selector: &str,
-    rules: &'a BTreeMap<String, Rule>,
+    rules: &'a HashMap<String, Rule>,
 ) -> Result<Vec<&'a Rule>> {
     let mut matches: Vec<&Rule> = Vec::new();
 
@@ -250,6 +244,7 @@ fn find_rules_by_selector<'a>(
         );
     }
 
+    kingfisher_core::sort_stable_by(&mut matches, |a, b| a.id().cmp(b.id()));
     Ok(matches)
 }
 
@@ -404,7 +399,7 @@ pub(crate) fn fallback_input_vars(rule: &RuleSyntax) -> Result<BTreeSet<String>>
 }
 
 /// Validate before choosing an action. No caller-provided endpoint state is trusted.
-async fn validated_fallback_globals(
+fn validated_fallback_globals(
     args: &RevokeArgs,
     global_args: &GlobalArgs,
     allow_internal_ips: bool,
@@ -431,10 +426,9 @@ async fn validated_fallback_globals(
     );
     let mut globals =
         build_globals(rule.id(), secret, &args.args, &args.variables, &vars, endpoint_overrides)?;
-    let values = globals
-        .iter()
-        .map(|(name, value)| (name.to_string(), value.to_kstr().to_string()))
-        .collect();
+    let values = kingfisher_core::collect_btree_map(
+        globals.iter().map(|(name, value)| (name.to_string(), value.to_kstr().to_string())),
+    );
     let mut issues = Vec::new();
     kingfisher_scanner::validation::inspect_rule_validation(
         parser,
@@ -465,8 +459,7 @@ async fn validated_fallback_globals(
         .retries(args.retries)
         .allow_internal_ips(allow_internal_ips)
         .use_lax_tls(use_lax_tls)
-        .validate(rule, &globals)
-        .await;
+        .validate_sync(rule, &globals);
     anyhow::ensure!(
         checked.outcome.is_verified_active(),
         "Revocation not attempted: no enabled environment verified the credential ({:?}, {:?})",
@@ -485,12 +478,11 @@ async fn validated_fallback_globals(
             "Revocation not attempted: the verified environment has no revocation configured",
         )?;
     for (name, value) in selection {
-        globals.insert(name.into(), Value::scalar(value));
+        globals.insert(name, Value::scalar(value));
     }
-    let values = globals
-        .iter()
-        .map(|(name, value)| (name.to_string(), value.to_kstr().to_string()))
-        .collect();
+    let values = kingfisher_core::collect_btree_map(
+        globals.iter().map(|(name, value)| (name.to_string(), value.to_kstr().to_string())),
+    );
     let mut issues = Vec::new();
     kingfisher_scanner::validation::inspect_revocation(parser, &action, &values, &mut issues);
     anyhow::ensure!(
@@ -533,7 +525,7 @@ fn build_globals(
         if i < auto_assign_vars.len() {
             let var_name = auto_assign_vars[i];
             debug!("Auto-assigning --arg to variable '{}'", var_name);
-            globals.insert(var_name.clone().into(), Value::scalar(arg_value.clone()));
+            globals.insert(var_name.clone(), Value::scalar(arg_value.clone()));
         }
     }
 
@@ -549,7 +541,7 @@ fn build_globals(
             bail!("Variable name cannot be empty in '{}'", var);
         }
 
-        globals.insert(name.into(), Value::scalar(value));
+        globals.insert(name, Value::scalar(value));
     }
 
     crate::validation::parse_betterleaks_context_globals(&mut globals)?;
@@ -574,7 +566,7 @@ fn read_secret(secret_arg: Option<&str>) -> Result<String> {
 }
 
 /// Run direct revocation while retaining a provider-independent structured outcome for CLI output.
-pub async fn run_direct_revocation_detailed(
+pub fn run_direct_revocation_detailed(
     args: &RevokeArgs,
     global_args: &GlobalArgs,
 ) -> Result<Vec<DetailedDirectRevocationResult>> {
@@ -619,7 +611,7 @@ pub async fn run_direct_revocation_detailed(
     }
 
     let aws_responder_config =
-        if has_aws_revocation { Box::pin(load_aws_responder_config(args)).await } else { None };
+        if has_aws_revocation { load_aws_responder_config(args) } else { None };
 
     if num_matching_rules > 1 {
         debug!("Rule selector '{}' matches {} rules, trying all", args.rule, num_matching_rules);
@@ -648,7 +640,7 @@ pub async fn run_direct_revocation_detailed(
         debug!("Trying rule: {} ({})", rule_name, rule_id);
 
         if global_args.http_fallbacks {
-            let globals = Box::pin(validated_fallback_globals(
+            let globals = validated_fallback_globals(
                 args,
                 global_args,
                 allow_internal_ips,
@@ -656,8 +648,7 @@ pub async fn run_direct_revocation_detailed(
                 &secret,
                 &parser,
                 &endpoint_overrides,
-            ))
-            .await?;
+            )?;
             let fallback_id =
                 globals.get("VALIDATION_FALLBACK_ID").map(|value| value.to_kstr().to_string());
             let revocation = rule
@@ -781,9 +772,7 @@ pub async fn run_direct_revocation_detailed(
                         options = options.with_region(region);
                     }
 
-                    match Box::pin(revoke_aws_access_key_with_options(&akid, &secret, options))
-                        .await
-                    {
+                    match revoke_aws_access_key_with_options_sync(&akid, &secret, options) {
                         Ok(outcome) => {
                             let status = CliRevocationStatus::from_aws(outcome.status);
                             (
@@ -815,31 +804,31 @@ pub async fn run_direct_revocation_detailed(
                     .iter()
                     .map(|(name, value)| (name.to_string(), value.to_kstr().to_string(), 0, 0))
                     .collect::<Vec<_>>();
-                let result = tokio::time::timeout(
-                    timeout,
-                    Box::pin(kingfisher_scanner::validation::betterleaks::revoke_detailed(
-                        config,
-                        &captures,
-                        &globals,
-                        client,
-                        allow_internal_ips,
-                    )),
-                )
-                .await
-                .context(RevocationSubmitted)
-                .context("Revocation timed out; the credential may already have been revoked")
-                .and_then(|result| result);
+                let config = config.clone();
+                let globals_owned = globals.clone();
+                let client_owned = client.clone();
+                let result =
+                    kingfisher_scanner::validation::limits::timeout_sync(timeout, move || {
+                        kingfisher_scanner::validation::betterleaks::revoke_detailed_sync(
+                            &config,
+                            &captures,
+                            &globals_owned,
+                            &client_owned,
+                            allow_internal_ips,
+                        )
+                    })
+                    .context(RevocationSubmitted)
+                    .context("Revocation timed out; the credential may already have been revoked")
+                    .and_then(|result| result);
                 betterleaks_revocation_outcome(result)
             }
             Revocation::GCP => {
                 let key_id_override = get_global_var(&globals, "KEY_ID")
                     .or_else(|| get_global_var(&globals, "PRIVATE_KEY_ID"));
-                let result = match Box::pin(revoke_gcp_service_account_key(
+                let result = match revoke_gcp_service_account_key_sync(
                     &secret,
                     key_id_override.as_deref(),
-                ))
-                .await
-                {
+                ) {
                     Ok(outcome) => DirectRevocationResult {
                         rule_id: String::new(),
                         rule_name: String::new(),
@@ -859,7 +848,7 @@ pub async fn run_direct_revocation_detailed(
                 (result, status)
             }
             Revocation::Http(http_revocation) => {
-                let result = Box::pin(execute_http_revocation_with_policy(
+                let result = execute_http_revocation_with_policy_sync(
                     http_revocation,
                     &globals,
                     client,
@@ -867,13 +856,12 @@ pub async fn run_direct_revocation_detailed(
                     timeout,
                     args.retries,
                     allow_internal_ips,
-                ))
-                .await;
+                );
                 http_revocation_outcome(result)
             }
             Revocation::HttpMultiStep(multi_step) => {
                 let mut globals_mut = globals.clone();
-                let result = Box::pin(execute_multi_step_revocation_with_policy(
+                let result = execute_multi_step_revocation_with_policy_sync(
                     multi_step,
                     &mut globals_mut,
                     client,
@@ -881,8 +869,7 @@ pub async fn run_direct_revocation_detailed(
                     timeout,
                     args.retries,
                     allow_internal_ips,
-                ))
-                .await;
+                );
                 http_revocation_outcome(result)
             }
         };
@@ -906,12 +893,11 @@ pub async fn run_direct_revocation_detailed(
 }
 
 /// Run direct revocation and return the long-standing provider result shape.
-pub async fn run_direct_revocation(
+pub fn run_direct_revocation(
     args: &RevokeArgs,
     global_args: &GlobalArgs,
 ) -> Result<Vec<DirectRevocationResult>> {
-    Ok(run_direct_revocation_detailed(args, global_args)
-        .await?
+    Ok(run_direct_revocation_detailed(args, global_args)?
         .into_iter()
         .map(|detailed| detailed.result)
         .collect())
@@ -1034,7 +1020,7 @@ fn build_revoke_http_client(
     compressed: bool,
 ) -> Result<Client> {
     let mut builder = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(http_client::redirect::Policy::none())
         .danger_accept_invalid_certs(use_lax_tls)
         .timeout(timeout)
         .user_agent(GLOBAL_USER_AGENT.as_str());
@@ -1064,15 +1050,15 @@ mod tests {
         for compressed in [false, true] {
             let blocked =
                 build_revoke_http_client(Duration::from_secs(5), false, false, compressed).unwrap();
-            assert!(blocked.get(&url).send().await.is_err());
+            assert!(blocked.get(&url).send().is_err());
         }
         assert!(server.received_requests().await.unwrap().is_empty());
 
         for compressed in [false, true] {
             let allowed =
                 build_revoke_http_client(Duration::from_secs(5), false, true, compressed).unwrap();
-            let resp = allowed.get(&url).send().await.unwrap();
-            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let resp = allowed.get(&url).send().unwrap();
+            assert_eq!(resp.status(), http_client::StatusCode::OK);
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
@@ -1081,18 +1067,13 @@ mod tests {
 
     #[test]
     fn reported_aws_command_uses_secret_key_as_positional_input() {
-        use clap::Parser;
-
-        #[derive(Parser)]
-        struct TestCli {
-            #[command(flatten)]
-            revoke: RevokeArgs,
-        }
+        use crate::cli::global::{Command, CommandLineArgs};
 
         let access_key_id = "AKIAIOSFODNN7EXAMPLE";
         let secret_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-        let parsed = TestCli::try_parse_from([
-            "kingfisher revoke",
+        let parsed = CommandLineArgs::try_parse_from([
+            "kingfisher",
+            "revoke",
             "--rule",
             "betterleaks.aws-access-token",
             "--var",
@@ -1100,17 +1081,18 @@ mod tests {
             secret_key,
         ])
         .unwrap();
+        let Command::Revoke(revoke) = parsed.command else { panic!("expected revoke command") };
         let mut rules =
             crate::defaults::get_builtin_rules(Some(crate::rules::Confidence::Low)).unwrap();
-        let rule = rules.rules.remove(&parsed.revoke.rule).unwrap();
+        let rule = rules.rules.remove(&revoke.rule).unwrap();
         let revocation = rule.revocation.unwrap();
         assert!(matches!(revocation, Revocation::AWS));
-        let secret = read_secret(parsed.revoke.secret.as_deref()).unwrap();
+        let secret = read_secret(revoke.secret.as_deref()).unwrap();
         let globals = build_globals(
-            &parsed.revoke.rule,
+            &revoke.rule,
             &secret,
-            &parsed.revoke.args,
-            &parsed.revoke.variables,
+            &revoke.args,
+            &revoke.variables,
             &extract_revocation_vars(&revocation),
             &ProviderEndpointOverrides::default(),
         )
@@ -1435,7 +1417,7 @@ mod tests {
 
     #[test]
     fn find_rules_exact_match() {
-        let mut rules = BTreeMap::new();
+        let mut rules = HashMap::new();
         rules.insert("custom.github.1".into(), make_test_rule("custom.github.1", "GitHub Token"));
         rules.insert("custom.gitlab.1".into(), make_test_rule("custom.gitlab.1", "GitLab Token"));
 
@@ -1446,7 +1428,7 @@ mod tests {
 
     #[test]
     fn find_rules_prefix_match() {
-        let mut rules = BTreeMap::new();
+        let mut rules = HashMap::new();
         rules.insert("custom.github.1".into(), make_test_rule("custom.github.1", "GitHub PAT"));
         rules.insert("custom.github.2".into(), make_test_rule("custom.github.2", "GitHub App"));
         rules.insert("custom.gitlab.1".into(), make_test_rule("custom.gitlab.1", "GitLab Token"));
@@ -1457,7 +1439,7 @@ mod tests {
 
     #[test]
     fn find_rules_auto_prefix_betterleaks() {
-        let mut rules = BTreeMap::new();
+        let mut rules = HashMap::new();
         rules.insert(
             "betterleaks.github-pat".into(),
             make_test_rule("betterleaks.github-pat", "GitHub Token"),
@@ -1470,7 +1452,7 @@ mod tests {
 
     #[test]
     fn find_rules_auto_prefix_legacy_kingfisher() {
-        let rules = BTreeMap::from_iter([(
+        let rules = HashMap::from_iter([(
             "kingfisher.github.1".to_string(),
             make_test_rule("kingfisher.github.1", "GitHub Token"),
         )]);
@@ -1484,7 +1466,7 @@ mod tests {
     #[test]
     fn find_rules_resolves_exact_retired_veles_id() {
         let id = "betterleaks.sendgrid-api-token";
-        let rules = BTreeMap::from([(id.to_owned(), make_test_rule(id, "SendGrid Token"))]);
+        let rules = HashMap::from([(id.to_owned(), make_test_rule(id, "SendGrid Token"))]);
 
         let matched = find_rules_by_selector("veles.secrets/sendgrid", &rules).unwrap();
         assert_eq!(matched.len(), 1);
@@ -1494,7 +1476,7 @@ mod tests {
 
     #[test]
     fn find_rules_no_match() {
-        let mut rules = BTreeMap::new();
+        let mut rules = HashMap::new();
         rules.insert("custom.github.1".into(), make_test_rule("custom.github.1", "GitHub Token"));
 
         let result = find_rules_by_selector("nonexistent", &rules);
@@ -1506,7 +1488,7 @@ mod tests {
     fn find_rules_prefix_boundary() {
         // "custom.git" should NOT match "custom.github.1" because
         // "github" does not start after a '.' boundary following "git"
-        let mut rules = BTreeMap::new();
+        let mut rules = HashMap::new();
         rules.insert("custom.github.1".into(), make_test_rule("custom.github.1", "GitHub Token"));
 
         let result = find_rules_by_selector("custom.git", &rules);

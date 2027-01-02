@@ -5,38 +5,25 @@ use std::{
     error::Error as StdError,
     fmt::{self, Debug},
     marker::PhantomData,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
-use aws_credential_types::{
-    Credentials,
-    attributes::AccountId,
-    provider::{ProvideCredentials, SharedCredentialsProvider},
-};
-use aws_smithy_runtime_api::{
-    box_error::BoxError,
-    client::{
-        endpoint::{EndpointResolverParams, ResolveEndpoint, SharedEndpointResolver},
-        http::{HttpConnector, HttpConnectorSettings, SharedHttpConnector},
-        identity::Identity,
-        orchestrator::{HttpRequest, HttpResponse},
-        result::{ConnectorError, SdkError},
+use http::header::{HeaderName, HeaderValue, USER_AGENT};
+use kingfisher_core::xml::{XmlEvent, XmlReader};
+use kingfisher_scanner::validation::limits::timeout_sync;
+use kingfisher_scanner::validation::{
+    GLOBAL_USER_AGENT,
+    aws_types::{
+        AccountId, BoxError, ConfigBag, ConnectorError, Credentials, Document as SmithyDocument,
+        Endpoint, EndpointResolverParams, ErrorKind, ErrorMetadata, ErrorMetadataBuilder,
+        HttpConnectorSettings, HttpRequest, HttpResponse, Identity, ProvideCredentials,
+        ProvideErrorKind, ProvideErrorMetadata, Region, RetryConfig, SdkBody, SdkConfig, SdkError,
+        SharedCredentialsProvider, SharedEndpointResolver, SharedHttpConnector, TimeoutConfig,
+        apply_request_id,
     },
 };
-use aws_smithy_types::{
-    Document as SmithyDocument,
-    body::SdkBody,
-    config_bag::ConfigBag,
-    error::metadata::{Builder as ErrorMetadataBuilder, ErrorMetadata, ProvideErrorMetadata},
-    retry::{ErrorKind, ProvideErrorKind, RetryConfig},
-    timeout::TimeoutConfig,
-};
-use aws_types::{SdkConfig, region::Region};
-use http::header::{HeaderName, HeaderValue, USER_AGENT};
-use http_body_util::BodyExt;
-use kingfisher_scanner::validation::GLOBAL_USER_AGENT;
-use quick_xml::{Reader, events::Event};
-use tokio::sync::Mutex;
+use parking_lot::Mutex;
 
 mod dynamodb;
 mod endpoint;
@@ -122,8 +109,8 @@ pub(crate) mod xml_dom {
         pub(crate) fn try_from(bytes: &[u8]) -> Result<Self, XmlDecodeError> {
             let xml = std::str::from_utf8(bytes)
                 .map_err(|err| XmlDecodeError::custom(err.to_string()))?;
-            let mut reader = Reader::from_str(xml);
-            reader.config_mut().check_end_names = true;
+            let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+            let mut reader = XmlReader::new(xml);
 
             let mut stack: Vec<XmlNode> = Vec::new();
             let mut root: Option<XmlNode> = None;
@@ -131,8 +118,8 @@ pub(crate) mod xml_dom {
 
             loop {
                 match reader.read_event() {
-                    Ok(Event::Start(e)) => {
-                        let local = e.local_name().as_ref().to_owned();
+                    Ok(XmlEvent::Start(e)) => {
+                        let local = e.local_name().to_owned();
                         if stack.is_empty() && root.is_some() {
                             return Err(XmlDecodeError::custom("multiple root XML elements"));
                         }
@@ -150,8 +137,8 @@ pub(crate) mod xml_dom {
                             children: Vec::new(),
                         });
                     }
-                    Ok(Event::Empty(e)) => {
-                        let local = e.local_name().as_ref().to_owned();
+                    Ok(XmlEvent::Empty(e)) => {
+                        let local = e.local_name().to_owned();
                         if stack.len() >= MAX_XML_DEPTH {
                             return Err(XmlDecodeError::custom("XML nesting depth limit exceeded"));
                         }
@@ -174,50 +161,21 @@ pub(crate) mod xml_dom {
                             return Err(XmlDecodeError::custom("multiple root XML elements"));
                         }
                     }
-                    Ok(Event::Text(e)) => {
-                        let text = e.xml_content(quick_xml::XmlVersion::default());
+                    Ok(XmlEvent::Text(text)) => {
                         if let Some(current) = stack.last_mut() {
                             current.text.push_str(&text);
                         } else if !text.trim().is_empty() {
                             return Err(XmlDecodeError::custom("unexpected text outside root"));
                         }
                     }
-                    Ok(Event::GeneralRef(e)) => {
-                        let resolved = e
-                            .resolve_char_ref()
-                            .map_err(|err| XmlDecodeError::custom(err.to_string()))?;
-                        let piece: Cow<'_, str> = if let Some(ch) = resolved {
-                            Cow::Owned(ch.to_string())
-                        } else {
-                            let name = e.xml_content(quick_xml::XmlVersion::default());
-                            match name.as_ref() {
-                                "amp" => Cow::Borrowed("&"),
-                                "lt" => Cow::Borrowed("<"),
-                                "gt" => Cow::Borrowed(">"),
-                                "quot" => Cow::Borrowed("\""),
-                                "apos" => Cow::Borrowed("'"),
-                                other => {
-                                    return Err(XmlDecodeError::custom(format!(
-                                        "unknown XML entity &{other};"
-                                    )));
-                                }
-                            }
-                        };
+                    Ok(XmlEvent::CData(text)) => {
                         if let Some(current) = stack.last_mut() {
-                            current.text.push_str(&piece);
-                        } else if !piece.trim().is_empty() {
-                            return Err(XmlDecodeError::custom("unexpected entity outside root"));
-                        }
-                    }
-                    Ok(Event::CData(e)) => {
-                        let text = e.xml_content(quick_xml::XmlVersion::default());
-                        if let Some(current) = stack.last_mut() {
-                            current.text.push_str(&text);
+                            current.text.push_str(text);
                         } else if !text.trim().is_empty() {
                             return Err(XmlDecodeError::custom("unexpected CDATA outside root"));
                         }
                     }
-                    Ok(Event::End(_)) => {
+                    Ok(XmlEvent::End(_)) => {
                         let node = stack
                             .pop()
                             .ok_or_else(|| XmlDecodeError::custom("unexpected closing tag"))?;
@@ -228,8 +186,7 @@ pub(crate) mod xml_dom {
                             root = Some(node);
                         }
                     }
-                    Ok(Event::Eof) => break,
-                    Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_)) => {}
+                    Ok(XmlEvent::Eof) => break,
                     Err(err) => return Err(XmlDecodeError::custom(err.to_string())),
                 }
             }
@@ -325,11 +282,23 @@ pub(super) struct Operation<Page, Request = Option<String>> {
 }
 
 pub(super) struct Client<Page, Request = Option<String>> {
-    inner: ClientCore,
+    inner: Arc<ClientCore>,
     request: fn(Request) -> Result<HttpRequest, BoxError>,
     parse_page: fn(&[u8]) -> Result<Page, BoxError>,
     parse_error: ErrorParser,
     operation: PhantomData<fn(Request) -> Page>,
+}
+
+impl<Page, Request> Clone for Client<Page, Request> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            request: self.request,
+            parse_page: self.parse_page,
+            parse_error: self.parse_error,
+            operation: PhantomData,
+        }
+    }
 }
 
 struct ClientCore {
@@ -395,8 +364,8 @@ impl ClientCore {
         }
     }
 
-    async fn resolve_credentials(&self) -> Result<Credentials, BoxError> {
-        let mut guard = self.cached_credentials.lock().await;
+    fn resolve_credentials(&self) -> Result<Credentials, BoxError> {
+        let mut guard = self.cached_credentials.lock();
         let now = SystemTime::now();
         if let Some(creds) = guard.as_ref() {
             let still_fresh = creds
@@ -411,13 +380,13 @@ impl ClientCore {
             .credentials_provider
             .as_ref()
             .ok_or_else(|| BoxError::from("no AWS credentials provider configured"))?;
-        let creds = provider.provide_credentials().await?;
+        let creds = provider.provide_credentials()?;
         *guard = Some(creds.clone());
         Ok(creds)
     }
 
     #[inline(never)]
-    async fn send_raw(
+    fn send_raw(
         &self,
         template: HttpRequest,
         parse_error: ErrorParser,
@@ -426,21 +395,10 @@ impl ClientCore {
         let rel_uri = template.uri().to_owned();
         let base_headers: Vec<(String, String)> =
             template.headers().iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-        let body_bytes: Vec<u8> = if let Some(b) = template.body().bytes() {
-            b.to_vec()
-        } else {
-            template
-                .into_body()
-                .collect()
-                .await
-                .map_err(|err| Box::new(SdkError::construction_failure(err)))?
-                .to_bytes()
-                .to_vec()
-        };
+        let body_bytes: Vec<u8> = template.into_body().into_bytes().to_vec();
 
         let creds = self
             .resolve_credentials()
-            .await
             .map_err(|err| Box::new(SdkError::construction_failure(err)))?;
 
         let mut params = EndpointResolverParams::new(());
@@ -459,7 +417,6 @@ impl ClientCore {
         let endpoint = self
             .resolver
             .resolve_endpoint(&params)
-            .await
             .map_err(|err| Box::new(SdkError::construction_failure(err)))?;
 
         let (signing_region, signing_name) =
@@ -495,30 +452,31 @@ impl ClientCore {
             )
             .map_err(|err| Box::new(SdkError::construction_failure(err)))?;
 
-            let call_fut = connector.call(signed);
-            let call_result = match tokio::time::timeout(attempt_timeout, call_fut).await {
-                Ok(res) => res,
-                Err(_) => {
-                    Err(ConnectorError::timeout(BoxError::from("AWS operation attempt timed out")))
-                }
-            };
+            let connector_for_call = connector.clone();
+            let call_result =
+                match timeout_sync(attempt_timeout, move || connector_for_call.call(signed)) {
+                    Ok(res) => res,
+                    Err(_) => Err(ConnectorError::timeout(BoxError::from(
+                        "AWS operation attempt timed out",
+                    ))),
+                };
 
             let raw_response = match call_result {
                 Ok(resp) => resp,
                 Err(conn_err) => {
                     if attempt < max_attempts && (conn_err.is_timeout() || conn_err.is_io()) {
-                        sleep_backoff(attempt, base_backoff, max_backoff).await;
+                        sleep_backoff(attempt, base_backoff, max_backoff);
                         continue;
                     }
                     return Err(Box::new(SdkError::dispatch_failure(conn_err)));
                 }
             };
 
-            let response = match materialize_response(raw_response).await {
+            let response = match materialize_response(raw_response) {
                 Ok(resp) => resp,
                 Err(err) => {
                     if attempt < max_attempts {
-                        sleep_backoff(attempt, base_backoff, max_backoff).await;
+                        sleep_backoff(attempt, base_backoff, max_backoff);
                         continue;
                     }
                     return Err(Box::new(SdkError::dispatch_failure(ConnectorError::io(err))));
@@ -531,16 +489,15 @@ impl ClientCore {
                 return Ok(response);
             }
 
-            let parsed_meta = parse_error(&response, &empty_cfg).map(|builder| {
-                aws_types::request_id::apply_request_id(builder, response.headers()).build()
-            });
+            let parsed_meta = parse_error(&response, &empty_cfg)
+                .map(|builder| apply_request_id(builder, response.headers()).build());
 
             let retryable = match &parsed_meta {
                 Ok(meta) => is_retryable_status(status) || is_retryable_aws_code(meta.code()),
                 Err(_) => is_retryable_status(status),
             };
             if retryable && attempt < max_attempts {
-                sleep_backoff(attempt, base_backoff, max_backoff).await;
+                sleep_backoff(attempt, base_backoff, max_backoff);
                 continue;
             }
 
@@ -558,7 +515,7 @@ impl ClientCore {
 }
 
 fn resolve_signing_scope(
-    endpoint: &aws_smithy_types::endpoint::Endpoint,
+    endpoint: &Endpoint,
     default_region: Option<&Region>,
     default_name: &str,
 ) -> (String, String) {
@@ -621,7 +578,7 @@ fn build_signed_request(
     method: &str,
     full_uri: &str,
     base_headers: &[(String, String)],
-    endpoint: &aws_smithy_types::endpoint::Endpoint,
+    endpoint: &Endpoint,
     body_bytes: &[u8],
     creds: &Credentials,
     signing_region: &str,
@@ -667,42 +624,21 @@ fn build_signed_request(
             .insert(HeaderName::from_bytes(name.as_bytes())?, HeaderValue::from_str(&value)?);
     }
 
-    Ok(req.try_into()?)
+    req.try_into()
 }
 
 const MAX_AWS_INVENTORY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-async fn materialize_response(response: HttpResponse) -> Result<HttpResponse, BoxError> {
-    if let Some(bytes) = response.body().bytes() {
-        if bytes.len() > MAX_AWS_INVENTORY_RESPONSE_BYTES {
-            return Err(BoxError::from(format!(
-                "AWS inventory response body ({} bytes) exceeds {MAX_AWS_INVENTORY_RESPONSE_BYTES}-byte limit",
-                bytes.len()
-            )));
-        }
-        return Ok(response);
+fn materialize_response(response: HttpResponse) -> Result<HttpResponse, BoxError> {
+    if let Some(bytes) = response.body().bytes()
+        && bytes.len() > MAX_AWS_INVENTORY_RESPONSE_BYTES
+    {
+        return Err(BoxError::from(format!(
+            "AWS inventory response body ({} bytes) exceeds {MAX_AWS_INVENTORY_RESPONSE_BYTES}-byte limit",
+            bytes.len()
+        )));
     }
-    let status = response.status();
-    let headers: Vec<(String, String)> =
-        response.headers().iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-    let mut body = response.into_body();
-    let mut buf = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame?;
-        if let Some(data) = frame.data_ref() {
-            if data.len() > MAX_AWS_INVENTORY_RESPONSE_BYTES.saturating_sub(buf.len()) {
-                return Err(BoxError::from(format!(
-                    "AWS inventory response body exceeds {MAX_AWS_INVENTORY_RESPONSE_BYTES}-byte limit"
-                )));
-            }
-            buf.extend_from_slice(data);
-        }
-    }
-    let mut out = HttpResponse::new(status, SdkBody::from(buf));
-    for (k, v) in headers {
-        out.headers_mut().append(k, v);
-    }
-    Ok(out)
+    Ok(response)
 }
 
 fn is_retryable_status(status: u16) -> bool {
@@ -735,13 +671,13 @@ fn is_retryable_aws_code(code: Option<&str>) -> bool {
     )
 }
 
-async fn sleep_backoff(attempt: u32, initial: Duration, max_backoff: Duration) {
+fn sleep_backoff(attempt: u32, initial: Duration, max_backoff: Duration) {
     let shift = attempt.saturating_sub(1).min(6);
     let raw = initial.saturating_mul(1u32 << shift).min(max_backoff);
     // Cap backoff at 2s so throttled access-map probes stay responsive.
     let delay = raw.min(Duration::from_secs(2));
     if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
+        std::thread::sleep(delay);
     }
 }
 
@@ -752,12 +688,12 @@ where
 {
     pub(super) fn new(config: &SdkConfig, operation: Operation<Page, Request>) -> Self {
         let _ = (operation.action, operation.sensitive_output);
-        let inner = ClientCore::new(
+        let inner = Arc::new(ClientCore::new(
             config,
             operation.service_id,
             operation.signing_name,
             operation.endpoint,
-        );
+        ));
         Self {
             inner,
             request: operation.request,
@@ -767,10 +703,10 @@ where
         }
     }
 
-    pub(super) async fn send(&self, request: Request) -> InventoryResult<Page> {
+    pub(super) fn send(&self, request: Request) -> InventoryResult<Page> {
         let template =
             (self.request)(request).map_err(|err| Box::new(SdkError::construction_failure(err)))?;
-        let response = self.inner.send_raw(template, self.parse_error).await?;
+        let response = self.inner.send_raw(template, self.parse_error)?;
         let body = response.body().bytes().unwrap_or_default();
         (self.parse_page)(body).map_err(|err| Box::new(decode_sdk_error(response, err.as_ref())))
     }
@@ -884,11 +820,11 @@ pub(super) fn post(
     if let Some(target) = target {
         request = request.header("x-amz-target", target);
     }
-    Ok(request.body(SdkBody::from(body))?.try_into()?)
+    request.body(SdkBody::from(body))?.try_into()
 }
 
 pub(super) fn rest_get(path: String) -> Result<HttpRequest, BoxError> {
-    Ok(http::Request::get(path).body(SdkBody::empty())?.try_into()?)
+    http::Request::get(path).body(SdkBody::empty())?.try_into()
 }
 
 pub(super) fn rest_page_request(
@@ -1174,9 +1110,9 @@ fn decode_sdk_error(
 
 #[cfg(test)]
 mod tests {
-    use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
-    use aws_smithy_types::retry::RetryConfig;
-    use aws_types::region::Region;
+    use kingfisher_scanner::validation::aws_types::{
+        BehaviorVersion, Credentials, Region, RetryConfig, SharedCredentialsProvider,
+    };
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::*;
@@ -1194,9 +1130,7 @@ mod tests {
             .mount(&server)
             .await;
         let config = SdkConfig::builder()
-            .behavior_version(
-                aws_smithy_runtime_api::client::behavior_version::BehaviorVersion::latest(),
-            )
+            .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
             .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
                 "AKIAIOSFODNN7EXAMPLE",
@@ -1209,8 +1143,8 @@ mod tests {
             .retry_config(RetryConfig::disabled())
             .build();
 
-        let error = Client::new(&config, LIST_QUEUES).send(None).await.unwrap_err();
-        assert!(matches!(error.as_ref(), SdkError::ResponseError(_)));
+        let error = Client::new(&config, LIST_QUEUES).send(None).unwrap_err();
+        assert!(matches!(error.as_ref(), SdkError::ResponseError { .. }));
         let diagnostic = response_decode_error(&error).unwrap().to_string();
         assert!(
             diagnostic.starts_with(

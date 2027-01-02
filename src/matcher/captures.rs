@@ -1,17 +1,24 @@
 use bstr::BString;
+use kingfisher_rules::MetaMatcher;
 use regex::bytes::Regex;
+use regex_automata::util::captures::Captures as MetaCaptures;
+#[cfg(feature = "schemars")]
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "schemars")]
 use serde_json::json;
 use smallvec::SmallVec;
-use std::{borrow::Cow, sync::Arc};
+#[cfg(feature = "schemars")]
+use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::{snippet::Base64BString, util::intern};
 
 // -------------------------------------------------------------------------------------------------
 // Group
 // -------------------------------------------------------------------------------------------------
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct Group(pub Base64BString);
 impl Group {
     pub fn new(m: regex::bytes::Match<'_>) -> Self {
@@ -23,6 +30,7 @@ impl Group {
 // -------------------------------------------------------------------------------------------------
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Groups(pub SmallVec<[Group; 1]>);
+#[cfg(feature = "schemars")]
 impl JsonSchema for Groups {
     fn schema_name() -> Cow<'static, str> {
         "Groups".into()
@@ -36,14 +44,15 @@ impl JsonSchema for Groups {
     }
 }
 
-#[derive(Debug, Clone, JsonSchema)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct SerializableCapture {
     pub name: Option<&'static str>,
     pub match_number: i32,
     pub start: usize,
     pub end: usize,
     /// Shared original (unredacted) value, released with the last capture.
-    #[serde(skip_serializing, skip_deserializing)]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing, skip_deserializing))]
     pub value: Arc<str>,
 }
 
@@ -77,9 +86,10 @@ impl serde::Serialize for SerializableCapture {
     }
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct SerializableCaptures {
-    #[schemars(with = "Vec<SerializableCapture>")]
+    #[cfg_attr(feature = "schemars", schemars(with = "Vec<SerializableCapture>"))]
     pub captures: SmallVec<[SerializableCapture; 2]>,
 }
 
@@ -181,6 +191,102 @@ impl SerializableCaptures {
                 match_number: i32::try_from(selected_group).unwrap_or(-1),
                 start: secret.start(),
                 end: secret.end(),
+                value,
+            },
+        );
+        serialized
+    }
+
+    /// Serialize captures from a `regex_automata` [`MetaCaptures`] and [`MetaMatcher`].
+    pub fn from_meta_captures(
+        captures: &MetaCaptures,
+        input: &[u8],
+        matcher: &MetaMatcher,
+    ) -> Self {
+        let mut serialized_captures: SmallVec<[SerializableCapture; 2]> = SmallVec::new();
+        let capture_names: SmallVec<[Option<&'static str>; 4]> =
+            matcher.capture_names().map(|name| name.map(intern)).collect();
+        let group_len = captures.group_len();
+
+        if group_len > 1 {
+            for i in 1..group_len {
+                if let Some(span) = captures.get_group(i) {
+                    let raw_value = String::from_utf8_lossy(&input[span.range()]);
+                    let raw_shared = Arc::from(raw_value.as_ref());
+                    let name = capture_names.get(i).and_then(|opt| *opt);
+                    serialized_captures.push(SerializableCapture {
+                        name,
+                        match_number: i32::try_from(i).unwrap_or(0),
+                        start: span.start,
+                        end: span.end,
+                        value: raw_shared,
+                    });
+                }
+            }
+        } else if group_len == 1
+            && let Some(span) = captures.get_group(0)
+        {
+            let raw_value = String::from_utf8_lossy(&input[span.range()]);
+            let raw_shared = Arc::from(raw_value.as_ref());
+            let name = capture_names.first().and_then(|opt| *opt);
+            serialized_captures.push(SerializableCapture {
+                name,
+                match_number: 0,
+                start: span.start,
+                end: span.end,
+                value: raw_shared,
+            });
+        }
+
+        SerializableCaptures { captures: serialized_captures }
+    }
+
+    /// Serialize `MetaCaptures` and promote the Betterleaks-selected secret to `TOKEN`.
+    pub fn from_meta_captures_with_secret_group(
+        captures: &MetaCaptures,
+        input: &[u8],
+        matcher: &MetaMatcher,
+        betterleaks_secret_group: Option<usize>,
+    ) -> Self {
+        let mut serialized = Self::from_meta_captures(captures, input, matcher);
+        let Some(configured_group) = betterleaks_secret_group else {
+            return serialized;
+        };
+
+        let group_len = captures.group_len();
+        let selected_group = if configured_group > 0 {
+            configured_group
+        } else {
+            (1..group_len)
+                .find(|index| captures.get_group(*index).is_some_and(|span| !span.is_empty()))
+                .unwrap_or(0)
+        };
+        let Some(secret) = captures.get_group(selected_group) else {
+            return serialized;
+        };
+
+        if let Some(position) = serialized.captures.iter().position(|capture| {
+            capture.match_number == i32::try_from(selected_group).unwrap_or(-1)
+                && capture.name.is_some_and(|name| name.eq_ignore_ascii_case("TOKEN"))
+        }) {
+            let token = serialized.captures.remove(position);
+            serialized.captures.insert(0, token);
+            return serialized;
+        }
+
+        let value = serialized
+            .captures
+            .iter()
+            .find(|capture| capture.match_number == i32::try_from(selected_group).unwrap_or(-1))
+            .map(|capture| Arc::clone(&capture.value))
+            .unwrap_or_else(|| Arc::from(String::from_utf8_lossy(&input[secret.range()]).as_ref()));
+        serialized.captures.insert(
+            0,
+            SerializableCapture {
+                name: Some(intern("TOKEN")),
+                match_number: i32::try_from(selected_group).unwrap_or(-1),
+                start: secret.start,
+                end: secret.end,
                 value,
             },
         );

@@ -1,10 +1,8 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, anyhow};
-use reqwest::{Client, Url, header};
-use tracing::warn;
-
-use crate::cli::commands::access_map::AccessMapArgs;
+use kingfisher_scanner::validation::http_client::{Client, Url, header};
+use log::warn;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
@@ -39,25 +37,15 @@ struct CircleCiProject {
     vcs_url: Option<String>,
 }
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = super::read_credential_file(
-        args,
-        "CircleCI token",
-        "CircleCI access-map requires a validated token from scan results",
-    )?;
-
-    map_access_from_token(&token).await
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+    map_access_from_token_at(token, CIRCLECI_API)
 }
 
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_at(token, CIRCLECI_API).await
+fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessMapResult> {
+    map_access_from_token_at_with_limit(token, api_base, MAX_PIPELINE_PAGES)
 }
 
-async fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessMapResult> {
-    map_access_from_token_at_with_limit(token, api_base, MAX_PIPELINE_PAGES).await
-}
-
-async fn map_access_from_token_at_with_limit(
+fn map_access_from_token_at_with_limit(
     token: &str,
     api_base: &str,
     max_pipeline_pages: usize,
@@ -65,12 +53,12 @@ async fn map_access_from_token_at_with_limit(
     let client = super::build_http_client("CircleCI", None)?;
     let api_base = api_base.trim_end_matches('/');
 
-    let user = match fetch_user(&client, api_base, token).await {
+    let user = match fetch_user(&client, api_base, token) {
         Ok(user) => user,
         Err(user_err) => {
             // Project tokens (`CCIPRJ_...` and legacy 40-hex project tokens) are not
             // accepted by `/api/v2/me`; fall back to `/api/v1.1/projects`.
-            if let Ok(projects) = list_projects(&client, api_base, token).await {
+            if let Ok(projects) = list_projects(&client, api_base, token) {
                 return Ok(build_project_token_result(projects));
             }
             return Err(user_err);
@@ -97,7 +85,7 @@ async fn map_access_from_token_at_with_limit(
     let mut permissions = PermissionSummary::default();
     let mut roles = Vec::new();
 
-    let collaborations = match list_collaborations(&client, api_base, token).await {
+    let collaborations = match list_collaborations(&client, api_base, token) {
         Ok(collaborations) => collaborations,
         Err(err) => {
             warn!("CircleCI access-map: collaboration enumeration failed: {err}");
@@ -138,8 +126,7 @@ async fn map_access_from_token_at_with_limit(
         });
     }
 
-    let (pipelines, pipeline_note) =
-        list_pipelines(&client, api_base, token, max_pipeline_pages).await;
+    let (pipelines, pipeline_note) = list_pipelines(&client, api_base, token, max_pipeline_pages);
     if let Some(note) = pipeline_note {
         risk_notes.push(note);
     }
@@ -287,7 +274,7 @@ fn build_project_token_result(projects: Vec<CircleCiProject>) -> AccessMapResult
     }
 }
 
-async fn fetch_user(client: &Client, api_base: &str, token: &str) -> Result<CircleCiUser> {
+fn fetch_user(client: &Client, api_base: &str, token: &str) -> Result<CircleCiUser> {
     let v = super::send_for_json(
         client
             .get(format!("{api_base}/api/v2/me"))
@@ -296,8 +283,7 @@ async fn fetch_user(client: &Client, api_base: &str, token: &str) -> Result<Circ
         "CircleCI access-map: failed to fetch user info",
         "CircleCI access-map: user lookup failed with",
         "CircleCI access-map: invalid user JSON",
-    )
-    .await?;
+    )?;
     Ok(CircleCiUser {
         id: super::json_string(&v, "id"),
         login: super::json_string(&v, "login"),
@@ -306,11 +292,7 @@ async fn fetch_user(client: &Client, api_base: &str, token: &str) -> Result<Circ
     })
 }
 
-async fn list_projects(
-    client: &Client,
-    api_base: &str,
-    token: &str,
-) -> Result<Vec<CircleCiProject>> {
+fn list_projects(client: &Client, api_base: &str, token: &str) -> Result<Vec<CircleCiProject>> {
     let v = super::send_for_json(
         client
             .get(format!("{api_base}/api/v1.1/projects"))
@@ -319,8 +301,7 @@ async fn list_projects(
         "CircleCI access-map: failed to list projects",
         "CircleCI access-map: project lookup failed with",
         "CircleCI access-map: invalid projects JSON",
-    )
-    .await?;
+    )?;
     let arr = v
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("CircleCI access-map: expected projects array"))?;
@@ -335,7 +316,7 @@ async fn list_projects(
         .collect())
 }
 
-async fn list_collaborations(
+fn list_collaborations(
     client: &Client,
     api_base: &str,
     token: &str,
@@ -348,8 +329,7 @@ async fn list_collaborations(
         "CircleCI access-map: failed to list collaborations",
         "CircleCI access-map: collaboration enumeration failed with",
         "CircleCI access-map: invalid collaborations JSON",
-    )
-    .await?;
+    )?;
     let arr = v
         .as_array()
         .ok_or_else(|| anyhow!("CircleCI access-map: expected collaborations array"))?;
@@ -363,7 +343,7 @@ async fn list_collaborations(
         .collect())
 }
 
-async fn list_pipelines(
+fn list_pipelines(
     client: &Client,
     api_base: &str,
     token: &str,
@@ -399,9 +379,7 @@ async fn list_pipelines(
             "CircleCI access-map: failed to list pipelines",
             "CircleCI access-map: pipeline enumeration failed with",
             "CircleCI access-map: invalid pipelines JSON",
-        )
-        .await
-        {
+        ) {
             Ok(v) => v,
             Err(err) => {
                 let note = if page == 1 {
@@ -504,8 +482,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let result =
-            map_access_from_token_at("CCIPRJ_test_project_token", &server.uri()).await.unwrap();
+        let result = map_access_from_token_at("CCIPRJ_test_project_token", &server.uri()).unwrap();
         assert_eq!(result.cloud, "circleci");
         assert_eq!(result.identity.access_type, "project_token");
         assert_eq!(result.identity.project.as_deref(), Some("github/acme/payments"));
@@ -543,7 +520,6 @@ mod tests {
             .await;
 
         let err = map_access_from_token_at("circle-secret-token", &origin.uri())
-            .await
             .expect_err("redirect response must not succeed");
         assert!(err.to_string().contains("302"), "unexpected error: {err}");
         assert!(
@@ -596,7 +572,7 @@ mod tests {
             .await;
 
         let result =
-            map_access_from_token_at_with_limit("personal-token", &server.uri(), 10).await.unwrap();
+            map_access_from_token_at_with_limit("personal-token", &server.uri(), 10).unwrap();
         let pipelines: Vec<&str> = result
             .resources
             .iter()
@@ -645,7 +621,7 @@ mod tests {
             .await;
 
         let capped =
-            map_access_from_token_at_with_limit("personal-token", &server.uri(), 2).await.unwrap();
+            map_access_from_token_at_with_limit("personal-token", &server.uri(), 2).unwrap();
         let pipelines: Vec<&str> = capped
             .resources
             .iter()
@@ -689,7 +665,7 @@ mod tests {
             .await;
 
         let partial =
-            map_access_from_token_at_with_limit("personal-token", &server.uri(), 5).await.unwrap();
+            map_access_from_token_at_with_limit("personal-token", &server.uri(), 5).unwrap();
         assert!(partial.resources.iter().any(|r| r.name == "gh/acme/kept"));
         assert!(partial.risk_notes.iter().any(|n| n.contains("collaboration enumeration failed")));
         assert!(partial.risk_notes.iter().any(|n| n.contains("stopped on page 2")));

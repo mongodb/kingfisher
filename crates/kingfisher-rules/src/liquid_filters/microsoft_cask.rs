@@ -99,6 +99,7 @@ mod tests {
 
     #[test]
     fn renders_boolean_for_checksum_templates() {
+        use crate::liquid;
         let parser = super::super::register_checksum_filters(liquid::ParserBuilder::with_stdlib())
             .build()
             .unwrap();

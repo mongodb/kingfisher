@@ -2,26 +2,24 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::BTreeMap,
     ops::Range,
     sync::{Arc, LazyLock, OnceLock},
 };
 
 use aho_corasick::AhoCorasick;
 use anyhow::{Context, Result, anyhow, bail};
+use aws_lc_rs::digest::{self, SHA256};
 use base64::{
     Engine as _, alphabet,
     engine::{GeneralPurpose, GeneralPurposeConfig},
 };
-use kingfisher_vectorscan::{BlockDatabase, Flag, Pattern, Scan};
-use regex::Regex;
+use kingfisher_core::fx_hash::{FxHashMap, FxHashSet};
+use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use regex_syntax::ast::{AssertionKind, Ast, Flag as AstFlag, parse::Parser as AstParser};
-use sha2::{Digest, Sha256};
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::{
-    BetterleaksExpr, Confidence, Rule, scanner_pool::ScannerPool, tokenizer::cl100k_base_singleton,
-};
+use crate::{BetterleaksExpr, Confidence, Rule, tokenizer::cl100k_base_singleton};
 
 const MAX_EXPRESSION_STRING_BYTES: usize = 16 * 1024 * 1024;
 
@@ -56,7 +54,7 @@ pub struct BetterleaksFilterOutcome {
 
 /// Result of evaluating a certified leading secret-only OR prefix.
 #[doc(hidden)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum BetterleaksFilterPrefix<'e> {
     /// The prefix discarded the candidate; do not evaluate the remainder.
     Complete(BetterleaksFilterOutcome),
@@ -71,7 +69,8 @@ pub enum BetterleaksFilterPrefix<'e> {
 #[doc(hidden)]
 #[derive(Default)]
 pub struct BetterleaksFilterLineCache {
-    matches_any: BTreeMap<LineCacheKey, Vec<CachedPatterns>>,
+    matches_any: FxHashMap<LineCacheKey, Vec<CachedPatterns>>,
+    interned_matches_any: FxHashMap<InternedLineCacheKey, bool>,
     // Count pattern sets, including separate entries sharing a hash-collision bucket.
     entries: usize,
     #[cfg(test)]
@@ -172,29 +171,67 @@ impl FragmentIndex {
 }
 
 type LineCacheKey = (usize, usize, usize, usize, u128);
+type InternedLineCacheKey = (usize, usize, usize, usize, usize);
 struct CachedPatterns {
     patterns: Vec<String>,
     matched: bool,
 }
 
-/// Vectorscan databases shared by every imported Betterleaks finding filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BranchPath {
+    depth: u8,
+    bits: u32,
+}
+
+impl BranchPath {
+    const ROOT: Self = Self { depth: 0, bits: 0 };
+
+    #[inline]
+    fn child(self, is_right: bool) -> Option<Self> {
+        if usize::from(self.depth) >= u32::BITS as usize {
+            return None;
+        }
+        Some(Self { depth: self.depth + 1, bits: self.bits | (u32::from(is_right) << self.depth) })
+    }
+
+    #[inline]
+    fn resolve(self, mut node: &BetterleaksExpr) -> &BetterleaksExpr {
+        for step in 0..self.depth {
+            let BetterleaksExpr::Binary { left, right, .. } = node else {
+                unreachable!("retained secret-prefix plan must follow the original OR tree");
+            };
+            node = if (self.bits >> step) & 1 == 0 { left } else { right };
+        }
+        node
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SecretPrefixPlan {
+    terms: Box<[BranchPath]>,
+    remainder: Option<BranchPath>,
+}
+
+/// Precompiled pure-Rust regex databases shared by every imported Betterleaks finding filter.
 ///
 /// Betterleaks filter expressions contain regex helpers in addition to the main detection regex.
-/// Compiling those helpers while evaluating each finding is prohibitively expensive, so the rule
-/// database builds this engine once and each worker retains its own scratch arena.
+/// Validate filter regex syntax up front, then compile each helper lazily on first evaluation so
+/// startup does not build DFAs or Aho-Corasick automata for rules that never produce candidates.
 pub(crate) struct BetterleaksFilterEngine {
-    matches_any: Option<VectorscanRegexDatabase>,
-    matches_any_empty: BTreeMap<String, Regex>,
-    matches_any_unicode_word: BTreeMap<String, Regex>,
-    find_match: Option<VectorscanRegexDatabase>,
-    find_match_exact: BTreeMap<String, Regex>,
+    matches_any: FxHashMap<String, OnceLock<std::result::Result<Regex, String>>>,
+    matches_any_sets: FxHashMap<Vec<String>, OnceLock<Option<RegexSet>>>,
+    find_match_exact: FxHashMap<String, OnceLock<std::result::Result<Regex, String>>>,
     dynamic_regex: bool,
     literal_arrays: LiteralArrays,
-    // Exact retained root identity -> number of certified leading OR steps.
-    secret_prefix_steps: BTreeMap<usize, usize>,
+    // Exact retained root identity -> certified secret-only prefix/full plan.
+    secret_prefix_plans: FxHashMap<usize, SecretPrefixPlan>,
+    // Exact retained root identity -> certified secret+match prefix/full plan (only when broader).
+    match_prefix_plans: FxHashMap<usize, SecretPrefixPlan>,
     // Keep the original AST allocations live for trusted literal-array identities. A clone of
     // a Rule/AST is not sufficient: its Vec/String allocations have different identities.
     _retained_rules: Vec<Arc<Rule>>,
+    #[cfg(test)]
+    matches_any_evals: std::sync::atomic::AtomicUsize,
 }
 
 impl BetterleaksFilterEngine {
@@ -207,17 +244,16 @@ impl BetterleaksFilterEngine {
         // Arc::make_mut instead gives the caller a separate, untrusted AST allocation.
         engine.literal_arrays.trusted.extend(engine.literal_arrays.values.keys().copied());
         for expression in retained_rules.iter().filter_map(|rule| rule.betterleaks_filter()) {
-            let mut remainder = expression;
-            let mut steps = 0;
-            while let BetterleaksExpr::Binary { operator, left, right } = remainder {
-                if !matches!(operator.as_str(), "||" | "or") || !secret_prefix_is_safe(left) {
-                    break;
-                }
-                steps += 1;
-                remainder = right;
+            let identity = std::ptr::from_ref(expression) as usize;
+            let secret_plan = plan_secret_prefix(expression, false);
+            let match_plan = plan_secret_prefix(expression, true);
+            if let Some(plan) = match_plan
+                && Some(&plan) != secret_plan.as_ref()
+            {
+                engine.match_prefix_plans.insert(identity, plan);
             }
-            if steps != 0 {
-                engine.secret_prefix_steps.insert(std::ptr::from_ref(expression) as usize, steps);
+            if let Some(plan) = secret_plan {
+                engine.secret_prefix_plans.insert(identity, plan);
             }
         }
         engine._retained_rules = retained_rules;
@@ -227,8 +263,9 @@ impl BetterleaksFilterEngine {
     pub(crate) fn compile<'a>(
         expressions: impl IntoIterator<Item = &'a BetterleaksExpr>,
     ) -> Result<Self> {
-        let mut matches_any_patterns = BTreeSet::new();
-        let mut find_match_patterns = BTreeSet::new();
+        let mut matches_any_patterns = FxHashSet::default();
+        let mut matches_any_groups = FxHashSet::default();
+        let mut find_match_patterns = FxHashSet::default();
         let mut dynamic_regex = false;
         let mut literal_arrays = LiteralArrays::default();
         for expression in expressions {
@@ -236,61 +273,44 @@ impl BetterleaksFilterEngine {
             collect_filter_regex_patterns(
                 expression,
                 &mut matches_any_patterns,
+                &mut matches_any_groups,
                 &mut find_match_patterns,
                 &mut literal_arrays,
             )?;
         }
-        let find_match_exact: BTreeMap<String, Regex> = find_match_patterns
-            .iter()
-            .map(|pattern| {
-                compile_go_regex(pattern)
-                    .with_context(|| format!("compile Betterleaks findMatch regex {pattern:?}"))
-                    .map(|regex| (pattern.clone(), regex))
-            })
-            .collect::<Result<_>>()?;
-        let mut matches_any_empty = BTreeMap::new();
-        let mut matches_any_unicode_word = BTreeMap::new();
-        for pattern in &matches_any_patterns {
-            let regex = compile_go_regex(pattern)?;
-            if regex.is_match("") {
-                matches_any_empty.insert(pattern.clone(), regex);
-            } else if go_regex_may_fold_word_class(pattern) {
-                matches_any_unicode_word.insert(pattern.clone(), regex);
+        literal_arrays.finish_compile();
+        let mut find_match_exact =
+            FxHashMap::with_capacity_and_hasher(find_match_patterns.len(), Default::default());
+        for pattern in find_match_patterns {
+            validate_go_regex_syntax(&pattern)
+                .with_context(|| format!("compile Betterleaks findMatch regex {pattern:?}"))?;
+            find_match_exact.insert(pattern, OnceLock::new());
+        }
+        let mut matches_any =
+            FxHashMap::with_capacity_and_hasher(matches_any_patterns.len(), Default::default());
+        for pattern in matches_any_patterns {
+            validate_go_regex_syntax(&pattern)
+                .with_context(|| format!("compile Betterleaks matchesAny regex {pattern:?}"))?;
+            matches_any.insert(pattern, OnceLock::new());
+        }
+        let mut matches_any_sets =
+            FxHashMap::with_capacity_and_hasher(matches_any_groups.len(), Default::default());
+        for group in matches_any_groups {
+            if group.len() > 1 {
+                matches_any_sets.insert(group, OnceLock::new());
             }
         }
-        matches_any_patterns.retain(|pattern| !matches_any_empty.contains_key(pattern));
-        // These shared databases only test presence. Report each pattern once per scan, so an
-        // unrelated broad pattern cannot flood a negative helper call with callbacks. findMatch
-        // still uses its Rust regex below to select the exact leftmost match.
         Ok(Self {
-            matches_any: VectorscanRegexDatabase::compile(
-                matches_any_patterns.into_iter().map(|pattern| (pattern.clone(), pattern)),
-                Flag::SINGLEMATCH,
-                "matchesAny",
-            )?,
-            find_match: VectorscanRegexDatabase::compile(
-                find_match_patterns.into_iter().map(|pattern| {
-                    let compiled_pattern = if find_match_exact[&pattern].is_match("") {
-                        // Vectorscan cannot report start-of-match for an empty-capable pattern,
-                        // and ALLOWEMPTY makes these helper scans pathologically expensive. A
-                        // one-byte candidate preserves the Vectorscan gate for non-empty inputs;
-                        // the precompiled Rust regex below supplies exact leftmost-match semantics.
-                        "(?s).".to_string()
-                    } else {
-                        pattern.clone()
-                    };
-                    (pattern, compiled_pattern)
-                }),
-                Flag::SINGLEMATCH,
-                "findMatch",
-            )?,
+            matches_any,
+            matches_any_sets,
             find_match_exact,
-            matches_any_empty,
-            matches_any_unicode_word,
             dynamic_regex,
             literal_arrays,
-            secret_prefix_steps: BTreeMap::new(),
+            secret_prefix_plans: FxHashMap::default(),
+            match_prefix_plans: FxHashMap::default(),
             _retained_rules: Vec::new(),
+            #[cfg(test)]
+            matches_any_evals: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -299,105 +319,171 @@ impl BetterleaksFilterEngine {
         expression: &'e BetterleaksExpr,
         secret: &str,
     ) -> Result<Option<BetterleaksFilterPrefix<'e>>> {
-        let Some(&steps) = self.secret_prefix_steps.get(&(std::ptr::from_ref(expression) as usize))
+        let Some(plan) = self.secret_prefix_plans.get(&(std::ptr::from_ref(expression) as usize))
         else {
             return Ok(None);
         };
+        self.evaluate_prefix_plan(expression, plan, EvalContext::SecretOnly(secret)).map(Some)
+    }
+
+    pub(crate) fn evaluate_prefix_with_match<'e>(
+        &self,
+        expression: &'e BetterleaksExpr,
+        secret: &str,
+        full_match: &str,
+    ) -> Result<Option<BetterleaksFilterPrefix<'e>>> {
+        let identity = std::ptr::from_ref(expression) as usize;
+        let Some(plan) = self
+            .match_prefix_plans
+            .get(&identity)
+            .or_else(|| self.secret_prefix_plans.get(&identity))
+        else {
+            return Ok(None);
+        };
+        self.evaluate_prefix_plan(
+            expression,
+            plan,
+            EvalContext::SecretAndMatch { secret, full_match },
+        )
+        .map(Some)
+    }
+
+    fn evaluate_prefix_plan<'e>(
+        &self,
+        expression: &'e BetterleaksExpr,
+        plan: &SecretPrefixPlan,
+        eval_context: EvalContext<'_>,
+    ) -> Result<BetterleaksFilterPrefix<'e>> {
         let fragment = BetterleaksFilterFragment::new("");
         let mut evaluator = Evaluator {
-            variables: BTreeMap::from([(
-                "finding",
-                Value::map(BTreeMap::from([("secret".into(), Value::string(secret))])),
-            )]),
+            eval_context,
+            variables: FilterMap::new(),
             filter_engine: self,
             source_line: "",
             line_range: 0..0,
             line_cache: None,
             fragment: &fragment,
         };
-        let mut remainder = expression;
-        for _ in 0..steps {
-            let BetterleaksExpr::Binary { left, right, .. } = remainder else {
-                unreachable!("retained secret-prefix plan must follow the original OR spine");
-            };
-            if evaluator.eval(left)?.truthy() {
-                return Ok(Some(BetterleaksFilterPrefix::Complete(BetterleaksFilterOutcome {
+        for &term in &plan.terms {
+            if evaluator.eval(term.resolve(expression))?.truthy() {
+                return Ok(BetterleaksFilterPrefix::Complete(BetterleaksFilterOutcome {
                     discard: true,
                     confidence: None,
-                })));
+                }));
             }
-            remainder = right;
         }
-        Ok(Some(BetterleaksFilterPrefix::Remainder(remainder)))
+        match plan.remainder {
+            Some(remainder) => {
+                Ok(BetterleaksFilterPrefix::Remainder(remainder.resolve(expression)))
+            }
+            None => Ok(BetterleaksFilterPrefix::Complete(BetterleaksFilterOutcome {
+                discard: false,
+                confidence: None,
+            })),
+        }
+    }
+
+    fn get_or_compile_regex<'a>(
+        cell: &'a OnceLock<std::result::Result<Regex, String>>,
+        pattern: &str,
+        kind: &str,
+    ) -> Result<&'a Regex> {
+        cell.get_or_init(|| {
+            compile_go_regex(pattern)
+                .with_context(|| format!("compile Betterleaks {kind} regex {pattern:?}"))
+                .map_err(|err| format!("{err:#}"))
+        })
+        .as_ref()
+        .map_err(|err| anyhow!("{err}"))
+    }
+
+    fn matches_regex_cached(&self, input: &str, pattern: &str, kind: &str) -> Result<bool> {
+        if let Some(cell) = self.matches_any.get(pattern) {
+            let regex = Self::get_or_compile_regex(cell, pattern, kind)?;
+            return Ok(regex.is_match(input.as_bytes()));
+        }
+        if self.dynamic_regex {
+            return Ok(compile_go_regex(pattern)?.is_match(input.as_bytes()));
+        }
+        bail!("uncompiled Betterleaks {kind} pattern {pattern:?}");
+    }
+
+    fn matches_any_single(&self, input: &str, pattern: &str) -> Result<bool> {
+        #[cfg(test)]
+        self.matches_any_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.matches_regex_cached(input, pattern, "matchesAny")
+    }
+
+    fn matches_any_interned_slice(&self, input: &str, terms: &[Value<'_>]) -> Option<bool> {
+        let cell = self.literal_arrays.matches_any_sets.get(&(terms.as_ptr() as usize))?;
+        let set = cell.get_or_init(|| {
+            let normalized: Vec<String> = terms
+                .iter()
+                .filter_map(|v| v.as_string().ok().map(|p| normalize_go_regex(p, true)))
+                .collect();
+            if normalized.len() != terms.len() {
+                return None;
+            }
+            RegexSetBuilder::new(&normalized).build().ok()
+        });
+        let set = set.as_ref()?;
+        #[cfg(test)]
+        self.matches_any_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(set.is_match(input.as_bytes()))
     }
 
     fn matches_any(&self, input: &str, patterns: &[&str]) -> Result<bool> {
-        if self
-            .matches_any_empty
-            .iter()
-            .any(|(pattern, regex)| patterns.contains(&pattern.as_str()) && regex.is_match(input))
-        {
-            return Ok(true);
-        }
-        // Vectorscan's ASCII word shorthands do not acquire Go's Unicode simple
-        // folds under (?i): long-s/Kelvin remain non-word there. Retain native
-        // classes for ASCII inputs, but use precompiled exact regexes on Unicode.
-        let unicode_word = !input.is_ascii();
-        if unicode_word
-            && self.matches_any_unicode_word.iter().any(|(pattern, regex)| {
-                patterns.contains(&pattern.as_str()) && regex.is_match(input)
-            })
-        {
-            return Ok(true);
-        }
-        let patterns: Vec<_> = patterns
-            .iter()
-            .copied()
-            .filter(|pattern| {
-                !self.matches_any_empty.contains_key(*pattern)
-                    && !(unicode_word && self.matches_any_unicode_word.contains_key(*pattern))
-            })
-            .collect();
         if patterns.is_empty() {
             return Ok(false);
         }
-        if self.dynamic_regex
-            && self.matches_any.as_ref().is_none_or(|database| {
-                patterns.iter().any(|pattern| !database.pattern_ids.contains_key(*pattern))
-            })
-        {
-            let regexes = patterns
-                .iter()
-                .map(|pattern| compile_go_regex(pattern))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            return Ok(regexes.iter().any(|regex| regex.is_match(input)));
+        if patterns.len() == 1 {
+            return self.matches_any_single(input, patterns[0]);
         }
-        self.matches_any
-            .as_ref()
-            .ok_or_else(|| anyhow!("matchesAny patterns were not compiled"))?
-            .matches_any(input.as_bytes(), &patterns)
+        #[cfg(test)]
+        self.matches_any_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !self.matches_any_sets.is_empty() {
+            let key: Vec<String> = patterns.iter().map(|s| (*s).to_string()).collect();
+            if let Some(cell) = self.matches_any_sets.get(&key) {
+                let set = cell.get_or_init(|| {
+                    let normalized: Vec<String> =
+                        key.iter().map(|p| normalize_go_regex(p, true)).collect();
+                    RegexSetBuilder::new(&normalized).build().ok()
+                });
+                if let Some(set) = set.as_ref() {
+                    return Ok(set.is_match(input.as_bytes()));
+                }
+            }
+        }
+        for &pattern in patterns {
+            if let Some(cell) = self.matches_any.get(pattern) {
+                let regex = Self::get_or_compile_regex(cell, pattern, "matchesAny")?;
+                if regex.is_match(input.as_bytes()) {
+                    return Ok(true);
+                }
+            } else if self.dynamic_regex {
+                if compile_go_regex(pattern)?.is_match(input.as_bytes()) {
+                    return Ok(true);
+                }
+            } else {
+                bail!("uncompiled Betterleaks matchesAny pattern {pattern:?}");
+            }
+        }
+        Ok(false)
     }
 
     fn find_match(&self, input: &str, pattern: &str) -> Result<String> {
-        if self.dynamic_regex && !self.find_match_exact.contains_key(pattern) {
+        if let Some(cell) = self.find_match_exact.get(pattern) {
+            let regex = Self::get_or_compile_regex(cell, pattern, "findMatch")?;
+            return Ok(regex
+                .find(input.as_bytes())
+                .map_or_else(String::new, |m| String::from_utf8_lossy(m.as_bytes()).into_owned()));
+        }
+        if self.dynamic_regex {
             return Ok(compile_go_regex(pattern)?
-                .find(input)
-                .map_or_else(String::new, |matched| matched.as_str().to_string()));
+                .find(input.as_bytes())
+                .map_or_else(String::new, |m| String::from_utf8_lossy(m.as_bytes()).into_owned()));
         }
-        if (input.is_ascii() || !go_regex_may_fold_word_class(pattern))
-            && !self
-                .find_match
-                .as_ref()
-                .ok_or_else(|| anyhow!("findMatch pattern was not compiled"))?
-                .matches_any(input.as_bytes(), &[pattern])?
-        {
-            return Ok(String::new());
-        }
-        let regex = self
-            .find_match_exact
-            .get(pattern)
-            .ok_or_else(|| anyhow!("uncompiled Betterleaks findMatch regex {pattern:?}"))?;
-        Ok(regex.find(input).map_or_else(String::new, |matched| matched.as_str().to_string()))
+        bail!("uncompiled Betterleaks findMatch regex {pattern:?}")
     }
 }
 
@@ -416,139 +502,177 @@ fn secret_prefix_call(expression: &BetterleaksExpr) -> Option<(&str, &[Betterlea
     Some((name, arguments))
 }
 
-fn secret_prefix_is_secret(expression: &BetterleaksExpr) -> bool {
+fn secret_prefix_is_input(expression: &BetterleaksExpr, allow_match: bool) -> bool {
     matches!(
         expression,
         BetterleaksExpr::Member { node, property, optional: false, method: false }
             if matches!(node.as_ref(), BetterleaksExpr::Identifier { value } if value == "finding")
                 && matches!(
                     property.as_ref(),
-                    BetterleaksExpr::String { value } if value == "secret"
+                    BetterleaksExpr::String { value }
+                        if value == "secret"
+                            || (allow_match && matches!(value.as_str(), "match" | "context"))
                 )
     )
 }
 
+fn safe_term_cost(expression: &BetterleaksExpr) -> u8 {
+    match expression {
+        BetterleaksExpr::Bool { .. } => 0,
+        BetterleaksExpr::Unary { node, .. } => safe_term_cost(node),
+        BetterleaksExpr::Binary { operator, .. }
+            if matches!(operator.as_str(), "<=" | "<" | ">=" | ">" | "startsWith" | "endsWith") =>
+        {
+            0
+        }
+        BetterleaksExpr::Binary { operator, .. } if operator == "contains" => 1,
+        BetterleaksExpr::Binary { operator, .. } if operator == "matches" => 2,
+        BetterleaksExpr::Binary { left, right, .. } => {
+            safe_term_cost(left).max(safe_term_cost(right))
+        }
+        BetterleaksExpr::VariableDeclarator { value, expr, .. } => {
+            safe_term_cost(value).max(safe_term_cost(expr))
+        }
+        _ => match secret_prefix_call(expression) {
+            Some(("failsTokenEfficiency" | "malformedJwt" | "malformedPrivateKey", _)) => 0,
+            Some(("containsAny", _)) => 1,
+            Some(("matchesAny", _)) => 2,
+            _ => 2,
+        },
+    }
+}
+
+fn collect_safe_or_terms(
+    expression: &BetterleaksExpr,
+    path: BranchPath,
+    terms: &mut Vec<(u8, BranchPath)>,
+) {
+    if let BetterleaksExpr::Binary { operator, left, right } = expression
+        && matches!(operator.as_str(), "||" | "or")
+        && let (Some(left_path), Some(right_path)) = (path.child(false), path.child(true))
+    {
+        collect_safe_or_terms(left, left_path, terms);
+        collect_safe_or_terms(right, right_path, terms);
+        return;
+    }
+    terms.push((safe_term_cost(expression), path));
+}
+
+fn plan_secret_prefix(expression: &BetterleaksExpr, allow_match: bool) -> Option<SecretPrefixPlan> {
+    let mut terms = Vec::new();
+    let mut current = expression;
+    let mut current_path = BranchPath::ROOT;
+    let remainder = loop {
+        if secret_prefix_is_safe_with_match(current, allow_match) {
+            collect_safe_or_terms(current, current_path, &mut terms);
+            break None;
+        }
+        if let BetterleaksExpr::Binary { operator, left, right } = current
+            && matches!(operator.as_str(), "||" | "or")
+            && secret_prefix_is_safe_with_match(left, allow_match)
+            && let (Some(left_path), Some(right_path)) =
+                (current_path.child(false), current_path.child(true))
+        {
+            collect_safe_or_terms(left, left_path, &mut terms);
+            current = right;
+            current_path = right_path;
+            continue;
+        }
+        break Some(current_path);
+    };
+    if terms.is_empty() {
+        return None;
+    }
+    // Every collected term is certified pure and total by `secret_prefix_is_safe_with_match`,
+    // so evaluating O(N) checks (`entropy`, `malformedJwt`, `failsTokenEfficiency`) before
+    // `containsAny` and `matchesAny` preserves exact boolean semantics while avoiding regex work.
+    terms.sort_by_key(|&(cost, _)| cost);
+    Some(SecretPrefixPlan { terms: terms.into_iter().map(|(_, path)| path).collect(), remainder })
+}
+
 // Closed proof, not helper dependency inference. Unsupported forms retain full evaluation.
+#[cfg_attr(not(test), allow(dead_code))]
 fn secret_prefix_is_safe(expression: &BetterleaksExpr) -> bool {
-    let mut pending = vec![expression];
-    for _ in 0..256 {
-        let Some(expression) = pending.pop() else { return true };
-        match expression {
-            BetterleaksExpr::Bool { .. } => {}
-            BetterleaksExpr::Unary { operator, node }
-                if matches!(operator.as_str(), "!" | "not") =>
-            {
-                pending.push(node);
-            }
-            BetterleaksExpr::Binary { operator, left, right }
-                if matches!(operator.as_str(), "||" | "or" | "&&" | "and") =>
-            {
-                pending.extend([left.as_ref(), right.as_ref()]);
-            }
-            BetterleaksExpr::Binary { operator, left, right }
-                if matches!(operator.as_str(), "<=" | ">=") =>
-            {
-                let Some((helper, [input])) = secret_prefix_call(left) else {
-                    return false;
-                };
-                if !matches!((helper, operator.as_str()), ("entropy", "<=") | ("tokenRatio", ">="))
-                {
-                    return false;
-                }
-                let finite_number = match right.as_ref() {
-                    BetterleaksExpr::Integer { .. } => true,
-                    BetterleaksExpr::Float { value } => {
-                        value.parse::<f64>().is_ok_and(f64::is_finite)
-                    }
-                    _ => false,
-                };
-                if !secret_prefix_is_secret(input) || !finite_number {
-                    return false;
-                }
-            }
-            _ => match secret_prefix_call(expression) {
-                Some(("matchesAny" | "containsAny", [input, BetterleaksExpr::Array { nodes }]))
-                    if secret_prefix_is_secret(input)
-                        && nodes
-                            .iter()
-                            .all(|node| matches!(node, BetterleaksExpr::String { .. })) => {}
-                Some(("failsTokenEfficiency", [input])) if secret_prefix_is_secret(input) => {}
-                _ => return false,
-            },
-        }
-    }
-    pending.is_empty() // Proof budget exhaustion conservatively retains full evaluation.
+    secret_prefix_is_safe_with_match(expression, false)
 }
 
-struct VectorscanRegexDatabase {
-    pattern_ids: BTreeMap<String, u32>,
-    scanners: ScannerPool,
-    #[cfg(test)]
-    callbacks: std::sync::atomic::AtomicUsize,
+fn secret_prefix_is_safe_with_match(expression: &BetterleaksExpr, allow_match: bool) -> bool {
+    let mut bound = Vec::new();
+    let mut remaining = 256usize;
+    secret_prefix_is_safe_rec(expression, allow_match, &mut bound, &mut remaining)
 }
 
-impl VectorscanRegexDatabase {
-    fn compile(
-        patterns: impl IntoIterator<Item = (String, String)>,
-        flags: Flag,
-        helper_name: &str,
-    ) -> Result<Option<Self>> {
-        let patterns = patterns.into_iter().collect::<Vec<_>>();
-        if patterns.is_empty() {
-            return Ok(None);
-        }
-        let mut pattern_ids = BTreeMap::new();
-        let patterns = patterns
-            .into_iter()
-            .enumerate()
-            .map(|(id, (source_pattern, compiled_pattern))| {
-                let id = u32::try_from(id)?;
-                pattern_ids.insert(source_pattern, id);
-                // Go regexes match UTF-8 scalar values, but its Perl classes/boundaries are
-                // ASCII. Do not enable UCP or disable Unicode on the original source strings.
-                let compiled_pattern = normalize_go_regex(&compiled_pattern, false);
-                Ok(Pattern::new(compiled_pattern.into_bytes(), flags | Flag::UTF8, Some(id)))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let database = Arc::new(
-            BlockDatabase::new(patterns)
-                .with_context(|| format!("compile Betterleaks {helper_name} filters"))?,
-        );
-        Ok(Some(Self {
-            pattern_ids,
-            scanners: ScannerPool::new(database),
-            #[cfg(test)]
-            callbacks: std::sync::atomic::AtomicUsize::new(0),
-        }))
+fn secret_prefix_is_safe_rec<'a>(
+    expression: &'a BetterleaksExpr,
+    allow_match: bool,
+    bound: &mut Vec<&'a str>,
+    remaining: &mut usize,
+) -> bool {
+    if *remaining == 0 {
+        return false;
     }
-
-    fn matches_any(&self, input: &[u8], patterns: &[&str]) -> Result<bool> {
-        let mut allowed_ids = patterns
-            .iter()
-            .map(|pattern| {
-                self.pattern_ids
-                    .get(*pattern)
-                    .copied()
-                    .ok_or_else(|| anyhow!("uncompiled Betterleaks matchesAny pattern {pattern:?}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        allowed_ids.sort_unstable();
-        allowed_ids.dedup();
-
-        let mut matched = false;
-        self.scanners.try_with(|scanner| {
-            scanner.scan(input, |id, _from, _to, _flags| {
-                #[cfg(test)]
-                self.callbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if allowed_ids.binary_search(&id).is_ok() {
-                    matched = true;
-                    Scan::Terminate
-                } else {
-                    Scan::Continue
-                }
-            })
-        })??;
-        Ok(matched)
+    *remaining -= 1;
+    match expression {
+        BetterleaksExpr::Bool { .. } => true,
+        BetterleaksExpr::Identifier { value } if allow_match => {
+            bound.iter().any(|&name| name == value)
+        }
+        BetterleaksExpr::Unary { operator, node } if matches!(operator.as_str(), "!" | "not") => {
+            secret_prefix_is_safe_rec(node, allow_match, bound, remaining)
+        }
+        BetterleaksExpr::Binary { operator, left, right }
+            if matches!(operator.as_str(), "||" | "or" | "&&" | "and") =>
+        {
+            secret_prefix_is_safe_rec(left, allow_match, bound, remaining)
+                && secret_prefix_is_safe_rec(right, allow_match, bound, remaining)
+        }
+        BetterleaksExpr::Binary { operator, left, right }
+            if matches!(operator.as_str(), "<=" | "<" | ">=" | ">") =>
+        {
+            let Some((helper, [input])) = secret_prefix_call(left) else {
+                return false;
+            };
+            if !matches!(helper, "entropy" | "tokenRatio") {
+                return false;
+            }
+            let finite_number = match right.as_ref() {
+                BetterleaksExpr::Integer { .. } => true,
+                BetterleaksExpr::Float { value } => value.parse::<f64>().is_ok_and(f64::is_finite),
+                _ => false,
+            };
+            secret_prefix_is_input(input, allow_match) && finite_number
+        }
+        BetterleaksExpr::Binary { operator, left, right }
+            if matches!(operator.as_str(), "contains" | "startsWith" | "endsWith" | "matches") =>
+        {
+            secret_prefix_is_input(left, allow_match)
+                && matches!(right.as_ref(), BetterleaksExpr::String { .. })
+        }
+        BetterleaksExpr::VariableDeclarator { name, value, expr }
+            if allow_match && !matches!(name.as_str(), "finding" | "attributes" | "filter") =>
+        {
+            if !secret_prefix_is_safe_rec(value, allow_match, bound, remaining) {
+                return false;
+            }
+            bound.push(name.as_str());
+            let ok = secret_prefix_is_safe_rec(expr, allow_match, bound, remaining);
+            bound.pop();
+            ok
+        }
+        _ => match secret_prefix_call(expression) {
+            Some(("matchesAny" | "containsAny", [input, BetterleaksExpr::Array { nodes }]))
+                if secret_prefix_is_input(input, allow_match)
+                    && nodes.iter().all(|node| matches!(node, BetterleaksExpr::String { .. })) =>
+            {
+                true
+            }
+            Some(("failsTokenEfficiency" | "malformedJwt" | "malformedPrivateKey", [input]))
+                if secret_prefix_is_input(input, allow_match) =>
+            {
+                true
+            }
+            _ => false,
+        },
     }
 }
 
@@ -576,8 +700,12 @@ fn has_dynamic_regex(expression: &BetterleaksExpr) -> bool {
         BetterleaksExpr::Unary { node, .. }
         | BetterleaksExpr::Chain { node }
         | BetterleaksExpr::Predicate { node } => has_dynamic_regex(node),
-        BetterleaksExpr::Binary { left, right, .. }
-        | BetterleaksExpr::Pair { key: left, value: right } => {
+        BetterleaksExpr::Binary { operator, left, right } => {
+            let dynamic =
+                operator == "matches" && !matches!(right.as_ref(), BetterleaksExpr::String { .. });
+            dynamic || has_dynamic_regex(left) || has_dynamic_regex(right)
+        }
+        BetterleaksExpr::Pair { key: left, value: right } => {
             has_dynamic_regex(left) || has_dynamic_regex(right)
         }
         BetterleaksExpr::Member { node, property, .. } => {
@@ -598,8 +726,9 @@ fn has_dynamic_regex(expression: &BetterleaksExpr) -> bool {
 
 fn collect_filter_regex_patterns(
     expression: &BetterleaksExpr,
-    matches_any_patterns: &mut BTreeSet<String>,
-    find_match_patterns: &mut BTreeSet<String>,
+    matches_any_patterns: &mut FxHashSet<String>,
+    matches_any_groups: &mut FxHashSet<Vec<String>>,
+    find_match_patterns: &mut FxHashSet<String>,
     literal_arrays: &mut LiteralArrays,
 ) -> Result<()> {
     if let BetterleaksExpr::Array { nodes } = expression {
@@ -614,10 +743,19 @@ fn collect_filter_regex_patterns(
                             bail!("matchesAny expects two arguments");
                         };
                         if let BetterleaksExpr::Array { nodes } = patterns {
+                            let mut group = Vec::with_capacity(nodes.len());
+                            let mut all_strings = true;
                             for node in nodes {
                                 if let BetterleaksExpr::String { value } = node {
                                     matches_any_patterns.insert(value.clone());
+                                    group.push(value.clone());
+                                } else {
+                                    all_strings = false;
                                 }
+                            }
+                            if all_strings && group.len() > 1 {
+                                matches_any_groups.insert(group);
+                                literal_arrays.prepare_matches_any(nodes);
                             }
                         }
                     }
@@ -641,6 +779,7 @@ fn collect_filter_regex_patterns(
                 collect_filter_regex_patterns(
                     argument,
                     matches_any_patterns,
+                    matches_any_groups,
                     find_match_patterns,
                     literal_arrays,
                 )?;
@@ -654,6 +793,7 @@ fn collect_filter_regex_patterns(
                 collect_filter_regex_patterns(
                     argument,
                     matches_any_patterns,
+                    matches_any_groups,
                     find_match_patterns,
                     literal_arrays,
                 )?;
@@ -664,19 +804,27 @@ fn collect_filter_regex_patterns(
         | BetterleaksExpr::Predicate { node } => collect_filter_regex_patterns(
             node,
             matches_any_patterns,
+            matches_any_groups,
             find_match_patterns,
             literal_arrays,
         )?,
-        BetterleaksExpr::Binary { left, right, .. } => {
+        BetterleaksExpr::Binary { operator, left, right } => {
+            if operator == "matches"
+                && let BetterleaksExpr::String { value } = right.as_ref()
+            {
+                matches_any_patterns.insert(value.clone());
+            }
             collect_filter_regex_patterns(
                 left,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
             collect_filter_regex_patterns(
                 right,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
@@ -685,12 +833,14 @@ fn collect_filter_regex_patterns(
             collect_filter_regex_patterns(
                 node,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
             collect_filter_regex_patterns(
                 property,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
@@ -699,18 +849,21 @@ fn collect_filter_regex_patterns(
             collect_filter_regex_patterns(
                 node,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
             collect_filter_regex_patterns(
                 from,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
             collect_filter_regex_patterns(
                 to,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
@@ -719,18 +872,21 @@ fn collect_filter_regex_patterns(
             collect_filter_regex_patterns(
                 cond,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
             collect_filter_regex_patterns(
                 exp1,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
             collect_filter_regex_patterns(
                 exp2,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
@@ -739,12 +895,14 @@ fn collect_filter_regex_patterns(
             collect_filter_regex_patterns(
                 value,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
             collect_filter_regex_patterns(
                 expr,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
@@ -753,12 +911,14 @@ fn collect_filter_regex_patterns(
             collect_filter_regex_patterns(
                 key,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
             collect_filter_regex_patterns(
                 value,
                 matches_any_patterns,
+                matches_any_groups,
                 find_match_patterns,
                 literal_arrays,
             )?;
@@ -774,19 +934,31 @@ fn collect_filter_regex_patterns(
     Ok(())
 }
 
-// Small literal lists are cheaper to probe directly; large containsAny lists share one matcher.
-const CONTAINS_ANY_AUTOMATON_MIN_TERMS: usize = 32;
+// Small literal lists are cheaper to probe directly with SIMD memchr/memchr2;
+// lists of 8+ terms share one lazy SIMD Teddy/Aho-Corasick matcher.
+const CONTAINS_ANY_AUTOMATON_MIN_TERMS: usize = 8;
 
 #[derive(Default)]
 struct LiteralArrays {
-    values: BTreeMap<usize, Arc<[Value<'static>]>>,
-    lowercase: BTreeMap<usize, Vec<String>>,
-    contains_any: BTreeMap<usize, AhoCorasick>,
+    values: FxHashMap<usize, Arc<[Value<'static>]>>,
+    lowercase: FxHashMap<usize, Vec<String>>,
+    all_ascii: FxHashMap<usize, bool>,
+    contains_any: FxHashMap<usize, OnceLock<Option<AhoCorasick>>>,
+    contains_any_ascii: FxHashMap<usize, OnceLock<Option<AhoCorasick>>>,
+    matches_any_sets: FxHashMap<usize, OnceLock<Option<RegexSet>>>,
+    // Temporary content interner used only during compile() so identical arrays across
+    // expanded global filters share one Arc, one lowercase Vec, and one lazy automaton.
+    interned: FxHashMap<Vec<String>, Arc<[Value<'static>]>>,
     // Only keys collected by compile_for_rules from its exact, strongly retained roots.
-    trusted: BTreeSet<usize>,
+    trusted: FxHashSet<usize>,
 }
 
 impl LiteralArrays {
+    fn finish_compile(&mut self) {
+        self.interned.clear();
+        self.interned.shrink_to_fit();
+    }
+
     fn prepare(&mut self, nodes: &[BetterleaksExpr]) {
         if self.get(nodes).is_some() {
             return;
@@ -796,23 +968,36 @@ impl LiteralArrays {
         let Some(strings) = nodes
             .iter()
             .map(|node| match node {
-                BetterleaksExpr::String { value } => Some(value),
+                BetterleaksExpr::String { value } => Some(value.clone()),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
         else {
             return;
         };
-        let values: Arc<[Value<'static>]> =
-            strings.iter().map(|value| Value::string((*value).clone())).collect();
-        self.lowercase.insert(
-            values.as_ptr() as usize,
-            strings.iter().map(|value| value.to_lowercase()).collect(),
-        );
-        if let Some(previous) = self.values.insert(nodes.as_ptr() as usize, values) {
+        let values = if let Some(existing) = self.interned.get(&strings) {
+            Arc::clone(existing)
+        } else {
+            let created: Arc<[Value<'static>]> =
+                strings.iter().map(|value| Value::string(value.clone())).collect();
+            let lowercase: Vec<String> = strings.iter().map(|value| value.to_lowercase()).collect();
+            let is_ascii = lowercase.iter().all(|value| value.is_ascii());
+            let identity = created.as_ptr() as usize;
+            self.lowercase.insert(identity, lowercase);
+            self.all_ascii.insert(identity, is_ascii);
+            self.interned.insert(strings, Arc::clone(&created));
+            created
+        };
+        if let Some(previous) = self.values.insert(nodes.as_ptr() as usize, values)
+            && Arc::strong_count(&previous) == 1
+        {
             // Prepared-set identities must always refer to live, engine-retained arrays.
-            self.lowercase.remove(&(previous.as_ptr() as usize));
-            self.contains_any.remove(&(previous.as_ptr() as usize));
+            let prev_id = previous.as_ptr() as usize;
+            self.lowercase.remove(&prev_id);
+            self.all_ascii.remove(&prev_id);
+            self.contains_any.remove(&prev_id);
+            self.contains_any_ascii.remove(&prev_id);
+            self.matches_any_sets.remove(&prev_id);
         }
     }
 
@@ -825,14 +1010,22 @@ impl LiteralArrays {
             return;
         }
         let identity = values.as_ptr() as usize;
-        if let Entry::Vacant(entry) = self.contains_any.entry(identity) {
-            // Match the same Unicode-lowercased byte strings as str::contains, including empty
-            // terms. A matcher size/build limit must not reject a previously valid filter:
-            // retain the linear fallback if this optional optimization cannot be prepared.
-            if let Ok(matcher) = AhoCorasick::new(&self.lowercase[&identity]) {
-                entry.insert(matcher);
-            }
+        self.contains_any.entry(identity).or_default();
+        if self.all_ascii.get(&identity).copied().unwrap_or(false) {
+            self.contains_any_ascii.entry(identity).or_default();
         }
+    }
+
+    fn prepare_matches_any(&mut self, nodes: &[BetterleaksExpr]) {
+        self.prepare(nodes);
+        let Some(values) = self.get(nodes) else {
+            return;
+        };
+        if values.len() <= 1 {
+            return;
+        }
+        let identity = values.as_ptr() as usize;
+        self.matches_any_sets.entry(identity).or_default();
     }
 
     fn get(&self, nodes: &[BetterleaksExpr]) -> Option<&Arc<[Value<'static>]>> {
@@ -851,6 +1044,80 @@ impl LiteralArrays {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+struct FilterMap<'a>(Vec<(Cow<'a, str>, Value<'a>)>);
+
+impl<'a> FilterMap<'a> {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn get(&self, key: &str) -> Option<&Value<'a>> {
+        self.0.binary_search_by(|(k, _)| k.as_ref().cmp(key)).ok().map(|idx| &self.0[idx].1)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.0.binary_search_by(|(k, _)| k.as_ref().cmp(key)).is_ok()
+    }
+
+    fn insert(&mut self, key: impl Into<Cow<'a, str>>, value: Value<'a>) -> Option<Value<'a>> {
+        let key = key.into();
+        match self.0.binary_search_by(|(k, _)| k.as_ref().cmp(key.as_ref())) {
+            Ok(idx) => Some(std::mem::replace(&mut self.0[idx].1, value)),
+            Err(idx) => {
+                self.0.insert(idx, (key, value));
+                None
+            }
+        }
+    }
+
+    fn insert_if_missing(
+        &mut self,
+        key: impl Into<Cow<'a, str>>,
+        value: impl FnOnce() -> Value<'a>,
+    ) {
+        let key = key.into();
+        if let Err(idx) = self.0.binary_search_by(|(k, _)| k.as_ref().cmp(key.as_ref())) {
+            self.0.insert(idx, (key, value()));
+        }
+    }
+
+    fn remove(&mut self, key: &str) -> Option<Value<'a>> {
+        self.0.binary_search_by(|(k, _)| k.as_ref().cmp(key)).ok().map(|idx| self.0.remove(idx).1)
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, (Cow<'a, str>, Value<'a>)> {
+        self.0.iter()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &Cow<'a, str>> {
+        self.0.iter().map(|(k, _)| k)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Value<'a>> {
+        self.0.iter().map(|(_, v)| v)
+    }
+}
+
+#[cfg(test)]
+impl<'a, K: Into<Cow<'a, str>>, const N: usize> From<[(K, Value<'a>); N]> for FilterMap<'a> {
+    fn from(entries: [(K, Value<'a>); N]) -> Self {
+        let mut map = Self::new();
+        for (k, v) in entries {
+            map.insert(k, v);
+        }
+        map
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 enum Value<'a> {
     Nil,
     Bool(bool),
@@ -858,7 +1125,7 @@ enum Value<'a> {
     Float(f64),
     String(Cow<'a, str>),
     Array(Arc<[Value<'a>]>),
-    Map(Arc<BTreeMap<Cow<'a, str>, Value<'a>>>),
+    Map(Arc<FilterMap<'a>>),
 }
 
 impl<'a> Value<'a> {
@@ -870,7 +1137,7 @@ impl<'a> Value<'a> {
         Self::Array(values.into())
     }
 
-    fn map(values: BTreeMap<Cow<'a, str>, Value<'a>>) -> Self {
+    fn map(values: FilterMap<'a>) -> Self {
         Self::Map(Arc::new(values))
     }
 
@@ -917,8 +1184,30 @@ impl<'a> Value<'a> {
     }
 }
 
+pub(crate) type LazyCaptures<'a> = (
+    &'a std::cell::OnceCell<BTreeMap<String, String>>,
+    &'a (dyn Fn() -> BTreeMap<String, String> + 'a),
+);
+
+#[derive(Clone, Copy)]
+enum EvalContext<'a> {
+    #[cfg(test)]
+    None,
+    SecretOnly(&'a str),
+    SecretAndMatch {
+        secret: &'a str,
+        full_match: &'a str,
+    },
+    Full {
+        context: &'a BetterleaksFilterContext<'a>,
+        include_attributes: bool,
+        lazy_captures: Option<LazyCaptures<'a>>,
+    },
+}
+
 struct Evaluator<'a, 'c> {
-    variables: BTreeMap<&'a str, Value<'a>>,
+    eval_context: EvalContext<'a>,
+    variables: FilterMap<'a>,
     filter_engine: &'a BetterleaksFilterEngine,
     source_line: &'a str,
     line_range: Range<usize>,
@@ -969,41 +1258,35 @@ pub(crate) fn evaluate_filter_with_engine_and_fragment(
     line_cache: Option<&mut BetterleaksFilterLineCache>,
     fragment: &BetterleaksFilterFragment<'_>,
 ) -> Result<BetterleaksFilterOutcome> {
-    let mut finding = BTreeMap::new();
-    finding.insert("secret".into(), Value::string(context.secret));
-    finding.insert("match".into(), Value::string(context.full_match));
-    finding.insert("line".into(), Value::string(context.line));
-    finding.insert("rule_id".into(), Value::string(context.rule_id));
-    finding.insert("description".into(), Value::string(context.description));
-    finding.insert("context".into(), Value::string(context.full_match));
-    finding.insert("fragment_raw".into(), Value::string(context.fragment_raw));
-    finding.insert("match_start_idx".into(), Value::Integer(context.match_start_idx as i64));
-    finding.insert("match_end_idx".into(), Value::Integer(context.match_end_idx as i64));
-    finding
-        .insert("match_line_start_idx".into(), Value::Integer(context.match_line_start_idx as i64));
-    finding.insert("match_line_end_idx".into(), Value::Integer(context.match_line_end_idx as i64));
-    finding.insert(
-        "captures".into(),
-        Value::map(
-            context
-                .captures
-                .iter()
-                .map(|(key, value)| (Cow::Borrowed(key.as_str()), Value::string(value.as_str())))
-                .collect(),
-        ),
-    );
-
-    let mut attributes = context
-        .attributes
-        .into_iter()
-        .flat_map(|attributes| attributes.iter())
-        .map(|(key, value)| (Cow::Borrowed(key.as_str()), Value::string(value.as_str())))
-        .collect::<BTreeMap<_, _>>();
-    attributes.entry("path".into()).or_insert_with(|| Value::string(context.path));
-    let variables =
-        BTreeMap::from([("finding", Value::map(finding)), ("attributes", Value::map(attributes))]);
     let mut evaluator = Evaluator {
-        variables,
+        eval_context: EvalContext::Full { context, include_attributes: true, lazy_captures: None },
+        variables: FilterMap::new(),
+        filter_engine,
+        source_line: context.line,
+        line_range,
+        line_cache,
+        fragment,
+    };
+    let discard = evaluator.eval(expression)?.truthy();
+    Ok(BetterleaksFilterOutcome { discard, confidence: None })
+}
+
+pub(crate) fn evaluate_filter_with_engine_and_lazy_captures<'a>(
+    expression: &'a BetterleaksExpr,
+    context: &'a BetterleaksFilterContext<'a>,
+    filter_engine: &'a BetterleaksFilterEngine,
+    line_range: Range<usize>,
+    line_cache: Option<&mut BetterleaksFilterLineCache>,
+    fragment: &'a BetterleaksFilterFragment<'a>,
+    lazy_captures: LazyCaptures<'a>,
+) -> Result<BetterleaksFilterOutcome> {
+    let mut evaluator = Evaluator {
+        eval_context: EvalContext::Full {
+            context,
+            include_attributes: true,
+            lazy_captures: Some(lazy_captures),
+        },
+        variables: FilterMap::new(),
         filter_engine,
         source_line: context.line,
         line_range,
@@ -1072,6 +1355,30 @@ pub(crate) fn expr_uses_attributes(expression: &BetterleaksExpr) -> bool {
     false
 }
 
+/// Return whether `expression` is literally
+/// `testPrivateKey(finding["secret"], finding["fragment_raw"])`.
+pub(crate) fn expr_is_direct_test_private_key(expression: &BetterleaksExpr) -> bool {
+    let BetterleaksExpr::Call { callee, arguments } = expression else {
+        return false;
+    };
+    if !matches!(expression_name(callee).as_deref(), Some("testPrivateKey")) {
+        return false;
+    }
+    let [secret_arg, fragment_arg] = arguments.as_slice() else {
+        return false;
+    };
+    is_finding_field(secret_arg, "secret") && is_finding_field(fragment_arg, "fragment_raw")
+}
+
+fn is_finding_field(expression: &BetterleaksExpr, field: &str) -> bool {
+    matches!(
+        expression,
+        BetterleaksExpr::Member { node, property, .. }
+            if matches!(node.as_ref(), BetterleaksExpr::Identifier { value } if value == "finding")
+                && matches!(property.as_ref(), BetterleaksExpr::String { value } if value == field)
+    )
+}
+
 /// Conservatively return whether a Betterleaks filter expression may inspect
 /// `finding.fragment_raw` or slice offsets against the raw fragment window.
 pub(crate) fn expr_uses_fragment_raw(expression: &BetterleaksExpr) -> bool {
@@ -1100,6 +1407,156 @@ pub(crate) fn expr_uses_fragment_raw(expression: &BetterleaksExpr) -> bool {
             BetterleaksExpr::Identifier { value } => {
                 // Any bare `finding` reference (not via static `finding.<field>`) could read
                 // `fragment_raw` dynamically.
+                if value == "finding" {
+                    return true;
+                }
+            }
+            BetterleaksExpr::Unary { node, .. }
+            | BetterleaksExpr::Chain { node }
+            | BetterleaksExpr::Predicate { node } => stack.push(node),
+            BetterleaksExpr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            BetterleaksExpr::Slice { node, from, to } => {
+                stack.push(node);
+                stack.push(from);
+                stack.push(to);
+            }
+            BetterleaksExpr::Call { callee, arguments } => {
+                stack.push(callee);
+                stack.extend(arguments);
+            }
+            BetterleaksExpr::Builtin { arguments, .. } => stack.extend(arguments),
+            BetterleaksExpr::Conditional { cond, exp1, exp2 } => {
+                stack.push(cond);
+                stack.push(exp1);
+                stack.push(exp2);
+            }
+            BetterleaksExpr::VariableDeclarator { value, expr, .. } => {
+                stack.push(value);
+                stack.push(expr);
+            }
+            BetterleaksExpr::Sequence { nodes }
+            | BetterleaksExpr::Array { nodes }
+            | BetterleaksExpr::Map { pairs: nodes } => stack.extend(nodes),
+            BetterleaksExpr::Pair { key, value } => {
+                stack.push(key);
+                stack.push(value);
+            }
+            BetterleaksExpr::Nil
+            | BetterleaksExpr::Integer { .. }
+            | BetterleaksExpr::Float { .. }
+            | BetterleaksExpr::Bool { .. }
+            | BetterleaksExpr::String { .. }
+            | BetterleaksExpr::Pointer { .. } => {}
+        }
+    }
+    false
+}
+
+/// Conservatively return whether a Betterleaks filter expression may inspect
+/// `finding.line`, line-relative indices, or `finding.fragment_raw`.
+pub(crate) fn expr_uses_line(expression: &BetterleaksExpr) -> bool {
+    let mut stack = vec![expression];
+    while let Some(node) = stack.pop() {
+        match node {
+            BetterleaksExpr::Member { node, property, .. } => {
+                if matches!(node.as_ref(), BetterleaksExpr::Identifier { value } if value == "finding")
+                {
+                    match property.as_ref() {
+                        BetterleaksExpr::String { value } => {
+                            if matches!(
+                                value.as_str(),
+                                "line"
+                                    | "match_line_start_idx"
+                                    | "match_line_end_idx"
+                                    | "fragment_raw"
+                                    | "match_start_idx"
+                                    | "match_end_idx"
+                            ) {
+                                return true;
+                            }
+                        }
+                        _ => return true,
+                    }
+                } else {
+                    stack.push(node);
+                    stack.push(property);
+                }
+            }
+            BetterleaksExpr::Identifier { value } => {
+                if value == "finding" {
+                    return true;
+                }
+            }
+            BetterleaksExpr::Unary { node, .. }
+            | BetterleaksExpr::Chain { node }
+            | BetterleaksExpr::Predicate { node } => stack.push(node),
+            BetterleaksExpr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            BetterleaksExpr::Slice { node, from, to } => {
+                stack.push(node);
+                stack.push(from);
+                stack.push(to);
+            }
+            BetterleaksExpr::Call { callee, arguments } => {
+                stack.push(callee);
+                stack.extend(arguments);
+            }
+            BetterleaksExpr::Builtin { arguments, .. } => stack.extend(arguments),
+            BetterleaksExpr::Conditional { cond, exp1, exp2 } => {
+                stack.push(cond);
+                stack.push(exp1);
+                stack.push(exp2);
+            }
+            BetterleaksExpr::VariableDeclarator { value, expr, .. } => {
+                stack.push(value);
+                stack.push(expr);
+            }
+            BetterleaksExpr::Sequence { nodes }
+            | BetterleaksExpr::Array { nodes }
+            | BetterleaksExpr::Map { pairs: nodes } => stack.extend(nodes),
+            BetterleaksExpr::Pair { key, value } => {
+                stack.push(key);
+                stack.push(value);
+            }
+            BetterleaksExpr::Nil
+            | BetterleaksExpr::Integer { .. }
+            | BetterleaksExpr::Float { .. }
+            | BetterleaksExpr::Bool { .. }
+            | BetterleaksExpr::String { .. }
+            | BetterleaksExpr::Pointer { .. } => {}
+        }
+    }
+    false
+}
+
+/// Conservatively return whether a Betterleaks filter expression may inspect
+/// `finding.captures`.
+pub(crate) fn expr_uses_captures(expression: &BetterleaksExpr) -> bool {
+    let mut stack = vec![expression];
+    while let Some(node) = stack.pop() {
+        match node {
+            BetterleaksExpr::Member { node, property, .. } => {
+                if matches!(node.as_ref(), BetterleaksExpr::Identifier { value } if value == "finding")
+                {
+                    match property.as_ref() {
+                        BetterleaksExpr::String { value } => {
+                            if value == "captures" {
+                                return true;
+                            }
+                        }
+                        _ => return true,
+                    }
+                } else {
+                    stack.push(node);
+                    stack.push(property);
+                }
+            }
+            BetterleaksExpr::Identifier { value } => {
                 if value == "finding" {
                     return true;
                 }
@@ -1184,35 +1641,9 @@ pub(crate) fn evaluate_path_independent_with_engine_and_fragment(
         return Ok(false);
     }
 
-    let mut finding = BTreeMap::new();
-    finding.insert("secret".into(), Value::string(context.secret));
-    finding.insert("match".into(), Value::string(context.full_match));
-    finding.insert("line".into(), Value::string(context.line));
-    finding.insert("rule_id".into(), Value::string(context.rule_id));
-    finding.insert("description".into(), Value::string(context.description));
-    finding.insert("context".into(), Value::string(context.full_match));
-    finding.insert("fragment_raw".into(), Value::string(context.fragment_raw));
-    finding.insert("match_start_idx".into(), Value::Integer(context.match_start_idx as i64));
-    finding.insert("match_end_idx".into(), Value::Integer(context.match_end_idx as i64));
-    finding
-        .insert("match_line_start_idx".into(), Value::Integer(context.match_line_start_idx as i64));
-    finding.insert("match_line_end_idx".into(), Value::Integer(context.match_line_end_idx as i64));
-    finding.insert(
-        "captures".into(),
-        Value::map(
-            context
-                .captures
-                .iter()
-                .map(|(key, value)| (Cow::Borrowed(key.as_str()), Value::string(value.as_str())))
-                .collect(),
-        ),
-    );
-    let variables = BTreeMap::from([
-        ("finding", Value::map(finding)),
-        ("attributes", Value::map(BTreeMap::new())),
-    ]);
     let mut evaluator = Evaluator {
-        variables,
+        eval_context: EvalContext::Full { context, include_attributes: false, lazy_captures: None },
+        variables: FilterMap::new(),
         filter_engine,
         source_line: context.line,
         line_range,
@@ -1274,12 +1705,191 @@ pub(crate) fn evaluate_prefilter_with_attributes(
 }
 
 impl<'a> Evaluator<'a, '_> {
+    fn materialize_captures(
+        context: &'a BetterleaksFilterContext<'a>,
+        lazy_captures: Option<LazyCaptures<'a>>,
+    ) -> Value<'a> {
+        let source =
+            lazy_captures.map(|(cell, f)| cell.get_or_init(f)).unwrap_or(&context.captures);
+        let mut captures = FilterMap::new();
+        for (key, value) in source {
+            captures.insert(Cow::Borrowed(key.as_str()), Value::string(value.as_str()));
+        }
+        Value::map(captures)
+    }
+
+    fn materialize_finding(&self) -> Option<Value<'a>> {
+        match self.eval_context {
+            #[cfg(test)]
+            EvalContext::None => None,
+            EvalContext::SecretOnly(secret) => {
+                let mut finding = FilterMap::new();
+                finding.insert(Cow::Borrowed("secret"), Value::string(secret));
+                Some(Value::map(finding))
+            }
+            EvalContext::SecretAndMatch { secret, full_match } => {
+                let mut finding = FilterMap::new();
+                finding.insert(Cow::Borrowed("secret"), Value::string(secret));
+                finding.insert(Cow::Borrowed("match"), Value::string(full_match));
+                finding.insert(Cow::Borrowed("context"), Value::string(full_match));
+                Some(Value::map(finding))
+            }
+            EvalContext::Full { context, lazy_captures, .. } => {
+                let mut finding = FilterMap::new();
+                finding.insert("secret", Value::string(context.secret));
+                finding.insert("match", Value::string(context.full_match));
+                finding.insert("line", Value::string(context.line));
+                finding.insert("rule_id", Value::string(context.rule_id));
+                finding.insert("description", Value::string(context.description));
+                finding.insert("context", Value::string(context.full_match));
+                finding.insert("fragment_raw", Value::string(context.fragment_raw));
+                finding.insert("match_start_idx", Value::Integer(context.match_start_idx as i64));
+                finding.insert("match_end_idx", Value::Integer(context.match_end_idx as i64));
+                finding.insert(
+                    "match_line_start_idx",
+                    Value::Integer(context.match_line_start_idx as i64),
+                );
+                finding.insert(
+                    "match_line_end_idx",
+                    Value::Integer(context.match_line_end_idx as i64),
+                );
+                finding.insert("captures", Self::materialize_captures(context, lazy_captures));
+                Some(Value::map(finding))
+            }
+        }
+    }
+
+    fn materialize_attributes(&self) -> Option<Value<'a>> {
+        match self.eval_context {
+            EvalContext::Full { context, include_attributes, .. } => {
+                let mut attributes = FilterMap::new();
+                if include_attributes {
+                    if let Some(attrs) = context.attributes {
+                        for (key, value) in attrs {
+                            attributes
+                                .insert(Cow::Borrowed(key.as_str()), Value::string(value.as_str()));
+                        }
+                    }
+                    attributes.insert_if_missing("path", || Value::string(context.path));
+                }
+                Some(Value::map(attributes))
+            }
+            #[cfg(test)]
+            EvalContext::None => None,
+            EvalContext::SecretOnly(_) | EvalContext::SecretAndMatch { .. } => None,
+        }
+    }
+
+    fn lookup_identifier(&self, name: &str) -> Value<'a> {
+        if let Some(value) = self.variables.get(name) {
+            return value.clone();
+        }
+        match name {
+            "finding" => self.materialize_finding().unwrap_or(Value::Nil),
+            "attributes" => self.materialize_attributes().unwrap_or(Value::Nil),
+            _ => Value::Nil,
+        }
+    }
+
+    #[inline]
+    fn try_eval_context_member(
+        &self,
+        node: &'a BetterleaksExpr,
+        property: &'a BetterleaksExpr,
+    ) -> Option<Value<'a>> {
+        let BetterleaksExpr::String { value: key } = property else {
+            return None;
+        };
+        match node {
+            BetterleaksExpr::Identifier { value: ident } => match ident.as_str() {
+                "finding" if !self.variables.contains_key("finding") => match self.eval_context {
+                    EvalContext::SecretOnly(secret) => {
+                        Some(if key == "secret" { Value::string(secret) } else { Value::Nil })
+                    }
+                    EvalContext::SecretAndMatch { secret, full_match } => {
+                        Some(match key.as_str() {
+                            "secret" => Value::string(secret),
+                            "match" | "context" => Value::string(full_match),
+                            _ => Value::Nil,
+                        })
+                    }
+                    EvalContext::Full { context, lazy_captures, .. } => Some(match key.as_str() {
+                        "secret" => Value::string(context.secret),
+                        "match" | "context" => Value::string(context.full_match),
+                        "line" => Value::string(context.line),
+                        "rule_id" => Value::string(context.rule_id),
+                        "description" => Value::string(context.description),
+                        "fragment_raw" => Value::string(context.fragment_raw),
+                        "match_start_idx" => Value::Integer(context.match_start_idx as i64),
+                        "match_end_idx" => Value::Integer(context.match_end_idx as i64),
+                        "match_line_start_idx" => {
+                            Value::Integer(context.match_line_start_idx as i64)
+                        }
+                        "match_line_end_idx" => Value::Integer(context.match_line_end_idx as i64),
+                        "captures" => Self::materialize_captures(context, lazy_captures),
+                        _ => Value::Nil,
+                    }),
+                    #[cfg(test)]
+                    EvalContext::None => None,
+                },
+                "attributes" if !self.variables.contains_key("attributes") => {
+                    match self.eval_context {
+                        EvalContext::Full { context, include_attributes, .. } => {
+                            if !include_attributes {
+                                return Some(Value::Nil);
+                            }
+                            if let Some(value) =
+                                context.attributes.and_then(|attrs| attrs.get(key.as_str()))
+                            {
+                                Some(Value::string(value.as_str()))
+                            } else if key == "path" {
+                                Some(Value::string(context.path))
+                            } else {
+                                Some(Value::Nil)
+                            }
+                        }
+                        #[cfg(test)]
+                        EvalContext::None => None,
+                        EvalContext::SecretOnly(_) | EvalContext::SecretAndMatch { .. } => None,
+                    }
+                }
+                _ => None,
+            },
+            BetterleaksExpr::Member {
+                node: inner_node,
+                property: inner_prop,
+                method: false,
+                ..
+            } => {
+                if matches!(
+                    (inner_node.as_ref(), inner_prop.as_ref()),
+                    (
+                        BetterleaksExpr::Identifier { value: ident },
+                        BetterleaksExpr::String { value: prop },
+                    ) if ident == "finding"
+                        && prop == "captures"
+                        && !self.variables.contains_key("finding")
+                ) && let EvalContext::Full { context, lazy_captures, .. } = self.eval_context
+                {
+                    let source = lazy_captures
+                        .map(|(cell, f)| cell.get_or_init(f))
+                        .unwrap_or(&context.captures);
+                    return Some(
+                        source
+                            .get(key.as_str())
+                            .map_or(Value::Nil, |value| Value::string(value.as_str())),
+                    );
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn eval(&mut self, expression: &'a BetterleaksExpr) -> Result<Value<'a>> {
         match expression {
             BetterleaksExpr::Nil => Ok(Value::Nil),
-            BetterleaksExpr::Identifier { value } => {
-                Ok(self.variables.get(value.as_str()).cloned().unwrap_or(Value::Nil))
-            }
+            BetterleaksExpr::Identifier { value } => Ok(self.lookup_identifier(value.as_str())),
             BetterleaksExpr::Integer { value } => Ok(Value::Integer(*value)),
             BetterleaksExpr::Float { value } => Ok(Value::Float(value.parse()?)),
             BetterleaksExpr::Bool { value } => Ok(Value::Bool(*value)),
@@ -1303,6 +1913,9 @@ impl<'a> Evaluator<'a, '_> {
             BetterleaksExpr::Member { node, property, optional, method } => {
                 if *method {
                     bail!("method reference was evaluated without being called");
+                }
+                if let Some(value) = self.try_eval_context_member(node, property) {
+                    return Ok(value);
                 }
                 let container = self.eval(node)?;
                 if *optional && container == Value::Nil {
@@ -1355,7 +1968,7 @@ impl<'a> Evaluator<'a, '_> {
                     .map(Value::array)
             }
             BetterleaksExpr::Map { pairs } => {
-                let mut values = BTreeMap::new();
+                let mut values = FilterMap::new();
                 for pair in pairs {
                     let BetterleaksExpr::Pair { key, value } = pair else {
                         bail!("map contains a non-pair expression");
@@ -1380,6 +1993,9 @@ impl<'a> Evaluator<'a, '_> {
     fn eval_chain(&mut self, expression: &'a BetterleaksExpr) -> Result<Option<Value<'a>>> {
         match expression {
             BetterleaksExpr::Member { node, property, optional, method: false } => {
+                if let Some(value) = self.try_eval_context_member(node, property) {
+                    return Ok(Some(value));
+                }
                 let Some(receiver) = self.eval_chain(node)? else { return Ok(None) };
                 if *optional && receiver == Value::Nil {
                     return Ok(None);
@@ -1477,15 +2093,22 @@ impl<'a> Evaluator<'a, '_> {
                 }
                 Ok(Value::Array((from..=to).map(Value::Integer).collect()))
             }
-            "contains" => Ok(Value::Bool(left.as_string()?.contains(right.as_string()?))),
+            "contains" => Ok(Value::Bool(
+                memchr::memmem::find(left.as_string()?.as_bytes(), right.as_string()?.as_bytes())
+                    .is_some(),
+            )),
             "startsWith" => Ok(Value::Bool(left.as_string()?.starts_with(right.as_string()?))),
             "endsWith" => Ok(Value::Bool(left.as_string()?.ends_with(right.as_string()?))),
-            "matches" => {
-                Ok(Value::Bool(compile_go_regex(right.as_string()?)?.is_match(left.as_string()?)))
-            }
+            "matches" => Ok(Value::Bool(self.filter_engine.matches_regex_cached(
+                left.as_string()?,
+                right.as_string()?,
+                "matches",
+            )?)),
             "in" => Ok(Value::Bool(match right {
                 Value::Array(values) => values.iter().any(|value| values_equal(&left, value)),
-                Value::String(value) => value.contains(left.as_string()?),
+                Value::String(value) => {
+                    memchr::memmem::find(value.as_bytes(), left.as_string()?.as_bytes()).is_some()
+                }
                 Value::Map(values) => values.contains_key(left.as_string()?),
                 _ => false,
             })),
@@ -1566,6 +2189,9 @@ impl<'a> Evaluator<'a, '_> {
         callee: &'a BetterleaksExpr,
         arguments: &'a [BetterleaksExpr],
     ) -> Result<Value<'a>> {
+        if let BetterleaksExpr::Identifier { value } = callee {
+            return self.call_named(value, arguments);
+        }
         if let Some(name) = expression_name(callee)
             && (name.starts_with("filter.") || name.starts_with("crypto."))
         {
@@ -1583,6 +2209,35 @@ impl<'a> Evaluator<'a, '_> {
     }
 
     fn call_named(&mut self, name: &str, arguments: &'a [BetterleaksExpr]) -> Result<Value<'a>> {
+        // Keep common filter arguments on the stack. Invalid arities still evaluate
+        // every argument in order before the helper reports its usual error.
+        match (name, arguments) {
+            ("filter.entropy" | "entropy", [input]) => return entropy(&[self.eval(input)?]),
+            ("filter.containsAny" | "containsAny", [input, terms]) => {
+                return contains_any(&[self.eval(input)?, self.eval(terms)?], self.filter_engine);
+            }
+            ("filter.matchesAny" | "matchesAny", [input, patterns]) => {
+                let values = [self.eval(input)?, self.eval(patterns)?];
+                return self.matches_any(&values);
+            }
+            ("malformedPrivateKey", [input]) => {
+                let input = self.eval(input)?;
+                return Ok(Value::Bool(crate::private_key::is_malformed(input.as_string()?)));
+            }
+            ("testPrivateKey", [secret, fragment_raw]) => {
+                let secret = self.eval(secret)?;
+                let fragment_raw = self.eval(fragment_raw)?;
+                return Ok(Value::Bool(crate::private_key::is_test_private_key(
+                    secret.as_string()?,
+                    fragment_raw.as_string()?,
+                )));
+            }
+            ("malformedJwt", [input]) => {
+                let input = self.eval(input)?;
+                return Ok(Value::Bool(is_malformed_jwt(input.as_string()?)));
+            }
+            _ => {}
+        }
         if matches!(
             name,
             "any"
@@ -1607,24 +2262,36 @@ impl<'a> Evaluator<'a, '_> {
                 };
                 Ok(Value::Bool(crate::private_key::is_malformed(input.as_string()?)))
             }
+            "testPrivateKey" => {
+                let [secret, fragment_raw] = arguments.as_slice() else {
+                    bail!("testPrivateKey expects two arguments");
+                };
+                Ok(Value::Bool(crate::private_key::is_test_private_key(
+                    secret.as_string()?,
+                    fragment_raw.as_string()?,
+                )))
+            }
             "malformedJwt" => {
                 let [input] = arguments.as_slice() else {
                     bail!("malformedJwt expects one argument");
                 };
                 Ok(Value::Bool(is_malformed_jwt(input.as_string()?)))
             }
-            "filter.matchesAny" | "matchesAny" => self.matches_any(arguments),
+            "filter.matchesAny" | "matchesAny" => self.matches_any(&arguments),
             "filter.findMatch" | "findMatch" => self.find_match(arguments),
-            "filter.containsAny" | "containsAny" => contains_any(arguments, self.filter_engine),
+            "filter.containsAny" | "containsAny" => contains_any(&arguments, self.filter_engine),
             "startsWithAny" => string_set_helper(arguments, "startsWithAny"),
             "intersects" => string_set_helper(arguments, "intersects"),
             "crypto.sha256" => {
                 let [input] = arguments.as_slice() else {
                     bail!("crypto.sha256 expects one argument");
                 };
-                Ok(Value::string(hex::encode(Sha256::digest(input.as_string()?.as_bytes()))))
+                Ok(Value::string(kingfisher_core::hex::encode(digest::digest(
+                    &SHA256,
+                    input.as_string()?.as_bytes(),
+                ))))
             }
-            "filter.entropy" | "entropy" => entropy(arguments),
+            "filter.entropy" | "entropy" => entropy(&arguments),
             "filter.tokenRatio" | "tokenRatio" => token_ratio(arguments),
             "filter.failsTokenEfficiency" | "failsTokenEfficiency" => {
                 fails_token_efficiency(arguments)
@@ -1734,8 +2401,8 @@ impl<'a> Evaluator<'a, '_> {
         result
     }
 
-    fn matches_any(&mut self, arguments: Vec<Value<'a>>) -> Result<Value<'a>> {
-        let [input, patterns] = arguments.as_slice() else {
+    fn matches_any(&mut self, arguments: &[Value<'a>]) -> Result<Value<'a>> {
+        let [input, patterns] = arguments else {
             bail!("matchesAny expects two arguments");
         };
         if let Value::Array(values) = input {
@@ -1743,16 +2410,60 @@ impl<'a> Evaluator<'a, '_> {
                 return Ok(Value::Bool(false));
             }
             for value in values.iter() {
-                if self.matches_any(vec![value.clone(), patterns.clone()])? == Value::Bool(true) {
+                if self.matches_any(&[value.clone(), patterns.clone()])? == Value::Bool(true) {
                     return Ok(Value::Bool(true));
                 }
             }
             return Ok(Value::Bool(false));
         }
-        let Ok(patterns) = strings(patterns) else {
+        let Ok(input) = input.as_string() else {
             return Ok(Value::Bool(false));
         };
-        let Ok(input) = input.as_string() else {
+        let Value::Array(terms) = patterns else {
+            return Ok(Value::Bool(false));
+        };
+        if terms.is_empty() {
+            return Ok(Value::Bool(false));
+        }
+        let same_line =
+            input.as_ptr() == self.source_line.as_ptr() && input.len() == self.source_line.len();
+        let terms_id = terms.as_ptr() as usize;
+        // Fast path for engine-retained literal string arrays (zero Vec<&str> / Vec<String>
+        // allocations and pointer-keyed line cache lookups).
+        let is_interned = self.filter_engine.literal_arrays.lowercase.contains_key(&terms_id);
+        if is_interned {
+            if same_line && let Some(cache) = self.line_cache.as_deref_mut() {
+                let key = (
+                    input.as_ptr() as usize,
+                    input.len(),
+                    self.line_range.start,
+                    self.line_range.end,
+                    terms_id,
+                );
+                if let Some(&matched) = cache.interned_matches_any.get(&key) {
+                    return Ok(Value::Bool(matched));
+                }
+                let matched = Self::eval_matches_any_terms(self.filter_engine, input, terms)?;
+                #[cfg(test)]
+                {
+                    cache.scans += 1;
+                }
+                if cache.entries >= SOURCE_LINE_CACHE_MAX_ENTRIES {
+                    cache.matches_any.clear();
+                    cache.interned_matches_any.clear();
+                    cache.entries = 0;
+                }
+                cache.interned_matches_any.insert(key, matched);
+                cache.entries += 1;
+                return Ok(Value::Bool(matched));
+            }
+            return Ok(Value::Bool(Self::eval_matches_any_terms(
+                self.filter_engine,
+                input,
+                terms,
+            )?));
+        }
+        let Ok(patterns) = strings(patterns) else {
             return Ok(Value::Bool(false));
         };
         // Cache only the unmodified source line. Derived strings and shadowed
@@ -1761,8 +2472,6 @@ impl<'a> Evaluator<'a, '_> {
         // comparison establishes provenance within this evaluation. Include
         // source identity in the key too, so different live buffers cannot share
         // results merely because their line ranges coincide.
-        let same_line =
-            input.as_ptr() == self.source_line.as_ptr() && input.len() == self.source_line.len();
         if same_line && let Some(cache) = self.line_cache.as_deref_mut() {
             let mut hash = Xxh3::new();
             for pattern in &patterns {
@@ -1793,6 +2502,7 @@ impl<'a> Evaluator<'a, '_> {
             // error above cannot evict valid entries. A later miss just repeats the exact scan.
             if cache.entries >= SOURCE_LINE_CACHE_MAX_ENTRIES {
                 cache.matches_any.clear();
+                cache.interned_matches_any.clear();
                 cache.entries = 0;
             }
             // Compare the actual list on hits: a hash collision must never
@@ -1805,6 +2515,27 @@ impl<'a> Evaluator<'a, '_> {
             return Ok(Value::Bool(matched));
         }
         Ok(Value::Bool(self.filter_engine.matches_any(input, &patterns)?))
+    }
+
+    fn eval_matches_any_terms(
+        filter_engine: &BetterleaksFilterEngine,
+        input: &str,
+        terms: &[Value<'a>],
+    ) -> Result<bool> {
+        if terms.len() == 1 {
+            let Ok(pattern) = terms[0].as_string() else {
+                return Ok(false);
+            };
+            return filter_engine.matches_any_single(input, pattern);
+        }
+        if let Some(matched) = filter_engine.matches_any_interned_slice(input, terms) {
+            return Ok(matched);
+        }
+        let patterns: Vec<&str> = match terms.iter().map(Value::as_string).collect() {
+            Ok(patterns) => patterns,
+            Err(_) => return Ok(false),
+        };
+        filter_engine.matches_any(input, &patterns)
     }
 
     fn find_match(&self, arguments: Vec<Value<'a>>) -> Result<Value<'a>> {
@@ -1825,7 +2556,13 @@ impl<'a> Evaluator<'a, '_> {
                 let [needle] = arguments.as_slice() else {
                     bail!("contains expects one argument");
                 };
-                Ok(Value::Bool(receiver.as_string()?.contains(needle.as_string()?)))
+                Ok(Value::Bool(
+                    memchr::memmem::find(
+                        receiver.as_string()?.as_bytes(),
+                        needle.as_string()?.as_bytes(),
+                    )
+                    .is_some(),
+                ))
             }
             "startsWith" => {
                 let [prefix] = arguments.as_slice() else {
@@ -1855,22 +2592,33 @@ impl<'a> Evaluator<'a, '_> {
     }
 }
 
+fn validate_go_regex_syntax(pattern: &str) -> Result<()> {
+    let normalized = normalize_go_regex(pattern, true);
+    if regex_syntax::ParserBuilder::new().build().parse(&normalized).is_ok() {
+        return Ok(());
+    }
+    regex_syntax::ParserBuilder::new()
+        .utf8(false)
+        .unicode(false)
+        .build()
+        .parse(&normalized)
+        .map(|_| ())
+        .with_context(|| format!("invalid Betterleaks regex {pattern:?}"))
+}
+
 /// Compile Go helper regex syntax without changing the original input or making `.`/Unicode
 /// properties byte-oriented. Go's Perl character classes and word boundaries are ASCII, unlike
 /// Rust's defaults; expanding only those constructs also avoids huge Unicode repetition programs.
 #[doc(hidden)]
 pub fn compile_go_regex(pattern: &str) -> Result<Regex> {
-    Regex::new(&normalize_go_regex(pattern, true))
+    let normalized = normalize_go_regex(pattern, true);
+    RegexBuilder::new(&normalized)
+        .build()
+        .or_else(|_| RegexBuilder::new(&normalized).unicode(false).build())
         .with_context(|| format!("invalid Betterleaks regex {pattern:?}"))
 }
 
-fn go_regex_may_fold_word_class(pattern: &str) -> bool {
-    // Conservatively retaining an escaped/quoted occurrence is harmless. Avoid
-    // parsing flags or recompiling regexes while evaluating individual findings.
-    pattern.contains(r"\w") || pattern.contains(r"\W")
-}
-
-fn normalize_go_regex(pattern: &str, for_rust: bool) -> String {
+pub(crate) fn normalize_go_regex(pattern: &str, for_rust: bool) -> String {
     let mut normalized = String::with_capacity(pattern.len());
     let mut chars = pattern.char_indices().peekable();
     let mut in_class = false;
@@ -2093,11 +2841,52 @@ fn strings<'v>(value: &'v Value<'_>) -> Result<Vec<&'v str>> {
     values.iter().map(Value::as_string).collect()
 }
 
+#[inline]
+pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    if n == 0 {
+        return true;
+    }
+    if n > haystack.len() {
+        return false;
+    }
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = first_lo.to_ascii_uppercase();
+    if n == 1 {
+        return if first_lo == first_hi {
+            memchr::memchr(first_lo, haystack).is_some()
+        } else {
+            memchr::memchr2(first_lo, first_hi, haystack).is_some()
+        };
+    }
+    let last = needle[n - 1];
+    let limit = haystack.len() - n;
+    let mut pos = 0;
+    while pos <= limit {
+        let found = if first_lo == first_hi {
+            memchr::memchr(first_lo, &haystack[pos..=limit])
+        } else {
+            memchr::memchr2(first_lo, first_hi, &haystack[pos..=limit])
+        };
+        let Some(offset) = found else {
+            return false;
+        };
+        let idx = pos + offset;
+        if haystack[idx + n - 1].eq_ignore_ascii_case(&last)
+            && haystack[idx + 1..idx + n - 1].eq_ignore_ascii_case(&needle[1..n - 1])
+        {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
 fn contains_any<'a>(
-    arguments: Vec<Value<'a>>,
+    arguments: &[Value<'a>],
     engine: &BetterleaksFilterEngine,
 ) -> Result<Value<'a>> {
-    let [input, terms] = arguments.as_slice() else {
+    let [input, terms] = arguments else {
         bail!("containsAny expects two arguments");
     };
     // Validate complete mixed arrays before checking any element, as the original helper did.
@@ -2110,10 +2899,15 @@ fn contains_any<'a>(
     let Value::Array(terms) = terms else {
         return Ok(Value::Bool(false));
     };
-    let matcher = engine.literal_arrays.contains_any.get(&(terms.as_ptr() as usize));
-    let terms =
-        if let Some(lowercase) = engine.literal_arrays.lowercase.get(&(terms.as_ptr() as usize)) {
-            Cow::Borrowed(lowercase.as_slice())
+    let identity = terms.as_ptr() as usize;
+    let matcher_cell = engine.literal_arrays.contains_any.get(&identity);
+    let ascii_matcher_cell = engine.literal_arrays.contains_any_ascii.get(&identity);
+    let (terms, terms_all_ascii) =
+        if let Some(lowercase) = engine.literal_arrays.lowercase.get(&identity) {
+            (
+                Cow::Borrowed(lowercase.as_slice()),
+                engine.literal_arrays.all_ascii.get(&identity).copied().unwrap_or(false),
+            )
         } else {
             let Ok(lowercase) = terms
                 .iter()
@@ -2122,9 +2916,31 @@ fn contains_any<'a>(
             else {
                 return Ok(Value::Bool(false));
             };
-            Cow::Owned(lowercase)
+            let is_ascii = lowercase.iter().all(|term| term.is_ascii());
+            (Cow::Owned(lowercase), is_ascii)
         };
+    // Match the same Unicode-lowercased byte strings as str::contains, including empty
+    // terms. When both input and all terms are ASCII, avoid allocating a lowercased String.
     let contains = |input: &str| {
+        if terms_all_ascii && input.is_ascii() {
+            if let Some(cell) = ascii_matcher_cell
+                && let Some(matcher) = cell
+                    .get_or_init(|| {
+                        aho_corasick::AhoCorasickBuilder::new()
+                            .ascii_case_insensitive(true)
+                            .build(terms.as_ref())
+                            .ok()
+                    })
+                    .as_ref()
+            {
+                return matcher.is_match(input.as_bytes());
+            }
+            return terms
+                .iter()
+                .any(|term| ascii_contains_ignore_case(input.as_bytes(), term.as_bytes()));
+        }
+        let matcher = matcher_cell
+            .and_then(|cell| cell.get_or_init(|| AhoCorasick::new(terms.as_ref()).ok()).as_ref());
         let input = input.to_lowercase();
         match matcher {
             Some(matcher) => matcher.is_match(&input),
@@ -2163,8 +2979,8 @@ fn string_set_helper<'a>(arguments: Vec<Value<'a>>, name: &str) -> Result<Value<
     })))
 }
 
-fn entropy<'a>(arguments: Vec<Value<'a>>) -> Result<Value<'a>> {
-    let [input] = arguments.as_slice() else {
+fn entropy<'a>(arguments: &[Value<'a>]) -> Result<Value<'a>> {
+    let [input] = arguments else {
         bail!("entropy expects one argument");
     };
     let bytes = input.as_string()?.as_bytes();
@@ -2250,10 +3066,9 @@ fn normalize_efficiency_input<'a>(input: &'a str, normalized: &'a mut String) ->
 }
 
 fn decode_efficiency_words() -> Vec<String> {
-    use std::io::{BufRead, BufReader};
-    let mut reader = BufReader::new(flate2::read::GzDecoder::new(
-        include_bytes!(concat!(env!("OUT_DIR"), "/betterleaks-words.fc.gz")).as_slice(),
-    ));
+    use std::io::{BufRead, BufReader, Read};
+    let mut slice = include_bytes!(concat!(env!("OUT_DIR"), "/betterleaks-words.fc.xz")).as_slice();
+    let mut reader = BufReader::new(lzma_rust2::XzReader::new(&mut slice as &mut dyn Read, true));
     let mut words = Vec::with_capacity(34_000);
     let mut entry = Vec::new();
     let mut prev = Vec::new();
@@ -2395,9 +3210,7 @@ fn last_index_of<'a>(arguments: Vec<Value<'a>>) -> Result<Value<'a>> {
         bail!("lastIndexOf expects two arguments");
     };
     Ok(Value::Integer(
-        input
-            .as_string()?
-            .rfind(needle.as_string()?)
+        memchr::memmem::rfind(input.as_string()?.as_bytes(), needle.as_string()?.as_bytes())
             .and_then(|index| i64::try_from(index).ok())
             .unwrap_or(-1),
     ))
@@ -2433,7 +3246,11 @@ fn value_to_json(value: &Value<'_>) -> serde_json::Value {
         Value::String(value) => value.as_ref().into(),
         Value::Array(values) => values.iter().map(value_to_json).collect(),
         Value::Map(values) => {
-            values.iter().map(|(key, value)| (key.to_string(), value_to_json(value))).collect()
+            let mut map = serde_json::Map::new();
+            for (key, value) in values.iter() {
+                map.insert(key.to_string(), value_to_json(value));
+            }
+            serde_json::Value::Object(map)
         }
     }
 }
@@ -2450,9 +3267,13 @@ fn value_from_json<'a>(value: serde_json::Value) -> Value<'a> {
         serde_json::Value::Array(values) => {
             Value::Array(values.into_iter().map(value_from_json).collect())
         }
-        serde_json::Value::Object(values) => Value::map(
-            values.into_iter().map(|(key, value)| (key.into(), value_from_json(value))).collect(),
-        ),
+        serde_json::Value::Object(values) => {
+            let mut map = FilterMap::new();
+            for (key, value) in values {
+                map.insert(key, value_from_json(value));
+            }
+            Value::map(map)
+        }
     }
 }
 
@@ -2626,7 +3447,7 @@ fn simple_builtin<'a>(name: &str, arguments: Vec<Value<'a>>) -> Result<Value<'a>
                 }
                 "sort" => {
                     let mut values = values.to_vec();
-                    values.sort_by(|left, right| match (left, right) {
+                    crate::sort_stable_by(&mut values, |left, right| match (left, right) {
                         (Value::String(left), Value::String(right)) => left.cmp(right),
                         _ => left
                             .as_f64()
@@ -2697,8 +3518,7 @@ fn is_malformed_jwt(secret: &str) -> bool {
             return None;
         }
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(stripped).ok()?;
-        let text = std::str::from_utf8(&bytes).ok()?;
-        match serde_json::from_str::<serde_json::Value>(text).ok()? {
+        match serde_json::from_slice::<serde_json::Value>(&bytes).ok()? {
             serde_json::Value::Object(map) => Some(map),
             _ => None,
         }
@@ -2717,9 +3537,25 @@ fn is_malformed_jwt(secret: &str) -> bool {
     };
     // Canonical or minimally modified jwt.io documentation sample payloads
     // (`1516239022` is jwt.io's hardcoded `2018-01-18T01:30:22Z` `iat` claim).
-    payload_obj.get("name").and_then(|v| v.as_str()) == Some("John Doe")
+    if payload_obj.get("name").and_then(|v| v.as_str()) == Some("John Doe")
         && (payload_obj.get("sub").and_then(|v| v.as_str()) == Some("1234567890")
             || payload_obj.get("iat").and_then(|v| v.as_i64()) == Some(1_516_239_022))
+    {
+        return true;
+    }
+    if payload_obj.get("iat").and_then(|v| v.as_i64()) == Some(1_516_239_022)
+        && payload_obj.values().any(|v| v.is_string())
+        && payload_obj.values().filter_map(|v| v.as_str()).all(|s| s.len() <= 1)
+    {
+        return true;
+    }
+    payload_obj.len() == 1
+        && payload_obj.get("sub").and_then(|v| v.as_str()).is_some_and(|sub| {
+            matches!(
+                sub.to_ascii_lowercase().as_str(),
+                "abc123" | "123456" | "1234567890" | "test" | "example" | "user" | "dummy" | "fake"
+            )
+        })
 }
 
 #[cfg(test)]
@@ -2736,7 +3572,8 @@ mod tests {
         fragment: &'a BetterleaksFilterFragment<'a>,
     ) -> Evaluator<'a, 'a> {
         Evaluator {
-            variables: BTreeMap::new(),
+            eval_context: EvalContext::None,
+            variables: FilterMap::new(),
             filter_engine: engine,
             source_line: fragment.raw,
             line_range: 0..fragment.raw.len(),
@@ -2820,12 +3657,14 @@ mod tests {
             );
         }
         // Fault-inject a fallible compiled helper without changing its retained AST or plan.
-        engine.matches_any = None;
+        engine.matches_any.clear();
+        engine.matches_any_sets.clear();
+        engine.literal_arrays.matches_any_sets.clear();
         let full = evaluate_filter_with_engine(expression, &context("hit", "source.rs"), &engine)
             .unwrap_err();
         let prefix = engine.evaluate_prefix(expression, "hit").unwrap_err();
         assert_eq!(full.to_string(), prefix.to_string());
-        assert!(prefix.to_string().contains("matchesAny patterns were not compiled"));
+        assert!(prefix.to_string().contains("uncompiled Betterleaks matchesAny pattern"));
         let invalid = rule_with_filter(r#"matchesAny(finding.secret, ["("]) || true"#);
         assert!(BetterleaksFilterEngine::compile_for_rules(&[invalid]).is_err());
     }
@@ -2860,6 +3699,22 @@ mod tests {
     }
 
     #[test]
+    fn secret_prefix_evaluates_cheap_checks_before_matches_any() {
+        let rule = rule_with_filter(
+            r#"(matchesAny(finding.secret, ["^placeholder$", "^fake$"]) || containsAny(finding.secret, ["stopword"])) || entropy(finding.secret) <= 3.5"#,
+        );
+        let engine =
+            BetterleaksFilterEngine::compile_for_rules(std::slice::from_ref(&rule)).unwrap();
+        let expression = rule.betterleaks_filter().unwrap();
+        let outcome = engine.evaluate_prefix(expression, "aaaaaaaaaaaa").unwrap();
+        assert!(matches!(
+            outcome,
+            Some(BetterleaksFilterPrefix::Complete(BetterleaksFilterOutcome { discard: true, .. }))
+        ));
+        assert_eq!(engine.matches_any_evals.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn secret_prefix_proof_budget_is_conservative() {
         let mut expression = BetterleaksExpr::Bool { value: false };
         for _ in 0..255 {
@@ -2886,11 +3741,10 @@ mod tests {
             r#"finding.secret.contains("needle") || true"#,
             r#"other.containsAny(finding.secret, ["needle"]) || true"#,
             r#"filter["filter.containsAny"](finding.secret, ["needle"]) || true"#,
-            r#"entropy(finding.secret) < 3.5 || true"#,
             r#"entropy(finding.secret) || true"#,
             r#"tokenRatio(finding.line) >= 2.5 || true"#,
             r#"tokenRatio(finding.secret) >= 5.0 / 2 || true"#,
-            r#"true && containsAny(finding.secret, ["needle"])"#,
+            r#"true && containsAny(finding.line, ["needle"])"#,
         ] {
             let rule = rule_with_filter(source);
             let engine =
@@ -2954,14 +3808,16 @@ mod tests {
         let engine =
             BetterleaksFilterEngine::compile_for_rules(std::slice::from_ref(&rule)).unwrap();
         let expression = rule.betterleaks_filter().unwrap();
-        assert_eq!(
-            engine.secret_prefix_steps.get(&(std::ptr::from_ref(expression) as usize)),
-            Some(&2)
-        );
+        let plan = engine
+            .secret_prefix_plans
+            .get(&(std::ptr::from_ref(expression) as usize))
+            .expect("generic-api-key should have a secret prefix plan");
+        assert!(plan.terms.len() >= 2);
+        assert!(plan.remainder.is_some());
         assert_eq!(rule.confidence(), Confidence::Low);
         let source_context: OnceLock<BetterleaksFilterFragment<'_>> = OnceLock::new();
         let secret = "SyntheticKey01v234g567q89";
-        assert!(entropy(vec![Value::string(secret)]).unwrap().as_f64().unwrap() > 3.5);
+        assert!(entropy(&[Value::string(secret)]).unwrap().as_f64().unwrap() > 3.5);
         assert_eq!(token_efficiency_ratio(secret), 2.5);
         assert!(matches!(
             engine.evaluate_prefix(expression, secret).unwrap(),
@@ -2974,10 +3830,9 @@ mod tests {
         let BetterleaksExpr::Binary { left, right, .. } = expression else { unreachable!() };
         let fragment = BetterleaksFilterFragment::new("");
         let mut first_step = evaluator_for_test(&engine, &fragment);
-        first_step.variables.insert(
-            "finding",
-            Value::map(BTreeMap::from([("secret".into(), Value::string(secret))])),
-        );
+        first_step
+            .variables
+            .insert("finding", Value::map(FilterMap::from([("secret", Value::string(secret))])));
         assert!(!first_step.eval(left).unwrap().truthy());
         let BetterleaksExpr::Binary { right, .. } = right.as_ref() else { unreachable!() };
         assert!(matches!(right.as_ref(), BetterleaksExpr::VariableDeclarator { .. }));
@@ -3014,8 +3869,7 @@ mod tests {
         context.line = &raw[6..];
         context.fragment_raw = raw;
         let full = evaluate_filter_with_engine(expression, &context, &engine).unwrap();
-        let native = engine.matches_any.as_ref().unwrap();
-        native.callbacks.store(0, Ordering::Relaxed);
+        engine.matches_any_evals.store(0, Ordering::Relaxed);
         let mut cache = BetterleaksFilterLineCache::default();
         let source_context: OnceLock<BetterleaksFilterFragment<'_>> = OnceLock::new();
         let Some(BetterleaksFilterPrefix::Remainder(remainder)) =
@@ -3043,7 +3897,7 @@ mod tests {
         assert!(fragment.index.get().is_some());
         assert_eq!(cache.entries, 1);
         assert_eq!(cache.scans, 1);
-        assert_eq!(native.callbacks.load(Ordering::Relaxed), 2);
+        assert_eq!(engine.matches_any_evals.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -3066,7 +3920,7 @@ mod tests {
         let prepared = engine.literal_arrays.get(nodes).unwrap();
         assert!(Arc::ptr_eq(prepared, &engine.literal_arrays.values[&identity]));
         assert!(
-            !engine.secret_prefix_steps.contains_key(&(std::ptr::from_ref(remainder) as usize))
+            !engine.secret_prefix_plans.contains_key(&(std::ptr::from_ref(remainder) as usize))
         );
         assert!(engine.evaluate_prefix(remainder, "miss").unwrap().is_none());
         let cloned = remainder.clone();
@@ -3147,6 +4001,14 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
             r#"{"sub":"custom-user","name":"John Doe","iat":1516239022}"#,
             "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
         );
+        let single_char_jwt_io_sample = make_jwt(
+            r#"{"cid":"a","sub":"a","name":"a","iat":1516239022}"#,
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        );
+        let trivial_single_sub_jwt =
+            make_jwt(r#"{"sub":"abc123"}"#, "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c");
+        let non_placeholder_single_sub_jwt =
+            make_jwt(r#"{"sub":"acct_8f3a19d2"}"#, "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c");
         let redacted_sig_jwt = make_jwt(
             r#"{"sub":"acct_8f3a19d2","role":"admin","iat":1710000000}"#,
             "REDACTED_SIGNATURE",
@@ -3169,7 +4031,12 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
         let too_few_parts = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ";
         let invalid_base64 = "eyJhbGciOiJIUzI1NiJ9.!!!not-base64!!!.sig1234567890";
 
-        for kept in [valid_jwt, john_doe_real_iat.as_str(), other_name_same_iat.as_str()] {
+        for kept in [
+            valid_jwt,
+            john_doe_real_iat.as_str(),
+            other_name_same_iat.as_str(),
+            non_placeholder_single_sub_jwt.as_str(),
+        ] {
             assert!(
                 !evaluate_filter_with_engine(&expression, &context(kept, "app.js"), &engine)
                     .unwrap()
@@ -3180,6 +4047,8 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
         for malformed in [
             canonical_jwt_io_sample,
             modified_jwt_io_sample.as_str(),
+            single_char_jwt_io_sample.as_str(),
+            trivial_single_sub_jwt.as_str(),
             redacted_sig_jwt.as_str(),
             valid_compact_jwe_style_empty_sig,
             non_json_payload,
@@ -3360,7 +4229,7 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
             engine.literal_arrays.lowercase[&(first.as_ptr() as usize)],
             ["abc", "é", "straße"]
         );
-        let finding = Value::map(BTreeMap::from([("secret".into(), Value::string("token"))]));
+        let finding = Value::map(FilterMap::from([("secret", Value::string("token"))]));
         let Value::Map(first) = &finding else { unreachable!() };
         let Value::Map(second) = finding.clone() else { unreachable!() };
         assert!(Arc::ptr_eq(first, &second));
@@ -3476,7 +4345,7 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
                     (Value::array(vec![Value::string("ÉCOLE"), Value::Integer(42)]), false),
                 ] {
                     assert_eq!(
-                        contains_any(vec![input, cached_terms.clone()], &engine).unwrap(),
+                        contains_any(&[input, cached_terms.clone()], &engine).unwrap(),
                         Value::Bool(expected)
                     );
                 }
@@ -3648,22 +4517,23 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
         let engine = BetterleaksFilterEngine::compile(&expressions).unwrap();
         let input = "xxé😊".repeat(4096);
         assert!(!engine.matches_any(&input, &["needle[0-9]+"]).unwrap());
-        let database = engine.matches_any.as_ref().unwrap();
-        let callbacks = database.callbacks.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(callbacks > 0 && callbacks <= database.pattern_ids.len(), "{callbacks}");
         assert_eq!(engine.find_match(&input, "needle[0-9]+|key[0-9]+").unwrap(), "");
-        let database = engine.find_match.as_ref().unwrap();
-        let callbacks = database.callbacks.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(callbacks > 0 && callbacks <= database.pattern_ids.len(), "{callbacks}");
 
         assert!(engine.matches_any("", &["^$"]).unwrap());
         assert!(!engine.matches_any("xx", &["^$"]).unwrap());
         assert!(engine.matches_any("xxneedle27 needle1", &["needle[0-9]+"]).unwrap());
         for (pattern, exact) in &engine.find_match_exact {
             for input in ["", "xxé😊", "key123 needle456 needle7", "éneedle12\nkey345"] {
+                let actual = engine.find_match(input, pattern).unwrap();
+                let compiled = exact
+                    .get_or_init(|| compile_go_regex(pattern).map_err(|e| format!("{e:#}")))
+                    .as_ref()
+                    .unwrap();
                 assert_eq!(
-                    engine.find_match(input, pattern).unwrap(),
-                    exact.find(input).map_or("", |matched| matched.as_str()),
+                    actual,
+                    compiled.find(input.as_bytes()).map_or(Cow::Borrowed(""), |matched| {
+                        String::from_utf8_lossy(matched.as_bytes())
+                    }),
                     "{pattern:?} {input:?}"
                 );
             }
@@ -3703,7 +4573,7 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
             (r"^[[]+$", "[", true),
         ] {
             let exact = compile_go_regex(pattern).unwrap();
-            assert_eq!(exact.is_match(input), expected, "Rust {pattern:?} {input:?}");
+            assert_eq!(exact.is_match(input.as_bytes()), expected, "Rust {pattern:?} {input:?}");
             let expression = regex_helper(BetterleaksExpr::String { value: input.into() }, pattern);
             let find_match = BetterleaksExpr::Call {
                 callee: Box::new(BetterleaksExpr::Identifier { value: "findMatch".into() }),
@@ -3720,7 +4590,9 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
             );
             assert_eq!(
                 engine.find_match(input, pattern).unwrap(),
-                exact.find(input).map_or("", |matched| matched.as_str()),
+                exact.find(input.as_bytes()).map_or(Cow::Borrowed(""), |matched| {
+                    String::from_utf8_lossy(matched.as_bytes())
+                }),
                 "findMatch gate {pattern:?} {input:?}"
             );
         }
@@ -3826,7 +4698,7 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
 
     fn assert_go_regex_engines_agree(pattern: &str, input: &str, expected: bool) {
         let exact = compile_go_regex(pattern).unwrap();
-        assert_eq!(exact.is_match(input), expected, "Rust {pattern:?} {input:?}");
+        assert_eq!(exact.is_match(input.as_bytes()), expected, "Rust {pattern:?} {input:?}");
         let expression = regex_helper(BetterleaksExpr::String { value: input.into() }, pattern);
         let find_match = BetterleaksExpr::Call {
             callee: Box::new(BetterleaksExpr::Identifier { value: "findMatch".into() }),
@@ -3844,7 +4716,9 @@ SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
         );
         assert_eq!(
             engine.find_match(input, pattern).unwrap(),
-            exact.find(input).map_or("", |matched| matched.as_str()),
+            exact.find(input.as_bytes()).map_or(Cow::Borrowed(""), |matched| {
+                String::from_utf8_lossy(matched.as_bytes())
+            }),
             "findMatch gate {pattern:?} {input:?}"
         );
     }
@@ -4099,11 +4973,11 @@ entropy(finding["secret"]) < 4 || len(payload) % 4 == 1 ||
         flate2::read::GzDecoder::new(include_bytes!("../data/betterleaks-words.txt.gz").as_slice())
             .read_to_string(&mut raw)
             .unwrap();
-        let mut expected: BTreeMap<usize, rustc_hash::FxHashSet<String>> = BTreeMap::new();
+        let mut expected: BTreeMap<usize, FxHashSet<String>> = BTreeMap::new();
         for word in raw.lines().filter(|w| !w.is_empty()) {
             expected.entry(word.len()).or_default().insert(word.to_string());
         }
-        let mut actual: BTreeMap<usize, rustc_hash::FxHashSet<String>> = BTreeMap::new();
+        let mut actual: BTreeMap<usize, FxHashSet<String>> = BTreeMap::new();
         for word in decode_efficiency_words() {
             actual.entry(word.len()).or_default().insert(word);
         }
@@ -4307,10 +5181,10 @@ entropy(finding["secret"]) < 4 || len(payload) % 4 == 1 ||
     #[test]
     fn go_literal_braces_preserve_helper_regex_semantics() {
         let regex = compile_go_regex(r"^\$(?:\d+|{\d+})$").unwrap();
-        assert!(regex.is_match("${12}"));
-        assert!(regex.is_match("$12"));
-        assert!(!regex.is_match("$name"));
-        assert!(compile_go_regex(r"^a{2,3}{literal}$").unwrap().is_match("aaa{literal}"));
+        assert!(regex.is_match(b"${12}"));
+        assert!(regex.is_match(b"$12"));
+        assert!(!regex.is_match(b"$name"));
+        assert!(compile_go_regex(r"^a{2,3}{literal}$").unwrap().is_match(b"aaa{literal}"));
         assert!(compile_go_regex("[").is_err());
     }
 
@@ -4393,7 +5267,7 @@ entropy(finding["secret"]) < 4 || len(payload) % 4 == 1 ||
             assert_eq!(cached.discard, secret == "discard-token");
         }
         assert_eq!(cache.scans, 1);
-        assert_eq!(cache.matches_any.len(), 1);
+        assert_eq!(cache.matches_any.len() + cache.interned_matches_any.len(), 1);
     }
 
     #[test]
@@ -4457,7 +5331,7 @@ entropy(finding["secret"]) < 4 || len(payload) % 4 == 1 ||
             assert_eq!(result.discard, discard);
         }
         assert_eq!(cache.scans, 3);
-        assert_eq!(cache.matches_any.len(), 3);
+        assert_eq!(cache.matches_any.len() + cache.interned_matches_any.len(), 3);
 
         let uncompiled = regex_helper(finding_member("line"), "uncompiled");
         assert!(
@@ -4471,7 +5345,7 @@ entropy(finding["secret"]) < 4 || len(payload) % 4 == 1 ||
             .is_err()
         );
         assert_eq!(cache.scans, 3);
-        assert_eq!(cache.matches_any.len(), 3);
+        assert_eq!(cache.matches_any.len() + cache.interned_matches_any.len(), 3);
     }
 
     #[test]
@@ -4500,7 +5374,10 @@ entropy(finding["secret"]) < 4 || len(payload) % 4 == 1 ||
             );
         }
         assert_eq!(cache.entries, SOURCE_LINE_CACHE_MAX_ENTRIES);
-        assert_eq!(cache.matches_any.len(), SOURCE_LINE_CACHE_MAX_ENTRIES);
+        assert_eq!(
+            cache.matches_any.len() + cache.interned_matches_any.len(),
+            SOURCE_LINE_CACHE_MAX_ENTRIES
+        );
         assert_eq!(cache.scans, SOURCE_LINE_CACHE_MAX_ENTRIES);
         // A hit must not evict a full cache.
         context.line = &source[.."present".len()];
@@ -4538,9 +5415,76 @@ entropy(finding["secret"]) < 4 || len(payload) % 4 == 1 ||
             assert_eq!(result.discard, discard);
             assert_eq!(cache.scans, SOURCE_LINE_CACHE_MAX_ENTRIES + new_scans);
             assert_eq!(cache.entries, new_scans);
-            assert_eq!(cache.matches_any.len(), new_scans);
+            assert_eq!(cache.matches_any.len() + cache.interned_matches_any.len(), new_scans);
         }
-        assert_eq!(cache.entries, cache.matches_any.values().map(Vec::len).sum::<usize>());
+        assert_eq!(
+            cache.entries,
+            cache.matches_any.values().map(Vec::len).sum::<usize>()
+                + cache.interned_matches_any.len()
+        );
+    }
+
+    #[test]
+    fn secret_and_match_prefix_completes_secret_only_and_credential_uri_filters() {
+        let secret_only_rule = rule_with_filter(
+            r#"entropy(finding.secret) < 3.5 || malformedJwt(finding.secret) || containsAny(finding.secret, ["EXAMPLE", "placeholder"])"#,
+        );
+        let uri_like_rule = rule_with_filter(
+            r#"(let invalid = matchesAny(finding.match, ["localhost", "127\\.0\\.0\\.1"]); invalid || containsAny(finding.secret, ["changeme"])) || containsAny(finding.captures["host"], ["example.com"])"#,
+        );
+        let line_dependent_rule = rule_with_filter(r#"containsAny(finding.line, ["ignore-me"])"#);
+        let engine = BetterleaksFilterEngine::compile_for_rules(&[
+            Arc::clone(&secret_only_rule),
+            Arc::clone(&uri_like_rule),
+            Arc::clone(&line_dependent_rule),
+        ])
+        .unwrap();
+        let secret_only = secret_only_rule.betterleaks_filter().unwrap();
+        let uri_like = uri_like_rule.betterleaks_filter().unwrap();
+        let line_dependent = line_dependent_rule.betterleaks_filter().unwrap();
+
+        assert!(!expr_uses_line(secret_only));
+        assert!(!expr_uses_line(uri_like));
+        assert!(expr_uses_line(line_dependent));
+
+        // Complete secret-only expression resolves both discard=true and discard=false without context.
+        assert!(matches!(
+            engine.evaluate_prefix(secret_only, "aaaaaaaaaa").unwrap(),
+            Some(BetterleaksFilterPrefix::Complete(BetterleaksFilterOutcome { discard: true, .. }))
+        ));
+        let valid_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
+eyJzdWIiOiJhY2N0XzhmM2ExOWQyIiwicm9sZSI6ImFkbWluIiwiaWF0IjoxNzEwMDAwMDAwfQ.\
+SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        assert!(matches!(
+            engine.evaluate_prefix(secret_only, valid_jwt).unwrap(),
+            Some(BetterleaksFilterPrefix::Complete(BetterleaksFilterOutcome {
+                discard: false,
+                ..
+            }))
+        ));
+
+        // `let` + `finding.match` is skipped by secret-only prefix, handled by match-aware prefix.
+        assert!(engine.evaluate_prefix(uri_like, "secret123").unwrap().is_none());
+        assert!(matches!(
+            engine
+                .evaluate_prefix_with_match(
+                    uri_like,
+                    "secret123",
+                    "postgres://user:secret123@localhost:5432/db",
+                )
+                .unwrap(),
+            Some(BetterleaksFilterPrefix::Complete(BetterleaksFilterOutcome { discard: true, .. }))
+        ));
+        assert!(matches!(
+            engine
+                .evaluate_prefix_with_match(
+                    uri_like,
+                    "realPass987",
+                    "postgres://user:realPass987@prod.example.com:5432/db",
+                )
+                .unwrap(),
+            Some(BetterleaksFilterPrefix::Remainder(_))
+        ));
     }
 
     #[test]
@@ -4553,7 +5497,8 @@ entropy(finding["secret"]) < 4 || len(payload) % 4 == 1 ||
         let engine = BetterleaksFilterEngine::compile(std::iter::empty()).unwrap();
         let prepared_fragment = BetterleaksFilterFragment::new(&fragment);
         let mut evaluator = Evaluator {
-            variables: BTreeMap::from([("source", original)]),
+            eval_context: EvalContext::None,
+            variables: FilterMap::from([("source", original)]),
             filter_engine: &engine,
             source_line: "",
             line_range: 0..0,
@@ -4567,7 +5512,7 @@ entropy(finding["secret"]) < 4 || len(payload) % 4 == 1 ||
         };
         let result = evaluator.eval(&expr).unwrap();
         assert_eq!(result.as_string().unwrap(), format!("{fragment} suffix"));
-        assert_eq!(evaluator.variables["source"].as_string().unwrap(), fragment);
+        assert_eq!(evaluator.variables.get("source").unwrap().as_string().unwrap(), fragment);
     }
 
     #[test]
@@ -4716,5 +5661,85 @@ entropy(finding["secret"]) < 4 || len(payload) % 4 == 1 ||
         assert!(contains_dictionary_word("watermelon", 6));
         assert!(contains_dictionary_word("xxwatermelon99", 8));
         assert!(!contains_dictionary_word("water", 6));
+    }
+
+    #[test]
+    fn binary_matches_caches_static_regex_handles_dynamic_and_plans_prefix() {
+        let static_expr =
+            parse(r#"!(finding.secret matches "(?i)^[a-z]{2,8}[0-9]{1,4}[.]salesforce[.]com$")"#);
+        let engine = BetterleaksFilterEngine::compile([&static_expr]).unwrap();
+        let pattern = "(?i)^[a-z]{2,8}[0-9]{1,4}[.]salesforce[.]com$";
+        let cell =
+            engine.matches_any.get(pattern).expect("static binary matches pattern pre-registered");
+        assert!(cell.get().is_none(), "regex compilation must stay lazy until first evaluation");
+        assert!(
+            !evaluate_filter_with_engine(
+                &static_expr,
+                &context("na12.salesforce.com", "a.txt"),
+                &engine
+            )
+            .unwrap()
+            .discard
+        );
+        assert!(cell.get().is_some(), "regex should be compiled and cached after first evaluation");
+        assert!(
+            evaluate_filter_with_engine(&static_expr, &context("example.com", "a.txt"), &engine)
+                .unwrap()
+                .discard
+        );
+        assert!(
+            secret_prefix_is_safe(&static_expr),
+            "static binary matches on secret should be prefix-safe"
+        );
+
+        // Dynamic regex RHS must still evaluate without failing compile().
+        let dynamic_expr = parse(r#"let pat = "^tok_[0-9]+$"; finding.secret matches pat"#);
+        let dynamic_engine = BetterleaksFilterEngine::compile([&dynamic_expr]).unwrap();
+        assert!(dynamic_engine.dynamic_regex);
+        assert!(
+            evaluate_filter_with_engine(
+                &dynamic_expr,
+                &context("tok_42", "a.txt"),
+                &dynamic_engine
+            )
+            .unwrap()
+            .discard
+        );
+        assert!(
+            !evaluate_filter_with_engine(
+                &dynamic_expr,
+                &context("tok_abc", "a.txt"),
+                &dynamic_engine
+            )
+            .unwrap()
+            .discard
+        );
+
+        // Static contains / startsWith / endsWith on finding.secret are prefix-safe and SIMD-backed.
+        for (src, secret, expected) in [
+            (r#"finding.secret contains "PLACEHOLDER""#, "abc_PLACEHOLDER_xyz", true),
+            (r#"finding.secret contains "PLACEHOLDER""#, "abc_placeholder_xyz", false),
+            (r#"finding.secret startsWith "test_""#, "test_secret", true),
+            (r#"finding.secret endsWith "_demo""#, "key_demo", true),
+            (r#""demo" in finding.secret"#, "my_demo_val", true),
+            (
+                r#"finding.secret.contains("é") && lastIndexOf(finding.secret, "é") == 1"#,
+                "aé",
+                true,
+            ),
+        ] {
+            let expr = parse(src);
+            let eng = BetterleaksFilterEngine::compile([&expr]).unwrap();
+            assert_eq!(
+                evaluate_filter_with_engine(&expr, &context(secret, "a.txt"), &eng)
+                    .unwrap()
+                    .discard,
+                expected,
+                "{src} on {secret:?}"
+            );
+        }
+        assert!(secret_prefix_is_safe(&parse(
+            r#"finding.secret contains "abc" || finding.secret startsWith "test_""#
+        )));
     }
 }

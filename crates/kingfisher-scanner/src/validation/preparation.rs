@@ -1,8 +1,10 @@
 //! Offline, credential-free input inspection using the execution template parser.
 use std::collections::{BTreeMap, BTreeSet};
 
-use kingfisher_rules::{HttpRequest, MultipartConfig, ResponseExtractor, Revocation, Validation};
-use liquid::{Object, model::Value};
+use kingfisher_rules::{
+    HttpRequest, MultipartConfig, ResponseExtractor, Revocation, Validation,
+    liquid::{self, Object, model::Value},
+};
 use serde::Serialize;
 
 use super::{
@@ -175,9 +177,11 @@ pub(crate) fn validation(
     values: &BTreeMap<String, String>,
     diagnostics: &mut Vec<CredentialInputDiagnostic>,
 ) {
-    let globals = with_request_template_globals(
-        &values.iter().map(|(k, v)| (k.clone().into(), Value::scalar(v.clone()))).collect(),
-    );
+    let mut raw_globals = Object::new();
+    for (k, v) in values {
+        raw_globals.insert(k.clone(), Value::scalar(v.clone()));
+    }
+    let globals = with_request_template_globals(&raw_globals);
     let required = match validation {
         Some(Validation::Http(http)) => {
             request(parser, &http.request, &globals, "validation", None, diagnostics);
@@ -253,9 +257,11 @@ pub(crate) fn revocation_with_endpoint(
     endpoint_index: Option<usize>,
     diagnostics: &mut Vec<CredentialInputDiagnostic>,
 ) {
-    let mut globals = with_request_template_globals(
-        &values.iter().map(|(k, v)| (k.clone().into(), Value::scalar(v.clone()))).collect(),
-    );
+    let mut raw_globals = Object::new();
+    for (k, v) in values {
+        raw_globals.insert(k.clone(), Value::scalar(v.clone()));
+    }
+    let mut globals = with_request_template_globals(&raw_globals);
     // These values come from successful validation, not caller inputs. Preflight
     // only checks template syntax; the revoker still requires a real selection.
     for (name, placeholder) in [
@@ -264,7 +270,7 @@ pub(crate) fn revocation_with_endpoint(
         ("VALIDATION_URL", "https://prepared.example/identity"),
         ("VALIDATION_ORIGIN", "https://prepared.example"),
     ] {
-        globals.entry(name).or_insert_with(|| Value::scalar(placeholder));
+        globals.entry(name.to_string()).or_insert_with(|| Value::scalar(placeholder));
     }
     match revocation {
         Revocation::AWS => {
@@ -297,10 +303,7 @@ pub(crate) fn revocation_with_endpoint(
                 // Response-derived values are not caller inputs. Only earlier
                 // steps supply them; a later extraction cannot satisfy step one.
                 for name in step.extract.iter().flat_map(|extract| extract.keys()) {
-                    globals.insert(
-                        name.to_uppercase().into(),
-                        Value::scalar("prepared-response-value"),
-                    );
+                    globals.insert(name.to_uppercase(), Value::scalar("prepared-response-value"));
                 }
             }
         }

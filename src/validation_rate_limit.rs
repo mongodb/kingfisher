@@ -1,11 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, bail};
-use dashmap::DashMap;
-use tokio::{
-    sync::Mutex,
-    time::{Instant, sleep_until},
-};
+use kingfisher_core::fx_hash::FxHashMap;
+use parking_lot::{Mutex, RwLock};
 
 use crate::rules::rule::Validation;
 
@@ -15,7 +15,7 @@ const DEFAULT_BUCKET: &str = "__default__";
 pub struct ValidationRateLimiter {
     default_rps: Option<f64>,
     per_rule: Vec<(String, f64)>,
-    next_allowed: Arc<DashMap<String, Arc<Mutex<Instant>>>>,
+    next_allowed: Arc<RwLock<FxHashMap<String, Arc<Mutex<Instant>>>>>,
 }
 
 pub struct RuleRequestGate<'a> {
@@ -25,7 +25,17 @@ pub struct RuleRequestGate<'a> {
 
 impl kingfisher_scanner::validation::engine::HttpRequestGate for RuleRequestGate<'_> {
     fn wait(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(self.limiter.wait_for_rule(self.rule_id))
+        Box::pin(async move {
+            self.limiter.wait_for_rule(self.rule_id);
+        })
+    }
+
+    fn wait_sync(&self) {
+        self.limiter.wait_for_rule(self.rule_id);
+    }
+
+    fn wait_sync_until(&self, deadline: Option<Instant>) -> bool {
+        self.limiter.wait_for_rule_until(self.rule_id, deadline)
     }
 }
 
@@ -46,32 +56,67 @@ impl ValidationRateLimiter {
             return Ok(None);
         }
 
-        Ok(Some(Self { default_rps, per_rule: normalized, next_allowed: Arc::new(DashMap::new()) }))
+        Ok(Some(Self {
+            default_rps,
+            per_rule: normalized,
+            next_allowed: Arc::new(RwLock::new(FxHashMap::default())),
+        }))
     }
 
     pub fn effective_rps(&self, rule_id: &str) -> Option<f64> {
         self.effective_limit(rule_id).map(|(_, rps)| rps)
     }
 
-    pub async fn wait_for_rule(&self, rule_id: &str) {
+    pub fn wait_for_rule(&self, rule_id: &str) {
+        let _ = self.wait_for_rule_until(rule_id, None);
+    }
+
+    pub fn wait_for_rule_until(&self, rule_id: &str, deadline: Option<Instant>) -> bool {
+        use kingfisher_scanner::__cli_internals::validation_cancel::{
+            is_current_cancelled, sleep_until_cancellable,
+        };
+
+        if is_current_cancelled() {
+            return false;
+        }
         let Some((bucket, rps)) = self.effective_limit(rule_id) else {
-            return;
+            return deadline.is_none_or(|d| Instant::now() < d);
         };
 
         let interval = Duration::from_secs_f64(1.0 / rps);
-        let gate = self
-            .next_allowed
-            .entry(bucket)
-            .or_insert_with(|| Arc::new(Mutex::new(Instant::now())))
-            .clone();
+        let gate = if let Some(existing) = self.next_allowed.read().get(&bucket) {
+            Arc::clone(existing)
+        } else {
+            self.next_allowed
+                .write()
+                .entry(bucket)
+                .or_insert_with(|| Arc::new(Mutex::new(Instant::now())))
+                .clone()
+        };
 
-        let mut next_slot = gate.lock().await;
-        let now = Instant::now();
-        if *next_slot > now {
-            sleep_until(*next_slot).await;
-        }
+        let scheduled = {
+            let mut next_slot = match deadline {
+                Some(deadline) => match gate.try_lock_until(deadline) {
+                    Some(guard) => guard,
+                    None => return false,
+                },
+                None => gate.lock(),
+            };
+            if is_current_cancelled() {
+                return false;
+            }
+            let now = Instant::now();
+            let scheduled = (*next_slot).max(now);
+            if let Some(deadline) = deadline
+                && scheduled >= deadline
+            {
+                return false;
+            }
+            *next_slot = scheduled + interval;
+            scheduled
+        };
 
-        *next_slot = Instant::now() + interval;
+        scheduled <= Instant::now() || sleep_until_cancellable(scheduled)
     }
 
     fn effective_limit(&self, rule_id: &str) -> Option<(String, f64)> {
@@ -173,17 +218,85 @@ mod tests {
         assert_eq!(limiter.effective_rps("betterleaks.gitlab-pat"), Some(10.0));
     }
 
-    #[tokio::test]
-    async fn wait_for_rule_spaces_requests_for_same_bucket() {
+    #[test]
+    fn wait_for_rule_spaces_requests_for_same_bucket() {
         let limiter = ValidationRateLimiter::from_cli(Some(50.0), &[]).unwrap().unwrap();
 
-        limiter.wait_for_rule("betterleaks.github-pat").await;
+        limiter.wait_for_rule("betterleaks.github-pat");
 
         let start = std::time::Instant::now();
-        limiter.wait_for_rule("betterleaks.github-oauth").await;
+        limiter.wait_for_rule("betterleaks.github-oauth");
 
         // Allow timing jitter from runtime scheduling while still asserting spacing happened.
         assert!(start.elapsed() >= Duration::from_millis(15));
+    }
+
+    #[test]
+    fn wait_for_rule_until_does_not_block_shorter_deadline_behind_sleep() {
+        // 2 RPS => 500ms interval.
+        let limiter = Arc::new(ValidationRateLimiter::from_cli(Some(2.0), &[]).unwrap().unwrap());
+        // Consume the immediate slot so the next caller must sleep ~500ms.
+        assert!(limiter.wait_for_rule_until("betterleaks.github-pat", None));
+
+        let limiter_bg = Arc::clone(&limiter);
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let entered_bg = Arc::clone(&entered);
+        let sleeper = std::thread::spawn(move || {
+            entered_bg.wait();
+            limiter_bg.wait_for_rule_until(
+                "betterleaks.github-pat",
+                Some(Instant::now() + Duration::from_secs(5)),
+            )
+        });
+        entered.wait();
+        // Give the background caller a moment to reserve the t+500ms slot and enter sleep.
+        std::thread::sleep(Duration::from_millis(20));
+
+        let start = Instant::now();
+        let allowed = limiter
+            .wait_for_rule_until("betterleaks.github-pat", Some(start + Duration::from_millis(50)));
+        let elapsed = start.elapsed();
+
+        assert!(!allowed, "short deadline must reject a slot scheduled past the deadline");
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "short-deadline caller must not wait behind another thread's sleep (took {elapsed:?})"
+        );
+        assert!(sleeper.join().unwrap());
+    }
+
+    #[test]
+    fn wait_for_rule_until_wakes_promptly_on_cancel() {
+        use kingfisher_scanner::__cli_internals::validation_cancel::{
+            CancelSignal, with_cancel_scope,
+        };
+
+        // 0.2 RPS => 5s interval.
+        let limiter = Arc::new(ValidationRateLimiter::from_cli(Some(0.2), &[]).unwrap().unwrap());
+        assert!(limiter.wait_for_rule_until("betterleaks.github-pat", None));
+
+        let cancel = CancelSignal::new();
+        let cancel_bg = Arc::clone(&cancel);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel_bg.cancel();
+        });
+
+        let start = Instant::now();
+        let allowed = with_cancel_scope(Some(cancel), || {
+            limiter.wait_for_rule_until(
+                "betterleaks.github-pat",
+                Some(Instant::now() + Duration::from_secs(10)),
+            )
+        });
+        let elapsed = start.elapsed();
+        trigger.join().unwrap();
+
+        assert!(!allowed, "cancelled rate-limit wait must return false");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancelled wait must wake promptly instead of sleeping 5s (took {elapsed:?})"
+        );
     }
 
     #[test]

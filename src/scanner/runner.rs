@@ -6,14 +6,15 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
+use crate::progress::ProgressBar;
 use anyhow::{Context, Result, bail};
 use crossbeam_channel;
-use indicatif::ProgressBar;
-use tokio::runtime::Handle;
-use tokio::time::{Duration, Instant};
-use tracing::{debug, error, info, trace};
+use kingfisher_rules::liquid;
+use kingfisher_scanner::validation::limits;
+use log::{debug, error, info, trace};
 
 use crate::{
     access_map,
@@ -64,7 +65,7 @@ type ValidationDeps = Arc<(
     Arc<ProviderEndpointOverrides>,
 )>;
 
-static SCAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SCAN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Keep process-wide validation results alive for the duration of one scan.
 ///
@@ -75,13 +76,13 @@ static SCAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// repository phase, so the lifetime is tied to the complete scan instead.
 struct ValidationCacheLifetime {
     // Hold the lock until Drop has cleared the process-wide caches.
-    _scan_guard: tokio::sync::MutexGuard<'static, ()>,
+    _scan_guard: parking_lot::MutexGuard<'static, ()>,
 }
 
 impl ValidationCacheLifetime {
-    async fn begin() -> Self {
+    fn begin() -> Self {
         // Overlapping scans must not retire another scan's in-flight validators.
-        let scan_guard = SCAN_LOCK.lock().await;
+        let scan_guard = SCAN_LOCK.lock();
         // A caller may reuse the library in one process. Do not carry results
         // from a previous scan into the current scan.
         crate::validation::clear_validation_caches();
@@ -103,8 +104,8 @@ impl Drop for ValidationCacheLifetime {
 ///
 /// # Panics
 ///
-/// Has the same runtime and worker requirements as [`run_async_scan`].
-pub async fn run_scan(
+/// Has the same worker requirements as [`run_async_scan`].
+pub fn run_scan(
     global_args: &global::GlobalArgs,
     scan_args: &scan::ScanArgs,
     rules_db: &RulesDatabase,
@@ -120,14 +121,13 @@ pub async fn run_scan(
         update_status,
         auto_cleanup_clones,
     )
-    .await
     .context("Failed to run scan command")
 }
 
 /// Discover inputs, scan content, and run configured validation and reporting phases.
 ///
-/// This application API requires a Tokio runtime and uses process-wide scan
-/// configuration. Overlapping calls serialize their validation-cache lifetimes.
+/// This application API uses process-wide scan configuration. Overlapping calls
+/// serialize their validation-cache lifetimes.
 /// Use [`kingfisher_scanner::Scanner`] for independent synchronous embedding.
 ///
 /// # Errors
@@ -138,9 +138,9 @@ pub async fn run_scan(
 ///
 /// # Panics
 ///
-/// Panics if polled without a Tokio runtime, the OS cannot spawn a required
-/// worker thread, or a shared datastore/audit mutex has been poisoned.
-pub async fn run_async_scan(
+/// Panics if the OS cannot spawn a required worker thread, or a shared
+/// datastore/audit mutex has been poisoned.
+pub fn run_async_scan(
     global_args: &global::GlobalArgs,
     args: &scan::ScanArgs,
     datastore: Arc<Mutex<findings_store::FindingsStore>>,
@@ -157,12 +157,11 @@ pub async fn run_async_scan(
         auto_cleanup_clones,
         None,
     )
-    .await
 }
 
 /// Run the CLI scan with an optional repository-relative hook file selection.
 #[doc(hidden)]
-pub async fn run_scan_with_pre_commit_files(
+pub fn run_scan_with_pre_commit_files(
     global_args: &global::GlobalArgs,
     args: &scan::ScanArgs,
     rules_db: &RulesDatabase,
@@ -171,8 +170,8 @@ pub async fn run_scan_with_pre_commit_files(
     auto_cleanup_clones: bool,
     pre_commit_files: Option<&[PathBuf]>,
 ) -> Result<()> {
-    scan_network_limits(args.content_filtering_args.no_limits, args.no_timeouts)
-        .scope(Box::pin(run_async_scan_inner(
+    scan_network_limits(args.content_filtering_args.no_limits, args.no_timeouts).sync_scope(|| {
+        run_async_scan_inner(
             global_args,
             args,
             datastore,
@@ -180,8 +179,8 @@ pub async fn run_scan_with_pre_commit_files(
             update_status,
             auto_cleanup_clones,
             pre_commit_files,
-        )))
-        .await
+        )
+    })
 }
 
 fn scan_network_limits(
@@ -195,7 +194,7 @@ fn scan_network_limits(
     }
 }
 
-async fn run_async_scan_inner(
+fn run_async_scan_inner(
     global_args: &global::GlobalArgs,
     args: &scan::ScanArgs,
     datastore: Arc<Mutex<findings_store::FindingsStore>>,
@@ -229,7 +228,7 @@ async fn run_async_scan_inner(
     }
     let args = &timed_args;
     let _validation_cache_lifetime =
-        if args.no_validate { None } else { Some(ValidationCacheLifetime::begin().await) };
+        if args.no_validate { None } else { Some(ValidationCacheLifetime::begin()) };
 
     let progress_enabled = global_args.use_progress();
     let _progress = crate::scan_progress::start(progress_enabled, args.include_hidden_findings);
@@ -258,12 +257,12 @@ async fn run_async_scan_inner(
     )?));
 
     trace!(
-        num_jobs = args.num_jobs,
-        format = ?args.output_args.format,
-        no_validate = args.no_validate,
-        webhooks = args.alert_webhook.len(),
-        endpoints = global_args.endpoint.len(),
-        "Starting scan"
+        "Starting scan num_jobs={} format={:?} no_validate={} webhooks={} endpoints={}",
+        args.num_jobs,
+        args.output_args.format,
+        args.no_validate,
+        args.alert_webhook.len(),
+        global_args.endpoint.len()
     );
     initialize_environment(progress_enabled, args.num_jobs)?;
 
@@ -276,11 +275,10 @@ async fn run_async_scan_inner(
         crate::scan_progress::PhaseKind::Other,
     );
     // Event selectors must be ready before scanning, since they determine refs.
-    let github_event_targets =
-        Box::pin(enumerate_github_event_targets(args, global_args, &datastore)).await?;
+    let github_event_targets = enumerate_github_event_targets(args, global_args, &datastore)?;
     let github_event_targets_by_root =
         Arc::new(github_event_targets_by_root(&github_event_targets, args, &datastore));
-    let huggingface_buckets = Box::pin(enumerate_huggingface_buckets(args, global_args)).await?;
+    let huggingface_buckets = enumerate_huggingface_buckets(args, global_args)?;
 
     let mut input_roots = args.input_specifier_args.path_inputs.clone();
     // Bound the channel feeding the scan loop. Both the cloner pool and the
@@ -318,7 +316,7 @@ async fn run_async_scan_inner(
     let enable_profiling = args.rule_stats;
     let matcher_stats = Arc::new(Mutex::new(MatcherStats::default()));
 
-    Box::pin(fetch_huggingface_objects(
+    fetch_huggingface_objects(
         args,
         global_args,
         &huggingface_buckets,
@@ -327,31 +325,28 @@ async fn run_async_scan_inner(
         matcher_stats.as_ref(),
         enable_profiling,
         Arc::clone(&shared_profiler),
-    ))
-    .await?;
+    )?;
 
     // Fetch S3 objects if requested (scanned immediately)
-    Box::pin(fetch_s3_objects(
+    fetch_s3_objects(
         args,
         &datastore,
         rules_db,
         matcher_stats.as_ref(),
         enable_profiling,
         Arc::clone(&shared_profiler),
-    ))
-    .await?;
+    )?;
 
-    Box::pin(fetch_gcs_objects(
+    fetch_gcs_objects(
         args,
         &datastore,
         rules_db,
         matcher_stats.as_ref(),
         enable_profiling,
         Arc::clone(&shared_profiler),
-    ))
-    .await?;
+    )?;
 
-    Box::pin(fetch_azure_blobs(
+    fetch_azure_blobs(
         args,
         global_args,
         &datastore,
@@ -359,8 +354,7 @@ async fn run_async_scan_inner(
         matcher_stats.as_ref(),
         enable_profiling,
         Arc::clone(&shared_profiler),
-    ))
-    .await?;
+    )?;
 
     let baseline_path = Arc::new(
         args.baseline_file
@@ -441,7 +435,7 @@ async fn run_async_scan_inner(
 
     // ── Phase 5: Scanning ───────────────────────────────────────────────
     if !use_parallel_repo_scan {
-        Box::pin(run_sequential_scan(
+        run_sequential_scan(
             args,
             global_args,
             &datastore,
@@ -467,12 +461,11 @@ async fn run_async_scan_inner(
             auto_cleanup_clones,
             Arc::clone(&scan_audit),
             pre_commit_files,
-        ))
-        .await?;
+        )?;
         return Ok(());
     }
 
-    Box::pin(run_parallel_scan(
+    run_parallel_scan(
         args,
         global_args,
         &datastore,
@@ -496,8 +489,7 @@ async fn run_async_scan_inner(
         update_status,
         auto_cleanup_clones,
         Arc::clone(&scan_audit),
-    ))
-    .await
+    )
 }
 
 // =================================================================================================
@@ -531,7 +523,7 @@ pub(super) fn scan_preflight(
         .iter()
         .enumerate()
         .map(|(index, pattern)| {
-            regex::bytes::Regex::new(pattern)
+            crate::safe_list::compile_user_regex(pattern)
                 .map_err(|_| anyhow::anyhow!("Invalid skip-regex #{}", index + 1))
         })
         .collect::<Result<_>>()?;
@@ -720,6 +712,7 @@ fn audit_snapshot_for_root(
     root: &Path,
     event_targets: Option<&[github::GitHubEventScanTarget]>,
     fetched: bool,
+    defer_commit_count: bool,
 ) -> Option<crate::scan_audit::GitAuditSnapshot> {
     if !is_git_repository_root(root) {
         return None;
@@ -738,7 +731,12 @@ fn audit_snapshot_for_root(
                 .collect()
         })
         .unwrap_or_else(|| {
-            vec![("default".to_string(), crate::scan_audit::git_snapshot(root, args, fetched))]
+            let snapshot = if defer_commit_count {
+                crate::scan_audit::git_snapshot_deferred_commit_count(root, args, fetched)
+            } else {
+                crate::scan_audit::git_snapshot(root, args, fetched)
+            };
+            vec![("default".to_string(), snapshot)]
         });
     combine_git_snapshots(snapshots)
 }
@@ -794,11 +792,10 @@ fn effective_max_validation_body_len(args: &scan::ScanArgs) -> usize {
 }
 
 fn maybe_start_streaming_validator(
-    rt_handle: &Handle,
     validation_deps: &Option<ValidationDeps>,
     args: &scan::ScanArgs,
-    shared_permits: Option<Arc<tokio::sync::Semaphore>>,
-    network_limits: kingfisher_scanner::validation::limits::NetworkLimits,
+    shared_permits: Option<Arc<limits::SyncSemaphore>>,
+    network_limits: limits::NetworkLimits,
 ) -> Option<StreamingValidator> {
     if args.baseline_file.is_some() || args.manage_baseline {
         return None;
@@ -810,9 +807,8 @@ fn maybe_start_streaming_validator(
     let validation = validation_deps.as_ref()?;
     let (parser, clients, rate_limiter, provider_endpoints) = validation.as_ref();
     let permits =
-        shared_permits.unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(concurrency)));
+        shared_permits.unwrap_or_else(|| Arc::new(limits::SyncSemaphore::new(concurrency)));
     Some(StreamingValidator::spawn(
-        rt_handle,
         parser.clone(),
         clients.clone(),
         permits,
@@ -826,13 +822,13 @@ fn maybe_start_streaming_validator(
 }
 
 /// Runs the validation phase on matches in the datastore.
-async fn run_validation_phase(
+fn run_validation_phase(
     datastore: &Arc<Mutex<FindingsStore>>,
     validation_deps: &Option<ValidationDeps>,
     args: &scan::ScanArgs,
     match_range: Option<std::ops::Range<usize>>,
     access_map_collector: Option<AccessMapCollector>,
-    shared_permits: Option<Arc<tokio::sync::Semaphore>>,
+    shared_permits: Option<Arc<limits::SyncSemaphore>>,
 ) -> Result<()> {
     if let Some(validation) = validation_deps {
         let (parser, clients, rate_limiter, provider_endpoints) = validation.as_ref();
@@ -849,8 +845,7 @@ async fn run_validation_phase(
             args.validation_retries,
             effective_max_validation_body_len(args),
             shared_permits,
-        )
-        .await?;
+        )?;
     }
     Ok(())
 }
@@ -859,8 +854,218 @@ async fn run_validation_phase(
 // Sequential scan path
 // =================================================================================================
 
+#[inline(never)]
+fn create_repo_datastore(
+    datastore: &Arc<Mutex<FindingsStore>>,
+    root: &Path,
+    clone_root: PathBuf,
+    repo_rules: &[Arc<crate::rules::Rule>],
+) -> Arc<Mutex<FindingsStore>> {
+    let repo_datastore = Arc::new(Mutex::new(FindingsStore::new(clone_root)));
+    let shared = datastore.lock().unwrap();
+    let mut ds = repo_datastore.lock().unwrap();
+    ds.record_rules(repo_rules);
+    ds.copy_repo_metadata_from(&shared, root);
+    drop(ds);
+    drop(shared);
+    repo_datastore
+}
+
 #[expect(clippy::too_many_arguments)]
-async fn run_sequential_scan(
+#[inline(never)]
+fn enumerate_root_inputs(
+    args: &scan::ScanArgs,
+    repo_datastore: &Arc<Mutex<FindingsStore>>,
+    root: &PathBuf,
+    event_targets: Option<&[github::GitHubEventScanTarget]>,
+    discovered_repos: &Arc<Vec<PathBuf>>,
+    progress_enabled: bool,
+    rules_db: &RulesDatabase,
+    enable_profiling: bool,
+    shared_profiler: &Arc<ConcurrentRuleProfiler>,
+    repo_matcher_stats: &Mutex<MatcherStats>,
+    pre_commit_files: Option<&[PathBuf]>,
+    streaming_tx: Option<super::validation::StreamingValidationSender>,
+    repo_commit_count: Option<&mut Option<u64>>,
+) -> Result<bool> {
+    if let Some(targets) = event_targets {
+        let mut partial = false;
+        for target in targets {
+            let target_args = scan_args_for_github_event_target(args, target);
+            partial |= enumerate_filesystem_inputs(
+                &target_args,
+                Arc::clone(repo_datastore),
+                std::slice::from_ref(root),
+                discovered_repos,
+                progress_enabled,
+                rules_db,
+                enable_profiling,
+                Arc::clone(shared_profiler),
+                repo_matcher_stats,
+                None,
+                streaming_tx.clone(),
+                None,
+            )?;
+        }
+        Ok(partial)
+    } else {
+        enumerate_filesystem_inputs(
+            args,
+            Arc::clone(repo_datastore),
+            std::slice::from_ref(root),
+            discovered_repos,
+            progress_enabled,
+            rules_db,
+            enable_profiling,
+            Arc::clone(shared_profiler),
+            repo_matcher_stats,
+            pre_commit_files,
+            streaming_tx,
+            repo_commit_count,
+        )
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+#[inline(never)]
+fn finalize_repo_audit_and_merge(
+    scan_audit: &SharedScanAudit,
+    audit_key: Option<&str>,
+    repo_datastore: &Arc<Mutex<FindingsStore>>,
+    repo_matcher_stats: &Mutex<MatcherStats>,
+    matcher_stats: &Arc<Mutex<MatcherStats>>,
+    datastore: &Arc<Mutex<FindingsStore>>,
+    repo_commit_count: Option<u64>,
+    partial: bool,
+    dedup: bool,
+    stream_repository_audit: bool,
+    merge_now: bool,
+) -> Result<()> {
+    let local_stats = repo_matcher_stats.lock().unwrap().clone();
+    let findings = repo_datastore.lock().unwrap().get_matches().len();
+    matcher_stats.lock().unwrap().update(&local_stats);
+    if let Some(key) = audit_key {
+        let stats = RepositoryScanStats {
+            findings,
+            blobs_scanned: local_stats.blobs_scanned,
+            bytes_scanned: local_stats.bytes_scanned,
+        };
+        let mut audit = scan_audit.lock().unwrap();
+        if let Some(count) = repo_commit_count {
+            audit.set_fetched_commit_count(key, count);
+        }
+        if partial {
+            audit.scan_partial(key, stats, "one or more repository inputs could not be enumerated");
+        } else {
+            audit.scan_completed(key, stats);
+        }
+        if stream_repository_audit {
+            let manifest = audit.repository_snapshot(key);
+            repo_datastore.lock().unwrap().set_scan_audit(manifest);
+        }
+    }
+    if merge_now {
+        let mut ds = datastore.lock().unwrap();
+        ds.merge_from(&repo_datastore.lock().unwrap(), dedup);
+        ds.spill_pending()?;
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+#[inline(never)]
+fn scan_sequential_root(
+    args: &scan::ScanArgs,
+    global_args: &global::GlobalArgs,
+    datastore: &Arc<Mutex<FindingsStore>>,
+    clone_root: &Path,
+    repo_rules: &[Arc<crate::rules::Rule>],
+    rules_db: &RulesDatabase,
+    root: &PathBuf,
+    streamed: bool,
+    event_targets: Option<&[github::GitHubEventScanTarget]>,
+    discovered_repos: &Arc<Vec<PathBuf>>,
+    progress_enabled: bool,
+    enable_profiling: bool,
+    shared_profiler: &Arc<ConcurrentRuleProfiler>,
+    matcher_stats: &Arc<Mutex<MatcherStats>>,
+    baseline: &Arc<crate::baseline::BaselineFile>,
+    scan_audit: &SharedScanAudit,
+    audit_has_log: bool,
+    pre_commit_files: Option<&[PathBuf]>,
+    streaming_tx: Option<super::validation::StreamingValidationSender>,
+) -> Result<()> {
+    let defer_commit_count = if streamed {
+        !audit_has_log && event_targets.is_none_or(|t| t.is_empty())
+    } else {
+        !audit_has_log && pre_commit_files.is_none()
+    };
+    let snapshot = if streamed {
+        audit_snapshot_for_root(args, root, event_targets, true, defer_commit_count)
+    } else {
+        is_git_repository_root(root).then(|| {
+            if defer_commit_count {
+                crate::scan_audit::git_snapshot_deferred_commit_count(root, args, false)
+            } else {
+                crate::scan_audit::git_snapshot(root, args, false)
+            }
+        })
+    };
+    let audit_key = scan_audit.lock().unwrap().scan_started_with_snapshot(root, snapshot);
+    let repo_datastore =
+        create_repo_datastore(datastore, root, clone_root.to_path_buf(), repo_rules);
+    let repo_matcher_stats = Mutex::new(MatcherStats::default());
+    let mut repo_commit_count = None;
+    let result: Result<()> = (|| {
+        let partial = enumerate_root_inputs(
+            args,
+            &repo_datastore,
+            root,
+            event_targets,
+            discovered_repos,
+            progress_enabled,
+            rules_db,
+            enable_profiling,
+            shared_profiler,
+            &repo_matcher_stats,
+            pre_commit_files,
+            streaming_tx,
+            defer_commit_count.then_some(&mut repo_commit_count),
+        )?;
+        deduplicate_new_matches(&repo_datastore, global_args, args, 0)?;
+        apply_baseline_if_configured(
+            args,
+            &repo_datastore,
+            baseline.as_ref(),
+            std::slice::from_ref(root),
+            pre_commit_files.is_some(),
+        )?;
+        finalize_repo_audit_and_merge(
+            scan_audit,
+            audit_key.as_deref(),
+            &repo_datastore,
+            &repo_matcher_stats,
+            matcher_stats,
+            datastore,
+            repo_commit_count,
+            partial,
+            !args.no_dedup,
+            false,
+            true,
+        )
+    })();
+    if let Err(error) = result {
+        if let Some(key) = &audit_key {
+            scan_audit.lock().unwrap().scan_failed(key, &format!("{error:#}"));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_sequential_scan(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<FindingsStore>>,
@@ -889,11 +1094,10 @@ async fn run_sequential_scan(
 ) -> Result<()> {
     let mut streamed_roots = Vec::new();
     let mut streaming_validator = maybe_start_streaming_validator(
-        &Handle::current(),
         validation_deps,
         args,
         None,
-        kingfisher_scanner::validation::limits::NetworkLimits::current(),
+        limits::NetworkLimits::current(),
     );
     // Run the scan loop in a closure so that, even if a per-repo
     // `enumerate_filesystem_inputs` returns Err and short-circuits via `?`,
@@ -901,168 +1105,58 @@ async fn run_sequential_scan(
     // threads before returning. Without this, the producer threads would
     // continue cloning into the artifact directory after the scan has already failed.
     let scan_result: Result<()> = (|| {
+        let audit_has_log = scan_audit.lock().unwrap().has_log_writer();
+        let (clone_root, repo_rules) = {
+            let shared = datastore.lock().unwrap();
+            (shared.clone_root(), shared.get_rules()?)
+        };
         for root in repo_roots {
-            // Only Git repositories have a git boundary to snapshot; ordinary
-            // directories and files skip repository inspection entirely.
-            let snapshot = is_git_repository_root(root)
-                .then(|| crate::scan_audit::git_snapshot(root, args, false));
-            let audit_key = scan_audit.lock().unwrap().scan_started_with_snapshot(root, snapshot);
-            let repo_datastore =
-                Arc::new(Mutex::new(FindingsStore::new(datastore.lock().unwrap().clone_root())));
-            let repo_rules = datastore.lock().unwrap().get_rules()?;
-            {
-                let shared = datastore.lock().unwrap();
-                let mut ds = repo_datastore.lock().unwrap();
-                ds.record_rules(&repo_rules);
-                ds.copy_repo_metadata_from(&shared, root);
-            }
-            let repo_matcher_stats = Mutex::new(MatcherStats::default());
-            match enumerate_filesystem_inputs(
+            scan_sequential_root(
                 args,
-                Arc::clone(&repo_datastore),
-                std::slice::from_ref(root),
+                global_args,
+                datastore,
+                &clone_root,
+                &repo_rules,
+                rules_db,
+                root,
+                false,
+                None,
                 &discovered_repos,
                 progress_enabled,
-                rules_db,
                 enable_profiling,
-                Arc::clone(shared_profiler),
-                &repo_matcher_stats,
+                shared_profiler,
+                matcher_stats,
+                baseline,
+                &scan_audit,
+                audit_has_log,
                 pre_commit_files,
                 streaming_validator.as_ref().map(StreamingValidator::sender),
-            ) {
-                Ok(partial) => {
-                    deduplicate_new_matches(&repo_datastore, global_args, args, 0)?;
-                    apply_baseline_if_configured(
-                        args,
-                        &repo_datastore,
-                        baseline.as_ref(),
-                        std::slice::from_ref(root),
-                        pre_commit_files.is_some(),
-                    )?;
-                    let local_stats = repo_matcher_stats.lock().unwrap().clone();
-                    let findings = repo_datastore.lock().unwrap().get_matches().len();
-                    matcher_stats.lock().unwrap().update(&local_stats);
-                    datastore
-                        .lock()
-                        .unwrap()
-                        .merge_from(&repo_datastore.lock().unwrap(), !args.no_dedup);
-                    datastore.lock().unwrap().spill_pending()?;
-                    if let Some(key) = audit_key {
-                        let stats = RepositoryScanStats {
-                            findings,
-                            blobs_scanned: local_stats.blobs_scanned,
-                            bytes_scanned: local_stats.bytes_scanned,
-                        };
-                        if partial {
-                            scan_audit.lock().unwrap().scan_partial(
-                                &key,
-                                stats,
-                                "one or more repository inputs could not be enumerated",
-                            );
-                        } else {
-                            scan_audit.lock().unwrap().scan_completed(&key, stats);
-                        }
-                    }
-                }
-                Err(error) => {
-                    if let Some(key) = audit_key {
-                        scan_audit.lock().unwrap().scan_failed(&key, &format!("{error:#}"));
-                    }
-                    return Err(error);
-                }
-            }
+            )?;
         }
 
         for repo_root in repo_rx.iter() {
-            let event_targets = github_event_targets_by_root.get(&repo_root);
-            let snapshot =
-                audit_snapshot_for_root(args, &repo_root, event_targets.map(Vec::as_slice), true);
-            let audit_key =
-                scan_audit.lock().unwrap().scan_started_with_snapshot(&repo_root, snapshot);
-            let repo_datastore =
-                Arc::new(Mutex::new(FindingsStore::new(datastore.lock().unwrap().clone_root())));
-            let repo_rules = datastore.lock().unwrap().get_rules()?;
-            {
-                let shared = datastore.lock().unwrap();
-                let mut ds = repo_datastore.lock().unwrap();
-                ds.record_rules(&repo_rules);
-                ds.copy_repo_metadata_from(&shared, &repo_root);
-            }
-            let repo_matcher_stats = Mutex::new(MatcherStats::default());
-            let result: Result<()> = (|| {
-                let mut partial = false;
-                if let Some(targets) = github_event_targets_by_root.get(&repo_root) {
-                    for target in targets {
-                        let target_args = scan_args_for_github_event_target(args, target);
-                        partial |= enumerate_filesystem_inputs(
-                            &target_args,
-                            Arc::clone(&repo_datastore),
-                            std::slice::from_ref(&repo_root),
-                            &discovered_repos,
-                            progress_enabled,
-                            rules_db,
-                            enable_profiling,
-                            Arc::clone(shared_profiler),
-                            &repo_matcher_stats,
-                            None,
-                            streaming_validator.as_ref().map(StreamingValidator::sender),
-                        )?;
-                    }
-                } else {
-                    partial = enumerate_filesystem_inputs(
-                        args,
-                        Arc::clone(&repo_datastore),
-                        std::slice::from_ref(&repo_root),
-                        &discovered_repos,
-                        progress_enabled,
-                        rules_db,
-                        enable_profiling,
-                        Arc::clone(shared_profiler),
-                        &repo_matcher_stats,
-                        None,
-                        streaming_validator.as_ref().map(StreamingValidator::sender),
-                    )?;
-                }
-                deduplicate_new_matches(&repo_datastore, global_args, args, 0)?;
-                apply_baseline_if_configured(
-                    args,
-                    &repo_datastore,
-                    baseline.as_ref(),
-                    std::slice::from_ref(&repo_root),
-                    false,
-                )?;
-                let local_stats = repo_matcher_stats.lock().unwrap().clone();
-                let findings = repo_datastore.lock().unwrap().get_matches().len();
-                matcher_stats.lock().unwrap().update(&local_stats);
-                datastore
-                    .lock()
-                    .unwrap()
-                    .merge_from(&repo_datastore.lock().unwrap(), !args.no_dedup);
-                datastore.lock().unwrap().spill_pending()?;
-                if let Some(key) = &audit_key {
-                    let stats = RepositoryScanStats {
-                        findings,
-                        blobs_scanned: local_stats.blobs_scanned,
-                        bytes_scanned: local_stats.bytes_scanned,
-                    };
-                    if partial {
-                        scan_audit.lock().unwrap().scan_partial(
-                            key,
-                            stats,
-                            "one or more repository inputs could not be enumerated",
-                        );
-                    } else {
-                        scan_audit.lock().unwrap().scan_completed(key, stats);
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                if let Some(key) = &audit_key {
-                    scan_audit.lock().unwrap().scan_failed(key, &format!("{error:#}"));
-                }
-                return Err(error);
-            }
+            let event_targets = github_event_targets_by_root.get(&repo_root).map(Vec::as_slice);
+            scan_sequential_root(
+                args,
+                global_args,
+                datastore,
+                &clone_root,
+                &repo_rules,
+                rules_db,
+                &repo_root,
+                true,
+                event_targets,
+                &discovered_repos,
+                progress_enabled,
+                enable_profiling,
+                shared_profiler,
+                matcher_stats,
+                baseline,
+                &scan_audit,
+                audit_has_log,
+                None,
+                streaming_validator.as_ref().map(StreamingValidator::sender),
+            )?;
             if auto_cleanup_clones && let Err(e) = fs::remove_dir_all(&repo_root) {
                 debug!("Failed to remove scanned clone {}: {e}", repo_root.display());
             }
@@ -1120,7 +1214,7 @@ async fn run_sequential_scan(
     })();
     if let Err(error) = prep_res {
         if let Some(streaming) = streaming_validator.take() {
-            streaming.cancel_and_join().await;
+            streaming.cancel_and_join();
         }
         return Err(error);
     }
@@ -1136,19 +1230,18 @@ async fn run_sequential_scan(
         None,
         access_map_collector.clone(),
         shared_permits,
-    )
-    .await;
+    );
     if let Some(streaming) = streaming_validator.take() {
         if validation_res.is_ok() {
-            streaming.join().await;
+            streaming.join();
         } else {
-            streaming.cancel_and_join().await;
+            streaming.cancel_and_join();
         }
     }
     validation_res?;
 
     if let Some(collector) = access_map_collector.take() {
-        finalize_access_map(datastore, collector, args, scan_started_at.timestamp()).await?;
+        finalize_access_map(datastore, collector, args, scan_started_at.timestamp())?;
     }
 
     let repository_audit = scan_audit.lock().unwrap().finish()?;
@@ -1191,7 +1284,8 @@ async fn run_sequential_scan(
 // =================================================================================================
 
 #[expect(clippy::too_many_arguments)]
-async fn run_parallel_scan(
+#[inline(never)]
+fn run_parallel_scan(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<FindingsStore>>,
@@ -1236,17 +1330,15 @@ async fn run_parallel_scan(
                 Duration::from_secs(args.validation_timeout),
                 args.validation_retries,
                 effective_max_validation_body_len(args),
-            )
-            .await?;
+            )?;
         }
     }
 
     // Parallel per-repo scanning
     let repo_concurrency = std::cmp::max(1, args.num_jobs);
-    let rt_handle = Handle::current();
-    let network_limits = kingfisher_scanner::validation::limits::NetworkLimits::current();
+    let network_limits = limits::NetworkLimits::current();
     let shared_validation_permits = validation_deps.as_ref().map(|_| {
-        Arc::new(tokio::sync::Semaphore::new(effective_validation_concurrency(args.num_jobs)))
+        Arc::new(limits::SyncSemaphore::new(effective_validation_concurrency(args.num_jobs)))
     });
 
     let base_clone_root = { datastore.lock().unwrap().clone_root() };
@@ -1342,62 +1434,56 @@ async fn run_parallel_scan(
     }
     let mut tracker = TrackerGuard { stop: tracker_stop, handle: tracker_handle };
 
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(repo_concurrency)
-        .build()
-        .context("Failed to build repo scan thread pool")?
-        // Keep the channel-reading coordinator off the scan workers. Discovery
-        // can wait for scan backpressure, including with --jobs 1.
-        .in_place_scope(|scope| {
-            // Distinguishes user-supplied `repo_roots` (must be preserved)
-            // from clones / artifact dirs that arrive via `repo_rx` and
-            // are eligible for post-scan cleanup.
-            #[derive(Clone, Copy)]
-            enum ScanRootSource {
-                UserPath,
-                Streamed,
-            }
-            let spawn_repo_scan =
-                |root: PathBuf,
-                 source: ScanRootSource,
-                 event_targets: Option<Vec<github::GitHubEventScanTarget>>| {
-                    // Acquire one permit from the pool before queueing into rayon.
-                    // This is the load-bearing call for backpressure: when rayon
-                    // is saturated and no scan has finished to release a permit,
-                    // this `recv` blocks the for-loop driving `repo_rx.iter()`,
-                    // which causes the bounded `repo_rx` to fill, which causes
-                    // the cloner's bounded `ready_tx` send to block, which slows
-                    // the cloner pool. Without it, 5,000 closures pile into
-                    // rayon's unbounded work queue and the only thing limiting
-                    // memory is process death.
-                    permit_take.recv().expect("permit pool closed unexpectedly");
+    // Distinguishes user-supplied `repo_roots` (must be preserved)
+    // from clones / artifact dirs that arrive via `repo_rx` and
+    // are eligible for post-scan cleanup.
+    #[derive(Clone, Copy)]
+    enum ScanRootSource {
+        UserPath,
+        Streamed,
+    }
+    struct RepoScanJob {
+        root: PathBuf,
+        source: ScanRootSource,
+        event_targets: Option<Vec<github::GitHubEventScanTarget>>,
+    }
 
-                    let repo_rules = repo_rules.clone();
-                    let discovered_repos = Arc::clone(&discovered_repos);
-                    let base_clone_root = base_clone_root.clone();
-                    let baseline = Arc::clone(baseline);
-                    let shared_profiler = Arc::clone(shared_profiler);
-                    let args = args.clone();
-                    let root = root.clone();
-                    let event_targets = event_targets.clone();
-                    let validation_deps = validation_deps.clone();
-                    let shared_validation_permits = shared_validation_permits.clone();
-                    let matcher_stats = Arc::clone(matcher_stats);
-                    let rt_handle = rt_handle.clone();
-                    let ran_repo_scan = Arc::clone(&ran_repo_scan);
-                    let repo_errors = Arc::clone(&repo_errors);
-                    let successful_roots = Arc::clone(&successful_roots);
-                    let datastore = Arc::clone(datastore);
-                    let scan_audit = Arc::clone(&scan_audit);
-                    let access_map = access_map_collector.clone();
-                    let permit_release = permit_return.clone();
-                    let scan_counter = Arc::clone(&active_scans);
+    let worker_count = repo_concurrency.max(1);
+    let (job_tx, job_rx) = crossbeam_channel::bounded::<RepoScanJob>(scan_inflight_cap);
 
-                    scan_counter.fetch_add(1, Ordering::Relaxed);
+    // Keep the channel-reading coordinator off the scan workers. Discovery
+    // can wait for scan backpressure, including with --jobs 1.
+    std::thread::scope(|scope| {
+        for idx in 0..worker_count {
+            let job_rx = job_rx.clone();
+            let repo_rules = repo_rules.clone();
+            let discovered_repos = Arc::clone(&discovered_repos);
+            let base_clone_root = base_clone_root.clone();
+            let baseline = Arc::clone(baseline);
+            let shared_profiler = Arc::clone(shared_profiler);
+            let args = args.clone();
+            let validation_deps = validation_deps.clone();
+            let shared_validation_permits = shared_validation_permits.clone();
+            let matcher_stats = Arc::clone(matcher_stats);
+            let ran_repo_scan = Arc::clone(&ran_repo_scan);
+            let repo_errors = Arc::clone(&repo_errors);
+            let successful_roots = Arc::clone(&successful_roots);
+            let datastore = Arc::clone(datastore);
+            let scan_audit = Arc::clone(&scan_audit);
+            let access_map = access_map_collector.clone();
+            let permit_return = permit_return.clone();
+            let active_scans = Arc::clone(&active_scans);
 
-                    scope.spawn(move |_| {
+            std::thread::Builder::new()
+                .name(format!("kf-repo-scan-{idx}"))
+                .spawn_scoped(scope, move || {
+                    for job in &job_rx {
+                        let RepoScanJob { root, source, event_targets } = job;
+                        let permit_release = permit_return.clone();
+                        let scan_counter = Arc::clone(&active_scans);
+
                         // Release the permit and decrement the active-scan
-                        // counter when this closure exits — including via early
+                        // counter when this job exits — including via early
                         // return, error, or unwinding panic in debug builds.
                         // (`panic = "abort"` in release means the process dies
                         // before Drop runs, but that's fine: the permit pool
@@ -1424,7 +1510,7 @@ async fn run_parallel_scan(
                                         false,
                                         "permit pool overflowed or disconnected on cleanup: {err}"
                                     );
-                                    tracing::error!(
+                                    log::error!(
                                         "permit pool overflowed or disconnected on cleanup: {err}"
                                     );
                                 }
@@ -1435,73 +1521,51 @@ async fn run_parallel_scan(
                         // Gather the native Git snapshot before taking the audit
                         // mutex: repository inspection can block on disk I/O, and
                         // holding the lock here would serialize worker startup.
+                        let defer_commit_count = !scan_audit.lock().unwrap().has_log_writer()
+                            && event_targets.as_deref().is_none_or(|t| t.is_empty());
                         let snapshot = audit_snapshot_for_root(
                             &args,
                             &root,
                             event_targets.as_deref(),
                             matches!(source, ScanRootSource::Streamed),
+                            defer_commit_count,
                         );
                         let audit_key =
                             scan_audit.lock().unwrap().scan_started_with_snapshot(&root, snapshot);
 
                         let result: Result<()> = (|| {
-                            let repo_datastore =
-                                Arc::new(Mutex::new(FindingsStore::new(base_clone_root.clone())));
-                            {
-                                let shared = datastore.lock().unwrap();
-                                let mut ds = repo_datastore.lock().unwrap();
-                                ds.record_rules(&repo_rules);
-                                ds.copy_repo_metadata_from(&shared, &root);
-                            }
+                            let repo_datastore = create_repo_datastore(
+                                &datastore,
+                                &root,
+                                base_clone_root.clone(),
+                                &repo_rules,
+                            );
 
                             let repo_matcher_stats = Mutex::new(MatcherStats::default());
                             let mut streaming_validator = maybe_start_streaming_validator(
-                                &rt_handle,
                                 &validation_deps,
                                 &args,
                                 shared_validation_permits.clone(),
                                 network_limits,
                             );
 
+                            let mut repo_commit_count = None;
                             let scan_and_validate: Result<bool> = (|| {
-                                let mut partial = false;
-                                if let Some(event_targets) = &event_targets {
-                                    for target in event_targets {
-                                        let target_args =
-                                            scan_args_for_github_event_target(&args, target);
-                                        partial |= enumerate_filesystem_inputs(
-                                            &target_args,
-                                            Arc::clone(&repo_datastore),
-                                            std::slice::from_ref(&root),
-                                            &discovered_repos,
-                                            progress_enabled,
-                                            rules_db,
-                                            enable_profiling,
-                                            Arc::clone(&shared_profiler),
-                                            &repo_matcher_stats,
-                                            None,
-                                            streaming_validator
-                                                .as_ref()
-                                                .map(StreamingValidator::sender),
-                                        )?;
-                                    }
-                                } else {
-                                    partial = enumerate_filesystem_inputs(
-                                        &args,
-                                        Arc::clone(&repo_datastore),
-                                        std::slice::from_ref(&root),
-                                        &discovered_repos,
-                                        progress_enabled,
-                                        rules_db,
-                                        enable_profiling,
-                                        Arc::clone(&shared_profiler),
-                                        &repo_matcher_stats,
-                                        None,
-                                        streaming_validator
-                                            .as_ref()
-                                            .map(StreamingValidator::sender),
-                                    )?;
-                                }
+                                let partial = enumerate_root_inputs(
+                                    &args,
+                                    &repo_datastore,
+                                    &root,
+                                    event_targets.as_deref(),
+                                    &discovered_repos,
+                                    progress_enabled,
+                                    rules_db,
+                                    enable_profiling,
+                                    &shared_profiler,
+                                    &repo_matcher_stats,
+                                    None,
+                                    streaming_validator.as_ref().map(StreamingValidator::sender),
+                                    defer_commit_count.then_some(&mut repo_commit_count),
+                                )?;
                                 deduplicate_new_matches(&repo_datastore, global_args, &args, 0)?;
 
                                 if args.baseline_file.is_some() || args.manage_baseline {
@@ -1522,7 +1586,7 @@ async fn run_parallel_scan(
                                     let match_count =
                                         { repo_datastore.lock().unwrap().get_matches().len() };
                                     let validation_res = if match_count > 0 {
-                                        rt_handle.block_on(network_limits.scope(async {
+                                        network_limits.sync_scope(|| {
                                             let res = run_secret_validation_with_permits(
                                                 Arc::clone(&repo_datastore),
                                                 parser,
@@ -1536,62 +1600,46 @@ async fn run_parallel_scan(
                                                 args.validation_retries,
                                                 effective_max_validation_body_len(&args),
                                                 shared_validation_permits.clone(),
-                                            )
-                                            .await;
+                                            );
                                             if let Some(streaming) = streaming_validator.take() {
                                                 if res.is_ok() {
-                                                    streaming.join().await;
+                                                    streaming.join();
                                                 } else {
-                                                    streaming.cancel_and_join().await;
+                                                    streaming.cancel_and_join();
                                                 }
                                             }
                                             res
-                                        }))
+                                        })
                                     } else {
                                         if let Some(streaming) = streaming_validator.take() {
-                                            rt_handle.block_on(streaming.join());
+                                            streaming.join();
                                         }
                                         Ok(())
                                     };
                                     validation_res?;
                                 } else if let Some(streaming) = streaming_validator.take() {
-                                    rt_handle.block_on(streaming.join());
+                                    streaming.join();
                                 }
                                 Ok(partial)
                             })();
                             if let Some(streaming) = streaming_validator.take() {
-                                rt_handle.block_on(streaming.cancel_and_join());
+                                streaming.cancel_and_join();
                             }
                             let partial = scan_and_validate?;
 
-                            {
-                                let mut global_stats = matcher_stats.lock().unwrap();
-                                global_stats.update(&repo_matcher_stats.lock().unwrap());
-                            }
-
-                            if let Some(key) = &audit_key {
-                                let findings = repo_datastore.lock().unwrap().get_matches().len();
-                                let local_stats = repo_matcher_stats.lock().unwrap().clone();
-                                let mut audit = scan_audit.lock().unwrap();
-                                let stats = RepositoryScanStats {
-                                    findings,
-                                    blobs_scanned: local_stats.blobs_scanned,
-                                    bytes_scanned: local_stats.bytes_scanned,
-                                };
-                                if partial {
-                                    audit.scan_partial(
-                                        key,
-                                        stats,
-                                        "one or more repository inputs could not be enumerated",
-                                    );
-                                } else {
-                                    audit.scan_completed(key, stats);
-                                }
-                                if stream_repository_audit {
-                                    let manifest = audit.repository_snapshot(key);
-                                    repo_datastore.lock().unwrap().set_scan_audit(manifest);
-                                }
-                            }
+                            finalize_repo_audit_and_merge(
+                                &scan_audit,
+                                audit_key.as_deref(),
+                                &repo_datastore,
+                                &repo_matcher_stats,
+                                &matcher_stats,
+                                &datastore,
+                                repo_commit_count,
+                                partial,
+                                !args.no_dedup,
+                                stream_repository_audit,
+                                false,
+                            )?;
 
                             if stream_repositories {
                                 // Per-repo emit goes to stdout from many rayon
@@ -1653,18 +1701,37 @@ async fn run_parallel_scan(
                         {
                             debug!("Failed to remove scanned clone {}: {e}", root.display());
                         }
-                    });
-                };
+                    }
+                })
+                .expect("failed to spawn repo scan worker thread");
+        }
+        drop(job_rx);
 
-            for root in repo_roots.iter().cloned() {
-                spawn_repo_scan(root, ScanRootSource::UserPath, None);
-            }
+        let enqueue_repo_scan =
+            |root: PathBuf,
+             source: ScanRootSource,
+             event_targets: Option<Vec<github::GitHubEventScanTarget>>| {
+                // Acquire one permit from the pool before queueing a job.
+                // This enforces backpressure through `repo_rx` to the cloner's
+                // bounded `ready_tx` channel when scan workers are saturated.
+                permit_take.recv().expect("permit pool closed unexpectedly");
+                active_scans.fetch_add(1, Ordering::Relaxed);
+                job_tx
+                    .send(RepoScanJob { root, source, event_targets })
+                    .expect("repo scan workers exited unexpectedly");
+            };
 
-            for root in repo_rx.iter() {
-                let event_targets = github_event_targets_by_root.get(&root).cloned();
-                spawn_repo_scan(root, ScanRootSource::Streamed, event_targets);
-            }
-        });
+        for root in repo_roots.iter().cloned() {
+            enqueue_repo_scan(root, ScanRootSource::UserPath, None);
+        }
+
+        for root in repo_rx.iter() {
+            let event_targets = github_event_targets_by_root.get(&root).cloned();
+            enqueue_repo_scan(root, ScanRootSource::Streamed, event_targets);
+        }
+
+        drop(job_tx);
+    });
 
     // Stop the saturation tracker before joining downstream handles so its
     // periodic output doesn't interleave with the scan-completion summary.
@@ -1701,7 +1768,7 @@ async fn run_parallel_scan(
     }
 
     if let Some(collector) = access_map_collector.take() {
-        finalize_access_map(datastore, collector, args, scan_started_at.timestamp()).await?;
+        finalize_access_map(datastore, collector, args, scan_started_at.timestamp())?;
     }
 
     let repository_audit = scan_audit.lock().unwrap().finish()?;
@@ -1763,11 +1830,10 @@ async fn run_parallel_scan(
             None,
             access_map_collector.clone(),
             None,
-        )
-        .await?;
+        )?;
 
         if let Some(collector) = access_map_collector.take() {
-            finalize_access_map(datastore, collector, args, scan_started_at.timestamp()).await?;
+            finalize_access_map(datastore, collector, args, scan_started_at.timestamp())?;
         }
 
         let audit_context = build_scan_audit_context(
@@ -1824,7 +1890,7 @@ async fn run_parallel_scan(
 // Access-map finalization and scan setup helpers
 // =================================================================================================
 
-async fn finalize_access_map(
+fn finalize_access_map(
     datastore: &Arc<Mutex<FindingsStore>>,
     collector: AccessMapCollector,
     args: &scan::ScanArgs,
@@ -1850,8 +1916,7 @@ async fn finalize_access_map(
         requests,
         &args.blast_radius_options,
         activity_before,
-    )
-    .await;
+    );
 
     {
         let mut ds = datastore.lock().unwrap();
@@ -1896,24 +1961,8 @@ fn initialize_environment(use_progress: bool, num_jobs: usize) -> Result<()> {
     };
     init_progress.set_message("Initializing thread pool...");
     let num_threads = num_jobs.max(1);
-    // Attempt to initialize the global thread pool only if it hasn't been
-    // initialized yet.
-    let result = rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .thread_name(|idx| format!("rayon-{idx}"))
-        .build_global();
-    match result {
-        Ok(_) => {
-            init_progress.set_message("Thread pool initialized successfully.");
-        }
-        Err(e) if e.to_string().contains("The global thread pool has already been initialized") => {
-            // Log a warning or simply indicate that initialization was skipped.
-            init_progress.set_message("Thread pool was already initialized. Continuing...");
-        }
-        Err(e) => {
-            return Err(anyhow::anyhow!("Failed to initialize Rayon: {}", e));
-        }
-    }
+    crate::util::set_scan_threads(num_threads);
+    init_progress.set_message("Thread pool initialized successfully.");
     Ok(())
 }
 
@@ -1927,19 +1976,22 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         for no_limits in [false, true] {
-            let request = super::scan_network_limits(no_limits, false).scope(async {
-                reqwest::Client::builder()
-                    .no_proxy()
-                    .resource_timeout(Duration::from_millis(100))
-                    .build()
-                    .unwrap()
-                    .get(&url)
-                    .send()
-                    .await
+            let url = url.clone();
+            let request = tokio::task::spawn_blocking(move || {
+                super::scan_network_limits(no_limits, false).sync_scope(|| {
+                    kingfisher_scanner::validation::http_client::Client::builder()
+                        .no_proxy()
+                        .resource_timeout(Duration::from_millis(100))
+                        .build()
+                        .unwrap()
+                        .get(&url)
+                        .send()
+                })
             });
             let response = tokio::time::timeout(Duration::from_secs(5), request)
                 .await
-                .expect("unlimited content must not disable the HTTP request timeout");
+                .expect("unlimited content must not disable the HTTP request timeout")
+                .unwrap();
             assert!(response.unwrap_err().is_timeout());
         }
     }
@@ -1961,39 +2013,42 @@ mod tests {
                 .unwrap()
         });
         for no_limits in [false, true] {
-            let request = super::scan_network_limits(no_limits, true).scope(async {
-                reqwest::Client::builder()
-                    .no_proxy()
-                    .resource_timeout(Duration::from_millis(50))
-                    .build()
-                    .unwrap()
-                    .get(&url)
-                    .send()
-                    .await
+            let url = url.clone();
+            let request = tokio::task::spawn_blocking(move || {
+                super::scan_network_limits(no_limits, true).sync_scope(|| {
+                    let response = kingfisher_scanner::validation::http_client::Client::builder()
+                        .no_proxy()
+                        .resource_timeout(Duration::from_millis(50))
+                        .build()
+                        .unwrap()
+                        .get(&url)
+                        .send()?;
+                    response.text()
+                })
             });
-            let response = tokio::time::timeout(Duration::from_secs(5), request)
+            let body = tokio::time::timeout(Duration::from_secs(5), request)
                 .await
                 .expect("the fixture must complete even with its request timeout disabled")
+                .unwrap()
                 .unwrap();
-            assert_eq!(response.text().await.unwrap(), "complete");
+            assert_eq!(body, "complete");
         }
         server.abort();
     }
 
-    use clap::Parser;
-
-    #[tokio::test]
-    async fn validation_cache_lifetimes_serialize_overlapping_scans() {
-        let first = super::ValidationCacheLifetime::begin().await;
-        let second = super::ValidationCacheLifetime::begin();
-        tokio::pin!(second);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(20), &mut second).await.is_err()
-        );
+    #[test]
+    fn validation_cache_lifetimes_serialize_overlapping_scans() {
+        let first = super::ValidationCacheLifetime::begin();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let handle = std::thread::spawn(move || {
+            let _second = super::ValidationCacheLifetime::begin();
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(20)).is_err());
         drop(first);
-        let _second = tokio::time::timeout(std::time::Duration::from_secs(1), second)
-            .await
+        rx.recv_timeout(std::time::Duration::from_secs(1))
             .expect("next scan should acquire the cache after the previous scan ends");
+        handle.join().unwrap();
     }
 
     #[test]
@@ -2042,7 +2097,7 @@ mod tests {
             _ => panic!("expected scan command"),
         };
 
-        let snapshot = super::audit_snapshot_for_root(&args, &root, None, false).unwrap();
+        let snapshot = super::audit_snapshot_for_root(&args, &root, None, false, false).unwrap();
         assert!(snapshot.clone_mode.is_none());
     }
 

@@ -1,7 +1,7 @@
 #[path = "../src/git_test_fixture.rs"]
 mod fixture;
 
-use clap::Parser;
+use kingfisher::kingfisher_core::url::Url;
 use kingfisher::{
     cli::{
         commands::scan::{ListRepositoriesCommand, ScanOperation},
@@ -14,7 +14,6 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use url::Url;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path, query_param},
@@ -250,8 +249,7 @@ async fn github_streams_users_and_organizations_before_later_page_failure() {
                 emitted.store(true, Ordering::SeqCst);
                 Ok(())
             },
-        )
-        .await;
+        );
         assert!(result.is_err());
         assert_eq!(urls, ["https://github.com/acme/keep.git"]);
     }
@@ -317,8 +315,7 @@ async fn gitlab_streams_users_and_groups_before_later_page_failure() {
                 emitted.store(true, Ordering::SeqCst);
                 Ok(())
             },
-        )
-        .await;
+        );
         assert!(result.is_err());
         assert_eq!(urls, ["https://gitlab.example.com/acme/keep.git"]);
     }
@@ -600,7 +597,6 @@ async fn disconnected_consumers_stop_discovery_before_the_next_page() {
                 None,
                 &mut stop,
             )
-            .await
         } else {
             let specs = gitlab::RepoSpecifiers {
                 user: vec!["alice".into()],
@@ -618,7 +614,6 @@ async fn disconnected_consumers_stop_discovery_before_the_next_page() {
                 None,
                 &mut stop,
             )
-            .await
         };
         assert_eq!(result.unwrap_err().to_string(), "scan consumer disconnected");
     }

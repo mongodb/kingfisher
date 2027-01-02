@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use kingfisher_core::{BlobId, Location};
 use kingfisher_rules::{Confidence, Rule};
+#[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -14,11 +15,12 @@ use smallvec::SmallVec;
 /// This is the main output type from scanning operations. It contains all
 /// information about a detected secret, including location, rule metadata,
 /// and capture groups.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct Finding {
     /// The rule that matched.
     #[serde(skip_serializing)]
-    #[schemars(skip)]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
     pub rule: Arc<Rule>,
 
     /// The rule's unique identifier.
@@ -76,7 +78,8 @@ impl Finding {
 }
 
 /// Location information for a finding.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct FindingLocation {
     /// Start byte offset (0-indexed).
     pub start_offset: usize,
@@ -143,7 +146,8 @@ impl From<&Location> for FindingLocation {
 }
 
 /// A serializable representation of a single regex capture.
-#[derive(Debug, Clone, JsonSchema)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct SerializableCapture {
     /// The name of the capture group (if named).
     pub name: Option<String>,
@@ -188,10 +192,11 @@ impl serde::Serialize for SerializableCapture {
 }
 
 /// A collection of serializable captures from a regex match.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct SerializableCaptures {
     /// All captures from the match.
-    #[schemars(with = "Vec<SerializableCapture>")]
+    #[cfg_attr(feature = "schemars", schemars(with = "Vec<SerializableCapture>"))]
     pub captures: SmallVec<[SerializableCapture; 2]>,
 }
 
@@ -239,6 +244,43 @@ impl SerializableCaptures {
                     value,
                 });
             }
+        }
+
+        SerializableCaptures { captures: serialized_captures }
+    }
+
+    /// Create SerializableCaptures from `regex_automata` meta captures.
+    pub fn from_meta_captures(
+        captures: &regex_automata::util::captures::Captures,
+        input: &[u8],
+        matcher: &kingfisher_rules::MetaMatcher,
+    ) -> Self {
+        let mut serialized_captures: SmallVec<[SerializableCapture; 2]> = SmallVec::new();
+        let group_len = matcher.captures_len();
+
+        if group_len > 1 {
+            for (i, name) in matcher.capture_names().enumerate().skip(1) {
+                if let Some(span) = captures.get_group(i) {
+                    let value = String::from_utf8_lossy(&input[span.range()]).into_owned();
+                    serialized_captures.push(SerializableCapture {
+                        name: name.map(str::to_owned),
+                        match_number: i32::try_from(i).unwrap_or(0),
+                        start: span.start,
+                        end: span.end,
+                        value,
+                    });
+                }
+            }
+        } else if let Some(span) = captures.get_group(0) {
+            let value = String::from_utf8_lossy(&input[span.range()]).into_owned();
+            let name = matcher.capture_names().next().flatten().map(str::to_owned);
+            serialized_captures.push(SerializableCapture {
+                name,
+                match_number: 0,
+                start: span.start,
+                end: span.end,
+                value,
+            });
         }
 
         SerializableCaptures { captures: serialized_captures }

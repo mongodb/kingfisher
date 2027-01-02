@@ -35,13 +35,16 @@ the file selects the SDK's default credential chain.
 The scan flag `--access-map` remains an alias for `--blast-radius`. The command
 aliases are `access-map`, `access_map`, and `blast_radius`.
 
-The interactive viewer groups identities by provider. Inspect recorded policies,
-permissions, and role paths, then switch to the resource map for details.
+In **Blast Radius**, choose **Cards** to review roles, permissions and resources
+for each identity. Select a provider to narrow the list, then choose **Flow Map**
+to see how the filtered identities connect to recorded resources. The map shows
+up to 18 distinct resources. The summary counts above it cover all providers.
 
-![Resource map and inspector using synthetic AWS resources](../assets/screenshots/blast-radius-map.jpg)
+![Flow Map linking one synthetic AWS identity to two S3 buckets, a Secrets Manager secret and an IAM role](../assets/screenshots/blast-radius-map.jpg)
 
-*The resource map shows recorded scope; its edges do not prove effective access. This example
-uses [synthetic data](../viewer/investigation-demo.json).*
+The [synthetic report](../viewer/investigation-demo.json) links the AWS identity to
+four resources. A link alone cannot establish which actions the identity can perform.
+Return to **Cards** to check the evidence.
 
 ## Credential activity coverage
 
@@ -152,16 +155,20 @@ Structured JSON, JSONL, BSON, TOON, and SARIF reports preserve the complete evid
 ### HTML investigation workflow
 
 Existing commands, format names, report envelopes, and legacy severity fields remain supported.
-The viewer opens older JSON/JSONL reports and starts in an investigation workspace with Overview,
-Findings, Coverage, and Blast Radius views. Open a report from the header or drop files into the
-compact import bar. The Blast Radius investigation view shows policy provenance, candidate paths,
-conditions, exclusions, and observed API methods; the resource map remains available separately.
+The viewer can open older JSON and JSONL reports.
 
-![Synthetic AWS identity with observed API access and a conditional role path](../assets/screenshots/blast-radius-investigation.jpg)
+From the repository root, open the [synthetic investigation report](../viewer/investigation-demo.json)
+with `kingfisher view docs/viewer/investigation-demo.json`. It includes examples for AWS,
+GCP, Azure, Hugging Face and GitHub without usable credentials.
 
-The [synthetic investigation report](../viewer/investigation-demo.json) illustrates AWS, GCP, Azure,
-Hugging Face, and GitHub evidence without usable credentials. Open it with `kingfisher view` or the
-report picker. The snapshot demonstrates the interface; it is not a live assessment.
+1. Open **Blast Radius**, choose **Cards** and select **AWS**.
+2. Expand **Authorization evidence & probes**. In the JSON, the `probes` array records
+   an accepted `ListBuckets` request and a restricted `ListRoles` request.
+3. Check `paths` for the conditions on `sts:AssumeRole`. The example shows a possible
+   path to `example-demo-release`. Kingfisher did not assume the role.
+4. Choose **View Finding** to inspect the AWS build credential and its source location.
+
+![AWS card with the assessment expanded to show observed ListBuckets access and conditional sts:AssumeRole evidence](../assets/screenshots/blast-radius-investigation.jpg)
 
 ### Risk and coverage
 
@@ -174,9 +181,10 @@ For example, `s3:ListBucket` is labeled **Metadata read**, while `s3:GetObject` 
 observed API access from policy grants or conditions. These explanations reuse collected results
 without additional API requests or wider discovery.
 
-The HTML triager uses these categories and resources for priorities, labels, filters, and counts.
-Existing report fields, severity, and scan alerts stay unchanged; the risk and coverage assessment
-is additional report data. Older reports without it remain readable.
+The viewer uses the assessment to highlight permissions and count resources.
+In **Blast Radius**, use **Admin only** or **Risky / PrivEsc only** to narrow the
+results. Existing report fields, severity and scan alerts stay unchanged.
+Older reports without the assessment remain readable.
 
 ```bash
 kingfisher scan . --blast-radius --format toon

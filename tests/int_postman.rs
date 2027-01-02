@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use kingfisher::kingfisher_core::url::Url;
 use kingfisher::{
     cli::{
         GlobalArgs,
@@ -24,7 +25,6 @@ use kingfisher::{
     update::UpdateStatus,
 };
 use tempfile::TempDir;
-use url::Url;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
@@ -243,6 +243,7 @@ async fn test_scan_postman_all() -> Result<()> {
             no_extract_archives: false,
             exclude: Vec::new(),
             exclude_vendor: false,
+            exclude_tests: false,
             modified_after: None,
         },
         confidence: ConfidenceLevel::Low,
@@ -273,6 +274,7 @@ async fn test_scan_postman_all() -> Result<()> {
         no_inline_ignore: false,
         no_ignore_if_contains: false,
         no_safe_list: false,
+        ignore_expired_certs: false,
         view_report: false,
         view_report_port: 7890,
         view_report_address: "127.0.0.1".to_string(),
@@ -327,8 +329,7 @@ async fn test_scan_postman_all() -> Result<()> {
         &rules_db,
         &update_status,
         false,
-    )
-    .await?;
+    )?;
 
     let ds = datastore.lock().unwrap();
     let findings = ds.get_matches().len();

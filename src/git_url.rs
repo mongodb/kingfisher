@@ -1,16 +1,16 @@
 use std::path::PathBuf;
 
-use url::{Host, Url};
+use kingfisher_core::url::{Host, Url};
 
 /// A repository URL using HTTP(S) or SSH, without passwords, query, or fragment.
 ///
 /// SSH usernames are account selectors rather than stored credentials. The optional
 /// second field preserves scp-style paths, whose relative semantics must not change
 /// when passing the URL to the transport.
-#[derive(Clone, PartialEq, Eq, Debug, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, Debug, PartialOrd, Ord, Hash)]
 pub struct GitUrl(Url, Option<ScpUrl>);
 
-#[derive(Clone, PartialEq, Eq, Debug, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, Debug, PartialOrd, Ord, Hash)]
 struct ScpUrl {
     original: String,
     relative: bool,

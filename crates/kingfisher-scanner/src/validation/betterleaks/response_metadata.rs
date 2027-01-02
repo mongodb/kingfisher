@@ -3,31 +3,67 @@
 //! Preserve the pinned validation programs and their private analysis handoff. This
 //! is reporting only: never evaluate `analyze`, make requests, or copy provider maps.
 
-use std::collections::BTreeMap;
-
-use kingfisher_rules::rule::{BetterleaksAccessMapHandler, BetterleaksValidation};
+use kingfisher_rules::rule::{BetterleaksAccessMapHandler, BetterleaksExpr, BetterleaksValidation};
 use serde_json::Value as JsonValue;
 
-use super::{BetterleaksValidationOutcome, Value};
+use super::{BetterleaksValidationOutcome, ObjectMap, Value};
 
 const MAX_IDENTITY_FIELD_BYTES: usize = 2048;
 // Avoid suppressing identity fields for short auxiliary captures/globals, such as
 // region "us" or index "1". Explicit primary/component secrets have no minimum.
 const MIN_ECHO_INPUT_BYTES: usize = 8;
-static UNSAFE_IDENTITY_CHARACTERS: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"[\p{Cc}\p{Cf}]").expect("identity character regex must compile")
-    });
+
+/// Matches Unicode General Category `Cc` (Control) and `Cf` (Format) without
+/// pulling `regex-syntax`'s `unicode-gencat` tables into the binary.
+fn has_unsafe_identity_chars(value: &str) -> bool {
+    value.chars().any(|c| c.is_control() || is_unicode_format(c))
+}
+
+#[inline]
+fn is_unicode_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
 
 pub(super) fn include(
     result: &mut BetterleaksValidationOutcome,
     validation: &BetterleaksValidation,
-    variables: &BTreeMap<String, Value>,
+    variables: &ObjectMap,
 ) {
     if !result.valid {
         return;
     }
-    let Some(provider) = validation.capabilities.access_map.as_ref().map(|map| map.handler) else {
+    let Some(provider) =
+        validation.capabilities.access_map.as_ref().map(|map| map.handler).or_else(|| {
+            validation
+                .analyze
+                .as_ref()
+                .is_some_and(|expr| expr_accesses_member(expr, "accessToken"))
+                .then_some(BetterleaksAccessMapHandler::Huggingface)
+        })
+    else {
         return;
     };
     use BetterleaksAccessMapHandler as Provider;
@@ -63,28 +99,28 @@ pub(super) fn include(
             collect_inputs(value, &mut inputs);
         }
     }
-    let metadata: serde_json::Map<_, _> = fields
-        .iter()
-        .filter_map(|(name, path)| {
-            let value = evidence.pointer(path)?.as_str()?;
-            // Do not turn malformed provider data into an unbounded response or
-            // accidentally echo primary/component credentials in an identity field.
-            if value.len() > MAX_IDENTITY_FIELD_BYTES
-                || value.trim().is_empty()
-                || UNSAFE_IDENTITY_CHARACTERS.is_match(value)
-                || inputs.iter().any(|input| value.contains(input))
-                || (provider == Provider::Aws && *name == "arn" && !value.starts_with("arn:"))
-                // The pinned GitLab program uses zero for absent numeric IDs.
-                || (provider == Provider::Gitlab && value == "0")
-                || (provider == Provider::Huggingface
-                    && *name == "role"
-                    && !matches!(value, "read" | "write" | "fineGrained"))
-            {
-                return None;
-            }
-            Some(((*name).to_string(), JsonValue::String(value.to_string())))
-        })
-        .collect();
+    let mut metadata = serde_json::Map::new();
+    for (name, path) in fields {
+        let Some(value) = evidence.pointer(path).and_then(JsonValue::as_str) else {
+            continue;
+        };
+        // Do not turn malformed provider data into an unbounded response or
+        // accidentally echo primary/component credentials in an identity field.
+        if value.len() > MAX_IDENTITY_FIELD_BYTES
+            || value.trim().is_empty()
+            || has_unsafe_identity_chars(value)
+            || inputs.iter().any(|input| value.contains(input))
+            || (provider == Provider::Aws && *name == "arn" && !value.starts_with("arn:"))
+            // The pinned GitLab program uses zero for absent numeric IDs.
+            || (provider == Provider::Gitlab && value == "0")
+            || (provider == Provider::Huggingface
+                && *name == "role"
+                && !matches!(value, "read" | "write" | "fineGrained"))
+        {
+            continue;
+        }
+        metadata.insert((*name).to_string(), JsonValue::String(value.to_string()));
+    }
     if metadata.is_empty() {
         return;
     }
@@ -116,6 +152,64 @@ fn collect_secret<'a>(value: &'a Value, inputs: &mut Vec<&'a str>) {
     {
         inputs.push(secret);
     }
+}
+
+fn expr_accesses_member(root: &BetterleaksExpr, member: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            BetterleaksExpr::Member { node, property, .. } => {
+                if matches!(property.as_ref(), BetterleaksExpr::String { value } if value == member)
+                {
+                    return true;
+                }
+                stack.push(node);
+                stack.push(property);
+            }
+            BetterleaksExpr::Unary { node, .. }
+            | BetterleaksExpr::Chain { node }
+            | BetterleaksExpr::Predicate { node } => stack.push(node),
+            BetterleaksExpr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            BetterleaksExpr::Slice { node, from, to } => {
+                stack.push(node);
+                stack.push(from);
+                stack.push(to);
+            }
+            BetterleaksExpr::Call { callee, arguments } => {
+                stack.push(callee);
+                stack.extend(arguments);
+            }
+            BetterleaksExpr::Builtin { arguments, .. } => stack.extend(arguments),
+            BetterleaksExpr::Conditional { cond, exp1, exp2 } => {
+                stack.push(cond);
+                stack.push(exp1);
+                stack.push(exp2);
+            }
+            BetterleaksExpr::VariableDeclarator { value, expr, .. } => {
+                stack.push(value);
+                stack.push(expr);
+            }
+            BetterleaksExpr::Sequence { nodes } | BetterleaksExpr::Array { nodes } => {
+                stack.extend(nodes);
+            }
+            BetterleaksExpr::Map { pairs } => stack.extend(pairs),
+            BetterleaksExpr::Pair { key, value } => {
+                stack.push(key);
+                stack.push(value);
+            }
+            BetterleaksExpr::Nil
+            | BetterleaksExpr::Identifier { .. }
+            | BetterleaksExpr::Integer { .. }
+            | BetterleaksExpr::Float { .. }
+            | BetterleaksExpr::Bool { .. }
+            | BetterleaksExpr::String { .. }
+            | BetterleaksExpr::Pointer { .. } => {}
+        }
+    }
+    false
 }
 
 fn collect_inputs<'a>(value: &'a Value, inputs: &mut Vec<&'a str>) {

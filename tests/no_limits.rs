@@ -217,8 +217,8 @@ async fn git_clone_and_update_deadlines_require_explicit_opt_out() -> Result<()>
             let clone_root = temp.path().join("clones");
             if update {
                 std::fs::create_dir_all(&clone_root)?;
-                let git_url =
-                    GitUrl::try_from(url::Url::parse(&url)?).map_err(anyhow::Error::msg)?;
+                let git_url = GitUrl::try_from(kingfisher::kingfisher_core::url::Url::parse(&url)?)
+                    .map_err(anyhow::Error::msg)?;
                 let destination =
                     FindingsStore::new(clone_root.clone()).clone_destination(&git_url);
                 let repo = gix::init_bare(destination)?;
@@ -533,13 +533,14 @@ async fn unlimited_scan_preserves_configured_validation_deadline() -> Result<()>
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut byte = [0];
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(5), socket.read(&mut byte))
-                    .await
-                    .expect("the configured validation deadline must close the connection")
-                    .unwrap(),
-                0
-            );
+            let read_res = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut byte))
+                .await
+                .expect("the configured validation deadline must close the connection");
+            match read_res {
+                Ok(0) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected client disconnect after deadline, got {other:?}"),
+            }
         });
         let input = dir.path().join("smtp.env");
         let rules = dir.path().join("rules.yml");

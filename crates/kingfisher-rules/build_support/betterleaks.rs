@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 // next BEGIN marker when a short fixture appears before a real key. With the
 // explicit structural filter, complete short containers can safely be candidates.
 // Derive both labels from the source pattern; unknown upstream forms stay intact.
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 fn bounded_private_key_pattern(pattern: &str) -> String {
     const SOURCE: &str = r"(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\s\S-]{64,}?KEY(?: BLOCK)?-----";
     if pattern != SOURCE {
@@ -19,23 +21,12 @@ fn bounded_private_key_pattern(pattern: &str) -> String {
     format!(r"{begin}[\s\S-]*?{end}")
 }
 
-// Betterleaks v2.0.0-rc.17's Upstash developer rule puts `$` inside two
-// alternation branches that are followed by `[\s\S]` scans. Rust regex matches
-// that branch only at end-of-text, so it can never contribute a match; Vectorscan
-// rejects the embedded end anchor. Removing those dead branches is
-// match-equivalent. Custom configs keep their source bytes.
-fn vectorscan_end_anchors(rule_id: &str, pattern: &str) -> String {
-    const SOURCE: &str = r#"(?i)(?:upstash[_. -](?:developer[_. -])?api[_. -](?:key|token))(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}((?:[a-z0-9_+%.-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?:[a-z0-9+/]{4}){14,100}(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?))(?:\\?['"\x60]|[\s;)]|\\[nr]|$)|(?i:\bhttps://api\.upstash\.com(?:[/\s'"\x60?#]|$)[\s\S]{0,300}?\b(?:([a-z0-9_+%.-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|basic[ \t]+((?:[a-z0-9+/]{4}){14,100}(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?))(?:[\s'"\x60,;)}\]]|$))|(?i:\b(?:([a-z0-9_+%.-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|basic[ \t]+((?:[a-z0-9+/]{4}){14,100}(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?))(?:[\s'"\x60,;)}\]]|$)[\s\S]{0,300}?\bhttps://api\.upstash\.com(?:[/\s'"\x60?#]|$))"#;
-    if rule_id != "upstash-developer-api-key.1" || pattern != SOURCE {
-        return pattern.to_string();
-    }
-    pattern.replace(r"|$)[\s\S]", r") [\s\S]").replace(r") [\s\S]", r")[\s\S]")
-}
-
 /// Relax assignment context without copying provider token formats into the overlay.
 /// Only a single mandatory, top-level capture is supported: retaining its index/name
 /// keeps the reported secret and capture-based expressions stable. Parsing the whole
 /// pattern before extracting nodes preserves scoped flags (notably Voyage's prefix).
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 fn bare_pattern(pattern: &str, secret_group: usize) -> Result<String> {
     use regex_syntax::hir::{Hir, HirKind};
 
@@ -59,8 +50,8 @@ fn bare_pattern(pattern: &str, secret_group: usize) -> Result<String> {
     }
 
     // Preserve assertion-only prefixes on already-bare rules. Otherwise replace
-    // assignment context with an ASCII token boundary. Consume the delimiter since
-    // Vectorscan does not support lookbehind; the secret remains capture group 1.
+    // assignment context with an ASCII token boundary. The delimiter is consumed
+    // without lookbehind; the secret remains capture group 1.
     let prefix = &nodes[..index];
     let mut bare = if !prefix.is_empty()
         && prefix.iter().all(|node| matches!(node.kind(), HirKind::Look(_)))
@@ -77,10 +68,10 @@ fn bare_pattern(pattern: &str, secret_group: usize) -> Result<String> {
     };
     bare.extend_from_slice(&nodes[index..]);
     let bare = Hir::concat(bare);
-    // HIR's printer emits (?-u:...) around byte classes/assertions. Both Kingfisher
-    // engines already run in byte mode, and Vectorscan rejects Rust's `u` flag.
-    // This replacement only touches printer-generated syntax (literal metacharacters
-    // are escaped). Reparse and compare trees to enforce semantic equivalence.
+    // HIR's printer emits (?-u:...) around byte classes/assertions. Kingfisher's
+    // byte regex engine already runs with unicode=false, so normalizing printer-generated
+    // `(?-u:` keeps serialized patterns compact and readable. Reparse and compare trees
+    // to enforce semantic equivalence.
     let result = bare.to_string().replace("(?-u:", "(?:");
     let reparsed =
         regex_syntax::ParserBuilder::new().unicode(false).utf8(false).build().parse(&result)?;
@@ -94,6 +85,8 @@ fn bare_pattern(pattern: &str, secret_group: usize) -> Result<String> {
     Ok(result)
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 const OMITTED_BUILTIN_RULE_IDS: &[&str] = &["generic-password", "generic-username"];
 
 struct BetterleaksConfig {
@@ -135,72 +128,71 @@ struct BetterleaksComponent {
     within: Option<String>,
 }
 
-fn toml_expect_str(field: &str, value: &toml::de::DeValue<'_>) -> Result<String> {
+fn toml_expect_str(field: &str, value: &serde_json::Value) -> Result<String> {
     match value {
-        toml::de::DeValue::String(s) => Ok(s.as_ref().to_owned()),
+        serde_json::Value::String(s) => Ok(s.clone()),
         _ => bail!("expected string for field `{field}`"),
     }
 }
 
-fn toml_expect_bool(field: &str, value: &toml::de::DeValue<'_>) -> Result<bool> {
+fn toml_expect_bool(field: &str, value: &serde_json::Value) -> Result<bool> {
     match value {
-        toml::de::DeValue::Boolean(b) => Ok(*b),
+        serde_json::Value::Bool(b) => Ok(*b),
         _ => bail!("expected boolean for field `{field}`"),
     }
 }
 
-fn toml_expect_i64(field: &str, value: &toml::de::DeValue<'_>) -> Result<i64> {
+fn toml_expect_i64(field: &str, value: &serde_json::Value) -> Result<i64> {
     match value {
-        toml::de::DeValue::Integer(n) => i64::from_str_radix(n.as_str(), n.radix())
-            .with_context(|| format!("invalid integer for field `{field}`")),
+        serde_json::Value::Number(n) => {
+            n.as_i64().with_context(|| format!("invalid integer for field `{field}`"))
+        }
         _ => bail!("expected integer for field `{field}`"),
     }
 }
 
-fn toml_expect_usize(field: &str, value: &toml::de::DeValue<'_>) -> Result<usize> {
+fn toml_expect_usize(field: &str, value: &serde_json::Value) -> Result<usize> {
     let raw = toml_expect_i64(field, value)?;
     usize::try_from(raw)
         .with_context(|| format!("invalid non-negative integer for field `{field}`"))
 }
 
-fn toml_expect_string_list(field: &str, value: &toml::de::DeValue<'_>) -> Result<Vec<String>> {
-    let toml::de::DeValue::Array(items) = value else {
+fn toml_expect_string_list(field: &str, value: &serde_json::Value) -> Result<Vec<String>> {
+    let serde_json::Value::Array(items) = value else {
         bail!("expected array of strings for field `{field}`");
     };
-    items.iter().map(|item| toml_expect_str(field, item.get_ref())).collect()
+    items.iter().map(|item| toml_expect_str(field, item)).collect()
 }
 
-fn parse_betterleaks_extend(value: &toml::de::DeValue<'_>) -> Result<BetterleaksExtend> {
-    let toml::de::DeValue::Table(table) = value else {
+fn parse_betterleaks_extend(value: &serde_json::Value) -> Result<BetterleaksExtend> {
+    let serde_json::Value::Object(table) = value else {
         bail!("expected table for field `extend`");
     };
     let mut extend =
         BetterleaksExtend { path: None, use_default: false, disabled_rules: Vec::new() };
-    for (k, v) in table {
-        let key = k.get_ref().as_ref();
-        match key {
-            "path" => extend.path = Some(toml_expect_str(key, v.get_ref())?),
-            "useDefault" => extend.use_default = toml_expect_bool(key, v.get_ref())?,
-            "disabledRules" => extend.disabled_rules = toml_expect_string_list(key, v.get_ref())?,
+    for (key, v) in table {
+        match key.as_str() {
+            "path" => extend.path = Some(toml_expect_str(key, v)?),
+            "useDefault" => extend.use_default = toml_expect_bool(key, v)?,
+            "disabledRules" => extend.disabled_rules = toml_expect_string_list(key, v)?,
             other => bail!("unknown field `{other}` in Betterleaks `extend`"),
         }
     }
     Ok(extend)
 }
 
-fn parse_betterleaks_component(value: &toml::de::DeValue<'_>) -> Result<BetterleaksComponent> {
-    let toml::de::DeValue::Table(table) = value else {
+fn parse_betterleaks_component(value: &serde_json::Value) -> Result<BetterleaksComponent> {
+    let serde_json::Value::Object(table) = value else {
         bail!("expected table in `components`");
     };
     let mut id: Option<String> = None;
     let mut optional = false;
     let mut within: Option<String> = None;
-    for (k, v) in table {
-        let key = k.get_ref().as_ref();
-        match key {
-            "id" => id = Some(toml_expect_str(key, v.get_ref())?),
-            "optional" => optional = toml_expect_bool(key, v.get_ref())?,
-            "within" => within = Some(toml_expect_str(key, v.get_ref())?),
+    for (key, v) in table {
+        match key.as_str() {
+            "id" => id = Some(toml_expect_str(key, v)?),
+            "optional" => optional = toml_expect_bool(key, v)?,
+            "within" => within = Some(toml_expect_str(key, v)?),
             other => bail!("unknown field `{other}` in Betterleaks component"),
         }
     }
@@ -208,8 +200,8 @@ fn parse_betterleaks_component(value: &toml::de::DeValue<'_>) -> Result<Betterle
     Ok(BetterleaksComponent { id, optional, within })
 }
 
-fn parse_betterleaks_rule(value: &toml::de::DeValue<'_>) -> Result<BetterleaksRule> {
-    let toml::de::DeValue::Table(table) = value else {
+fn parse_betterleaks_rule(value: &serde_json::Value) -> Result<BetterleaksRule> {
+    let serde_json::Value::Object(table) = value else {
         bail!("expected table in `rules`");
     };
     let mut id: Option<String> = None;
@@ -228,44 +220,40 @@ fn parse_betterleaks_rule(value: &toml::de::DeValue<'_>) -> Result<BetterleaksRu
     let mut revoke: Option<String> = None;
     let mut filter: Option<String> = None;
     let mut components: Option<Vec<BetterleaksComponent>> = None;
-    for (k, v) in table {
-        let key = k.get_ref().as_ref();
-        match key {
-            "id" => id = Some(toml_expect_str(key, v.get_ref())?),
-            "description" => description = toml_expect_str(key, v.get_ref())?,
-            "regex" => regex = Some(toml_expect_str(key, v.get_ref())?),
-            "path" => path = Some(toml_expect_str(key, v.get_ref())?),
+    for (key, v) in table {
+        match key.as_str() {
+            "id" => id = Some(toml_expect_str(key, v)?),
+            "description" => description = toml_expect_str(key, v)?,
+            "regex" => regex = Some(toml_expect_str(key, v)?),
+            "path" => path = Some(toml_expect_str(key, v)?),
             "secretGroup" | "valueGroup" => {
                 if secret_group.is_some() {
                     bail!("duplicate field `secretGroup`/`valueGroup` in Betterleaks rule");
                 }
-                secret_group = Some(toml_expect_usize(key, v.get_ref())?);
+                secret_group = Some(toml_expect_usize(key, v)?);
             }
-            "confidence" => confidence = toml_expect_str(key, v.get_ref())?,
-            "specificity" => specificity = toml_expect_i64(key, v.get_ref())?,
-            "tags" => tags = toml_expect_string_list(key, v.get_ref())?,
-            "keywords" => keywords = toml_expect_string_list(key, v.get_ref())?,
-            "skipReport" => skip_report = toml_expect_bool(key, v.get_ref())?,
+            "confidence" => confidence = toml_expect_str(key, v)?,
+            "specificity" => specificity = toml_expect_i64(key, v)?,
+            "tags" => tags = toml_expect_string_list(key, v)?,
+            "keywords" => keywords = toml_expect_string_list(key, v)?,
+            "skipReport" => skip_report = toml_expect_bool(key, v)?,
             "kingfisherExprSemantics" => {
-                kingfisher_expr_semantics = match toml_expect_str(key, v.get_ref())?.as_str() {
+                kingfisher_expr_semantics = match toml_expect_str(key, v)?.as_str() {
                     "legacy" => BetterleaksExprSemantics::Legacy,
                     "betterleaks" => BetterleaksExprSemantics::Betterleaks,
                     other => bail!("unknown kingfisherExprSemantics `{other}`"),
                 };
             }
-            "validate" => validate = Some(toml_expect_str(key, v.get_ref())?),
-            "analyze" => analyze = Some(toml_expect_str(key, v.get_ref())?),
-            "revoke" => revoke = Some(toml_expect_str(key, v.get_ref())?),
-            "filter" => filter = Some(toml_expect_str(key, v.get_ref())?),
+            "validate" => validate = Some(toml_expect_str(key, v)?),
+            "analyze" => analyze = Some(toml_expect_str(key, v)?),
+            "revoke" => revoke = Some(toml_expect_str(key, v)?),
+            "filter" => filter = Some(toml_expect_str(key, v)?),
             "components" => {
-                let toml::de::DeValue::Array(items) = v.get_ref() else {
+                let serde_json::Value::Array(items) = v else {
                     bail!("expected array for field `components`");
                 };
                 components = Some(
-                    items
-                        .iter()
-                        .map(|item| parse_betterleaks_component(item.get_ref()))
-                        .collect::<Result<Vec<_>>>()?,
+                    items.iter().map(parse_betterleaks_component).collect::<Result<Vec<_>>>()?,
                 );
             }
             other => bail!("unknown field `{other}` in Betterleaks rule"),
@@ -293,7 +281,11 @@ fn parse_betterleaks_rule(value: &toml::de::DeValue<'_>) -> Result<BetterleaksRu
 }
 
 fn parse_betterleaks_config(contents: &str) -> Result<BetterleaksConfig> {
-    let table = toml::de::DeTable::parse(contents).context("invalid Betterleaks TOML")?;
+    let serde_json::Value::Object(table) =
+        crate::toml_lite::parse(contents).context("invalid Betterleaks TOML")?
+    else {
+        bail!("invalid Betterleaks TOML root");
+    };
     let mut config = BetterleaksConfig {
         min_version: None,
         extend: None,
@@ -301,24 +293,21 @@ fn parse_betterleaks_config(contents: &str) -> Result<BetterleaksConfig> {
         filter: None,
         rules: Vec::new(),
     };
-    for (k, v) in table.into_inner() {
-        let key = k.get_ref().as_ref();
-        match key {
+    for (key, v) in table {
+        match key.as_str() {
             "title" | "description" => {
-                let _ = toml_expect_str(key, v.get_ref())?;
+                let _ = toml_expect_str(&key, &v)?;
             }
-            "minVersion" => config.min_version = Some(toml_expect_str(key, v.get_ref())?),
-            "extend" => config.extend = Some(parse_betterleaks_extend(v.get_ref())?),
-            "prefilter" => config.prefilter = Some(toml_expect_str(key, v.get_ref())?),
-            "filter" => config.filter = Some(toml_expect_str(key, v.get_ref())?),
+            "minVersion" => config.min_version = Some(toml_expect_str(&key, &v)?),
+            "extend" => config.extend = Some(parse_betterleaks_extend(&v)?),
+            "prefilter" => config.prefilter = Some(toml_expect_str(&key, &v)?),
+            "filter" => config.filter = Some(toml_expect_str(&key, &v)?),
             "rules" => {
-                let toml::de::DeValue::Array(items) = v.get_ref() else {
+                let serde_json::Value::Array(items) = v else {
                     bail!("expected array for field `rules`");
                 };
-                config.rules = items
-                    .iter()
-                    .map(|item| parse_betterleaks_rule(item.get_ref()))
-                    .collect::<Result<Vec<_>>>()?;
+                config.rules =
+                    items.iter().map(parse_betterleaks_rule).collect::<Result<Vec<_>>>()?;
             }
             other => bail!("unknown field `{other}` in Betterleaks config"),
         }
@@ -326,13 +315,20 @@ fn parse_betterleaks_config(contents: &str) -> Result<BetterleaksConfig> {
     Ok(config)
 }
 
-#[derive(Serialize)]
+#[allow(unexpected_cfgs)]
+#[cfg_attr(any(test, not(kingfisher_rules_bundled_assets)), derive(Serialize))]
 struct Snapshot {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     betterleaks_prefilter: Option<BetterleaksExpr>,
     rules: Vec<ImportedRule>,
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 #[derive(Deserialize)]
 struct CapabilityOverlay {
     version: u32,
@@ -340,6 +336,8 @@ struct CapabilityOverlay {
     rules: BTreeMap<String, RuleCapabilities>,
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 #[derive(Clone, Default, Deserialize)]
 struct RuleCapabilities {
     #[serde(default)]
@@ -363,6 +361,8 @@ struct RuleCapabilities {
 }
 
 /// Kingfisher validators that can be bound directly to a Betterleaks detector.
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 #[derive(Clone, Deserialize)]
 #[serde(untagged)]
 enum TypedValidation {
@@ -370,6 +370,8 @@ enum TypedValidation {
     Configured(ConfiguredTypedValidation),
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 #[derive(Clone, Deserialize)]
 enum NamedTypedValidation {
     #[serde(rename = "Assumed")]
@@ -382,81 +384,175 @@ enum NamedTypedValidation {
     CredentialUri,
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 #[derive(Clone, Deserialize)]
 #[serde(tag = "type", content = "content")]
 enum ConfiguredTypedValidation {
     Ethereum(EthereumValidation),
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
+#[allow(unexpected_cfgs)]
+#[cfg_attr(any(test, not(kingfisher_rules_bundled_assets)), derive(Serialize))]
+#[cfg_attr(any(test, not(kingfisher_rules_bundled_assets)), serde(untagged))]
 enum ImportedRevocation {
+    #[allow(unexpected_cfgs)]
+    #[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
     Overlay(yaml_serde::Value),
     Betterleaks(Validation),
 }
 
-#[derive(Serialize)]
+#[allow(unexpected_cfgs)]
+#[cfg_attr(any(test, not(kingfisher_rules_bundled_assets)), derive(Serialize))]
 struct ImportedRule {
     name: String,
     id: String,
     pattern: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "Vec::is_empty")
+    )]
     references: Vec<String>,
-    #[serde(skip_serializing_if = "is_zero")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "is_zero")
+    )]
     specificity: i64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "Vec::is_empty")
+    )]
     tags: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "Vec::is_empty")
+    )]
     keywords: Vec<String>,
-    #[serde(skip_serializing_if = "is_false")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "is_false")
+    )]
     betterleaks_path_only: bool,
-    #[serde(skip_serializing_if = "is_medium")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "is_medium")
+    )]
     confidence: String,
-    #[serde(skip_serializing_if = "is_true")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "is_true")
+    )]
     authoritative: bool,
-    #[serde(skip_serializing_if = "is_true")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "is_true")
+    )]
     visible: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     validation: Option<Validation>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     revocation: Option<ImportedRevocation>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "Vec::is_empty")
+    )]
     depends_on_rule: Vec<DependsOnRule>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     betterleaks_filter: Option<BetterleaksExpr>,
     betterleaks_secret_group: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
+    #[allow(dead_code)]
     tls_mode: Option<String>,
 }
 
-#[derive(Serialize)]
+#[allow(unexpected_cfgs)]
+#[cfg_attr(any(test, not(kingfisher_rules_bundled_assets)), derive(Serialize))]
 struct DependsOnRule {
-    #[serde(skip_serializing_if = "is_false")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "is_false")
+    )]
     verify_candidates: bool,
     rule_id: String,
     variable: String,
-    #[serde(skip_serializing_if = "is_false")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "is_false")
+    )]
     optional: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     within: Option<String>,
 }
 
-#[derive(Serialize)]
-#[serde(tag = "type", content = "content")]
+#[allow(unexpected_cfgs)]
+#[cfg_attr(any(test, not(kingfisher_rules_bundled_assets)), derive(Serialize))]
+#[cfg_attr(
+    any(test, not(kingfisher_rules_bundled_assets)),
+    serde(tag = "type", content = "content")
+)]
 enum Validation {
     Betterleaks(Box<BetterleaksValidation>),
+    #[allow(unexpected_cfgs)]
+    #[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
     Assumed,
+    #[allow(unexpected_cfgs)]
+    #[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
     #[serde(rename = "AWS")]
     Aws,
+    #[allow(unexpected_cfgs)]
+    #[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
     #[serde(rename = "JWT")]
     Jwt,
+    #[allow(unexpected_cfgs)]
+    #[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
     MongoDB,
+    #[allow(unexpected_cfgs)]
+    #[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
     CredentialUri,
+    #[allow(unexpected_cfgs)]
+    #[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
     Ethereum(EthereumValidation),
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum EthereumValidation {
@@ -465,16 +561,29 @@ enum EthereumValidation {
     Mnemonic,
 }
 
-#[derive(Serialize)]
+#[allow(unexpected_cfgs)]
+#[cfg_attr(any(test, not(kingfisher_rules_bundled_assets)), derive(Serialize))]
 struct BetterleaksValidation {
+    #[allow(dead_code)]
     source: String,
     expression: BetterleaksExpr,
-    #[serde(skip_serializing_if = "BetterleaksExprSemantics::is_legacy")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "BetterleaksExprSemantics::is_legacy")
+    )]
     expr_semantics: BetterleaksExprSemantics,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(
+        any(test, not(kingfisher_rules_bundled_assets)),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     analyze: Option<BetterleaksExpr>,
-    #[serde(default)]
+    #[allow(unexpected_cfgs)]
+    #[cfg_attr(any(test, not(kingfisher_rules_bundled_assets)), serde(default))]
     components: BTreeMap<String, String>,
+    #[allow(unexpected_cfgs)]
+    #[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
     #[serde(default, skip_serializing_if = "BetterleaksCapabilities::is_empty")]
     capabilities: BetterleaksCapabilities,
 }
@@ -496,6 +605,8 @@ impl BetterleaksExprSemantics {
     }
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct BetterleaksCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -504,12 +615,16 @@ struct BetterleaksCapabilities {
     revocation_bindings: Option<BetterleaksRevocationBindings>,
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 impl BetterleaksCapabilities {
     fn is_empty(&self) -> bool {
         self.access_map.is_none() && self.revocation_bindings.is_none()
     }
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 #[derive(Clone, Deserialize, Serialize)]
 struct BetterleaksAccessMap {
     handler: BetterleaksAccessMapHandler,
@@ -519,6 +634,8 @@ struct BetterleaksAccessMap {
     reachable_2xx: bool,
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum BetterleaksAccessMapHandler {
@@ -554,6 +671,8 @@ enum BetterleaksAccessMapHandler {
     WeightsAndBiases,
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 #[derive(Clone, Deserialize, Serialize)]
 struct BetterleaksRevocationBindings {
     #[serde(default = "default_finding_secret_source")]
@@ -562,10 +681,16 @@ struct BetterleaksRevocationBindings {
     variables: BTreeMap<String, String>,
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 fn default_finding_secret_source() -> String {
     "finding.secret".to_string()
 }
 
+#[cfg(kingfisher_rules_bundled_assets)]
+use crate::rule::BetterleaksExpr;
+
+#[cfg(not(kingfisher_rules_bundled_assets))]
 #[derive(Debug, Serialize, PartialEq, Clone)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum BetterleaksExpr {
@@ -654,12 +779,14 @@ enum BetterleaksExpr {
     },
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 pub fn import_config(contents: &str, source: &str, capabilities: &str) -> Result<String> {
     import_config_with_references(contents, source, capabilities, &BTreeMap::new())
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 pub fn import_config_with_references(
     contents: &str,
     source: &str,
@@ -690,50 +817,135 @@ pub fn import_config_with_references(
 
 /// Import a Betterleaks TOML config supplied as a Kingfisher custom rule file,
 /// returning a YAML document (used by tests and CLI inspection helpers).
-#[allow(dead_code)]
+#[allow(dead_code, unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 pub(crate) fn import_custom_config(contents: &str, source: &str) -> Result<String> {
-    let (snapshot, source_count, omitted_low_value, omitted_path_only) =
-        import_snapshot_with_namespace(
-            contents,
-            CapabilityOverlay { version: 1, rules: BTreeMap::new() },
-            "custom.",
-            false,
-            &BTreeMap::new(),
-        )?;
+    let (snapshot, source_count) = import_custom_snapshot(contents)?;
     let yaml = yaml_serde::to_string(&snapshot)?;
     Ok(format!(
         "# Generated from source {source}; do not edit.\n\
-         # Imported {} of {source_count} Betterleaks rules. Omitted low-value generic rules: {}.\n\
-         # Omitted filename-only built-in rules: {}.\n\
+         # Imported {source_count} of {source_count} Betterleaks rules. Omitted low-value generic rules: .\n\
+         # Omitted filename-only built-in rules: .\n\
          # Custom path-only rules retain path matching semantics.\n{yaml}",
-        source_count - omitted_low_value.len() - omitted_path_only.len(),
-        omitted_low_value.join(", "),
-        omitted_path_only.join(", "),
     ))
 }
 
 /// Import a Betterleaks TOML config supplied as a Kingfisher custom rule file,
-/// returning compact JSON so the runtime rule loader avoids instantiating `yaml_serde::Serializer`
-/// for `Snapshot`.
-#[allow(dead_code)]
-pub(crate) fn import_custom_config_json(contents: &str) -> Result<String> {
-    let (snapshot, _, _, _) = import_snapshot_with_namespace(
-        contents,
-        CapabilityOverlay { version: 1, rules: BTreeMap::new() },
-        "custom.",
-        false,
-        &BTreeMap::new(),
-    )?;
-    Ok(serde_json::to_string(&snapshot)?)
+/// directly constructing runtime `Rules` without serializing `Snapshot` through JSON.
+#[allow(dead_code, unexpected_cfgs)]
+#[cfg(kingfisher_rules_bundled_assets)]
+pub(crate) fn import_custom_config_rules(
+    contents: &str,
+    confidence: crate::rule::Confidence,
+) -> Result<crate::rules::Rules> {
+    let (snapshot, _) = import_custom_snapshot(contents)?;
+    let mut rules = BTreeMap::new();
+    for rule in snapshot.rules {
+        let rule_confidence = match rule.confidence.as_str() {
+            "low" => crate::rule::Confidence::Low,
+            "high" => crate::rule::Confidence::High,
+            _ => crate::rule::Confidence::Medium,
+        };
+        if !rule_confidence.is_at_least(&confidence) {
+            continue;
+        }
+        let validation = rule.validation.map(|v| match v {
+            Validation::Betterleaks(v) => {
+                crate::rule::Validation::Betterleaks(crate::rule::BetterleaksValidation {
+                    #[cfg(debug_assertions)]
+                    source: v.source,
+                    expression: v.expression,
+                    expr_semantics: v.expr_semantics,
+                    analyze: v.analyze,
+                    components: v.components,
+                    capabilities: crate::rule::BetterleaksCapabilities::default(),
+                })
+            }
+            #[cfg(test)]
+            _ => unreachable!("custom TOML rules only emit Betterleaks validation"),
+        });
+        let revocation = match rule.revocation {
+            Some(ImportedRevocation::Betterleaks(Validation::Betterleaks(v))) => {
+                if !v.expr_semantics.is_legacy() {
+                    bail!("expr_semantics applies to validation and analysis");
+                }
+                Some(crate::rule::Revocation::Betterleaks(crate::rule::BetterleaksValidation {
+                    #[cfg(debug_assertions)]
+                    source: v.source,
+                    expression: v.expression,
+                    expr_semantics: v.expr_semantics,
+                    analyze: v.analyze,
+                    components: v.components,
+                    capabilities: crate::rule::BetterleaksCapabilities::default(),
+                }))
+            }
+            #[cfg(test)]
+            Some(_) => unreachable!("custom TOML rules only emit Betterleaks revocation"),
+            None => None,
+        };
+        let depends_on_rule = rule
+            .depends_on_rule
+            .into_iter()
+            .map(|dep| {
+                Some(crate::rule::DependsOnRule {
+                    verify_candidates: dep.verify_candidates,
+                    rule_id: dep.rule_id,
+                    variable: dep.variable,
+                    optional: dep.optional,
+                    within: dep.within,
+                })
+            })
+            .collect();
+        let syntax = crate::rule::RuleSyntax {
+            name: rule.name,
+            id: rule.id,
+            pattern: rule.pattern,
+            specificity: rule.specificity,
+            tags: rule.tags,
+            keywords: rule.keywords,
+            betterleaks_path_only: rule.betterleaks_path_only,
+            path: rule.path,
+            betterleaks_filter: rule.betterleaks_filter,
+            betterleaks_secret_group: Some(rule.betterleaks_secret_group),
+            authoritative: rule.authoritative,
+            vectorscan_compatible: true,
+            min_entropy: 0.0,
+            confidence: rule_confidence,
+            visible: rule.visible,
+            examples: Vec::new(),
+            negative_examples: Vec::new(),
+            references: rule.references,
+            validation,
+            revocation,
+            fallbacks: Vec::new(),
+            depends_on_rule,
+            pattern_requirements: None,
+            tls_mode: None,
+        };
+        rules.insert(syntax.id.clone(), syntax);
+    }
+    Ok(crate::rules::Rules::from_parts(rules, snapshot.betterleaks_prefilter))
 }
 
-/// Parse custom YAML Expr source into the same portable representation as imported TOML.
-#[allow(dead_code)]
+/// Parse custom YAML Expr source directly into `crate::rule::BetterleaksExpr`.
+#[allow(dead_code, unexpected_cfgs)]
+#[cfg(kingfisher_rules_bundled_assets)]
+pub(crate) fn parse_custom_provider_expr(
+    source: &str,
+    semantics: BetterleaksExprSemantics,
+) -> Result<crate::rule::BetterleaksExpr> {
+    if semantics.is_legacy() { parse_expression(source) } else { parse_upstream_expression(source) }
+}
+
+/// Parse custom YAML Expr source into the same portable JSON representation as imported TOML.
+#[allow(dead_code, unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 pub(crate) fn parse_custom_expression(source: &str) -> Result<serde_json::Value> {
     Ok(serde_json::to_value(parse_expression(source)?)?)
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 pub(crate) fn parse_custom_provider_expression(
     source: &str,
     semantics: BetterleaksExprSemantics,
@@ -745,14 +957,24 @@ pub(crate) fn parse_custom_provider_expression(
     }
 }
 
+#[allow(unexpected_cfgs)]
 fn archived_defaults() -> Result<String> {
-    use std::io::Read;
+    #[cfg(kingfisher_rules_bundled_assets)]
+    {
+        let bytes = crate::defaults::read_rules_asset(crate::defaults::ASSET_BETTERLEAKS_TOML)
+            .context("failed to read archived Betterleaks defaults")?;
+        serde_json::from_slice(&bytes).context("archived Betterleaks defaults are not valid JSON")
+    }
+    #[cfg(not(kingfisher_rules_bundled_assets))]
+    {
+        use std::io::Read;
 
-    let mut defaults = String::new();
-    flate2::read::GzDecoder::new(include_bytes!("../data/betterleaks.toml.gz").as_slice())
-        .read_to_string(&mut defaults)
-        .context("failed to read archived Betterleaks defaults")?;
-    Ok(defaults)
+        let mut defaults = String::new();
+        flate2::read::GzDecoder::new(include_bytes!("../data/betterleaks.toml.gz").as_slice())
+            .read_to_string(&mut defaults)
+            .context("failed to read archived Betterleaks defaults")?;
+        Ok(defaults)
+    }
 }
 
 fn resolve_config(
@@ -819,7 +1041,10 @@ fn resolve_config(
     if path.is_some() {
         ancestry.pop();
     }
-    let disabled: BTreeSet<_> = extend.disabled_rules.into_iter().collect();
+    let mut disabled = BTreeSet::new();
+    for id in extend.disabled_rules {
+        disabled.insert(id);
+    }
     config.rules.extend(
         base.rules
             .into_iter()
@@ -841,7 +1066,7 @@ fn extend_expression(base: Option<String>, child: Option<String>) -> Option<Stri
 }
 
 fn validate_component_within(window: &str, rule_id: &str) -> Result<()> {
-    let window_pattern = Regex::new(r"(?i)^[+-]?[0-9]+[CL]?$")?;
+    let window_pattern = Regex::new(r"^[+-]?[0-9]+[CcLl]?$")?;
     let trimmed = window.trim();
     if trimmed.is_empty() {
         bail!("invalid component within {window:?} on {rule_id}");
@@ -861,7 +1086,10 @@ fn validate_component_within(window: &str, rule_id: &str) -> Result<()> {
 }
 
 fn validate_source_config(config: &BetterleaksConfig) -> Result<()> {
-    let rules: BTreeMap<_, _> = config.rules.iter().map(|rule| (rule.id.as_str(), rule)).collect();
+    let mut rules = BTreeMap::new();
+    for rule in &config.rules {
+        rules.insert(rule.id.as_str(), rule);
+    }
     for rule in &config.rules {
         if rule.id.trim().is_empty() {
             bail!("Betterleaks rule id is missing or empty");
@@ -924,6 +1152,197 @@ fn validate_source_config(config: &BetterleaksConfig) -> Result<()> {
     Ok(())
 }
 
+fn import_custom_snapshot(contents: &str) -> Result<(Snapshot, usize)> {
+    const NAMESPACE: &str = "custom.";
+    let source_config = resolve_config(contents, &mut Vec::new(), 0)?;
+    validate_source_config(&source_config)?;
+    let source_count = source_config.rules.len();
+    let prefilter = source_config
+        .prefilter
+        .as_deref()
+        .map(parse_expression)
+        .transpose()
+        .context("failed to parse the Betterleaks global prefilter")?;
+    if let Some(expression) = prefilter.as_ref() {
+        validate_filter_expression(expression)
+            .context("unsupported operation in the Betterleaks global prefilter")?;
+    }
+    let global_filter = source_config
+        .filter
+        .as_deref()
+        .map(parse_expression)
+        .transpose()
+        .context("failed to parse the Betterleaks global filter")?;
+    if let Some(expression) = global_filter.as_ref() {
+        validate_filter_expression(expression)
+            .context("unsupported operation in the Betterleaks global filter")?;
+    }
+    let mut imported = Vec::with_capacity(source_count);
+
+    for source_rule in source_config.rules {
+        let path_only = source_rule.regex.as_deref().is_none_or(str::is_empty);
+        let source_pattern = if path_only {
+            "(?:)".to_string()
+        } else {
+            source_rule.regex.clone().expect("checked regex")
+        };
+        let compiled_pattern = regex::bytes::RegexBuilder::new(&source_pattern)
+            .unicode(false)
+            .size_limit(16 * 1024 * 1024)
+            .build()
+            .with_context(|| {
+                format!("Betterleaks rule {} is not Rust-regex compatible", source_rule.id)
+            })?;
+        if source_rule.secret_group > 0
+            && source_rule.secret_group >= compiled_pattern.captures_len()
+        {
+            bail!(
+                "configured secret group {} does not exist on {} ({} capture groups)",
+                source_rule.secret_group,
+                source_rule.id,
+                compiled_pattern.captures_len().saturating_sub(1)
+            );
+        }
+        if let Some(path) = source_rule.path.as_deref() {
+            regex::bytes::RegexBuilder::new(path)
+                .build()
+                .or_else(|_| regex::bytes::RegexBuilder::new(path).unicode(false).build())
+                .with_context(|| format!("invalid path regex on {}", source_rule.id))?;
+        }
+
+        let source_components = source_rule.components.as_deref().unwrap_or_default();
+        let mut components = BTreeMap::new();
+        for component in source_components {
+            components.insert(component.id.clone(), component_variable(&component.id));
+        }
+        let depends_on_rule = source_components
+            .iter()
+            .map(|component| DependsOnRule {
+                rule_id: qualify_id(&component.id, NAMESPACE),
+                verify_candidates: false,
+                variable: component_variable(&component.id),
+                optional: component.optional,
+                within: Some(component.within.clone().unwrap_or_else(|| "0".to_string())),
+            })
+            .collect();
+
+        let provider_parser = if source_rule.kingfisher_expr_semantics.is_legacy() {
+            parse_expression
+        } else {
+            parse_upstream_expression
+        };
+        let validation_expression = source_rule
+            .validate
+            .as_deref()
+            .map(provider_parser)
+            .transpose()
+            .with_context(|| format!("failed to parse validation for {}", source_rule.id))?;
+        if let Some(expression) = validation_expression.as_ref() {
+            validate_validation_expression(expression).with_context(|| {
+                format!("unsupported validation operation in {}", source_rule.id)
+            })?;
+        }
+        let analysis_expression =
+            source_rule
+                .analyze
+                .as_deref()
+                .map(provider_parser)
+                .transpose()
+                .with_context(|| format!("failed to parse analysis for {}", source_rule.id))?;
+        if let Some(expression) = analysis_expression.as_ref() {
+            validate_analysis_expression(expression)
+                .with_context(|| format!("unsupported analysis operation in {}", source_rule.id))?;
+        }
+        if validation_expression.is_none() && analysis_expression.is_some() {
+            bail!(
+                "access-map/analysis/revocation bindings on {} require Betterleaks validation",
+                source_rule.id
+            );
+        }
+        let validation = validation_expression.map(|expression| {
+            Validation::Betterleaks(Box::new(BetterleaksValidation {
+                source: source_rule.validate.expect("parsed validation has source"),
+                expression,
+                expr_semantics: source_rule.kingfisher_expr_semantics,
+                analyze: analysis_expression,
+                components: components.clone(),
+                #[allow(unexpected_cfgs)]
+                #[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
+                capabilities: BetterleaksCapabilities::default(),
+            }))
+        });
+        let confidence = match source_rule.confidence.to_ascii_lowercase().as_str() {
+            "" | "medium" => "medium",
+            "low" => "low",
+            "high" => "high",
+            other => bail!("unsupported confidence {other:?} on {}", source_rule.id),
+        };
+        let rule_filter = source_rule
+            .filter
+            .as_deref()
+            .map(parse_expression)
+            .transpose()
+            .with_context(|| format!("failed to parse filter for {}", source_rule.id))?;
+        if let Some(expression) = rule_filter.as_ref() {
+            validate_filter_expression(expression)
+                .with_context(|| format!("unsupported filter operation in {}", source_rule.id))?;
+        }
+        let betterleaks_filter = combine_filters([global_filter.clone(), rule_filter]);
+        let revocation = match source_rule.revoke.as_deref() {
+            Some(source) => {
+                let expression = provider_parser(source).with_context(|| {
+                    format!("failed to parse revocation for {}", source_rule.id)
+                })?;
+                validate_revocation_expression(&expression).with_context(|| {
+                    format!("unsupported revocation operation in {}", source_rule.id)
+                })?;
+                Some(ImportedRevocation::Betterleaks(Validation::Betterleaks(Box::new(
+                    BetterleaksValidation {
+                        source: source.to_string(),
+                        expression,
+                        expr_semantics: source_rule.kingfisher_expr_semantics,
+                        analyze: None,
+                        components,
+                        #[allow(unexpected_cfgs)]
+                        #[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
+                        capabilities: BetterleaksCapabilities::default(),
+                    },
+                ))))
+            }
+            None => None,
+        };
+
+        imported.push(ImportedRule {
+            name: if source_rule.description.trim().is_empty() {
+                source_rule.id.clone()
+            } else {
+                source_rule.description
+            },
+            id: qualify_id(&source_rule.id, NAMESPACE),
+            pattern: source_pattern,
+            references: Vec::new(),
+            specificity: source_rule.specificity,
+            tags: source_rule.tags,
+            keywords: source_rule.keywords,
+            betterleaks_path_only: path_only,
+            confidence: confidence.to_string(),
+            authoritative: true,
+            visible: !source_rule.skip_report,
+            validation,
+            revocation,
+            depends_on_rule,
+            path: source_rule.path,
+            betterleaks_filter,
+            betterleaks_secret_group: source_rule.secret_group,
+            tls_mode: None,
+        });
+    }
+    crate::sort_stable_by(&mut imported, |left, right| left.id.cmp(&right.id));
+    Ok((Snapshot { betterleaks_prefilter: prefilter, rules: imported }, source_count))
+}
+
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 fn import_snapshot_with_namespace(
     contents: &str,
     mut capability_overlay: CapabilityOverlay,
@@ -999,12 +1418,12 @@ fn import_snapshot_with_namespace(
         };
         let source_pattern = if filter_builtins
             && source_rule.id == "private-key"
-            && rule_capabilities.filter_override.as_deref()
-                == Some("malformedPrivateKey(finding[\"secret\"])")
+            && rule_capabilities
+                .filter_override
+                .as_deref()
+                .is_some_and(|filter| filter.contains("malformedPrivateKey("))
         {
             bounded_private_key_pattern(&source_pattern)
-        } else if filter_builtins {
-            vectorscan_end_anchors(&source_rule.id, &source_pattern)
         } else {
             source_pattern
         };
@@ -1032,15 +1451,17 @@ fn import_snapshot_with_namespace(
             source_pattern
         };
         if let Some(path) = source_rule.path.as_deref() {
-            Regex::new(path)
+            regex::bytes::RegexBuilder::new(path)
+                .build()
+                .or_else(|_| regex::bytes::RegexBuilder::new(path).unicode(false).build())
                 .with_context(|| format!("invalid path regex on {}", source_rule.id))?;
         }
 
         let source_components = source_rule.components.as_deref().unwrap_or_default();
-        let components: BTreeMap<String, String> = source_components
-            .iter()
-            .map(|component| (component.id.clone(), component_variable(&component.id)))
-            .collect();
+        let mut components = BTreeMap::new();
+        for component in source_components {
+            components.insert(component.id.clone(), component_variable(&component.id));
+        }
         validate_capability_sources(&source_rule.id, &components, &rule_capabilities)?;
         for variable in &rule_capabilities.verify_candidates {
             if !components.values().any(|name| name == variable) {
@@ -1323,7 +1744,7 @@ fn import_snapshot_with_namespace(
     {
         imported.push(aws_session_token_rule(namespace));
     }
-    imported.sort_by(|left, right| left.id.cmp(&right.id));
+    crate::sort_stable_by(&mut imported, |left, right| left.id.cmp(&right.id));
 
     Ok((
         Snapshot { betterleaks_prefilter: prefilter, rules: imported },
@@ -1336,6 +1757,8 @@ fn import_snapshot_with_namespace(
 /// Preserve AWS STS validation when the upstream AWS access-key rule is used with temporary
 /// credentials. The session token is detected as a separate finding so the existing typed AWS
 /// validator can receive all three credential values.
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 fn aws_session_token_rule(namespace: &str) -> ImportedRule {
     ImportedRule {
         name: "AWS Session Token".to_string(),
@@ -1385,6 +1808,8 @@ fn qualify_id(id: &str, namespace: &str) -> String {
     }
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 fn validate_capability_sources(
     rule_id: &str,
     components: &BTreeMap<String, String>,
@@ -1428,6 +1853,8 @@ fn combine_filters<const N: usize>(
 /// Strip only the pinned detectors' known legacy confidence computations. Even no-op
 /// calls would leave needless matching work in the built-in AST. Match exact expressions
 /// and reject remaining references/calls rather than risk deleting rejection logic or errors.
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 fn remove_builtin_confidence_computation(
     rule_id: &str,
     expression: &mut BetterleaksExpr,
@@ -1447,7 +1874,8 @@ fn remove_builtin_confidence_computation(
     // Keep isInstructionalPlaceholder, isSyntheticExampleURI, hasIgnoredHost and all
     // other bindings intact. Any new use of a removed binding fails closed below.
     let bindings = if rule_id == "generic-credential-uri" {
-        [
+        let mut bindings = BTreeMap::new();
+        for (name, source) in [
             (
                 "isExampleValue",
                 r#"matchesAny(finding["secret"], [
@@ -1471,15 +1899,22 @@ fn remove_builtin_confidence_computation(
                 ])"#,
             ),
             (
+                "hasLowConfidencePath",
+                r#"matchesAny(attributes["path"], [
+                  `(?i)(?:^|[/_.-])(?:tests?|specs?|fixtures?|mocks?|fakes?|stubs?|examples?|samples?|demos?|docs?|documentation|readme|changelog|tutorials?|templates?|testdata|__tests__|__mocks__|__fixtures__|stories|storybook|bench(?:marks?)?|e2e|cypress|playwright|snapshots?)(?:[/_.-]|$)`,
+                  `(?i)\.(?:md|mdx|rst|adoc|asciidoc)$`
+                ])"#,
+            ),
+            (
                 "hasLowConfidenceHost",
                 r#"matchesAny(finding["match"], [
                   `(?i)^[a-z][a-z0-9+.-]*://[^@\s]+@(?:(?:[a-z0-9_-]+\.)*example(?:\.(?:com|org|net))?|(?:[a-z0-9_-]+\.)*(?:invalid|test|localhost))\.?(?::[0-9]{1,5})?(?:,(?:(?:[a-z0-9_-]+\.)*example(?:\.(?:com|org|net))?|(?:[a-z0-9_-]+\.)*(?:invalid|test|localhost))\.?(?::[0-9]{1,5})?)*(?:[/?\s'"\x60#<>{}\[\];)]|,?$)`
                 ])"#,
             ),
-        ]
-        .into_iter()
-        .map(|(name, source)| Ok((name, parse_expression(source)?)))
-        .collect::<Result<BTreeMap<_, _>>>()?
+        ] {
+            bindings.insert(name, parse_expression(source)?);
+        }
+        bindings
     } else {
         BTreeMap::new()
     };
@@ -1635,6 +2070,7 @@ fn validate_filter_expression(expression: &BetterleaksExpr) -> Result<()> {
                     name.as_str(),
                     "matchesAny"
                         | "malformedPrivateKey"
+                        | "testPrivateKey"
                         | "malformedJwt"
                         | "findMatch"
                         | "containsAny"
@@ -2109,18 +2545,26 @@ fn component_variable(id: &str) -> String {
     variable
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 fn is_medium(value: &String) -> bool {
     value == "medium"
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 fn is_true(value: &bool) -> bool {
     *value
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(any(test, not(kingfisher_rules_bundled_assets)))]
 fn is_zero(value: &i64) -> bool {
     *value == 0
 }
@@ -4430,36 +4874,18 @@ rules:
     }
 
     #[test]
-    fn upstash_developer_end_anchors_compile_in_vectorscan_without_changing_matches() {
+    fn upstash_developer_regex_is_imported_verbatim_without_vectorscan_rewrite() {
         let pattern = r#"(?i)(?:upstash[_. -](?:developer[_. -])?api[_. -](?:key|token))(?:[ \t\w.-]{0,20})[\s'"]{0,3}(?:=|>|:{1,3}=|\|\||:|=>|\?=|,)[\x60'"\s=]{0,5}((?:[a-z0-9_+%.-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?:[a-z0-9+/]{4}){14,100}(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?))(?:\\?['"\x60]|[\s;)]|\\[nr]|$)|(?i:\bhttps://api\.upstash\.com(?:[/\s'"\x60?#]|$)[\s\S]{0,300}?\b(?:([a-z0-9_+%.-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|basic[ \t]+((?:[a-z0-9+/]{4}){14,100}(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?))(?:[\s'"\x60,;)}\]]|$))|(?i:\b(?:([a-z0-9_+%.-]+@[a-z0-9-]+(?:[.][a-z0-9-]+)+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|basic[ \t]+((?:[a-z0-9+/]{4}){14,100}(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?))(?:[\s'"\x60,;)}\]]|$)[\s\S]{0,300}?\bhttps://api\.upstash\.com(?:[/\s'"\x60?#]|$))"#;
-        let rewritten = vectorscan_end_anchors("upstash-developer-api-key.1", pattern);
-        assert_eq!(rewritten.matches("$)[\\s\\S]").count(), 0);
-        assert_eq!(rewritten.matches('$').count(), 3);
-        let original_re = regex::bytes::Regex::new(pattern).unwrap();
-        let rewritten_re = regex::bytes::Regex::new(&rewritten).unwrap();
-        for input in [
-            "upstash_developer_api_key=user@example.com:86bf47e2-8a6c-4538-b50a-5839deeda727",
-            "https://api.upstash.com user@example.com:86bf47e2-8a6c-4538-b50a-5839deeda727",
-            "user@example.com:86bf47e2-8a6c-4538-b50a-5839deeda727 https://api.upstash.com",
-            "https://api.upstash.com/v2/teams",
-            "upstash_api_key=unrelated",
-        ] {
-            let before: Vec<_> =
-                original_re.find_iter(input.as_bytes()).map(|m| (m.start(), m.end())).collect();
-            let after: Vec<_> =
-                rewritten_re.find_iter(input.as_bytes()).map(|m| (m.start(), m.end())).collect();
-            assert_eq!(before, after, "{input}");
-        }
         let source = format!(
             "[[rules]]\nid = 'upstash-developer-api-key.1'\ndescription = 'Upstash'\nregex = '''{pattern}'''\n"
         );
         let imported = import_config(&source, "test", "version: 1\nrules: {}\n").unwrap();
         let imported: yaml_serde::Value = yaml_serde::from_str(&imported).unwrap();
-        assert_eq!(imported["rules"][0]["pattern"].as_str().unwrap(), rewritten);
-        let legacy = import_custom_config(&source, "legacy.toml").unwrap();
-        let legacy: yaml_serde::Value = yaml_serde::from_str(&legacy).unwrap();
-        assert_eq!(legacy["rules"][0]["pattern"].as_str().unwrap(), pattern);
-        assert_eq!(vectorscan_end_anchors("other", pattern), pattern);
+        assert_eq!(imported["rules"][0]["pattern"].as_str().unwrap(), pattern);
+        let re = regex::bytes::Regex::new(pattern).unwrap();
+        assert!(re.is_match(
+            b"upstash_developer_api_key=user@example.com:86bf47e2-8a6c-4538-b50a-5839deeda727"
+        ));
     }
 
     #[test]

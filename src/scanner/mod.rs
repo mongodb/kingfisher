@@ -24,6 +24,8 @@ pub struct NoScanInputsError;
 mod discovery;
 mod docker;
 mod enumerate;
+mod git_history;
+pub(crate) mod git_packed;
 mod preview;
 mod preview_inputs;
 mod preview_rules;

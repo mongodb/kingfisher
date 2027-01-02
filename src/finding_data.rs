@@ -1,3 +1,4 @@
+#[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +41,8 @@ pub struct FindingDataEntry {
 // -------------------------------------------------------------------------------------------------
 /// Metadata for a group of matches that have identical rule name and match
 /// content.
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct FindingMetadata {
     /// The content-based finding identifier for this group of matches
     pub finding_id: String,

@@ -1,23 +1,20 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::future::Future;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use aws_credential_types::{
-    Credentials,
-    provider::{ProvideCredentials, SharedCredentialsProvider},
-};
 #[cfg(test)]
-use aws_smithy_runtime_api::client::behavior_version::BehaviorVersion;
-use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
-use aws_smithy_types::{error::metadata::ProvideErrorMetadata, retry::RetryConfig};
-use aws_types::{SdkConfig, region::Region};
+use kingfisher_scanner::validation::aws_types::BehaviorVersion;
+use kingfisher_scanner::validation::aws_types::{
+    Credentials, HttpResponse, ProvideCredentials, ProvideErrorMetadata, Region, RetryConfig,
+    SdkConfig, SharedCredentialsProvider,
+};
+use kingfisher_scanner::validation::http_client::Error as HttpError;
 use percent_encoding::percent_decode_str;
 
-type SdkError<E> = aws_smithy_runtime_api::client::result::SdkError<E, HttpResponse>;
+type SdkError<E> = kingfisher_scanner::validation::aws_types::SdkError<E, HttpResponse>;
+use log::{debug, warn};
 use serde_json::Value;
-use tracing::{debug, warn};
 
 use crate::cli::commands::access_map::{AccessMapArgs, BlastRadiusOptions};
 
@@ -58,13 +55,13 @@ const MAX_REGION_SCOPES: usize = 8;
 const MAX_INVENTORY_PAGES: usize = 8;
 const KEY_USAGE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let config = load_config_from_path(args.credential_path.as_deref()).await?;
-    map_access_with_config_and_options(config, &args.analysis).await
+pub fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
+    let config = load_config_from_path(args.credential_path.as_deref())?;
+    map_access_with_config_and_options(config, &args.analysis)
 }
 
 fn permissions_for_prefix(summary: &PermissionSummary, prefix: &str) -> Vec<String> {
-    let mut matches = BTreeSet::new();
+    let mut matches = HashSet::new();
     for perm in summary
         .admin
         .iter()
@@ -77,10 +74,12 @@ fn permissions_for_prefix(summary: &PermissionSummary, prefix: &str) -> Vec<Stri
         }
     }
 
-    matches.into_iter().collect()
+    let mut matches: Vec<String> = matches.into_iter().collect();
+    crate::util::sort_stable_by(&mut matches, |a, b| a.cmp(b));
+    matches
 }
 
-pub async fn map_access_with_credentials_and_options(
+pub fn map_access_with_credentials_and_options(
     access_key: &str,
     secret_key: &str,
     session_token: Option<&str>,
@@ -93,13 +92,13 @@ pub async fn map_access_with_credentials_and_options(
         None => Credentials::new(access_key, secret_key, None, None, "access_map"),
     };
 
-    let config = load_config(Some(credentials)).await?;
-    map_access_with_config_and_options(config, options).await
+    let config = load_config(Some(credentials))?;
+    map_access_with_config_and_options(config, options)
 }
 
 #[cfg(test)]
-async fn map_access_with_config(config: SdkConfig) -> Result<AccessMapResult> {
-    map_access_with_config_and_options(config, &BlastRadiusOptions::default()).await
+fn map_access_with_config(config: SdkConfig) -> Result<AccessMapResult> {
+    map_access_with_config_and_options(config, &BlastRadiusOptions::default())
 }
 
 fn regional_configs(config: &SdkConfig, requested: &[String]) -> Result<Vec<SdkConfig>> {
@@ -128,12 +127,12 @@ fn regional_configs(config: &SdkConfig, requested: &[String]) -> Result<Vec<SdkC
         .collect())
 }
 
-async fn map_access_with_config_and_options(
+fn map_access_with_config_and_options(
     config: SdkConfig,
     options: &BlastRadiusOptions,
 ) -> Result<AccessMapResult> {
     let mut regional = regional_configs(&config, &options.aws_regions)?;
-    let credentials = long_lived_credentials(&config).await;
+    let credentials = long_lived_credentials(&config);
     if let Some(credentials) = &credentials {
         // Use the same long-lived key for the usage lookup and all mapping requests.
         let provider = SharedCredentialsProvider::new(credentials.clone());
@@ -146,14 +145,13 @@ async fn map_access_with_config_and_options(
 
     // Read the timestamp before the mapper's other authenticated requests can affect it.
     let last_used_at = match &credentials {
-        Some(credentials) => get_access_key_last_used(&iam, credentials.access_key_id()).await,
+        Some(credentials) => get_access_key_last_used(&iam, credentials.access_key_id()),
         None => None,
     };
     let credential_last_used_source =
         last_used_at.as_ref().map(|_| "AWS IAM access key activity".into());
 
-    let caller = kingfisher_scanner::validation::aws::get_caller_identity(&config)
-        .await
+    let caller = kingfisher_scanner::validation::aws::get_caller_identity_sync(&config)
         .context("Failed to call sts:GetCallerIdentity")?;
 
     let arn = caller.arn.ok_or_else(|| anyhow!("AWS GetCallerIdentity response missing ARN"))?;
@@ -184,36 +182,25 @@ async fn map_access_with_config_and_options(
         caller_user_id,
         classify_identity(&arn),
     );
-    let groups = Box::pin(inspect_principal(
-        &iam,
-        &mut principal,
-        &mut authorization_evidence,
-        &mut risk_notes,
-    ))
-    .await;
+    let groups =
+        inspect_principal(&iam, &mut principal, &mut authorization_evidence, &mut risk_notes);
 
-    let direct_permissions = Box::pin(expand_permissions(
+    let direct_permissions = expand_permissions(
         &iam,
         &principal,
         &groups,
         &mut roles,
         &mut authorization_evidence,
         &mut risk_notes,
-    ))
-    .await
+    )
     .unwrap_or_else(|err| {
         warn!("AWS access-map: failed to enumerate IAM permissions: {err}");
         risk_notes.push(format!("IAM enumeration failed: {err}"));
         PermissionSummary::default()
     });
 
-    let role_discovery = Box::pin(discover_role_paths(
-        &iam,
-        &principal,
-        &mut authorization_evidence,
-        &mut risk_notes,
-    ))
-    .await;
+    let role_discovery =
+        discover_role_paths(&iam, &principal, &mut authorization_evidence, &mut risk_notes);
     let mut resources = Vec::new();
     let selected_regions = regional
         .iter()
@@ -230,7 +217,7 @@ async fn map_access_with_config_and_options(
                 .push(HierarchyScope { kind: "region".into(), id: region.as_ref().to_string() });
         }
         resources.extend(
-            Box::pin(enumerate_resources(
+            enumerate_resources(
                 region_config,
                 &direct_permissions,
                 AwsInventoryScope {
@@ -241,23 +228,19 @@ async fn map_access_with_config_and_options(
                 &role_discovery.inventory,
                 &mut authorization_evidence,
                 &mut risk_notes,
-            ))
-            .await
+            )
             .unwrap_or_else(|err| {
                 warn!("AWS access-map: resource enumeration failed: {err}");
                 risk_notes.push(format!("AWS enumeration failed: {err}"));
                 Vec::new()
             }),
         );
-        resources.extend(
-            Box::pin(enumerate_bedrock(
-                region_config,
-                &direct_permissions,
-                &mut authorization_evidence,
-                &mut risk_notes,
-            ))
-            .await,
-        );
+        resources.extend(enumerate_bedrock(
+            region_config,
+            &direct_permissions,
+            &mut authorization_evidence,
+            &mut risk_notes,
+        ));
     }
     resources.extend(role_resource_exposures(&role_discovery.role_impacts));
     roles.extend(role_discovery.role_impacts.iter().map(|impact| RoleBinding {
@@ -350,9 +333,12 @@ async fn map_access_with_config_and_options(
     })
 }
 
-async fn long_lived_credentials(config: &SdkConfig) -> Option<Credentials> {
+fn long_lived_credentials(config: &SdkConfig) -> Option<Credentials> {
     let provider = config.credentials_provider()?;
-    match tokio::time::timeout(KEY_USAGE_LOOKUP_TIMEOUT, provider.provide_credentials()).await {
+    match kingfisher_scanner::validation::limits::timeout_sync(
+        KEY_USAGE_LOOKUP_TIMEOUT,
+        move || provider.provide_credentials(),
+    ) {
         // Temporary STS credentials do not have IAM access-key usage history.
         Ok(Ok(credentials))
             if credentials.session_token().is_none() && credentials.expiry().is_none() =>
@@ -367,13 +353,17 @@ async fn long_lived_credentials(config: &SdkConfig) -> Option<Credentials> {
     }
 }
 
-async fn get_access_key_last_used(iam: &IamClient, access_key_id: &str) -> Option<String> {
-    let request = iam.get_access_key_last_used(access_key_id);
-    match tokio::time::timeout(KEY_USAGE_LOOKUP_TIMEOUT, request).await {
+fn get_access_key_last_used(iam: &IamClient, access_key_id: &str) -> Option<String> {
+    let iam = iam.clone();
+    let access_key_id = access_key_id.to_owned();
+    match kingfisher_scanner::validation::limits::timeout_sync(
+        KEY_USAGE_LOOKUP_TIMEOUT,
+        move || iam.get_access_key_last_used(&access_key_id),
+    ) {
         Ok(Ok(last_used)) => last_used,
         Ok(Err(error)) => {
             let code = error.as_service_error().and_then(ProvideErrorMetadata::code);
-            debug!(?code, "AWS access-map: IAM access-key usage lookup failed");
+            debug!("AWS access-map: IAM access-key usage lookup failed code={:?}", code);
             None
         }
         Err(_) => {
@@ -427,7 +417,7 @@ struct AwsGroup {
     arn: String,
 }
 
-async fn inspect_principal(
+fn inspect_principal(
     iam: &IamClient,
     principal: &mut PrincipalContext,
     evidence: &mut AuthorizationEvidence,
@@ -442,7 +432,7 @@ async fn inspect_principal(
     match principal.kind.as_str() {
         "user" => {
             if let Some(user_name) = principal.name.as_deref() {
-                match iam.get_user(user_name).await {
+                match iam.get_user(user_name) {
                     Ok(Some(user)) => {
                         principal.canonical_arn = Some(user.arn);
                         principal.tags = tags_to_map(&user.tags);
@@ -469,7 +459,7 @@ async fn inspect_principal(
                 let mut seen_markers = std::collections::HashSet::new();
                 const MAX_IAM_PAGES: usize = 100;
                 for page in 0..MAX_IAM_PAGES {
-                    match iam.list_groups_for_user(user_name, marker.as_deref()).await {
+                    match iam.list_groups_for_user(user_name, marker.as_deref()) {
                         Ok((page_groups, next_marker)) => {
                             for group in page_groups {
                                 groups.push(AwsGroup { name: group.group_name, arn: group.arn });
@@ -509,7 +499,7 @@ async fn inspect_principal(
         }
         "role" | "assumed_role" => {
             if let Some(role_name) = principal.name.as_deref() {
-                match iam.get_role(role_name).await {
+                match iam.get_role(role_name) {
                     Ok(Some(role)) => {
                         principal.canonical_arn = Some(role.arn().to_string());
                         principal.tags = tags_to_map(role.tags());
@@ -576,11 +566,11 @@ async fn inspect_principal(
 }
 
 fn tags_to_map(tags: &[IamTag]) -> BTreeMap<String, String> {
-    tags.iter().map(|tag| (tag.key.clone(), tag.value.clone())).collect()
+    kingfisher_core::collect_btree_map(tags.iter().map(|tag| (tag.key.clone(), tag.value.clone())))
 }
 
 fn redacted_tag_presence(tags: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    tags.keys().map(|key| (key.clone(), "present".into())).collect()
+    kingfisher_core::collect_btree_map(tags.keys().map(|key| (key.clone(), "present".into())))
 }
 
 fn classify_identity(arn: &str) -> &'static str {
@@ -608,7 +598,7 @@ fn derive_roles_from_arn(arn: &str) -> Vec<RoleBinding> {
     }
 }
 
-async fn expand_permissions(
+fn expand_permissions(
     iam: &IamClient,
     principal: &PrincipalContext,
     groups: &[AwsGroup],
@@ -627,29 +617,23 @@ async fn expand_permissions(
 
     let mut policy_flags = PolicyDocumentFlags::default();
     let mut actions = match access_type {
-        "role" | "assumed_role" => {
-            collect_role_actions(
-                iam,
-                &name,
-                principal.authorization_arn(),
-                &mut policy_flags,
-                evidence,
-                risk_notes,
-            )
-            .await
-        }
-        "user" => {
-            collect_user_actions(
-                iam,
-                &name,
-                principal.authorization_arn(),
-                groups,
-                &mut policy_flags,
-                evidence,
-                risk_notes,
-            )
-            .await
-        }
+        "role" | "assumed_role" => collect_role_actions(
+            iam,
+            &name,
+            principal.authorization_arn(),
+            &mut policy_flags,
+            evidence,
+            risk_notes,
+        ),
+        "user" => collect_user_actions(
+            iam,
+            &name,
+            principal.authorization_arn(),
+            groups,
+            &mut policy_flags,
+            evidence,
+            risk_notes,
+        ),
         _ => Vec::new(),
     };
 
@@ -697,7 +681,7 @@ struct PolicyDocumentFlags {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn collect_entity_actions(
+fn collect_entity_actions(
     iam: &IamClient,
     entity: PolicyEntity,
     entity_name: &str,
@@ -715,7 +699,7 @@ async fn collect_entity_actions(
     let mut marker: Option<String> = None;
     let mut seen_markers = std::collections::HashSet::new();
     for page in 0..MAX_IAM_PAGES {
-        match iam.list_attached_policies(entity, entity_name, marker.as_deref()).await {
+        match iam.list_attached_policies(entity, entity_name, marker.as_deref()) {
             Ok((policies, next_marker)) => {
                 for policy in policies {
                     if let Some(arn) = policy.policy_arn.as_deref()
@@ -732,7 +716,6 @@ async fn collect_entity_actions(
                             evidence,
                             risk_notes,
                         )
-                        .await
                     {
                         push_unique_note(risk_notes, format!("IAM enumeration incomplete: {err}"));
                     }
@@ -768,10 +751,10 @@ async fn collect_entity_actions(
     let mut marker: Option<String> = None;
     let mut seen_markers = std::collections::HashSet::new();
     for page in 0..MAX_IAM_PAGES {
-        match iam.list_inline_policies(entity, entity_name, marker.as_deref()).await {
+        match iam.list_inline_policies(entity, entity_name, marker.as_deref()) {
             Ok((names, next_marker)) => {
                 for name in names {
-                    match iam.get_inline_policy(entity, entity_name, &name).await {
+                    match iam.get_inline_policy(entity, entity_name, &name) {
                         Ok(policy_document) => {
                             if let Err(err) = extract_actions_from_document(
                                 &policy_document,
@@ -835,7 +818,7 @@ async fn collect_entity_actions(
     }
 }
 
-async fn collect_role_actions(
+fn collect_role_actions(
     iam: &IamClient,
     role_name: &str,
     role_arn: &str,
@@ -854,12 +837,11 @@ async fn collect_role_actions(
         policy_flags,
         evidence,
         risk_notes,
-    )
-    .await;
+    );
     actions
 }
 
-async fn collect_user_actions(
+fn collect_user_actions(
     iam: &IamClient,
     user_name: &str,
     user_arn: &str,
@@ -879,8 +861,7 @@ async fn collect_user_actions(
         policy_flags,
         evidence,
         risk_notes,
-    )
-    .await;
+    );
 
     for group in groups {
         collect_entity_actions(
@@ -893,14 +874,13 @@ async fn collect_user_actions(
             policy_flags,
             evidence,
             risk_notes,
-        )
-        .await;
+        );
     }
 
     actions
 }
 
-async fn collect_managed_policy_actions(
+fn collect_managed_policy_actions(
     iam: &IamClient,
     policy_arn: &str,
     attachment: ManagedPolicyAttachment<'_>,
@@ -911,13 +891,12 @@ async fn collect_managed_policy_actions(
 ) -> Result<()> {
     let version = iam
         .get_policy_default_version(policy_arn)
-        .await
         .map_err(|err| {
             map_iam_error(err, risk_notes, &format!("get_policy failed for {policy_arn}"))
         })?
         .ok_or_else(|| anyhow!("Managed policy {policy_arn} missing default version"))?;
 
-    let document = iam.get_policy_version_document(policy_arn, &version).await.map_err(|err| {
+    let document = iam.get_policy_version_document(policy_arn, &version).map_err(|err| {
         map_iam_error(
             err,
             risk_notes,
@@ -1171,8 +1150,7 @@ fn string_values(value: Option<&Value>) -> Vec<String> {
         }
         _ => Vec::new(),
     };
-    values.sort();
-    values.dedup();
+    kingfisher_core::sort_dedup(&mut values);
     values
 }
 
@@ -1192,8 +1170,7 @@ fn principal_values(value: Option<&Value>) -> Vec<String> {
         }
         _ => {}
     }
-    values.sort();
-    values.dedup();
+    kingfisher_core::sort_dedup(&mut values);
     values
 }
 
@@ -1208,8 +1185,7 @@ fn condition_keys(value: Option<&Value>) -> Vec<String> {
             }
         }
     }
-    keys.sort();
-    keys.dedup();
+    kingfisher_core::sort_dedup(&mut keys);
     keys
 }
 
@@ -1309,8 +1285,7 @@ fn finalize_policy_actions(
     policy_flags: &PolicyDocumentFlags,
     risk_notes: &mut Vec<String>,
 ) {
-    actions.sort();
-    actions.dedup();
+    kingfisher_core::sort_dedup(actions);
 
     if policy_flags.denied_actions.iter().any(|action| action == "*") {
         actions.clear();
@@ -1412,7 +1387,7 @@ struct PendingRoleImpact {
     permissions: Vec<String>,
 }
 
-async fn discover_role_paths(
+fn discover_role_paths(
     iam: &IamClient,
     principal: &PrincipalContext,
     evidence: &mut AuthorizationEvidence,
@@ -1434,7 +1409,7 @@ async fn discover_role_paths(
     let mut inventory = Vec::new();
     let mut marker = None;
     loop {
-        match iam.list_roles(marker.as_deref()).await {
+        match iam.list_roles(marker.as_deref()) {
             Ok((roles, next_marker)) => {
                 let mut capped = false;
                 for role in roles {
@@ -1471,7 +1446,7 @@ async fn discover_role_paths(
 
     let mut emitted_edges = HashSet::new();
     let mut inspected_role_policies = HashSet::new();
-    let mut pending_impacts = BTreeMap::<String, PendingRoleImpact>::new();
+    let mut pending_impacts = HashMap::<String, PendingRoleImpact>::new();
     let mut direct_paths = Vec::new();
     for role in &inventory {
         if evidence.paths.len() >= MAX_AUTHORIZATION_PATHS {
@@ -1533,8 +1508,7 @@ async fn discover_role_paths(
             &mut flags,
             evidence,
             risk_notes,
-        )
-        .await;
+        );
         finalize_policy_actions(&mut actions, &flags, risk_notes);
         record_pending_role_impact(
             &mut pending_impacts,
@@ -1600,10 +1574,8 @@ async fn discover_role_paths(
             );
             path.evidence.extend(direct.path.evidence.iter().cloned());
             path.conditions.extend(direct.path.conditions.iter().cloned());
-            path.evidence.sort();
-            path.evidence.dedup();
-            path.conditions.sort();
-            path.conditions.dedup();
+            kingfisher_core::sort_dedup(&mut path.evidence);
+            kingfisher_core::sort_dedup(&mut path.conditions);
             path.status = combine_path_status(&direct.path.status, &path.status).into();
             let path_status = path.status.clone();
             if !push_authorization_path(evidence, path) {
@@ -1632,8 +1604,7 @@ async fn discover_role_paths(
                     &mut flags,
                     evidence,
                     risk_notes,
-                )
-                .await;
+                );
                 finalize_policy_actions(&mut actions, &flags, risk_notes);
                 record_pending_role_impact(
                     &mut pending_impacts,
@@ -1666,9 +1637,12 @@ async fn discover_role_paths(
 
     let mut remaining_grants = MAX_ROLE_RESOURCE_GRANTS;
     let mut grants_truncated = false;
-    let role_impacts: Vec<RoleImpact> = pending_impacts
-        .into_values()
-        .map(|pending| {
+    let mut sorted_pending: Vec<(String, PendingRoleImpact)> =
+        pending_impacts.into_iter().collect();
+    crate::util::sort_stable_by(&mut sorted_pending, |a, b| a.0.cmp(&b.0));
+    let role_impacts: Vec<RoleImpact> = sorted_pending
+        .into_iter()
+        .map(|(_, pending)| {
             let (grants, truncated) =
                 role_grants(evidence, &pending.role, &pending.permissions, remaining_grants);
             remaining_grants = remaining_grants.saturating_sub(grants.len());
@@ -1706,15 +1680,14 @@ async fn discover_role_paths(
 }
 
 fn record_pending_role_impact(
-    impacts: &mut BTreeMap<String, PendingRoleImpact>,
+    impacts: &mut HashMap<String, PendingRoleImpact>,
     role: &str,
     name: &str,
     status: &str,
     hop_count: usize,
     mut permissions: Vec<String>,
 ) {
-    permissions.sort();
-    permissions.dedup();
+    kingfisher_core::sort_dedup(&mut permissions);
     let impact = impacts.entry(role.to_string()).or_insert_with(|| PendingRoleImpact {
         role: role.to_string(),
         name: name.to_string(),
@@ -1723,8 +1696,7 @@ fn record_pending_role_impact(
         permissions: Vec::new(),
     });
     impact.permissions.extend(permissions);
-    impact.permissions.sort();
-    impact.permissions.dedup();
+    kingfisher_core::sort_dedup(&mut impact.permissions);
     update_role_path_summary(impact, status, hop_count);
 }
 
@@ -1787,8 +1759,7 @@ fn role_grants(
             {
                 permissions.push("*".into());
             }
-            permissions.sort();
-            permissions.dedup();
+            kingfisher_core::sort_dedup(&mut permissions);
             if permissions.is_empty() {
                 continue;
             }
@@ -1871,13 +1842,11 @@ fn build_role_path(
     );
     statement_evidence.extend(identity_support.allow_evidence);
     statement_evidence.extend(identity_support.deny_evidence);
-    statement_evidence.sort();
-    statement_evidence.dedup();
+    kingfisher_core::sort_dedup(&mut statement_evidence);
     let mut conditions: Vec<String> =
         trust_matches.iter().flat_map(|matched| matched.condition_keys.iter().cloned()).collect();
     conditions.extend(identity_support.condition_keys);
-    conditions.sort();
-    conditions.dedup();
+    kingfisher_core::sort_dedup(&mut conditions);
 
     Some(AuthorizationPath {
         direction: Some("outbound".into()),
@@ -1962,10 +1931,8 @@ fn trust_matches(document: &str, role_arn: &str, principal: &PrincipalContext) -
             matched
                 .condition_keys
                 .extend(conditional_denies.iter().flat_map(|(_, keys)| keys.iter().cloned()));
-            matched.related_statement_ids.sort();
-            matched.related_statement_ids.dedup();
-            matched.condition_keys.sort();
-            matched.condition_keys.dedup();
+            kingfisher_core::sort_dedup(&mut matched.related_statement_ids);
+            kingfisher_core::sort_dedup(&mut matched.condition_keys);
         }
     }
     allows
@@ -2216,12 +2183,9 @@ fn identity_policy_support(
             support.condition_keys.extend(statement.condition_keys.iter().cloned());
         }
     }
-    support.allow_evidence.sort();
-    support.allow_evidence.dedup();
-    support.deny_evidence.sort();
-    support.deny_evidence.dedup();
-    support.condition_keys.sort();
-    support.condition_keys.dedup();
+    kingfisher_core::sort_dedup(&mut support.allow_evidence);
+    kingfisher_core::sort_dedup(&mut support.deny_evidence);
+    kingfisher_core::sort_dedup(&mut support.condition_keys);
     support
 }
 
@@ -2313,8 +2277,7 @@ fn merge_permission_summaries(
         (&mut direct.read_only, &reachable.read_only),
     ] {
         target.extend(added.iter().cloned());
-        target.sort();
-        target.dedup();
+        kingfisher_core::sort_dedup(target);
     }
     direct
 }
@@ -2402,6 +2365,8 @@ fn record_inventory_probe(
         Some(message) if is_access_denied(message) => ("restricted", Some("permission_denied")),
         Some(_) => ("inconclusive", Some("request_failed")),
     };
+    let mut attributes = BTreeMap::new();
+    attributes.insert("page".into(), page.to_string());
     evidence.probes.push(AccessProbeEvidence {
         service: service.into(),
         method: method.into(),
@@ -2409,12 +2374,12 @@ fn record_inventory_probe(
         reason: reason.map(str::to_owned),
         region: config.region().map(|region| region.as_ref().to_string()),
         resource: account_id.map(str::to_owned),
-        attributes: BTreeMap::from([("page".into(), page.to_string())]),
+        attributes,
         ..Default::default()
     });
 }
 
-async fn collect_inventory_pages<Page: std::fmt::Debug + Send + Sync + 'static>(
+fn collect_inventory_pages<Page: std::fmt::Debug + Send + Sync + 'static>(
     config: &SdkConfig,
     account_id: Option<&str>,
     operation: inventory::Operation<Page>,
@@ -2427,7 +2392,7 @@ async fn collect_inventory_pages<Page: std::fmt::Debug + Send + Sync + 'static>(
     let client = inventory::Client::new(config, operation);
     let mut next_token = None;
     for page in 1..=MAX_INVENTORY_PAGES {
-        match client.send(next_token.clone()).await {
+        match client.send(next_token.clone()) {
             Ok(result) => {
                 record_inventory_probe(evidence, service, &method, config, account_id, page, None);
                 let token = collect_page(result);
@@ -2461,7 +2426,7 @@ async fn collect_inventory_pages<Page: std::fmt::Debug + Send + Sync + 'static>(
     }
 }
 
-async fn enumerate_resources(
+fn enumerate_resources(
     config: &SdkConfig,
     permissions: &PermissionSummary,
     scope: AwsInventoryScope<'_>,
@@ -2501,8 +2466,7 @@ async fn enumerate_resources(
                 }
                 page.continuation_token
             },
-        )
-        .await;
+        );
     }
 
     if no_permissions || can_read(permissions, "ec2.") {
@@ -2526,8 +2490,7 @@ async fn enumerate_resources(
                 }
                 page.next_token
             },
-        )
-        .await;
+        );
     }
 
     if include_global && (no_permissions || can_read(permissions, "iam.")) {
@@ -2562,8 +2525,7 @@ async fn enumerate_resources(
                 }
                 page.next_token
             },
-        )
-        .await;
+        );
     }
 
     if no_permissions || can_read(permissions, "dynamodb.") {
@@ -2592,8 +2554,7 @@ async fn enumerate_resources(
                 }
                 page.next_token
             },
-        )
-        .await;
+        );
     }
 
     if no_permissions || can_read(permissions, "kms.") {
@@ -2631,8 +2592,7 @@ async fn enumerate_resources(
                 }
                 page.next_token
             },
-        )
-        .await;
+        );
     }
 
     if no_permissions || can_read(permissions, "secretsmanager.") {
@@ -2654,8 +2614,7 @@ async fn enumerate_resources(
                 }
                 page.next_token
             },
-        )
-        .await;
+        );
     }
 
     if no_permissions || can_read(permissions, "sqs.") {
@@ -2694,8 +2653,7 @@ async fn enumerate_resources(
                 }
                 page.next_token
             },
-        )
-        .await;
+        );
     }
 
     if no_permissions || can_read(permissions, "sns.") {
@@ -2734,8 +2692,7 @@ async fn enumerate_resources(
                 }
                 page.next_token
             },
-        )
-        .await;
+        );
     }
 
     if no_permissions || can_read(permissions, "rds.") {
@@ -2774,8 +2731,7 @@ async fn enumerate_resources(
                 }
                 page.next_token
             },
-        )
-        .await;
+        );
     }
 
     if no_permissions || can_read(permissions, "ecr.") {
@@ -2815,8 +2771,7 @@ async fn enumerate_resources(
                 }
                 page.next_token
             },
-        )
-        .await;
+        );
     }
 
     if no_permissions || can_read(permissions, "ssm.") {
@@ -2882,14 +2837,13 @@ async fn enumerate_resources(
                 }
                 page.next_token
             },
-        )
-        .await;
+        );
     }
 
     Ok(resources)
 }
 
-async fn enumerate_bedrock(
+fn enumerate_bedrock(
     config: &SdkConfig,
     permissions: &PermissionSummary,
     evidence: &mut AuthorizationEvidence,
@@ -2905,8 +2859,7 @@ async fn enumerate_bedrock(
     // Inventory always signs with the configured AWS credentials, independent of bearer tokens.
     let config = config.to_builder().retry_config(RetryConfig::disabled()).build();
     let client = BedrockClient::new(&config);
-    let resources =
-        discover_bedrock(&client, region.as_ref(), BEDROCK_REQUEST_TIMEOUT, evidence).await;
+    let resources = discover_bedrock(&client, region.as_ref(), BEDROCK_REQUEST_TIMEOUT, evidence);
 
     if permissions_for_prefix(permissions, "bedrock.").iter().any(|permission| {
         wildcard_matches(permission, "bedrock.invokemodel")
@@ -2922,7 +2875,7 @@ async fn enumerate_bedrock(
 
 /// Only control-plane GET methods are used. Each request gets one attempt and a
 /// deadline; catalog visibility and availability never become an invocation grant.
-async fn discover_bedrock(
+fn discover_bedrock(
     client: &BedrockClient,
     region: &str,
     request_timeout: Duration,
@@ -2937,14 +2890,14 @@ async fn discover_bedrock(
         ),
     );
 
+    let client_req = client.clone();
     let (catalog, mut probe) = bedrock_probe(
-        client.list_foundation_models(),
+        move || client_req.list_foundation_models(),
         "ListFoundationModels",
         region,
         None,
         request_timeout,
-    )
-    .await;
+    );
     if let Some(catalog) = catalog {
         let mut summaries: Vec<_> = catalog
             .model_summaries()
@@ -2980,17 +2933,17 @@ async fn discover_bedrock(
 
     // A denied catalog read must not suppress independent profile discovery.
     let mut next_token = None;
-    let mut profile_arns = BTreeSet::new();
+    let mut profile_arns = HashSet::new();
     for page in 0..MAX_BEDROCK_PROFILE_PAGES {
         let remaining = MAX_BEDROCK_PROFILES - profile_arns.len();
+        let client_req = client.clone();
         let (profiles, mut probe) = bedrock_probe(
-            client.list_inference_profiles(remaining as i32, next_token),
+            move || client_req.list_inference_profiles(remaining as i32, next_token),
             "ListInferenceProfiles",
             region,
             None,
             request_timeout,
-        )
-        .await;
+        );
         let Some(profiles) = profiles else {
             record_bedrock_probe(probe, evidence);
             break;
@@ -3060,14 +3013,14 @@ async fn discover_bedrock(
         );
     }
     for (model_id, arn) in sample_bedrock_models(models) {
+        let client_req = client.clone();
         let (availability, mut probe) = bedrock_probe(
-            client.get_foundation_model_availability(model_id),
+            move || client_req.get_foundation_model_availability(model_id),
             "GetFoundationModelAvailability",
             region,
             Some(&arn),
             request_timeout,
-        )
-        .await;
+        );
         if let Some(availability) = availability {
             // Retain only status fields, never agreement error messages or response bodies.
             probe.attributes.insert(
@@ -3096,12 +3049,14 @@ async fn discover_bedrock(
 /// Round-robin across provider prefixes so a large catalog from one provider does
 /// not consume the entire request budget. Both providers and their IDs are sorted.
 fn sample_bedrock_models(models: BTreeMap<String, String>) -> Vec<(String, String)> {
-    let mut providers: BTreeMap<String, Vec<_>> = BTreeMap::new();
+    let mut providers: HashMap<String, Vec<_>> = HashMap::new();
     for (id, arn) in models {
         let provider = id.split('.').next().unwrap_or(&id).to_string();
         providers.entry(provider).or_default().push((id, arn));
     }
-    let mut providers: Vec<_> = providers.into_values().map(Vec::into_iter).collect();
+    let mut providers: Vec<(String, Vec<_>)> = providers.into_iter().collect();
+    crate::util::sort_stable_by(&mut providers, |a, b| a.0.cmp(&b.0));
+    let mut providers: Vec<_> = providers.into_iter().map(|(_, v)| v.into_iter()).collect();
     let mut sample = Vec::new();
     while sample.len() < MAX_BEDROCK_AVAILABILITY_CHECKS {
         let previous_count = sample.len();
@@ -3120,8 +3075,8 @@ fn sample_bedrock_models(models: BTreeMap<String, String>) -> Vec<(String, Strin
     sample
 }
 
-async fn bedrock_probe<T>(
-    request: impl Future<Output = inventory::InventoryResult<T>>,
+fn bedrock_probe<T: Send + 'static>(
+    request: impl FnOnce() -> inventory::InventoryResult<T> + Send + 'static,
     method: &str,
     region: &str,
     resource: Option<&str>,
@@ -3135,7 +3090,7 @@ async fn bedrock_probe<T>(
         status: "inconclusive".into(),
         ..AccessProbeEvidence::default()
     };
-    match tokio::time::timeout(request_timeout, request).await {
+    match kingfisher_scanner::validation::limits::timeout_sync(request_timeout, request) {
         Ok(Ok(response)) => {
             probe.status = "accepted".into();
             probe.http_status = Some(200);
@@ -3163,6 +3118,16 @@ async fn bedrock_probe<T>(
                 }
                 _ => match error.as_ref() {
                     SdkError::TimeoutError(_) => ("inconclusive", "Timeout"),
+                    // The HTTP transport or the operation attempt can expire
+                    // before the outer probe timer wakes.
+                    SdkError::DispatchFailure(err)
+                        if err.is_timeout()
+                            || std::error::Error::source(err)
+                                .and_then(|source| source.downcast_ref::<HttpError>())
+                                .is_some_and(HttpError::is_timeout) =>
+                    {
+                        ("inconclusive", "Timeout")
+                    }
                     SdkError::DispatchFailure(_) => ("inconclusive", "TransportError"),
                     SdkError::ConstructionFailure(_) => {
                         ("inconclusive", "RequestConstructionError")
@@ -3214,21 +3179,20 @@ fn aws_resource_arn(
     Some(format!("arn:{partition}:{service}:{region}:{account}:{resource}"))
 }
 
-async fn load_config_from_path(path: Option<&Path>) -> Result<SdkConfig> {
+fn load_config_from_path(path: Option<&Path>) -> Result<SdkConfig> {
     if let Some(path) = path {
         let creds = load_credentials_from_file(path)?;
-        load_config(Some(creds)).await
+        load_config(Some(creds))
     } else {
-        load_config(None).await
+        load_config(None)
     }
 }
 
-async fn load_config(credentials: Option<Credentials>) -> Result<SdkConfig> {
+fn load_config(credentials: Option<Credentials>) -> Result<SdkConfig> {
     Ok(crate::aws_auth::load_aws_sdk_config(crate::aws_auth::AwsLoadOptions {
         credentials,
         ..Default::default()
-    })
-    .await)
+    }))
 }
 
 fn load_credentials_from_file(path: &Path) -> Result<Credentials> {
@@ -3414,65 +3378,48 @@ mod tests {
     };
 
     #[derive(Debug, Clone)]
-    struct PlainHttpTestConnector(reqwest::Client);
+    struct PlainHttpTestConnector(kingfisher_scanner::validation::http_client::Client);
 
-    impl aws_smithy_runtime_api::client::http::HttpConnector for PlainHttpTestConnector {
+    impl kingfisher_scanner::validation::aws_types::HttpConnector for PlainHttpTestConnector {
         fn call(
             &self,
-            request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
-        ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+            request: kingfisher_scanner::validation::aws_types::HttpRequest,
+        ) -> Result<
+            kingfisher_scanner::validation::aws_types::HttpResponse,
+            kingfisher_scanner::validation::aws_types::ConnectorError,
+        > {
+            use kingfisher_scanner::validation::aws_types::{ConnectorError, SdkBody};
+            use kingfisher_scanner::validation::http_client;
             let client = self.0.clone();
-            aws_smithy_runtime_api::client::http::HttpConnectorFuture::new(async move {
-                let method =
-                    reqwest::Method::from_bytes(request.method().as_bytes()).map_err(|err| {
-                        aws_smithy_runtime_api::client::result::ConnectorError::user(Box::new(err))
-                    })?;
-                let mut req = client.request(method, request.uri());
-                for (name, value) in request.headers().iter() {
-                    req = req.header(name, value);
+            let method = http_client::Method::from_bytes(request.method().as_bytes())
+                .map_err(|err| ConnectorError::user(Box::new(err)))?;
+            let mut req = client.request(method, request.uri());
+            for (name, value) in request.headers().iter() {
+                req = req.header(name, value);
+            }
+            if let Some(bytes) = request.body().bytes() {
+                req = req.body(bytes.to_vec());
+            }
+            let resp = req.send().map_err(|err| ConnectorError::io(Box::new(err)))?;
+            let status = http::StatusCode::from_u16(resp.status().as_u16())
+                .map_err(|err| ConnectorError::other(Box::new(err), None))?;
+            let mut out = HttpResponse::new(status, SdkBody::empty());
+            for (name, value) in resp.headers() {
+                if let Ok(value) = value.to_str() {
+                    out.headers_mut().append(name.as_str().to_owned(), value.to_owned());
                 }
-                if let Some(bytes) = request.body().bytes() {
-                    req = req.body(bytes.to_vec());
-                }
-                let resp = req.send().await.map_err(|err| {
-                    aws_smithy_runtime_api::client::result::ConnectorError::io(Box::new(err))
-                })?;
-                let status =
-                    aws_smithy_runtime_api::http::StatusCode::try_from(resp.status().as_u16())
-                        .map_err(|err| {
-                            aws_smithy_runtime_api::client::result::ConnectorError::other(
-                                Box::new(err),
-                                None,
-                            )
-                        })?;
-                let mut out = aws_smithy_runtime_api::client::orchestrator::HttpResponse::new(
-                    status,
-                    aws_smithy_types::body::SdkBody::empty(),
-                );
-                for (name, value) in resp.headers() {
-                    if let Ok(value) = value.to_str() {
-                        out.headers_mut().append(name.as_str().to_owned(), value.to_owned());
-                    }
-                }
-                let body = resp.bytes().await.map_err(|err| {
-                    aws_smithy_runtime_api::client::result::ConnectorError::io(Box::new(err))
-                })?;
-                *out.body_mut() = aws_smithy_types::body::SdkBody::from(body);
-                Ok(out)
-            })
+            }
+            let body = resp.bytes().map_err(|err| ConnectorError::io(Box::new(err)))?;
+            *out.body_mut() = SdkBody::from(body);
+            Ok(out)
         }
     }
 
-    fn plain_http_test_client() -> aws_smithy_runtime_api::client::http::SharedHttpClient {
-        use aws_smithy_runtime_api::client::http::{SharedHttpConnector, http_client_fn};
+    fn plain_http_test_client() -> kingfisher_scanner::validation::aws_types::SharedHttpClient {
+        use kingfisher_scanner::validation::aws_types::{SharedHttpConnector, http_client_fn};
 
-        // Use a dedicated plain HTTP client without idle connection pooling or OS root
-        // certificates so parallel local wiremock tests do not contend on Security.framework,
-        // trustd, or a process-global pool spanning separate tokio test runtimes.
-        let http = reqwest::Client::builder()
+        let http = kingfisher_scanner::validation::http_client::Client::builder()
             .no_proxy()
-            .pool_max_idle_per_host(0)
-            .tls_certs_only(std::iter::empty())
             .build()
             .expect("plain HTTP test client should build");
         let connector = SharedHttpConnector::new(PlainHttpTestConnector(http));
@@ -3480,7 +3427,7 @@ mod tests {
     }
 
     fn bedrock_test_client(server: &MockServer) -> BedrockClient {
-        use aws_credential_types::{Token, provider::token::SharedTokenProvider};
+        use kingfisher_scanner::validation::aws_types::{SharedTokenProvider, Token};
 
         let config = SdkConfig::builder()
             .behavior_version(BehaviorVersion::latest())
@@ -3551,8 +3498,7 @@ mod tests {
             "us-west-2",
             BEDROCK_REQUEST_TIMEOUT,
             &mut evidence,
-        )
-        .await;
+        );
         assert_eq!(resources.len(), 3);
         assert!(resources.iter().all(|resource| resource.risk == "medium"
             && resource.permissions.iter().all(|permission| !permission.contains("invoke"))));
@@ -3624,8 +3570,7 @@ mod tests {
             "us-west-2",
             BEDROCK_REQUEST_TIMEOUT,
             &mut evidence,
-        )
-        .await;
+        );
 
         let names: Vec<_> = resources.iter().map(|resource| resource.name.as_str()).collect();
         assert_eq!(names, [model["modelArn"].as_str().unwrap(), profile_arn]);
@@ -3668,8 +3613,7 @@ mod tests {
             "us-west-2",
             BEDROCK_REQUEST_TIMEOUT,
             &mut evidence,
-        )
-        .await;
+        );
         assert_eq!(resources.len(), 1);
         assert_eq!(resources[0].resource_type, "bedrock_inference_profile");
         assert_eq!(evidence.probes[0].status, "restricted");
@@ -3708,8 +3652,7 @@ mod tests {
             "us-west-2",
             BEDROCK_REQUEST_TIMEOUT,
             &mut evidence,
-        )
-        .await;
+        );
         assert!(resources.is_empty());
         assert_eq!(evidence.probes.len(), 2);
         assert_eq!(evidence.probes[0].status, "inconclusive");
@@ -3717,6 +3660,26 @@ mod tests {
         assert_eq!(evidence.probes[0].reason.as_deref(), Some("Throttling"));
         assert_eq!(evidence.probes[1].status, "restricted");
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn bedrock_reports_attempt_timeouts_separately_from_transport_errors() {
+        use kingfisher_scanner::validation::aws_types::ConnectorError;
+
+        for (err, reason) in [
+            (ConnectorError::timeout("attempt expired".into()), "Timeout"),
+            (ConnectorError::io("connection closed".into()), "TransportError"),
+        ] {
+            let (_, probe) = bedrock_probe::<()>(
+                move || Err(Box::new(SdkError::dispatch_failure(err))),
+                "ListFoundationModels",
+                "us-west-2",
+                None,
+                BEDROCK_REQUEST_TIMEOUT,
+            );
+            assert_eq!(probe.status, "inconclusive");
+            assert_eq!(probe.reason.as_deref(), Some(reason));
+        }
     }
 
     #[tokio::test]
@@ -3746,10 +3709,10 @@ mod tests {
             .mount(&server)
             .await;
         let client = bedrock_test_client(&server);
-        client.get_foundation_model_availability("warm-up".into()).await.unwrap();
+        client.get_foundation_model_availability("warm-up".into()).unwrap();
         let mut evidence = AuthorizationEvidence::default();
         let resources =
-            discover_bedrock(&client, "us-west-2", Duration::from_secs(1), &mut evidence).await;
+            discover_bedrock(&client, "us-west-2", Duration::from_secs(1), &mut evidence);
         assert_eq!(resources.len(), 1);
         assert_eq!(evidence.probes[0].status, "inconclusive");
         assert_eq!(evidence.probes[0].reason.as_deref(), Some("Timeout"));
@@ -3796,8 +3759,7 @@ mod tests {
             "us-west-2",
             BEDROCK_REQUEST_TIMEOUT,
             &mut evidence,
-        )
-        .await;
+        );
         assert_eq!(resources.len(), MAX_BEDROCK_MODELS);
         assert_eq!(
             resources[0].name,
@@ -3872,8 +3834,7 @@ mod tests {
             "us-west-2",
             BEDROCK_REQUEST_TIMEOUT,
             &mut evidence,
-        )
-        .await;
+        );
         assert_eq!(resources.len(), MAX_BEDROCK_MODELS + 1);
         assert!(
             resources
@@ -3926,23 +3887,21 @@ mod tests {
             "us-west-2",
             BEDROCK_REQUEST_TIMEOUT,
             &mut evidence,
-        )
-        .await;
+        );
         assert_eq!(resources.len(), MAX_BEDROCK_PROFILES);
         assert_eq!(evidence.probes.len(), 2);
         assert!(evidence.limitations.iter().any(|note| note.contains("100 profiles")));
     }
 
-    #[tokio::test]
-    async fn bedrock_missing_region_reports_skipped_discovery() {
+    #[test]
+    fn bedrock_missing_region_reports_skipped_discovery() {
         let mut evidence = AuthorizationEvidence::default();
         let resources = enumerate_bedrock(
             &SdkConfig::builder().build(),
             &PermissionSummary::default(),
             &mut evidence,
             &mut Vec::new(),
-        )
-        .await;
+        );
         assert!(resources.is_empty());
         assert!(evidence.probes.is_empty());
         assert!(evidence.limitations.iter().any(|note| note.contains("no AWS region")));
@@ -3986,7 +3945,6 @@ mod tests {
         let mut risk_notes = Vec::new();
         let resources =
             enumerate_resources(&config, &permissions, scope, &[], &mut evidence, &mut risk_notes)
-                .await
                 .unwrap();
         assert!(resources.is_empty());
         assert_eq!(evidence.probes.len(), 2);
@@ -4062,7 +4020,7 @@ mod tests {
                 .retry_config(RetryConfig::disabled())
                 .build();
 
-            let mapped = map_access_with_config(config).await.unwrap();
+            let mapped = map_access_with_config(config).unwrap();
             assert_eq!(mapped.identity.id, ARN);
             assert_eq!(mapped.token_details.unwrap().last_used_at.as_deref(), last_used_at);
             assert_eq!(
@@ -4109,14 +4067,18 @@ mod tests {
         let config = SdkConfig::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-west-2"))
-            .credentials_provider(aws_credential_types::provider::SharedCredentialsProvider::new(
-                Credentials::new("AKIAEXAMPLE", "test-secret", None, None, "test"),
-            ))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                "AKIAEXAMPLE",
+                "test-secret",
+                None,
+                None,
+                "test",
+            )))
             .http_client(plain_http_test_client())
             .endpoint_url(server.uri())
             .retry_config(RetryConfig::disabled())
             .build();
-        let mapped = map_access_with_config(config).await.unwrap();
+        let mapped = map_access_with_config(config).unwrap();
         assert_eq!(mapped.identity.id, arn);
         assert_eq!(mapped.identity.account_id.as_deref(), Some("123456789012"));
         let evidence = mapped.provider_metadata.unwrap().authorization_evidence.unwrap();
@@ -4159,9 +4121,13 @@ mod tests {
         let config = SdkConfig::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-west-2"))
-            .credentials_provider(aws_credential_types::provider::SharedCredentialsProvider::new(
-                Credentials::new("AKIAEXAMPLE", "test-secret", None, None, "test"),
-            ))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                "AKIAEXAMPLE",
+                "test-secret",
+                None,
+                None,
+                "test",
+            )))
             .http_client(plain_http_test_client())
             .endpoint_url(server.uri())
             .retry_config(RetryConfig::disabled())
@@ -4177,7 +4143,6 @@ mod tests {
                 ..Default::default()
             },
         )
-        .await
         .unwrap();
 
         let instances = mapped
@@ -4280,11 +4245,13 @@ mod tests {
             let config = SdkConfig::builder()
                 .behavior_version(BehaviorVersion::latest())
                 .region(Region::new("cn-north-1"))
-                .credentials_provider(
-                    aws_credential_types::provider::SharedCredentialsProvider::new(
-                        Credentials::new("AKIAEXAMPLE", "test-secret", None, None, "test"),
-                    ),
-                )
+                .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                    "AKIAEXAMPLE",
+                    "test-secret",
+                    None,
+                    None,
+                    "test",
+                )))
                 .http_client(plain_http_test_client())
                 .endpoint_url(server.uri())
                 .retry_config(RetryConfig::disabled())
@@ -4302,7 +4269,6 @@ mod tests {
                 &mut evidence,
                 &mut Vec::new(),
             )
-            .await
             .unwrap();
             assert_eq!(resources.len(), MAX_INVENTORY_PAGES);
             assert!(
@@ -4326,7 +4292,7 @@ mod tests {
             Mock::given(method("POST"))
                 .and(body_string_contains("Action=DescribeInstances"))
                 .respond_with(move |request: &wiremock::Request| {
-                    let parameters = url::form_urlencoded::parse(&request.body)
+                    let parameters = kingfisher_core::url::form_urlencoded::parse(&request.body)
                         .collect::<BTreeMap<_, _>>();
                     let instance = match parameters.get("NextToken").map(|token| token.as_ref()) {
                         None => "i-first",
@@ -4377,7 +4343,6 @@ mod tests {
                 &mut evidence,
                 &mut notes,
             )
-            .await
             .unwrap();
 
             let names = resources.iter().map(|resource| resource.name.as_str()).collect::<Vec<_>>();
@@ -4957,7 +4922,7 @@ mod tests {
 
     #[test]
     fn role_path_summary_prefers_a_shorter_unconditional_path() {
-        let mut impacts = BTreeMap::new();
+        let mut impacts = HashMap::new();
         let role = "arn:aws:iam::123456789012:role/Deploy";
         record_pending_role_impact(
             &mut impacts,

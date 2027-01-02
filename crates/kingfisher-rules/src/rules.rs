@@ -1,21 +1,20 @@
 //! Rule collection and loading utilities.
 
 use anyhow::{Context, Result, bail, ensure};
+use log::{debug, error};
 use serde::Deserialize;
 use thiserror::Error;
-use tracing::{debug, debug_span, error};
 use walkdir::WalkDir;
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufReader, Read},
     path::Path,
 };
 
-use crate::rule::Rule;
 pub use crate::rule::{BetterleaksExpr, Confidence, Revocation, RuleSyntax, Validation};
+use crate::rule::{Rule, jv};
 use serde::de::DeserializeOwned;
 
 #[derive(Debug, Error)]
@@ -48,20 +47,52 @@ pub struct Rules {
     pub betterleaks_prefilter: Option<BetterleaksExpr>,
 }
 
-#[derive(Deserialize)]
 pub(crate) struct RawRules {
-    #[serde(default)]
     pub(crate) betterleaks_prefilter: Option<BetterleaksExpr>,
-    #[serde(default)]
     betterleaks_global_filter: Option<BetterleaksExpr>,
-    #[serde(default)]
     betterleaks_skip_global_filter: BTreeSet<String>,
-    #[serde(default)]
-    betterleaks_filter_suffixes: BTreeMap<String, BetterleaksExpr>,
+    betterleaks_filter_suffixes: Vec<(String, BetterleaksExpr)>,
     pub(crate) rules: Vec<RuleSyntax>,
 }
 
+impl<'de> Deserialize<'de> for RawRules {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let YamlToJson(value) =
+            with_yaml_mode(YamlMode::LegacyRule, || YamlToJson::deserialize(deserializer))?;
+        Self::from_json_value(value).map_err(serde::de::Error::custom)
+    }
+}
+
 impl RawRules {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "RawRules")?;
+        Ok(Self {
+            betterleaks_prefilter: jv::opt_field(
+                &mut obj,
+                "betterleaks_prefilter",
+                BetterleaksExpr::from_json_value,
+            )?,
+            betterleaks_global_filter: jv::opt_field(
+                &mut obj,
+                "betterleaks_global_filter",
+                BetterleaksExpr::from_json_value,
+            )?,
+            betterleaks_skip_global_filter: jv::opt_set_str(
+                &mut obj,
+                "betterleaks_skip_global_filter",
+            )?,
+            betterleaks_filter_suffixes: jv::opt_pairs(
+                &mut obj,
+                "betterleaks_filter_suffixes",
+                BetterleaksExpr::from_json_value,
+            )?,
+            rules: jv::req_vec(&mut obj, "rules", RuleSyntax::from_json_value)?,
+        })
+    }
+
     pub(crate) fn expand_global_filters(&mut self) {
         let Some(global_filter) = self.betterleaks_global_filter.take() else {
             return;
@@ -78,7 +109,10 @@ impl RawRules {
                 },
                 None => global_filter.clone(),
             };
-            if let Some(suffix) = self.betterleaks_filter_suffixes.remove(&rule.id) {
+            if let Some(idx) =
+                self.betterleaks_filter_suffixes.iter().position(|(id, _)| id == &rule.id)
+            {
+                let (_, suffix) = self.betterleaks_filter_suffixes.swap_remove(idx);
                 combined = BetterleaksExpr::Binary {
                     operator: "||".into(),
                     left: Box::new(combined),
@@ -90,20 +124,39 @@ impl RawRules {
     }
 }
 
-#[derive(Deserialize)]
 struct RawRulePolicies {
     rules: Vec<RawRulePolicy>,
 }
 
-#[derive(Deserialize)]
 struct RawRulePolicy {
-    #[serde(default)]
     allow_internal_ips: bool,
+}
+
+impl RawRulePolicies {
+    #[inline(never)]
+    fn from_json_value(value: serde_json::Value) -> Result<Self> {
+        let mut obj = jv::expect_obj(value, "RawRulePolicies").map_err(|e| anyhow::anyhow!(e))?;
+        let rules = jv::req_vec(&mut obj, "rules", |item| {
+            let mut r = jv::expect_obj(item, "RawRulePolicy")?;
+            Ok(RawRulePolicy {
+                allow_internal_ips: jv::opt_bool(&mut r, "allow_internal_ips", false)?,
+            })
+        })
+        .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(Self { rules })
+    }
 }
 
 impl Rules {
     pub fn new() -> Self {
         Self { rules: BTreeMap::new(), betterleaks_prefilter: None }
+    }
+
+    pub(crate) fn from_parts(
+        rules: BTreeMap<String, RuleSyntax>,
+        betterleaks_prefilter: Option<BetterleaksExpr>,
+    ) -> Self {
+        Self { rules, betterleaks_prefilter }
     }
 
     pub fn update(&mut self, other: Rules) {
@@ -125,7 +178,7 @@ impl Rules {
     ) -> Result<Self> {
         let mut rules = Self::new();
         for (path, contents) in iterable {
-            match parse_rule_document::<RawRules>(contents) {
+            match parse_rule_document_with(contents, false, RawRules::from_json_value) {
                 Ok((mut rs, _)) => {
                     rs.expand_global_filters();
                     rules.update(Self {
@@ -253,7 +306,6 @@ impl Rules {
         confidence: Confidence,
         mut opt_ins: Option<&mut BTreeSet<String>>,
     ) -> Result<Self> {
-        let _span = debug_span!("Rules::from_yaml_file", "{}", path.display()).entered();
         match load_yaml_rule_file(path, opt_ins.is_some()) {
             Ok((mut rs, policies)) => {
                 rs.expand_global_filters();
@@ -318,10 +370,8 @@ impl Rules {
         let path = path.as_ref();
         let contents = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to open Betterleaks TOML file: {}", path.display()))?;
-        let json = crate::betterleaks::import_custom_config_json(&contents).with_context(|| {
-            format!("Failed to import Betterleaks TOML from {}", path.display())
-        })?;
-        Self::from_paths_and_contents([(path, json.as_bytes())], confidence)
+        crate::betterleaks::import_custom_config_rules(&contents, confidence)
+            .with_context(|| format!("Failed to import Betterleaks TOML from {}", path.display()))
     }
 
     fn from_file(
@@ -364,7 +414,6 @@ impl Rules {
         confidence: Confidence,
         mut opt_ins: Option<&mut BTreeSet<String>>,
     ) -> Result<Self> {
-        let _span = debug_span!("Rules::from_directory", "{}", path.display()).entered();
         // The previous walker treated this path as stdin and yielded no files.
         if path == Path::new("-") {
             return Ok(Self::new());
@@ -396,7 +445,7 @@ impl Rules {
                 rule_files.push(path);
             }
         }
-        rule_files.sort();
+        crate::sort_stable(&mut rule_files);
         debug!("Found {} rule files in {}", rule_files.len(), path.display());
         let mut rules = Self::new();
         for rule_file in rule_files {
@@ -423,12 +472,10 @@ impl Rules {
 
 fn is_betterleaks_toml_document(path: &Path) -> bool {
     std::fs::read_to_string(path).ok().is_some_and(|contents| {
-        toml::de::DeTable::parse(&contents).ok().is_some_and(|table| {
-            table.into_inner().iter().any(|(key, value)| {
-                key.get_ref().as_ref() == "rules"
-                    && matches!(value.get_ref(), toml::de::DeValue::Array(_))
-            })
-        })
+        crate::toml_lite::parse(&contents)
+            .ok()
+            .and_then(|v| v.get("rules").map(serde_json::Value::is_array))
+            .unwrap_or(false)
     })
 }
 
@@ -441,170 +488,298 @@ impl IntoIterator for Rules {
     }
 }
 
-fn check_finite_yaml_numbers(value: &yaml_serde::Value) -> std::result::Result<(), String> {
-    match value {
-        yaml_serde::Value::Number(n) if n.as_f64().is_some_and(|f| !f.is_finite()) => {
-            Err("non-finite YAML number is not supported".to_string())
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YamlMode {
+    Any,
+    ForceString,
+    ForceOptString,
+    ForceStringSeq { null_to_empty: bool },
+    ForceStringMap,
+    SeqOf(YamlElem),
+    LegacyRule,
+    CliOptMap,
+    CliMap,
+    CliOptMapSeq,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YamlElem {
+    ForceString,
+    CliMap,
+}
+
+std::thread_local! {
+    static YAML_MODE: std::cell::Cell<YamlMode> = const { std::cell::Cell::new(YamlMode::Any) };
+}
+
+struct YamlModeGuard(YamlMode);
+
+impl Drop for YamlModeGuard {
+    fn drop(&mut self) {
+        YAML_MODE.with(|cell| cell.set(self.0));
+    }
+}
+
+fn with_yaml_mode<T>(mode: YamlMode, f: impl FnOnce() -> T) -> T {
+    let prev = YAML_MODE.with(|cell| cell.replace(mode));
+    let _guard = YamlModeGuard(prev);
+    f()
+}
+
+// Single YAML-to-JSON deserializer shared by strict YAML transcoding, legacy rule fallback,
+// and CLI config/baseline fallback. Using one Deserialize type keeps yaml_serde monomorphized
+// once while recovering raw YAML scalar spellings on legacy/CLI fallback paths.
+struct YamlToJson(serde_json::Value);
+
+impl<'de> Deserialize<'de> for YamlToJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mode = YAML_MODE.with(|cell| cell.get());
+        let visitor = YamlToJsonVisitor(mode);
+        match mode {
+            YamlMode::Any | YamlMode::LegacyRule => deserializer.deserialize_any(visitor),
+            YamlMode::ForceString => deserializer.deserialize_string(visitor),
+            YamlMode::ForceOptString
+            | YamlMode::ForceStringSeq { .. }
+            | YamlMode::CliOptMap
+            | YamlMode::CliOptMapSeq => deserializer.deserialize_option(visitor),
+            YamlMode::SeqOf(_) => deserializer.deserialize_seq(visitor),
+            YamlMode::ForceStringMap | YamlMode::CliMap => deserializer.deserialize_map(visitor),
         }
-        yaml_serde::Value::Sequence(seq) => {
-            for item in seq {
-                check_finite_yaml_numbers(item)?;
+    }
+}
+
+struct YamlToJsonVisitor(YamlMode);
+
+impl<'de> serde::de::Visitor<'de> for YamlToJsonVisitor {
+    type Value = YamlToJson;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a YAML value")
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        self.visit_none()
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        let v = match self.0 {
+            YamlMode::CliOptMap | YamlMode::CliMap => serde_json::Value::Object(Default::default()),
+            YamlMode::ForceStringSeq { null_to_empty: true } | YamlMode::CliOptMapSeq => {
+                serde_json::Value::Array(Vec::new())
             }
-            Ok(())
+            _ => serde_json::Value::Null,
+        };
+        Ok(YamlToJson(v))
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        let inner_mode = match self.0 {
+            YamlMode::ForceOptString => YamlMode::ForceString,
+            YamlMode::ForceStringSeq { .. } => YamlMode::SeqOf(YamlElem::ForceString),
+            YamlMode::CliOptMap => YamlMode::CliMap,
+            YamlMode::CliOptMapSeq => YamlMode::SeqOf(YamlElem::CliMap),
+            other => other,
+        };
+        with_yaml_mode(inner_mode, || YamlToJson::deserialize(deserializer))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(YamlToJson(serde_json::Value::Bool(v)))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(YamlToJson(serde_json::Value::Number(v.into())))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(YamlToJson(serde_json::Value::Number(v.into())))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        if !v.is_finite() {
+            return Err(E::custom("non-finite YAML number is not supported"));
         }
-        yaml_serde::Value::Mapping(map) => {
-            for (k, v) in map {
-                check_finite_yaml_numbers(k)?;
-                check_finite_yaml_numbers(v)?;
+        serde_json::Number::from_f64(v)
+            .map(|n| YamlToJson(serde_json::Value::Number(n)))
+            .ok_or_else(|| E::custom("non-finite YAML number is not supported"))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(YamlToJson(serde_json::Value::String(v.to_owned())))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(YamlToJson(serde_json::Value::String(v)))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let elem_mode = match self.0 {
+            YamlMode::LegacyRule => YamlMode::LegacyRule,
+            YamlMode::SeqOf(YamlElem::ForceString) => YamlMode::ForceString,
+            YamlMode::SeqOf(YamlElem::CliMap) => YamlMode::CliMap,
+            _ => YamlMode::Any,
+        };
+        let mut values = Vec::new();
+        while let Some(YamlToJson(value)) =
+            with_yaml_mode(elem_mode, || seq.next_element::<YamlToJson>())?
+        {
+            values.push(value);
+        }
+        Ok(YamlToJson(serde_json::Value::Array(values)))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let key_mode = match self.0 {
+            YamlMode::Any => YamlMode::Any,
+            _ => YamlMode::ForceString,
+        };
+        let mut values = serde_json::Map::new();
+        while let Some(YamlToJson(raw_key)) =
+            with_yaml_mode(key_mode, || map.next_key::<YamlToJson>())?
+        {
+            let key = match raw_key {
+                serde_json::Value::String(s) => s,
+                serde_json::Value::Bool(b) => b.to_string(),
+                serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
+                _ => return Err(serde::de::Error::custom("key must be a string")),
+            };
+            let val_mode = match self.0 {
+                YamlMode::ForceStringMap => YamlMode::ForceString,
+                YamlMode::LegacyRule => match key.as_str() {
+                    "rules"
+                    | "validation"
+                    | "revocation"
+                    | "fallbacks"
+                    | "content"
+                    | "steps"
+                    | "request"
+                    | "auth"
+                    | "oauth2"
+                    | "ropc"
+                    | "depends_on_rule"
+                    | "pattern_requirements"
+                    | "checksum"
+                    | "actual" => YamlMode::LegacyRule,
+                    "id" | "name" | "pattern" | "rule_id" | "variable" | "expected"
+                    | "template" | "client_id" | "method" => YamlMode::ForceString,
+                    "path" | "body" | "within" | "special_chars" | "requires_capture"
+                    | "username" | "password" | "client_secret" | "scope" => {
+                        YamlMode::ForceOptString
+                    }
+                    "examples" | "negative_examples" | "keywords" | "tags" | "references"
+                    | "ignore_if_contains" => YamlMode::ForceStringSeq { null_to_empty: false },
+                    "headers" => YamlMode::ForceStringMap,
+                    _ => YamlMode::Any,
+                },
+                YamlMode::CliMap => match key.as_str() {
+                    "scan" | "rules" | "validation" | "rps_per_rule" | "filters" | "output"
+                    | "baseline" | "alerts" | "defaults" | "global" | "git" | "ExactFindings" => {
+                        YamlMode::CliOptMap
+                    }
+                    "repositories" | "findings" | "matches" | "webhooks" => YamlMode::CliOptMapSeq,
+                    "enabled"
+                    | "disabled"
+                    | "exclude"
+                    | "excluded"
+                    | "paths"
+                    | "path_prefixes"
+                    | "skip_path_prefixes"
+                    | "file_extensions"
+                    | "skip_file_extensions"
+                    | "skip_words"
+                    | "skip_regex"
+                    | "extra_ignore_comments"
+                    | "skip_aws_accounts"
+                    | "enable_internal_ips_for"
+                    | "endpoints" => YamlMode::ForceStringSeq { null_to_empty: true },
+                    "user_agent_suffix" | "path" => YamlMode::ForceOptString,
+                    "id" | "filepath" | "fingerprint" | "rule_id" | "first_seen_at"
+                    | "last_updated_at" | "lastupdated" => YamlMode::ForceString,
+                    _ => YamlMode::Any,
+                },
+                _ => YamlMode::Any,
+            };
+            let YamlToJson(value) = with_yaml_mode(val_mode, || map.next_value::<YamlToJson>())?;
+            if values.insert(key.clone(), value).is_some() {
+                let msg = match self.0 {
+                    YamlMode::LegacyRule => "duplicate rule field".to_owned(),
+                    YamlMode::CliMap => "duplicate YAML field".to_owned(),
+                    _ => format!("duplicate entry with key \"{key}\""),
+                };
+                return Err(serde::de::Error::custom(msg));
             }
-            Ok(())
         }
-        yaml_serde::Value::Tagged(tagged) => check_finite_yaml_numbers(&tagged.value),
-        _ => Ok(()),
+        Ok(YamlToJson(serde_json::Value::Object(values)))
+    }
+
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+        use serde::de::VariantAccess;
+        let (YamlToJson(tag), variant) =
+            with_yaml_mode(YamlMode::ForceString, || data.variant::<YamlToJson>())?;
+        let tag_str = match tag {
+            serde_json::Value::String(s) => s,
+            _ => return Err(serde::de::Error::custom("YAML tag must be a string")),
+        };
+        let inner = with_yaml_mode(self.0, || variant.newtype_variant::<YamlToJson>())?.0;
+        let mut obj = serde_json::Map::new();
+        obj.insert(tag_str, inner);
+        Ok(YamlToJson(serde_json::Value::Object(obj)))
     }
 }
 
 pub(crate) type YamlJsonError = (String, Option<(usize, usize)>);
 
-pub(crate) fn yaml_slice_to_json_vec_with_location(
+fn yaml_slice_to_json_value_with_location(
     contents: &[u8],
-) -> std::result::Result<Vec<u8>, YamlJsonError> {
-    let value: yaml_serde::Value = yaml_serde::from_slice(contents)
-        .map_err(|e| (e.to_string(), e.location().map(|loc| (loc.line(), loc.column()))))?;
-    check_finite_yaml_numbers(&value).map_err(|msg| (msg, None))?;
-    serde_json::to_vec(&value).map_err(|e| (e.to_string(), None))
+    mode: YamlMode,
+) -> std::result::Result<serde_json::Value, YamlJsonError> {
+    with_yaml_mode(mode, || yaml_serde::from_slice::<YamlToJson>(contents))
+        .map(|YamlToJson(v)| v)
+        .map_err(|e| (e.to_string(), e.location().map(|loc| (loc.line(), loc.column()))))
 }
 
 #[doc(hidden)]
 pub fn yaml_slice_to_json_vec(contents: &[u8]) -> Result<Vec<u8>> {
-    yaml_slice_to_json_vec_with_location(contents).map_err(|(msg, _)| anyhow::anyhow!(msg))
+    let value = yaml_slice_to_json_value_with_location(contents, YamlMode::Any)
+        .map_err(|(msg, _)| anyhow::anyhow!(msg))?;
+    Ok(serde_json::to_vec(&value)?)
 }
 
-pub(crate) fn strip_json_line_col(msg: &str) -> &str {
-    // serde_json::Error::Display appends " at line <N> column <M>" pointing into the compact
-    // transcoded JSON buffer rather than the original YAML file.
-    if let Some((prefix, rest)) = msg.rsplit_once(" at line ")
-        && let Some((line, col)) = rest.split_once(" column ")
-        && !line.is_empty()
-        && !col.is_empty()
-        && line.bytes().all(|b| b.is_ascii_digit())
-        && col.bytes().all(|b| b.is_ascii_digit())
-    {
-        return prefix;
-    }
-    msg
+#[doc(hidden)]
+pub fn yaml_slice_to_cli_json_vec(contents: &[u8]) -> Result<Vec<u8>> {
+    let value = yaml_slice_to_json_value_with_location(contents, YamlMode::CliOptMap)
+        .map_err(|(msg, _)| anyhow::anyhow!(msg))?;
+    Ok(serde_json::to_vec(&value)?)
 }
 
-// Reading through a generic YAML Value converts bare string fields such as an
-// example of 0xABCD into numbers before the schema sees them. When the normal
-// transcode fails, let the YAML reader recover the original spelling for these
-// fields. Keep the full rule schema on the shared JSON deserializer.
-struct LegacyRuleYaml(yaml_serde::Value);
-
-impl<'de> Deserialize<'de> for LegacyRuleYaml {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use yaml_serde::Value;
-
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = LegacyRuleYaml;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a rule mapping or sequence")
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(LegacyRuleYaml(Value::Null))
-            }
-
-            fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
-                Ok(LegacyRuleYaml(Value::String(text.to_owned())))
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut values = Vec::new();
-                while let Some(LegacyRuleYaml(value)) = seq.next_element()? {
-                    values.push(value);
-                }
-                Ok(LegacyRuleYaml(Value::Sequence(values)))
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut values = yaml_serde::Mapping::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    let value = match key.as_str() {
-                        "rules"
-                        | "validation"
-                        | "revocation"
-                        | "fallbacks"
-                        | "content"
-                        | "steps"
-                        | "request"
-                        | "auth"
-                        | "oauth2"
-                        | "ropc"
-                        | "depends_on_rule"
-                        | "pattern_requirements"
-                        | "checksum"
-                        | "actual" => map.next_value::<LegacyRuleYaml>()?.0,
-                        "id" | "name" | "pattern" | "rule_id" | "variable" | "expected"
-                        | "template" | "client_id" | "method" => Value::String(map.next_value()?),
-                        "path" | "body" | "within" | "special_chars" | "requires_capture"
-                        | "username" | "password" | "client_secret" | "scope" => {
-                            map.next_value::<Option<String>>()?.map_or(Value::Null, Value::String)
-                        }
-                        "examples" | "negative_examples" | "keywords" | "tags" | "references"
-                        | "ignore_if_contains" => {
-                            map.next_value::<Option<Vec<String>>>()?.map_or(Value::Null, |items| {
-                                Value::Sequence(items.into_iter().map(Value::String).collect())
-                            })
-                        }
-                        "headers" => Value::Mapping(
-                            map.next_value::<BTreeMap<String, String>>()?
-                                .into_iter()
-                                .map(|(key, value)| (Value::String(key), Value::String(value)))
-                                .collect(),
-                        ),
-                        _ => map.next_value()?,
-                    };
-                    if values.insert(Value::String(key), value).is_some() {
-                        return Err(serde::de::Error::custom("duplicate rule field"));
-                    }
-                }
-                Ok(LegacyRuleYaml(Value::Mapping(values)))
-            }
-        }
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-pub(crate) fn parse_rule_document<T: DeserializeOwned>(
+pub(crate) fn parse_rule_document_with<T>(
     contents: &[u8],
-) -> std::result::Result<(T, Cow<'_, [u8]>), YamlJsonError> {
+    retain_value: bool,
+    parse_value: fn(serde_json::Value) -> std::result::Result<T, String>,
+) -> std::result::Result<(T, Option<serde_json::Value>), YamlJsonError> {
     if contents.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
-        && serde_json::from_slice::<serde::de::IgnoredAny>(contents).is_ok()
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(contents)
     {
-        return serde_json::from_slice(contents)
-            .map(|doc| (doc, Cow::Borrowed(contents)))
-            .map_err(|e| (e.to_string(), Some((e.line(), e.column()))));
+        let retained = retain_value.then(|| val.clone());
+        return parse_value(val).map(|doc| (doc, retained)).map_err(|msg| (msg, Some((1, 1))));
     }
-    let json = yaml_slice_to_json_vec_with_location(contents)?;
-    match serde_json::from_slice(&json) {
-        Ok(doc) => Ok((doc, Cow::Owned(json))),
-        Err(error) => {
-            if let Ok(LegacyRuleYaml(value)) = yaml_serde::from_slice(contents)
-                && let Ok(json) = serde_json::to_vec(&value)
-                && let Ok(doc) = serde_json::from_slice(&json)
+    let val = yaml_slice_to_json_value_with_location(contents, YamlMode::Any)?;
+    let retained = retain_value.then(|| val.clone());
+    match parse_value(val) {
+        Ok(doc) => Ok((doc, retained)),
+        Err(error_msg) => {
+            if let Ok(legacy_val) =
+                yaml_slice_to_json_value_with_location(contents, YamlMode::LegacyRule)
             {
-                return Ok((doc, Cow::Owned(json)));
+                let retained = retain_value.then(|| legacy_val.clone());
+                if let Ok(doc) = parse_value(legacy_val) {
+                    return Ok((doc, retained));
+                }
             }
-            Err((strip_json_line_col(&error.to_string()).to_owned(), None))
+            Err((error_msg, None))
         }
     }
 }
@@ -620,20 +795,18 @@ fn load_yaml_rule_file(
     load_yaml_file_with(path, |mut reader| {
         let mut contents = Vec::new();
         reader.read_to_end(&mut contents)?;
-        let (rules, json) = parse_rule_document::<RawRules>(&contents)
-            .map_err(|(message, _)| anyhow::anyhow!(message))?;
-        if !load_policy {
-            return Ok((rules, None));
-        }
-        // Most rule files never request internal IPs. Skip the second parse unless the key
-        // appears anywhere in the bytes.
+        // Most rule files never request internal IPs. Skip retaining the parsed Value unless
+        // the key appears anywhere in the bytes.
         const POLICY_KEY: &[u8] = b"allow_internal_ips";
-        if !json.windows(POLICY_KEY.len()).any(|window| window == POLICY_KEY) {
+        let need_policy =
+            load_policy && contents.windows(POLICY_KEY.len()).any(|window| window == POLICY_KEY);
+        let (rules, retained) =
+            parse_rule_document_with(&contents, need_policy, RawRules::from_json_value)
+                .map_err(|(message, _)| anyhow::anyhow!(message))?;
+        let Some(value) = retained else {
             return Ok((rules, None));
-        }
-        // Parse a second view of the same bytes to retain the legacy RuleSyntax decoder and its
-        // diagnostics. The policy follows the rule at the same position in the document.
-        let policies: RawRulePolicies = serde_json::from_slice(&json)?;
+        };
+        let policies = RawRulePolicies::from_json_value(value)?;
         ensure!(
             policies.rules.len() == rules.rules.len(),
             "Rule policy entries do not line up with rule definitions"
@@ -737,8 +910,8 @@ mod tests {
 
     #[test]
     fn loads_betterleaks_toml_as_namespaced_custom_rules() {
-        let path =
-            std::env::temp_dir().join(format!("kingfisher-custom-{}.toml", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir()
+            .join(format!("kingfisher-custom-{}.toml", crate::crypto::uuid_v4()));
         std::fs::write(
             &path,
             r#"
@@ -773,7 +946,7 @@ components = [{ id = "component", optional = true }]
     #[test]
     fn directory_loading_ignores_unrelated_toml_files() {
         let directory =
-            std::env::temp_dir().join(format!("kingfisher-rules-dir-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("kingfisher-rules-dir-{}", crate::crypto::uuid_v4()));
         std::fs::create_dir(&directory).unwrap();
         std::fs::write(
             directory.join("rules.yml"),
@@ -817,7 +990,7 @@ regex = '''(toml_[A-Za-z0-9]+)'''
     #[test]
     fn directory_loading_filters_descendants_by_suffix_but_accepts_an_explicit_file() {
         let directory =
-            std::env::temp_dir().join(format!("kingfisher-rules-dir-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("kingfisher-rules-dir-{}", crate::crypto::uuid_v4()));
         let nested = directory.join("nested");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(directory.join(".gitignore"), "*\n").unwrap();

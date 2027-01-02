@@ -1,35 +1,40 @@
 //! Collection of small Liquid filters that make HTTP validations & API-signing templates easy
 
-mod crypto;
+pub(crate) mod crypto;
 mod microsoft_cask;
 
 pub use crypto::{TemplateWorkBudget, template_uses_crypto_filters};
 
+use aws_lc_rs::{
+    digest::{self, SHA256},
+    hmac::{self, HMAC_SHA1_FOR_LEGACY_USE_ONLY, HMAC_SHA256, HMAC_SHA384},
+};
 use base64::{Engine, engine::general_purpose};
 use crc32fast::Hasher;
-use hmac::{Hmac, KeyInit, Mac};
-use liquid_core::{
-    Error as LiquidError, Expression, Filter, FilterReflection, ParseFilter, Result, Runtime,
-    Value, ValueView, parser::ParameterReflection,
-};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use rand::{RngExt, distr::Alphanumeric};
-use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha384};
 use std::time::{SystemTime, UNIX_EPOCH};
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::crypto::{self as kf_crypto, pem};
+
+use crate::liquid::{
+    self, Error as LiquidError, Expression, Filter, FilterArguments, ParseFilter, Result, Runtime,
+    Value, ValueView,
+};
+
 pub(super) fn parse_positional_args(
-    mut args: liquid_core::parser::FilterArguments<'_>,
+    mut args: FilterArguments,
     filter: &str,
     min: usize,
     max: usize,
 ) -> Result<Vec<Expression>> {
-    if let Some((kw, _)) = args.keyword.next() {
-        return Err(LiquidError::with_msg(format!("{filter}: unexpected keyword argument `{kw}`")));
+    if args.keyword_len() > 0 {
+        return Err(LiquidError::with_msg(format!("{filter}: unexpected keyword argument")));
     }
-    let collected: Vec<Expression> = args.positional.collect();
+    let mut collected = Vec::new();
+    while let Some(expr) = args.next_positional() {
+        collected.push(expr);
+    }
     if collected.len() < min {
         return Err(LiquidError::with_msg(format!("{filter}: missing required argument")));
     }
@@ -39,13 +44,13 @@ pub(super) fn parse_positional_args(
     Ok(collected)
 }
 
-pub(super) fn eval_str_arg(expr: &Expression, runtime: &dyn Runtime) -> Result<String> {
-    Ok(expr.evaluate(runtime)?.to_kstr().into_string())
+pub(super) fn eval_str_arg(expr: &Expression, runtime: &Runtime<'_>) -> Result<String> {
+    Ok(expr.evaluate(runtime)?.to_kstr().into_owned())
 }
 
 pub(super) fn eval_opt_str_arg(
     expr: Option<&Expression>,
-    runtime: &dyn Runtime,
+    runtime: &Runtime<'_>,
 ) -> Result<Option<String>> {
     match expr {
         Some(expr) => Ok(Some(eval_str_arg(expr, runtime)?)),
@@ -53,7 +58,7 @@ pub(super) fn eval_opt_str_arg(
     }
 }
 
-pub(super) fn eval_int_arg(expr: &Expression, runtime: &dyn Runtime, filter: &str) -> Result<i64> {
+pub(super) fn eval_int_arg(expr: &Expression, runtime: &Runtime<'_>, filter: &str) -> Result<i64> {
     let val = expr.evaluate(runtime)?;
     val.as_scalar()
         .and_then(|s| s.to_integer())
@@ -62,7 +67,7 @@ pub(super) fn eval_int_arg(expr: &Expression, runtime: &dyn Runtime, filter: &st
 
 fn eval_opt_usize_arg(
     expr: Option<&Expression>,
-    runtime: &dyn Runtime,
+    runtime: &Runtime<'_>,
     filter: &str,
 ) -> Result<Option<usize>> {
     match expr {
@@ -150,7 +155,7 @@ fn encode_base36(value: u64) -> String {
 /// excessive memory allocation when evaluating untrusted custom rules.
 const MAX_FILTER_OUTPUT_LEN: usize = 4096;
 
-fn validate_filter_output_len(len: usize, filter: &str) -> Result<usize, LiquidError> {
+fn validate_filter_output_len(len: usize, filter: &str) -> Result<usize> {
     if len > MAX_FILTER_OUTPUT_LEN {
         return Err(LiquidError::with_msg(format!(
             "{filter} length {len} exceeds maximum allowed ({MAX_FILTER_OUTPUT_LEN})"
@@ -286,31 +291,6 @@ fn crc32_of(input: &dyn ValueView) -> u32 {
     hasher.finalize()
 }
 
-const PARAMS_REPLACE: &[ParameterReflection] = &[
-    ParameterReflection {
-        name: "from",
-        description: "The substring to search for.",
-        is_optional: false,
-    },
-    ParameterReflection {
-        name: "to",
-        description: "The string to replace it with.",
-        is_optional: false,
-    },
-];
-const PARAMS_CHARS: &[ParameterReflection] = &[ParameterReflection {
-    name: "chars",
-    description: "Characters to remove from the start of the input.",
-    is_optional: false,
-}];
-const PARAMS_KEY: &[ParameterReflection] =
-    &[ParameterReflection { name: "key", description: "Key", is_optional: false }];
-const PARAMS_OPT_LEN: &[ParameterReflection] = &[ParameterReflection {
-    name: "len",
-    description: "Optional output length",
-    is_optional: true,
-}];
-
 #[derive(Debug, Clone, Copy)]
 enum BuiltinKind {
     Replace,
@@ -420,62 +400,20 @@ impl BuiltinKind {
             _ => (0, 0),
         }
     }
-
-    const fn params(self) -> &'static [ParameterReflection] {
-        match self {
-            Self::Replace => PARAMS_REPLACE,
-            Self::LstripChars => PARAMS_CHARS,
-            Self::HmacSha256
-            | Self::HmacSha256B64Key
-            | Self::HmacSha1
-            | Self::HmacSha384
-            | Self::HmacSha384Hex
-            | Self::RsaSha256
-            | Self::JwtSign => PARAMS_KEY,
-            Self::RandomString
-            | Self::Suffix
-            | Self::Prefix
-            | Self::Sha256B32
-            | Self::Crc32Dec
-            | Self::Crc32Hex
-            | Self::Crc32LeB64
-            | Self::Base62
-            | Self::Base36 => PARAMS_OPT_LEN,
-            _ => &[],
-        }
-    }
 }
 
 #[derive(Clone)]
 struct BuiltinFilterParser(BuiltinKind);
 
-impl FilterReflection for BuiltinFilterParser {
+impl ParseFilter for BuiltinFilterParser {
     fn name(&self) -> &str {
         self.0.name()
     }
 
-    fn description(&self) -> &str {
-        self.0.name()
-    }
-
-    fn positional_parameters(&self) -> &'static [ParameterReflection] {
-        self.0.params()
-    }
-
-    fn keyword_parameters(&self) -> &'static [ParameterReflection] {
-        &[]
-    }
-}
-
-impl ParseFilter for BuiltinFilterParser {
-    fn parse(&self, args: liquid_core::parser::FilterArguments<'_>) -> Result<Box<dyn Filter>> {
+    fn parse(&self, args: FilterArguments) -> Result<Box<dyn Filter>> {
         let (min, max) = self.0.arity();
         let parsed = parse_positional_args(args, self.0.name(), min, max)?;
         Ok(Box::new(BuiltinFilter { kind: self.0, args: parsed }))
-    }
-
-    fn reflection(&self) -> &dyn FilterReflection {
-        self
     }
 }
 
@@ -492,7 +430,7 @@ impl std::fmt::Display for BuiltinFilter {
 }
 
 impl Filter for BuiltinFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
+    fn evaluate(&self, input: &dyn ValueView, runtime: &Runtime<'_>) -> Result<Value> {
         let filter = self.kind.name();
         match self.kind {
             BuiltinKind::Replace => {
@@ -507,9 +445,11 @@ impl Filter for BuiltinFilter {
             }
             BuiltinKind::HmacSha256 => {
                 let key = eval_str_arg(&self.args[0], runtime)?;
-                let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
-                mac.update(input.to_kstr().as_bytes());
-                Ok(Value::scalar(general_purpose::STANDARD.encode(mac.finalize().into_bytes())))
+                let tag = hmac::sign(
+                    &hmac::Key::new(HMAC_SHA256, key.as_bytes()),
+                    input.to_kstr().as_bytes(),
+                );
+                Ok(Value::scalar(general_purpose::STANDARD.encode(tag.as_ref())))
             }
             BuiltinKind::HmacSha256B64Key => {
                 let key_b64 = eval_str_arg(&self.args[0], runtime)?;
@@ -519,26 +459,30 @@ impl Filter for BuiltinFilter {
                             "hmac_sha256_b64key: invalid base64 key: {e}"
                         ))
                     })?;
-                let mut mac = Hmac::<Sha256>::new_from_slice(&key_bytes)
-                    .map_err(|e| LiquidError::with_msg(format!("hmac_sha256_b64key: {e}")))?;
-                mac.update(input.to_kstr().as_bytes());
-                Ok(Value::scalar(general_purpose::STANDARD.encode(mac.finalize().into_bytes())))
+                let tag = hmac::sign(
+                    &hmac::Key::new(HMAC_SHA256, &key_bytes),
+                    input.to_kstr().as_bytes(),
+                );
+                Ok(Value::scalar(general_purpose::STANDARD.encode(tag.as_ref())))
             }
             BuiltinKind::HmacSha1 => {
                 let key = eval_str_arg(&self.args[0], runtime)?;
-                let mut mac = Hmac::<Sha1>::new_from_slice(key.as_bytes()).unwrap();
-                mac.update(input.to_kstr().as_bytes());
-                Ok(Value::scalar(general_purpose::STANDARD.encode(mac.finalize().into_bytes())))
+                let tag = hmac::sign(
+                    &hmac::Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_bytes()),
+                    input.to_kstr().as_bytes(),
+                );
+                Ok(Value::scalar(general_purpose::STANDARD.encode(tag.as_ref())))
             }
             BuiltinKind::HmacSha384 | BuiltinKind::HmacSha384Hex => {
                 let key = eval_str_arg(&self.args[0], runtime)?;
-                let mut mac = Hmac::<Sha384>::new_from_slice(key.as_bytes()).unwrap();
-                mac.update(input.to_kstr().as_bytes());
-                let bytes = mac.finalize().into_bytes();
+                let tag = hmac::sign(
+                    &hmac::Key::new(HMAC_SHA384, key.as_bytes()),
+                    input.to_kstr().as_bytes(),
+                );
                 let out = if matches!(self.kind, BuiltinKind::HmacSha384) {
-                    general_purpose::STANDARD.encode(bytes)
+                    general_purpose::STANDARD.encode(tag.as_ref())
                 } else {
-                    hex::encode(bytes)
+                    kingfisher_core::hex::encode(tag.as_ref())
                 };
                 Ok(Value::scalar(out))
             }
@@ -547,9 +491,7 @@ impl Filter for BuiltinFilter {
                     .or_else(|| input.to_kstr().parse().ok())
                     .unwrap_or(32);
                 let n = validate_filter_output_len(n, filter)?;
-                let value: String =
-                    rand::rng().sample_iter(&Alphanumeric).take(n).map(char::from).collect();
-                Ok(Value::scalar(value))
+                Ok(Value::scalar(kf_crypto::random_alphanumeric(n)))
             }
             BuiltinKind::Suffix | BuiltinKind::Prefix => {
                 let text = input.to_kstr();
@@ -584,15 +526,17 @@ impl Filter for BuiltinFilter {
             BuiltinKind::MicrosoftCaskChecksumValid => {
                 Ok(Value::scalar(microsoft_cask::checksum_valid(input.to_kstr().as_bytes())))
             }
-            BuiltinKind::Sha256 => {
-                Ok(Value::scalar(hex::encode(Sha256::digest(input.to_kstr().as_bytes()))))
-            }
+            BuiltinKind::Sha256 => Ok(Value::scalar(kingfisher_core::hex::encode(digest::digest(
+                &SHA256,
+                input.to_kstr().as_bytes(),
+            )))),
             BuiltinKind::Sha256B32 => {
                 let len = eval_opt_usize_arg(self.args.first(), runtime, filter)?
                     .map(|len| validate_filter_output_len(len, filter))
                     .transpose()?;
-                let mut encoded =
-                    encode_rfc4648_base32_padded(&Sha256::digest(input.to_kstr().as_bytes()));
+                let mut encoded = encode_rfc4648_base32_padded(
+                    digest::digest(&SHA256, input.to_kstr().as_bytes()).as_ref(),
+                );
                 if let Some(len) = len {
                     match encoded.len().cmp(&len) {
                         std::cmp::Ordering::Greater => encoded.truncate(len),
@@ -733,7 +677,7 @@ impl Filter for BuiltinFilter {
                     MONTHS[usize::from(m - 1)],
                 )))
             }
-            BuiltinKind::Uuid => Ok(Value::scalar(Uuid::new_v4().to_string())),
+            BuiltinKind::Uuid => Ok(Value::scalar(kf_crypto::uuid_v4())),
         }
     }
 }
@@ -745,25 +689,13 @@ macro_rules! pub_filter_parser {
             #[derive(Debug, Clone, Default)]
             pub struct $name;
 
-            impl FilterReflection for $name {
-                fn name(&self) -> &str { BuiltinKind::$kind.name() }
-                fn description(&self) -> &str { BuiltinKind::$kind.name() }
-                fn positional_parameters(&self) -> &'static [ParameterReflection] {
-                    BuiltinKind::$kind.params()
-                }
-                fn keyword_parameters(&self) -> &'static [ParameterReflection] { &[] }
-            }
-
             impl ParseFilter for $name {
-                fn parse(
-                    &self,
-                    args: liquid_core::parser::FilterArguments<'_>,
-                ) -> Result<Box<dyn Filter>> {
-                    BuiltinFilterParser(BuiltinKind::$kind).parse(args)
+                fn name(&self) -> &str {
+                    BuiltinKind::$kind.name()
                 }
 
-                fn reflection(&self) -> &dyn FilterReflection {
-                    self
+                fn parse(&self, args: FilterArguments) -> Result<Box<dyn Filter>> {
+                    BuiltinFilterParser(BuiltinKind::$kind).parse(args)
                 }
             }
         )+
@@ -781,7 +713,7 @@ macro_rules! pub_zero_arg_filter {
             }
 
             impl Filter for $name {
-                fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
+                fn evaluate(&self, input: &dyn ValueView, runtime: &Runtime<'_>) -> Result<Value> {
                     BuiltinFilter { kind: BuiltinKind::$kind, args: Vec::new() }
                         .evaluate(input, runtime)
                 }
@@ -912,14 +844,12 @@ pub(crate) fn register_checksum_filters(
 #[cfg(test)]
 mod tests {
     use base64::engine::general_purpose;
-    use hmac::{Hmac, KeyInit, Mac};
-    use liquid::{ParserBuilder, object};
     use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
     use regex::Regex;
-    use sha1::Sha1;
-    use sha2::{Digest, Sha256, Sha384};
+    use sha2::Sha256;
 
     use super::*;
+    use crate::liquid::{ParserBuilder, object};
 
     fn parser() -> liquid::Parser {
         // Build a Liquid parser with stdlib + all custom filters
@@ -1006,7 +936,7 @@ mod tests {
 
     #[test]
     fn sha256_filter() {
-        let expect = hex::encode(Sha256::digest(b"hello"));
+        let expect = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
         assert_eq!(render(r#"{{ "hello" | sha256 }}"#), expect);
     }
 
@@ -1117,9 +1047,8 @@ mod tests {
     fn hmac_sha1_filter() {
         let key = b"key1";
         let data = b"data";
-        let mut mac = Hmac::<Sha1>::new_from_slice(key).unwrap();
-        mac.update(data);
-        let expect = general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+        let tag = hmac::sign(&hmac::Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, key), data);
+        let expect = general_purpose::STANDARD.encode(tag.as_ref());
 
         assert_eq!(render(r#"{{ "data" | hmac_sha1: "key1" }}"#), expect);
     }
@@ -1323,10 +1252,8 @@ mod tests {
     fn hmac_sha256_filter() {
         let key = b"secret";
         let data = b"hi!";
-        // expected value
-        let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
-        mac.update(data);
-        let expect = general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+        let tag = hmac::sign(&hmac::Key::new(HMAC_SHA256, key), data);
+        let expect = general_purpose::STANDARD.encode(tag.as_ref());
 
         assert_eq!(render(r#"{{ "hi!" | hmac_sha256: "secret" }}"#), expect);
     }
@@ -1338,9 +1265,8 @@ mod tests {
         let b64_key = general_purpose::STANDARD.encode(raw_key);
 
         let data = b"hello azure";
-        let mut mac = Hmac::<Sha256>::new_from_slice(raw_key).unwrap();
-        mac.update(data);
-        let expect = general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+        let tag = hmac::sign(&hmac::Key::new(HMAC_SHA256, raw_key), data);
+        let expect = general_purpose::STANDARD.encode(tag.as_ref());
 
         let template = format!(r#"{{{{ "hello azure" | hmac_sha256_b64key: "{b64_key}" }}}}"#);
         assert_eq!(render(&template), expect);
@@ -1350,27 +1276,18 @@ mod tests {
     fn hmac_sha384_filter() {
         let key = b"topsecret";
         let data = b"payload";
-        let mut mac = Hmac::<Sha384>::new_from_slice(key).unwrap();
-        mac.update(data);
-        let expect = general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+        let tag = hmac::sign(&hmac::Key::new(HMAC_SHA384, key), data);
+        let expect = general_purpose::STANDARD.encode(tag.as_ref());
 
         assert_eq!(render(r#"{{ "payload" | hmac_sha384: "topsecret" }}"#), expect);
     }
 
     #[test]
     fn hmac_sha384_hex_filter() {
-        use std::fmt::Write as _;
-
         let key = b"topsecret";
         let data = b"payload";
-        let mut mac = Hmac::<Sha384>::new_from_slice(key).unwrap();
-        mac.update(data);
-
-        let bytes = mac.finalize().into_bytes();
-        let mut expect = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            let _ = write!(&mut expect, "{byte:02x}");
-        }
+        let tag = hmac::sign(&hmac::Key::new(HMAC_SHA384, key), data);
+        let expect = kingfisher_core::hex::encode(tag.as_ref());
 
         assert_eq!(render(r#"{{ "payload" | hmac_sha384_hex: "topsecret" }}"#), expect);
     }

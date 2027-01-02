@@ -28,13 +28,60 @@ a TLS tunnel and traffic that bypasses the proxy are not observed.
 
 ## Published results
 
-The November 20, 2026 benchmark used Kingfisher 2.20.0, TruffleHog 3.100.0,
-and Gitleaks 8.30.1 across nine repositories. See the [runtime results](../COMPARISON.md#runtime-comparison-seconds)
-and the [three-tool chart](../runtime-comparison.png).
-That runtime run used `-trufflehog-in-place`. Its published network table came
-from a separate single-trial run with a rejecting proxy. The current harness
-forwards traffic and measures five trials, so its validation mode does not
-reproduce those blocked attempts.
+The [December 2026 report](results/2026-12/comparison_20261231-095232.md) includes
+individual trial times, Git revisions and the medians behind the [three-tool chart](../runtime-comparison.png)
+and the [separate NoseyParker comparison](../COMPARISON.md#kingfisher-vs-noseyparker).
+These are detection-only measurements on the same Apple M4 Max with 16 logical CPUs and 48 GiB RAM.
+
+- **December 31, macOS 27.2.1** — Kingfisher 2.26.0 ran five sequential passes
+  through all nine clones. Each scan used a fresh process
+  with the [Kingfisher detection command](#scanner-command-lines), default concurrency,
+  archive extraction and Base64 decoding. A monotonic clock measured process launch to
+  exit, including JSON output to a temporary file. The runner checked exit codes and
+  audit summaries after timing. It used no proxy or live validation.
+- **November 20, macOS 27.2** — The archived trials measured Kingfisher 2.20.0,
+  TruffleHog 3.100.0 and Gitleaks 8.30.1 using the harness with `-validate=false`
+  and `-trufflehog-in-place`. Tool order rotated across five trials. A successful
+  rerun replaced a GitLab TruffleHog trial after disk space was restored. NoseyParker
+  0.24.0 ran separately, five times per repository with a fresh datastore each time.
+  Only its timings are taken from that separate session. Both charts use the same
+  Kingfisher 2.26.0 default scans.
+
+HEAD, sorted ref digests, shallow status and Git status matched across sessions. The
+Linux checkout had pre-existing changes. Matching status cannot prove identical
+contents for modified files. OS updates, caching and other system load can also
+affect comparisons across dates. Neither session cleared filesystem caches between
+scans. Reported totals sum the unrounded per-repository medians. To calculate the
+median speedup, divide the 2.20.0 median by the 2.26.0 median for each repository
+and take the median of those nine ratios. This gives each repository equal weight.
+The change in total seconds gives longer scans more weight.
+
+The November network table came from a separate single-trial run with a rejecting
+proxy. The current harness forwards traffic and measures five trials, so validation
+mode does not reproduce those blocked attempts.
+
+### Binary size measurements
+
+The [raw byte counts](results/2026-12/binary-sizes.csv) distinguish the download
+archive, the executable extracted from it and the executable after UPX unpacking.
+The [size comparison](../COMPARISON.md#binary-size-comparison) uses decimal MB.
+These measurements are independent of the runtime trials.
+
+- **Kingfisher 2.26.0** was benchmarked locally with Rust 1.99.0. We measured the
+  `kingfisher` or `kingfisher.exe` member of each archive. We built both Linux
+  targets on Alpine 3.23 with musl, cross-compiling x64 from arm64 with the
+  release optimization and linker flags. The Windows builds used
+  `make windows-x64` in MINGW64 and `make windows-arm64` in CLANGARM64 on
+  Windows 11 ARM64.
+- **Gitleaks 8.30.1** and **TruffleHog 3.100.2** use official release archives.
+  We checked them against the [Gitleaks checksums](https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_checksums.txt)
+  and [TruffleHog checksums](https://github.com/trufflesecurity/trufflehog/releases/download/v3.100.2/trufflehog_3.100.2_checksums.txt).
+  Only TruffleHog's Linux executables use UPX. We measured each original file,
+  then ran `upx -d` on a copy with UPX 5.3.0 and measured the result.
+
+The Kingfisher 2.24.0 executable sizes come from commit `967c62b3`.
+For x64 and arm64 respectively, the executable sizes were 22.0 and 18.0 MB on
+Linux, 19.7 and 15.8 MB on macOS, and 22.9 and 18.7 MB on Windows.
 
 ### Audit before publishing
 
@@ -188,6 +235,15 @@ gitleaks git "$REPO" --report-format json --report-path "$RAW" \
   --exit-code 0 --log-opts="--all --full-history"
 ```
 
+For the published TruffleHog trials, add `--trust-local-git-config` as described
+below. Only use it on trusted clones. For the separate NoseyParker comparison, set
+`$DATASTORE` to a fresh path outside the repository for each trial.
+
+```bash
+noseyparker scan --git-history full --progress never --max-file-size 256 \
+  --datastore "$DATASTORE" "$REPO"
+```
+
 **Separate validation-enabled run:**
 
 ```bash
@@ -226,12 +282,22 @@ extraction and Base64 decoding enabled for Kingfisher. The output is
 `runtime-comparison-<timestamp>-with-nosey-parker.png`.
 
 Charts display tool versions below the legend names, dropping a zero patch
-number for Kingfisher. Arrow labels bold **faster** when Kingfisher wins.
+number for Kingfisher. Arrows show the percentage of elapsed time saved relative
+to the fastest competing median.
 The saved scan month appears below the title. Reports can supply `Scan date` in
 `January 2, 2006` format, `Analysis month` in `January 2006` format, or a dated
 report heading. For median runtimes, a line such as
 `Trials per tool per repository: 5` adds the trial count to the subtitle.
-Reports without a count show the scan month alone.
+Reports without a count show the scan month alone. When the other scanners
+were timed on a different date, include `Baseline date: November 20, 2026`
+with the appropriate date. The subtitle then identifies both months.
+
+Rebuild the two published charts from this directory without reading any findings.
+
+```bash
+go run main.go -chart-from results/2026-12
+go run main.go -chart-from results/2026-12 -nosey-parker-chart
+```
 
 ### Flags
 

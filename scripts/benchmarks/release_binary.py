@@ -3,7 +3,7 @@
 
 import argparse
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 import hashlib
 import io
@@ -199,8 +199,8 @@ def scan(binary, workload, environment, report=None):
     return measured_run(command, environment)
 
 
-def measured_run(command, environment):
-    """Run a scan and return its wall time, CPU time, and peak memory."""
+def measured_run(command, environment, *, pipe_from=None, stdout=subprocess.DEVNULL, success=(0, 200)):
+    """Measure the CLI, optionally feeding a file through a real stdin pipe."""
     binary = command[0]
     if sys.platform == "darwin":
         command = ["/usr/bin/time", "-l", *command]
@@ -210,7 +210,12 @@ def measured_run(command, environment):
         command = ["time", "-f", "kingfisher-bench-rss-kib=%M", "--", *command]
     with tempfile.TemporaryFile() as stderr:
         start = time.perf_counter()
-        with subprocess.Popen(command, env=environment, stdout=subprocess.DEVNULL, stderr=stderr) as child:
+        stdin = subprocess.PIPE if pipe_from is not None else None
+        with subprocess.Popen(command, env=environment, stdin=stdin, stdout=stdout, stderr=stderr) as child:
+            if pipe_from is not None:
+                # Collect the CLI exit status and diagnostics even on early EOF.
+                with suppress(BrokenPipeError), child.stdin:
+                    shutil.copyfileobj(pipe_from, child.stdin, length=1 << 20)
             if sys.platform == "win32":
                 child.wait()
                 finished = time.perf_counter()
@@ -225,7 +230,7 @@ def measured_run(command, environment):
             metrics["wall_seconds"] = finished - start
             stderr.seek(0)
             diagnostics = stderr.read().decode(errors="replace")
-            if child.returncode not in (0, 200):
+            if child.returncode not in success:
                 raise RuntimeError(f"{binary} exited {child.returncode}\n{diagnostics}")
     if sys.platform == "darwin":
         resident = re.search(r"(?m)^\s*(\d+)\s+maximum resident set size$", diagnostics)

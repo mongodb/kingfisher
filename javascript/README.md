@@ -26,18 +26,18 @@
 Git history with the same Rust engine and rule catalog used by Kingfisher's CLI
 and Python SDK—directly inside your Node.js process.
 
-The prepared **stable SDK release 1.1.5** includes faster cold Vectorscan rule-cache
-compilation and smaller compiled caches. SDK 1.1.0 introduced cryptographic
-authentication helpers in Liquid and Betterleaks expressions. The SDK includes
-ESM, CommonJS and TypeScript declarations.
+The prepared **stable SDK release 1.1.6** ships Kingfisher's pure-Rust SIMD matching
+engine (retiring Vectorscan) for millisecond startup with no disk cache. SDK 1.1.0
+introduced cryptographic authentication helpers in Liquid and Betterleaks expressions.
+The SDK includes ESM, CommonJS and TypeScript declarations.
 
 **No Git executable required.** The SDK reads local Git history and staged changes
 directly from the repository.
 
 ## Why Kingfisher?
 
-- **Native detection, async APIs.** Rust and Vectorscan/Hyperscan do the matching;
-  native operations run off the Node.js event loop.
+- **Native detection, async APIs.** Pure-Rust 6-lane SIMD gating and lazy `regex-automata`
+  confirmation do the matching; native operations run off the Node.js event loop.
 - **Hundreds of built-in rules.** Detect cloud keys, AI tokens, developer-platform
   credentials, database connection strings and more. Add your own YAML or
   Betterleaks TOML rules without replacing the built-in catalog.
@@ -306,4 +306,4 @@ recipe explains its inputs, side effects and expected output.
 ## License
 
 **Apache 2.0.** See [LICENSE](https://github.com/mongodb/kingfisher/blob/main/LICENSE).
-Each native platform package includes attribution for its Rust dependencies, Vectorscan, and bundled rule data in `THIRD_PARTY_NOTICES`.
+Each native platform package includes attribution for its Rust dependencies and bundled rule data in `THIRD_PARTY_NOTICES`.

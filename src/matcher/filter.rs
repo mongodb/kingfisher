@@ -1,9 +1,8 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 
 use http::StatusCode;
-use regex::bytes::Regex;
-use rustc_hash::{FxHashMap, FxHashSet};
-use tracing::debug;
+use kingfisher_core::fx_hash::{FxHashMap, FxHashSet};
+use log::debug;
 
 use crate::{
     blob::Blob,
@@ -12,25 +11,30 @@ use crate::{
     location::OffsetSpan,
     rule_profiling::{ConcurrentRuleProfiler, RuleTimer},
     rules::rule::{Rule, Validation},
-    safe_list::{UserSafeList, is_safe_match_reason, is_user_match},
+    safe_list::{UserSafeList, is_safe_match, is_user_match},
 };
 
 use super::{
-    BlobMatch, BlobSource, MatchFilters, RAW_MATCH_LOOKBACK, RawMatch,
+    BlobMatch, BlobSource, MatchFilters,
     captures::SerializableCaptures,
     dedup::{compute_match_key, record_match},
 };
 
-// Re-use the canonical secret capture selection from kingfisher-scanner.
+// Re-use the canonical secret capture selection and meta-matching primitives from kingfisher-scanner.
 use kingfisher_rules::{
-    RulesDatabase,
+    MetaMatcher, RulesDatabase,
     betterleaks_filter::{
         BetterleaksFilterContext, BetterleaksFilterFragment, BetterleaksFilterLineCache,
         BetterleaksFilterPrefix,
     },
+    gate::Search,
 };
-use kingfisher_scanner::primitives::{
-    MatchSpans, check_pattern_requirements, check_uri_validation, find_secret_capture_with_group,
+use kingfisher_scanner::{
+    ScanControl,
+    primitives::{
+        MatchSpans, check_pattern_requirements_meta, check_uri_validation_meta,
+        for_each_gate_match, named_captures_meta,
+    },
 };
 
 #[derive(Default)]
@@ -38,7 +42,64 @@ pub(crate) struct BetterleaksFilterCaches<'s> {
     line_cache: BetterleaksFilterLineCache,
     line_index: std::cell::OnceCell<kingfisher_scanner::__cli_internals::LineIndex<'s>>,
     fragment_raw: std::cell::OnceCell<std::borrow::Cow<'s, str>>,
-    line_text: FxHashMap<(usize, usize), std::borrow::Cow<'s, str>>,
+    last_single_line: Option<(usize, usize, std::borrow::Cow<'s, str>)>,
+    line_bound_misses: u8,
+}
+
+impl<'s> BetterleaksFilterCaches<'s> {
+    /// Compute line bounds and text for `start..end` without building a full-blob
+    /// `LineIndex` or converting the full blob to UTF-8 unless needed.
+    #[inline]
+    fn line_bounds_and_text(
+        &mut self,
+        source_bytes: &'s [u8],
+        start: usize,
+        end: usize,
+        uses_fragment_raw: bool,
+    ) -> (usize, usize, Option<std::borrow::Cow<'s, str>>) {
+        let clamped_start = start.min(source_bytes.len());
+        let clamped_end = end.min(source_bytes.len());
+
+        // Single-line fast path: if `(ls, le)` contains no '\n', every sub-span within it
+        // shares the exact same line bounds and converted line text (O(1) on minified lines).
+        if let Some((ls, le, _)) = &self.last_single_line
+            && clamped_start >= *ls
+            && clamped_end <= *le
+        {
+            return (*ls, *le, None);
+        }
+
+        let (ls, le) = if let Some(idx) = self.line_index.get() {
+            idx.bounds(clamped_start, clamped_end)
+        } else if source_bytes.len() > 16 * 1024 && self.line_bound_misses >= 8 {
+            let idx = self
+                .line_index
+                .get_or_init(|| kingfisher_scanner::__cli_internals::LineIndex::new(source_bytes));
+            idx.bounds(clamped_start, clamped_end)
+        } else {
+            self.line_bound_misses = self.line_bound_misses.saturating_add(1);
+            let ls = memchr::memrchr(b'\n', &source_bytes[..clamped_start]).map_or(0, |i| i + 1);
+            let le = memchr::memchr(b'\n', &source_bytes[clamped_end..])
+                .map_or(source_bytes.len(), |i| clamped_end + i);
+            (ls, le)
+        };
+
+        if uses_fragment_raw {
+            let frag = self.fragment_raw.get_or_init(|| String::from_utf8_lossy(source_bytes));
+            if let std::borrow::Cow::Borrowed(text) = frag {
+                return (ls, le, Some(std::borrow::Cow::Borrowed(&text[ls..le])));
+            }
+        }
+
+        let is_single_line = memchr::memchr(b'\n', &source_bytes[ls..le]).is_none();
+        let converted = String::from_utf8_lossy(&source_bytes[ls..le]);
+        if is_single_line {
+            self.last_single_line = Some((ls, le, converted));
+            (ls, le, None)
+        } else {
+            (ls, le, Some(converted))
+        }
+    }
 }
 
 /// Check an example with the same capture selection and content filters used during scanning.
@@ -69,6 +130,9 @@ fn rule_matches_example_with_substring_filter(
     example: &[u8],
     respect_ignore_if_contains: bool,
 ) -> bool {
+    let Ok(matcher) = rules_db.matcher(rule_index) else {
+        return false;
+    };
     let blob = Blob::from_bytes(example.to_vec());
     let mut matches = Vec::new();
     let sources = [BlobSource {
@@ -80,11 +144,10 @@ fn rule_matches_example_with_substring_filter(
         rules_db,
         &blob,
         &rules_db.rules()[rule_index],
-        &rules_db.anchored_regexes()[rule_index],
-        0,
-        example.len(),
+        matcher,
+        #[allow(clippy::single_range_in_vec_init)]
+        Search::Windows(vec![0..example.len()]),
         &mut matches,
-        None,
         &mut FxHashMap::default(),
         rule_index,
         &mut FxHashSet::default(),
@@ -96,8 +159,6 @@ fn rule_matches_example_with_substring_filter(
         None,
         &MatchFilters::new(InlineIgnoreConfig::disabled(), respect_ignore_if_contains),
         &std::sync::OnceLock::new(),
-        false,
-        None,
         None,
         &mut BetterleaksFilterCaches::default(),
     );
@@ -108,21 +169,33 @@ fn rule_matches_example_with_substring_filter(
 // Entropy and safe-list check
 // -------------------------------------------------------------------------------------------------
 
-/// Returns `Some(entropy)` if the match passes entropy and safe-list checks,
-/// `None` if it should be skipped.
+/// Returns `Some(Some(entropy))` when entropy was computed and passed,
+/// `Some(None)` when `min_entropy <= 0.0` passed without computing full Shannon entropy
+/// (deferring exact calculation until the match survives all filters), or `None` if skipped.
 fn check_entropy_and_safelist(
     entropy_bytes: &[u8],
     full_bytes: &[u8],
     min_entropy: f32,
     use_builtin_safe_list: bool,
     user_safe_list: &UserSafeList,
-) -> Option<f32> {
-    let calculated_entropy = calculate_shannon_entropy(entropy_bytes);
-    if calculated_entropy <= min_entropy {
-        debug!("Skipping match: entropy {} <= min_entropy {}", calculated_entropy, min_entropy);
+) -> Option<Option<f32>> {
+    let calculated_entropy = if min_entropy < 0.0 {
         None
-    } else if use_builtin_safe_list && let Some(reason) = is_safe_match_reason(entropy_bytes) {
-        debug!("Skipping match: safe-list match - {reason}");
+    } else if min_entropy == 0.0 {
+        if entropy_bytes.is_empty() || entropy_bytes.iter().all(|&b| b == entropy_bytes[0]) {
+            debug!("Skipping match: entropy 0 <= min_entropy {}", min_entropy);
+            return None;
+        }
+        None
+    } else {
+        let e = calculate_shannon_entropy(entropy_bytes);
+        if e <= min_entropy {
+            debug!("Skipping match: entropy {} <= min_entropy {}", e, min_entropy);
+            return None;
+        }
+        Some(e)
+    };
+    if use_builtin_safe_list && is_safe_match(entropy_bytes) {
         None
     } else if user_safe_list.is_match(entropy_bytes, full_bytes)
         || is_user_match(entropy_bytes, full_bytes)
@@ -146,7 +219,8 @@ pub(super) fn source_attributes(
 ) -> BTreeMap<String, String> {
     use crate::origin::Origin;
     let needs = |name: &str| requested.contains(name) || requested.contains("*");
-    let mut attributes = BTreeMap::from([("path".into(), path.to_owned())]);
+    let mut attributes = BTreeMap::new();
+    attributes.insert("path".into(), path.to_owned());
     match origin {
         Origin::File(file) => {
             if needs("resource") {
@@ -213,8 +287,12 @@ pub(super) fn source_attributes(
                             );
                         }
                         if needs("git.date")
-                            && let Ok(time) = gix::date::parse(author.time, None)
-                            && let Ok(date) = jiff::Timestamp::from_second(time.seconds)
+                            && let Some(seconds) = author
+                                .time
+                                .split_ascii_whitespace()
+                                .next()
+                                .and_then(|s| s.parse::<i64>().ok())
+                            && let Ok(date) = jiff::Timestamp::from_second(seconds)
                         {
                             attributes
                                 .insert("git.date".into(), crate::util::format_rfc3339_secs(date));
@@ -229,7 +307,7 @@ pub(super) fn source_attributes(
                     attributes.insert("git.remote_url".into(), remote.to_string());
                 }
                 if needs("git.platform")
-                    && let Ok(url) = url::Url::parse(&remote)
+                    && let Ok(url) = kingfisher_core::url::Url::parse(&remote)
                 {
                     let platform = match url.host_str().unwrap_or_default() {
                         "github.com" => "github",
@@ -258,30 +336,25 @@ pub(super) fn source_attributes(
 }
 
 /// Callers check the source path before confirmation. Examples intentionally skip that gate.
-/// Cache only the fallback search, scoped to this rule and the complete raw or decoded buffer.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn filter_match<'b, 's>(
     rules_db: &RulesDatabase,
     blob: &'b Blob,
     rule: &Arc<Rule>,
-    re: &Regex,
-    start: usize,
-    end: usize,
+    matcher: &MetaMatcher,
+    search: Search,
     matches: &mut Vec<BlobMatch<'b>>,
-    full_matches: Option<&mut FxHashMap<usize, MatchSpans>>,
     previous_matches: &mut FxHashMap<usize, MatchSpans>,
     rule_id: usize,
     seen_matches: &mut FxHashSet<u64>,
     source_keyword_match: &mut Option<bool>,
-    ts_match: Option<&'s [u8]>,
+    decoded_override: Option<(&'s [u8], usize)>,
     is_base64: bool,
     _redact: bool,
     sources: &[BlobSource<'_>],
     profiler: Option<&Arc<ConcurrentRuleProfiler>>,
     filters: &MatchFilters,
     inline_ignore_index: &std::sync::OnceLock<InlineIgnoreIndex>,
-    bounded_confirmation: bool,
-    candidate_index: Option<&kingfisher_scanner::primitives::CandidateMatchIndex>,
     max_matches: Option<usize>,
     filter_caches: &mut BetterleaksFilterCaches<'s>,
 ) -> bool
@@ -301,658 +374,309 @@ where
     let primary_filename = sources.first().map_or("", |source| source.filename.as_ref());
     let mut timer = profiler
         .map(|p| RuleTimer::new(p, rule.id(), rule.name(), &rule.syntax.pattern, primary_filename));
-    let mut full_matches = full_matches;
 
     let initial_len = matches.len();
-
     let blob_bytes = blob.bytes();
-    let default_slice = &blob_bytes[start..end];
-    let haystack = ts_match.unwrap_or(default_slice);
-    let source_bytes: &'s [u8] = ts_match.unwrap_or(blob_bytes);
-    let source_offset = if ts_match.is_some() { 0 } else { start };
-    let filter_fragment = std::cell::OnceCell::new();
-    let mut confirmed = false;
-
-    let (captures, capture_haystack, capture_offset) = if bounded_confirmation && ts_match.is_none()
-    {
-        kingfisher_scanner::__cli_internals::confirm_bounded(
-            rules_db,
-            rule_id,
-            re,
-            candidate_index,
-            blob_bytes,
-            start,
-            end,
-        )
-    } else if let Some(index) = candidate_index {
-        (
-            kingfisher_scanner::__cli_internals::confirm(
-                index,
-                re,
-                if rules_db.confirmation_prefix_stable(rule_id) {
-                    None
-                } else {
-                    rules_db.endpoint_regex(rule_id)
-                },
-                haystack,
-                start,
-            ),
-            haystack,
-            start,
-        )
-    } else {
-        (
-            kingfisher_scanner::__cli_internals::IndexedCaptures::replay(
-                re,
-                haystack,
-                rules_db.replay_regex(rule_id),
-            ),
-            haystack,
-            start,
-        )
+    let (source_bytes, capture_offset): (&'s [u8], usize) = match decoded_override {
+        Some((decoded, outer_start)) => (decoded, outer_start),
+        None => (blob_bytes, 0),
     };
-    for captures in captures {
-        if max_matches.is_some_and(|limit| matches.len() >= limit) {
-            break;
-        }
-        let full_capture = captures.get(0).unwrap();
-        let match_start = capture_offset + full_capture.start();
-        let match_end = capture_offset + full_capture.end();
-        // confirmation_needs_wider_window relies on rejecting interior matches.
-        if bounded_confirmation && ((start > 0 && match_start == start) || match_end != end) {
-            continue;
-        }
-        confirmed = true;
-        let full_capture_offset_span = OffsetSpan::from_range(match_start..match_end);
-        if let Some(full_matches) = full_matches.as_deref_mut()
-            && !record_match(full_matches, rule_id, full_capture_offset_span)
-        {
-            continue;
-        }
-        let matching_input_for_entropy =
-            find_secret_capture_with_group(re, &captures, rule.betterleaks_secret_group());
+    let mut confirmed = false;
+    let unlimited = ScanControl::default();
 
-        let min_entropy = rule.min_entropy();
-        let entropy_bytes = matching_input_for_entropy.as_bytes();
-        let full_bytes = full_capture.as_bytes();
-        // A capture can end inside a UTF-8 character. Its lossy keyword match may
-        // succeed even when the whole buffer fails, so always retain the local check.
-        if !rule.matches_keywords(full_bytes)
-            && !*source_keyword_match
-                .get_or_insert_with(|| rule.matches_keywords(ts_match.unwrap_or(blob_bytes)))
-        {
-            continue;
-        }
+    let _ = for_each_gate_match(
+        matcher,
+        source_bytes,
+        search,
+        rule.betterleaks_secret_group(),
+        false,
+        &unlimited,
+        |captures,
+         full_span,
+         secret_span|
+         -> Result<ControlFlow<()>, kingfisher_scanner::ScanAborted> {
+            if max_matches.is_some_and(|limit| matches.len() >= limit) {
+                return Ok(ControlFlow::Break(()));
+            }
+            confirmed = true;
+            let full_bytes = &source_bytes[full_span.range()];
+            let entropy_bytes = &source_bytes[secret_span.range()];
+            let full_capture_offset_span = OffsetSpan::from_range(
+                (capture_offset + full_span.start)..(capture_offset + full_span.end),
+            );
 
-        // Check entropy and safe-listing
-        let Some(calculated_entropy) = check_entropy_and_safelist(
-            entropy_bytes,
-            full_bytes,
-            min_entropy,
-            filters.use_builtin_safe_list,
-            &filters.user_safe_list,
-        ) else {
-            continue;
-        };
-
-        // Check pattern requirements
-        if !check_pattern_requirements(
-            rule,
-            re,
-            &captures,
-            full_bytes,
-            entropy_bytes,
-            filters.respect_ignore_if_contains,
-        ) {
-            continue;
-        }
-
-        let is_betterleaks_rule = rules_db.is_betterleaks_rule(rule_id);
-        let filter_discarded = rule.betterleaks_filter().is_some_and(|expression| {
-            let secret = String::from_utf8_lossy(entropy_bytes);
-            let expression = match rules_db.evaluate_betterleaks_filter_prefix(expression, &secret)
+            // A capture can end inside a UTF-8 character. Its lossy keyword match may
+            // succeed even when the whole buffer fails, so retain the local check unless
+            // the whole buffer already matched (e.g., enforced by Gate::scan).
+            if *source_keyword_match != Some(true)
+                && !rule.matches_keywords(full_bytes)
+                && !*source_keyword_match.get_or_insert_with(|| rule.matches_keywords(source_bytes))
             {
-                Ok(Some(BetterleaksFilterPrefix::Complete(outcome))) => return outcome.discard,
-                Ok(Some(BetterleaksFilterPrefix::Remainder(expression))) => expression,
-                Ok(None) => expression,
-                Err(error) => {
-                    debug!(rule_id = rule.id(), %error, "Betterleaks filter evaluation failed");
-                    return false;
-                }
+                return Ok(ControlFlow::Continue(()));
+            }
+
+            // Check entropy and safe-listing
+            let Some(calculated_entropy) = check_entropy_and_safelist(
+                entropy_bytes,
+                full_bytes,
+                rule.min_entropy(),
+                filters.use_builtin_safe_list,
+                &filters.user_safe_list,
+            ) else {
+                return Ok(ControlFlow::Continue(()));
             };
-            let match_start_idx = if ts_match.is_some() { source_offset } else { capture_offset }
-                + full_capture.start();
-            let match_end_idx = if ts_match.is_some() { source_offset } else { capture_offset }
-                + full_capture.end();
-            let line_index = filter_caches
-                .line_index
-                .get_or_init(|| kingfisher_scanner::__cli_internals::LineIndex::new(source_bytes));
-            let (match_line_start_idx, match_line_end_idx) =
-                line_index.bounds(match_start_idx, match_end_idx);
-            let fragment_raw =
-                filter_caches.fragment_raw.get_or_init(|| String::from_utf8_lossy(source_bytes));
-            let uncached_line;
-            let line = if let std::borrow::Cow::Borrowed(text) = fragment_raw {
-                &text[match_line_start_idx..match_line_end_idx]
-            } else if line_index.is_single_line(match_line_start_idx, match_line_end_idx) {
-                // Cache disjoint lines only: malformed UTF-8 may allocate an
-                // owned conversion, and overlapping multiline spans must not
-                // accumulate copies of the whole source buffer.
-                let converted = filter_caches
-                    .line_text
-                    .entry((match_line_start_idx, match_line_end_idx))
-                    .or_insert_with(|| {
-                        String::from_utf8_lossy(
-                            &source_bytes[match_line_start_idx..match_line_end_idx],
-                        )
-                    });
-                &**converted
-            } else {
-                uncached_line = String::from_utf8_lossy(
-                    &source_bytes[match_line_start_idx..match_line_end_idx],
-                );
-                uncached_line.as_ref()
-            };
-            let captures = re
-                .capture_names()
-                .flatten()
-                .filter_map(|name| {
-                    captures.name(name).map(|capture| {
-                        (name.to_string(), String::from_utf8_lossy(capture.as_bytes()).into_owned())
-                    })
-                })
-                .collect::<BTreeMap<_, _>>();
-            let full_match = String::from_utf8_lossy(full_bytes);
-            let fragment =
-                filter_fragment.get_or_init(|| BetterleaksFilterFragment::new(fragment_raw));
-            let mut evaluated_any = false;
-            let mut discarded_all = true;
-            for (source_idx, source) in sources.iter().enumerate() {
-                if is_betterleaks_rule && source.betterleaks_prefiltered {
-                    continue;
-                }
-                if sources.len() > 1 && !rule.matches_path(&source.filename) {
-                    continue;
-                }
-                evaluated_any = true;
-                let context = BetterleaksFilterContext {
-                    path: source.filename.as_ref(),
-                    attributes: source.attributes.as_ref(),
-                    secret: &secret,
-                    full_match: &full_match,
-                    line,
-                    fragment_raw,
-                    match_start_idx,
-                    match_end_idx,
-                    match_line_start_idx,
-                    match_line_end_idx,
-                    rule_id: rule.id(),
-                    description: rule.name(),
-                    captures: captures.clone(),
-                };
-                let mut fallback_line_cache;
-                let line_cache = if source_idx == 0 {
-                    &mut filter_caches.line_cache
+
+            // Check pattern requirements
+            if !check_pattern_requirements_meta(
+                rule,
+                matcher,
+                captures,
+                source_bytes,
+                full_bytes,
+                entropy_bytes,
+                filters.respect_ignore_if_contains,
+            ) {
+                return Ok(ControlFlow::Continue(()));
+            }
+
+            let is_betterleaks_rule = rules_db.is_betterleaks_rule(rule_id);
+            let filter_discarded = rule.betterleaks_filter().is_some_and(|expression| {
+                let secret = String::from_utf8_lossy(entropy_bytes);
+                let full_match = if full_span == secret_span {
+                    std::borrow::Cow::Borrowed(secret.as_ref())
                 } else {
-                    fallback_line_cache = BetterleaksFilterLineCache::default();
-                    &mut fallback_line_cache
+                    String::from_utf8_lossy(full_bytes)
                 };
-                match rules_db.evaluate_betterleaks_filter_with_caches(
+                let expression = match rules_db.evaluate_betterleaks_filter_prefix_with_match(
                     expression,
-                    &context,
-                    match_line_start_idx..match_line_end_idx,
-                    line_cache,
-                    fragment,
+                    &secret,
+                    &full_match,
                 ) {
-                    Ok(outcome) if outcome.discard => {}
-                    Ok(_) => {
-                        discarded_all = false;
-                        break;
+                    Ok(Some(BetterleaksFilterPrefix::Complete(outcome))) => {
+                        return outcome.discard;
                     }
+                    Ok(Some(BetterleaksFilterPrefix::Remainder(expression))) => expression,
+                    Ok(None) => expression,
                     Err(error) => {
-                        debug!(rule_id = rule.id(), %error, "Betterleaks filter evaluation failed");
-                        discarded_all = false;
-                        break;
+                        debug!(
+                            "Betterleaks filter evaluation failed rule_id={} error={}",
+                            rule.id(),
+                            error
+                        );
+                        return false;
                     }
+                };
+                let match_start_idx = full_span.start;
+                let match_end_idx = full_span.end;
+                if rules_db.is_direct_test_private_key_expr(expression) {
+                    let total_sources = sources.len();
+                    let any_applicable = sources.iter().any(|source| {
+                        !(is_betterleaks_rule && source.betterleaks_prefiltered)
+                            && (total_sources <= 1 || rule.matches_path(&source.filename))
+                    });
+                    return any_applicable
+                        && kingfisher_scanner::__cli_internals::is_test_private_key_in_bytes(
+                            &secret,
+                            source_bytes,
+                            match_start_idx..match_end_idx,
+                        );
+                }
+                let uses_fragment_raw = rules_db.betterleaks_filter_uses_fragment_raw(rule_id);
+                let uses_line = rules_db.betterleaks_filter_uses_line(rule_id);
+                let uses_attributes = rules_db.betterleaks_filter_uses_attributes(rule_id);
+                let (match_line_start_idx, match_line_end_idx, direct_line) =
+                    if uses_line || uses_fragment_raw {
+                        filter_caches.line_bounds_and_text(
+                            source_bytes,
+                            match_start_idx,
+                            match_end_idx,
+                            uses_fragment_raw,
+                        )
+                    } else {
+                        (0, 0, Some(std::borrow::Cow::Borrowed("")))
+                    };
+                let line: &str = match &direct_line {
+                    Some(text) => text.as_ref(),
+                    None => filter_caches
+                        .last_single_line
+                        .as_ref()
+                        .map_or("", |(_, _, text)| text.as_ref()),
+                };
+                let fragment_raw: &str = if uses_fragment_raw {
+                    filter_caches
+                        .fragment_raw
+                        .get_or_init(|| String::from_utf8_lossy(source_bytes))
+                        .as_ref()
+                } else {
+                    ""
+                };
+                let fragment = BetterleaksFilterFragment::new(fragment_raw);
+                let uses_captures = rules_db.betterleaks_filter_uses_captures(rule_id);
+                let lazy_captures_cell = std::cell::OnceCell::new();
+                let lazy_captures_fn = || named_captures_meta(matcher, captures, source_bytes);
+                let mut evaluated_any = false;
+                let mut discarded_all = true;
+                let total_sources = sources.len();
+                for (source_idx, source) in sources.iter().enumerate() {
+                    if is_betterleaks_rule && source.betterleaks_prefiltered {
+                        continue;
+                    }
+                    if total_sources > 1 && !rule.matches_path(&source.filename) {
+                        continue;
+                    }
+                    evaluated_any = true;
+                    let context = BetterleaksFilterContext {
+                        path: source.filename.as_ref(),
+                        attributes: source.attributes.as_ref(),
+                        secret: &secret,
+                        full_match: &full_match,
+                        line,
+                        fragment_raw,
+                        match_start_idx,
+                        match_end_idx,
+                        match_line_start_idx,
+                        match_line_end_idx,
+                        rule_id: rule.id(),
+                        description: rule.name(),
+                        captures: BTreeMap::new(),
+                    };
+                    let mut fallback_line_cache;
+                    let line_cache = if source_idx == 0 {
+                        &mut filter_caches.line_cache
+                    } else {
+                        fallback_line_cache = BetterleaksFilterLineCache::default();
+                        &mut fallback_line_cache
+                    };
+                    let eval_result = if uses_captures {
+                        rules_db.evaluate_betterleaks_filter_with_caches_and_lazy_captures(
+                            expression,
+                            &context,
+                            match_line_start_idx..match_line_end_idx,
+                            line_cache,
+                            &fragment,
+                            &lazy_captures_cell,
+                            &lazy_captures_fn,
+                        )
+                    } else {
+                        rules_db.evaluate_betterleaks_filter_with_caches(
+                            expression,
+                            &context,
+                            match_line_start_idx..match_line_end_idx,
+                            line_cache,
+                            &fragment,
+                        )
+                    };
+                    match eval_result {
+                        Ok(outcome) if outcome.discard => {
+                            if !uses_attributes {
+                                break;
+                            }
+                        }
+                        Ok(_) => {
+                            discarded_all = false;
+                            break;
+                        }
+                        Err(error) => {
+                            debug!(
+                                "Betterleaks filter evaluation failed rule_id={} error={}",
+                                rule.id(),
+                                error
+                            );
+                            discarded_all = false;
+                            break;
+                        }
+                    }
+                }
+                evaluated_any && discarded_all
+            });
+            if filter_discarded {
+                return Ok(ControlFlow::Continue(()));
+            }
+            if filters.ignore_expired_certs && rule.id() == "betterleaks.private-key" {
+                let secret = String::from_utf8_lossy(entropy_bytes);
+                if kingfisher_scanner::__cli_internals::is_expired_cert_private_key_in_bytes(
+                    &secret,
+                    source_bytes,
+                    full_span.start..full_span.end,
+                    filters.scan_started_unix,
+                ) {
+                    return Ok(ControlFlow::Continue(()));
                 }
             }
-            evaluated_any && discarded_all
-        });
-        if filter_discarded {
-            continue;
-        }
 
-        // Use the `matching_input_for_entropy` as the span/key for the finding.
-        let matching_input = matching_input_for_entropy;
+            let matching_input_offset_span = OffsetSpan::from_range(
+                (capture_offset + secret_span.start)..(capture_offset + secret_span.end),
+            );
 
-        let matching_input_offset_span = OffsetSpan::from_range(
-            (capture_offset + matching_input.start())..(capture_offset + matching_input.end()),
-        );
+            // Check inline ignore directives
+            if filters.inline_ignores.should_ignore_cached(
+                blob_bytes,
+                &matching_input_offset_span,
+                inline_ignore_index,
+            ) {
+                debug!("Skipping match due to inline ignore directive");
+                return Ok(ControlFlow::Continue(()));
+            }
 
-        // Check inline ignore directives
-        if filters.inline_ignores.should_ignore_cached(
-            blob_bytes,
-            &matching_input_offset_span,
-            inline_ignore_index,
-        ) {
-            debug!("Skipping match due to inline ignore directive");
-            continue;
-        }
+            // Check URI validation (MongoDB, Postgres, MySQL, and dynamic credential URIs)
+            if !check_uri_validation_meta(rule, matcher, captures, source_bytes, entropy_bytes) {
+                return Ok(ControlFlow::Continue(()));
+            }
 
-        // Check URI validation (MongoDB, Postgres, MySQL, and dynamic credential URIs)
-        if !check_uri_validation(rule, re, &captures, matching_input.as_bytes()) {
-            continue;
-        }
+            // Deduplication
+            let match_key = compute_match_key(
+                entropy_bytes,
+                rule.id().as_bytes(),
+                matching_input_offset_span.start,
+                matching_input_offset_span.end,
+            );
+            if !seen_matches.insert(match_key) {
+                return Ok(ControlFlow::Continue(()));
+            }
+            if !record_match(previous_matches, rule_id, matching_input_offset_span) {
+                return Ok(ControlFlow::Continue(()));
+            }
+            let only_matching_input =
+                &blob.bytes()[matching_input_offset_span.start..matching_input_offset_span.end];
 
-        // Deduplication
-        let match_key = compute_match_key(
-            matching_input.as_bytes(),
-            rule.id().as_bytes(),
-            matching_input_offset_span.start,
-            matching_input_offset_span.end,
-        );
-        if !seen_matches.insert(match_key) {
-            continue;
-        }
-        if !record_match(previous_matches, rule_id, matching_input_offset_span) {
-            continue;
-        }
-        let only_matching_input =
-            &blob.bytes()[matching_input_offset_span.start..matching_input_offset_span.end];
+            let groups = SerializableCaptures::from_meta_captures_with_secret_group(
+                captures,
+                source_bytes,
+                matcher,
+                rule.betterleaks_secret_group(),
+            );
+            let calculated_entropy =
+                calculated_entropy.unwrap_or_else(|| calculate_shannon_entropy(entropy_bytes));
 
-        // Pass the *full* capture object to from_captures
-        let groups = SerializableCaptures::from_captures_with_secret_group(
-            &captures,
-            capture_haystack,
-            re,
-            rule.betterleaks_secret_group(),
-        );
+            matches.push(BlobMatch {
+                rule: Arc::clone(rule),
+                blob_id: blob.id_ref(),
+                matching_input: only_matching_input,
+                matching_input_offset_span,
+                association_offset_span: full_capture_offset_span,
+                captures: groups,
+                validation_response_body: None,
+                validation_response_status: StatusCode::from_u16(0).unwrap_or(StatusCode::CONTINUE),
+                validation_success: false,
+                validation_outcome: match rule.syntax().validation.as_ref() {
+                    Some(Validation::Assumed) => kingfisher_core::ValidationOutcome::Assumed,
+                    _ => kingfisher_core::ValidationOutcome::NotAttempted,
+                },
+                calculated_entropy,
+                is_base64,
+                dependent_captures: std::collections::BTreeMap::new(),
+                ambiguous_dependencies: Default::default(),
+                dependency_candidates: Default::default(),
+            });
+            Ok(ControlFlow::Continue(()))
+        },
+    );
 
-        matches.push(BlobMatch {
-            rule: Arc::clone(rule),
-            blob_id: blob.id_ref(),
-            matching_input: only_matching_input,
-            matching_input_offset_span,
-            association_offset_span: full_capture_offset_span,
-            captures: groups,
-            validation_response_body: None,
-            validation_response_status: StatusCode::from_u16(0).unwrap_or(StatusCode::CONTINUE),
-            validation_success: false,
-            validation_outcome: match rule.syntax().validation.as_ref() {
-                Some(Validation::Assumed) => kingfisher_core::ValidationOutcome::Assumed,
-                _ => kingfisher_core::ValidationOutcome::NotAttempted,
-            },
-            calculated_entropy,
-            is_base64,
-            dependent_captures: std::collections::BTreeMap::new(),
-            ambiguous_dependencies: Default::default(),
-            dependency_candidates: Default::default(),
-        });
-    }
     if let Some(t) = timer.take() {
         let new_count = (matches.len() - initial_len) as u64;
         t.end(new_count > 0, new_count, 0);
     }
     confirmed
-}
-
-/// Conservative path-independent prepass confirmation for raw Vectorscan hits on a single-chunk blob.
-///
-/// Runs only checks that cannot depend on path, source attributes, inline ignores, or markup
-/// context. Returns `true` as soon as any non-deferred rule produces a candidate match that passes
-/// regex confirmation, keywords, entropy/safelist, pattern requirements, path-independent
-/// Betterleaks filters, and URI validation.
-pub(crate) fn prepass_confirm_any_visible(
-    rules_db: &RulesDatabase,
-    bytes: &[u8],
-    raw_matches: &[RawMatch],
-    use_builtin_safe_list: bool,
-    user_safe_list: &UserSafeList,
-    respect_ignore_if_contains: bool,
-    may_have_base64: impl FnOnce() -> bool,
-) -> bool {
-    if bytes.is_empty() || raw_matches.is_empty() {
-        return false;
-    }
-
-    let present_raw_rules = if raw_matches
-        .iter()
-        .any(|m| rules_db.has_required_windowed_dependencies(m.rule_id as usize))
-        && !may_have_base64()
-    {
-        let mut set = FxHashSet::default();
-        set.extend(raw_matches.iter().map(|m| m.rule_id as usize));
-        Some(set)
-    } else {
-        None
-    };
-
-    let mut seen_raw_match_ends: FxHashSet<(usize, usize)> = FxHashSet::default();
-    let mut keyword_checks: FxHashMap<usize, Option<bool>> = FxHashMap::default();
-    let mut previous_full_matches: FxHashMap<usize, MatchSpans> = FxHashMap::default();
-    let mut candidate_indexes: FxHashMap<
-        usize,
-        kingfisher_scanner::primitives::CandidateMatchCache,
-    > = FxHashMap::default();
-    let mut filter_line_cache =
-        kingfisher_rules::betterleaks_filter::BetterleaksFilterLineCache::default();
-    let line_index = std::cell::OnceCell::new();
-    let fragment_raw = std::cell::OnceCell::new();
-    let filter_fragment = std::cell::OnceCell::new();
-    let mut line_text: FxHashMap<(usize, usize), std::borrow::Cow<'_, str>> = FxHashMap::default();
-
-    for &RawMatch { rule_id, end_idx } in raw_matches.iter().rev() {
-        let rule_id_usize = rule_id as usize;
-        if rule_id_usize >= rules_db.num_rules()
-            || rules_db.is_deferred_hidden_helper(rule_id_usize)
-        {
-            continue;
-        }
-        if let Some(present) = &present_raw_rules
-            && rules_db.has_unsatisfied_required_windowed_dependency(rule_id_usize, |dep| {
-                present.contains(&dep)
-            })
-        {
-            continue;
-        }
-        let rule = &rules_db.rules()[rule_id_usize];
-        if rule.syntax().betterleaks_path_only {
-            return true;
-        }
-        if !rule.is_runtime_dependency_helper()
-            && !rule.confidence().is_at_least(&rule.runtime_minimum_confidence())
-        {
-            continue;
-        }
-
-        let re = &rules_db.anchored_regexes()[rule_id_usize];
-        let end_idx_usize = end_idx as usize;
-        let bounded_confirmation = !rules_db.uses_vectorscan_prefilter(rule_id_usize);
-        let (mut scan_start, scan_end) = if !bounded_confirmation {
-            (0, bytes.len())
-        } else {
-            if end_idx_usize > bytes.len()
-                || !seen_raw_match_ends.insert((rule_id_usize, end_idx_usize))
-            {
-                continue;
-            }
-            if previous_full_matches
-                .get(&rule_id_usize)
-                .is_some_and(|spans| spans.contains_end(end_idx_usize))
-            {
-                continue;
-            }
-            let default_start = end_idx_usize.saturating_sub(RAW_MATCH_LOOKBACK);
-            let line_start = kingfisher_scanner::__cli_internals::confirmation_line_floor(
-                rules_db,
-                rule_id_usize,
-                bytes,
-                default_start,
-                end_idx_usize,
-            );
-            (line_start, end_idx_usize)
-        };
-
-        let source_keyword_match = match keyword_checks.entry(rule_id_usize) {
-            std::collections::hash_map::Entry::Occupied(_) if !bounded_confirmation => continue,
-            entry => entry.or_insert(None),
-        };
-
-        let candidate_index = if !bounded_confirmation {
-            None
-        } else {
-            candidate_indexes.entry(rule_id_usize).or_default().get_or_insert_with(
-                bytes.len(),
-                scan_end - scan_start,
-                || {
-                    kingfisher_scanner::__cli_internals::candidate_index(
-                        rules_db,
-                        rule_id_usize,
-                        bytes,
-                        0..bytes.len(),
-                    )
-                },
-            )
-        };
-
-        let mut endpoint_match = None;
-        loop {
-            let haystack = &bytes[scan_start..scan_end];
-            if !rules_db.confirmation_guard_matches(rule_id_usize, haystack) {
-                if bounded_confirmation
-                    && rules_db
-                        .confirmation_match_maximum_len(rule_id_usize)
-                        .is_some_and(|max_len| haystack.len() >= max_len)
-                {
-                    endpoint_match = Some(false);
-                }
-                if !kingfisher_scanner::__cli_internals::confirmation_needs_wider_window(
-                    rules_db,
-                    rule_id_usize,
-                    false,
-                    bytes,
-                    scan_start,
-                    scan_end,
-                    &mut endpoint_match,
-                ) {
-                    break;
-                }
-                let lookback = (scan_end - scan_start).max(1);
-                let widened = scan_end.saturating_sub(lookback.saturating_mul(2));
-                scan_start = kingfisher_scanner::__cli_internals::confirmation_line_floor(
-                    rules_db,
-                    rule_id_usize,
-                    bytes,
-                    widened,
-                    scan_end,
-                );
-                continue;
-            }
-            let mut confirmed = false;
-            let (captures, capture_offset) = if bounded_confirmation {
-                let (captures, _, offset) = kingfisher_scanner::__cli_internals::confirm_bounded(
-                    rules_db,
-                    rule_id_usize,
-                    re,
-                    candidate_index,
-                    bytes,
-                    scan_start,
-                    scan_end,
-                );
-                (captures, offset)
-            } else if let Some(index) = candidate_index {
-                (
-                    kingfisher_scanner::__cli_internals::confirm(
-                        index,
-                        re,
-                        if rules_db.confirmation_prefix_stable(rule_id_usize) {
-                            None
-                        } else {
-                            rules_db.endpoint_regex(rule_id_usize)
-                        },
-                        haystack,
-                        scan_start,
-                    ),
-                    scan_start,
-                )
-            } else {
-                (
-                    kingfisher_scanner::__cli_internals::IndexedCaptures::replay(
-                        re,
-                        haystack,
-                        rules_db.replay_regex(rule_id_usize),
-                    ),
-                    scan_start,
-                )
-            };
-
-            for captures in captures {
-                let full_capture = captures.get(0).unwrap();
-                let match_start = capture_offset + full_capture.start();
-                let match_end = capture_offset + full_capture.end();
-                if bounded_confirmation
-                    && ((scan_start > 0 && match_start == scan_start) || match_end != scan_end)
-                {
-                    continue;
-                }
-                confirmed = true;
-                if bounded_confirmation {
-                    let full_capture_offset_span = OffsetSpan::from_range(match_start..match_end);
-                    if !record_match(
-                        &mut previous_full_matches,
-                        rule_id_usize,
-                        full_capture_offset_span,
-                    ) {
-                        continue;
-                    }
-                }
-                let matching_input =
-                    find_secret_capture_with_group(re, &captures, rule.betterleaks_secret_group());
-                let entropy_bytes = matching_input.as_bytes();
-                let full_bytes = full_capture.as_bytes();
-
-                if !rule.matches_keywords(full_bytes)
-                    && !*source_keyword_match.get_or_insert_with(|| rule.matches_keywords(bytes))
-                {
-                    continue;
-                }
-                if check_entropy_and_safelist(
-                    entropy_bytes,
-                    full_bytes,
-                    rule.min_entropy(),
-                    use_builtin_safe_list,
-                    user_safe_list,
-                )
-                .is_none()
-                {
-                    continue;
-                }
-                if !check_pattern_requirements(
-                    rule,
-                    re,
-                    &captures,
-                    full_bytes,
-                    entropy_bytes,
-                    respect_ignore_if_contains,
-                ) {
-                    continue;
-                }
-                if let Some(expression) = rule.betterleaks_filter() {
-                    let secret = String::from_utf8_lossy(entropy_bytes);
-                    let remainder =
-                        match rules_db.evaluate_betterleaks_filter_prefix(expression, &secret) {
-                            Ok(Some(BetterleaksFilterPrefix::Complete(outcome))) => {
-                                if outcome.discard {
-                                    continue;
-                                }
-                                None
-                            }
-                            Ok(Some(BetterleaksFilterPrefix::Remainder(rem))) => Some(rem),
-                            Ok(None) => Some(expression),
-                            Err(_) => None,
-                        };
-                    if let Some(remainder) = remainder {
-                        let match_start_idx = capture_offset + full_capture.start();
-                        let match_end_idx = capture_offset + full_capture.end();
-                        let line_index = line_index.get_or_init(|| {
-                            kingfisher_scanner::__cli_internals::LineIndex::new(bytes)
-                        });
-                        let (match_line_start_idx, match_line_end_idx) =
-                            line_index.bounds(match_start_idx, match_end_idx);
-                        let fragment_raw =
-                            fragment_raw.get_or_init(|| String::from_utf8_lossy(bytes));
-                        let uncached_line;
-                        let line = if let std::borrow::Cow::Borrowed(text) = fragment_raw {
-                            &text[match_line_start_idx..match_line_end_idx]
-                        } else if line_index
-                            .is_single_line(match_line_start_idx, match_line_end_idx)
-                        {
-                            let converted = line_text
-                                .entry((match_line_start_idx, match_line_end_idx))
-                                .or_insert_with(|| {
-                                    String::from_utf8_lossy(
-                                        &bytes[match_line_start_idx..match_line_end_idx],
-                                    )
-                                });
-                            &**converted
-                        } else {
-                            uncached_line = String::from_utf8_lossy(
-                                &bytes[match_line_start_idx..match_line_end_idx],
-                            );
-                            uncached_line.as_ref()
-                        };
-                        let named_captures = re
-                            .capture_names()
-                            .flatten()
-                            .filter_map(|name| {
-                                captures.name(name).map(|capture| {
-                                    (
-                                        name.to_string(),
-                                        String::from_utf8_lossy(capture.as_bytes()).into_owned(),
-                                    )
-                                })
-                            })
-                            .collect::<BTreeMap<_, _>>();
-                        let full_match = String::from_utf8_lossy(full_bytes);
-                        let context = BetterleaksFilterContext {
-                            path: "",
-                            attributes: None,
-                            secret: &secret,
-                            full_match: &full_match,
-                            line,
-                            fragment_raw,
-                            match_start_idx,
-                            match_end_idx,
-                            match_line_start_idx,
-                            match_line_end_idx,
-                            rule_id: rule.id(),
-                            description: rule.name(),
-                            captures: named_captures,
-                        };
-                        if let Ok(true) = rules_db
-                            .evaluate_betterleaks_filter_path_independent_with_caches(
-                                remainder,
-                                &context,
-                                match_line_start_idx..match_line_end_idx,
-                                &mut filter_line_cache,
-                                filter_fragment
-                                    .get_or_init(|| BetterleaksFilterFragment::new(fragment_raw)),
-                            )
-                        {
-                            continue;
-                        }
-                    }
-                }
-                if !check_uri_validation(rule, re, &captures, entropy_bytes) {
-                    continue;
-                }
-                return true;
-            }
-
-            if !kingfisher_scanner::__cli_internals::confirmation_needs_wider_window(
-                rules_db,
-                rule_id_usize,
-                confirmed,
-                bytes,
-                scan_start,
-                scan_end,
-                &mut endpoint_match,
-            ) {
-                break;
-            }
-            let lookback = (scan_end - scan_start).max(1);
-            let widened = scan_end.saturating_sub(lookback.saturating_mul(2));
-            scan_start = kingfisher_scanner::__cli_internals::confirmation_line_floor(
-                rules_db,
-                rule_id_usize,
-                bytes,
-                widened,
-                scan_end,
-            );
-        }
-    }
-
-    false
 }
 
 #[cfg(test)]
@@ -1067,12 +791,11 @@ mod tests {
         syntax.betterleaks_filter = Some(make_filter("finding", "line"));
         let rules_db = RulesDatabase::from_rules(vec![Rule::new(syntax.clone())]).unwrap();
         let compiled_rule = &rules_db.rules()[0];
-        let re = &rules_db.anchored_regexes()[0];
+        let matcher = rules_db.matcher(0).unwrap();
 
         let suppressed = b"value = tok_a1b2c3d4e5SUPPRESS\n";
         let kept = b"value = tok_a1b2c3d4e5KEEP\n";
-        let end = b"value = tok_a1b2c3d4e5".len();
-        let raw_matches = [RawMatch { rule_id: 0, end_idx: end as u64 }];
+        let regions = |bytes: &[u8]| rules_db.gate().scan_regions(bytes, |_| true).0;
 
         let run = |bytes: &[u8]| {
             let blob = Blob::from_bytes(bytes.to_vec());
@@ -1087,15 +810,14 @@ mod tests {
                 attributes: None,
                 betterleaks_prefiltered: false,
             }];
+            let (_, search) = regions(bytes).into_iter().next().unwrap();
             filter_match(
                 &rules_db,
                 &blob,
                 compiled_rule,
-                re,
-                0,
-                end,
+                matcher,
+                search,
                 &mut matches,
-                None,
                 &mut previous_matches,
                 0,
                 &mut seen_matches,
@@ -1107,55 +829,13 @@ mod tests {
                 None,
                 &filters,
                 &std::sync::OnceLock::new(),
-                true,
-                None,
                 None,
                 &mut caches,
             );
             matches.len()
         };
 
-        let empty_safe_list = UserSafeList::default();
         assert_eq!(run(suppressed), 0, "filter must see trailing line characters past match end");
         assert_eq!(run(kept), 1, "unmatched trailing line text must still emit finding");
-        assert!(!prepass_confirm_any_visible(
-            &rules_db,
-            suppressed,
-            &raw_matches,
-            false,
-            &empty_safe_list,
-            true,
-            || { false }
-        ));
-        assert!(prepass_confirm_any_visible(
-            &rules_db,
-            kept,
-            &raw_matches,
-            false,
-            &empty_safe_list,
-            true,
-            || false
-        ));
-
-        syntax.betterleaks_filter = Some(make_filter("finding", "fragment_raw"));
-        let fragment_db = RulesDatabase::from_rules(vec![Rule::new(syntax)]).unwrap();
-        assert!(!prepass_confirm_any_visible(
-            &fragment_db,
-            suppressed,
-            &raw_matches,
-            false,
-            &empty_safe_list,
-            true,
-            || false
-        ));
-        assert!(prepass_confirm_any_visible(
-            &fragment_db,
-            kept,
-            &raw_matches,
-            false,
-            &empty_safe_list,
-            true,
-            || { false }
-        ));
     }
 }

@@ -4,15 +4,14 @@ use std::{
     path::PathBuf,
     str::FromStr,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
+use crate::progress::{HumanCount, ProgressBar, ProgressStyle};
 use anyhow::{Context, Result};
 use crossbeam_channel;
-use indicatif::{HumanCount, ProgressBar, ProgressStyle};
-use rayon::ThreadPoolBuilder;
-use tokio::time::Duration;
-use tracing::{debug, error, info};
-use url::Url;
+use kingfisher_core::url::Url;
+use log::{debug, error, info};
 
 use crate::blob::BlobIdMap;
 use crate::{
@@ -37,7 +36,6 @@ use crate::{
     s3,
     scan_audit::SharedScanAudit,
     scanner::processing::BlobProcessor,
-    scanner_pool::ScannerPool,
     slack, teams,
 };
 
@@ -51,39 +49,31 @@ fn repo_host_contains(repo_url: &GitUrl, needle: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(super) async fn fetch_repository_id(
+pub(super) fn fetch_repository_id(
     repo_url: &GitUrl,
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
 ) -> Result<Option<crate::git_host::RepositoryId>> {
     let input = &args.input_specifier_args;
     let ignore_certs = global_args.ignore_certs;
-    if let Some(id) =
-        github::fetch_repository_id(repo_url, &input.github_api_url, ignore_certs).await?
-    {
+    if let Some(id) = github::fetch_repository_id(repo_url, &input.github_api_url, ignore_certs)? {
         return Ok(Some(id.into()));
     }
-    if let Some(id) =
-        gitlab::fetch_repository_id(repo_url, &input.gitlab_api_url, ignore_certs).await?
-    {
+    if let Some(id) = gitlab::fetch_repository_id(repo_url, &input.gitlab_api_url, ignore_certs)? {
+        return Ok(Some(id));
+    }
+    if let Some(id) = gitea::fetch_repository_id(repo_url, &input.gitea_api_url, ignore_certs)? {
         return Ok(Some(id));
     }
     if let Some(id) =
-        gitea::fetch_repository_id(repo_url, &input.gitea_api_url, ignore_certs).await?
+        bitbucket::fetch_repository_id(repo_url, &input.bitbucket_api_url, ignore_certs)?
     {
         return Ok(Some(id));
     }
-    if let Some(id) =
-        bitbucket::fetch_repository_id(repo_url, &input.bitbucket_api_url, ignore_certs).await?
-    {
+    if let Some(id) = azure::fetch_repository_id(repo_url, &input.azure_base_url, ignore_certs)? {
         return Ok(Some(id));
     }
-    if let Some(id) =
-        azure::fetch_repository_id(repo_url, &input.azure_base_url, ignore_certs).await?
-    {
-        return Ok(Some(id));
-    }
-    huggingface::fetch_repository_id(repo_url, ignore_certs).await
+    huggingface::fetch_repository_id(repo_url, ignore_certs)
 }
 
 fn repo_clone_host(repo_url: &GitUrl) -> Option<String> {
@@ -178,23 +168,19 @@ where
     Consumer: FnMut(O) -> bool,
 {
     let num_threads = num_threads.max(1);
-    let pool = ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .build()
-        .context("Failed to build git clone thread pool")?;
     let (result_tx, result_rx) = crossbeam_channel::bounded(std::cmp::max(2, num_threads * 2));
+    let (work_tx, work_rx) = crossbeam_channel::bounded(num_threads * 2);
     let (cancel_tx, cancel_rx) = crossbeam_channel::bounded::<()>(0);
     let worker = Arc::new(worker);
 
     std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let (work_tx, work_rx) = crossbeam_channel::bounded(num_threads * 2);
-            for _ in 0..num_threads {
-                let work_rx = work_rx.clone();
-                let result_tx = result_tx.clone();
-                let cancel_rx = cancel_rx.clone();
-                let worker = Arc::clone(&worker);
-                pool.spawn(move || loop {
+        for _ in 0..num_threads {
+            let work_rx = work_rx.clone();
+            let result_tx = result_tx.clone();
+            let cancel_rx = cancel_rx.clone();
+            let worker = Arc::clone(&worker);
+            scope.spawn(move || {
+                loop {
                     let item = crossbeam_channel::select_biased! {
                         recv(cancel_rx) -> _ => break,
                         recv(work_rx) -> item => match item { Ok(item) => item, Err(_) => break },
@@ -205,10 +191,13 @@ where
                             send(result_tx, result) -> sent => if sent.is_err() { break; },
                         }
                     }
-                });
-            }
-            drop(work_rx);
-            drop(result_tx);
+                }
+            });
+        }
+        drop(work_rx);
+        drop(result_tx);
+
+        scope.spawn(move || {
             loop {
                 // Cancellation must interrupt waiting for discovery as well as
                 // waiting for a clone slot; the producer may still be in HTTP I/O.
@@ -222,6 +211,7 @@ where
                 }
             }
         });
+
         for result in &result_rx {
             if !consume(result) {
                 break;
@@ -516,7 +506,7 @@ fn scoped_provider_hosts(
 mod tests {
     use std::{str::FromStr, sync::mpsc, thread, time::Duration};
 
-    use url::Url;
+    use kingfisher_core::url::Url;
 
     use crate::git_url::GitUrl;
 
@@ -552,7 +542,6 @@ mod tests {
     fn branch_clone_scope_preserves_multi_ref_and_revision_scans() {
         use crate::cli::commands::scan::ScanOperation;
         use crate::cli::global::{Command, CommandLineArgs};
-        use clap::Parser;
         for (flags, expected) in [
             (vec!["--branch", "feature/narrow"], Some("feature/narrow")),
             (vec!["--branch", "refs/heads/feature/narrow"], Some("feature/narrow")),
@@ -666,7 +655,7 @@ mod tests {
     }
 }
 
-pub async fn enumerate_github_repos(
+pub fn enumerate_github_repos(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -681,7 +670,7 @@ pub async fn enumerate_github_repos(
         exclude_repos: args.input_specifier_args.github_exclude.clone(),
     };
     let mut repo_urls = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = kingfisher_core::fx_hash::FxHashSet::default();
     let mut emit = |repo_string: &str, repository_id: Option<u64>| -> Result<()> {
         let repo_url = match GitUrl::from_str(repo_string) {
             Ok(url) => url,
@@ -720,9 +709,7 @@ pub async fn enumerate_github_repos(
                 global_args.use_progress() && !crate::scan_progress::enabled(),
                 args.input_specifier_args.github_repo_type.into(),
                 &mut emit,
-            )
-            .await
-            {
+            ) {
                 Ok(_) => {}
                 Err(err) => {
                     error!(
@@ -742,14 +729,13 @@ pub async fn enumerate_github_repos(
             Some(&mut progress),
             &mut emit,
         )
-        .await
         .context("Failed to enumerate GitHub repositories")?;
         progress.finish_and_clear();
     }
     Ok(repo_urls)
 }
 
-pub async fn enumerate_github_event_targets(
+pub fn enumerate_github_event_targets(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -784,7 +770,6 @@ pub async fn enumerate_github_event_targets(
             Ok(())
         },
     )
-    .await
     .context("Failed to enumerate GitHub public events")?;
 
     progress.finish_with_message(format!(
@@ -794,7 +779,7 @@ pub async fn enumerate_github_event_targets(
     Ok(targets)
 }
 
-pub async fn enumerate_gitlab_repos(
+pub fn enumerate_gitlab_repos(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -811,7 +796,7 @@ pub async fn enumerate_gitlab_repos(
     };
 
     let mut repo_urls = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = kingfisher_core::fx_hash::FxHashSet::default();
     let mut emit = |repo_string: &str, repository_id: Option<u64>| -> Result<()> {
         let repo_url = match GitUrl::from_str(repo_string) {
             Ok(url) => url,
@@ -849,9 +834,7 @@ pub async fn enumerate_gitlab_repos(
                 args.input_specifier_args.repo_clone_limit,
                 global_args.use_progress() && !crate::scan_progress::enabled(),
                 &mut emit,
-            )
-            .await
-            {
+            ) {
                 Ok(_) => {}
                 Err(err) => {
                     error!(
@@ -871,7 +854,6 @@ pub async fn enumerate_gitlab_repos(
             Some(progress.clone()),
             &mut emit,
         )
-        .await
         .context("Failed to enumerate GitLab repositories")?;
         progress.finish_and_clear();
     }
@@ -926,7 +908,7 @@ fn collect_enumerated_repo_urls(
     ));
 }
 
-pub async fn enumerate_gitea_repos(
+pub fn enumerate_gitea_repos(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -960,17 +942,15 @@ pub async fn enumerate_gitea_repos(
                 Ok(())
             },
         )
-        .await
         .context("Failed to enumerate Gitea repositories")?;
 
         collect_enumerated_repo_urls(repo_strings, &mut repo_urls, &progress, "Gitea");
     }
-    repo_urls.sort();
-    repo_urls.dedup();
+    kingfisher_core::sort_dedup(&mut repo_urls);
     Ok(repo_urls)
 }
 
-pub async fn enumerate_huggingface_repos(
+pub fn enumerate_huggingface_repos(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -999,7 +979,6 @@ pub async fn enumerate_huggingface_repos(
                 Ok(())
             },
         )
-        .await
         .context("Failed to enumerate Hugging Face repositories")?;
 
         let mut missing_ids = Vec::new();
@@ -1022,31 +1001,28 @@ pub async fn enumerate_huggingface_repos(
 
         // Optional per-repository metadata must not serialize five-second timeouts
         // across a large listing. Bound concurrency and avoid duplicate lookups.
-        use futures::stream::{self, StreamExt};
-        missing_ids.sort();
-        missing_ids.dedup();
-        let mut lookups = stream::iter(missing_ids)
-            .map(|repo_url| async move {
-                let result =
-                    huggingface::fetch_repository_id(&repo_url, global_args.ignore_certs).await;
+        kingfisher_core::sort_dedup(&mut missing_ids);
+        let ignore_certs = global_args.ignore_certs;
+        kingfisher_scanner::validation::limits::run_bounded_unordered_sync(
+            missing_ids.into_iter(),
+            8,
+            move |repo_url| {
+                let result = huggingface::fetch_repository_id(&repo_url, ignore_certs);
                 (repo_url, result)
-            })
-            .buffer_unordered(8);
-        while let Some((repo_url, result)) = lookups.next().await {
-            match result {
+            },
+            |(repo_url, result)| match result {
                 Ok(Some(id)) => datastore.lock().unwrap().register_repo_id(repo_url.as_str(), id),
                 Ok(None) => {}
                 Err(error) => debug!("Could not resolve Hugging Face repository ID: {error:#}"),
-            }
-        }
+            },
+        );
 
         progress.finish_with_message(format!(
             "Found {} repositories from Hugging Face",
             HumanCount(num_found)
         ));
     }
-    repo_urls.sort();
-    repo_urls.dedup();
+    kingfisher_core::sort_dedup(&mut repo_urls);
     Ok(repo_urls)
 }
 
@@ -1062,7 +1038,7 @@ fn huggingface_specifiers(args: &scan::ScanArgs) -> huggingface::RepoSpecifiers 
     }
 }
 
-pub async fn enumerate_huggingface_buckets(
+pub fn enumerate_huggingface_buckets(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
 ) -> Result<Vec<huggingface::BucketTarget>> {
@@ -1087,7 +1063,6 @@ pub async fn enumerate_huggingface_buckets(
         global_args.ignore_certs,
         Some(&mut progress),
     )
-    .await
     .context("Failed to enumerate Hugging Face buckets")?;
 
     progress.finish_with_message(format!(
@@ -1097,7 +1072,7 @@ pub async fn enumerate_huggingface_buckets(
     Ok(buckets)
 }
 
-pub async fn enumerate_bitbucket_repos(
+pub fn enumerate_bitbucket_repos(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -1133,16 +1108,14 @@ pub async fn enumerate_bitbucket_repos(
                 Ok(())
             },
         )
-        .await
         .context("Failed to enumerate Bitbucket repositories")?;
         collect_enumerated_repo_urls(repo_strings, &mut repo_urls, &progress, "Bitbucket");
     }
-    repo_urls.sort();
-    repo_urls.dedup();
+    kingfisher_core::sort_dedup(&mut repo_urls);
     Ok(repo_urls)
 }
 
-pub async fn enumerate_azure_repos(
+pub fn enumerate_azure_repos(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -1176,18 +1149,16 @@ pub async fn enumerate_azure_repos(
                 Ok(())
             },
         )
-        .await
         .context("Failed to enumerate Azure repositories")?;
 
         collect_enumerated_repo_urls(repo_strings, &mut repo_urls, &progress, "Azure Repos");
     }
 
-    repo_urls.sort();
-    repo_urls.dedup();
+    kingfisher_core::sort_dedup(&mut repo_urls);
     Ok(repo_urls)
 }
 
-pub async fn fetch_jira_issues(
+pub fn fetch_jira_issues(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -1218,15 +1189,14 @@ pub async fn fetch_jira_issues(
             walk_projects,
             walk_max_number: args.input_specifier_args.jira_max_issue_number,
         },
-    )
-    .await?;
-    if let Some(site) = jira::browser_site_url(&jira_url, global_args.ignore_certs).await {
+    )?;
+    if let Some(site) = jira::browser_site_url(&jira_url, global_args.ignore_certs) {
         datastore.lock().unwrap().set_jira_site_url(site);
     }
     Ok(vec![output_dir])
 }
 
-pub async fn fetch_confluence_pages(
+pub fn fetch_confluence_pages(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -1250,8 +1220,7 @@ pub async fn fetch_confluence_pages(
         global_args.ignore_certs,
         &output_dir,
         options,
-    )
-    .await?;
+    )?;
     {
         let mut ds = datastore.lock().unwrap();
         for (path, link) in &paths {
@@ -1261,7 +1230,7 @@ pub async fn fetch_confluence_pages(
     Ok(vec![output_dir])
 }
 
-pub async fn fetch_slack_messages(
+pub fn fetch_slack_messages(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -1282,8 +1251,7 @@ pub async fn fetch_slack_messages(
         max_results,
         global_args.ignore_certs,
         &message_output_dir,
-    )
-    .await?;
+    )?;
     let file_output_dir = output_root.join("slack_files");
     let file_paths = slack::download_files_to_dir(
         api_url,
@@ -1292,8 +1260,7 @@ pub async fn fetch_slack_messages(
         global_args.ignore_certs,
         &file_output_dir,
         args.content_filtering_args.max_file_size_bytes(),
-    )
-    .await?;
+    )?;
     {
         let mut ds = datastore.lock().unwrap();
         for (path, link) in message_paths.iter().chain(&file_paths) {
@@ -1303,7 +1270,7 @@ pub async fn fetch_slack_messages(
     Ok(vec![message_output_dir, file_output_dir])
 }
 
-pub async fn fetch_postman_resources(
+pub fn fetch_postman_resources(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -1331,8 +1298,7 @@ pub async fn fetch_postman_resources(
         max_results,
         global_args.ignore_certs,
         &output_dir,
-    )
-    .await?;
+    )?;
     {
         let mut ds = datastore.lock().unwrap();
         for (path, link) in &paths {
@@ -1342,7 +1308,7 @@ pub async fn fetch_postman_resources(
     Ok(vec![output_dir])
 }
 
-pub async fn fetch_teams_messages(
+pub fn fetch_teams_messages(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -1363,8 +1329,7 @@ pub async fn fetch_teams_messages(
         max_results,
         global_args.ignore_certs,
         &output_dir,
-    )
-    .await?;
+    )?;
     {
         let mut ds = datastore.lock().unwrap();
         for (path, link) in &paths {
@@ -1379,7 +1344,7 @@ pub async fn fetch_teams_messages(
 /// returning. This lets the scan loop start consuming artifact dirs while
 /// remote fetches for other repos are still in flight.
 #[allow(clippy::too_many_arguments)]
-pub async fn fetch_git_host_artifacts(
+pub fn fetch_git_host_artifacts(
     repo_urls: &[GitUrl],
     github_api_url: &Url,
     gitlab_api_url: &Url,
@@ -1391,7 +1356,7 @@ pub async fn fetch_git_host_artifacts(
     concurrency: usize,
     out_tx: crossbeam_channel::Sender<PathBuf>,
 ) -> Result<()> {
-    use futures::stream::{self, StreamExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let output_root = {
         let ds = datastore.lock().unwrap();
@@ -1399,83 +1364,99 @@ pub async fn fetch_git_host_artifacts(
     };
     let concurrency = std::cmp::max(1, concurrency);
     let github_clone_host = clone_host(github_api_url).unwrap_or_default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut first_error: Option<anyhow::Error> = None;
 
     // Fan out per-repo artifact fetches concurrently. Each completed fetch
     // pushes its dirs into `out_tx` immediately so the scanner can pick them
     // up while the remaining fetches are still running.
-    let mut stream = stream::iter(repo_urls.iter().cloned())
-        .map(|repo_url| {
-            let github_api_url = github_api_url.clone();
-            let gitlab_api_url = gitlab_api_url.clone();
-            let bitbucket_api_url = bitbucket_api_url.clone();
-            let bitbucket_auth = bitbucket_auth.clone();
-            let bitbucket_host = bitbucket_host.clone();
-            let github_clone_host = github_clone_host.clone();
-            let output_root = output_root.clone();
-            let datastore = Arc::clone(datastore);
-            let ignore_certs = global_args.ignore_certs;
-            async move {
-                let host = repo_clone_host(&repo_url).unwrap_or_default();
-                if host.eq_ignore_ascii_case(&github_clone_host) {
-                    github::fetch_repo_items(
-                        &repo_url,
-                        &github_api_url,
-                        ignore_certs,
-                        &output_root,
-                        &datastore,
-                    )
-                    .await
-                } else if crate::git_host::repository_path(
+    let github_api_url = github_api_url.clone();
+    let gitlab_api_url = gitlab_api_url.clone();
+    let bitbucket_api_url = bitbucket_api_url.clone();
+    let bitbucket_auth = bitbucket_auth.clone();
+    let datastore = Arc::clone(datastore);
+    let ignore_certs = global_args.ignore_certs;
+    let stop_worker = Arc::clone(&stop);
+    kingfisher_scanner::validation::limits::run_bounded_unordered_sync(
+        repo_urls.iter().cloned(),
+        concurrency,
+        move |repo_url| {
+            if stop_worker.load(Ordering::Relaxed) {
+                return Ok(Vec::new());
+            }
+            let host = repo_clone_host(&repo_url).unwrap_or_default();
+            if host.eq_ignore_ascii_case(&github_clone_host) {
+                github::fetch_repo_items(
+                    &repo_url,
+                    &github_api_url,
+                    ignore_certs,
+                    &output_root,
+                    &datastore,
+                )
+            } else if crate::git_host::repository_path(
+                &repo_url,
+                &gitlab_api_url,
+                "gitlab.com",
+                "/api/v4",
+            )
+            .is_some()
+            {
+                gitlab::fetch_repo_items(
                     &repo_url,
                     &gitlab_api_url,
-                    "gitlab.com",
-                    "/api/v4",
+                    ignore_certs,
+                    &output_root,
+                    &datastore,
                 )
-                .is_some()
-                {
-                    gitlab::fetch_repo_items(
-                        &repo_url,
-                        &gitlab_api_url,
-                        ignore_certs,
-                        &output_root,
-                        &datastore,
-                    )
-                    .await
-                } else if host.contains("bitbucket")
-                    || bitbucket_host
-                        .as_deref()
-                        .map(|expected| expected.eq_ignore_ascii_case(&host))
-                        .unwrap_or(false)
-                {
-                    bitbucket::fetch_repo_items(
-                        &repo_url,
-                        &bitbucket_api_url,
-                        &bitbucket_auth,
-                        ignore_certs,
-                        &output_root,
-                        &datastore,
-                    )
-                    .await
-                } else if host.contains("dev.azure") || host.contains("visualstudio.com") {
-                    azure::fetch_repo_items(&repo_url, ignore_certs, &output_root, &datastore).await
-                } else {
-                    Ok(Vec::new())
+            } else if host.contains("bitbucket")
+                || bitbucket_host
+                    .as_deref()
+                    .map(|expected| expected.eq_ignore_ascii_case(&host))
+                    .unwrap_or(false)
+            {
+                bitbucket::fetch_repo_items(
+                    &repo_url,
+                    &bitbucket_api_url,
+                    &bitbucket_auth,
+                    ignore_certs,
+                    &output_root,
+                    &datastore,
+                )
+            } else if host.contains("dev.azure") || host.contains("visualstudio.com") {
+                azure::fetch_repo_items(&repo_url, ignore_certs, &output_root, &datastore)
+            } else {
+                Ok(Vec::new())
+            }
+        },
+        |result| {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            match result {
+                Ok(dirs) => {
+                    for d in dirs {
+                        // Send may block if the bounded channel is full; that's the
+                        // intended backpressure. Errors only occur if the receiver has
+                        // been dropped (scan aborted), in which case we stop producing.
+                        if out_tx.send(d).is_err() {
+                            debug!("scan channel closed; stopping git-host artifact fetcher");
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    stop.store(true, Ordering::Relaxed);
                 }
             }
-        })
-        .buffer_unordered(concurrency);
+        },
+    );
 
-    while let Some(result) = stream.next().await {
-        let dirs = result?;
-        for d in dirs {
-            // Send may block if the bounded channel is full; that's the
-            // intended backpressure. Errors only occur if the receiver has
-            // been dropped (scan aborted), in which case we stop producing.
-            if out_tx.send(d).is_err() {
-                debug!("scan channel closed; stopping git-host artifact fetcher");
-                return Ok(());
-            }
-        }
+    if let Some(error) = first_error {
+        return Err(error);
     }
     Ok(())
 }
@@ -1489,12 +1470,10 @@ fn build_object_blob_processor<'a>(
     enable_profiling: bool,
     shared_profiler: Arc<crate::rule_profiling::ConcurrentRuleProfiler>,
 ) -> Result<BlobProcessor<'a>> {
-    let scanner_pool = Arc::new(ScannerPool::new(Arc::new(rules_db.vectorscan_db().clone())));
     let user_safe_list =
         crate::safe_list::UserSafeList::from_patterns(&args.skip_regex, &args.skip_word)?;
     let matcher = Matcher::new(
         rules_db,
-        scanner_pool,
         seen_blobs,
         Some(matcher_stats),
         enable_profiling,
@@ -1504,6 +1483,7 @@ fn build_object_blob_processor<'a>(
         !args.no_ignore_if_contains,
     )?
     .with_builtin_safe_list(!args.no_safe_list)
+    .with_ignore_expired_certs(args.ignore_expired_certs)
     .with_user_safe_list(user_safe_list)
     .with_hidden_findings(args.include_hidden_findings)
     .with_resource_limits(args.content_filtering_args.resource_limits());
@@ -1542,7 +1522,7 @@ fn scan_and_record_object_blob(
     Ok(())
 }
 
-pub async fn fetch_s3_objects(
+pub fn fetch_s3_objects(
     args: &scan::ScanArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
     rules_db: &RulesDatabase,
@@ -1596,14 +1576,13 @@ pub async fn fetch_s3_objects(
                 "S3 blobs",
             )
         },
-    )
-    .await?;
+    )?;
 
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn fetch_huggingface_objects(
+pub fn fetch_huggingface_objects(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     buckets: &[huggingface::BucketTarget],
@@ -1654,13 +1633,12 @@ pub async fn fetch_huggingface_objects(
                 "Hugging Face bucket blobs",
             )
         },
-    )
-    .await?;
+    )?;
 
     Ok(())
 }
 
-pub async fn fetch_gcs_objects(
+pub fn fetch_gcs_objects(
     args: &scan::ScanArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
     rules_db: &RulesDatabase,
@@ -1707,14 +1685,13 @@ pub async fn fetch_gcs_objects(
                 "GCS blobs",
             )
         },
-    )
-    .await?;
+    )?;
 
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn fetch_azure_blobs(
+pub fn fetch_azure_blobs(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     datastore: &Arc<Mutex<findings_store::FindingsStore>>,
@@ -1761,8 +1738,7 @@ pub async fn fetch_azure_blobs(
                 "Azure Blob findings",
             )
         },
-    )
-    .await?;
+    )?;
 
     Ok(())
 }

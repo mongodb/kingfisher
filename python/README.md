@@ -15,7 +15,7 @@ uv add kingfisher-secret-scanner
 
 The **PyPI distribution** is `kingfisher-secret-scanner`; the **Python import** is
 `kingfisher_sdk`. It coexists with the separately distributed `kingfisher-bin` CLI.
-The prepared SDK version is **1.7.5**, with third-party notices scoped to the Python SDK.
+The prepared SDK version is **1.7.6**, with third-party notices scoped to the Python SDK.
 The SDK version is independent of the CLI and Rust library versions.
 
 Maintainers release SDK versions through the shared `release.yml` workflow.
@@ -92,20 +92,12 @@ and there are no runtime confidence variants. Custom YAML/TOML files still load 
 edits: legacy one-string `setConfidence(...)` and `filter.setConfidence(...)` calls are
 inert value passthroughs. Rejection filters and credential-association helpers remain active.
 
-`Rules()` and the default `Scanner()` reuse the CLI's compiled Vectorscan rule
-cache. Use `Rules(cache_dir="rule-cache")` to choose a directory, or set
-`KF_RULE_CACHE_DIR`; an explicit directory wins. Otherwise the OS cache directory
-is used. `Rules(cache=False)` disables all cache reads and writes.
-
-Reuse a scanner in each process. The cache stores compiled rules only. Use
-a private directory owned by the runtime account. For container builds,
-prewarm with the same rules, confidence, engine build and compatible CPU,
-then transfer ownership of the directory and files with `COPY --chown`.
-Corrupt or incompatible entries trigger recompilation. See the
-[container example](https://github.com/mongodb/kingfisher/blob/main/python/examples/rule_cache.Dockerfile),
-[cache example](https://github.com/mongodb/kingfisher/blob/main/python/examples/rule_cache.py) and
-[cache guide](https://github.com/mongodb/kingfisher/blob/main/docs/PYPI.md#reuse-the-compiled-rule-cache) for permissions
-and troubleshooting.
+`Rules()` compiles Kingfisher's pure-Rust SIMD engine in memory in milliseconds without
+requiring a `.vscdb` disk cache. Reuse a `Scanner` in each process to share the compiled
+SIMD gate and lazily compiled confirmation regexes. Legacy `Rules(cache=..., cache_dir=...)`
+and `KF_RULE_CACHE_DIR` parameters remain accepted for compatibility. See the
+[cache guide](https://github.com/mongodb/kingfisher/blob/main/docs/PYPI.md#reuse-the-compiled-rule-cache)
+and [performance guide](https://github.com/mongodb/kingfisher/blob/main/docs/PERFORMANCE.md).
 
 Use `Rules(confidence="high")` to load only high-confidence rules, or
 `Rules(["company.yml"], builtins=False)` for a custom-only YAML/TOML catalog.

@@ -1,8 +1,6 @@
 //! Read-only Bedrock control-plane operations used by access-map inventory.
 
-use aws_smithy_runtime_api::{box_error::BoxError, client::orchestrator::HttpRequest};
-use aws_smithy_types::error::operation::BuildError;
-use aws_types::SdkConfig;
+use kingfisher_scanner::validation::aws_types::{BoxError, BuildError, HttpRequest, SdkConfig};
 
 use super::inventory::{
     self, EndpointRules, InventoryResult, Operation, QueryParamWriter, aws_opt_object,
@@ -10,6 +8,7 @@ use super::inventory::{
     rest_get, rest_json_error,
 };
 
+#[derive(Clone)]
 pub(super) struct Client {
     catalog: inventory::Client<Catalog, ()>,
     profiles: inventory::Client<Profiles, ProfilesRequest>,
@@ -25,23 +24,23 @@ impl Client {
         }
     }
 
-    pub(super) async fn list_foundation_models(&self) -> InventoryResult<Catalog> {
-        self.catalog.send(()).await
+    pub(super) fn list_foundation_models(&self) -> InventoryResult<Catalog> {
+        self.catalog.send(())
     }
 
-    pub(super) async fn list_inference_profiles(
+    pub(super) fn list_inference_profiles(
         &self,
         max_results: i32,
         next_token: Option<String>,
     ) -> InventoryResult<Profiles> {
-        self.profiles.send(ProfilesRequest { max_results, next_token }).await
+        self.profiles.send(ProfilesRequest { max_results, next_token })
     }
 
-    pub(super) async fn get_foundation_model_availability(
+    pub(super) fn get_foundation_model_availability(
         &self,
         model_id: String,
     ) -> InventoryResult<Availability> {
-        self.availability.send(model_id).await
+        self.availability.send(model_id)
     }
 }
 

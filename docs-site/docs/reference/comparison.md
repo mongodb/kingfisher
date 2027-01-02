@@ -12,44 +12,48 @@ access mapping, revocation, and application embedding.
 
 ## Runtime Comparison (seconds)
 
-Scanned November 20, 2026 using Kingfisher 2.20, TruffleHog 3.100.0, and
-Gitleaks 8.30.1. Each value is the median wall-clock time of five sequential
-trials over the local repositories and their available Git history. Kingfisher
-and TruffleHog ran with live credential checks disabled.
-Gitleaks only detects secrets. Update checks were disabled where available.
-TruffleHog scanned the local clones in place. Kingfisher used its default
-detection settings, including archive extraction. Tool-specific filters and Git
-enumeration affect coverage. [Benchmark commands and methodology](https://github.com/mongodb/kingfisher/blob/main/docs/benchmark/README.md).
+Across nine Git histories, total scan time fell from 247 seconds (4m 7s) in
+Kingfisher 2.20.0 to **122 seconds (2m 2s)** in 2.26.0 (**50.5% less time**).
+All nine repositories scanned faster, with a **2.29× median speedup**.
 
-| Repository | Kingfisher | TruffleHog | Gitleaks |
-|---|---:|---:|---:|
-| croc | 0.36 | 2.54 | 2.35 |
-| rails | 4.93 | 21.42 | 25.26 |
-| ruby | 17.83 | 102.05 | 46.92 |
-| gitlab | 83.96 | 462.59 | 726.61 |
-| django | 3.96 | 372.25 | 19.60 |
-| lucene | 11.12 | 87.03 | 50.22 |
-| mongodb | 17.45 | 223.09 | 161.34 |
-| linux | 86.92 | 626.05 | 588.86 |
-| typescript | 20.07 | 145.31 | 177.60 |
-| **Sum of medians** | **246.62** | 2,042.32 | 1,798.76 |
+Each value is the median of five detection-only trials. Kingfisher 2.26.0 ran on
+December 31, 2026. The other columns use November 20, 2026 measurements on the
+same machine and matching Git revisions. We rechecked the saved timings, HEADs,
+ref digests and working-tree status. See [commands and individual trials](https://github.com/mongodb/kingfisher/blob/main/docs/benchmark/README.md#published-results).
 
-Totals use unrounded medians. Kingfisher had the lowest median on **all nine
-repositories**. Across the summed per-repository medians, it used **86% less time than Gitleaks** and **88% less time
-than TruffleHog OSS**. These figures measure detection-only runtime for this workload.
+| Repository | Kingfisher 2.26.0 | TruffleHog 3.100.0 | Gitleaks 8.30.1 | Kingfisher 2.20.0 |
+|---|---:|---:|---:|---:|
+| croc | <1 | 3 | 2 | <1 |
+| rails | 2 | 21 | 25 | 5 |
+| ruby | 7 | 102 | 47 | 18 |
+| gitlab | 45 | 463 | 727 | 84 |
+| django | 1 | 372 | 20 | 4 |
+| lucene | 4 | 87 | 50 | 11 |
+| mongodb | 8 | 223 | 161 | 17 |
+| linux | 42 | 626 | 589 | 87 |
+| typescript | 14 | 145 | 178 | 20 |
+| **Sum of medians** | **122 (2m 2s)** | 2,042 (34m 2s) | 1,799 (29m 59s) | 247 (4m 7s) |
 
-A replacement trial after disk space was restored supplies the fifth usable
-GitLab TruffleHog measurement.
+Times under one second appear as `<1`. Other times round to the nearest second.
+Totals and percentages use the unrounded medians.
 
-TruffleHog logged localized errors while parsing Git dates and reading compressed
-streams. The Linux checkout had pre-existing changes, and scanners handle working
-trees and Git history differently.
+Kingfisher 2.26.0 finished ahead of Gitleaks and TruffleHog OSS on all nine
+repositories. It took **93.2% less time than Gitleaks** and **94.0% less than
+TruffleHog OSS** overall. Arrows show the time saved
+against the faster of those two scanners for each repository.
 
-![Median detection-only runtime by repository](../assets/images/runtime-comparison.png)
+![Median detection-only runtime for Kingfisher 2.26.0, TruffleHog 3.100.0 and Gitleaks 8.30.1](../assets/images/runtime-comparison.png)
+
+These timings measure end-to-end scans with the default detectors for each version.
+Kingfisher selected 615 rules in 2.26.0 and 502 in 2.20.0. Git enumeration, filtering
+and archive handling affect coverage. All 45 new scans completed without partial
+or failed repositories. In the November session, TruffleHog logged localized Git
+date and compressed-stream errors. One GitLab trial was repeated after disk space
+was restored. The Linux checkout had pre-existing changes.
 
 ### Validated/Verified Findings Comparison
 
-These counts come from a separate run with live credential checks. Gitleaks has
+These historical counts come from a separate run with live credential checks. Gitleaks has
 no live validation, so its verified counts are **N/A**.
 
 | Repository | Kingfisher Validated | TruffleHog Verified | Gitleaks Verified |
@@ -91,73 +95,48 @@ or predict request counts with normal connectivity.
 
 ## Benchmark Environment
 
-Apple M4 Max, macOS 27.2 (arm64), 16 logical CPUs, 48 GiB RAM.
+Both timing sessions used an Apple M4 Max (arm64), 16 logical CPUs and 48 GiB
+RAM. The November session used macOS 27.2 and the December session used 27.2.1.
+The [methodology](https://github.com/mongodb/kingfisher/blob/main/docs/benchmark/README.md#published-results) covers the measurement
+order, input checks and differences between runs.
 
 ## Binary Size Comparison
 
-Binary sizes below compare **uncompressed native executables** (`1 MB = 10⁶ B`) for
-Kingfisher 2.24.0 (Rust 1.99, stripped, no UPX),
-[TruffleHog v3.100.2](https://github.com/trufflesecurity/trufflehog/releases/tag/v3.100.2),
-and [Gitleaks v8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1), alongside
-each project's shipped packed/archive sizes. Lower is better.
+On Linux, Kingfisher 2.26.0 is **73% smaller on x64** and **74% smaller on arm64**
+than the UPX-packed executables shipped by TruffleHog 3.100.2. Across all six
+platforms, Kingfisher is **49–61% smaller than Gitleaks 8.30.1** and
+**47–54% smaller than Kingfisher 2.24.0**.
 
-![Uncompressed executable binary size comparison for Kingfisher 2.24.0, TruffleHog v3.100.2, and Gitleaks v8.30.1 across Linux, macOS, and Windows](../assets/images/binary-size-comparison.png)
+![Executable sizes for Kingfisher, Gitleaks and TruffleHog on Linux, macOS and Windows, including both packed and unpacked TruffleHog on Linux](../assets/images/binary-size-comparison.png)
 
-| Platform | Kingfisher 2.24.0 (uncompressed / archive) | TruffleHog v3.100.2 (uncompressed / shipped) | Gitleaks v8.30.1\* (uncompressed / archive) |
-|---|---:|---:|---:|
-| Linux x64 (`amd64`) | **21.99 MB** / 10.88 MB `.tgz` | 129.28 MB† / 38.07 MB UPX (36.87 MB `.tar.gz`) | 21.96 MB / 8.23 MB `.tar.gz` |
-| Linux `arm64` | **17.96 MB** / 10.27 MB `.tgz` | 119.28 MB† / 32.23 MB UPX (30.99 MB `.tar.gz`) | 20.78 MB / 7.60 MB `.tar.gz` |
-| macOS `arm64` | **15.82 MB** / 9.02 MB `.tgz` | 178.90 MB‡ / 77.10 MB `.tar.gz` | 21.32 MB / 7.90 MB `.tar.gz` |
-| macOS x64 (`amd64`) | **19.68 MB** / 9.89 MB `.tgz` | 189.31 MB‡ / 81.41 MB `.tar.gz` | 22.40 MB / 8.36 MB `.tar.gz` |
-| Windows x64 (`amd64`) | **22.88 MB** / 10.92 MB `.zip` | 185.24 MB‡ / 78.82 MB `.tar.gz` | 22.58 MB / 8.44 MB `.zip` |
-| Windows `arm64` | **18.74 MB** / 9.55 MB `.zip` | 171.91 MB‡ / 72.12 MB `.tar.gz` | 21.11 MB / 7.70 MB `.zip` |
+The table shows executable sizes after archive extraction, in decimal MB
+(1 MB = 1,000,000 bytes). The final column shows the size after unpacking UPX.
 
-Across all six platforms, Kingfisher 2.24.0's uncompressed executable is **83–91% smaller
-than uncompressed TruffleHog v3.100.2**—and on Linux, Kingfisher's un-packed binary is still
-**42–44% smaller than TruffleHog's UPX-packed binary** (`21.99 MB` vs. `38.07 MB` on x64;
-`17.96 MB` vs. `32.23 MB` on `arm64`). Kingfisher's release archives (`9.02–10.92 MB`) are
-**67–88% smaller** than TruffleHog's (`30.99–81.41 MB`).
+| Platform | Kingfisher 2.26.0 | Gitleaks 8.30.1 | TruffleHog 3.100.2 | TruffleHog after `upx -d` |
+|---|---:|---:|---:|---:|
+| Linux x64 | **10.2 MB** | 22.0 MB | 38.1 MB (UPX) | 129.3 MB |
+| Linux arm64 | **8.3 MB** | 20.8 MB | 32.2 MB (UPX) | 119.3 MB |
+| macOS x64 | **10.0 MB** | 22.4 MB | 189.3 MB | — |
+| macOS arm64 | **8.2 MB** | 21.3 MB | 178.9 MB | — |
+| Windows x64 | **11.6 MB** | 22.6 MB | 185.2 MB | — |
+| Windows arm64 | **9.9 MB** | 21.1 MB | 171.9 MB | — |
 
-Against Gitleaks v8.30.1, Kingfisher is **smaller on four of six platforms** (`11–26%`
-smaller on Linux `arm64`, macOS `arm64`, macOS x64, and Windows `arm64`) and within
-`0.03–0.30 MB` on Linux x64 and Windows x64, despite shipping substantially broader
-capabilities.
+[TruffleHog’s release configuration](https://github.com/trufflesecurity/trufflehog/blob/v3.100.2/.goreleaser.yml)
+applies UPX only on Linux. The macOS and Windows sizes include the debug symbols
+that TruffleHog ships.
 
-\* **Feature scope:** Gitleaks v8.30.1 is a detection-only CLI with 222 rules. It does not
-bundle live credential validation, blast-radius access mapping, credential revocation, a
-browser report viewer, or document/archive extractors (PDF, Office, SQLite, archives).
-Kingfisher 2.24.0 ships 603 built-in rules alongside all of those capabilities.
-
-† **TruffleHog Linux UPX packing:** TruffleHog's
-[`.goreleaser.yml`](https://github.com/trufflesecurity/trufflehog/blob/v3.100.2/.goreleaser.yml)
-runs `upx -q` only on Linux releases. Uncompressed Linux sizes were measured by decompressing
-the official v3.100.2 binaries with `upx -d`.
-
-‡ **TruffleHog macOS and Windows debug symbols:** In v3.100.2, TruffleHog passes Go's
-`-s -w` strip flags only on Linux. Its macOS and Windows binaries include roughly 50–55 MB
-of DWARF debug and symbol data; even excluding those sections, the stripped macOS and
-Windows code/data footprint remains roughly 119–135 MB (~5.5–7.5× Kingfisher).
+We built Kingfisher locally, including both Windows targets on Windows 11 ARM64.
+We measured the official
+[Gitleaks](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1) and
+[TruffleHog](https://github.com/trufflesecurity/trufflehog/releases/tag/v3.100.2)
+archives. See the [raw byte counts and measurement method](https://github.com/mongodb/kingfisher/blob/main/docs/benchmark/README.md#binary-size-measurements).
 
 ### Why Kingfisher Does Not Use UPX
 
-Comparing uncompressed executables reflects actual runtime footprint and avoids masking
-binary bloat behind executable packers. Shipping UPX-packed release binaries introduces
-well-known operational and security trade-offs:
-
-- **Runtime decompression and private memory:** UPX unpacks the executable into private
-  anonymous memory at every startup (commonly via `memfd_create` or anonymous executable
-  mappings on Linux). That adds launch latency and prevents the OS kernel from demand-paging
-  and sharing read-only code pages across concurrent processes or containers—so a 38 MB
-  UPX-packed Linux binary expands back to ~129 MB of private memory per process.
-- **EDR and antivirus false positives:** Because UPX is frequently used to pack malware,
-  UPX-compressed CLI tools trigger elevated heuristic alerts, quarantine events, and
-  allowlisting friction in enterprise security products.
-- **Hardened Linux compatibility:** Decompressing into anonymous executable memory conflicts
-  with W^X enforcement, SELinux `deny_execmem`, strict seccomp profiles, and `noexec` mounts.
-- **Inspection and code-signing limits:** UPX strips standard ELF section headers, interfering
-  with static inspection, SBOM/build-info extraction, and crash symbolization, and breaks
-  standard macOS notarization and Windows Authenticode signing workflows (which is why
-  TruffleHog packs only Linux builds).
+Kingfisher uses [compiler and linker optimizations](../reference/performance.md#7-memory-and-binary-size)
+to keep the executable small. The operating system can load it directly
+without unpacking it at startup.
+File sizes alone do not measure runtime memory use.
 
 ## Capabilities
 

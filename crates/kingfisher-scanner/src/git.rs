@@ -7,7 +7,7 @@
 //! traversed during a diff. No subprocess, fetch, checkout or repository writes
 //! are performed, including for partial clones.
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::Arc,
 };
@@ -206,8 +206,8 @@ struct Record {
     origins: Vec<Arc<GitCommit>>,
     unreachable: Option<bool>,
 }
-type Records = BTreeMap<(Vec<u8>, gix::ObjectId), Record>;
-type CommitGraph = BTreeMap<gix::ObjectId, Vec<gix::ObjectId>>;
+type Records = HashMap<(Vec<u8>, gix::ObjectId), Record>;
+type CommitGraph = HashMap<gix::ObjectId, Vec<gix::ObjectId>>;
 
 fn resolve(repo: &gix::Repository, name: &str) -> Result<gix::ObjectId> {
     if name.is_empty() || name.starts_with('-') {
@@ -547,8 +547,8 @@ fn add(
     let key = (path, id);
     let at_limit = options.max_inputs.is_some_and(|limit| records.len() >= limit);
     let record = match records.entry(key) {
-        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::btree_map::Entry::Vacant(entry) => {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
             if at_limit {
                 bail!("Git preparation exceeds max_inputs budget");
             }
@@ -640,8 +640,7 @@ fn enumerate(
             }
         }
     }
-    tips.sort_unstable();
-    tips.dedup();
+    kingfisher_core::sort_dedup(&mut tips);
     let mut records = Records::new();
     let mut diff_state = gix::diff::tree::State::default();
     match scope.mode {
@@ -794,7 +793,10 @@ fn enumerate(
                 scope.since_hours.map(|hours| now.saturating_sub((hours * 3600.0) as i64))
             });
             // Filtering after traversal is essential: committer timestamps can be skewed.
-            for (id, parents) in selected {
+            let mut selected_entries: Vec<(gix::ObjectId, Vec<gix::ObjectId>)> =
+                selected.into_iter().collect();
+            kingfisher_core::sort_stable_by(&mut selected_entries, |a, b| a.0.cmp(&b.0));
+            for (id, parents) in selected_entries {
                 control.check()?;
                 if excluded.contains(&id) {
                     continue;
@@ -887,7 +889,10 @@ impl GitInputs {
         } else {
             gix::open(path.as_ref())?
         };
-        let pending = enumerate(&repo, &scope, &options, &control)?.into_iter().collect();
+        let mut entries: Vec<((Vec<u8>, gix::ObjectId), Record)> =
+            enumerate(&repo, &scope, &options, &control)?.into_iter().collect();
+        kingfisher_core::sort_stable_by(&mut entries, |a, b| a.0.cmp(&b.0));
+        let pending = VecDeque::from(entries);
         control.check()?;
         Ok(Self {
             repo: repo.into_sync(),

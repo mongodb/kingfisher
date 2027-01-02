@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
 };
 
-use url::Url;
+use kingfisher_core::url::Url;
 
 use crate::cli::commands::{
     inputs::InputSpecifierArgs,
@@ -300,6 +300,9 @@ fn write_content_filters(out: &mut impl Write, args: &ScanArgs) -> io::Result<()
     if filters.exclude_vendor {
         write_field(out, "Exclude vendor preset", "enabled")?;
     }
+    if filters.exclude_tests {
+        write_field(out, "Exclude tests preset", "enabled")?;
+    }
     if filters.max_file_size_bytes().is_some() {
         write_field(out, "Maximum file size", format_args!("{} MB", filters.max_file_size_mb))?;
     } else {
@@ -320,6 +323,9 @@ fn write_content_filters(out: &mut impl Write, args: &ScanArgs) -> io::Result<()
     write_field(out, "Inline ignore directives", yes_no(!args.no_inline_ignore))?;
     write_field(out, "Rule-level substring ignores", yes_no(!args.no_ignore_if_contains))?;
     write_field(out, "Built-in safe-list", yes_no(!args.no_safe_list))?;
+    if args.ignore_expired_certs {
+        write_field(out, "Ignore expired certs", "enabled")?;
+    }
     write_field(out, "Report findings", args.effective_validation_filter())?;
     if let Some(path) = &args.baseline_file {
         writeln!(out, "    Baseline  {:?}", path.as_os_str())?;

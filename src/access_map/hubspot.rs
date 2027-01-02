@@ -1,8 +1,6 @@
 use anyhow::Result;
-use reqwest::{Client, header};
-use tracing::warn;
-
-use crate::cli::commands::access_map::AccessMapArgs;
+use kingfisher_scanner::validation::http_client::{Client, header};
+use log::warn;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
@@ -24,20 +22,10 @@ struct HubSpotOwner {
     last_name: Option<String>,
 }
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = super::read_credential_file(
-        args,
-        "HubSpot token",
-        "HubSpot access-map requires a validated token from scan results",
-    )?;
-
-    map_access_from_token(&token).await
-}
-
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     let client = super::build_http_client("HubSpot", None)?;
 
-    let account_info = fetch_account_info(&client, token).await?;
+    let account_info = fetch_account_info(&client, token)?;
 
     let portal_id_str = account_info
         .portal_id
@@ -59,9 +47,9 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     let mut detected_scopes: Vec<String> = Vec::new();
 
     // Probe CRM resources to determine accessible scopes
-    let contacts_accessible = probe_crm_object(&client, token, "contacts").await;
-    let deals_accessible = probe_crm_object(&client, token, "deals").await;
-    let companies_accessible = probe_crm_object(&client, token, "companies").await;
+    let contacts_accessible = probe_crm_object(&client, token, "contacts");
+    let deals_accessible = probe_crm_object(&client, token, "deals");
+    let companies_accessible = probe_crm_object(&client, token, "companies");
 
     if contacts_accessible {
         detected_scopes.push("crm.objects.contacts.read".into());
@@ -77,7 +65,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     }
 
     // Fetch owners to check account management access
-    let owners = fetch_owners(&client, token).await.unwrap_or_else(|err| {
+    let owners = fetch_owners(&client, token).unwrap_or_else(|err| {
         warn!("HubSpot access-map: owners lookup failed: {err}");
         Vec::new()
     });
@@ -221,7 +209,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     })
 }
 
-async fn fetch_account_info(client: &Client, token: &str) -> Result<HubSpotAccountInfo> {
+fn fetch_account_info(client: &Client, token: &str) -> Result<HubSpotAccountInfo> {
     let v = super::bearer_get_json(
         client,
         &format!("{HUBSPOT_API}/account-info/v3/details"),
@@ -229,8 +217,7 @@ async fn fetch_account_info(client: &Client, token: &str) -> Result<HubSpotAccou
         "HubSpot access-map: failed to fetch account info",
         "HubSpot access-map: account info lookup failed with",
         "HubSpot access-map: invalid account info JSON",
-    )
-    .await?;
+    )?;
     Ok(HubSpotAccountInfo {
         portal_id: super::json_u64(&v, "portalId"),
         account_type: super::json_string(&v, "accountType"),
@@ -239,7 +226,7 @@ async fn fetch_account_info(client: &Client, token: &str) -> Result<HubSpotAccou
     })
 }
 
-async fn fetch_owners(client: &Client, token: &str) -> Result<Vec<HubSpotOwner>> {
+fn fetch_owners(client: &Client, token: &str) -> Result<Vec<HubSpotOwner>> {
     let v = super::bearer_get_json(
         client,
         &format!("{HUBSPOT_API}/crm/v3/owners/"),
@@ -247,8 +234,7 @@ async fn fetch_owners(client: &Client, token: &str) -> Result<Vec<HubSpotOwner>>
         "HubSpot access-map: failed to fetch owners",
         "HubSpot access-map: owners lookup failed with",
         "HubSpot access-map: invalid owners JSON",
-    )
-    .await?;
+    )?;
     Ok(super::json_array(&v, "results")
         .iter()
         .map(|o| HubSpotOwner {
@@ -259,12 +245,12 @@ async fn fetch_owners(client: &Client, token: &str) -> Result<Vec<HubSpotOwner>>
         .collect())
 }
 
-async fn probe_crm_object(client: &Client, token: &str, object_type: &str) -> bool {
+fn probe_crm_object(client: &Client, token: &str, object_type: &str) -> bool {
     let req = client
         .get(format!("{HUBSPOT_API}/crm/v3/objects/{object_type}?limit=1"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::ACCEPT, "application/json");
-    match super::send_for_bytes(req, "HubSpot access-map: probe failed").await {
+    match super::send_for_bytes(req, "HubSpot access-map: probe failed") {
         Ok((status, _, _)) => status.is_success(),
         Err(err) => {
             warn!("HubSpot access-map: {object_type} probe failed: {err}");

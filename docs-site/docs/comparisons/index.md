@@ -5,7 +5,7 @@ description: "Compare Kingfisher, Gitleaks, and TruffleHog OSS on scan speed, de
 
 # Choose a secret scanner
 
-Kingfisher 2.20.0 used **86% less scan time than Gitleaks** and **88% less than
+Kingfisher 2.26.0 used **93.2% less scan time than Gitleaks** and **94.0% less than
 TruffleHog OSS** in the [nine-repository detection benchmark](../reference/comparison.md#runtime-comparison-seconds).
 
 | Built-in capability | Kingfisher | Gitleaks | TruffleHog OSS |
@@ -25,9 +25,11 @@ TruffleHog OSS** in the [nine-repository detection benchmark](../reference/compa
 
 ![Detection-only runtime chart with Kingfisher finishing first on all nine repositories](../assets/images/runtime-comparison.png)
 
-Each bar shows the median of five trials. The summed medians were 246.62 seconds
-for Kingfisher 2.20.0, 1,798.76 seconds for Gitleaks 8.30.1, and 2,042.32 seconds
-for TruffleHog OSS 3.100.0. The tests ran without live credential checks. Rules,
+Each bar shows the median of five trials. The medians sum to **122 seconds (2m 2s)**
+for Kingfisher 2.26.0, **1,799 seconds (29m 59s)** for Gitleaks 8.30.1 and
+**2,042 seconds (34m 2s)** for TruffleHog OSS 3.100.0.
+Kingfisher ran on December 31, 2026. The November 20
+comparison runs used the same Git revisions. Live checks were disabled. Rules,
 filters, Git enumeration, and archive handling can change the work each scanner
 performs. [Per-repository timings and test setup](../reference/comparison.md#runtime-comparison-seconds)
 

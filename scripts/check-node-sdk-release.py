@@ -148,8 +148,6 @@ def packaged_path(path):
     return sdk.runtime_path(path) or path in {
         ".gitattributes", ".npmrc", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES",
         "crates/kingfisher-rules/LICENSE",
-        "third-party/kingfisher-vectorscan/NOTICE", "third-party/kingfisher-vectorscan/LICENSE-VECTORSCAN",
-        "third-party/kingfisher-vectorscan/LICENSE-APACHE", "third-party/kingfisher-vectorscan/LICENSE-MIT",
     }
 
 

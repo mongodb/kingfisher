@@ -1,15 +1,15 @@
 {
-  "description": "Captioned screen transitions from existing synthetic-report screenshots, not a live scan or browser recording.",
+  "description": "Captioned screenshots of the Kingfisher viewer using the synthetic AWS investigation.",
   "fixture": "../viewer/investigation-demo.json",
   "frames": [
     {
       "path": "../assets/screenshots/blast-radius-investigation.jpg",
-      "caption": "Compare observed API calls with conditional access",
+      "caption": "Compare observed ListBuckets access with conditional sts:AssumeRole",
       "seconds": 5
     },
     {
       "path": "../assets/screenshots/blast-radius-map.jpg",
-      "caption": "Trace identities to recorded resources",
+      "caption": "Trace the AWS identity to four resources in the Flow Map",
       "seconds": 5
     }
   ]

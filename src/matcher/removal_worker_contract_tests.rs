@@ -13,10 +13,6 @@ fn rules(path: Option<&str>) -> RulesDatabase {
     RulesDatabase::from_rules(vec![Rule::new(rule)]).unwrap()
 }
 
-fn pool(rules: &RulesDatabase) -> Arc<ScannerPool> {
-    Arc::new(ScannerPool::new(Arc::new(rules.vectorscan_db().clone())))
-}
-
 fn origin(path: &str) -> OriginSet {
     Origin::from_file(PathBuf::from(path)).into()
 }
@@ -45,18 +41,8 @@ fn statistics_publish_on_worker_drop_and_include_repeated_scans() {
     let global = Mutex::new(MatcherStats::default());
     let blob = Blob::from_bytes(TOKEN.to_vec());
     let source = origin("worker.env");
-    let mut matcher = Matcher::new(
-        &database,
-        pool(&database),
-        &seen,
-        Some(&global),
-        false,
-        None,
-        &[],
-        false,
-        true,
-    )
-    .unwrap();
+    let mut matcher =
+        Matcher::new(&database, &seen, Some(&global), false, None, &[], false, true).unwrap();
     assert!(
         matches!(matcher.scan_blob(&blob, &source, None, false, false, true).unwrap(), ScanResult::New(found) if found.len() == 1)
     );
@@ -82,18 +68,8 @@ fn source_prefiltered_inputs_are_seen_but_not_scanned_or_cached() {
     let seen = BlobIdMap::new();
     let global = Mutex::new(MatcherStats::default());
     let blob = Blob::from_bytes(TOKEN.to_vec());
-    let mut matcher = Matcher::new(
-        &database,
-        pool(&database),
-        &seen,
-        Some(&global),
-        false,
-        None,
-        &[],
-        false,
-        true,
-    )
-    .unwrap();
+    let mut matcher =
+        Matcher::new(&database, &seen, Some(&global), false, None, &[], false, true).unwrap();
     assert!(
         matches!(matcher.scan_blob(&blob, &origin("excluded.env"), None, false, false, true).unwrap(), ScanResult::New(found) if found.is_empty())
     );
@@ -107,9 +83,7 @@ fn identical_bytes_are_rescanned_for_each_source_path_before_deduplication() {
     let database = rules(Some(r"\.env$"));
     let seen = BlobIdMap::new();
     let blob = Blob::from_bytes(TOKEN.to_vec());
-    let mut matcher =
-        Matcher::new(&database, pool(&database), &seen, None, false, None, &[], false, true)
-            .unwrap();
+    let mut matcher = Matcher::new(&database, &seen, None, false, None, &[], false, true).unwrap();
     let skipped = origin("not-selected.txt");
     let selected = origin("selected.env");
     assert!(
@@ -135,9 +109,7 @@ fn a_preexisting_false_cache_entry_keeps_the_result_branch_and_is_updated() {
     let seen = BlobIdMap::new();
     let blob = Blob::from_bytes(TOKEN.to_vec());
     assert_eq!(seen.insert(blob.id(), false), None);
-    let mut matcher =
-        Matcher::new(&database, pool(&database), &seen, None, false, None, &[], false, true)
-            .unwrap();
+    let mut matcher = Matcher::new(&database, &seen, None, false, None, &[], false, true).unwrap();
     assert!(matches!(
         matcher.scan_blob(&blob, &origin("source.env"), None, false, false, true).unwrap(),
         ScanResult::SeenSansMatches
@@ -148,25 +120,14 @@ fn a_preexisting_false_cache_entry_keeps_the_result_branch_and_is_updated() {
 #[test]
 fn disabling_deduplication_bypasses_cache_reads_and_writes() {
     let database = rules(None);
-    let scanner_pool = pool(&database);
     let blob = Blob::from_bytes(TOKEN.to_vec());
     for previous in [None, Some(false), Some(true)] {
         let seen = BlobIdMap::new();
         if let Some(value) = previous {
             seen.insert(blob.id(), value);
         }
-        let mut matcher = Matcher::new(
-            &database,
-            scanner_pool.clone(),
-            &seen,
-            None,
-            false,
-            None,
-            &[],
-            false,
-            true,
-        )
-        .unwrap();
+        let mut matcher =
+            Matcher::new(&database, &seen, None, false, None, &[], false, true).unwrap();
         for _ in 0..2 {
             assert!(
                 matches!(matcher.scan_blob(&blob, &origin("source.env"), None, false, true, true).unwrap(), ScanResult::New(found) if found.len() == 1)
@@ -180,9 +141,7 @@ fn disabling_deduplication_bypasses_cache_reads_and_writes() {
 fn clean_and_empty_blobs_do_not_occupy_the_scan_wide_cache() {
     let database = rules(None);
     let seen = BlobIdMap::new();
-    let mut matcher =
-        Matcher::new(&database, pool(&database), &seen, None, false, None, &[], false, true)
-            .unwrap();
+    let mut matcher = Matcher::new(&database, &seen, None, false, None, &[], false, true).unwrap();
     for bytes in [b"ordinary clean contents".as_slice(), b"".as_slice()] {
         let blob = Blob::from_bytes(bytes.to_vec());
         for _ in 0..2 {
@@ -199,7 +158,6 @@ fn clean_and_empty_blobs_do_not_occupy_the_scan_wide_cache() {
 fn parallel_workers_share_deduplication_and_publish_complete_totals() {
     const WORKERS: usize = 4;
     let database = rules(None);
-    let scanner_pool = pool(&database);
     let seen = BlobIdMap::new();
     let global = Mutex::new(MatcherStats::default());
     let barrier = Barrier::new(WORKERS);
@@ -210,20 +168,10 @@ fn parallel_workers_share_deduplication_and_publish_complete_totals() {
         for _ in 0..WORKERS {
             let (database, seen, global, barrier, blob, source) =
                 (&database, &seen, &global, &barrier, &blob, &source);
-            let scanner_pool = scanner_pool.clone();
             handles.push(scope.spawn(move || {
-                let mut matcher = Matcher::new(
-                    database,
-                    scanner_pool,
-                    seen,
-                    Some(global),
-                    false,
-                    None,
-                    &[],
-                    false,
-                    true,
-                )
-                .unwrap();
+                let mut matcher =
+                    Matcher::new(database, seen, Some(global), false, None, &[], false, true)
+                        .unwrap();
                 barrier.wait();
                 match matcher.scan_blob(blob, source, None, false, false, true).unwrap() {
                     ScanResult::New(found) => {
@@ -251,18 +199,8 @@ fn pristine_worker_clones_publish_their_own_scans_and_share_the_cache() {
     let database = rules(None);
     let seen = BlobIdMap::new();
     let global = Mutex::new(MatcherStats::default());
-    let template = Matcher::new(
-        &database,
-        pool(&database),
-        &seen,
-        Some(&global),
-        false,
-        None,
-        &[],
-        false,
-        true,
-    )
-    .unwrap();
+    let template =
+        Matcher::new(&database, &seen, Some(&global), false, None, &[], false, true).unwrap();
     let mut first = template.clone();
     let mut second = template.clone();
     let blob = Blob::from_bytes(TOKEN.to_vec());
@@ -286,21 +224,15 @@ fn pristine_worker_clones_publish_their_own_scans_and_share_the_cache() {
 fn constructor_retains_disabled_enabled_and_explicit_shared_profiling_modes() {
     let database = rules(None);
     let seen = BlobIdMap::new();
-    let scanner_pool = pool(&database);
-    let plain =
-        Matcher::new(&database, scanner_pool.clone(), &seen, None, false, None, &[], false, true)
-            .unwrap();
+    let plain = Matcher::new(&database, &seen, None, false, None, &[], false, true).unwrap();
     assert!(plain.get_profiling_report().is_none());
-    let enabled =
-        Matcher::new(&database, scanner_pool.clone(), &seen, None, true, None, &[], false, true)
-            .unwrap();
+    let enabled = Matcher::new(&database, &seen, None, true, None, &[], false, true).unwrap();
     assert!(enabled.get_profiling_report().unwrap().is_empty());
     let shared = Arc::new(ConcurrentRuleProfiler::new());
     shared.start_rule("seed", "Seed", "pattern", "source");
     shared.end_rule("seed", true, 1, 0, "source");
     let explicit =
-        Matcher::new(&database, scanner_pool, &seen, None, false, Some(shared), &[], false, true)
-            .unwrap();
+        Matcher::new(&database, &seen, None, false, Some(shared), &[], false, true).unwrap();
     let report = explicit.get_profiling_report().unwrap();
     assert_eq!(report.len(), 1);
     assert_eq!(report[0].rule_id, "seed");
@@ -314,18 +246,8 @@ fn cloning_a_used_worker_preserves_and_publishes_its_existing_counters() {
     let global = Mutex::new(MatcherStats::default());
     let blob = Blob::from_bytes(TOKEN.to_vec());
     let source = origin("used-clone.env");
-    let mut original = Matcher::new(
-        &database,
-        pool(&database),
-        &seen,
-        Some(&global),
-        false,
-        None,
-        &[],
-        false,
-        true,
-    )
-    .unwrap();
+    let mut original =
+        Matcher::new(&database, &seen, Some(&global), false, None, &[], false, true).unwrap();
     assert!(matches!(
         original.scan_blob(&blob, &source, None, false, false, true).unwrap(),
         ScanResult::New(found) if found.len() == 1

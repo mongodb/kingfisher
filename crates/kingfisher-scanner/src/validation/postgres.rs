@@ -1,34 +1,29 @@
 use std::borrow::Cow;
-use std::net::{IpAddr, SocketAddr};
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use md5::Md5;
+use kingfisher_core::hex;
+use log::debug;
 use percent_encoding::percent_decode_str;
 use rustls::pki_types::ServerName;
-use sha1::{Digest as _, Sha1};
-use sha2::{Sha256, Sha384, Sha512};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
-    time::error::Elapsed,
-};
-use tracing::debug;
 
 use super::host_scheduler::{HostScheduler, TcpConnectError};
+use super::http_client;
 use super::http_validation::{
-    PermanentDnsError, SSRF_BLOCKED_MESSAGE, SsrfBlockedError, resolve_host_addresses,
+    PermanentDnsError, SSRF_BLOCKED_MESSAGE, SsrfBlockedError, resolve_host_addresses_sync,
 };
-use super::limits::timeout;
+use super::limits::effective_timeout;
 use super::mongodb::{
     escape_scram_username, hmac_sha256, parse_scram_server_first_str, pbkdf2_hmac_sha256,
     verify_scram_server_final_str,
 };
-use super::raw::tls_connector;
+use super::raw::{DeadlineRef, DynStream, SyncStream, connect_rustls_stream, tls_client_config};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_POSTGRES_PORT: u16 = 5432;
@@ -109,9 +104,7 @@ impl PostgresConfig {
 }
 
 pub fn generate_postgres_cache_key(postgres_url: &str) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(postgres_url.as_bytes());
-    format!("Postgres:{}", hex::encode(hasher.finalize()))
+    format!("Postgres:{}", hex::encode(super::crypto_hash::sha1(postgres_url.as_bytes())))
 }
 
 pub fn parse_postgres_url(postgres_url: &str) -> Result<PostgresConfig> {
@@ -515,10 +508,24 @@ pub async fn validate_postgres(
     lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<(bool, Vec<String>)> {
-    validate_postgres_with_scheduler(postgres_url, lax_tls, allow_internal_ips, None).await
+    let postgres_url = postgres_url.to_string();
+    http_client::spawn_blocking_future(move || {
+        validate_postgres_sync(&postgres_url, lax_tls, allow_internal_ips)
+    })
+    .await
 }
 
-pub(crate) async fn validate_postgres_with_scheduler(
+/// Synchronous counterpart to [`validate_postgres`].
+#[doc(hidden)]
+pub fn validate_postgres_sync(
+    postgres_url: &str,
+    lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<(bool, Vec<String>)> {
+    validate_postgres_with_scheduler_sync(postgres_url, lax_tls, allow_internal_ips, None)
+}
+
+pub(crate) fn validate_postgres_with_scheduler_sync(
     postgres_url: &str,
     lax_tls: bool,
     allow_internal_ips: bool,
@@ -534,7 +541,7 @@ pub(crate) async fn validate_postgres_with_scheduler(
     // SSRF gate: resolve and pin every configured host *before* consulting the
     // host scheduler or dialing TCP so multi-host private targets are never
     // masked by an open circuit breaker and cannot rebind between check and dial.
-    let targets = match resolve_config_hosts(&cfg, allow_internal_ips, host_scheduler).await {
+    let targets = match resolve_config_hosts(&cfg, allow_internal_ips, host_scheduler) {
         Ok(targets) => targets,
         Err(ResolveConfigHostsError::SsrfBlocked(e)) => {
             debug!("Skipping Postgres validation: {e}");
@@ -545,7 +552,7 @@ pub(crate) async fn validate_postgres_with_scheduler(
 
     let original_mode = cfg.get_ssl_mode();
 
-    check_postgres_db_connection(cfg, original_mode, lax_tls, &targets, host_scheduler).await
+    check_postgres_db_connection(cfg, original_mode, lax_tls, &targets, host_scheduler)
 }
 
 struct ResolvedPgTarget {
@@ -565,7 +572,7 @@ enum ResolveConfigHostsError {
 ///
 /// Fails closed: an empty host list, Unix socket target, or *any* host resolving
 /// to a blocked IP refuses the entire URI.
-async fn resolve_config_hosts(
+fn resolve_config_hosts(
     cfg: &PostgresConfig,
     allow_internal_ips: bool,
     host_scheduler: Option<&HostScheduler>,
@@ -587,7 +594,7 @@ async fn resolve_config_hosts(
                 Some(PostgresHost::Tcp(h)) => h.clone(),
                 _ => dial_host.clone(),
             };
-            match resolve_host_addresses(&dial_host, port, allow_internal_ips).await {
+            match resolve_host_addresses_sync(&dial_host, port, allow_internal_ips) {
                 Ok(addrs) => {
                     targets.push(ResolvedPgTarget { dial_host, tls_server_name, port, addrs });
                 }
@@ -619,7 +626,7 @@ async fn resolve_config_hosts(
                 )));
             }
             Some(PostgresHost::Tcp(host)) => {
-                match resolve_host_addresses(host, port, allow_internal_ips).await {
+                match resolve_host_addresses_sync(host, port, allow_internal_ips) {
                     Ok(addrs) => {
                         targets.push(ResolvedPgTarget {
                             dial_host: host.clone(),
@@ -697,23 +704,81 @@ fn is_local_tcp_host(s: &str) -> bool {
         || lower.starts_with("localhost6.")
 }
 
-trait PgIo: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> PgIo for T {}
+#[derive(Debug)]
+struct PgTimeoutError;
 
-/// Lightweight async PostgreSQL v3 wire-protocol client used by validation and access-map.
+impl std::fmt::Display for PgTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Postgres operation timed out")
+    }
+}
+
+impl std::error::Error for PgTimeoutError {}
+
+fn is_pg_timeout(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.is::<PgTimeoutError>()
+            || cause.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+                matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            })
+    })
+}
+
+fn remaining_deadline(deadline: Option<Instant>) -> Result<Option<Duration>> {
+    match deadline {
+        Some(end) => {
+            let rem = end.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(anyhow::Error::new(PgTimeoutError));
+            }
+            Ok(Some(rem))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Lightweight PostgreSQL v3 wire-protocol client used by validation and access-map.
 #[doc(hidden)]
 pub struct PostgresClient {
-    stream: Box<dyn PgIo>,
+    stream: Option<DynStream>,
+    /// Stored per-operation I/O timeout in milliseconds (0 = none).
+    io_timeout_ms: AtomicU64,
 }
 
 impl PostgresClient {
     pub async fn connect(cfg: &PostgresConfig, lax_tls: bool) -> Result<Self> {
-        Self::connect_with_state(cfg, lax_tls, None).await
+        let cfg = cfg.clone();
+        http_client::spawn_blocking_future(move || Self::connect_sync(&cfg, lax_tls)).await
     }
 
-    async fn connect_with_state(
+    pub fn connect_sync(cfg: &PostgresConfig, lax_tls: bool) -> Result<Self> {
+        Self::connect_with_state(cfg, lax_tls, None, None)
+    }
+
+    pub fn set_io_timeout(&self, timeout: Option<Duration>) {
+        let ms =
+            timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)).unwrap_or(0);
+        self.io_timeout_ms.store(ms, Ordering::Relaxed);
+        if let Some(stream) = &self.stream {
+            stream.set_io_timeout(timeout);
+        }
+    }
+
+    fn current_io_deadline(&self) -> Option<Instant> {
+        let ms = self.io_timeout_ms.load(Ordering::Relaxed);
+        if ms == 0 {
+            return None;
+        }
+        effective_timeout(Duration::from_millis(ms)).map(|d| Instant::now() + d)
+    }
+
+    fn connect_with_state(
         cfg: &PostgresConfig,
         lax_tls: bool,
+        deadline: Option<Instant>,
         tcp_connected: Option<&AtomicBool>,
     ) -> Result<Self> {
         if cfg.endpoints.is_empty() {
@@ -737,10 +802,9 @@ impl PostgresClient {
                     Some(&pinned),
                     cfg,
                     lax_tls,
+                    deadline,
                     tcp_connected,
-                )
-                .await
-                {
+                ) {
                     Ok(client) => return Ok(client),
                     Err(e) => last_err = Some(e),
                 }
@@ -767,10 +831,9 @@ impl PostgresClient {
                         None,
                         cfg,
                         lax_tls,
+                        deadline,
                         tcp_connected,
-                    )
-                    .await
-                    {
+                    ) {
                         Ok(client) => return Ok(client),
                         Err(e) => last_err = Some(e),
                     }
@@ -781,49 +844,64 @@ impl PostgresClient {
         Err(last_err.unwrap_or_else(|| anyhow!("Postgres connection failed")))
     }
 
-    async fn connect_host(
+    #[allow(clippy::too_many_arguments)]
+    fn connect_host(
         dial_host: &str,
         tls_server_name: &str,
         port: u16,
         pinned_addrs: Option<&[SocketAddr]>,
         cfg: &PostgresConfig,
         lax_tls: bool,
+        deadline: Option<Instant>,
         tcp_connected: Option<&AtomicBool>,
     ) -> Result<Self> {
-        let mut tcp = match pinned_addrs {
-            Some(addrs) => TcpStream::connect(addrs).await,
-            None => TcpStream::connect((dial_host, port)).await,
-        }
-        .map_err(|e| anyhow::Error::new(TcpConnectError(format!("TCP connect failed: {e}"))))?;
+        let resolved_owned;
+        let addrs: &[SocketAddr] = match pinned_addrs {
+            Some(addrs) => addrs,
+            None => {
+                resolved_owned = (dial_host, port)
+                    .to_socket_addrs()
+                    .map_err(|e| {
+                        anyhow::Error::new(TcpConnectError(format!("TCP resolve failed: {e}")))
+                    })?
+                    .collect::<Vec<_>>();
+                &resolved_owned
+            }
+        };
+        let connect_budget = remaining_deadline(deadline)?;
+        let mut tcp =
+            http_client::connect_tcp_with_timeout(addrs, connect_budget).map_err(|e| {
+                if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+                {
+                    anyhow::Error::new(PgTimeoutError)
+                } else {
+                    anyhow::Error::new(TcpConnectError(format!("TCP connect failed: {e}")))
+                }
+            })?;
         if let Some(flag) = tcp_connected {
             flag.store(true, Ordering::Release);
         }
-        let _ = tcp.set_nodelay(true);
+        tcp.set_io_timeout(remaining_deadline(deadline)?);
 
         let mut peer_cert_hash: Option<Vec<u8>> = None;
-        let mut stream: Box<dyn PgIo> = if cfg.ssl_mode != PostgresSslMode::Disable {
+        let mut stream: DynStream = if cfg.ssl_mode != PostgresSslMode::Disable {
             // PostgreSQL SSLRequest: length 8, request code 80877103 (0x04d2162f).
             tcp.write_all(&[0, 0, 0, 8, 0x04, 0xD2, 0x16, 0x2F])
-                .await
-                .map_err(|e| anyhow!("SSLRequest write failed: {e}"))?;
-            tcp.flush().await.map_err(|e| anyhow!("SSLRequest flush failed: {e}"))?;
+                .context("SSLRequest write failed")?;
+            tcp.flush().context("SSLRequest flush failed")?;
 
             let mut reply = [0u8; 1];
-            tcp.read_exact(&mut reply)
-                .await
-                .map_err(|e| anyhow!("SSLRequest response read failed: {e}"))?;
+            tcp.read_exact(&mut reply).context("SSLRequest response read failed")?;
 
             match reply[0] {
                 b'S' => {
-                    let connector = tls_connector(lax_tls)?;
+                    tcp.set_io_timeout(remaining_deadline(deadline)?);
+                    let tls_cfg = tls_client_config(lax_tls)?;
                     let server_name = ServerName::try_from(tls_server_name.to_string())
                         .map_err(|_| anyhow!("invalid TLS server name: {tls_server_name}"))?;
-                    let tls = connector
-                        .connect(server_name, tcp)
-                        .await
-                        .map_err(|e| anyhow!("Postgres TLS handshake failed: {e}"))?;
-                    if let Some(cert) = tls.get_ref().1.peer_certificates().and_then(|c| c.first())
-                    {
+                    let tls = connect_rustls_stream(tls_cfg, server_name, tcp, deadline)
+                        .context("Postgres TLS handshake failed")?;
+                    if let Some(cert) = tls.conn.peer_certificates().and_then(|c| c.first()) {
                         peer_cert_hash = tls_server_end_point_hash(cert.as_ref());
                     }
                     Box::new(tls)
@@ -845,6 +923,8 @@ impl PostgresClient {
         } else {
             Box::new(tcp)
         };
+
+        stream.set_io_timeout(remaining_deadline(deadline)?);
 
         // Build and send StartupMessage (protocol v3.0).
         let user = cfg.user.as_deref().unwrap_or("");
@@ -870,15 +950,27 @@ impl PostgresClient {
 
         let total_len = u32::try_from(4 + startup_body.len())
             .map_err(|_| anyhow!("StartupMessage too large"))?;
-        stream.write_all(&total_len.to_be_bytes()).await?;
-        stream.write_all(&startup_body).await?;
-        stream.flush().await?;
+        {
+            let mut bounded = DeadlineRef::new(&mut *stream, deadline);
+            bounded.write_all(&total_len.to_be_bytes())?;
+            bounded.write_all(&startup_body)?;
+            bounded.flush()?;
+        }
 
         let password = cfg.password.as_deref().unwrap_or("");
 
         // Authentication and startup exchange until ReadyForQuery ('Z').
+        const MAX_PG_STARTUP_MESSAGES: usize = 1_024;
+        let mut startup_messages = 0usize;
         loop {
-            let (tag, body) = read_pg_message(&mut *stream).await?;
+            startup_messages += 1;
+            if startup_messages > MAX_PG_STARTUP_MESSAGES {
+                return Err(anyhow!(
+                    "Postgres startup exceeded {MAX_PG_STARTUP_MESSAGES} message limit"
+                ));
+            }
+            let mut bounded = DeadlineRef::new(&mut *stream, deadline);
+            let (tag, body) = read_pg_message(&mut bounded)?;
             match tag {
                 b'R' => {
                     if body.len() < 4 {
@@ -891,7 +983,7 @@ impl PostgresClient {
                             // CleartextPassword
                             let mut payload = password.as_bytes().to_vec();
                             payload.push(0);
-                            write_pg_message(&mut *stream, b'p', &payload).await?;
+                            write_pg_message(&mut bounded, b'p', &payload)?;
                         }
                         5 => {
                             // MD5Password
@@ -899,28 +991,25 @@ impl PostgresClient {
                                 return Err(anyhow!("truncated Postgres MD5 salt"));
                             }
                             let salt = &body[4..8];
-                            let mut inner = Md5::new();
-                            inner.update(password.as_bytes());
-                            inner.update(user.as_bytes());
-                            let inner_hex = hex::encode(inner.finalize());
-                            let mut outer = Md5::new();
-                            outer.update(inner_hex.as_bytes());
-                            outer.update(salt);
-                            let mut payload =
-                                format!("md5{}", hex::encode(outer.finalize())).into_bytes();
+                            let inner_hex = hex::encode(super::crypto_hash::md5_parts(&[
+                                password.as_bytes(),
+                                user.as_bytes(),
+                            ]));
+                            let outer =
+                                super::crypto_hash::md5_parts(&[inner_hex.as_bytes(), salt]);
+                            let mut payload = format!("md5{}", hex::encode(outer)).into_bytes();
                             payload.push(0);
-                            write_pg_message(&mut *stream, b'p', &payload).await?;
+                            write_pg_message(&mut bounded, b'p', &payload)?;
                         }
                         10 => {
                             // SASL (SCRAM-SHA-256 / SCRAM-SHA-256-PLUS)
                             pg_auth_scram(
-                                &mut *stream,
+                                &mut bounded,
                                 &body[4..],
                                 user,
                                 password,
                                 peer_cert_hash.as_deref(),
-                            )
-                            .await?;
+                            )?;
                         }
                         other => {
                             return Err(anyhow!(
@@ -930,7 +1019,9 @@ impl PostgresClient {
                     }
                 }
                 b'E' => return Err(parse_pg_error(&body)),
-                b'Z' => return Ok(Self { stream }),
+                b'Z' => {
+                    return Ok(Self { stream: Some(stream), io_timeout_ms: AtomicU64::new(0) });
+                }
                 b'S' | b'K' | b'N' => {} // ParameterStatus, BackendKeyData, NoticeResponse
                 _ => {}
             }
@@ -938,15 +1029,53 @@ impl PostgresClient {
     }
 
     pub async fn batch_execute(&mut self, sql: &str) -> Result<()> {
-        let _ = self.simple_query(sql).await?;
+        let Some(stream) = self.stream.take() else {
+            return Err(anyhow!("Postgres connection is closed or unavailable"));
+        };
+        let mut temp = Self {
+            stream: Some(stream),
+            io_timeout_ms: AtomicU64::new(self.io_timeout_ms.load(Ordering::Relaxed)),
+        };
+        let sql = sql.to_owned();
+        let (temp, result) = http_client::spawn_blocking_future(move || {
+            let result = temp.batch_execute_sync(&sql);
+            (temp, result)
+        })
+        .await;
+        self.stream = temp.stream;
+        result
+    }
+
+    pub fn batch_execute_sync(&mut self, sql: &str) -> Result<()> {
+        let _ = self.simple_query_sync(sql)?;
         Ok(())
     }
 
     pub async fn query(&mut self, sql: &str, params: &[&str]) -> Result<Vec<Vec<Option<String>>>> {
+        let Some(stream) = self.stream.take() else {
+            return Err(anyhow!("Postgres connection is closed or unavailable"));
+        };
+        let mut temp = Self {
+            stream: Some(stream),
+            io_timeout_ms: AtomicU64::new(self.io_timeout_ms.load(Ordering::Relaxed)),
+        };
+        let sql = sql.to_owned();
+        let params: Vec<String> = params.iter().map(|s| (*s).to_owned()).collect();
+        let (temp, result) = http_client::spawn_blocking_future(move || {
+            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+            let result = temp.query_sync(&sql, &param_refs);
+            (temp, result)
+        })
+        .await;
+        self.stream = temp.stream;
+        result
+    }
+
+    pub fn query_sync(&mut self, sql: &str, params: &[&str]) -> Result<Vec<Vec<Option<String>>>> {
         if params.is_empty() {
-            return self.simple_query(sql).await;
+            return self.simple_query_sync(sql);
         }
-        self.extended_query(sql, params).await
+        self.extended_query_sync(sql, params)
     }
 
     pub async fn query_one(&mut self, sql: &str, params: &[&str]) -> Result<Vec<Option<String>>> {
@@ -957,25 +1086,45 @@ impl PostgresClient {
         Ok(rows.remove(0))
     }
 
-    async fn simple_query(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
-        let mut payload = sql.as_bytes().to_vec();
-        payload.push(0);
-        write_pg_message(&mut *self.stream, b'Q', &payload).await?;
-        self.read_query_results().await
+    pub fn query_one_sync(&mut self, sql: &str, params: &[&str]) -> Result<Vec<Option<String>>> {
+        let mut rows = self.query_sync(sql, params)?;
+        if rows.is_empty() {
+            return Err(anyhow!("Postgres query returned no rows"));
+        }
+        Ok(rows.remove(0))
     }
 
-    async fn extended_query(
+    fn simple_query_sync(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let deadline = self.current_io_deadline();
+        let stream = self
+            .stream
+            .as_deref_mut()
+            .ok_or_else(|| anyhow!("Postgres connection is closed or unavailable"))?;
+        let mut bounded = DeadlineRef::new(stream, deadline);
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        write_pg_message(&mut bounded, b'Q', &payload)?;
+        read_query_results_from_stream(&mut bounded)
+    }
+
+    fn extended_query_sync(
         &mut self,
         sql: &str,
         params: &[&str],
     ) -> Result<Vec<Vec<Option<String>>>> {
+        let deadline = self.current_io_deadline();
+        let stream = self
+            .stream
+            .as_deref_mut()
+            .ok_or_else(|| anyhow!("Postgres connection is closed or unavailable"))?;
+        let mut bounded = DeadlineRef::new(stream, deadline);
         // Parse unnamed statement ""
         let mut parse = Vec::with_capacity(sql.len() + 4);
         parse.push(0); // statement name ""
         parse.extend_from_slice(sql.as_bytes());
         parse.push(0);
         parse.extend_from_slice(&0u16.to_be_bytes()); // let server infer parameter types
-        write_pg_message_unflushed(&mut *self.stream, b'P', &parse).await?;
+        write_pg_message_unflushed(&mut bounded, b'P', &parse)?;
 
         // Bind unnamed portal "" -> unnamed statement ""
         let mut bind = Vec::new();
@@ -992,61 +1141,79 @@ impl PostgresClient {
             bind.extend_from_slice(p.as_bytes());
         }
         bind.extend_from_slice(&0u16.to_be_bytes()); // result format codes: default text
-        write_pg_message_unflushed(&mut *self.stream, b'B', &bind).await?;
+        write_pg_message_unflushed(&mut bounded, b'B', &bind)?;
 
         // Execute unnamed portal "" with unlimited rows (0)
-        write_pg_message_unflushed(&mut *self.stream, b'E', &[0, 0, 0, 0, 0]).await?;
+        write_pg_message_unflushed(&mut bounded, b'E', &[0, 0, 0, 0, 0])?;
 
         // Sync
-        write_pg_message(&mut *self.stream, b'S', &[]).await?;
+        write_pg_message(&mut bounded, b'S', &[])?;
 
-        self.read_query_results().await
+        read_query_results_from_stream(&mut bounded)
     }
 
-    async fn read_query_results(&mut self) -> Result<Vec<Vec<Option<String>>>> {
-        const MAX_PG_QUERY_ROWS: usize = 100_000;
-        const MAX_PG_QUERY_BYTES: usize = 16 * 1024 * 1024;
+    pub async fn close(self) {
+        http_client::spawn_blocking_future(move || self.close_sync()).await;
+    }
 
-        let mut rows = Vec::new();
-        let mut total_bytes = 0usize;
-        let mut err: Option<anyhow::Error> = None;
+    pub fn close_sync(mut self) {
+        if let Some(mut stream) = self.stream.take() {
+            stream.set_write_timeout_raw(Some(Duration::from_millis(100)));
+            let _ = write_pg_message(&mut *stream, b'X', &[]);
+            stream.shutdown_both();
+        }
+    }
+}
 
-        loop {
-            let (tag, body) = read_pg_message(&mut *self.stream).await?;
-            match tag {
-                b'D' => {
-                    if rows.len() >= MAX_PG_QUERY_ROWS {
-                        return Err(anyhow!(
-                            "Postgres query result exceeded {MAX_PG_QUERY_ROWS} row limit"
-                        ));
-                    }
-                    total_bytes = total_bytes.saturating_add(body.len());
-                    if total_bytes > MAX_PG_QUERY_BYTES {
-                        return Err(anyhow!(
-                            "Postgres query result exceeded {MAX_PG_QUERY_BYTES} byte limit"
-                        ));
-                    }
-                    rows.push(parse_data_row(&body)?);
+fn read_query_results_from_stream<R: Read + ?Sized>(
+    stream: &mut R,
+) -> Result<Vec<Vec<Option<String>>>> {
+    const MAX_PG_QUERY_ROWS: usize = 100_000;
+    const MAX_PG_QUERY_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_PG_IGNORED_MESSAGES: usize = 1_024;
+
+    let mut rows = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut ignored_messages = 0usize;
+    let mut err: Option<anyhow::Error> = None;
+
+    loop {
+        let (tag, body) = read_pg_message(stream)?;
+        match tag {
+            b'D' => {
+                if rows.len() >= MAX_PG_QUERY_ROWS {
+                    return Err(anyhow!(
+                        "Postgres query result exceeded {MAX_PG_QUERY_ROWS} row limit"
+                    ));
                 }
-                b'E' => {
-                    if err.is_none() {
-                        err = Some(parse_pg_error(&body));
-                    }
+                total_bytes = total_bytes.saturating_add(body.len());
+                if total_bytes > MAX_PG_QUERY_BYTES {
+                    return Err(anyhow!(
+                        "Postgres query result exceeded {MAX_PG_QUERY_BYTES} byte limit"
+                    ));
                 }
-                b'Z' => break,
-                _ => {}
+                rows.push(parse_data_row(&body)?);
+            }
+            b'E' => {
+                if err.is_none() {
+                    err = Some(parse_pg_error(&body));
+                }
+            }
+            b'Z' => break,
+            _ => {
+                ignored_messages += 1;
+                if ignored_messages > MAX_PG_IGNORED_MESSAGES {
+                    return Err(anyhow!(
+                        "Postgres query exceeded {MAX_PG_IGNORED_MESSAGES} non-row message limit"
+                    ));
+                }
             }
         }
-
-        match err {
-            Some(e) => Err(e),
-            None => Ok(rows),
-        }
     }
 
-    pub async fn close(mut self) {
-        let _ = write_pg_message(&mut *self.stream, b'X', &[]).await;
-        let _ = self.stream.shutdown().await;
+    match err {
+        Some(e) => Err(e),
+        None => Ok(rows),
     }
 }
 
@@ -1114,10 +1281,10 @@ fn tls_server_end_point_hash(cert_der: &[u8]) -> Option<Vec<u8>> {
 
     match oid {
         MD5_RSA | SHA1_RSA | SHA256_RSA | ECDSA_SHA1 | ECDSA_SHA256 => {
-            Some(Sha256::digest(cert_der).to_vec())
+            Some(super::crypto_hash::sha256(cert_der).to_vec())
         }
-        SHA384_RSA | ECDSA_SHA384 => Some(Sha384::digest(cert_der).to_vec()),
-        SHA512_RSA | ECDSA_SHA512 => Some(Sha512::digest(cert_der).to_vec()),
+        SHA384_RSA | ECDSA_SHA384 => Some(super::crypto_hash::sha384(cert_der).to_vec()),
+        SHA512_RSA | ECDSA_SHA512 => Some(super::crypto_hash::sha512(cert_der).to_vec()),
         RSASSA_PSS => {
             // RSASSA-PSS-params ::= SEQUENCE { hashAlgorithm [0] AlgorithmIdentifier DEFAULT sha1 }
             let hash_oid = if params.is_empty() {
@@ -1142,9 +1309,9 @@ fn tls_server_end_point_hash(cert_der: &[u8]) -> Option<Vec<u8>> {
                 }
             };
             match hash_oid {
-                HASH_SHA1 | HASH_SHA256 => Some(Sha256::digest(cert_der).to_vec()),
-                HASH_SHA384 => Some(Sha384::digest(cert_der).to_vec()),
-                HASH_SHA512 => Some(Sha512::digest(cert_der).to_vec()),
+                HASH_SHA1 | HASH_SHA256 => Some(super::crypto_hash::sha256(cert_der).to_vec()),
+                HASH_SHA384 => Some(super::crypto_hash::sha384(cert_der).to_vec()),
+                HASH_SHA512 => Some(super::crypto_hash::sha512(cert_der).to_vec()),
                 _ => None,
             }
         }
@@ -1152,7 +1319,7 @@ fn tls_server_end_point_hash(cert_der: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-async fn pg_auth_scram<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
+fn pg_auth_scram<S: Read + Write + ?Sized>(
     stream: &mut S,
     mechanisms_raw: &[u8],
     username: &str,
@@ -1178,7 +1345,7 @@ async fn pg_auth_scram<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     };
 
     let mut nonce_bytes = [0u8; 24];
-    rand::fill(&mut nonce_bytes);
+    super::crypto_hash::fill_random(&mut nonce_bytes);
     let client_nonce = B64.encode(nonce_bytes);
     let client_first_bare = format!("n={},r={}", escape_scram_username(username), client_nonce);
     let client_first = format!("{gs2_header}{client_first_bare}");
@@ -1189,11 +1356,13 @@ async fn pg_auth_scram<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     init_payload.push(0);
     init_payload.extend_from_slice(&(client_first.len() as i32).to_be_bytes());
     init_payload.extend_from_slice(client_first.as_bytes());
-    write_pg_message(stream, b'p', &init_payload).await?;
+    write_pg_message(stream, b'p', &init_payload)?;
 
     // Expect AuthenticationSASLContinue (tag 'R', auth type 11).
+    const MAX_PG_SCRAM_IGNORED_MESSAGES: usize = 64;
+    let mut ignored = 0usize;
     let server_first = loop {
-        let (tag, body) = read_pg_message(stream).await?;
+        let (tag, body) = read_pg_message(stream)?;
         match tag {
             b'E' => return Err(parse_pg_error(&body)),
             b'R' if body.len() >= 4
@@ -1203,7 +1372,14 @@ async fn pg_auth_scram<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
                     .map_err(|_| anyhow!("invalid UTF-8 in Postgres SCRAM server-first"))?;
             }
             b'R' => return Err(anyhow!("unexpected Postgres auth message during SCRAM continue")),
-            _ => {}
+            _ => {
+                ignored += 1;
+                if ignored > MAX_PG_SCRAM_IGNORED_MESSAGES {
+                    return Err(anyhow!(
+                        "Postgres SCRAM continue exceeded {MAX_PG_SCRAM_IGNORED_MESSAGES} non-auth message limit"
+                    ));
+                }
+            }
         }
     };
 
@@ -1220,7 +1396,7 @@ async fn pg_auth_scram<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     let prepared_password = pg_prepare_scram_password(password);
     let salted = pbkdf2_hmac_sha256(prepared_password.as_bytes(), &salt, iterations);
     let client_key = hmac_sha256(&salted, b"Client Key");
-    let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+    let stored_key: [u8; 32] = super::crypto_hash::sha256(&client_key);
     let client_sig = hmac_sha256(&stored_key, auth_message.as_bytes());
     let mut proof = [0u8; 32];
     for i in 0..32 {
@@ -1230,11 +1406,12 @@ async fn pg_auth_scram<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     let expected_server_sig = hmac_sha256(&server_key, auth_message.as_bytes());
 
     let client_final = format!("{client_final_no_proof},p={}", B64.encode(proof));
-    write_pg_message(stream, b'p', client_final.as_bytes()).await?;
+    write_pg_message(stream, b'p', client_final.as_bytes())?;
 
     // Expect AuthenticationSASLFinal (tag 'R', auth type 12).
+    let mut ignored = 0usize;
     loop {
-        let (tag, body) = read_pg_message(stream).await?;
+        let (tag, body) = read_pg_message(stream)?;
         match tag {
             b'E' => return Err(parse_pg_error(&body)),
             b'R' if body.len() >= 4
@@ -1246,7 +1423,14 @@ async fn pg_auth_scram<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
                 return Ok(());
             }
             b'R' => return Err(anyhow!("unexpected Postgres auth message during SCRAM final")),
-            _ => {}
+            _ => {
+                ignored += 1;
+                if ignored > MAX_PG_SCRAM_IGNORED_MESSAGES {
+                    return Err(anyhow!(
+                        "Postgres SCRAM final exceeded {MAX_PG_SCRAM_IGNORED_MESSAGES} non-auth message limit"
+                    ));
+                }
+            }
         }
     }
 }
@@ -1255,7 +1439,7 @@ fn pg_prepare_scram_password(password: &str) -> Cow<'_, str> {
     // PostgreSQL's pg_saslprep() rejects non-empty passwords that map to an
     // empty string (e.g. U+00AD soft hyphen) as SASLPREP_PROHIBITED, causing
     // libpq and the backend to fall back to the raw password bytes.
-    match stringprep::saslprep(password) {
+    match super::saslprep::saslprep(password) {
         Ok(prepared) if !password.is_empty() && prepared.is_empty() => Cow::Borrowed(password),
         Ok(prepared) => prepared,
         Err(_) => Cow::Borrowed(password),
@@ -1269,7 +1453,7 @@ fn push_kv(buf: &mut Vec<u8>, k: &str, v: &str) {
     buf.push(0);
 }
 
-async fn write_pg_message_unflushed<W: AsyncWrite + Unpin + ?Sized>(
+fn write_pg_message_unflushed<W: Write + ?Sized>(
     stream: &mut W,
     tag: u8,
     body: &[u8],
@@ -1278,26 +1462,22 @@ async fn write_pg_message_unflushed<W: AsyncWrite + Unpin + ?Sized>(
     let mut header = [0u8; 5];
     header[0] = tag;
     header[1..5].copy_from_slice(&len.to_be_bytes());
-    stream.write_all(&header).await?;
+    stream.write_all(&header)?;
     if !body.is_empty() {
-        stream.write_all(body).await?;
+        stream.write_all(body)?;
     }
     Ok(())
 }
 
-async fn write_pg_message<W: AsyncWrite + Unpin + ?Sized>(
-    stream: &mut W,
-    tag: u8,
-    body: &[u8],
-) -> Result<()> {
-    write_pg_message_unflushed(stream, tag, body).await?;
-    stream.flush().await?;
+fn write_pg_message<W: Write + ?Sized>(stream: &mut W, tag: u8, body: &[u8]) -> Result<()> {
+    write_pg_message_unflushed(stream, tag, body)?;
+    stream.flush()?;
     Ok(())
 }
 
-async fn read_pg_message<R: AsyncRead + Unpin + ?Sized>(stream: &mut R) -> Result<(u8, Vec<u8>)> {
+fn read_pg_message<R: Read + ?Sized>(stream: &mut R) -> Result<(u8, Vec<u8>)> {
     let mut header = [0u8; 5];
-    stream.read_exact(&mut header).await.map_err(|e| anyhow!("Postgres read failed: {e}"))?;
+    stream.read_exact(&mut header).context("Postgres read failed")?;
     let tag = header[0];
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     if !(4..=MAX_PG_MESSAGE_SIZE).contains(&len) {
@@ -1305,10 +1485,7 @@ async fn read_pg_message<R: AsyncRead + Unpin + ?Sized>(stream: &mut R) -> Resul
     }
     let mut body = vec![0u8; len - 4];
     if !body.is_empty() {
-        stream
-            .read_exact(&mut body)
-            .await
-            .map_err(|e| anyhow!("Postgres read body failed: {e}"))?;
+        stream.read_exact(&mut body).context("Postgres read body failed")?;
     }
     Ok((tag, body))
 }
@@ -1375,11 +1552,18 @@ fn parse_data_row(body: &[u8]) -> Result<Vec<Option<String>>> {
     Ok(cols)
 }
 
-/// Connects to Postgres using either plaintext or Rustls (`tls_connector`).
+/// Connects to Postgres using either plaintext or Rustls (`tls_client_config`).
 #[doc(hidden)]
 #[inline(never)]
 pub async fn connect_client(cfg: PostgresConfig, lax_tls: bool) -> Result<PostgresClient> {
     PostgresClient::connect(&cfg, lax_tls).await
+}
+
+/// Synchronously connects to Postgres using either plaintext or Rustls.
+#[doc(hidden)]
+#[inline(never)]
+pub fn connect_client_sync(cfg: PostgresConfig, lax_tls: bool) -> Result<PostgresClient> {
+    PostgresClient::connect_sync(&cfg, lax_tls)
 }
 
 /// Resolves Postgres hosts with the configured SSRF policy and connects using
@@ -1391,8 +1575,25 @@ pub async fn connect_client_with_policy(
     lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<PostgresClient> {
+    http_client::spawn_blocking_future(move || {
+        connect_client_with_policy_sync(cfg, lax_tls, allow_internal_ips, None)
+    })
+    .await
+}
+
+/// Synchronously resolves Postgres hosts with the configured SSRF policy and
+/// connects using only the verified pinned socket addresses.
+#[doc(hidden)]
+#[inline(never)]
+pub fn connect_client_with_policy_sync(
+    cfg: PostgresConfig,
+    lax_tls: bool,
+    allow_internal_ips: bool,
+    timeout: Option<Duration>,
+) -> Result<PostgresClient> {
+    let deadline = timeout.and_then(effective_timeout).map(|d| Instant::now() + d);
     let targets =
-        resolve_config_hosts(&cfg, allow_internal_ips, None).await.map_err(|err| match err {
+        resolve_config_hosts(&cfg, allow_internal_ips, None).map_err(|err| match err {
             ResolveConfigHostsError::SsrfBlocked(msg) => anyhow!("{SSRF_BLOCKED_MESSAGE}: {msg}"),
             ResolveConfigHostsError::Connect(e) => e,
         })?;
@@ -1406,10 +1607,9 @@ pub async fn connect_client_with_policy(
             Some(&target.addrs),
             &cfg,
             lax_tls,
+            deadline,
             None,
-        )
-        .await
-        {
+        ) {
             Ok(client) => return Ok(client),
             Err(e) => last_err = Some(e),
         }
@@ -1418,7 +1618,7 @@ pub async fn connect_client_with_policy(
     Err(last_err.unwrap_or_else(|| anyhow!("Postgres configuration contains no reachable hosts")))
 }
 
-async fn check_postgres_db_connection(
+fn check_postgres_db_connection(
     cfg: PostgresConfig,
     original_mode: PostgresSslMode,
     lax_tls: bool,
@@ -1431,7 +1631,7 @@ async fn check_postgres_db_connection(
     for target in targets {
         let _host_permit = match host_scheduler {
             Some(scheduler) => {
-                match scheduler.acquire_host_port_if_healthy(&target.dial_host, target.port).await {
+                match scheduler.acquire_host_port_if_healthy(&target.dial_host, target.port) {
                     Ok(permit) => permit,
                     Err(err) => {
                         last_skip_reason = Some(err.skip_reason());
@@ -1446,8 +1646,9 @@ async fn check_postgres_db_connection(
         for attempt in 0..=1 {
             let cfg_try = target_cfg.clone();
             let tcp_connected = AtomicBool::new(false);
+            let deadline = effective_timeout(CONNECT_TIMEOUT).map(|d| Instant::now() + d);
 
-            let res: Result<Result<()>, Elapsed> = timeout(CONNECT_TIMEOUT, async {
+            let res: Result<()> = (|| {
                 let mut client = PostgresClient::connect_host(
                     &target.dial_host,
                     &target.tls_server_name,
@@ -1455,24 +1656,24 @@ async fn check_postgres_db_connection(
                     Some(target.addrs.as_slice()),
                     &cfg_try,
                     lax_tls,
+                    deadline,
                     Some(&tcp_connected),
-                )
-                .await?;
-                client.batch_execute("SELECT 1").await?;
-                client.close().await;
+                )?;
+                client.set_io_timeout(remaining_deadline(deadline)?);
+                client.batch_execute_sync("SELECT 1")?;
+                client.close_sync();
                 Ok(())
-            })
-            .await;
+            })();
 
             match res {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     if let Some(scheduler) = host_scheduler {
                         scheduler.record_host_port_success(&target.dial_host, target.port);
                     }
                     return Ok((true, Vec::new()));
                 }
 
-                Ok(Err(e))
+                Err(e)
                     if attempt == 0
                         && server_requires_encryption(&e.to_string())
                         && original_mode == PostgresSslMode::Prefer
@@ -1486,7 +1687,7 @@ async fn check_postgres_db_connection(
                     continue;
                 }
 
-                Ok(Err(e)) if missing_cluster_identifier(&e.to_string()) => {
+                Err(e) if missing_cluster_identifier(&e.to_string()) => {
                     debug!("Missing cluster identifier: {e}; treating as valid");
                     if let Some(scheduler) = host_scheduler {
                         scheduler.record_host_port_success(&target.dial_host, target.port);
@@ -1494,14 +1695,28 @@ async fn check_postgres_db_connection(
                     return Ok((true, Vec::new()));
                 }
 
-                Ok(Err(e)) if database_not_exists(&e, cfg.get_dbname().unwrap_or("postgres")) => {
+                Err(e) if database_not_exists(&e, cfg.get_dbname().unwrap_or("postgres")) => {
                     if let Some(scheduler) = host_scheduler {
                         scheduler.record_host_port_success(&target.dial_host, target.port);
                     }
                     return Ok((true, Vec::new()));
                 }
 
-                Ok(Err(e)) => {
+                Err(e) if is_pg_timeout(&e) => {
+                    let msg = format!("Postgres connection timed out after {CONNECT_TIMEOUT:?}");
+                    if !tcp_connected.load(Ordering::Acquire) {
+                        if let Some(scheduler) = host_scheduler {
+                            scheduler
+                                .record_host_port_connect_failure(&target.dial_host, target.port);
+                        }
+                        last_err = Some(anyhow::Error::new(TcpConnectError(msg)));
+                    } else {
+                        last_err = Some(anyhow!("{msg}"));
+                    }
+                    break;
+                }
+
+                Err(e) => {
                     if e.chain().any(|c| c.is::<TcpConnectError>()) {
                         if let Some(scheduler) = host_scheduler {
                             scheduler
@@ -1517,20 +1732,6 @@ async fn check_postgres_db_connection(
                             scheduler.record_host_port_success(&target.dial_host, target.port);
                         }
                         last_err = Some(anyhow!("Postgres connection failed: {e}"));
-                    }
-                    break;
-                }
-
-                Err(_) => {
-                    let msg = format!("Postgres connection timed out after {CONNECT_TIMEOUT:?}");
-                    if !tcp_connected.load(Ordering::Acquire) {
-                        if let Some(scheduler) = host_scheduler {
-                            scheduler
-                                .record_host_port_connect_failure(&target.dial_host, target.port);
-                        }
-                        last_err = Some(anyhow::Error::new(TcpConnectError(msg)));
-                    } else {
-                        last_err = Some(anyhow!("{msg}"));
                     }
                     break;
                 }
@@ -1570,7 +1771,7 @@ fn missing_cluster_identifier(err_msg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpListener;
+    use std::net::TcpListener;
 
     #[test]
     fn debug_omits_connection_secrets() {
@@ -1579,48 +1780,70 @@ mod tests {
         assert!(!format!("{parsed:?}").contains("synthetic-secret"));
     }
 
-    #[tokio::test]
-    async fn rejects_private_ipv4_host() {
-        let (valid, meta) =
-            validate_postgres("postgres://user:pass@10.0.0.1:5432/app", false, false)
-                .await
-                .unwrap();
-        assert!(!valid);
-        assert_eq!(meta, vec![SSRF_BLOCKED_MESSAGE.to_string()]);
-    }
-
-    #[tokio::test]
-    async fn rejects_rfc1918_172_16_host() {
-        let (valid, meta) =
-            validate_postgres("postgres://user:pass@172.17.0.1:5432/app", false, false)
-                .await
-                .unwrap();
-        assert!(!valid);
-        assert_eq!(meta, vec![SSRF_BLOCKED_MESSAGE.to_string()]);
-    }
-
-    #[tokio::test]
-    async fn rejects_when_any_host_in_a_multi_host_url_is_internal() {
-        // The gate must consider every host, not just the first one.
-        let (valid, meta) = validate_postgres(
-            "postgres://user:pass@8.8.8.8:5432,192.168.1.5:5432/app",
+    #[test]
+    fn rejects_private_ipv4_host() {
+        let (valid, meta) = validate_postgres_with_scheduler_sync(
+            "postgres://user:pass@10.0.0.1:5432/app",
             false,
             false,
+            None,
         )
-        .await
         .unwrap();
         assert!(!valid);
         assert_eq!(meta, vec![SSRF_BLOCKED_MESSAGE.to_string()]);
     }
 
-    #[tokio::test]
-    async fn still_skips_loopback_with_the_dedicated_message() {
-        let (valid, meta) =
-            validate_postgres("postgres://user:pass@127.0.0.1:5432/app", false, false)
-                .await
-                .unwrap();
+    #[test]
+    fn rejects_rfc1918_172_16_host() {
+        let (valid, meta) = validate_postgres_with_scheduler_sync(
+            "postgres://user:pass@172.17.0.1:5432/app",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!valid);
+        assert_eq!(meta, vec![SSRF_BLOCKED_MESSAGE.to_string()]);
+    }
+
+    #[test]
+    fn rejects_when_any_host_in_a_multi_host_url_is_internal() {
+        // The gate must consider every host, not just the first one.
+        let (valid, meta) = validate_postgres_with_scheduler_sync(
+            "postgres://user:pass@8.8.8.8:5432,192.168.1.5:5432/app",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!valid);
+        assert_eq!(meta, vec![SSRF_BLOCKED_MESSAGE.to_string()]);
+    }
+
+    #[test]
+    fn still_skips_loopback_with_the_dedicated_message() {
+        let (valid, meta) = validate_postgres_with_scheduler_sync(
+            "postgres://user:pass@127.0.0.1:5432/app",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
         assert!(!valid);
         assert_eq!(meta, vec!["skipped localhost/loopback host".to_string()]);
+    }
+
+    #[test]
+    fn rejects_excessive_ignored_postgres_messages() {
+        // Flood read_query_results_from_stream with NoticeResponse ('N') messages (length=4, empty body).
+        let mut wire = Vec::new();
+        for _ in 0..1_100 {
+            wire.push(b'N');
+            wire.extend_from_slice(&4u32.to_be_bytes());
+        }
+        let mut cursor = std::io::Cursor::new(wire);
+        let err = read_query_results_from_stream(&mut cursor).unwrap_err();
+        assert!(err.to_string().contains("non-row message limit"), "unexpected error: {err:#}");
     }
 
     #[test]
@@ -1645,29 +1868,29 @@ mod tests {
         assert_eq!(kv.get_ssl_mode(), PostgresSslMode::Disable);
     }
 
-    #[tokio::test]
-    async fn postgres_wire_scram_sha256_and_parameterized_query() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    #[test]
+    fn postgres_wire_scram_sha256_and_parameterized_query() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
             // Read StartupMessage
             let mut len_buf = [0u8; 4];
-            sock.read_exact(&mut len_buf).await.unwrap();
+            sock.read_exact(&mut len_buf).unwrap();
             let startup_len = u32::from_be_bytes(len_buf) as usize;
             let mut startup = vec![0u8; startup_len - 4];
-            sock.read_exact(&mut startup).await.unwrap();
+            sock.read_exact(&mut startup).unwrap();
             assert_eq!(&startup[..4], &0x0003_0000u32.to_be_bytes());
 
             // Offer SCRAM-SHA-256
             let mut sasl = Vec::new();
             sasl.extend_from_slice(&10u32.to_be_bytes());
             sasl.extend_from_slice(b"SCRAM-SHA-256\0\0");
-            write_pg_message(&mut sock, b'R', &sasl).await.unwrap();
+            write_pg_message(&mut sock, b'R', &sasl).unwrap();
 
             // Read SASLInitialResponse ('p')
-            let (tag, init) = read_pg_message(&mut sock).await.unwrap();
+            let (tag, init) = read_pg_message(&mut sock).unwrap();
             assert_eq!(tag, b'p');
             let nul = init.iter().position(|&b| b == 0).unwrap();
             assert_eq!(&init[..nul], b"SCRAM-SHA-256");
@@ -1683,17 +1906,17 @@ mod tests {
             let mut cont = Vec::new();
             cont.extend_from_slice(&11u32.to_be_bytes());
             cont.extend_from_slice(server_first.as_bytes());
-            write_pg_message(&mut sock, b'R', &cont).await.unwrap();
+            write_pg_message(&mut sock, b'R', &cont).unwrap();
 
             // Read SASLResponse ('p') and verify client proof
-            let (tag, cfinal_bytes) = read_pg_message(&mut sock).await.unwrap();
+            let (tag, cfinal_bytes) = read_pg_message(&mut sock).unwrap();
             assert_eq!(tag, b'p');
             let cfinal = std::str::from_utf8(&cfinal_bytes).unwrap();
             let (no_proof, proof_b64) = cfinal.rsplit_once(",p=").unwrap();
             let auth_msg = format!("{client_first_bare},{server_first},{no_proof}");
             let salted = pbkdf2_hmac_sha256(b"pgpass", salt, iterations);
             let client_key = hmac_sha256(&salted, b"Client Key");
-            let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+            let stored_key: [u8; 32] = crate::validation::crypto_hash::sha256(&client_key);
             let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
             let mut expected_proof = [0u8; 32];
             for i in 0..32 {
@@ -1707,15 +1930,15 @@ mod tests {
             let mut sfinal = Vec::new();
             sfinal.extend_from_slice(&12u32.to_be_bytes());
             sfinal.extend_from_slice(format!("v={}", B64.encode(server_sig)).as_bytes());
-            write_pg_message(&mut sock, b'R', &sfinal).await.unwrap();
-            write_pg_message(&mut sock, b'R', &0u32.to_be_bytes()).await.unwrap();
-            write_pg_message(&mut sock, b'Z', b"I").await.unwrap();
+            write_pg_message(&mut sock, b'R', &sfinal).unwrap();
+            write_pg_message(&mut sock, b'R', &0u32.to_be_bytes()).unwrap();
+            write_pg_message(&mut sock, b'Z', b"I").unwrap();
 
             // Expect Parse, Bind, Execute, Sync for parameterized query
-            let (t_p, _) = read_pg_message(&mut sock).await.unwrap();
-            let (t_b, bind_body) = read_pg_message(&mut sock).await.unwrap();
-            let (t_e, _) = read_pg_message(&mut sock).await.unwrap();
-            let (t_s, _) = read_pg_message(&mut sock).await.unwrap();
+            let (t_p, _) = read_pg_message(&mut sock).unwrap();
+            let (t_b, bind_body) = read_pg_message(&mut sock).unwrap();
+            let (t_e, _) = read_pg_message(&mut sock).unwrap();
+            let (t_s, _) = read_pg_message(&mut sock).unwrap();
             assert_eq!([t_p, t_b, t_e, t_s], [b'P', b'B', b'E', b'S']);
             assert!(bind_body.windows(5).any(|w| w == b"alice"));
 
@@ -1725,12 +1948,12 @@ mod tests {
             row.extend_from_slice(&1i32.to_be_bytes());
             row.push(b't');
             row.extend_from_slice(&(-1i32).to_be_bytes());
-            write_pg_message(&mut sock, b'D', &row).await.unwrap();
-            write_pg_message(&mut sock, b'C', b"SELECT 1\0").await.unwrap();
-            write_pg_message(&mut sock, b'Z', b"I").await.unwrap();
+            write_pg_message(&mut sock, b'D', &row).unwrap();
+            write_pg_message(&mut sock, b'C', b"SELECT 1\0").unwrap();
+            write_pg_message(&mut sock, b'Z', b"I").unwrap();
 
             // Expect Terminate ('X')
-            let (t_x, _) = read_pg_message(&mut sock).await.unwrap();
+            let (t_x, _) = read_pg_message(&mut sock).unwrap();
             assert_eq!(t_x, b'X');
         });
 
@@ -1738,14 +1961,13 @@ mod tests {
             "postgres://alice:pgpass@127.0.0.1:{port}/app?sslmode=disable"
         ))
         .unwrap();
-        let mut client = PostgresClient::connect(&cfg, false).await.unwrap();
+        let mut client = PostgresClient::connect_sync(&cfg, false).unwrap();
         let row = client
-            .query_one("SELECT rolsuper, NULL FROM pg_roles WHERE rolname = $1", &["alice"])
-            .await
+            .query_one_sync("SELECT rolsuper, NULL FROM pg_roles WHERE rolname = $1", &["alice"])
             .unwrap();
         assert_eq!(row, vec![Some("t".to_string()), None]);
-        client.close().await;
-        server.await.unwrap();
+        client.close_sync();
+        server.join().unwrap();
     }
 
     #[test]
@@ -1807,24 +2029,24 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn hostaddr_enforces_loopback_and_ssrf_gates_without_resolving_host() {
-        let (valid, meta) = validate_postgres(
+    #[test]
+    fn hostaddr_enforces_loopback_and_ssrf_gates_without_resolving_host() {
+        let (valid, meta) = validate_postgres_with_scheduler_sync(
             "host=db.example.invalid hostaddr=127.0.0.1 user=alice password=secret",
             false,
             false,
+            None,
         )
-        .await
         .unwrap();
         assert!(!valid);
         assert_eq!(meta, vec!["skipped localhost/loopback host".to_string()]);
 
-        let (valid, meta) = validate_postgres(
+        let (valid, meta) = validate_postgres_with_scheduler_sync(
             "postgres://alice:secret@db.example.invalid/app?hostaddr=10.0.0.1",
             false,
             false,
+            None,
         )
-        .await
         .unwrap();
         assert!(!valid);
         assert_eq!(meta, vec![SSRF_BLOCKED_MESSAGE.to_string()]);
@@ -1928,20 +2150,20 @@ mod tests {
         assert!(tls_server_end_point_hash(&ced).is_none());
     }
 
-    #[tokio::test]
-    async fn sslmode_require_never_downgrades_to_plaintext() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    #[test]
+    fn sslmode_require_never_downgrades_to_plaintext() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let accept_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count_srv = accept_count.clone();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
             count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut req = [0u8; 8];
-            sock.read_exact(&mut req).await.unwrap();
+            sock.read_exact(&mut req).unwrap();
             // Reject SSL ('N')
-            sock.write_all(b"N").await.unwrap();
+            sock.write_all(b"N").unwrap();
         });
 
         let cfg = parse_postgres_url(&format!(
@@ -1955,33 +2177,32 @@ mod tests {
             addrs: vec![SocketAddr::from(([127, 0, 0, 1], port))],
         }];
         let res =
-            check_postgres_db_connection(cfg, PostgresSslMode::Require, false, &targets, None)
-                .await;
+            check_postgres_db_connection(cfg, PostgresSslMode::Require, false, &targets, None);
         assert!(res.is_err());
-        server.await.unwrap();
+        server.join().unwrap();
         // Must have attempted only ONCE (no plaintext retry).
         assert_eq!(accept_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
-    async fn hostaddr_dials_ip_directly_and_scram_applies_saslprep() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    #[test]
+    fn hostaddr_dials_ip_directly_and_scram_applies_saslprep() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
             let mut len_buf = [0u8; 4];
-            sock.read_exact(&mut len_buf).await.unwrap();
+            sock.read_exact(&mut len_buf).unwrap();
             let startup_len = u32::from_be_bytes(len_buf) as usize;
             let mut startup = vec![0u8; startup_len - 4];
-            sock.read_exact(&mut startup).await.unwrap();
+            sock.read_exact(&mut startup).unwrap();
 
             let mut sasl = Vec::new();
             sasl.extend_from_slice(&10u32.to_be_bytes());
             sasl.extend_from_slice(b"SCRAM-SHA-256\0\0");
-            write_pg_message(&mut sock, b'R', &sasl).await.unwrap();
+            write_pg_message(&mut sock, b'R', &sasl).unwrap();
 
-            let (tag, init) = read_pg_message(&mut sock).await.unwrap();
+            let (tag, init) = read_pg_message(&mut sock).unwrap();
             assert_eq!(tag, b'p');
             let nul = init.iter().position(|&b| b == 0).unwrap();
             let first_len = i32::from_be_bytes(init[nul + 1..nul + 5].try_into().unwrap()) as usize;
@@ -1996,9 +2217,9 @@ mod tests {
             let mut cont = Vec::new();
             cont.extend_from_slice(&11u32.to_be_bytes());
             cont.extend_from_slice(server_first.as_bytes());
-            write_pg_message(&mut sock, b'R', &cont).await.unwrap();
+            write_pg_message(&mut sock, b'R', &cont).unwrap();
 
-            let (tag, cfinal_bytes) = read_pg_message(&mut sock).await.unwrap();
+            let (tag, cfinal_bytes) = read_pg_message(&mut sock).unwrap();
             assert_eq!(tag, b'p');
             let cfinal = std::str::from_utf8(&cfinal_bytes).unwrap();
             let (no_proof, proof_b64) = cfinal.rsplit_once(",p=").unwrap();
@@ -2006,7 +2227,7 @@ mod tests {
             // Server derives key from SASLprep-normalized password ("pg pass" with ASCII space).
             let salted = pbkdf2_hmac_sha256(b"pg pass", salt, iterations);
             let client_key = hmac_sha256(&salted, b"Client Key");
-            let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+            let stored_key: [u8; 32] = crate::validation::crypto_hash::sha256(&client_key);
             let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
             let mut expected_proof = [0u8; 32];
             for i in 0..32 {
@@ -2019,11 +2240,11 @@ mod tests {
             let mut sfinal = Vec::new();
             sfinal.extend_from_slice(&12u32.to_be_bytes());
             sfinal.extend_from_slice(format!("v={}", B64.encode(server_sig)).as_bytes());
-            write_pg_message(&mut sock, b'R', &sfinal).await.unwrap();
-            write_pg_message(&mut sock, b'R', &0u32.to_be_bytes()).await.unwrap();
-            write_pg_message(&mut sock, b'Z', b"I").await.unwrap();
+            write_pg_message(&mut sock, b'R', &sfinal).unwrap();
+            write_pg_message(&mut sock, b'R', &0u32.to_be_bytes()).unwrap();
+            write_pg_message(&mut sock, b'Z', b"I").unwrap();
 
-            let (t_x, _) = read_pg_message(&mut sock).await.unwrap();
+            let (t_x, _) = read_pg_message(&mut sock).unwrap();
             assert_eq!(t_x, b'X');
         });
 
@@ -2033,39 +2254,37 @@ mod tests {
             "host=unresolvable.example.invalid hostaddr=127.0.0.1 port={port} user=alice password='pg\u{00A0}pass' dbname=app sslmode=disable"
         ))
         .unwrap();
-        let client = PostgresClient::connect(&cfg, false).await.unwrap();
-        client.close().await;
-        server.await.unwrap();
+        let client = PostgresClient::connect_sync(&cfg, false).unwrap();
+        client.close_sync();
+        server.join().unwrap();
     }
 
-    #[tokio::test]
-    async fn postgres_ssrf_runs_before_circuit_breaker_and_nxdomain_is_not_ssrf() {
+    #[test]
+    fn postgres_ssrf_runs_before_circuit_breaker_and_nxdomain_is_not_ssrf() {
         let scheduler = HostScheduler::for_test(8, 1, Duration::from_secs(60));
         scheduler.record_host_port_connect_failure("8.8.8.8", 5432);
         assert!(!scheduler.check_host_port("8.8.8.8", 5432));
 
         // Even when the first host's circuit breaker is open, the multi-host SSRF
         // gate must still inspect the secondary private host and return SSRF blocked.
-        let (valid, meta) = validate_postgres_with_scheduler(
+        let (valid, meta) = validate_postgres_with_scheduler_sync(
             "postgres://user:pass@8.8.8.8:5432,192.168.1.5:5432/app",
             false,
             false,
             Some(&scheduler),
         )
-        .await
         .unwrap();
         assert!(!valid);
         assert_eq!(meta, vec![SSRF_BLOCKED_MESSAGE.to_string()]);
 
         // Unresolvable hostname (NXDOMAIN) must NOT be misclassified as SSRF blocked.
         let nx_host = "definitely-nonexistent-kf-pg-test.invalid";
-        let nx_res = validate_postgres_with_scheduler(
+        let nx_res = validate_postgres_with_scheduler_sync(
             &format!("postgres://user:pass@{nx_host}:5432/app"),
             false,
             true,
             Some(&scheduler),
-        )
-        .await;
+        );
         assert!(nx_res.is_err(), "NXDOMAIN must return Err, not SSRF_BLOCKED_MESSAGE");
     }
 }

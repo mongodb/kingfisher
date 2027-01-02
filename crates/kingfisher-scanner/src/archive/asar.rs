@@ -1,12 +1,7 @@
 //! Read-only ASAR indexing. ASAR is a Pickle-framed JSON directory followed by
 //! uncompressed bytes; decompression, external unpacked files and link traversal
 //! are deliberately not part of this reader.
-use std::{
-    cell::Cell,
-    collections::{BTreeMap, HashMap},
-    fmt,
-    path::PathBuf,
-};
+use std::{cell::Cell, collections::HashMap, fmt, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::de::{Deserialize, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -25,7 +20,9 @@ pub(super) const MAX_INDEX_ENTRIES: usize = 100_000;
 // independently of the compact JSON header and extracted payload bytes.
 pub(super) const MAX_INDEX_PATH_BYTES: usize = 32 * 1024 * 1024;
 
-/// Streaming structural pass before building the typed index tree.
+use crate::ScanControl;
+
+/// Streaming guard shared across the single-pass index parser.
 /// `files` maps count all index nodes; caller entry budgets retain their existing
 /// file-only meaning. Unknown metadata is skipped without constructing Values.
 struct IndexGuard<'a> {
@@ -38,59 +35,57 @@ struct IndexGuard<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct GuardSeed<'a> {
+struct NodeSeed<'a> {
     guard: &'a IndexGuard<'a>,
-    children: bool,
 }
 
-impl<'de> DeserializeSeed<'de> for GuardSeed<'_> {
-    type Value = ();
+impl<'de> DeserializeSeed<'de> for NodeSeed<'_> {
+    type Value = Node;
 
-    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        // Non-object nodes and `files` values are skipped here, as the typed pass
-        // maps them to defaults; only objects can add index nodes.
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Node, D::Error> {
         deserializer.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for GuardSeed<'_> {
-    type Value = ();
+impl<'de> Visitor<'de> for NodeSeed<'_> {
+    type Value = Node;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("an ASAR index object")
+        formatter.write_str("an ASAR index node")
     }
 
-    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
-        Ok(())
+    fn visit_bool<E>(self, _: bool) -> Result<Node, E> {
+        Ok(Node::default())
     }
 
-    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
-        Ok(())
+    fn visit_u64<E>(self, _: u64) -> Result<Node, E> {
+        Ok(Node::default())
     }
 
-    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
-        Ok(())
+    fn visit_i64<E>(self, _: i64) -> Result<Node, E> {
+        Ok(Node::default())
     }
 
-    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
-        Ok(())
+    fn visit_f64<E>(self, _: f64) -> Result<Node, E> {
+        Ok(Node::default())
     }
 
-    fn visit_str<E>(self, _: &str) -> Result<(), E> {
-        Ok(())
+    fn visit_str<E>(self, _: &str) -> Result<Node, E> {
+        Ok(Node::default())
     }
 
-    fn visit_unit<E>(self) -> Result<(), E> {
-        Ok(())
+    fn visit_unit<E>(self) -> Result<Node, E> {
+        Ok(Node::default())
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Node, A::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(())
+        Ok(Node::default())
     }
 
-    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Node, M::Error> {
         use serde::de::Error;
+        let mut node = Node::default();
         let mut counted_file = false;
         while let Some(key) = map.next_key::<String>()? {
             if let Some(control) = self.guard.control
@@ -99,32 +94,112 @@ impl<'de> Visitor<'de> for GuardSeed<'_> {
                 self.guard.aborted.set(Some(error));
                 return Err(M::Error::custom(error));
             }
-            if self.children {
-                let count = self.guard.nodes.get();
-                if self.guard.max_nodes.is_some_and(|limit| count >= limit) {
-                    return Err(M::Error::custom("ASAR exceeds index entry cap"));
+            match key.as_str() {
+                "files" => {
+                    node.files = map.next_value_seed(ChildrenSeed { guard: self.guard })?;
                 }
-                self.guard.nodes.set(count.saturating_add(1));
-                map.next_value_seed(GuardSeed { children: false, ..self })?;
-            } else if key == "files" {
-                map.next_value_seed(GuardSeed { children: true, ..self })?;
-            } else {
-                if key == "size" && !counted_file {
-                    let count = self.guard.entries.get();
-                    if self.guard.max_entries.is_some_and(|limit| count >= limit) {
-                        return Err(M::Error::custom("archive exceeds max_entries budget"));
+                "size" => {
+                    if !counted_file {
+                        let count = self.guard.entries.get();
+                        if self.guard.max_entries.is_some_and(|limit| count >= limit) {
+                            return Err(M::Error::custom("archive exceeds max_entries budget"));
+                        }
+                        self.guard.entries.set(count.saturating_add(1));
+                        counted_file = true;
                     }
-                    self.guard.entries.set(count.saturating_add(1));
-                    counted_file = true;
+                    node.size = map.next_value()?;
                 }
-                map.next_value::<IgnoredAny>()?;
+                "offset" => node.offset = map.next_value()?,
+                "unpacked" => node.unpacked = map.next_value()?,
+                "link" => node.link = map.next_value()?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
             }
         }
-        Ok(())
+        Ok(node)
     }
 }
 
-use crate::ScanControl;
+#[derive(Clone, Copy)]
+struct ChildrenSeed<'a> {
+    guard: &'a IndexGuard<'a>,
+}
+
+impl<'de> DeserializeSeed<'de> for ChildrenSeed<'_> {
+    type Value = Option<Vec<(String, Node)>>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ChildrenSeed<'_> {
+    type Value = Option<Vec<(String, Node)>>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an ASAR files object")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        use serde::de::Error;
+        let mut children: Vec<(String, Node)> = Vec::new();
+        let mut positions = HashMap::<String, usize>::new();
+        while let Some(name) = map.next_key::<String>()? {
+            if let Some(control) = self.guard.control
+                && let Err(error) = control.check()
+            {
+                self.guard.aborted.set(Some(error));
+                return Err(M::Error::custom(error));
+            }
+            let count = self.guard.nodes.get();
+            if self.guard.max_nodes.is_some_and(|limit| count >= limit) {
+                return Err(M::Error::custom("ASAR exceeds index entry cap"));
+            }
+            self.guard.nodes.set(count.saturating_add(1));
+            let node = map.next_value_seed(NodeSeed { guard: self.guard })?;
+            if let Some(&index) = positions.get(&name) {
+                children[index].1 = node;
+            } else {
+                positions.insert(name.clone(), children.len());
+                children.push((name, node));
+            }
+        }
+        Ok(Some(children))
+    }
+}
 
 struct Layout {
     json_end: usize,
@@ -177,7 +252,7 @@ pub(super) fn files<'a>(
     max_header_bytes: Option<usize>,
     max_index_entries: Option<usize>,
     max_path_bytes: Option<usize>,
-) -> Result<BTreeMap<PathBuf, &'a [u8]>> {
+) -> Result<Vec<(PathBuf, &'a [u8])>> {
     if let Some(control) = control {
         control.check()?;
     }
@@ -198,21 +273,18 @@ pub(super) fn files<'a>(
         aborted: Cell::new(None),
     };
     let mut deserializer = serde_json::Deserializer::from_slice(json);
-    let result = GuardSeed { guard: &guard, children: false }.deserialize(&mut deserializer);
+    let result = NodeSeed { guard: &guard }.deserialize(&mut deserializer);
     // Preserve the typed cancellation/timeout error instead of the serde wrapper.
     if let Some(error) = guard.aborted.get() {
         return Err(error.into());
     }
-    result.map_err(|error| {
+    let header = result.map_err(|error| {
         let message = format!("invalid or excessive ASAR index: {error}");
         anyhow::Error::new(error).context(message)
     })?;
     deserializer.end().context("invalid ASAR JSON header")?;
-    // Keep serde_json's default recursion limit. The typed tree retains only the
-    // fields used for scanning, so metadata skipped by the guard is never rebuilt.
-    let header: Node = serde_json::from_slice(json).context("invalid ASAR JSON header")?;
     let payload = &data[payload_start..];
-    let mut files = BTreeMap::new();
+    let mut files = HashMap::new();
     let mut directories = Vec::new();
     let mut path_bytes = 0usize;
     let mut next = Some((PathBuf::new(), &header));
@@ -269,7 +341,9 @@ pub(super) fn files<'a>(
             directories.pop();
         };
     }
-    Ok(files)
+    let mut out: Vec<(PathBuf, &'a [u8])> = files.into_iter().collect();
+    kingfisher_core::sort_stable_by(&mut out, |a, b| a.0.cmp(&b.0));
+    Ok(out)
 }
 
 /// Packed offsets are decimal strings, whereas sizes are JSON integers. An
@@ -360,128 +434,4 @@ struct Node {
     unpacked: Scalar,
     link: Scalar,
     files: Option<Vec<(String, Node)>>,
-}
-
-struct NodeVisitor;
-
-impl<'de> Visitor<'de> for NodeVisitor {
-    type Value = Node;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("an ASAR index node")
-    }
-
-    fn visit_bool<E>(self, _: bool) -> Result<Node, E> {
-        Ok(Node::default())
-    }
-
-    fn visit_u64<E>(self, _: u64) -> Result<Node, E> {
-        Ok(Node::default())
-    }
-
-    fn visit_i64<E>(self, _: i64) -> Result<Node, E> {
-        Ok(Node::default())
-    }
-
-    fn visit_f64<E>(self, _: f64) -> Result<Node, E> {
-        Ok(Node::default())
-    }
-
-    fn visit_str<E>(self, _: &str) -> Result<Node, E> {
-        Ok(Node::default())
-    }
-
-    fn visit_unit<E>(self) -> Result<Node, E> {
-        Ok(Node::default())
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Node, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(Node::default())
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
-        let mut node = Node::default();
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                "size" => node.size = map.next_value()?,
-                "offset" => node.offset = map.next_value()?,
-                "unpacked" => node.unpacked = map.next_value()?,
-                "link" => node.link = map.next_value()?,
-                "files" => node.files = map.next_value::<Children>()?.0,
-                _ => {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-        }
-        Ok(node)
-    }
-}
-
-impl<'de> Deserialize<'de> for Node {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(NodeVisitor)
-    }
-}
-
-/// A `files` value: `Some` only for a JSON object, like `Value::as_object`.
-struct Children(Option<Vec<(String, Node)>>);
-
-struct ChildrenVisitor;
-
-impl<'de> Visitor<'de> for ChildrenVisitor {
-    type Value = Children;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("an ASAR files object")
-    }
-
-    fn visit_bool<E>(self, _: bool) -> Result<Children, E> {
-        Ok(Children(None))
-    }
-
-    fn visit_u64<E>(self, _: u64) -> Result<Children, E> {
-        Ok(Children(None))
-    }
-
-    fn visit_i64<E>(self, _: i64) -> Result<Children, E> {
-        Ok(Children(None))
-    }
-
-    fn visit_f64<E>(self, _: f64) -> Result<Children, E> {
-        Ok(Children(None))
-    }
-
-    fn visit_str<E>(self, _: &str) -> Result<Children, E> {
-        Ok(Children(None))
-    }
-
-    fn visit_unit<E>(self) -> Result<Children, E> {
-        Ok(Children(None))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Children, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(Children(None))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Children, A::Error> {
-        let mut children: Vec<(String, Node)> = Vec::new();
-        let mut positions = HashMap::<String, usize>::new();
-        while let Some((name, node)) = map.next_entry::<String, Node>()? {
-            if let Some(&index) = positions.get(&name) {
-                children[index].1 = node;
-            } else {
-                positions.insert(name.clone(), children.len());
-                children.push((name, node));
-            }
-        }
-        Ok(Children(Some(children)))
-    }
-}
-
-impl<'de> Deserialize<'de> for Children {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(ChildrenVisitor)
-    }
 }

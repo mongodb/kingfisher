@@ -3,6 +3,7 @@ SHELL := /usr/bin/env bash
 
 PROJECT_NAME := kingfisher
 ZIG_VERSION ?= 0.15.1
+RUST_MIN_VERSION := 1.101.0
 RUST_FUZZ_TOOLCHAIN ?= nightly-2026-10-02
 SKIP_TESTS ?= 0
 RELEASE_REMOTE ?= origin
@@ -128,7 +129,7 @@ crates kingfisher-secret-scanner npm: release
 create-dockerignore:
 	@printf '%s\n' target/ .git/ .vscode/ bin/ > .dockerignore
 
-DARWIN_FEATURES := system-alloc
+DARWIN_FEATURES := use-mimalloc
 DARWIN_RELEASE_PGO ?= 0
 DARWIN_RELEASE_LINKER_ICF := $(if $(filter undefined,$(origin DARWIN_RELEASE_LINKER_ICF)),$(if $(filter undefined,$(origin RELEASE_LINKER_ICF)),1,$(RELEASE_LINKER_ICF)),$(DARWIN_RELEASE_LINKER_ICF))
 LINUX_RELEASE_OPT_LEVEL ?=
@@ -137,13 +138,17 @@ LINUX_STRIP_RUST_EH ?= 1
 WINDOWS_RELEASE_LINKER_ICF := $(if $(filter undefined,$(origin WINDOWS_RELEASE_LINKER_ICF)),$(if $(filter undefined,$(origin RELEASE_LINKER_ICF)),1,$(RELEASE_LINKER_ICF)),$(WINDOWS_RELEASE_LINKER_ICF))
 RELEASE_LINKER_ICF ?= 0
 RELEASE_ICF_FLAGS := -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe
+RELEASE_LLVM_OUTLINER_FLAGS := -Cllvm-args=-enable-machine-outliner -Cllvm-args=-machine-outliner-reruns=2 -Cllvm-args=-outliner-leaf-descendants -Cllvm-args=-enable-linkonceodr-outlining
+RELEASE_LLVM_SIZE_FLAGS := $(RELEASE_LLVM_OUTLINER_FLAGS) -Cllvm-args=--inline-threshold=5 -Cllvm-args=--inlinehint-threshold=15 -Cllvm-args=--hot-callsite-threshold=80 -Cllvm-args=-enable-merge-functions -Cllvm-args=-mergefunc-use-aliases -Cllvm-args=-enable-global-merge -Cllvm-args=-global-merge-on-const
+# Forced machine outlining can produce unbalanced SEH epilogues on Windows x64.
+# Keep unwind tables and the other size optimizations on this target.
+WINDOWS_X64_LLVM_SIZE_FLAGS := $(filter-out $(RELEASE_LLVM_OUTLINER_FLAGS),$(RELEASE_LLVM_SIZE_FLAGS))
 
 prepare-release-notices:
 	@mkdir -p target/release/notices
 	@cp LICENSE target/release/notices/LICENSE
 	@cp NOTICE target/release/notices/NOTICE
 	@cp third-party/cli/THIRD_PARTY_NOTICES target/release/notices/THIRD_PARTY_NOTICES
-	@cp third-party/kingfisher-vectorscan/NOTICE target/release/notices/kingfisher-vectorscan-NOTICE
 
 
 setup-zig:
@@ -214,31 +219,29 @@ darwin-arm64: BUILD_TARGET := aarch64-apple-darwin
 linux-x64: DOCKER_PLATFORM := linux/amd64
 linux-arm64: DOCKER_PLATFORM := linux/arm64
 
-# Zig uses libc++; the prebuilt musl Vectorscan archives use GCC libstdc++.
-# Keep source builds for Zig so the C++ ABI matches its toolchain.
 # Native static Linux builds via Zig (Ubuntu).
 ubuntu-x64 ubuntu-arm64: setup-zig prepare-release-notices   # ensures Zig & cargo-zigbuild exist
 	@echo "Checking Rust toolchain…"
 	@$(MAKE) check-rust || { \
-            echo "🦀  Installing Rust 1.99.0 …"; \
+	    echo "🦀  Installing Rust $(RUST_MIN_VERSION) …"; \
 	    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y; \
 	    . $$HOME/.cargo/env; \
-            rustup toolchain install 1.99.0; \
-            rustup default 1.99.0; \
+	    rustup toolchain install $(RUST_MIN_VERSION); \
+	    rustup default $(RUST_MIN_VERSION); \
 	}
 
 	@echo "📦  Installing build dependencies (musl, cmake, etc.)…"
 	@$(SUDO_CMD) DEBIAN_FRONTEND=noninteractive apt-get update -qq
 	@$(SUDO_CMD) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
 	    build-essential musl-tools musl-dev cmake pkg-config \
-	    zlib1g-dev libbz2-dev liblzma-dev libboost-all-dev \
-	    patch perl ragel
+	    zlib1g-dev libbz2-dev liblzma-dev \
+	    patch perl
 
 	@echo "🔨  Building $(PROJECT_NAME) for $(BUILD_TARGET) …"
 	@. $$HOME/.cargo/env && \
 	    rustup target add $(BUILD_TARGET) && \
 	    cargo fetch --locked --target $(BUILD_TARGET) && \
-	    export PKG_CONFIG_ALLOW_CROSS=1 VECTORSCAN_BUILD_FROM_SOURCE=1 && \
+	    export PKG_CONFIG_ALLOW_CROSS=1 && \
 	    export CFLAGS="-fno-asynchronous-unwind-tables -fno-unwind-tables $${CFLAGS:-}" && \
 	    cargo_home="$${CARGO_HOME:-$$HOME/.cargo}" && \
 	    rust_sysroot="$$(rustc --print sysroot)" && \
@@ -253,6 +256,9 @@ ubuntu-x64 ubuntu-arm64: setup-zig prepare-release-notices   # ensures Zig & car
 	    fi && \
 	    append_rustflag() { encoded_rustflags="$${encoded_rustflags:+$${encoded_rustflags}$${us}}$$1"; } && \
 	    append_rustflag "-Cforce-unwind-tables=no" && \
+	    for flag in $(RELEASE_LLVM_SIZE_FLAGS); do \
+	        append_rustflag "$$flag"; \
+	    done && \
 	    append_rustflag "-Clink-arg=-Wl,-z,noseparate-code" && \
 	    append_rustflag "--remap-path-prefix=$$(pwd)=." && \
 	    append_rustflag "--remap-path-prefix=$$cargo_home=/cargo" && \
@@ -287,7 +293,6 @@ setup-darwin:
 		brew install rust && $(MAKE) check-rust \
 	)
 	@set -- cmake pkg-config; \
-	if [ "$${VECTORSCAN_BUILD_FROM_SOURCE:-0}" = "1" ]; then set -- "$$@" boost ragel; fi; \
 	for formula do \
 		if ! brew list --formula --versions "$$formula" >/dev/null 2>&1; then \
 			HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install "$$formula" || exit $$?; \
@@ -327,11 +332,10 @@ endif
 
 # Keep CMake/Python for other native dependencies (including AWS-LC).
 # AWS-LC consumers without prebuilt-nasm also need NASM on Windows x64.
-# Install Vectorscan source dependencies only when explicitly requested.
 # Scope MinGW compilers to the target; host build dependencies can use MSVC.
 # Native Cargo needs Windows library paths. Prevent MSYS2 from interpreting the
 # unit-separated flags or rewriting the virtual /cargo and /rust remap targets.
-# Windows x64 build path for MSYS2/MinGW (GNU toolchain + published Vectorscan archive)
+# Windows x64 build path for MSYS2/MinGW (GNU toolchain)
 windows-x64: require-windows-host prepare-release-notices
 	@bash -eu -o pipefail -c '\
 	  command -v pacman >/dev/null 2>&1 || { \
@@ -359,10 +363,6 @@ windows-x64: require-windows-host prepare-release-notices
 	    mingw-w64-x86_64-zlib \
 	    mingw-w64-x86_64-python \
 	    git make zip curl; \
-	  if [ "$${VECTORSCAN_BUILD_FROM_SOURCE:-0}" = "1" ]; then \
-	    pacman --noconfirm --needed -S \
-	      mingw-w64-x86_64-boost mingw-w64-x86_64-ragel mingw-w64-x86_64-pcre2; \
-	  fi; \
 	  repo_root="$$(pwd)"; \
 	  if ! command -v rustup >/dev/null 2>&1 && ! command -v rustup.exe >/dev/null 2>&1; then \
 	    cargo_home_candidate=""; \
@@ -405,7 +405,6 @@ windows-x64: require-windows-host prepare-release-notices
 	      echo "Using libgcc from $$libgcc_dir"; \
 	    fi; \
 	  fi; \
-	  echo "Using the published Vectorscan archive unless source build is requested."; \
 	  "$$RUSTUP_BIN" target add x86_64-pc-windows-gnu; \
 	  if [ "$${WINDOWS_ONLY_DEPS:-0}" = "1" ]; then \
 	    echo "WINDOWS_ONLY_DEPS=1 set; skipping cargo build and packaging."; \
@@ -431,6 +430,9 @@ windows-x64: require-windows-host prepare-release-notices
 	  fi; \
 	  append_rustflag "-Ctarget-feature=+crt-static"; \
 	  append_rustflag "-Clink-arg=-static"; \
+	  for flag in $(WINDOWS_X64_LLVM_SIZE_FLAGS); do \
+	    append_rustflag "$$flag"; \
+	  done; \
 	  cargo_home_unix="$${CARGO_HOME:-}"; \
 	  if [ -z "$$cargo_home_unix" ] && [ -n "$${USERPROFILE:-}" ]; then \
 	    cargo_home_unix="$$(cygpath -u "$${USERPROFILE}")/.cargo"; \
@@ -495,10 +497,6 @@ windows-arm64: require-windows-host prepare-release-notices
 	    mingw-w64-clang-aarch64-zlib \
 	    mingw-w64-clang-aarch64-python \
 	    git make zip curl; \
-	  if [ "$${VECTORSCAN_BUILD_FROM_SOURCE:-0}" = "1" ]; then \
-	    pacman --noconfirm --needed -S \
-	      mingw-w64-clang-aarch64-boost mingw-w64-clang-aarch64-ragel mingw-w64-clang-aarch64-pcre2; \
-	  fi; \
 	  repo_root="$$(pwd)"; \
 	  if ! command -v rustup >/dev/null 2>&1 && ! command -v rustup.exe >/dev/null 2>&1; then \
 	    cargo_home_candidate=""; \
@@ -533,7 +531,6 @@ windows-arm64: require-windows-host prepare-release-notices
 	  export CMAKE_GENERATOR="MinGW Makefiles"; \
 	  export LIBRARY_PATH="/clangarm64/lib:$${LIBRARY_PATH:-}"; \
 	  export CPATH="/clangarm64/include:$${CPATH:-}"; \
-	  echo "Using the published Vectorscan archive unless source build is requested."; \
 	  "$$RUSTUP_BIN" target add aarch64-pc-windows-gnullvm; \
 	  if [ "$${WINDOWS_ONLY_DEPS:-0}" = "1" ]; then \
 	    echo "WINDOWS_ONLY_DEPS=1 set; skipping cargo build and packaging."; \
@@ -556,6 +553,9 @@ windows-arm64: require-windows-host prepare-release-notices
 	  append_rustflag "-Lnative=$$(cygpath -m /clangarm64/lib)"; \
 	  append_rustflag "-Ctarget-feature=+crt-static"; \
 	  append_rustflag "-Clink-arg=-static"; \
+	  for flag in $(RELEASE_LLVM_SIZE_FLAGS); do \
+	    append_rustflag "$$flag"; \
+	  done; \
 	  cargo_home_unix="$${CARGO_HOME:-}"; \
 	  if [ -z "$$cargo_home_unix" ] && [ -n "$${USERPROFILE:-}" ]; then \
 	    cargo_home_unix="$$(cygpath -u "$${USERPROFILE}")/.cargo"; \
@@ -631,7 +631,7 @@ windows-test-x64: require-windows-host
 	  mkdir -p "$$test_tmp_dir"; \
 	  native_test_tmp="$$(cygpath -w "$$test_tmp_dir")"; \
 	  export TMP="$$native_test_tmp" TEMP="$$native_test_tmp"; unset TMPDIR; \
-	  echo "▶ cargo test --locked --profile ci-test --workspace --all-targets --exclude kingfisher-node --target $$target_triple (published Vectorscan archive, LLD)"; \
+	  echo "▶ cargo test --locked --profile ci-test --workspace --all-targets --exclude kingfisher-node --target $$target_triple (LLD)"; \
 	  cargo test --locked --profile ci-test --workspace --all-targets --exclude kingfisher-node --target "$$target_triple"; \
 	'
 
@@ -655,7 +655,7 @@ windows-test-arm64: require-windows-host
 	  mkdir -p "$$test_tmp_dir"; \
 	  native_test_tmp="$$(cygpath -w "$$test_tmp_dir")"; \
 	  export TMP="$$native_test_tmp" TEMP="$$native_test_tmp"; unset TMPDIR; \
-	  echo "▶ cargo test --locked --profile ci-test --workspace --all-targets --exclude kingfisher-node --target $$target_triple (published Vectorscan archive)"; \
+	  echo "▶ cargo test --locked --profile ci-test --workspace --all-targets --exclude kingfisher-node --target $$target_triple"; \
 	  cargo test --locked --profile ci-test --workspace --all-targets --exclude kingfisher-node --target "$$target_triple"; \
 	'
 
@@ -664,26 +664,20 @@ windows-test: windows-test-x64 windows-test-arm64
 # =============  DOCKER-BASED BUILDS =============
 # #
 
-# Match the Alpine baseline used by the Vectorscan musl release archives.
-# A caller can still set VECTORSCAN_BUILD_FROM_SOURCE=1 for a source build.
 # Stage archive inputs together: BusyBox tar applies -C to every input path.
 # Resolve crates.io before remapping its directory. Release diagnostics keep
 # the crate name, version and source location without repeating the registry path.
-RUST_ALPINE_IMAGE := rust:1.99.0-alpine3.23@sha256:42c2519fdf75d9e34cc61a1aaf34b1a684da9bfd65fe5daefef98d92a801b001
+RUST_ALPINE_IMAGE := rust:1.101.0-alpine3.23@sha256:bb23459397cc77c1f1ba3b01b2ec60ac88b97ca4b8070f722828f49027aad1bd
 
 linux-x64 linux-arm64: check-docker create-dockerignore prepare-release-notices
 	@mkdir -p target/release
 	@set --; \
-	  if [ -n "$${VECTORSCAN_PREBUILT_DIR:-}" ]; then \
-	    set -- -v "$${VECTORSCAN_PREBUILT_DIR}:/vectorscan-prebuilt:ro" \
-	      -e VECTORSCAN_PREBUILT_DIR=/vectorscan-prebuilt; \
-	  fi; \
 	  if [ -n "$(LINUX_RELEASE_OPT_LEVEL)" ]; then \
 	    set -- "$$@" -e "CARGO_PROFILE_RELEASE_OPT_LEVEL=$(LINUX_RELEASE_OPT_LEVEL)"; \
 	  fi; \
 	  docker run --pull=missing --platform $(DOCKER_PLATFORM) --rm \
           "$$@" -v "$$(pwd):/src" -w /src \
-          -e VECTORSCAN_BUILD_FROM_SOURCE -e CARGO_BUILD_JOBS \
+          -e CARGO_BUILD_JOBS \
           -e CARGO_INCREMENTAL -e CARGO_PROFILE_DEV_DEBUG -e CARGO_PROFILE_TEST_DEBUG \
           -e RELEASE_LINKER_ICF=$(LINUX_RELEASE_LINKER_ICF) \
           -e LINUX_STRIP_RUST_EH=$(LINUX_STRIP_RUST_EH) \
@@ -695,8 +689,8 @@ linux-x64 linux-arm64: check-docker create-dockerignore prepare-release-notices
 		    zlib-dev  zlib-static \
 		    bzip2-dev bzip2-static \
 		    xz-dev    xz-static \
-		    boost-dev linux-headers \
-		    patch perl ragel \
+		    linux-headers \
+		    patch perl \
 	        git openssl-dev curl tzdata && \
 		\
 		export CARGO_TARGET_DIR=/src/target && \
@@ -714,6 +708,9 @@ linux-x64 linux-arm64: check-docker create-dockerignore prepare-release-notices
 		rust_sysroot="$$(rustc --print sysroot)" && \
 		us="$$(printf "\037")" && \
 		encoded_rustflags="-Ctarget-feature=+crt-static$${us}-Cforce-unwind-tables=no$${us}--remap-path-prefix=/src=.$${us}--remap-path-prefix=$$CARGO_HOME=/cargo" && \
+		for flag in $(RELEASE_LLVM_SIZE_FLAGS); do \
+		    encoded_rustflags="$${encoded_rustflags}$${us}$${flag}"; \
+		done && \
 		for registry in "$$CARGO_HOME"/registry/src/index.crates.io-*; do \
 		    if [ -d "$$registry" ]; then \
 		        encoded_rustflags="$${encoded_rustflags}$${us}--remap-path-prefix=$$registry=/cargo"; \
@@ -826,7 +823,7 @@ check-rust:
 	  echo "Rust not found."; \
 	  exit 1; \
 	fi; \
-        required=1.99.0; \
+	required=$(RUST_MIN_VERSION); \
 	if [ $$(printf '%s\n' "$$required" "$$version" | sort -V | head -n1) != "$$required" ]; then \
 	  echo "Rust version $$version is older than required $$required."; \
 	  exit 1; \

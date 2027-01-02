@@ -1,46 +1,30 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use clap::{
-    Args, ValueEnum, ValueHint,
-    builder::{PossibleValue, PossibleValuesParser, TypedValueParser},
-};
-
 use crate::util::get_writer_for_file_or_stdout;
 
 /// Inspect a cloud credential and derive the effective identity and blast radius.
-#[derive(Args, Debug)]
+#[derive(Debug)]
 pub struct AccessMapArgs {
     /// Cloud provider for identity mapping
-    #[clap(
-        value_parser = access_map_provider_parser(),
-        value_name = "PROVIDER",
-        ignore_case = true
-    )]
     pub provider: AccessMapProvider,
 
     /// Path to a credential artifact (for example, a GCP key or Azure credential document)
-    #[clap(value_parser, value_name = "CREDENTIAL", required = false)]
     pub credential_path: Option<PathBuf>,
 
-    #[command(flatten)]
     pub analysis: BlastRadiusOptions,
 
-    #[command(flatten)]
     pub output_args: AccessMapOutputArgs,
 }
 
 /// Explicitly bounded cloud scope expansion during blast-radius mapping.
 /// Defaults retain the provider-selected scope; assessments are generated automatically.
-#[derive(Args, Debug, Clone, Default)]
-#[command(next_help_heading = "Blast Radius Investigation")]
+#[derive(Debug, Clone, Default)]
 pub struct BlastRadiusOptions {
     /// Inspect this AWS region (repeat for up to 8 regions; default: SDK-selected region)
-    #[arg(long = "aws-region", global = true, value_name = "REGION", value_parser = parse_aws_region)]
     pub aws_regions: Vec<String>,
 
     /// Also inspect this GCP project (repeat for up to 7 additional projects, plus the home project)
-    #[arg(long = "gcp-project", global = true, value_name = "PROJECT", value_parser = parse_scope)]
     pub gcp_projects: Vec<String>,
 }
 
@@ -68,7 +52,7 @@ impl BlastRadiusOptions {
     }
 }
 
-fn parse_aws_region(value: &str) -> Result<String, String> {
+pub(crate) fn parse_aws_region(value: &str) -> Result<String, String> {
     parse_scope(value)?;
     if !value.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
         return Err(
@@ -78,7 +62,7 @@ fn parse_aws_region(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
-fn parse_scope(value: &str) -> Result<String, String> {
+pub(crate) fn parse_scope(value: &str) -> Result<String, String> {
     if value.is_empty()
         || value.len() > 128
         || !value.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b':'))
@@ -91,15 +75,12 @@ fn parse_scope(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
-#[derive(Args, Debug, Clone)]
-#[command(next_help_heading = "Output Options")]
+#[derive(Debug, Clone)]
 pub struct AccessMapOutputArgs {
     /// Write output to the specified path (stdout if not given)
-    #[arg(long, short = 'o', value_hint = ValueHint::FilePath)]
     pub output: Option<PathBuf>,
 
     /// Output format
-    #[arg(long, short = 'f', default_value = "json")]
     pub format: AccessMapOutputFormat,
 }
 
@@ -110,7 +91,7 @@ impl AccessMapOutputArgs {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AccessMapOutputFormat {
     /// Pretty-printed JSON
     Json,
@@ -119,7 +100,10 @@ pub enum AccessMapOutputFormat {
     Html,
 }
 
-crate::cli::impl_value_enum_display!(AccessMapOutputFormat);
+crate::cli::impl_cli_enum!(AccessMapOutputFormat {
+    Json => "json",
+    Html => "html",
+});
 
 /// Supported cloud providers for identity mapping.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,65 +297,6 @@ const ACCESS_MAP_PROVIDER_NAMES: &[&str] = &[
     "asana",
     "pinecone",
 ];
-
-fn access_map_provider_parser() -> impl TypedValueParser<Value = AccessMapProvider> {
-    PossibleValuesParser::new(access_map_provider_values()).map(|raw| {
-        parse_access_map_provider(&raw)
-            .expect("access-map provider possible values must parse successfully")
-    })
-}
-
-fn access_map_provider_values() -> Vec<PossibleValue> {
-    vec![
-        PossibleValue::new("aws"),
-        PossibleValue::new("gcp"),
-        PossibleValue::new("azure"),
-        PossibleValue::new("github"),
-        PossibleValue::new("gitlab"),
-        PossibleValue::new("slack"),
-        PossibleValue::new("postgres"),
-        PossibleValue::new("mongodb").alias("mongo"),
-        PossibleValue::new("huggingface").alias("hf"),
-        PossibleValue::new("gitea"),
-        PossibleValue::new("bitbucket"),
-        PossibleValue::new("buildkite"),
-        PossibleValue::new("harness"),
-        PossibleValue::new("openai"),
-        PossibleValue::new("anthropic"),
-        PossibleValue::new("salesforce"),
-        PossibleValue::new("weightsandbiases").aliases(["weights-and-biases", "wandb"]),
-        PossibleValue::new("microsoftteams").aliases(["microsoft-teams", "msteams"]),
-        PossibleValue::new("airtable"),
-        PossibleValue::new("alibaba").alias("aliyun"),
-        PossibleValue::new("circleci"),
-        PossibleValue::new("digitalocean").aliases(["digital-ocean", "do"]),
-        PossibleValue::new("fastly"),
-        PossibleValue::new("hubspot").alias("hub-spot"),
-        PossibleValue::new("ibmcloud").aliases(["ibm-cloud", "ibm"]),
-        PossibleValue::new("sendgrid").alias("send-grid"),
-        PossibleValue::new("sendinblue").aliases(["send-in-blue", "brevo"]),
-        PossibleValue::new("stripe"),
-        PossibleValue::new("terraform").alias("tfc"),
-        PossibleValue::new("square"),
-        PossibleValue::new("jira"),
-        PossibleValue::new("mysql"),
-        PossibleValue::new("algolia"),
-        PossibleValue::new("auth0"),
-        PossibleValue::new("paypal").alias("pay-pal"),
-        PossibleValue::new("plaid"),
-        PossibleValue::new("shopify"),
-        PossibleValue::new("zendesk"),
-        PossibleValue::new("artifactory").alias("jfrog-art"),
-        PossibleValue::new("xray").alias("jfrog-xray"),
-        PossibleValue::new("monday").alias("monday.com"),
-        PossibleValue::new("asana"),
-        PossibleValue::new("pinecone").alias("pinecone.io"),
-    ]
-}
-
-fn parse_access_map_provider(raw: &str) -> Result<AccessMapProvider, String> {
-    AccessMapProvider::from_str(raw)
-}
 
 #[cfg(test)]
 mod tests {

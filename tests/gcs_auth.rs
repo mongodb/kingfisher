@@ -9,8 +9,8 @@ use wiremock::{
     matchers::{body_string_contains, method, path},
 };
 
-async fn token_provider(credentials: CredentialsFile) -> TokenProvider {
-    TokenProvider::new_with_credentials(credentials).await.unwrap()
+fn token_provider(credentials: CredentialsFile) -> TokenProvider {
+    TokenProvider::new_with_credentials(credentials).unwrap()
 }
 
 /// Keep this in its own test binary: GCS must be able to sign its first JWT
@@ -47,10 +47,10 @@ async fn service_account_authentication_works_without_prior_jwt_initialization()
         .unwrap(),
     )
     .unwrap();
-    let credentials = CredentialsFile::new_from_file(&path).await.unwrap();
-    let provider = token_provider(credentials).await;
+    let credentials = CredentialsFile::new_from_file(&path).unwrap();
+    let provider = token_provider(credentials);
     for _ in 0..3 {
-        let token = provider.token().await.unwrap();
+        let token = provider.token().unwrap();
         assert_eq!(token, "Bearer fixture-access-token");
     }
     server.verify().await;
@@ -60,9 +60,9 @@ async fn service_account_authentication_works_without_prior_jwt_initialization()
 async fn application_default_credentials_load_from_environment_and_gcloud_files() {
     const CHILD: &str = "KINGFISHER_GCS_ADC_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        let provider = TokenProvider::new_default().await.unwrap();
+        let provider = TokenProvider::new_default().unwrap();
         for _ in 0..3 {
-            assert_eq!(provider.token().await.unwrap(), "Bearer adc-token");
+            assert_eq!(provider.token().unwrap(), "Bearer adc-token");
         }
         return;
     }
@@ -154,7 +154,6 @@ async fn explicit_invalid_credentials_never_fall_back_to_anonymous_storage() {
         let error = kingfisher::gcs::visit_bucket_objects("bucket", None, Some(&path), |_, _| {
             panic!("invalid explicit credentials must not visit public objects")
         })
-        .await
         .unwrap_err();
         assert!(error.to_string().contains(expected), "{error:#}");
     }
@@ -194,9 +193,9 @@ async fn authorized_user_credentials_refresh_expired_tokens_and_reuse_fresh_toke
         .to_string(),
     )
     .unwrap();
-    let provider = token_provider(credentials).await;
+    let provider = token_provider(credentials);
     for _ in 0..3 {
-        assert_eq!(provider.token().await.unwrap(), "Bearer refreshed-token");
+        assert_eq!(provider.token().unwrap(), "Bearer refreshed-token");
     }
     server.verify().await;
 }

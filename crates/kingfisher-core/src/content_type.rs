@@ -93,12 +93,9 @@ impl ContentInspector {
     pub fn guess_language(&self, path: &Path, content: &[u8]) -> Option<String> {
         // 1) Extension mapping (turbo, no I/O).
         if let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && let Ok(index) = language::EXTENSIONS
-                .binary_search_by_key(&ext.to_ascii_lowercase().as_str(), |&(extension, _)| {
-                    extension
-                })
+            && let Some(language) = language::lookup_extension(&ext.to_ascii_lowercase())
         {
-            return Some(language::EXTENSIONS[index].1.to_string());
+            return Some(language.to_string());
         }
 
         // 2) Well-known filenames with no/odd extensions (avoid from_path to keep this pure).
@@ -188,13 +185,15 @@ mod tests {
     #[test]
     fn language_extension_table_matches_the_verified_tokei_snapshot() {
         let mut digest: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a 64
-        for &(extension, language) in language::EXTENSIONS {
+        let mut count = 0usize;
+        for (extension, language) in language::extensions() {
+            count += 1;
             for byte in extension.bytes().chain(*b"\t").chain(language.bytes()).chain(*b"\n") {
                 digest ^= u64::from(byte);
                 digest = digest.wrapping_mul(0x0100_0000_01b3);
             }
         }
-        assert_eq!(language::EXTENSIONS.len(), 517);
+        assert_eq!(count, 517);
         assert_eq!(digest, 0xddb5_6e21_f437_4857);
     }
 
@@ -202,8 +201,8 @@ mod tests {
     #[test]
     fn legacy_language_catalog_preserves_all_extensions() {
         let ins = ContentInspector::default();
-        assert!(language::EXTENSIONS.len() > 500);
-        for &(extension, expected) in language::EXTENSIONS {
+        assert!(language::extensions().count() > 500);
+        for (extension, expected) in language::extensions() {
             // The public inspector has always considered only Path::extension(),
             // not a whole multipart suffix such as "cs.st".
             if extension.contains('.') {

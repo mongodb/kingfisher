@@ -60,6 +60,18 @@ class WindowsWorkflowTests(unittest.TestCase):
                 )
         self.assertNotIn("git_executable_override_is_literal_and_shared", self.oracle)
 
+    def test_harness_search_includes_cargo_per_package_build_directories(self):
+        self.assertRegex(
+            self.oracle,
+            r'\$executables = Get-ChildItem -LiteralPath "target/\$triple/ci-test" [^\n]*-Recurse\b',
+        )
+        for variable, name in (("harnesses", "kingfisher"), ("stagedHarness", "smoke_branch")):
+            with self.subTest(name=name):
+                self.assertIn(
+                    f"${variable} = $executables | Where-Object {{ $_.Name -like '{name}-*.exe' }}",
+                    self.oracle,
+                )
+
     def test_native_tests_and_git_oracle_both_run_without_skips(self):
         self.assertIn("if ($nativeTests -and $auditTests)", self.oracle)
         commands = re.findall(r"(?m)^\s+& \$harness\.FullName (\S+)$", self.oracle)

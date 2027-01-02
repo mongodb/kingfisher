@@ -7,50 +7,55 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
-use indicatif::{ProgressBar, ProgressStyle};
-use reqwest::StatusCode;
-use serde::Deserialize;
+use crate::progress::{ProgressBar, ProgressStyle};
+use anyhow::{Context, Result, anyhow};
+use http::StatusCode;
+use kingfisher_core::url::{Url, form_urlencoded};
+use kingfisher_scanner::validation::http_client;
+use log::{info, warn};
 use serde_json::Value;
-use tracing::{info, warn};
-use url::{Url, form_urlencoded};
 
 use crate::{findings_store, git_host, git_url::GitUrl, validation::GLOBAL_USER_AGENT};
 use std::str::FromStr;
 
-#[derive(Deserialize)]
-struct SimpleUser {
-    id: u64,
-}
-
-#[derive(Deserialize)]
 struct SimpleProject {
     id: Option<u64>,
     http_url_to_repo: String,
 }
 
-#[derive(Deserialize)]
-struct SimpleGroup {
-    id: u64,
-}
-
-#[derive(Deserialize)]
-struct GitLabProjectId {
-    id: u64,
-}
-
-#[derive(Deserialize)]
 struct GitLabContributor {
     name: String,
     email: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct GitLabUser {
     id: u64,
-    _username: String,
     name: String,
     email: Option<String>,
+}
+
+fn parse_simple_projects(v: &Value) -> Result<Vec<SimpleProject>> {
+    let arr = v.as_array().ok_or_else(|| anyhow!("expected JSON array of GitLab projects"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(SimpleProject {
+            id: crate::util::json_val::u64_opt(item, "id"),
+            http_url_to_repo: crate::util::json_val::str_req(item, "http_url_to_repo")?,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_id_list(v: &Value) -> Result<Vec<u64>> {
+    let arr = v.as_array().ok_or_else(|| anyhow!("expected JSON array"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(
+            crate::util::json_val::u64_opt(item, "id")
+                .ok_or_else(|| anyhow!("missing integer field `id`"))?,
+        );
+    }
+    Ok(out)
 }
 
 /// Repository filter types for GitLab
@@ -128,9 +133,10 @@ fn should_exclude_repo(clone_url: &str, excludes: &git_host::ExcludeMatcher) -> 
     git_host::should_exclude_repo(clone_url, excludes, parse_project_path_from_url)
 }
 
-fn create_gitlab_http_client(ignore_certs: bool) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
+fn create_gitlab_http_client(ignore_certs: bool) -> Result<http_client::Client> {
+    let mut builder = http_client::Client::builder()
         .resource_timeout(Duration::from_secs(30))
+        .redirect(http_client::redirect::Policy::none())
         .user_agent(GLOBAL_USER_AGENT.as_str());
     if ignore_certs {
         builder = builder.danger_accept_invalid_certs(true);
@@ -155,7 +161,7 @@ fn gitlab_private_token() -> Option<String> {
     env::var("KF_GITLAB_TOKEN").ok().filter(|token| !token.is_empty())
 }
 
-pub(crate) async fn fetch_repository_id(
+pub(crate) fn fetch_repository_id(
     repo_url: &GitUrl,
     api_url: &Url,
     ignore_certs: bool,
@@ -193,28 +199,28 @@ pub(crate) async fn fetch_repository_id(
     if let Some(token) = gitlab_private_token() {
         request = request.header("PRIVATE-TOKEN", token);
     }
-    git_host::repository_id_response(request, "id").await
+    git_host::repository_id_response(request, "id")
 }
 
-async fn send_gitlab_json<T: serde::de::DeserializeOwned>(
-    client: &reqwest::Client,
+fn send_gitlab_json(
+    client: &http_client::Client,
     token: Option<&str>,
     request_url: Url,
-) -> Result<T> {
+) -> Result<Value> {
     let mut request = client.get(request_url.clone());
     if let Some(token) = token {
         request = request.header("PRIVATE-TOKEN", token);
     }
-    let response = request.send().await?;
+    let response = request.send()?;
     if !response.status().is_success() {
         warn_on_rate_limit("GitLab", response.status(), "calling API");
         anyhow::bail!("GitLab API request to {request_url} failed with HTTP {}", response.status());
     }
-    serde_json::from_slice(&crate::util::read_response_bytes(response).await?).map_err(Into::into)
+    crate::util::json_val::parse_slice(&crate::util::read_response_bytes(response)?)
 }
 
-async fn fetch_paged_projects(
-    client: &reqwest::Client,
+fn fetch_paged_projects(
+    client: &http_client::Client,
     token: Option<&str>,
     base_url: Url,
     extra_query: &[(&str, String)],
@@ -234,8 +240,7 @@ async fn fetch_paged_projects(
             }
         }
 
-        let page_projects: Vec<SimpleProject> =
-            send_gitlab_json(client, token, request_url).await?;
+        let page_projects = parse_simple_projects(&send_gitlab_json(client, token, request_url)?)?;
         if page_projects.is_empty() {
             break;
         }
@@ -269,45 +274,8 @@ impl std::fmt::Display for SnippetScope {
     }
 }
 
-#[derive(Deserialize)]
-struct SnippetResponse {
-    data: Option<SnippetData>,
-    #[serde(default)]
-    errors: Vec<SnippetError>,
-}
-
-#[derive(Deserialize)]
-struct SnippetError {
-    message: String,
-}
-
-#[derive(Deserialize)]
-struct SnippetData {
-    snippets: SnippetConnection,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SnippetConnection {
-    nodes: Vec<Option<Snippet>>,
-    page_info: SnippetPageInfo,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Snippet {
-    http_url_to_repo: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SnippetPageInfo {
-    has_next_page: bool,
-    end_cursor: Option<String>,
-}
-
-async fn fetch_snippet_urls(
-    client: &reqwest::Client,
+fn fetch_snippet_urls(
+    client: &http_client::Client,
     token: Option<&str>,
     api_base: &Url,
     scope: SnippetScope,
@@ -339,39 +307,53 @@ async fn fetch_snippet_urls(
         }
         let response = request
             .send()
-            .await
             .with_context(|| format!("Failed to list GitLab snippets for {scope}"))?;
         warn_on_rate_limit("GitLab", response.status(), &format!("listing snippets for {scope}"));
         let response = response
             .error_for_status()
             .with_context(|| format!("Failed to list GitLab snippets for {scope}"))?;
-        let response: SnippetResponse = response
-            .json()
-            .await
-            .with_context(|| format!("Invalid GitLab snippets response for {scope}"))?;
-        if !response.errors.is_empty() {
-            anyhow::bail!(
-                "Failed to list GitLab snippets for {scope}: {}",
-                response.errors.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; ")
-            );
+        let response = crate::util::json_val::parse_slice(
+            &crate::util::read_response_bytes(response)
+                .with_context(|| format!("Invalid GitLab snippets response for {scope}"))?,
+        )
+        .with_context(|| format!("Invalid GitLab snippets response for {scope}"))?;
+        let errors = crate::util::json_val::arr(&response, "errors");
+        if !errors.is_empty() {
+            let messages = errors
+                .iter()
+                .filter_map(|e| crate::util::json_val::str_opt(e, "message"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            anyhow::bail!("Failed to list GitLab snippets for {scope}: {messages}");
         }
         let snippets = response
-            .data
-            .with_context(|| format!("GitLab snippets response is missing data for {scope}"))?
-            .snippets;
-        for snippet in snippets.nodes.into_iter().flatten() {
-            if let Some(url) = snippet.http_url_to_repo.filter(|url| !url.is_empty()) {
+            .get("data")
+            .and_then(|d| d.get("snippets"))
+            .filter(|v| v.is_object())
+            .with_context(|| format!("GitLab snippets response is missing data for {scope}"))?;
+        for node in crate::util::json_val::arr(snippets, "nodes") {
+            if node.is_null() {
+                continue;
+            }
+            if let Some(url) =
+                crate::util::json_val::str_opt(node, "httpUrlToRepo").filter(|u| !u.is_empty())
+            {
                 on_repo(&url)?;
                 urls.push(url);
             } else {
                 warn!("Skipping GitLab snippet without a Git clone URL for {scope}");
             }
         }
-        if !snippets.page_info.has_next_page {
+        let page_info = snippets
+            .get("pageInfo")
+            .ok_or_else(|| anyhow!("missing field `pageInfo`"))
+            .with_context(|| format!("Invalid GitLab snippets response for {scope}"))?;
+        if !crate::util::json_val::bool_opt(page_info, "hasNextPage").unwrap_or(false) {
             break;
         }
-        let cursor =
-            snippets.page_info.end_cursor.filter(|c| !c.is_empty()).with_context(|| {
+        let cursor = crate::util::json_val::str_opt(page_info, "endCursor")
+            .filter(|c| !c.is_empty())
+            .with_context(|| {
                 format!("GitLab snippets pagination is missing a cursor for {scope}")
             })?;
         if !seen_cursors.insert(cursor.clone()) {
@@ -382,7 +364,7 @@ async fn fetch_snippet_urls(
     Ok(urls)
 }
 
-pub async fn enumerate_repo_urls(
+pub fn enumerate_repo_urls(
     repo_specifiers: &RepoSpecifiers,
     gitlab_url: Url,
     ignore_certs: bool,
@@ -391,11 +373,10 @@ pub async fn enumerate_repo_urls(
     enumerate_repo_urls_streaming(repo_specifiers, gitlab_url, ignore_certs, progress, &mut |_| {
         Ok(())
     })
-    .await
 }
 
 /// Emit repositories as API pages arrive, before discovery of subsequent sources.
-pub async fn enumerate_repo_urls_streaming(
+pub fn enumerate_repo_urls_streaming(
     repo_specifiers: &RepoSpecifiers,
     gitlab_url: Url,
     ignore_certs: bool,
@@ -409,10 +390,9 @@ pub async fn enumerate_repo_urls_streaming(
         progress,
         &mut |url, _| on_repo(url),
     )
-    .await
 }
 
-pub(crate) async fn enumerate_repo_urls_with_metadata(
+pub(crate) fn enumerate_repo_urls_with_metadata(
     repo_specifiers: &RepoSpecifiers,
     gitlab_url: Url,
     ignore_certs: bool,
@@ -429,39 +409,35 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
     for username in &repo_specifiers.user {
         let mut users_url = gitlab_api_url(&api_base, "api/v4/users")?;
         users_url.query_pairs_mut().append_pair("username", username);
-        let hits: Vec<SimpleUser> = send_gitlab_json(&client, token.as_deref(), users_url).await?;
-        let user =
+        let hits = parse_id_list(&send_gitlab_json(&client, token.as_deref(), users_url)?)?;
+        let user_id =
             hits.into_iter().next().context(format!("GitLab user `{}` not found", username))?;
 
         let projects_url =
-            gitlab_api_url(&api_base, &format!("api/v4/users/{}/projects", user.id))?;
+            gitlab_api_url(&api_base, &format!("api/v4/users/{}/projects", user_id))?;
         let mut query = Vec::new();
         match repo_specifiers.repo_filter {
             RepoType::Owner => query.push(("owned", "true".to_string())),
             RepoType::Member => query.push(("membership", "true".to_string())),
             RepoType::All => {}
         }
-        projects.extend(
-            fetch_paged_projects(
-                &client,
-                token.as_deref(),
-                projects_url,
-                &query,
-                &exclude_set,
-                on_repo,
-            )
-            .await?,
-        );
+        projects.extend(fetch_paged_projects(
+            &client,
+            token.as_deref(),
+            projects_url,
+            &query,
+            &exclude_set,
+            on_repo,
+        )?);
 
         if repo_specifiers.include_snippets {
             let snippets = fetch_snippet_urls(
                 &client,
                 token.as_deref(),
                 &api_base,
-                SnippetScope::User(user.id),
+                SnippetScope::User(user_id),
                 &mut |url| on_repo(url, None),
-            )
-            .await?;
+            )?;
             repo_urls.extend(snippets);
         }
 
@@ -484,12 +460,12 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
                 .append_pair("all_available", "true")
                 .append_pair("per_page", "100")
                 .append_pair("page", &page.to_string());
-            let page_groups: Vec<SimpleGroup> =
-                send_gitlab_json(&client, token.as_deref(), groups_url).await?;
+            let page_groups =
+                parse_id_list(&send_gitlab_json(&client, token.as_deref(), groups_url)?)?;
             if page_groups.is_empty() {
                 break;
             }
-            groups.extend(page_groups.into_iter().map(|group| GroupTarget::Id(group.id)));
+            groups.extend(page_groups.into_iter().map(GroupTarget::Id));
             page += 1;
         }
         groups
@@ -505,7 +481,9 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
             GroupTarget::Name(name) => {
                 let encoded = form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
                 let group_url = gitlab_api_url(&api_base, &format!("api/v4/groups/{encoded}"))?;
-                send_gitlab_json::<SimpleGroup>(&client, token.as_deref(), group_url).await?.id
+                let v = send_gitlab_json(&client, token.as_deref(), group_url)?;
+                crate::util::json_val::u64_opt(&v, "id")
+                    .ok_or_else(|| anyhow!("missing integer field `id`"))?
             }
         };
         let projects_url =
@@ -518,17 +496,14 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
             query.push(("include_subgroups", "true".to_string()));
         }
 
-        projects.extend(
-            fetch_paged_projects(
-                &client,
-                token.as_deref(),
-                projects_url,
-                &query,
-                &exclude_set,
-                on_repo,
-            )
-            .await?,
-        );
+        projects.extend(fetch_paged_projects(
+            &client,
+            token.as_deref(),
+            projects_url,
+            &query,
+            &exclude_set,
+            on_repo,
+        )?);
 
         if let Some(pb) = progress.as_ref() {
             pb.inc(1);
@@ -548,8 +523,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
                     &api_base,
                     SnippetScope::Project(id),
                     &mut |url| on_repo(url, None),
-                )
-                .await?;
+                )?;
                 repo_urls.extend(snippets);
             } else {
                 warn!(
@@ -560,12 +534,11 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
         }
         repo_urls.push(project.http_url_to_repo);
     }
-    repo_urls.sort_unstable();
-    repo_urls.dedup();
+    kingfisher_core::sort_dedup(&mut repo_urls);
     Ok(repo_urls)
 }
 
-pub async fn enumerate_contributor_repo_urls(
+pub fn enumerate_contributor_repo_urls(
     repo_url: &GitUrl,
     gitlab_url: &Url,
     ignore_certs: bool,
@@ -582,10 +555,9 @@ pub async fn enumerate_contributor_repo_urls(
         progress_enabled,
         &mut |_, _| Ok(()),
     )
-    .await
 }
 
-pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
+pub(crate) fn enumerate_contributor_repo_urls_with_metadata(
     repo_url: &GitUrl,
     gitlab_url: &Url,
     ignore_certs: bool,
@@ -608,14 +580,15 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
     if let Some(token) = token.as_ref() {
         project_req = project_req.header("PRIVATE-TOKEN", token);
     }
-    let project_resp = project_req.send().await?;
+    let project_resp = project_req.send()?;
     if !project_resp.status().is_success() {
         warn_on_rate_limit("GitLab", project_resp.status(), "fetching project metadata");
         return Ok(Vec::new());
     }
-    let project: GitLabProjectId =
-        serde_json::from_slice(&crate::util::read_response_bytes(project_resp).await?)?;
-    let project_id = project.id;
+    let project =
+        crate::util::json_val::parse_slice(&crate::util::read_response_bytes(project_resp)?)?;
+    let project_id = crate::util::json_val::u64_opt(&project, "id")
+        .ok_or_else(|| anyhow!("missing integer field `id`"))?;
 
     let mut contributors = Vec::new();
     let mut page = 1;
@@ -628,17 +601,25 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
         if let Some(token) = token.as_ref() {
             req = req.header("PRIVATE-TOKEN", token);
         }
-        let resp = req.send().await?;
+        let resp = req.send()?;
         if !resp.status().is_success() {
             warn_on_rate_limit("GitLab", resp.status(), "listing contributors");
             break;
         }
-        let page_contributors: Vec<GitLabContributor> =
-            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
-        if page_contributors.is_empty() {
+        let raw_contributors =
+            crate::util::json_val::parse_slice(&crate::util::read_response_bytes(resp)?)?;
+        let arr = raw_contributors
+            .as_array()
+            .ok_or_else(|| anyhow!("expected JSON array of GitLab contributors"))?;
+        if arr.is_empty() {
             break;
         }
-        contributors.extend(page_contributors);
+        for item in arr {
+            contributors.push(GitLabContributor {
+                name: crate::util::json_val::str_req(item, "name")?,
+                email: crate::util::json_val::str_opt(item, "email"),
+            });
+        }
         page += 1;
     }
 
@@ -652,13 +633,24 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
         if let Some(token) = token.as_ref() {
             req = req.header("PRIVATE-TOKEN", token);
         }
-        let resp = req.send().await?;
+        let resp = req.send()?;
         if !resp.status().is_success() {
             warn_on_rate_limit("GitLab", resp.status(), "searching for contributor users");
             continue;
         }
-        let users_resp: Vec<GitLabUser> =
-            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
+        let raw_users =
+            crate::util::json_val::parse_slice(&crate::util::read_response_bytes(resp)?)?;
+        let arr =
+            raw_users.as_array().ok_or_else(|| anyhow!("expected JSON array of GitLab users"))?;
+        let mut users_resp = Vec::with_capacity(arr.len());
+        for item in arr {
+            users_resp.push(GitLabUser {
+                id: crate::util::json_val::u64_opt(item, "id")
+                    .ok_or_else(|| anyhow!("missing integer field `id`"))?,
+                name: crate::util::json_val::str_req(item, "name")?,
+                email: crate::util::json_val::str_opt(item, "email"),
+            });
+        }
         let matching = users_resp.into_iter().find(|user| {
             contributor
                 .email
@@ -717,13 +709,14 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
             if let Some(token) = token.as_ref() {
                 req = req.header("PRIVATE-TOKEN", token);
             }
-            let resp = req.send().await?;
+            let resp = req.send()?;
             if !resp.status().is_success() {
                 warn_on_rate_limit("GitLab", resp.status(), "listing user projects");
                 break;
             }
-            let projects: Vec<SimpleProject> =
-                serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
+            let projects = parse_simple_projects(&crate::util::json_val::parse_slice(
+                &crate::util::read_response_bytes(resp)?,
+            )?)?;
             if projects.is_empty() {
                 break;
             }
@@ -751,8 +744,7 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
         progress.inc(1);
     }
 
-    repo_urls.sort();
-    repo_urls.dedup();
+    kingfisher_core::sort_dedup(&mut repo_urls);
     progress.finish_and_clear();
     Ok(repo_urls)
 }
@@ -803,7 +795,7 @@ fn build_contributor_progress_bar(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn list_repositories(
+pub fn list_repositories(
     api_url: Url,
     ignore_certs: bool,
     progress_enabled: bool,
@@ -837,8 +829,7 @@ pub async fn list_repositories(
     };
 
     let repo_urls =
-        enumerate_repo_urls(&repo_specifiers, api_url, ignore_certs, Some(progress.clone()))
-            .await?;
+        enumerate_repo_urls(&repo_specifiers, api_url, ignore_certs, Some(progress.clone()))?;
 
     // Print repositories
     for url in repo_urls {
@@ -868,7 +859,7 @@ pub fn wiki_url(repo_url: &GitUrl) -> Option<GitUrl> {
     GitUrl::from_str(&wiki).ok()
 }
 
-pub async fn fetch_repo_items(
+pub fn fetch_repo_items(
     repo_url: &GitUrl,
     api_url: &Url,
     ignore_certs: bool,
@@ -907,9 +898,9 @@ pub async fn fetch_repo_items(
         base.set_path(&format!("{}/", root_path.trim_end_matches('/')));
         base
     };
-    let client = reqwest::Client::builder()
+    let client = http_client::Client::builder()
         .resource_timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(http_client::redirect::Policy::none())
         .danger_accept_invalid_certs(ignore_certs)
         .user_agent(GLOBAL_USER_AGENT.as_str())
         .build()
@@ -938,15 +929,14 @@ pub async fn fetch_repo_items(
         if let Some(ref token) = token {
             req = req.header("PRIVATE-TOKEN", token);
         }
-        let resp = req.send().await?;
+        let resp = req.send()?;
         if !resp.status().is_success() {
             break;
         }
         let body = crate::util::read_response_bytes_limited(
             resp,
             crate::util::ARTIFACT_RESPONSE_MAX_BYTES,
-        )
-        .await?;
+        )?;
         let issues: Vec<Value> = serde_json::from_slice(&body)?;
         if issues.is_empty() {
             break;
@@ -1008,15 +998,14 @@ pub async fn fetch_repo_items(
         if let Some(ref token) = token {
             req = req.header("PRIVATE-TOKEN", token);
         }
-        let resp = req.send().await?;
+        let resp = req.send()?;
         if !resp.status().is_success() {
             break;
         }
         let body = crate::util::read_response_bytes_limited(
             resp,
             crate::util::ARTIFACT_RESPONSE_MAX_BYTES,
-        )
-        .await?;
+        )?;
         let snippets: Vec<Value> = serde_json::from_slice(&body)?;
         if snippets.is_empty() {
             break;
@@ -1047,12 +1036,12 @@ pub async fn fetch_repo_items(
                 if let Some(ref token) = token {
                     req_s = req_s.header("PRIVATE-TOKEN", token);
                 }
-                let raw_resp = req_s.send().await?;
+                let raw_resp = req_s.send()?;
                 if !raw_resp.status().is_success() {
                     continue;
                 }
                 let cap = crate::util::ARTIFACT_RESPONSE_MAX_BYTES.min(remaining);
-                let raw = match crate::util::read_response_bytes_limited(raw_resp, cap).await {
+                let raw = match crate::util::read_response_bytes_limited(raw_resp, cap) {
                     Ok(bytes) => bytes,
                     Err(err) => {
                         warn!(
@@ -1107,7 +1096,7 @@ mod tests {
             "group/foo%FFbar.git",
         ] {
             let repo = format!("{}/{path}", server.uri()).parse().unwrap();
-            assert_eq!(fetch_repository_id(&repo, &api, false).await.unwrap(), None, "{path}");
+            assert_eq!(fetch_repository_id(&repo, &api, false).unwrap(), None, "{path}");
         }
         assert!(server.received_requests().await.unwrap().is_empty());
     }
@@ -1193,7 +1182,7 @@ mod tests {
             dir.path().to_path_buf(),
         )));
 
-        let dirs = fetch_repo_items(&repo_url, &api_url, false, dir.path(), &ds).await.unwrap();
+        let dirs = fetch_repo_items(&repo_url, &api_url, false, dir.path(), &ds).unwrap();
         assert!(dirs.is_empty());
         assert!(attacker.received_requests().await.unwrap().is_empty());
     }

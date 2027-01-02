@@ -29,7 +29,7 @@ fn write_test_rules(path: &Path) -> anyhow::Result<()> {
 }
 
 #[test]
-fn compile_cache_reports_ready_only_after_persistence() -> anyhow::Result<()> {
+fn compile_cache_verifies_rules_without_creating_directories() -> anyhow::Result<()> {
     let temporary = TempDir::new()?;
     let rules_path = temporary.path().join("rules.yml");
     let cache_dir = temporary.path().join("cache");
@@ -38,17 +38,16 @@ fn compile_cache_reports_ready_only_after_persistence() -> anyhow::Result<()> {
     compile_cache_command(&rules_path, &cache_dir)
         .assert()
         .success()
-        .stdout(predicate::str::contains("Rule cache ready: 1 rules"));
-    let entry = fs::read_dir(&cache_dir)?.next().expect("persisted cache entry")?.path();
-    assert_eq!(entry.extension().and_then(|extension| extension.to_str()), Some("vscdb"));
+        .stdout(predicate::str::contains("Compiled 1 rules in memory"));
+    assert!(!cache_dir.exists());
 
-    // Existing valid entries can satisfy image prewarming without rewriting them.
+    // Repeated invocations succeed cleanly without writing legacy Vectorscan `.vscdb` files.
     compile_cache_command(&rules_path, &cache_dir).assert().success();
     Ok(())
 }
 
 #[test]
-fn compile_cache_fails_when_the_configured_location_is_unavailable() -> anyhow::Result<()> {
+fn compile_cache_ignores_unavailable_legacy_cache_location() -> anyhow::Result<()> {
     let temporary = TempDir::new()?;
     let rules_path = temporary.path().join("rules.yml");
     let cache_dir = temporary.path().join("not-a-directory");
@@ -57,9 +56,25 @@ fn compile_cache_fails_when_the_configured_location_is_unavailable() -> anyhow::
 
     compile_cache_command(&rules_path, &cache_dir)
         .assert()
-        .failure()
-        .stdout(predicate::str::contains("Rule cache ready").not())
-        .stderr(predicate::str::contains("cache could not be persisted"));
+        .success()
+        .stdout(predicate::str::contains("Compiled 1 rules in memory"));
     assert_eq!(fs::read(&cache_dir)?, b"an ordinary file prevents cache creation");
+    Ok(())
+}
+
+#[test]
+fn compile_cache_rejects_invalid_rules_without_writing() -> anyhow::Result<()> {
+    let temporary = TempDir::new()?;
+    let rules = temporary.path().join("bad.yml");
+    let cache = temporary.path().join("cache");
+    fs::write(
+        &rules,
+        "rules:\n  - id: test.invalid\n    name: Invalid\n    pattern: '(unterminated'\n    confidence: high\n",
+    )?;
+    compile_cache_command(&rules, &cache)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Compiled").not());
+    assert!(!cache.exists());
     Ok(())
 }

@@ -2,7 +2,7 @@ use std::io::{self, Cursor, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use tracing::debug;
+use log::debug;
 
 use super::ExtractionLimitExceeded;
 use crate::ScanControl;

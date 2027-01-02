@@ -1,20 +1,20 @@
 //! Shared HTTP revocation execution used by the CLI and language bindings.
 //! Callers must explicitly authorize revocation and configure transport policy.
 use super::{
-    SSRF_BLOCKED_MESSAGE, SsrfBlockedError, check_url_resolvable,
-    http_validation::build_request_builder_with_budget, validate_response,
+    SSRF_BLOCKED_MESSAGE, SsrfBlockedError, check_url_resolvable_sync,
+    http_client::{self, Client, HeaderMap, RequestBuilder, Response, StatusCode, Url, header},
+    http_validation::build_request_builder_with_budget,
+    validate_response,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use kingfisher_rules::{
     HttpMultiStepRevocation, HttpRequest, HttpValidation, ResponseExtractor, RevocationStep,
+    liquid::{self, Object, ValueView, model::Value},
     liquid_filters::{TemplateWorkBudget, template_uses_crypto_filters},
 };
-use liquid::{Object, ValueView, model::Value};
-use regex::Regex;
-use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
+use log::debug;
 use serde::Serialize;
 use std::time::Duration;
-use tracing::debug;
 
 /// An error after submission cannot prove that a remote mutation did not happen.
 #[derive(Debug, thiserror::Error)]
@@ -30,14 +30,14 @@ pub struct RevocationIndeterminate;
 
 const MAX_REVOCATION_RESPONSE_BYTES: usize = 1024 * 1024;
 
-async fn read_bounded_revocation_body(mut response: Response) -> Result<String> {
+fn read_bounded_revocation_body(mut response: Response) -> Result<String> {
     if let Some(len) = response.content_length()
         && len > MAX_REVOCATION_RESPONSE_BYTES as u64
     {
         bail!("Response body exceeded {MAX_REVOCATION_RESPONSE_BYTES} byte limit");
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk()? {
         if bytes.len().saturating_add(chunk.len()) > MAX_REVOCATION_RESPONSE_BYTES {
             bail!("Response body exceeded {MAX_REVOCATION_RESPONSE_BYTES} byte limit");
         }
@@ -67,7 +67,7 @@ fn selected_url<'a>(request: &'a HttpRequest, globals: &Object) -> Result<&'a st
     request.urls().nth(index).context("Validated endpoint index is outside the revocation URL list")
 }
 
-async fn send_revocation_request(
+fn send_revocation_request(
     request: RequestBuilder,
     retries: u32,
     may_mutate: bool,
@@ -78,14 +78,12 @@ async fn send_revocation_request(
     let (client, request) = request.build_split();
     let request = request.context("Cannot build revocation request")?;
     for attempt in 0..=retries {
-        check_revocation_target(request.url(), timeout, allow_internal_ips).await?;
-        let response = client
-            .execute(request.try_clone().context("Cannot clone revocation request")?)
-            .await
-            .map_err(|error| {
-                let could_submit = may_mutate && !error.is_builder();
-                submitted_error(error.into(), could_submit)
-            })?;
+        check_revocation_target(request.url(), timeout, allow_internal_ips)?;
+        let cloned_request = request.try_clone().context("Cannot clone revocation request")?;
+        let response = client.execute(cloned_request).map_err(|error| {
+            let could_submit = may_mutate && !error.is_builder();
+            submitted_error(error.into(), could_submit)
+        })?;
         // A custom endpoint can return 429 after applying a mutation. Only
         // read-only lookup steps can safely retry rate-limited requests.
         if response.status() != StatusCode::TOO_MANY_REQUESTS || may_mutate || attempt == retries {
@@ -103,16 +101,12 @@ async fn send_revocation_request(
             }
             return Ok(response);
         }
-        tokio::time::sleep(Duration::from_millis(100 * (1u64 << attempt.min(4)))).await;
+        std::thread::sleep(Duration::from_millis(100 * (1u64 << attempt.min(4))));
     }
     unreachable!("bounded HTTP retry loop always returns")
 }
 
-async fn check_revocation_target(
-    url: &Url,
-    timeout: Duration,
-    allow_internal_ips: bool,
-) -> Result<()> {
+fn check_revocation_target(url: &Url, timeout: Duration, allow_internal_ips: bool) -> Result<()> {
     if allow_internal_ips {
         return Ok(());
     }
@@ -122,7 +116,8 @@ async fn check_revocation_target(
             && url.password().is_none(),
         "Revocation requires an HTTP(S) URL without user information"
     );
-    match super::limits::timeout(timeout, check_url_resolvable(url, false)).await {
+    let url = url.clone();
+    match super::limits::timeout_sync(timeout, move || check_url_resolvable_sync(&url, false)) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) if error.is::<SsrfBlockedError>() => {
             Err(SsrfBlockedError(SSRF_BLOCKED_MESSAGE.into()).into())
@@ -270,8 +265,8 @@ fn truncate_with_ellipsis(input: &str, max_chars: usize) -> String {
 fn extract_value_from_response(
     extractor: &ResponseExtractor,
     body: &str,
-    headers: &reqwest::header::HeaderMap,
-    status: &reqwest::StatusCode,
+    headers: &HeaderMap,
+    status: &StatusCode,
 ) -> Result<String> {
     match extractor {
         ResponseExtractor::JsonPath { path } => {
@@ -312,13 +307,16 @@ fn extract_value_from_response(
             }
         }
         ResponseExtractor::Regex { pattern } => {
-            let re = Regex::new(pattern).context(format!("Invalid regex pattern: {}", pattern))?;
+            let re = regex::bytes::Regex::new(pattern)
+                .or_else(|_| regex::bytes::RegexBuilder::new(pattern).unicode(false).build())
+                .context(format!("Invalid regex pattern: {}", pattern))?;
             let caps = re
-                .captures(body)
+                .captures(body.as_bytes())
                 .ok_or_else(|| anyhow!("Regex pattern did not match response body"))?;
 
             caps.get(1)
-                .map(|m| m.as_str().to_string())
+                .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
+                .map(str::to_string)
                 .ok_or_else(|| anyhow!("No capture group found in regex pattern"))
         }
         ResponseExtractor::Header { name } => headers
@@ -352,9 +350,59 @@ pub async fn execute_http_revocation(
     .await
 }
 
+/// Synchronous counterpart to [`execute_http_revocation`].
+#[doc(hidden)]
+pub fn execute_http_revocation_sync(
+    http_revocation: &HttpValidation,
+    globals: &Object,
+    client: &Client,
+    parser: &liquid::Parser,
+    timeout: Duration,
+    retries: u32,
+) -> Result<DirectRevocationResult> {
+    execute_http_revocation_with_policy_sync(
+        http_revocation,
+        globals,
+        client,
+        parser,
+        timeout,
+        retries,
+        true,
+    )
+}
+
 /// Execute HTTP revocation with the caller's target address policy.
 #[doc(hidden)]
 pub async fn execute_http_revocation_with_policy(
+    http_revocation: &HttpValidation,
+    globals: &Object,
+    client: &Client,
+    parser: &liquid::Parser,
+    timeout: Duration,
+    retries: u32,
+    allow_internal_ips: bool,
+) -> Result<DirectRevocationResult> {
+    let http_revocation = http_revocation.clone();
+    let globals = globals.clone();
+    let client = client.clone();
+    let parser = parser.clone();
+    http_client::spawn_blocking_future(move || {
+        execute_http_revocation_with_policy_sync(
+            &http_revocation,
+            &globals,
+            &client,
+            &parser,
+            timeout,
+            retries,
+            allow_internal_ips,
+        )
+    })
+    .await
+}
+
+/// Synchronous counterpart to [`execute_http_revocation_with_policy`].
+#[doc(hidden)]
+pub fn execute_http_revocation_with_policy_sync(
     http_revocation: &HttpValidation,
     globals: &Object,
     client: &Client,
@@ -390,13 +438,11 @@ pub async fn execute_http_revocation_with_policy(
 
     let response =
         send_revocation_request(request_builder, retries, true, timeout, allow_internal_ips)
-            .await
             .context("Request failed")?;
 
     let status = response.status();
     let headers = response.headers().clone();
     let body = read_bounded_revocation_body(response)
-        .await
         .context("Failed to read response body")
         .context(RevocationSubmitted)?;
 
@@ -424,7 +470,7 @@ pub async fn execute_http_revocation_with_policy(
 
 /// Execute a single revocation step and extract variables from the response.
 #[allow(clippy::too_many_arguments)]
-async fn execute_revocation_step(
+fn execute_revocation_step(
     step: &RevocationStep,
     globals: &mut Object,
     client: &Client,
@@ -435,7 +481,7 @@ async fn execute_revocation_step(
     is_final_step: bool,
     prepared_url: Option<(Url, TemplateWorkBudget)>,
     allow_internal_ips: bool,
-) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, String)> {
+) -> Result<(StatusCode, HeaderMap, String)> {
     let default_step_name = format!("step_{}", step_number);
     let step_name = step.name.as_deref().unwrap_or(&default_step_name);
 
@@ -467,13 +513,11 @@ async fn execute_revocation_step(
     let may_mutate = is_final_step || is_mutating_method(&step.request.method);
     let response =
         send_revocation_request(request_builder, retries, may_mutate, timeout, allow_internal_ips)
-            .await
             .with_context(|| format!("Request failed for {step_name}"))?;
 
     let status = response.status();
     let headers = response.headers().clone();
     let body = read_bounded_revocation_body(response)
-        .await
         .with_context(|| format!("Failed to read response body for {}", step_name))
         .map_err(|error| submitted_error(error, may_mutate))?;
 
@@ -507,7 +551,7 @@ async fn execute_revocation_step(
             match extract_value_from_response(&rendered_extractor, &body, &headers, &status) {
                 Ok(value) => {
                     debug!("Step {}: Extracted variable {}", step_number, var_name);
-                    globals.insert(var_name.to_uppercase().into(), Value::scalar(value));
+                    globals.insert(var_name.to_uppercase(), Value::scalar(value));
                 }
                 Err(e) => {
                     return Err(submitted_error(
@@ -529,9 +573,9 @@ async fn execute_revocation_step(
     Ok((status, headers, body))
 }
 
-fn response_content_type(headers: &reqwest::header::HeaderMap) -> &str {
+fn response_content_type(headers: &HeaderMap) -> &str {
     headers
-        .get(reqwest::header::CONTENT_TYPE)
+        .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .map(str::trim)
@@ -554,9 +598,56 @@ pub async fn execute_multi_step_revocation(
     .await
 }
 
+/// Synchronous counterpart to [`execute_multi_step_revocation`].
+#[doc(hidden)]
+pub fn execute_multi_step_revocation_sync(
+    multi_step: &HttpMultiStepRevocation,
+    globals: &mut Object,
+    client: &Client,
+    parser: &liquid::Parser,
+    timeout: Duration,
+    retries: u32,
+) -> Result<DirectRevocationResult> {
+    execute_multi_step_revocation_with_policy_sync(
+        multi_step, globals, client, parser, timeout, retries, true,
+    )
+}
+
 /// Execute multi-step HTTP revocation with the caller's target address policy.
 #[doc(hidden)]
 pub async fn execute_multi_step_revocation_with_policy(
+    multi_step: &HttpMultiStepRevocation,
+    globals: &mut Object,
+    client: &Client,
+    parser: &liquid::Parser,
+    timeout: Duration,
+    retries: u32,
+    allow_internal_ips: bool,
+) -> Result<DirectRevocationResult> {
+    let multi_step = multi_step.clone();
+    let mut owned_globals = std::mem::take(globals);
+    let client = client.clone();
+    let parser = parser.clone();
+    let (owned_globals, result) = http_client::spawn_blocking_future(move || {
+        let result = execute_multi_step_revocation_with_policy_sync(
+            &multi_step,
+            &mut owned_globals,
+            &client,
+            &parser,
+            timeout,
+            retries,
+            allow_internal_ips,
+        );
+        (owned_globals, result)
+    })
+    .await;
+    *globals = owned_globals;
+    result
+}
+
+/// Synchronous counterpart to [`execute_multi_step_revocation_with_policy`].
+#[doc(hidden)]
+pub fn execute_multi_step_revocation_with_policy_sync(
     multi_step: &HttpMultiStepRevocation,
     globals: &mut Object,
     client: &Client,
@@ -606,7 +697,7 @@ pub async fn execute_multi_step_revocation_with_policy(
             let mut budget = TemplateWorkBudget::default();
             let url = revocation_url(parser, globals, &step.request, &mut budget)?;
             if check_target_early {
-                check_revocation_target(&url, timeout, allow_internal_ips).await?;
+                check_revocation_target(&url, timeout, allow_internal_ips)?;
             }
             prepared = Some((url, budget));
         } else if earlier_extracts && (check_selection || check_target_early) {
@@ -632,13 +723,12 @@ pub async fn execute_multi_step_revocation_with_policy(
                 )?;
             }
             if check_target_early && let Some(origin) = &origin {
-                check_revocation_target(origin, timeout, allow_internal_ips).await?;
+                check_revocation_target(origin, timeout, allow_internal_ips)?;
             }
         }
         prepared_urls.push(prepared);
         for name in step.extract.iter().flat_map(|extract| extract.keys()) {
-            endpoint_globals
-                .insert(name.to_uppercase().into(), Value::scalar("prepared-response-value"));
+            endpoint_globals.insert(name.to_uppercase(), Value::scalar("prepared-response-value"));
             earlier_extracts = true;
         }
         earlier_mutation |= is_mutating_method(&step.request.method);
@@ -663,9 +753,7 @@ pub async fn execute_multi_step_revocation_with_policy(
             is_final_step,
             prepared_url,
             allow_internal_ips,
-        )
-        .await
-        {
+        ) {
             Ok(response) => response,
             Err(error) if mutation_completed => return Err(error.context(RevocationSubmitted)),
             Err(error) => return Err(error),
@@ -704,9 +792,8 @@ pub async fn execute_multi_step_revocation_with_policy(
 
 #[cfg(test)]
 mod tests {
+    use super::super::http_client::{HeaderMap, HeaderValue, StatusCode};
     use super::*;
-    use reqwest::StatusCode;
-    use reqwest::header::{HeaderMap, HeaderValue};
 
     #[test]
     fn fixed_template_origin_accepts_literal_and_validated_origins() {
@@ -1257,45 +1344,52 @@ mod tests {
 
     #[tokio::test]
     async fn debug_logs_omit_sensitive_revocation_response_bodies() {
-        use std::sync::{Arc, Mutex};
+        use std::sync::{Arc, Mutex, Once};
 
         use axum::{
             Router,
             http::{HeaderValue, header},
             routing::{delete, post},
         };
-        use tracing::{
-            Event, Metadata, Subscriber,
-            field::{Field, Visit},
-            span::{Attributes, Id, Record},
-        };
 
-        #[derive(Clone, Default)]
-        struct LogCapture(Arc<Mutex<Vec<String>>>);
+        static CAPTURE: Mutex<Option<Arc<Mutex<Vec<String>>>>> = Mutex::new(None);
 
-        struct MessageVisitor(Vec<String>);
-        impl Visit for MessageVisitor {
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                self.0.push(format!("{}={:?}", field.name(), value));
+        struct RevocationLogCapture;
+
+        impl log::Log for RevocationLogCapture {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.target().starts_with("kingfisher_scanner::validation::revocation")
+                    && CAPTURE.lock().unwrap().is_some()
             }
+            fn log(&self, record: &log::Record<'_>) {
+                if !record.target().starts_with("kingfisher_scanner::validation::revocation") {
+                    return;
+                }
+                if let Some(buf) = CAPTURE.lock().unwrap().as_ref() {
+                    buf.lock().unwrap().push(record.args().to_string());
+                }
+            }
+            fn flush(&self) {}
         }
 
-        impl Subscriber for LogCapture {
-            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-                true
+        static INIT: Once = Once::new();
+        static LOGGER: RevocationLogCapture = RevocationLogCapture;
+        INIT.call_once(|| {
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+
+        struct CaptureGuard;
+        impl CaptureGuard {
+            fn install(sink: Arc<Mutex<Vec<String>>>) -> Self {
+                *CAPTURE.lock().unwrap() = Some(sink);
+                Self
             }
-            fn new_span(&self, _span: &Attributes<'_>) -> Id {
-                Id::from_u64(1)
+        }
+        impl Drop for CaptureGuard {
+            fn drop(&mut self) {
+                *CAPTURE.lock().unwrap() = None;
             }
-            fn record(&self, _span: &Id, _values: &Record<'_>) {}
-            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-            fn event(&self, event: &Event<'_>) {
-                let mut visitor = MessageVisitor(Vec::new());
-                event.record(&mut visitor);
-                self.0.lock().unwrap().push(visitor.0.join(" "));
-            }
-            fn enter(&self, _span: &Id) {}
-            fn exit(&self, _span: &Id) {}
         }
 
         const SINGLE_SECRET: &str = "SENSITIVE_SINGLE_STEP_TOKEN_98765";
@@ -1359,18 +1453,11 @@ mod tests {
         }))
         .unwrap();
 
-        // Keep both `Dispatch` instances alive across the test so `tracing-core`'s global
-        // callsite registry sees `dispatchers.len() >= 2` (`has_just_one == false`).
-        // With only one live `Dispatch`, a parallel test running with `NoSubscriber` hits
-        // `Rebuilder::JustOne` on its own thread and caches `Interest::never()` on newly
-        // registered `debug!` callsites before this test reaches them.
-        let single_capture = LogCapture::default();
-        let multi_capture = LogCapture::default();
-        let single_dispatch = tracing::Dispatch::new(single_capture.clone());
-        let multi_dispatch = tracing::Dispatch::new(multi_capture.clone());
+        let single_capture: Arc<Mutex<Vec<String>>> = Arc::default();
+        let multi_capture: Arc<Mutex<Vec<String>>> = Arc::default();
 
         let single_result = {
-            let _guard = tracing::dispatcher::set_default(&single_dispatch);
+            let _guard = CaptureGuard::install(single_capture.clone());
             execute_http_revocation(
                 &single_revocation,
                 &liquid::object!({"TOKEN": TOKEN_PREFIX}),
@@ -1384,7 +1471,7 @@ mod tests {
         };
         assert!(single_result.revoked);
         assert!(single_result.message.contains(SINGLE_SECRET));
-        let single_logs = single_capture.0.lock().unwrap().join("\n");
+        let single_logs = single_capture.lock().unwrap().join("\n");
         assert!(
             !single_logs.contains(SINGLE_SECRET),
             "debug logs leaked response body: {single_logs}"
@@ -1416,7 +1503,7 @@ mod tests {
 
         let mut globals = liquid::object!({"TOKEN": TOKEN_PREFIX});
         let multi_result = {
-            let _guard = tracing::dispatcher::set_default(&multi_dispatch);
+            let _guard = CaptureGuard::install(multi_capture.clone());
             execute_multi_step_revocation(
                 &multi_revocation,
                 &mut globals,
@@ -1428,11 +1515,10 @@ mod tests {
             .await
             .unwrap()
         };
-        drop((single_dispatch, multi_dispatch));
         server.abort();
         assert!(multi_result.revoked);
         assert!(multi_result.message.contains(STEP2_SECRET));
-        let multi_logs = multi_capture.0.lock().unwrap().join("\n");
+        let multi_logs = multi_capture.lock().unwrap().join("\n");
         assert!(!multi_logs.contains(STEP1_SECRET), "debug logs leaked step 1 body: {multi_logs}");
         assert!(!multi_logs.contains(STEP2_SECRET), "debug logs leaked step 2 body: {multi_logs}");
         assert!(

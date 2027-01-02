@@ -1,10 +1,8 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use reqwest::{Client, header};
-use tracing::{debug, warn};
-
-use crate::cli::commands::access_map::AccessMapArgs;
+use kingfisher_scanner::validation::http_client::{Client, header};
+use log::{debug, warn};
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -40,28 +38,18 @@ struct FastlyCustomer {
     name: Option<String>,
 }
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = super::read_credential_file(
-        args,
-        "Fastly token",
-        "Fastly access-map requires a validated token from scan results",
-    )?;
-
-    map_access_from_token(&token).await
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+    map_access_from_token_with_activity(token, None)
 }
 
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_with_activity(token, None).await
-}
-
-pub(crate) async fn map_access_from_token_with_activity(
+pub(crate) fn map_access_from_token_with_activity(
     token: &str,
     activity: Option<FastlyValidationActivity>,
 ) -> Result<AccessMapResult> {
-    map_access_from_token_at(token, FASTLY_API, activity).await
+    map_access_from_token_at(token, FASTLY_API, activity)
 }
 
-async fn map_access_from_token_at(
+fn map_access_from_token_at(
     token: &str,
     api_base: &str,
     activity: Option<FastlyValidationActivity>,
@@ -71,7 +59,7 @@ async fn map_access_from_token_at(
     // Keep the first validation response even if Fastly supplied no timestamp.
     let timestamp = match activity {
         Some(activity) => activity.last_used_at,
-        None => fetch_token_last_used(&client, token, api_base).await,
+        None => fetch_token_last_used(&client, token, api_base),
     };
     let last_used_at = timestamp
         .as_deref()
@@ -81,7 +69,7 @@ async fn map_access_from_token_at(
         credential_last_used_source: Some(KEY_USAGE_SOURCE.into()),
         ..ProviderMetadata::default()
     });
-    let user = fetch_current_user(&client, token, api_base).await?;
+    let user = fetch_current_user(&client, token, api_base)?;
 
     let username = user
         .login
@@ -135,7 +123,7 @@ async fn map_access_from_token_at(
         && let Some(customer_id) = &user.customer_id
     {
         let customer =
-            fetch_customer(&client, token, api_base, customer_id).await.unwrap_or_else(|err| {
+            fetch_customer(&client, token, api_base, customer_id).unwrap_or_else(|err| {
                 warn!("Fastly access-map: customer lookup failed: {err}");
                 None
             });
@@ -153,7 +141,7 @@ async fn map_access_from_token_at(
     }
 
     // Enumerate services
-    let services = list_services(&client, token, api_base).await.unwrap_or_else(|err| {
+    let services = list_services(&client, token, api_base).unwrap_or_else(|err| {
         warn!("Fastly access-map: service enumeration failed: {err}");
         Vec::new()
     });
@@ -227,13 +215,13 @@ async fn map_access_from_token_at(
     })
 }
 
-async fn fetch_token_last_used(client: &Client, token: &str, api_base: &str) -> Option<String> {
+fn fetch_token_last_used(client: &Client, token: &str, api_base: &str) -> Option<String> {
     let req = client
         .get(format!("{api_base}/tokens/self"))
         .header("Fastly-Key", token)
         .header(header::ACCEPT, "application/json")
         .timeout(KEY_USAGE_LOOKUP_TIMEOUT);
-    let (status, _, body) = match super::send_for_bytes(req, "Fastly token usage").await {
+    let (status, _, body) = match super::send_for_bytes(req, "Fastly token usage") {
         Ok(res) => res,
         Err(_) => {
             debug!("Fastly access-map: current token usage request failed");
@@ -241,7 +229,7 @@ async fn fetch_token_last_used(client: &Client, token: &str, api_base: &str) -> 
         }
     };
     if !status.is_success() {
-        debug!(%status, "Fastly access-map: current token usage unavailable");
+        debug!("Fastly access-map: current token usage unavailable status={}", status);
         return None;
     }
     let v = super::parse_json_value(&body, "Fastly token usage")
@@ -250,7 +238,7 @@ async fn fetch_token_last_used(client: &Client, token: &str, api_base: &str) -> 
     super::json_string(&v, "last_used_at")
 }
 
-async fn fetch_current_user(client: &Client, token: &str, api_base: &str) -> Result<FastlyUser> {
+fn fetch_current_user(client: &Client, token: &str, api_base: &str) -> Result<FastlyUser> {
     let v = super::send_for_json(
         client
             .get(format!("{api_base}/current_user"))
@@ -259,8 +247,7 @@ async fn fetch_current_user(client: &Client, token: &str, api_base: &str) -> Res
         "Fastly access-map: failed to fetch current user",
         "Fastly access-map: current_user lookup failed with",
         "Fastly access-map: invalid current_user JSON",
-    )
-    .await?;
+    )?;
     Ok(FastlyUser {
         id: super::json_string(&v, "id"),
         login: super::json_string(&v, "login"),
@@ -271,13 +258,13 @@ async fn fetch_current_user(client: &Client, token: &str, api_base: &str) -> Res
     })
 }
 
-async fn list_services(client: &Client, token: &str, api_base: &str) -> Result<Vec<FastlyService>> {
+fn list_services(client: &Client, token: &str, api_base: &str) -> Result<Vec<FastlyService>> {
     let req = client
         .get(format!("{api_base}/service"))
         .header("Fastly-Key", token)
         .header(header::ACCEPT, "application/json");
     let (status, _, body) =
-        super::send_for_bytes(req, "Fastly access-map: failed to list services").await?;
+        super::send_for_bytes(req, "Fastly access-map: failed to list services")?;
     if !status.is_success() {
         warn!("Fastly access-map: service enumeration failed with HTTP {}", status);
         return Ok(Vec::new());
@@ -296,7 +283,7 @@ async fn list_services(client: &Client, token: &str, api_base: &str) -> Result<V
         .unwrap_or_default())
 }
 
-async fn fetch_customer(
+fn fetch_customer(
     client: &Client,
     token: &str,
     api_base: &str,
@@ -307,7 +294,7 @@ async fn fetch_customer(
         .header("Fastly-Key", token)
         .header(header::ACCEPT, "application/json");
     let (status, _, body) =
-        super::send_for_bytes(req, "Fastly access-map: failed to fetch customer").await?;
+        super::send_for_bytes(req, "Fastly access-map: failed to fetch customer")?;
     if !status.is_success() {
         warn!("Fastly access-map: customer lookup failed with HTTP {}", status);
         return Ok(None);
@@ -397,7 +384,6 @@ mod tests {
                 &server.uri(),
                 Some(FastlyValidationActivity { last_used_at: timestamp.map(str::to_owned) }),
             )
-            .await
             .unwrap();
             assert_eq!(result.token_details.unwrap().last_used_at.as_deref(), expected);
         }
@@ -443,7 +429,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let mapped = map_access_from_token_at(TOKEN, &server.uri(), None).await.unwrap();
+            let mapped = map_access_from_token_at(TOKEN, &server.uri(), None).unwrap();
             assert_eq!(mapped.identity.id, "user");
             assert_eq!(mapped.token_details.unwrap().last_used_at.as_deref(), expected);
             assert_eq!(

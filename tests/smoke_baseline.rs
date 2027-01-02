@@ -1,7 +1,6 @@
 use std::fs;
 
 use assert_cmd::Command;
-use clap::Parser;
 use predicates::prelude::*;
 use tempfile::tempdir;
 

@@ -14,35 +14,27 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use aws_credential_types::{
-    Credentials,
-    provider::{
-        ProvideCredentials, SharedCredentialsProvider, error::CredentialsError,
-        future::ProvideCredentials as ProvideCredentialsFuture,
-    },
-};
-use aws_smithy_runtime_api::client::{
-    behavior_version::BehaviorVersion, stalled_stream_protection::StalledStreamProtectionConfig,
-};
-use aws_smithy_types::{retry::RetryConfig, timeout::TimeoutConfig};
-use aws_types::{
-    SdkConfig,
-    region::Region,
-    service_config::{LoadServiceConfig, ServiceConfigKey},
-};
 use http::{
     Method,
     header::{CONTENT_TYPE, HeaderName, HeaderValue, USER_AGENT},
 };
-use kingfisher_scanner::validation::{
-    GLOBAL_USER_AGENT,
-    aws::{shared_smithy_http_client, sign_aws_v4_headers},
-    limits::NetworkLimits,
+use kingfisher_core::xml::{XmlEvent, XmlReader};
+use kingfisher_core::{hex, url};
+use kingfisher_scanner::{
+    __cli_internals::crypto_hash,
+    validation::{
+        GLOBAL_USER_AGENT,
+        aws::{shared_smithy_http_client, sign_aws_v4_headers},
+        aws_types::{
+            BehaviorVersion, Credentials, CredentialsError, LoadServiceConfig, ProvideCredentials,
+            Region, RetryConfig, SdkConfig, ServiceConfigKey, SharedCredentialsProvider,
+            StalledStreamProtectionConfig, TimeoutConfig,
+        },
+        http_client,
+        limits::{NetworkLimits, timeout_sync},
+    },
 };
-use quick_xml::{Reader, events::Event};
-use serde::Deserialize;
-use sha1::{Digest, Sha1};
-use tokio::sync::Mutex;
+use parking_lot::Mutex;
 
 const DEFAULT_REGION: &str = "us-east-1";
 const REFRESH_BUFFER: Duration = Duration::from_secs(300);
@@ -386,15 +378,15 @@ fn resolve_bool_setting(
     })
 }
 
-fn aws_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+fn aws_http_client() -> http_client::Client {
+    http_client::Client::builder()
+        .redirect(http_client::redirect::Policy::none())
         .build()
-        .expect("failed to build AWS auth reqwest client")
+        .expect("failed to build AWS auth HTTP client")
 }
 
 /// Loads an [`SdkConfig`] using the standard AWS configuration and credential chain.
-pub async fn load_aws_sdk_config(opts: AwsLoadOptions) -> SdkConfig {
+pub fn load_aws_sdk_config(opts: AwsLoadOptions) -> SdkConfig {
     let ini = Arc::new(AwsIniFiles::load());
     let profile_name = active_profile_name(opts.profile.as_deref());
     let region = resolve_region(&opts, &profile_name, &ini);
@@ -493,10 +485,17 @@ pub fn assume_role_credentials_provider(
     }))
 }
 
-#[derive(Debug)]
 struct CachedCredentialsProvider<P> {
     inner: P,
     cached: Mutex<Option<Credentials>>,
+}
+
+impl<P: std::fmt::Debug> std::fmt::Debug for CachedCredentialsProvider<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedCredentialsProvider")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P> CachedCredentialsProvider<P> {
@@ -513,21 +512,16 @@ fn credentials_still_fresh(creds: &Credentials) -> bool {
 }
 
 impl<P: ProvideCredentials + 'static> ProvideCredentials for CachedCredentialsProvider<P> {
-    fn provide_credentials<'a>(&'a self) -> ProvideCredentialsFuture<'a>
-    where
-        Self: 'a,
-    {
-        ProvideCredentialsFuture::new(async move {
-            let mut guard = self.cached.lock().await;
-            if let Some(creds) = guard.as_ref()
-                && credentials_still_fresh(creds)
-            {
-                return Ok(creds.clone());
-            }
-            let fresh = self.inner.provide_credentials().await?;
-            *guard = Some(fresh.clone());
-            Ok(fresh)
-        })
+    fn provide_credentials(&self) -> Result<Credentials, CredentialsError> {
+        let mut guard = self.cached.lock();
+        if let Some(creds) = guard.as_ref()
+            && credentials_still_fresh(creds)
+        {
+            return Ok(creds.clone());
+        }
+        let fresh = self.inner.provide_credentials()?;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
     }
 }
 
@@ -551,31 +545,26 @@ impl std::fmt::Debug for StsAssumeRoleProvider {
 }
 
 impl ProvideCredentials for StsAssumeRoleProvider {
-    fn provide_credentials<'a>(&'a self) -> ProvideCredentialsFuture<'a>
-    where
-        Self: 'a,
-    {
-        ProvideCredentialsFuture::new(async move {
-            let base_provider = self.base_provider.as_ref().ok_or_else(|| {
-                CredentialsError::not_loaded("no base credentials for AssumeRole")
-            })?;
-            let base_creds = base_provider.provide_credentials().await?;
-            let endpoint = match self.sts_endpoint.clone() {
-                Some(ep) => ep,
-                None => default_sts_endpoint(&self.region, self.use_fips, self.use_dual_stack)
-                    .map_err(|e| CredentialsError::provider_error(e.to_string()))?,
-            };
-            sts_assume_role(
-                &endpoint,
-                &self.region,
-                base_creds,
-                &self.role_arn,
-                &self.session_name,
-                self.external_id.as_deref(),
-            )
-            .await
-            .map_err(|e| CredentialsError::provider_error(e.to_string()))
-        })
+    fn provide_credentials(&self) -> Result<Credentials, CredentialsError> {
+        let base_provider = self
+            .base_provider
+            .as_ref()
+            .ok_or_else(|| CredentialsError::not_loaded("no base credentials for AssumeRole"))?;
+        let base_creds = base_provider.provide_credentials()?;
+        let endpoint = match self.sts_endpoint.clone() {
+            Some(ep) => ep,
+            None => default_sts_endpoint(&self.region, self.use_fips, self.use_dual_stack)
+                .map_err(|e| CredentialsError::provider_error(e.to_string()))?,
+        };
+        sts_assume_role(
+            &endpoint,
+            &self.region,
+            base_creds,
+            &self.role_arn,
+            &self.session_name,
+            self.external_id.as_deref(),
+        )
+        .map_err(|e| CredentialsError::provider_error(e.to_string()))
     }
 }
 
@@ -591,13 +580,8 @@ struct AwsCredentialChainProvider {
 }
 
 impl ProvideCredentials for AwsCredentialChainProvider {
-    fn provide_credentials<'a>(&'a self) -> ProvideCredentialsFuture<'a>
-    where
-        Self: 'a,
-    {
-        ProvideCredentialsFuture::new(async move {
-            self.provide_credentials_with_sources(env_credentials(), env_web_identity()).await
-        })
+    fn provide_credentials(&self) -> Result<Credentials, CredentialsError> {
+        self.provide_credentials_with_sources(env_credentials(), env_web_identity())
     }
 }
 
@@ -610,13 +594,13 @@ fn env_web_identity() -> Option<(String, String, String)> {
 }
 
 impl AwsCredentialChainProvider {
-    async fn provide_credentials_with_sources(
+    fn provide_credentials_with_sources(
         &self,
         env_creds: Option<Credentials>,
         web_identity: Option<(String, String, String)>,
     ) -> std::result::Result<Credentials, CredentialsError> {
         if self.profile_only {
-            return match self.resolve_profile(&self.profile_name, 0).await {
+            return match self.resolve_profile(&self.profile_name, 0) {
                 Ok(Some(creds)) => Ok(creds),
                 Ok(None) => Err(CredentialsError::provider_error(format!(
                     "AWS profile {:?} has no credential configuration",
@@ -635,7 +619,7 @@ impl AwsCredentialChainProvider {
         // Matches aws-config's DefaultCredentialsChain order:
         // Environment -> Profile -> WebIdentityToken -> ECS -> IMDSv2.
         if self.ini.profile(&self.profile_name).is_some() {
-            match self.resolve_profile(&self.profile_name, 0).await {
+            match self.resolve_profile(&self.profile_name, 0) {
                 Ok(Some(creds)) => return Ok(creds),
                 // Matches aws-config: a profile with only non-credential config (e.g. `region`)
                 // yields `CredentialsNotLoaded` and falls through to WebIdentity/ECS/IMDS,
@@ -658,18 +642,17 @@ impl AwsCredentialChainProvider {
                 &role_arn,
                 &session_name,
             )
-            .await
             .map_err(|e| CredentialsError::provider_error(e.to_string()));
         }
 
         // 4. ECS container credentials.
-        if let Some(creds_result) = try_ecs_credentials().await {
+        if let Some(creds_result) = try_ecs_credentials() {
             return creds_result.map_err(|e| CredentialsError::provider_error(e.to_string()));
         }
 
         // 5. EC2 IMDSv2.
         if !imds_disabled()
-            && let Ok(creds) = fetch_imds_credentials().await
+            && let Ok(creds) = fetch_imds_credentials()
         {
             return Ok(creds);
         }
@@ -691,195 +674,176 @@ impl AwsCredentialChainProvider {
         default_sts_endpoint(region, self.use_fips, self.use_dual_stack)
     }
 
-    fn resolve_profile<'a>(
-        &'a self,
-        profile_name: &'a str,
-        depth: usize,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Credentials>>> + Send + 'a>>
-    {
+    fn resolve_profile(&self, profile_name: &str, depth: usize) -> Result<Option<Credentials>> {
         self.resolve_profile_inner(profile_name, depth, true)
     }
 
-    fn resolve_profile_inner<'a>(
-        &'a self,
-        profile_name: &'a str,
+    fn resolve_profile_inner(
+        &self,
+        profile_name: &str,
         depth: usize,
         allow_role_arn: bool,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Credentials>>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            if depth > 8 {
-                return Err(anyhow!("AWS profile assume-role chain exceeded maximum depth"));
-            }
-            let profile = self
-                .ini
-                .profile(profile_name)
-                .ok_or_else(|| anyhow!("AWS profile {profile_name:?} not found"))?;
+    ) -> Result<Option<Credentials>> {
+        if depth > 8 {
+            return Err(anyhow!("AWS profile assume-role chain exceeded maximum depth"));
+        }
+        let profile = self
+            .ini
+            .profile(profile_name)
+            .ok_or_else(|| anyhow!("AWS profile {profile_name:?} not found"))?;
 
-            // `role_arn` takes precedence over static credentials in the same merged profile
-            // (matching AWS SDK/CLI when `[default]` has keys in `~/.aws/credentials` and
-            // `role_arn` + `source_profile = default` in `~/.aws/config`).
-            if allow_role_arn
-                && let Some(role_arn) =
-                    profile.get("role_arn").map(|s| s.trim()).filter(|s| !s.is_empty())
+        // `role_arn` takes precedence over static credentials in the same merged profile
+        // (matching AWS SDK/CLI when `[default]` has keys in `~/.aws/credentials` and
+        // `role_arn` + `source_profile = default` in `~/.aws/config`).
+        if allow_role_arn
+            && let Some(role_arn) =
+                profile.get("role_arn").map(|s| s.trim()).filter(|s| !s.is_empty())
+        {
+            let session_name = profile
+                .get("role_session_name")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "kingfisher-session".to_string());
+            let effective_region = profile
+                .get("region")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&self.region);
+            let endpoint = self.sts_endpoint(profile_name, effective_region)?;
+
+            if let Some(token_file) =
+                profile.get("web_identity_token_file").map(|s| s.trim()).filter(|s| !s.is_empty())
             {
-                let session_name = profile
-                    .get("role_session_name")
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "kingfisher-session".to_string());
-                let effective_region = profile
-                    .get("region")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&self.region);
-                let endpoint = self.sts_endpoint(profile_name, effective_region)?;
-
-                if let Some(token_file) = profile
-                    .get("web_identity_token_file")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    return sts_assume_role_with_web_identity(
-                        &endpoint,
-                        token_file,
-                        role_arn,
-                        &session_name,
-                    )
-                    .await
-                    .map(Some);
-                }
-
-                let base_creds = if let Some(src_profile) =
-                    profile.get("source_profile").map(|s| s.trim()).filter(|s| !s.is_empty())
-                {
-                    // A self-referencing `source_profile` resolves the non-`role_arn` credentials
-                    // (e.g. static keys, credential_process, or SSO) from the same profile.
-                    self.resolve_profile_inner(src_profile, depth + 1, src_profile != profile_name)
-                        .await?
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "AWS source_profile {src_profile:?} referenced by {profile_name:?} has no credential configuration"
-                            )
-                        })?
-                } else if let Some(src) =
-                    profile.get("credential_source").map(|s| s.trim()).filter(|s| !s.is_empty())
-                {
-                    match src {
-                        "Environment" => env_credentials().ok_or_else(|| {
-                            anyhow!("credential_source=Environment but AWS env credentials missing")
-                        })?,
-                        "EcsContainer" => try_ecs_credentials().await.ok_or_else(|| {
-                            anyhow!("ECS container credentials env vars not set")
-                        })??,
-                        "Ec2InstanceMetadata" => fetch_imds_credentials().await?,
-                        other => {
-                            return Err(anyhow!("unsupported AWS credential_source {other:?}"));
-                        }
-                    }
-                } else {
-                    return Err(anyhow!(
-                        "AWS profile {profile_name:?} specifies role_arn without source_profile, credential_source, or web_identity_token_file"
-                    ));
-                };
-
-                let external_id =
-                    profile.get("external_id").map(|s| s.trim()).filter(|s| !s.is_empty());
-                return sts_assume_role(
+                return sts_assume_role_with_web_identity(
                     &endpoint,
-                    effective_region,
-                    base_creds,
+                    token_file,
                     role_arn,
                     &session_name,
-                    external_id,
                 )
-                .await
                 .map(Some);
             }
 
-            if allow_role_arn
-                && profile
-                    .get("web_identity_token_file")
-                    .map(|s| s.trim())
-                    .is_some_and(|s| !s.is_empty())
+            let base_creds = if let Some(src_profile) =
+                profile.get("source_profile").map(|s| s.trim()).filter(|s| !s.is_empty())
             {
+                // A self-referencing `source_profile` resolves the non-`role_arn` credentials
+                // (e.g. static keys, credential_process, or SSO) from the same profile.
+                self.resolve_profile_inner(src_profile, depth + 1, src_profile != profile_name)?
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "AWS source_profile {src_profile:?} referenced by {profile_name:?} has no credential configuration"
+                        )
+                    })?
+            } else if let Some(src) =
+                profile.get("credential_source").map(|s| s.trim()).filter(|s| !s.is_empty())
+            {
+                match src {
+                    "Environment" => env_credentials().ok_or_else(|| {
+                        anyhow!("credential_source=Environment but AWS env credentials missing")
+                    })?,
+                    "EcsContainer" => try_ecs_credentials()
+                        .ok_or_else(|| anyhow!("ECS container credentials env vars not set"))??,
+                    "Ec2InstanceMetadata" => fetch_imds_credentials()?,
+                    other => {
+                        return Err(anyhow!("unsupported AWS credential_source {other:?}"));
+                    }
+                }
+            } else {
                 return Err(anyhow!(
-                    "AWS profile {profile_name:?} specifies web_identity_token_file without role_arn"
+                    "AWS profile {profile_name:?} specifies role_arn without source_profile, credential_source, or web_identity_token_file"
+                ));
+            };
+
+            let external_id =
+                profile.get("external_id").map(|s| s.trim()).filter(|s| !s.is_empty());
+            return sts_assume_role(
+                &endpoint,
+                effective_region,
+                base_creds,
+                role_arn,
+                &session_name,
+                external_id,
+            )
+            .map(Some);
+        }
+
+        if allow_role_arn
+            && profile
+                .get("web_identity_token_file")
+                .map(|s| s.trim())
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err(anyhow!(
+                "AWS profile {profile_name:?} specifies web_identity_token_file without role_arn"
+            ));
+        }
+
+        // Static access keys in profile.
+        let access_key =
+            profile.get("aws_access_key_id").map(|s| s.trim()).filter(|s| !s.is_empty());
+        let secret_key =
+            profile.get("aws_secret_access_key").map(|s| s.trim()).filter(|s| !s.is_empty());
+        match (access_key, secret_key) {
+            (Some(ak), Some(sk)) => {
+                let token = profile
+                    .get("aws_session_token")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                return Ok(Some(Credentials::new(ak, sk, token, None, "kingfisher-profile")));
+            }
+            (Some(_), None) => {
+                return Err(anyhow!(
+                    "AWS profile {profile_name:?} defines aws_access_key_id without aws_secret_access_key"
                 ));
             }
-
-            // Static access keys in profile.
-            let access_key =
-                profile.get("aws_access_key_id").map(|s| s.trim()).filter(|s| !s.is_empty());
-            let secret_key =
-                profile.get("aws_secret_access_key").map(|s| s.trim()).filter(|s| !s.is_empty());
-            match (access_key, secret_key) {
-                (Some(ak), Some(sk)) => {
-                    let token = profile
-                        .get("aws_session_token")
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    return Ok(Some(Credentials::new(ak, sk, token, None, "kingfisher-profile")));
-                }
-                (Some(_), None) => {
-                    return Err(anyhow!(
-                        "AWS profile {profile_name:?} defines aws_access_key_id without aws_secret_access_key"
-                    ));
-                }
-                (None, Some(_)) => {
-                    return Err(anyhow!(
-                        "AWS profile {profile_name:?} defines aws_secret_access_key without aws_access_key_id"
-                    ));
-                }
-                (None, None) => {}
+            (None, Some(_)) => {
+                return Err(anyhow!(
+                    "AWS profile {profile_name:?} defines aws_secret_access_key without aws_access_key_id"
+                ));
             }
+            (None, None) => {}
+        }
 
-            // `credential_process`.
-            if let Some(cmd) =
-                profile.get("credential_process").map(|s| s.trim()).filter(|s| !s.is_empty())
-            {
-                return run_credential_process(cmd).await.map(Some);
-            }
+        // `credential_process`.
+        if let Some(cmd) =
+            profile.get("credential_process").map(|s| s.trim()).filter(|s| !s.is_empty())
+        {
+            return run_credential_process(cmd).map(Some);
+        }
 
-            // AWS IAM Identity Center / SSO (`sso_account_id` + `sso_role_name`).
-            if let (Some(account_id), Some(role_name)) = (
-                profile.get("sso_account_id").map(|s| s.trim()).filter(|s| !s.is_empty()),
-                profile.get("sso_role_name").map(|s| s.trim()).filter(|s| !s.is_empty()),
-            ) {
-                let sso_session_name =
-                    profile.get("sso_session").map(|s| s.trim()).filter(|s| !s.is_empty());
-                let sso_session = sso_session_name.and_then(|n| self.ini.sso_sessions.get(n));
-                let sso_region = profile
-                    .get("sso_region")
-                    .or_else(|| sso_session.and_then(|s| s.get("sso_region")))
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        anyhow!("AWS SSO profile {profile_name:?} missing sso_region")
-                    })?;
-                let sso_start_url = profile
-                    .get("sso_start_url")
-                    .or_else(|| sso_session.and_then(|s| s.get("sso_start_url")))
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        anyhow!("AWS SSO profile {profile_name:?} missing sso_start_url")
-                    })?;
+        // AWS IAM Identity Center / SSO (`sso_account_id` + `sso_role_name`).
+        if let (Some(account_id), Some(role_name)) = (
+            profile.get("sso_account_id").map(|s| s.trim()).filter(|s| !s.is_empty()),
+            profile.get("sso_role_name").map(|s| s.trim()).filter(|s| !s.is_empty()),
+        ) {
+            let sso_session_name =
+                profile.get("sso_session").map(|s| s.trim()).filter(|s| !s.is_empty());
+            let sso_session = sso_session_name.and_then(|n| self.ini.sso_sessions.get(n));
+            let sso_region = profile
+                .get("sso_region")
+                .or_else(|| sso_session.and_then(|s| s.get("sso_region")))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("AWS SSO profile {profile_name:?} missing sso_region"))?;
+            let sso_start_url = profile
+                .get("sso_start_url")
+                .or_else(|| sso_session.and_then(|s| s.get("sso_start_url")))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("AWS SSO profile {profile_name:?} missing sso_start_url"))?;
 
-                return fetch_sso_credentials(
-                    sso_region,
-                    sso_start_url,
-                    sso_session_name,
-                    account_id,
-                    role_name,
-                    None,
-                )
-                .await
-                .map(Some);
-            }
+            return fetch_sso_credentials(
+                sso_region,
+                sso_start_url,
+                sso_session_name,
+                account_id,
+                role_name,
+                None,
+            )
+            .map(Some);
+        }
 
-            Ok(None)
-        })
+        Ok(None)
     }
 }
 
@@ -939,7 +903,7 @@ fn default_sts_endpoint(region: &str, use_fips: bool, use_dual_stack: bool) -> R
 }
 
 fn parse_rfc3339_system_time(raw: &str) -> Option<SystemTime> {
-    let ts: jiff::Timestamp = raw.trim().parse().ok()?;
+    let ts = crate::util::parse_rfc3339_timestamp(raw.trim())?;
     let secs = ts.as_second();
     let nanos = ts.subsec_nanosecond();
     if secs >= 0 { Some(UNIX_EPOCH + Duration::new(secs as u64, nanos as u32)) } else { None }
@@ -947,18 +911,16 @@ fn parse_rfc3339_system_time(raw: &str) -> Option<SystemTime> {
 
 fn parse_sts_credentials_xml(xml: &[u8], provider_name: &'static str) -> Result<Credentials> {
     let text = String::from_utf8_lossy(xml);
-    let mut reader = Reader::from_str(&text);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
+    let mut reader = XmlReader::new(&text).trim_text(true);
     let mut access_key_id = None;
     let mut secret_access_key = None;
     let mut session_token = None;
     let mut expiration = None;
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                let target = match e.local_name().as_ref() {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(e)) => {
+                let target = match e.local_name() {
                     "AccessKeyId" if access_key_id.is_none() => Some(&mut access_key_id),
                     "SecretAccessKey" if secret_access_key.is_none() => {
                         Some(&mut secret_access_key)
@@ -969,17 +931,14 @@ fn parse_sts_credentials_xml(xml: &[u8], provider_name: &'static str) -> Result<
                 };
                 if let Some(slot) = target
                     && let Ok(val) = reader.read_text(e.name())
+                    && !val.is_empty()
                 {
-                    let val = val.into_inner();
-                    if !val.is_empty() {
-                        *slot = Some(val.into_owned());
-                    }
+                    *slot = Some(val);
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(XmlEvent::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
 
     let ak = access_key_id.ok_or_else(|| anyhow!("STS response missing AccessKeyId"))?;
@@ -988,7 +947,7 @@ fn parse_sts_credentials_xml(xml: &[u8], provider_name: &'static str) -> Result<
     Ok(Credentials::new(ak, sk, session_token, exp, provider_name))
 }
 
-async fn sts_assume_role(
+fn sts_assume_role(
     endpoint: &str,
     signing_region: &str,
     base_creds: Credentials,
@@ -1048,9 +1007,9 @@ async fn sts_assume_role(
             rb = rb.header(k.as_str(), val);
         }
     }
-    let resp = rb.send().await.context("STS AssumeRole request failed")?;
+    let resp = rb.send().context("STS AssumeRole request failed")?;
     let status = resp.status();
-    let bytes = resp.bytes().await.context("failed to read STS AssumeRole response")?;
+    let bytes = resp.bytes().context("failed to read STS AssumeRole response")?;
     if !status.is_success() {
         return Err(anyhow!(
             "STS AssumeRole failed with HTTP {}: {}",
@@ -1061,14 +1020,13 @@ async fn sts_assume_role(
     parse_sts_credentials_xml(&bytes, "kingfisher-sts-assume-role")
 }
 
-async fn sts_assume_role_with_web_identity(
+fn sts_assume_role_with_web_identity(
     endpoint: &str,
     token_file: &str,
     role_arn: &str,
     session_name: &str,
 ) -> Result<Credentials> {
-    let token = tokio::fs::read_to_string(token_file)
-        .await
+    let token = std::fs::read_to_string(token_file)
         .with_context(|| format!("failed to read web identity token file {token_file:?}"))?;
     let body = {
         let mut form = url::form_urlencoded::Serializer::new(String::new());
@@ -1087,11 +1045,9 @@ async fn sts_assume_role_with_web_identity(
         .header(USER_AGENT, GLOBAL_USER_AGENT.as_str())
         .body(body)
         .send()
-        .await
         .context("STS AssumeRoleWithWebIdentity request failed")?;
     let status = resp.status();
-    let bytes =
-        resp.bytes().await.context("failed to read STS AssumeRoleWithWebIdentity response")?;
+    let bytes = resp.bytes().context("failed to read STS AssumeRoleWithWebIdentity response")?;
     if !status.is_success() {
         return Err(anyhow!(
             "STS AssumeRoleWithWebIdentity failed with HTTP {}: {}",
@@ -1102,34 +1058,37 @@ async fn sts_assume_role_with_web_identity(
     parse_sts_credentials_xml(&bytes, "kingfisher-web-identity")
 }
 
-#[derive(Deserialize)]
 struct JsonCredentialsPayload {
-    #[serde(rename = "AccessKeyId")]
     access_key_id: String,
-    #[serde(rename = "SecretAccessKey")]
     secret_access_key: String,
-    #[serde(rename = "SessionToken", alias = "Token")]
     session_token: Option<String>,
-    #[serde(rename = "Expiration")]
     expiration: Option<String>,
 }
 
-async fn run_credential_process(cmd_line: &str) -> Result<Credentials> {
-    let argv = shlex::split(cmd_line)
+impl JsonCredentialsPayload {
+    fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let v = crate::util::json_val::parse_slice(bytes)?;
+        Ok(Self {
+            access_key_id: crate::util::json_val::str_req(&v, "AccessKeyId")?,
+            secret_access_key: crate::util::json_val::str_req(&v, "SecretAccessKey")?,
+            session_token: crate::util::json_val::str_opt(&v, "SessionToken")
+                .or_else(|| crate::util::json_val::str_opt(&v, "Token")),
+            expiration: crate::util::json_val::str_opt(&v, "Expiration"),
+        })
+    }
+}
+
+fn run_credential_process(cmd_line: &str) -> Result<Credentials> {
+    let argv = crate::util::shlex_split(cmd_line)
         .ok_or_else(|| anyhow!("failed to parse AWS credential_process command"))?;
     let (program, args) =
         argv.split_first().ok_or_else(|| anyhow!("empty AWS credential_process command"))?;
     let program_owned = program.clone();
     let args_owned = args.to_vec();
-    let output = tokio::time::timeout(
-        Duration::from_secs(30),
-        tokio::task::spawn_blocking(move || {
-            std::process::Command::new(&program_owned).args(&args_owned).output()
-        }),
-    )
-    .await
+    let output = timeout_sync(Duration::from_secs(30), move || {
+        std::process::Command::new(&program_owned).args(&args_owned).output()
+    })
     .context("AWS credential_process timed out")?
-    .context("AWS credential_process task failed")?
     .with_context(|| format!("failed to execute AWS credential_process {program:?}"))?;
 
     if !output.status.success() {
@@ -1140,8 +1099,8 @@ async fn run_credential_process(cmd_line: &str) -> Result<Credentials> {
             stderr.trim()
         ));
     }
-    let payload: JsonCredentialsPayload =
-        serde_json::from_slice(&output.stdout).context("invalid AWS credential_process JSON")?;
+    let payload = JsonCredentialsPayload::from_slice(&output.stdout)
+        .context("invalid AWS credential_process JSON")?;
     let expiry = payload.expiration.as_deref().and_then(parse_rfc3339_system_time);
     Ok(Credentials::new(
         payload.access_key_id,
@@ -1152,8 +1111,6 @@ async fn run_credential_process(cmd_line: &str) -> Result<Credentials> {
     ))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SsoCacheToken {
     access_token: String,
     expires_at: Option<String>,
@@ -1163,27 +1120,55 @@ struct SsoCacheToken {
     client_secret: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl SsoCacheToken {
+    fn from_value(v: &serde_json::Value) -> Result<Self> {
+        Ok(Self {
+            access_token: crate::util::json_val::str_req(v, "accessToken")?,
+            expires_at: crate::util::json_val::str_opt(v, "expiresAt"),
+            start_url: crate::util::json_val::str_opt(v, "startUrl"),
+            refresh_token: crate::util::json_val::str_opt(v, "refreshToken"),
+            client_id: crate::util::json_val::str_opt(v, "clientId"),
+            client_secret: crate::util::json_val::str_opt(v, "clientSecret"),
+        })
+    }
+}
+
 struct SsoOidcTokenResponse {
     access_token: String,
     refresh_token: Option<String>,
     expires_in: Option<u64>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SsoFederationResponse {
-    role_credentials: SsoRoleCredentials,
+impl SsoOidcTokenResponse {
+    fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let v = crate::util::json_val::parse_slice(bytes)?;
+        Ok(Self {
+            access_token: crate::util::json_val::str_req(&v, "accessToken")?,
+            refresh_token: crate::util::json_val::str_opt(&v, "refreshToken"),
+            expires_in: crate::util::json_val::u64_opt(&v, "expiresIn"),
+        })
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SsoRoleCredentials {
     access_key_id: String,
     secret_access_key: String,
     session_token: Option<String>,
     expiration: Option<u64>,
+}
+
+impl SsoRoleCredentials {
+    fn from_federation_slice(bytes: &[u8]) -> Result<Self> {
+        let v = crate::util::json_val::parse_slice(bytes)?;
+        let rc =
+            v.get("roleCredentials").ok_or_else(|| anyhow!("missing field `roleCredentials`"))?;
+        Ok(Self {
+            access_key_id: crate::util::json_val::str_req(rc, "accessKeyId")?,
+            secret_access_key: crate::util::json_val::str_req(rc, "secretAccessKey")?,
+            session_token: crate::util::json_val::str_opt(rc, "sessionToken"),
+            expiration: crate::util::json_val::u64_opt(rc, "expiration"),
+        })
+    }
 }
 
 fn read_sso_cache_token(
@@ -1192,12 +1177,11 @@ fn read_sso_cache_token(
     sso_session_name: Option<&str>,
 ) -> Result<(PathBuf, serde_json::Value, SsoCacheToken)> {
     let key = sso_session_name.unwrap_or(sso_start_url);
-    let mut hasher = Sha1::new();
-    hasher.update(key.as_bytes());
-    let primary_path = cache_dir.join(format!("{}.json", hex::encode(hasher.finalize())));
+    let primary_path =
+        cache_dir.join(format!("{}.json", hex::encode(crypto_hash::sha1(key.as_bytes()))));
     if let Ok(bytes) = std::fs::read(&primary_path)
         && let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && let Ok(token) = serde_json::from_value::<SsoCacheToken>(raw.clone())
+        && let Ok(token) = SsoCacheToken::from_value(&raw)
     {
         return Ok((primary_path, raw, token));
     }
@@ -1210,7 +1194,7 @@ fn read_sso_cache_token(
             }
             if let Ok(bytes) = std::fs::read(&path)
                 && let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                && let Ok(token) = serde_json::from_value::<SsoCacheToken>(raw.clone())
+                && let Ok(token) = SsoCacheToken::from_value(&raw)
                 && token.start_url.as_deref() == Some(sso_start_url)
             {
                 return Ok((path, raw, token));
@@ -1257,7 +1241,7 @@ fn persist_sso_cache_token(path: &Path, raw: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-async fn fetch_sso_credentials(
+fn fetch_sso_credentials(
     sso_region: &str,
     sso_start_url: &str,
     sso_session_name: Option<&str>,
@@ -1309,10 +1293,9 @@ async fn fetch_sso_credentials(
                 "refreshToken": refresh_token,
             }))
             .send()
-            .await
             .context("AWS SSO OIDC refresh request failed")?;
         let status = resp.status();
-        let bytes = resp.bytes().await.context("failed to read AWS SSO OIDC refresh response")?;
+        let bytes = resp.bytes().context("failed to read AWS SSO OIDC refresh response")?;
         if !status.is_success() {
             return Err(anyhow!(
                 "AWS SSO OIDC token refresh failed with HTTP {} (run `aws sso login`): {}",
@@ -1320,8 +1303,8 @@ async fn fetch_sso_credentials(
                 String::from_utf8_lossy(&bytes)
             ));
         }
-        let refreshed: SsoOidcTokenResponse =
-            serde_json::from_slice(&bytes).context("invalid AWS SSO OIDC refresh response")?;
+        let refreshed = SsoOidcTokenResponse::from_slice(&bytes)
+            .context("invalid AWS SSO OIDC refresh response")?;
         access_token = refreshed.access_token.clone();
 
         if let Some(obj) = raw_cache.as_object_mut() {
@@ -1335,11 +1318,15 @@ async fn fetch_sso_credentials(
             {
                 obj.insert(
                     "expiresAt".into(),
-                    serde_json::Value::String(ts.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                    serde_json::Value::String(kingfisher_core::time_fmt::format_rfc3339_utc(
+                        ts.as_second(),
+                        0,
+                        Some(0),
+                    )),
                 );
             }
             if let Err(err) = persist_sso_cache_token(&cache_path, &raw_cache) {
-                tracing::debug!(
+                log::debug!(
                     "Failed to persist refreshed AWS SSO cache to {}: {err:#}",
                     cache_path.display()
                 );
@@ -1355,10 +1342,9 @@ async fn fetch_sso_credentials(
         .header(USER_AGENT, GLOBAL_USER_AGENT.as_str())
         .timeout(Duration::from_secs(15))
         .send()
-        .await
         .context("AWS SSO GetRoleCredentials request failed")?;
     let status = resp.status();
-    let bytes = resp.bytes().await.context("failed to read AWS SSO response")?;
+    let bytes = resp.bytes().context("failed to read AWS SSO response")?;
     if !status.is_success() {
         return Err(anyhow!(
             "AWS SSO GetRoleCredentials failed with HTTP {}: {}",
@@ -1366,20 +1352,19 @@ async fn fetch_sso_credentials(
             String::from_utf8_lossy(&bytes)
         ));
     }
-    let payload: SsoFederationResponse =
-        serde_json::from_slice(&bytes).context("invalid AWS SSO credentials JSON")?;
-    let expiry =
-        payload.role_credentials.expiration.map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
+    let role_credentials = SsoRoleCredentials::from_federation_slice(&bytes)
+        .context("invalid AWS SSO credentials JSON")?;
+    let expiry = role_credentials.expiration.map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
     Ok(Credentials::new(
-        payload.role_credentials.access_key_id,
-        payload.role_credentials.secret_access_key,
-        payload.role_credentials.session_token,
+        role_credentials.access_key_id,
+        role_credentials.secret_access_key,
+        role_credentials.session_token,
         expiry,
         "kingfisher-sso",
     ))
 }
 
-async fn try_ecs_credentials() -> Option<Result<Credentials>> {
+fn try_ecs_credentials() -> Option<Result<Credentials>> {
     let url = if let Some(rel) = env_nonempty("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
         let rel = if rel.starts_with('/') { rel } else { format!("/{rel}") };
         format!("http://169.254.170.2{rel}")
@@ -1387,15 +1372,14 @@ async fn try_ecs_credentials() -> Option<Result<Credentials>> {
         env_nonempty("AWS_CONTAINER_CREDENTIALS_FULL_URI")?
     };
 
-    Some(fetch_ecs_credentials(&url).await)
+    Some(fetch_ecs_credentials(&url))
 }
 
-async fn fetch_ecs_credentials(url: &str) -> Result<Credentials> {
+fn fetch_ecs_credentials(url: &str) -> Result<Credentials> {
     let auth_token =
         if let Some(token_file) = env_nonempty("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") {
             Some(
-                tokio::fs::read_to_string(&token_file)
-                    .await
+                std::fs::read_to_string(&token_file)
                     .with_context(|| format!("failed to read {token_file:?}"))?
                     .trim()
                     .to_string(),
@@ -1411,14 +1395,14 @@ async fn fetch_ecs_credentials(url: &str) -> Result<Credentials> {
     if let Some(token) = auth_token {
         req = req.header(http::header::AUTHORIZATION, token);
     }
-    let resp = req.send().await.context("ECS container credentials request failed")?;
+    let resp = req.send().context("ECS container credentials request failed")?;
     let status = resp.status();
-    let bytes = resp.bytes().await.context("failed to read ECS credentials response")?;
+    let bytes = resp.bytes().context("failed to read ECS credentials response")?;
     if !status.is_success() {
         return Err(anyhow!("ECS container credentials returned HTTP {}", status.as_u16()));
     }
-    let payload: JsonCredentialsPayload =
-        serde_json::from_slice(&bytes).context("invalid ECS container credentials JSON")?;
+    let payload = JsonCredentialsPayload::from_slice(&bytes)
+        .context("invalid ECS container credentials JSON")?;
     let expiry = payload.expiration.as_deref().and_then(parse_rfc3339_system_time);
     Ok(Credentials::new(
         payload.access_key_id,
@@ -1429,9 +1413,9 @@ async fn fetch_ecs_credentials(url: &str) -> Result<Credentials> {
     ))
 }
 
-async fn fetch_imds_credentials() -> Result<Credentials> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+fn fetch_imds_credentials() -> Result<Credentials> {
+    let client = http_client::Client::builder()
+        .redirect(http_client::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(1))
         .timeout(Duration::from_secs(2))
         .no_proxy()
@@ -1440,20 +1424,16 @@ async fn fetch_imds_credentials() -> Result<Credentials> {
     let token = client
         .put("http://169.254.169.254/latest/api/token")
         .header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
-        .send()
-        .await?
+        .send()?
         .error_for_status()?
-        .text()
-        .await?;
+        .text()?;
 
     let role_list = client
         .get("http://169.254.169.254/latest/meta-data/iam/security-credentials/")
         .header("X-aws-ec2-metadata-token", &token)
-        .send()
-        .await?
+        .send()?
         .error_for_status()?
-        .text()
-        .await?;
+        .text()?;
     let role = role_list
         .lines()
         .map(str::trim)
@@ -1463,13 +1443,11 @@ async fn fetch_imds_credentials() -> Result<Credentials> {
     let bytes = client
         .get(format!("http://169.254.169.254/latest/meta-data/iam/security-credentials/{role}"))
         .header("X-aws-ec2-metadata-token", &token)
-        .send()
-        .await?
+        .send()?
         .error_for_status()?
-        .bytes()
-        .await?;
-    let payload: JsonCredentialsPayload =
-        serde_json::from_slice(&bytes).context("invalid IMDS credentials JSON")?;
+        .bytes()?;
+    let payload =
+        JsonCredentialsPayload::from_slice(&bytes).context("invalid IMDS credentials JSON")?;
     let expiry = payload.expiration.as_deref().and_then(parse_rfc3339_system_time);
     Ok(Credentials::new(
         payload.access_key_id,
@@ -1650,13 +1628,13 @@ aws_secret_access_key = ciSecret#stillpartofsecret
             "kingfisher".into(),
             Some("ext-123".into()),
         );
-        let creds = provider.provide_credentials().await.unwrap();
+        let creds = provider.provide_credentials().unwrap();
         assert_eq!(creds.access_key_id(), "ASIAIOSFODNN7EXAMPLE");
         assert_eq!(creds.session_token(), Some("assumed-session-token"));
         assert!(creds.expiry().is_some());
 
         // Second call hits cache (mock expects exactly 1 request).
-        let cached = provider.provide_credentials().await.unwrap();
+        let cached = provider.provide_credentials().unwrap();
         assert_eq!(cached.access_key_id(), "ASIAIOSFODNN7EXAMPLE");
     }
 
@@ -1677,9 +1655,9 @@ aws_secret_access_key = ciSecret#stillpartofsecret
 
         let dir = tempfile::tempdir().unwrap();
         let start_url = "https://example.awsapps.com/start";
-        let mut hasher = Sha1::new();
-        hasher.update(start_url.as_bytes());
-        let cache_file = dir.path().join(format!("{}.json", hex::encode(hasher.finalize())));
+        let cache_file = dir
+            .path()
+            .join(format!("{}.json", hex::encode(crypto_hash::sha1(start_url.as_bytes()))));
         std::fs::write(
             &cache_file,
             format!(
@@ -1696,7 +1674,6 @@ aws_secret_access_key = ciSecret#stillpartofsecret
             "ReadOnly",
             Some((&server.uri(), dir.path())),
         )
-        .await
         .unwrap();
         assert_eq!(creds.access_key_id(), "ASIASSOEXAMPLE123456");
         assert_eq!(creds.session_token(), Some("sso-token"));
@@ -1780,7 +1757,7 @@ aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
             profile_only: true,
         };
 
-        let creds = provider.provide_credentials().await.unwrap();
+        let creds = provider.provide_credentials().unwrap();
         assert_eq!(creds.access_key_id(), "ASIAASSUMEDSELF12345");
         let reqs = server.received_requests().await.unwrap();
         let auth = reqs[0].headers.get("authorization").unwrap().to_str().unwrap();
@@ -1810,9 +1787,9 @@ aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
 
         let dir = tempfile::tempdir().unwrap();
         let start_url = "https://example.awsapps.com/start";
-        let mut hasher = Sha1::new();
-        hasher.update(start_url.as_bytes());
-        let cache_file = dir.path().join(format!("{}.json", hex::encode(hasher.finalize())));
+        let cache_file = dir
+            .path()
+            .join(format!("{}.json", hex::encode(crypto_hash::sha1(start_url.as_bytes()))));
         std::fs::write(
             &cache_file,
             format!(
@@ -1829,7 +1806,6 @@ aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
             "ReadOnly",
             Some((&server.uri(), dir.path())),
         )
-        .await
         .unwrap();
         assert_eq!(creds.access_key_id(), "ASIAREFRESHED1234567");
 
@@ -1864,7 +1840,6 @@ aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
             "ReadOnly",
             Some((&err_server.uri(), dir.path())),
         )
-        .await
         .unwrap_err();
         assert!(err.to_string().contains("OIDC token refresh failed with HTTP 400"), "{err}");
     }
@@ -1899,7 +1874,7 @@ aws_secret_access_key = profileSecretKeyValue1234567890123456789
             use_dual_stack: false,
         };
         let resolved =
-            standard.provide_credentials_with_sources(Some(env_creds.clone()), None).await.unwrap();
+            standard.provide_credentials_with_sources(Some(env_creds.clone()), None).unwrap();
         assert_eq!(resolved.access_key_id(), "AKIAENVKEY1234567890");
 
         // Without env credentials, the named profile is used and beats ambient web identity.
@@ -1940,7 +1915,6 @@ aws_secret_access_key = profileSecretKeyValue1234567890123456789
         };
         let from_profile = standard_with_sts
             .provide_credentials_with_sources(None, ambient_web_identity.clone())
-            .await
             .unwrap();
         assert_eq!(from_profile.access_key_id(), "AKIAPROFILEKEY123456");
         assert!(
@@ -1977,7 +1951,6 @@ source_profile = ci
         };
         let from_web_identity = default_region_only
             .provide_credentials_with_sources(None, ambient_web_identity.clone())
-            .await
             .unwrap();
         assert_eq!(from_web_identity.access_key_id(), "ASIAWEBIDENTITY12345");
 
@@ -1992,7 +1965,6 @@ source_profile = ci
         };
         let from_named_web_identity = named_region_only
             .provide_credentials_with_sources(None, ambient_web_identity.clone())
-            .await
             .unwrap();
         assert_eq!(from_named_web_identity.access_key_id(), "ASIAWEBIDENTITY12345");
 
@@ -2009,7 +1981,6 @@ source_profile = ci
         assert!(
             pinned_region_only
                 .provide_credentials_with_sources(None, ambient_web_identity.clone())
-                .await
                 .is_err()
         );
 
@@ -2024,12 +1995,7 @@ source_profile = ci
             use_fips: false,
             use_dual_stack: false,
         };
-        assert!(
-            broken_chain
-                .provide_credentials_with_sources(None, ambient_web_identity)
-                .await
-                .is_err()
-        );
+        assert!(broken_chain.provide_credentials_with_sources(None, ambient_web_identity).is_err());
 
         // Explicit opt-in (profile_only = true, e.g. revoke --aws-profile): profile ignores ambient env.
         let pinned = AwsCredentialChainProvider {
@@ -2042,15 +2008,15 @@ source_profile = ci
             use_dual_stack: false,
         };
         let resolved_pinned =
-            pinned.provide_credentials_with_sources(Some(env_creds), None).await.unwrap();
+            pinned.provide_credentials_with_sources(Some(env_creds), None).unwrap();
         assert_eq!(resolved_pinned.access_key_id(), "AKIAPROFILEKEY123456");
 
         // Default AwsLoadOptions keeps profile_only false so standard callers follow SDK precedence.
         assert!(!AwsLoadOptions::default().profile_only);
     }
 
-    #[tokio::test]
-    async fn fetch_sso_credentials_rejects_invalid_sso_region() {
+    #[test]
+    fn fetch_sso_credentials_rejects_invalid_sso_region() {
         let err = fetch_sso_credentials(
             "us-east-1.attacker.example#",
             "https://example.awsapps.com/start",
@@ -2059,7 +2025,6 @@ source_profile = ci
             "ReadOnly",
             None,
         )
-        .await
         .unwrap_err();
         assert!(
             err.to_string().contains("invalid AWS region"),

@@ -241,24 +241,18 @@ class NodeSdkReleaseTests(unittest.TestCase):
                             if entry["name"] == package["name"] and "source" not in entry]
                 self.assertEqual(versions, [package["version"]])
 
-    def test_native_dependency_and_cache_identity_pins_match_published_release(self):
+    def test_vectorscan_is_retired_from_manifests_and_lockfiles(self):
         root = tomllib.loads((ROOT / "Cargo.toml").read_text())
         rules = tomllib.loads((ROOT / "crates/kingfisher-rules/Cargo.toml").read_text())
-        self.assertEqual(root["workspace"]["dependencies"]["kingfisher-vectorscan"], "=0.1.4")
-        self.assertEqual(rules["dependencies"]["kingfisher-vectorscan-sys"], "=0.1.4")
-        expected = {"kingfisher-vectorscan": "0.1.4", "kingfisher-vectorscan-sys": "0.1.4"}
-        for name in ("Cargo.lock", "fuzz/Cargo.lock"):
-            lock = tomllib.loads((ROOT / name).read_text())
-            versions = {package["name"]: package["version"] for package in lock["package"]
-                        if package["name"] in expected}
-            self.assertEqual(versions, expected, name)
-        cache = (ROOT / "crates/kingfisher-rules/src/rules_database.rs").read_text()
-        constants = dict(re.findall(r'^const (CACHE_VECTORSCAN_\w+_VERSION): &str = "([^"]+)";',
-                                    cache, flags=re.MULTILINE))
-        self.assertEqual(constants, {"CACHE_VECTORSCAN_BINDING_VERSION": expected["kingfisher-vectorscan"],
-                                     "CACHE_VECTORSCAN_SYS_VERSION": expected["kingfisher-vectorscan-sys"]})
-        self.assertIn('"binding={CACHE_VECTORSCAN_BINDING_VERSION};sys={CACHE_VECTORSCAN_SYS_VERSION};runtime={}"', cache)
-        self.assertIn("kingfisher_vectorscan::version()", cache)
+        retired = {"kingfisher-vectorscan", "kingfisher-vectorscan-sys"}
+        for name in retired:
+            self.assertNotIn(name, root["workspace"]["dependencies"])
+            self.assertNotIn(name, rules["dependencies"])
+        for lock_name in ("Cargo.lock", "fuzz/Cargo.lock"):
+            lock = tomllib.loads((ROOT / lock_name).read_text())
+            present = {package["name"] for package in lock["package"]
+                       if package["name"] in retired}
+            self.assertEqual(present, set(), lock_name)
 
 
 if __name__ == "__main__":

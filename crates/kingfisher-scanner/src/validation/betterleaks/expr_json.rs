@@ -1,9 +1,9 @@
-use std::{collections::BTreeMap, fmt::Write};
+use std::fmt::Write;
 
 use anyhow::{Result, ensure};
 use serde_json::{Value as JsonValue, value::RawValue};
 
-use super::Value;
+use super::{ObjectMap, Value};
 
 /// Go decodes numbers in an untyped JSON value as float64, including integral tokens.
 pub(super) fn decode(input: &str, upstream: bool) -> Result<Value> {
@@ -85,12 +85,36 @@ fn from_untyped_json(value: &RawValue, depth: usize) -> Result<Value> {
                 .map(|value| from_untyped_json(value, depth + 1))
                 .collect::<Result<Vec<_>>>()?,
         ),
-        Some(b'{') => Value::Object(
-            serde_json::from_slice::<BTreeMap<String, &RawValue>>(value.as_bytes())?
-                .into_iter()
-                .map(|(key, value)| Ok((key, from_untyped_json(value, depth + 1)?)))
-                .collect::<Result<BTreeMap<_, _>>>()?,
-        ),
+        Some(b'{') => {
+            struct UntypedObjectVisitor(usize);
+
+            impl<'de> serde::de::Visitor<'de> for UntypedObjectVisitor {
+                type Value = ObjectMap;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a JSON object")
+                }
+
+                fn visit_map<A>(self, mut access: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut entries = Vec::with_capacity(access.size_hint().unwrap_or(0));
+                    while let Some((key, raw)) = access.next_entry::<String, &RawValue>()? {
+                        let parsed =
+                            from_untyped_json(raw, self.0).map_err(serde::de::Error::custom)?;
+                        entries.push((key, parsed));
+                    }
+                    Ok(ObjectMap::from_entries(entries))
+                }
+            }
+
+            let mut de = serde_json::Deserializer::from_slice(value.as_bytes());
+            let map =
+                serde::Deserializer::deserialize_map(&mut de, UntypedObjectVisitor(depth + 1))?;
+            de.end()?;
+            Value::Object(map)
+        }
         _ => Value::from_json(serde_json::from_slice(value.as_bytes())?),
     })
 }
@@ -242,5 +266,28 @@ mod tests {
         );
         assert!(decode(encoded, false).is_err());
         assert!(decode(r#"["\ud800",]"#, true).is_err());
+    }
+
+    #[test]
+    fn upstream_json_keeps_last_duplicate_key_and_handles_reverse_sorted_objects() {
+        let dup = decode(r#"{"b":1,"a":2,"b":3,"a":4,"c":5}"#, true).unwrap();
+        assert_eq!(encode(&dup, true).unwrap(), "{\n  \"a\": 4,\n  \"b\": 3,\n  \"c\": 5\n}");
+
+        let mut payload = String::from("{");
+        for idx in (0..20_000).rev() {
+            if idx != 19_999 {
+                payload.push(',');
+            }
+            write!(&mut payload, "\"k{idx:05}\":{idx}").unwrap();
+        }
+        payload.push('}');
+
+        let decoded = decode(&payload, true).unwrap();
+        let Value::Object(map) = decoded else {
+            panic!("expected decoded JSON object");
+        };
+        assert_eq!(map.len(), 20_000);
+        assert_eq!(map.get("k00000"), Some(&Value::Float(0.0)));
+        assert_eq!(map.get("k19999"), Some(&Value::Float(19_999.0)));
     }
 }

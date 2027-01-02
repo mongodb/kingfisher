@@ -3,37 +3,35 @@
 mod smtp;
 pub(crate) use smtp::{
     is_parseable_uri as is_parseable_smtp_uri,
-    validate_uri_with_scheduler as validate_smtp_uri_with_scheduler,
+    validate_uri_with_scheduler_sync as validate_smtp_uri_with_scheduler_sync,
 };
 
-use super::limits::timeout;
+use super::http_client::{self, Client};
+use super::limits::effective_timeout;
 use std::{
     collections::BTreeSet,
+    io::{BufRead, BufReader, Read, Write},
+    net::{Shutdown, TcpStream},
     sync::{Arc, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use hmac::{Hmac, Mac, digest::KeyInit};
 use http::StatusCode;
 use jiff::Timestamp;
-use liquid::{Object, ValueView};
+use kingfisher_core::hex;
+use kingfisher_core::url::Url;
+#[cfg(test)]
+use kingfisher_rules::liquid;
+use kingfisher_rules::liquid::{Object, ValueView};
 use percent_encoding::percent_decode_str;
-use reqwest::Client;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, aws_lc_rs, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
-use sha2::{Digest, Sha256, Sha512};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream},
-    net::TcpStream,
-};
-use tokio_rustls::TlsConnector;
-use url::Url;
 
-use crate::validation::http_validation::check_url_resolvable;
+use crate::validation::http_validation::check_url_resolvable_sync;
 
 pub struct RawValidationOutcome {
     pub valid: bool,
@@ -171,7 +169,25 @@ pub async fn validate_raw(
     use_lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<RawValidationOutcome> {
-    validate_raw_with_scheduler(kind, globals, client, use_lax_tls, allow_internal_ips, None).await
+    let kind = kind.to_string();
+    let globals = globals.clone();
+    let client = client.clone();
+    http_client::spawn_blocking_future(move || {
+        validate_raw_sync(&kind, &globals, &client, use_lax_tls, allow_internal_ips)
+    })
+    .await
+}
+
+/// Synchronous counterpart to [`validate_raw`].
+#[doc(hidden)]
+pub fn validate_raw_sync(
+    kind: &str,
+    globals: &Object,
+    client: &Client,
+    use_lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<RawValidationOutcome> {
+    validate_raw_with_scheduler_sync(kind, globals, client, use_lax_tls, allow_internal_ips, None)
 }
 
 #[derive(Debug)]
@@ -202,7 +218,7 @@ fn raw_target_host_port(kind: &str, url: &Url) -> Option<(String, u16)> {
     Some((host, port))
 }
 
-pub(crate) async fn validate_raw_with_scheduler(
+pub(crate) fn validate_raw_with_scheduler_sync(
     kind: &str,
     globals: &Object,
     client: &Client,
@@ -213,7 +229,7 @@ pub(crate) async fn validate_raw_with_scheduler(
     let target_url = raw_validation_target_url(kind, globals)?;
     let target_host_port = target_url.as_ref().and_then(|url| raw_target_host_port(kind, url));
     if let Some(url) = &target_url {
-        let resolvable = check_url_resolvable(url, allow_internal_ips).await;
+        let resolvable = check_url_resolvable_sync(url, allow_internal_ips);
         if let Err(e) = resolvable {
             if let (Some(scheduler), Some((host, port))) = (host_scheduler, &target_host_port)
                 && e.downcast_ref::<super::http_validation::PermanentDnsError>().is_some()
@@ -241,7 +257,7 @@ pub(crate) async fn validate_raw_with_scheduler(
 
     let _host_permit = match (host_scheduler, &target_host_port) {
         (Some(scheduler), Some((host, port))) => {
-            match scheduler.acquire_host_port_if_healthy(host, *port).await {
+            match scheduler.acquire_host_port_if_healthy(host, *port) {
                 Ok(permit) => permit,
                 Err(err) => {
                     return Ok(RawValidationOutcome {
@@ -256,26 +272,17 @@ pub(crate) async fn validate_raw_with_scheduler(
     };
 
     let outcome = match kind {
-        "azurebatch" => Box::pin(validate_azure_batch(globals, client)).await,
-        "ftp" => Box::pin(validate_ftp(globals, use_lax_tls, allow_internal_ips)).await,
-        "gcp_adc" => Box::pin(validate_gcp_adc(globals, client)).await,
-        "gcp_api_key" => {
-            Box::pin(validate_gcp_api_key(globals, client, allow_internal_ips, host_scheduler))
-                .await
-        }
-        "gcs_hmac" => Box::pin(validate_gcs_hmac(globals, client)).await,
-        "kraken" => Box::pin(validate_kraken(globals, client)).await,
-        "ldap" => Box::pin(validate_ldap(globals, use_lax_tls, allow_internal_ips)).await,
-        "rabbitmq" => Box::pin(validate_rabbitmq(globals, use_lax_tls, allow_internal_ips)).await,
-        "redis" => Box::pin(validate_redis(globals, use_lax_tls, allow_internal_ips)).await,
+        "azurebatch" => validate_azure_batch(globals, client),
+        "ftp" => validate_ftp(globals, use_lax_tls, allow_internal_ips),
+        "gcp_adc" => validate_gcp_adc(globals, client),
+        "gcp_api_key" => validate_gcp_api_key(globals, client, allow_internal_ips, host_scheduler),
+        "gcs_hmac" => validate_gcs_hmac(globals, client),
+        "kraken" => validate_kraken(globals, client),
+        "ldap" => validate_ldap(globals, use_lax_tls, allow_internal_ips),
+        "rabbitmq" => validate_rabbitmq(globals, use_lax_tls, allow_internal_ips),
+        "redis" => validate_redis(globals, use_lax_tls, allow_internal_ips),
         "smtp" => {
-            Box::pin(smtp::validate_components(
-                globals,
-                use_lax_tls,
-                allow_internal_ips,
-                host_scheduler,
-            ))
-            .await
+            smtp::validate_components_sync(globals, use_lax_tls, allow_internal_ips, host_scheduler)
         }
         other => Ok(RawValidationOutcome {
             valid: false,
@@ -289,10 +296,10 @@ pub(crate) async fn validate_raw_with_scheduler(
             Ok(_) => scheduler.record_host_port_success(host, *port),
             Err(err) => {
                 if let Some(req_err) =
-                    err.chain().find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+                    err.chain().find_map(|cause| cause.downcast_ref::<http_client::Error>())
                 {
                     if let Some(url) = &target_url {
-                        scheduler.record_reqwest_error(url, req_err);
+                        scheduler.record_http_error(url, req_err);
                     }
                 } else if err
                     .chain()
@@ -351,13 +358,12 @@ fn current_unix_millis() -> String {
 }
 
 fn rfc1123_now() -> String {
-    Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S GMT").to_string()
+    kingfisher_core::time_fmt::format_http_gmt(Timestamp::now().as_second())
 }
 
 fn build_root_store() -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    let _ = roots.add_parsable_certificates(native.certs);
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     Ok(roots)
 }
 
@@ -373,15 +379,15 @@ static LAX_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
 const RAW_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) fn tls_connector(use_lax_tls: bool) -> Result<TlsConnector> {
-    tls_connector_with_options(use_lax_tls, true, true)
+pub(super) fn tls_client_config(use_lax_tls: bool) -> Result<Arc<ClientConfig>> {
+    tls_client_config_with_options(use_lax_tls, true, true)
 }
 
-pub(super) fn tls_connector_with_options(
+pub(super) fn tls_client_config_with_options(
     use_lax_tls: bool,
     verify_hostname: bool,
     built_in_roots: bool,
-) -> Result<TlsConnector> {
+) -> Result<Arc<ClientConfig>> {
     ensure_crypto_provider();
     let cfg = if use_lax_tls {
         LAX_TLS_CONFIG.get_or_init(|| {
@@ -441,49 +447,246 @@ pub(super) fn tls_connector_with_options(
             )
         })
     };
-    Ok(TlsConnector::from(Arc::clone(cfg)))
+    Ok(Arc::clone(cfg))
 }
 
-trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
-type DynStream = Box<dyn AsyncStream>;
+/// Re-arms a [`SyncStream`]'s socket I/O timeout against a cumulative wall-clock
+/// deadline before every `read`/`write`/`flush` syscall so slow-drip servers
+/// cannot stretch multi-read operations (`read_exact`, TLS handshakes, frame
+/// loops) beyond the caller's budget.
+pub(super) struct DeadlineIo<S> {
+    inner: S,
+    deadline: Option<Instant>,
+}
 
-async fn connect_tcp_raw(host: &str, port: u16, allow_internal_ips: bool) -> Result<TcpStream> {
-    let pinned = timeout(
-        RAW_CONNECT_TIMEOUT,
-        super::http_validation::resolve_host_addresses(host, port, allow_internal_ips),
-    )
-    .await
-    .map_err(|_| anyhow::Error::new(RawTcpConnectError("DNS resolution timed out".to_string())))?
-    .map_err(|err| anyhow!("{err}"))?;
-    let stream = timeout(RAW_CONNECT_TIMEOUT, TcpStream::connect(pinned.as_slice()))
-        .await
-        .map_err(|_| anyhow::Error::new(RawTcpConnectError("connection timed out".to_string())))?
+impl<S: SyncStream> DeadlineIo<S> {
+    pub(super) fn new(inner: S, deadline: Option<Instant>) -> Self {
+        Self { inner, deadline }
+    }
+
+    fn arm(&self) -> std::io::Result<()> {
+        arm_stream_deadline(&self.inner, self.deadline)
+    }
+}
+
+impl<S: SyncStream> Read for DeadlineIo<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.inner.read(buf)
+    }
+}
+
+impl<S: SyncStream> Write for DeadlineIo<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.arm()?;
+        self.inner.flush()
+    }
+}
+
+/// Borrowed counterpart to [`DeadlineIo`] for existing mutable stream references.
+pub(super) struct DeadlineRef<'a, S: SyncStream + ?Sized> {
+    inner: &'a mut S,
+    deadline: Option<Instant>,
+}
+
+impl<'a, S: SyncStream + ?Sized> DeadlineRef<'a, S> {
+    pub(super) fn new(inner: &'a mut S, deadline: Option<Instant>) -> Self {
+        Self { inner, deadline }
+    }
+
+    fn arm(&self) -> std::io::Result<()> {
+        arm_stream_deadline(self.inner, self.deadline)
+    }
+}
+
+impl<S: SyncStream + ?Sized> Read for DeadlineRef<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.inner.read(buf)
+    }
+}
+
+impl<S: SyncStream + ?Sized> Write for DeadlineRef<'_, S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.arm()?;
+        self.inner.flush()
+    }
+}
+
+fn arm_stream_deadline<S: SyncStream + ?Sized>(
+    stream: &S,
+    deadline: Option<Instant>,
+) -> std::io::Result<()> {
+    let Some(dl) = deadline else {
+        stream.set_io_timeout(None);
+        return Ok(());
+    };
+    let now = Instant::now();
+    if now >= dl {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "I/O operation exceeded wall-clock deadline",
+        ));
+    }
+    let rem = (dl - now).max(Duration::from_millis(1));
+    stream.set_io_timeout(Some(rem));
+    Ok(())
+}
+
+pub(super) fn connect_rustls_stream<S: SyncStream>(
+    cfg: Arc<ClientConfig>,
+    server_name: ServerName<'static>,
+    mut io: S,
+    deadline: Option<Instant>,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, S>> {
+    let mut conn = rustls::ClientConnection::new(cfg, server_name)?;
+    while conn.is_handshaking() {
+        let mut bounded = DeadlineRef::new(&mut io, deadline);
+        match conn.complete_io(&mut bounded) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(rustls::StreamOwned::new(conn, io))
+}
+
+pub(super) trait SyncStream: Read + Write + Send {
+    fn set_io_timeout(&self, timeout: Option<Duration>);
+    fn set_write_timeout_raw(&self, timeout: Option<Duration>);
+    fn shutdown_both(&self);
+}
+
+impl SyncStream for TcpStream {
+    fn set_io_timeout(&self, timeout: Option<Duration>) {
+        let effective = timeout.and_then(effective_timeout);
+        let _ = self.set_read_timeout(effective);
+        let _ = self.set_write_timeout(effective);
+    }
+
+    fn set_write_timeout_raw(&self, timeout: Option<Duration>) {
+        let _ = self.set_write_timeout(timeout);
+    }
+
+    fn shutdown_both(&self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
+}
+
+impl<S: SyncStream> SyncStream for rustls::StreamOwned<rustls::ClientConnection, S> {
+    fn set_io_timeout(&self, timeout: Option<Duration>) {
+        self.sock.set_io_timeout(timeout);
+    }
+
+    fn set_write_timeout_raw(&self, timeout: Option<Duration>) {
+        self.sock.set_write_timeout_raw(timeout);
+    }
+
+    fn shutdown_both(&self) {
+        self.sock.shutdown_both();
+    }
+}
+
+impl SyncStream for Box<dyn SyncStream> {
+    fn set_io_timeout(&self, timeout: Option<Duration>) {
+        (**self).set_io_timeout(timeout);
+    }
+
+    fn set_write_timeout_raw(&self, timeout: Option<Duration>) {
+        (**self).set_write_timeout_raw(timeout);
+    }
+
+    fn shutdown_both(&self) {
+        (**self).shutdown_both();
+    }
+}
+
+pub(super) type DynStream = Box<dyn SyncStream>;
+
+pub(super) struct SyncBufStream<S: Read + Write>(BufReader<S>);
+
+impl<S: Read + Write> SyncBufStream<S> {
+    pub(super) fn new(inner: S) -> Self {
+        Self(BufReader::new(inner))
+    }
+
+    pub(super) fn into_inner(self) -> S {
+        self.0.into_inner()
+    }
+
+    pub(super) fn get_ref(&self) -> &S {
+        self.0.get_ref()
+    }
+}
+
+impl<S: Read + Write> Read for SyncBufStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl<S: Read + Write> BufRead for SyncBufStream<S> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.0.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.0.consume(amt);
+    }
+}
+
+impl<S: Read + Write> Write for SyncBufStream<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.get_mut().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.get_mut().flush()
+    }
+}
+
+fn connect_tcp_raw(host: &str, port: u16, allow_internal_ips: bool) -> Result<TcpStream> {
+    let pinned =
+        super::http_validation::resolve_host_addresses_sync(host, port, allow_internal_ips)
+            .map_err(|err| anyhow!("{err}"))?;
+    let stream = http_client::connect_tcp_with_timeout(&pinned, Some(RAW_CONNECT_TIMEOUT))
         .map_err(|err| anyhow::Error::new(RawTcpConnectError(err.to_string())))?;
+    stream.set_io_timeout(Some(Duration::from_secs(10)));
     Ok(stream)
 }
 
-async fn connect_plain(host: &str, port: u16, allow_internal_ips: bool) -> Result<DynStream> {
-    Ok(Box::new(connect_tcp_raw(host, port, allow_internal_ips).await?))
+fn connect_plain(host: &str, port: u16, allow_internal_ips: bool) -> Result<DynStream> {
+    Ok(Box::new(connect_tcp_raw(host, port, allow_internal_ips)?))
 }
 
-async fn connect_tls(
+fn connect_tls(
     host: &str,
     port: u16,
     use_lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<DynStream> {
-    let stream = connect_tcp_raw(host, port, allow_internal_ips).await?;
+    let stream = connect_tcp_raw(host, port, allow_internal_ips)?;
+    let deadline = effective_timeout(RAW_CONNECT_TIMEOUT).map(|d| Instant::now() + d);
+    stream.set_io_timeout(Some(RAW_CONNECT_TIMEOUT));
     let server_name =
         ServerName::try_from(host.to_string()).map_err(|_| anyhow!("invalid TLS host: {host}"))?;
-    let tls =
-        timeout(RAW_CONNECT_TIMEOUT, tls_connector(use_lax_tls)?.connect(server_name, stream))
-            .await
-            .context("TLS handshake timed out")??;
+    let tls = connect_rustls_stream(tls_client_config(use_lax_tls)?, server_name, stream, deadline)
+        .context("TLS handshake failed")?;
+    tls.set_io_timeout(Some(Duration::from_secs(10)));
     Ok(Box::new(tls))
 }
 
-async fn connect_from_url(
+fn connect_from_url(
     url: &Url,
     tls_default_port: u16,
     plain_default_port: u16,
@@ -497,13 +700,13 @@ async fn connect_from_url(
     let tls = matches!(url.scheme(), "ftps" | "amqps" | "rediss" | "ldaps");
     let port = url.port().unwrap_or(if tls { tls_default_port } else { plain_default_port });
     if tls {
-        connect_tls(host, port, use_lax_tls, allow_internal_ips).await
+        connect_tls(host, port, use_lax_tls, allow_internal_ips)
     } else {
-        connect_plain(host, port, allow_internal_ips).await
+        connect_plain(host, port, allow_internal_ips)
     }
 }
 
-async fn validate_azure_batch(globals: &Object, client: &Client) -> Result<RawValidationOutcome> {
+fn validate_azure_batch(globals: &Object, client: &Client) -> Result<RawValidationOutcome> {
     let endpoint = string_var(globals, "BATCH_URL").ok_or_else(|| anyhow!("missing BATCH_URL"))?;
     let account_key = string_var(globals, "TOKEN").ok_or_else(|| anyhow!("missing TOKEN"))?;
     let parsed = Url::parse(&endpoint).context("invalid BATCH_URL")?;
@@ -525,10 +728,7 @@ async fn validate_azure_batch(globals: &Object, client: &Client) -> Result<RawVa
     );
 
     let key = B64.decode(account_key.as_bytes()).context("Azure Batch key is not valid base64")?;
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key)
-        .map_err(|e| anyhow!("invalid HMAC key: {e}"))?;
-    mac.update(string_to_sign.as_bytes());
-    let signature = B64.encode(mac.finalize().into_bytes());
+    let signature = B64.encode(super::crypto_hash::hmac_sha256(&key, string_to_sign.as_bytes()));
 
     let resp = client
         .get(&url)
@@ -536,11 +736,10 @@ async fn validate_azure_batch(globals: &Object, client: &Client) -> Result<RawVa
         .header("Date", &date)
         .header("Authorization", format!("SharedKey {account_name}:{signature}"))
         .send()
-        .await
         .context("Azure Batch validation request failed")?;
 
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp.text().unwrap_or_default();
     let valid = status == StatusCode::OK;
 
     Ok(RawValidationOutcome { valid, status, body })
@@ -598,7 +797,7 @@ fn build_gcp_api_key_probe_request(
     url: &str,
     token: &str,
     auth: GcpApiKeyProbeAuth,
-) -> Result<reqwest::Request> {
+) -> Result<http_client::Request> {
     let request = client.get(url);
     let request = match auth {
         GcpApiKeyProbeAuth::QueryParameter => request.query(&[("key", token)]),
@@ -612,7 +811,7 @@ enum GcpApiKeyProbeOutcome {
     Skipped(RawValidationOutcome),
 }
 
-async fn run_gcp_api_key_probe(
+fn run_gcp_api_key_probe(
     client: &Client,
     url_str: &str,
     token: &str,
@@ -621,7 +820,7 @@ async fn run_gcp_api_key_probe(
     host_scheduler: Option<&super::host_scheduler::HostScheduler>,
 ) -> Result<GcpApiKeyProbeOutcome> {
     let url = Url::parse(url_str).context("invalid GCP API-key validation URL")?;
-    if let Err(e) = check_url_resolvable(&url, allow_internal_ips).await {
+    if let Err(e) = check_url_resolvable_sync(&url, allow_internal_ips) {
         if let Some(scheduler) = host_scheduler
             && e.downcast_ref::<super::http_validation::PermanentDnsError>().is_some()
         {
@@ -645,7 +844,7 @@ async fn run_gcp_api_key_probe(
         }));
     }
     let _host_permit = match host_scheduler {
-        Some(scheduler) => match scheduler.acquire_if_healthy(&url).await {
+        Some(scheduler) => match scheduler.acquire_if_healthy(&url) {
             Ok(permit) => permit,
             Err(err) => {
                 return Ok(GcpApiKeyProbeOutcome::Skipped(RawValidationOutcome {
@@ -659,7 +858,6 @@ async fn run_gcp_api_key_probe(
     };
     let response = match client
         .execute(build_gcp_api_key_probe_request(client, url_str, token, auth)?)
-        .await
     {
         Ok(resp) => {
             if let Some(scheduler) = host_scheduler {
@@ -669,13 +867,13 @@ async fn run_gcp_api_key_probe(
         }
         Err(err) => {
             if let Some(scheduler) = host_scheduler {
-                scheduler.record_reqwest_error(&url, &err);
+                scheduler.record_http_error(&url, &err);
             }
             return Err(anyhow::Error::new(err).context("GCP API-key validation request failed"));
         }
     };
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = response.text().unwrap_or_default();
     Ok(GcpApiKeyProbeOutcome::Response(status, body))
 }
 
@@ -709,7 +907,7 @@ fn gcp_api_key_inactive_summary(
     summary
 }
 
-async fn validate_gcp_api_key(
+fn validate_gcp_api_key(
     globals: &Object,
     client: &Client,
     allow_internal_ips: bool,
@@ -727,9 +925,7 @@ async fn validate_gcp_api_key(
         GcpApiKeyProbeAuth::QueryParameter,
         allow_internal_ips,
         host_scheduler,
-    )
-    .await?
-    {
+    )? {
         GcpApiKeyProbeOutcome::Response(status, body) => (status, body),
         GcpApiKeyProbeOutcome::Skipped(outcome) => return Ok(outcome),
     };
@@ -763,9 +959,7 @@ async fn validate_gcp_api_key(
         GcpApiKeyProbeAuth::GeminiHeader,
         allow_internal_ips,
         host_scheduler,
-    )
-    .await?
-    {
+    )? {
         GcpApiKeyProbeOutcome::Response(status, body) => (status, body),
         GcpApiKeyProbeOutcome::Skipped(outcome) => return Ok(outcome),
     };
@@ -808,7 +1002,7 @@ fn allowed_gcp_token_endpoint(value: Option<&str>) -> Result<&'static str> {
     }
 }
 
-async fn validate_gcp_adc(globals: &Object, client: &Client) -> Result<RawValidationOutcome> {
+fn validate_gcp_adc(globals: &Object, client: &Client) -> Result<RawValidationOutcome> {
     let token = string_var(globals, "TOKEN").ok_or_else(|| anyhow!("missing TOKEN"))?;
     let value: serde_json::Value =
         serde_json::from_slice(token.as_bytes()).context("GCP ADC is not valid JSON")?;
@@ -835,10 +1029,9 @@ async fn validate_gcp_adc(globals: &Object, client: &Client) -> Result<RawValida
             ("refresh_token", refresh_token),
         ])
         .send()
-        .await
         .context("GCP ADC validation request failed")?;
     let remote_status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = response.text().unwrap_or_default();
 
     Ok(classify_gcp_adc_response(remote_status, &body))
 }
@@ -883,10 +1076,7 @@ struct GcsSigV4Headers {
 }
 
 fn hmac_sha256(key: &[u8], data: &str) -> Result<Vec<u8>> {
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key)
-        .map_err(|e| anyhow!("invalid HMAC-SHA256 key: {e}"))?;
-    mac.update(data.as_bytes());
-    Ok(mac.finalize().into_bytes().to_vec())
+    Ok(super::crypto_hash::hmac_sha256(key, data.as_bytes()).to_vec())
 }
 
 fn gcs_sigv4_headers(access_id: &str, secret: &str, now: Timestamp) -> Result<GcsSigV4Headers> {
@@ -895,14 +1085,15 @@ fn gcs_sigv4_headers(access_id: &str, secret: &str, now: Timestamp) -> Result<Gc
     const SERVICE: &str = "s3";
     const SIGNED_HEADERS: &str = "host;x-amz-content-sha256;x-amz-date";
 
-    let amz_date = now.strftime("%Y%m%dT%H%M%SZ").to_string();
-    let date = now.strftime("%Y%m%d").to_string();
-    let payload_hash = hex::encode(Sha256::digest([]));
+    let amz_date = kingfisher_core::time_fmt::format_amz_date(now.as_second());
+    let date = kingfisher_core::time_fmt::format_ymd_compact(now.as_second());
+    let payload_hash = hex::encode(super::crypto_hash::sha256(&[]));
     let canonical_headers =
         format!("host:{HOST}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
     let canonical_request =
         format!("GET\n/\n\n{canonical_headers}\n{SIGNED_HEADERS}\n{payload_hash}");
-    let canonical_request_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let canonical_request_hash =
+        hex::encode(super::crypto_hash::sha256(canonical_request.as_bytes()));
     let credential_scope = format!("{date}/{REGION}/{SERVICE}/aws4_request");
     let string_to_sign =
         format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_request_hash}");
@@ -955,7 +1146,7 @@ fn classify_gcs_hmac_response(status: StatusCode, body: &str) -> RawValidationOu
     }
 }
 
-async fn validate_gcs_hmac(globals: &Object, client: &Client) -> Result<RawValidationOutcome> {
+fn validate_gcs_hmac(globals: &Object, client: &Client) -> Result<RawValidationOutcome> {
     let access_id =
         string_var(globals, "GCS_ACCESS_ID").ok_or_else(|| anyhow!("missing GCS_ACCESS_ID"))?;
     let secret = string_var(globals, "TOKEN").ok_or_else(|| anyhow!("missing TOKEN"))?;
@@ -967,14 +1158,13 @@ async fn validate_gcs_hmac(globals: &Object, client: &Client) -> Result<RawValid
         .header("X-Amz-Date", headers.amz_date)
         .header("Authorization", headers.authorization)
         .send()
-        .await
         .context("GCS HMAC validation request failed")?;
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = response.text().unwrap_or_default();
     Ok(classify_gcs_hmac_response(status, &body))
 }
 
-async fn validate_ftp(
+fn validate_ftp(
     globals: &Object,
     use_lax_tls: bool,
     allow_internal_ips: bool,
@@ -994,18 +1184,18 @@ async fn validate_ftp(
     let scheme = url.scheme().to_ascii_lowercase();
 
     let mut stream = if scheme == "ftp" {
-        BufStream::new(connect_plain(host, url.port().unwrap_or(21), allow_internal_ips).await?)
+        SyncBufStream::new(connect_plain(host, url.port().unwrap_or(21), allow_internal_ips)?)
     } else {
         let port = url.port().unwrap_or(990);
         if url.port().unwrap_or(990) == 990 {
-            BufStream::new(connect_tls(host, port, use_lax_tls, allow_internal_ips).await?)
+            SyncBufStream::new(connect_tls(host, port, use_lax_tls, allow_internal_ips)?)
         } else {
-            let tcp = connect_tcp_raw(host, port, allow_internal_ips).await?;
-            let mut plain = BufStream::new(tcp);
-            let _ = read_ftp_reply(&mut plain).await?;
-            plain.write_all(b"AUTH TLS\r\n").await?;
-            plain.flush().await?;
-            let (code, auth_body) = read_ftp_reply(&mut plain).await?;
+            let tcp = connect_tcp_raw(host, port, allow_internal_ips)?;
+            let mut plain = SyncBufStream::new(tcp);
+            let _ = read_ftp_reply(&mut plain)?;
+            plain.write_all(b"AUTH TLS\r\n")?;
+            plain.flush()?;
+            let (code, auth_body) = read_ftp_reply(&mut plain)?;
             if code != 234 {
                 return Ok(RawValidationOutcome {
                     valid: false,
@@ -1014,20 +1204,22 @@ async fn validate_ftp(
                 });
             }
             let tcp = plain.into_inner();
+            let deadline = effective_timeout(RAW_CONNECT_TIMEOUT).map(|d| Instant::now() + d);
+            tcp.set_io_timeout(Some(RAW_CONNECT_TIMEOUT));
             let server_name = ServerName::try_from(host.to_string())
                 .map_err(|_| anyhow!("invalid TLS host: {host}"))?;
             let tls =
-                timeout(RAW_CONNECT_TIMEOUT, tls_connector(use_lax_tls)?.connect(server_name, tcp))
-                    .await
-                    .context("TLS handshake timed out")??;
-            BufStream::new(Box::new(tls) as DynStream)
+                connect_rustls_stream(tls_client_config(use_lax_tls)?, server_name, tcp, deadline)
+                    .context("TLS handshake failed")?;
+            tls.set_io_timeout(Some(Duration::from_secs(10)));
+            SyncBufStream::new(Box::new(tls) as DynStream)
         }
     };
 
-    let _ = read_ftp_reply(&mut stream).await?;
-    stream.write_all(format!("USER {username}\r\n").as_bytes()).await?;
-    stream.flush().await?;
-    let (user_code, user_body) = read_ftp_reply(&mut stream).await?;
+    let _ = read_ftp_reply(&mut stream)?;
+    stream.write_all(format!("USER {username}\r\n").as_bytes())?;
+    stream.flush()?;
+    let (user_code, user_body) = read_ftp_reply(&mut stream)?;
     if user_code == 230 {
         return Ok(RawValidationOutcome { valid: true, status: StatusCode::OK, body: user_body });
     }
@@ -1039,11 +1231,11 @@ async fn validate_ftp(
         });
     }
 
-    stream.write_all(format!("PASS {password}\r\n").as_bytes()).await?;
-    stream.flush().await?;
-    let (pass_code, pass_body) = read_ftp_reply(&mut stream).await?;
-    let _ = stream.write_all(b"QUIT\r\n").await;
-    let _ = stream.flush().await;
+    stream.write_all(format!("PASS {password}\r\n").as_bytes())?;
+    stream.flush()?;
+    let (pass_code, pass_body) = read_ftp_reply(&mut stream)?;
+    let _ = stream.write_all(b"QUIT\r\n");
+    let _ = stream.flush();
 
     Ok(RawValidationOutcome {
         valid: pass_code == 230,
@@ -1056,47 +1248,58 @@ const MAX_RAW_LINE_BYTES: usize = 64 * 1024;
 const MAX_FTP_REPLY_LINES: usize = 512;
 const MAX_FTP_REPLY_BYTES: usize = 128 * 1024;
 
-async fn read_bounded_line<S>(
-    stream: &mut BufStream<S>,
+fn read_bounded_line<S>(
+    stream: &mut SyncBufStream<S>,
     max_bytes: usize,
     timeout_msg: &'static str,
 ) -> Result<Option<String>>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: SyncStream,
 {
     let mut buf = Vec::new();
-    let deadline = Duration::from_secs(10);
-    timeout(deadline, async {
-        loop {
-            let available = stream.fill_buf().await?;
-            if available.is_empty() {
-                return Ok::<_, std::io::Error>(());
+    let deadline = effective_timeout(Duration::from_secs(10)).map(|d| Instant::now() + d);
+    loop {
+        if let Some(end) = deadline {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(anyhow!(timeout_msg));
             }
-            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                let take = pos + 1;
-                if buf.len().saturating_add(take) > max_bytes {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("line exceeded {max_bytes} byte limit"),
-                    ));
-                }
-                buf.extend_from_slice(&available[..take]);
-                stream.consume(take);
-                return Ok(());
-            }
-            let take = available.len();
-            if buf.len().saturating_add(take) > max_bytes {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("line exceeded {max_bytes} byte limit"),
-                ));
-            }
-            buf.extend_from_slice(available);
-            stream.consume(take);
+            stream.get_ref().set_io_timeout(Some(remaining));
+        } else {
+            stream.get_ref().set_io_timeout(None);
         }
-    })
-    .await
-    .context(timeout_msg)??;
+        let available = match stream.fill_buf() {
+            Ok(avail) => avail,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(anyhow::Error::new(err).context(timeout_msg));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(anyhow!("line exceeded {max_bytes} byte limit"));
+            }
+            buf.extend_from_slice(&available[..take]);
+            stream.consume(take);
+            break;
+        }
+        let take = available.len();
+        if buf.len().saturating_add(take) > max_bytes {
+            return Err(anyhow!("line exceeded {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(available);
+        stream.consume(take);
+    }
 
     if buf.is_empty() {
         return Ok(None);
@@ -1104,17 +1307,16 @@ where
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-async fn read_ftp_reply<S>(stream: &mut BufStream<S>) -> Result<(u16, String)>
+fn read_ftp_reply<S>(stream: &mut SyncBufStream<S>) -> Result<(u16, String)>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: SyncStream,
 {
     let mut body = String::new();
     let mut code_prefix: Option<[u8; 3]> = None;
 
     for _ in 0..MAX_FTP_REPLY_LINES {
         let Some(line) =
-            read_bounded_line(stream, MAX_RAW_LINE_BYTES, "FTP server did not reply in time")
-                .await?
+            read_bounded_line(stream, MAX_RAW_LINE_BYTES, "FTP server did not reply in time")?
         else {
             return Err(anyhow!("FTP server closed the connection"));
         };
@@ -1152,7 +1354,7 @@ where
     Err(anyhow!("FTP reply exceeded {MAX_FTP_REPLY_LINES} line limit"))
 }
 
-async fn validate_kraken(globals: &Object, client: &Client) -> Result<RawValidationOutcome> {
+fn validate_kraken(globals: &Object, client: &Client) -> Result<RawValidationOutcome> {
     let api_key =
         string_var(globals, "KRAKEN_API_KEY").ok_or_else(|| anyhow!("missing KRAKEN_API_KEY"))?;
     let api_secret = string_var(globals, "TOKEN").ok_or_else(|| anyhow!("missing TOKEN"))?;
@@ -1160,18 +1362,13 @@ async fn validate_kraken(globals: &Object, client: &Client) -> Result<RawValidat
 
     let nonce = current_unix_millis();
     let body = format!("nonce={nonce}");
-    let mut sha = Sha256::new();
-    sha.update(format!("{nonce}{body}").as_bytes());
-    let shasum = sha.finalize();
+    let shasum = super::crypto_hash::sha256(format!("{nonce}{body}").as_bytes());
 
     let path = "/0/private/Balance";
-    let mut mac = <Hmac<Sha512> as KeyInit>::new_from_slice(&secret)
-        .map_err(|e| anyhow!("invalid HMAC key: {e}"))?;
     let mut payload = Vec::with_capacity(path.len() + shasum.len());
     payload.extend_from_slice(path.as_bytes());
     payload.extend_from_slice(&shasum);
-    mac.update(&payload);
-    let signature = B64.encode(mac.finalize().into_bytes());
+    let signature = B64.encode(super::crypto_hash::hmac_sha512(&secret, &payload));
 
     let resp = client
         .post(format!("https://api.kraken.com{path}"))
@@ -1180,11 +1377,10 @@ async fn validate_kraken(globals: &Object, client: &Client) -> Result<RawValidat
         .header("API-Sign", signature)
         .body(body)
         .send()
-        .await
         .context("Kraken validation request failed")?;
 
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp.text().unwrap_or_default();
     let valid = status == StatusCode::OK && body.contains(r#""error":[]"#);
 
     Ok(RawValidationOutcome { valid, status, body })
@@ -1269,10 +1465,10 @@ fn decode_ber_int(bytes: &[u8]) -> Result<i64> {
     Ok(acc)
 }
 
-async fn read_ldap_message<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
+fn read_ldap_message<S: Read>(stream: &mut S) -> Result<Vec<u8>> {
     const MAX_LDAP_MESSAGE_BYTES: usize = 64 * 1024;
     let mut header = [0u8; 2];
-    stream.read_exact(&mut header).await.context("failed to read LDAP message header")?;
+    stream.read_exact(&mut header).context("failed to read LDAP message header")?;
     if header[0] != 0x30 {
         return Err(anyhow!("unexpected LDAP message tag 0x{:02x}", header[0]));
     }
@@ -1284,17 +1480,14 @@ async fn read_ldap_message<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u
             return Err(anyhow!("unsupported LDAP message length byte 0x{:02x}", header[1]));
         }
         let mut len_buf = [0u8; 4];
-        stream
-            .read_exact(&mut len_buf[..count])
-            .await
-            .context("failed to read LDAP message length")?;
+        stream.read_exact(&mut len_buf[..count]).context("failed to read LDAP message length")?;
         len_buf[..count].iter().fold(0usize, |acc, &b| (acc << 8) | b as usize)
     };
     if len > MAX_LDAP_MESSAGE_BYTES {
         return Err(anyhow!("LDAP response exceeds maximum size ({len} bytes)"));
     }
     let mut body = vec![0u8; len];
-    stream.read_exact(&mut body).await.context("failed to read LDAP message body")?;
+    stream.read_exact(&mut body).context("failed to read LDAP message body")?;
     Ok(body)
 }
 
@@ -1331,31 +1524,29 @@ fn parse_ldap_bind_response(msg_body: &[u8]) -> Result<(i64, Option<(i64, String
     Ok((msg_id, Some((result_code, diagnostic))))
 }
 
-async fn ldap_simple_bind_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+fn ldap_simple_bind_on_stream<S: SyncStream>(
     stream: &mut S,
     bind_dn: &str,
     password: &str,
 ) -> Result<(i64, String)> {
     let req = encode_ldap_simple_bind(1, bind_dn, password);
-    timeout(Duration::from_secs(10), async {
-        stream.write_all(&req).await.context("failed to write LDAP BindRequest")?;
-        stream.flush().await.context("failed to flush LDAP BindRequest")?;
-        for _ in 0..4 {
-            let msg_body = read_ldap_message(stream).await?;
-            let (msg_id, bind_resp) = parse_ldap_bind_response(&msg_body)?;
-            if msg_id == 1
-                && let Some(result) = bind_resp
-            {
-                return Ok(result);
-            }
+    let deadline = effective_timeout(Duration::from_secs(10)).map(|d| Instant::now() + d);
+    let mut bounded = DeadlineRef::new(stream, deadline);
+    bounded.write_all(&req).context("failed to write LDAP BindRequest")?;
+    bounded.flush().context("failed to flush LDAP BindRequest")?;
+    for _ in 0..4 {
+        let msg_body = read_ldap_message(&mut bounded)?;
+        let (msg_id, bind_resp) = parse_ldap_bind_response(&msg_body)?;
+        if msg_id == 1
+            && let Some(result) = bind_resp
+        {
+            return Ok(result);
         }
-        Err(anyhow!("LDAP server did not return BindResponse for messageID 1"))
-    })
-    .await
-    .context("LDAP bind timed out")?
+    }
+    Err(anyhow!("LDAP server did not return BindResponse for messageID 1"))
 }
 
-async fn validate_ldap(
+fn validate_ldap(
     globals: &Object,
     use_lax_tls: bool,
     allow_internal_ips: bool,
@@ -1378,13 +1569,12 @@ async fn validate_ldap(
 
     let ldap_url = format!("{scheme}://{host}:{port}");
     let mut stream = connect_from_url(&url, 636, 389, use_lax_tls, allow_internal_ips)
-        .await
         .with_context(|| format!("failed to connect to LDAP server {ldap_url}"))?;
 
-    let bind_result = ldap_simple_bind_on_stream(&mut stream, &bind_dn, &password).await;
+    let bind_result = ldap_simple_bind_on_stream(&mut stream, &bind_dn, &password);
     // Best-effort RFC 4511 UnbindRequest (messageID = 2, [APPLICATION 2] NULL).
-    let _ = stream.write_all(&[0x30, 0x05, 0x02, 0x01, 0x02, 0x42, 0x00]).await;
-    let _ = stream.shutdown().await;
+    let _ = stream.write_all(&[0x30, 0x05, 0x02, 0x01, 0x02, 0x42, 0x00]);
+    stream.shutdown_both();
 
     match bind_result {
         Ok((0, _)) => Ok(RawValidationOutcome {
@@ -1408,7 +1598,7 @@ async fn validate_ldap(
     }
 }
 
-async fn validate_rabbitmq(
+fn validate_rabbitmq(
     globals: &Object,
     use_lax_tls: bool,
     allow_internal_ips: bool,
@@ -1420,13 +1610,17 @@ async fn validate_rabbitmq(
     let password =
         decode_userinfo(url.password().ok_or_else(|| anyhow!("AMQP URI is missing password"))?);
 
-    let mut stream = connect_from_url(&url, 5671, 5672, use_lax_tls, allow_internal_ips).await?;
-    timeout(Duration::from_secs(10), stream.write_all(b"AMQP\x00\x00\x09\x01"))
-        .await
-        .context("failed to write AMQP protocol header")??;
-    timeout(Duration::from_secs(10), stream.flush()).await.context("flush timed out")??;
+    let mut stream = connect_from_url(&url, 5671, 5672, use_lax_tls, allow_internal_ips)?;
+    let deadline = effective_timeout(Duration::from_secs(10)).map(|d| Instant::now() + d);
+    {
+        let mut bounded = DeadlineRef::new(&mut *stream, deadline);
+        bounded
+            .write_all(b"AMQP\x00\x00\x09\x01")
+            .context("failed to write AMQP protocol header")?;
+        bounded.flush().context("flush timed out")?;
+    }
 
-    let (_, _, start_payload) = read_amqp_frame(&mut stream).await?;
+    let (_, _, start_payload) = read_amqp_frame(&mut stream, deadline)?;
     let (class_id, method_id) = amqp_method_ids(&start_payload)?;
     if class_id != 10 || method_id != 10 {
         return Ok(RawValidationOutcome {
@@ -1437,12 +1631,13 @@ async fn validate_rabbitmq(
     }
 
     let start_ok = build_amqp_start_ok_frame(&username, &password);
-    timeout(Duration::from_secs(10), stream.write_all(&start_ok))
-        .await
-        .context("failed to write AMQP start-ok frame")??;
-    timeout(Duration::from_secs(10), stream.flush()).await.context("flush timed out")??;
+    {
+        let mut bounded = DeadlineRef::new(&mut *stream, deadline);
+        bounded.write_all(&start_ok).context("failed to write AMQP start-ok frame")?;
+        bounded.flush().context("flush timed out")?;
+    }
 
-    let (_, _, next_payload) = read_amqp_frame(&mut stream).await?;
+    let (_, _, next_payload) = read_amqp_frame(&mut stream, deadline)?;
     let (class_id, method_id) = amqp_method_ids(&next_payload)?;
     let valid = class_id == 10 && method_id == 30;
     Ok(RawValidationOutcome {
@@ -1483,11 +1678,13 @@ fn build_amqp_start_ok_frame(username: &str, password: &str) -> Vec<u8> {
 
 const MAX_AMQP_FRAME_SIZE: usize = 1024 * 1024;
 
-async fn read_amqp_frame(stream: &mut DynStream) -> Result<(u8, u16, Vec<u8>)> {
+fn read_amqp_frame(
+    stream: &mut DynStream,
+    deadline: Option<Instant>,
+) -> Result<(u8, u16, Vec<u8>)> {
+    let mut bounded = DeadlineRef::new(&mut **stream, deadline);
     let mut header = [0u8; 7];
-    timeout(Duration::from_secs(10), stream.read_exact(&mut header))
-        .await
-        .context("timed out while reading AMQP frame header")??;
+    bounded.read_exact(&mut header).context("timed out while reading AMQP frame header")?;
     let frame_type = header[0];
     let channel = u16::from_be_bytes([header[1], header[2]]);
     let size = u32::from_be_bytes([header[3], header[4], header[5], header[6]]) as usize;
@@ -1495,13 +1692,9 @@ async fn read_amqp_frame(stream: &mut DynStream) -> Result<(u8, u16, Vec<u8>)> {
         return Err(anyhow!("AMQP frame size {size} exceeds limit ({MAX_AMQP_FRAME_SIZE} bytes)"));
     }
     let mut payload = vec![0u8; size];
-    timeout(Duration::from_secs(10), stream.read_exact(&mut payload))
-        .await
-        .context("timed out while reading AMQP frame payload")??;
+    bounded.read_exact(&mut payload).context("timed out while reading AMQP frame payload")?;
     let mut end = [0u8; 1];
-    timeout(Duration::from_secs(10), stream.read_exact(&mut end))
-        .await
-        .context("timed out while reading AMQP frame terminator")??;
+    bounded.read_exact(&mut end).context("timed out while reading AMQP frame terminator")?;
     if end[0] != 0xCE {
         return Err(anyhow!("invalid AMQP frame terminator"));
     }
@@ -1515,7 +1708,7 @@ fn amqp_method_ids(payload: &[u8]) -> Result<(u16, u16)> {
     Ok((u16::from_be_bytes([payload[0], payload[1]]), u16::from_be_bytes([payload[2], payload[3]])))
 }
 
-async fn validate_redis(
+fn validate_redis(
     globals: &Object,
     use_lax_tls: bool,
     allow_internal_ips: bool,
@@ -1536,7 +1729,7 @@ async fn validate_redis(
     };
 
     let mut stream =
-        BufStream::new(connect_from_url(&url, 6380, 6379, use_lax_tls, allow_internal_ips).await?);
+        SyncBufStream::new(connect_from_url(&url, 6380, 6379, use_lax_tls, allow_internal_ips)?);
     let auth_cmd = if username.is_empty() {
         format!("*2\r\n$4\r\nAUTH\r\n${}\r\n{}\r\n", password.len(), password)
     } else {
@@ -1548,9 +1741,9 @@ async fn validate_redis(
             password
         )
     };
-    stream.write_all(auth_cmd.as_bytes()).await?;
-    stream.flush().await?;
-    let auth_reply = read_resp_line(&mut stream).await?;
+    stream.write_all(auth_cmd.as_bytes())?;
+    stream.flush()?;
+    let auth_reply = read_resp_line(&mut stream)?;
     if !auth_reply.starts_with("+OK") {
         return Ok(RawValidationOutcome {
             valid: false,
@@ -1559,9 +1752,9 @@ async fn validate_redis(
         });
     }
 
-    stream.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
-    stream.flush().await?;
-    let ping_reply = read_resp_line(&mut stream).await?;
+    stream.write_all(b"*1\r\n$4\r\nPING\r\n")?;
+    stream.flush()?;
+    let ping_reply = read_resp_line(&mut stream)?;
     Ok(RawValidationOutcome {
         valid: ping_reply.starts_with("+PONG"),
         status: if ping_reply.starts_with("+PONG") {
@@ -1573,12 +1766,11 @@ async fn validate_redis(
     })
 }
 
-async fn read_resp_line<S>(stream: &mut BufStream<S>) -> Result<String>
+fn read_resp_line<S>(stream: &mut SyncBufStream<S>) -> Result<String>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: SyncStream,
 {
-    Ok(read_bounded_line(stream, MAX_RAW_LINE_BYTES, "Redis server did not reply in time")
-        .await?
+    Ok(read_bounded_line(stream, MAX_RAW_LINE_BYTES, "Redis server did not reply in time")?
         .unwrap_or_default())
 }
 
@@ -1814,21 +2006,21 @@ mod tests {
         ber_tlv(0x30, &msg_body)
     }
 
-    #[tokio::test]
-    async fn ldap_simple_bind_ber_roundtrip_success_and_invalid_creds() {
-        use tokio::net::TcpListener;
+    #[test]
+    fn ldap_simple_bind_ber_roundtrip_success_and_invalid_creds() {
+        use std::net::TcpListener;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let long_dn = format!("cn={},dc=example,dc=com", "a".repeat(160));
         let expected_dn = long_dn.clone();
 
-        let server = tokio::spawn(async move {
+        let server = std::thread::spawn(move || {
             for (expected_pass, rc, diag) in
                 [("correct-secret", 0u8, ""), ("wrong-secret", 49u8, "Invalid credentials")]
             {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let body = read_ldap_message(&mut sock).await.unwrap();
+                let (mut sock, _) = listener.accept().unwrap();
+                let body = read_ldap_message(&mut sock).unwrap();
                 let (id_tag, id_val, rest) = decode_ber_tlv(&body).unwrap();
                 assert_eq!(id_tag, 0x02);
                 assert_eq!(decode_ber_int(id_val).unwrap(), 1);
@@ -1845,7 +2037,7 @@ mod tests {
                 assert_eq!(std::str::from_utf8(auth_val).unwrap(), expected_pass);
 
                 let resp = build_mock_ldap_bind_response(1, rc, diag);
-                sock.write_all(&resp).await.unwrap();
+                sock.write_all(&resp).unwrap();
             }
         });
 
@@ -1856,7 +2048,7 @@ mod tests {
         );
         ok_globals.insert("LDAP_BIND_DN".into(), liquid::model::Value::scalar(long_dn.clone()));
         ok_globals.insert("LDAP_PASSWORD".into(), liquid::model::Value::scalar("correct-secret"));
-        let ok_outcome = validate_ldap(&ok_globals, false, true).await.unwrap();
+        let ok_outcome = validate_ldap(&ok_globals, false, true).unwrap();
         assert!(ok_outcome.valid);
         assert_eq!(ok_outcome.status, StatusCode::OK);
 
@@ -1867,12 +2059,12 @@ mod tests {
         );
         bad_globals.insert("LDAP_BIND_DN".into(), liquid::model::Value::scalar(long_dn));
         bad_globals.insert("LDAP_PASSWORD".into(), liquid::model::Value::scalar("wrong-secret"));
-        let bad_outcome = validate_ldap(&bad_globals, false, true).await.unwrap();
+        let bad_outcome = validate_ldap(&bad_globals, false, true).unwrap();
         assert!(!bad_outcome.valid);
         assert_eq!(bad_outcome.status, StatusCode::UNAUTHORIZED);
         assert!(bad_outcome.body.contains("Invalid credentials"));
 
-        server.await.unwrap();
+        server.join().unwrap();
     }
 
     #[test]
@@ -1892,14 +2084,14 @@ mod tests {
         assert!(raw_validation_target_url("gcp_api_key", &globals).unwrap().is_none());
     }
 
-    #[tokio::test]
-    async fn ftp_rejects_crlf_injection_and_blocks_internal_ips() {
+    #[test]
+    fn ftp_rejects_crlf_injection_and_blocks_internal_ips() {
         let mut globals = Object::new();
         globals.insert(
             "TOKEN".into(),
             liquid::model::Value::scalar("ftp://user%0d%0aQUIT:pass@127.0.0.1:21"),
         );
-        let Err(err) = validate_ftp(&globals, false, true).await else {
+        let Err(err) = validate_ftp(&globals, false, true) else {
             panic!("expected CRLF rejection");
         };
         assert!(err.to_string().contains("control characters"), "unexpected err: {err}");
@@ -1907,7 +2099,7 @@ mod tests {
         let mut internal_globals = Object::new();
         internal_globals
             .insert("TOKEN".into(), liquid::model::Value::scalar("ftp://user:pass@127.0.0.1:21"));
-        let Err(err) = validate_ftp(&internal_globals, false, false).await else {
+        let Err(err) = validate_ftp(&internal_globals, false, false) else {
             panic!("expected SSRF rejection");
         };
         assert!(err.to_string().contains("SSRF protection"), "unexpected err: {err}");

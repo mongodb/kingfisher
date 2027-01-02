@@ -18,8 +18,8 @@ fn database() -> Arc<RulesDatabase> {
 #[test]
 fn public_record_match_keeps_the_vector_based_embedding_signature() {
     use kingfisher_core::OffsetSpan;
+    use kingfisher_core::fx_hash::FxHashMap;
     use kingfisher_scanner::primitives::record_match;
-    use rustc_hash::FxHashMap;
 
     let mut spans: FxHashMap<usize, Vec<OffsetSpan>> = FxHashMap::default();
     assert!(record_match(&mut spans, 7, OffsetSpan { start: 2, end: 8 }));
@@ -98,7 +98,7 @@ fn filter_errors_are_not_empty_successes_for_bytes_or_base64() {
 #[test]
 fn pool_reentrancy_returns_an_error_and_recovers() {
     let database = database();
-    let pool = ScannerPool::new(Arc::new(database.vectorscan_db().clone()));
+    let pool = ScannerPool::new(database);
     pool.try_with(|_| assert!(pool.try_with(|_| ()).is_err())).unwrap();
     assert!(pool.try_with(|_| ()).is_ok());
 }
@@ -158,14 +158,6 @@ fn indexed_confirmation_preserves_alternatives_multiline_and_locations() {
         .unwrap(),
     );
     let input = b"prefix\nsecret_abcd1234\nalternate_1234abcd\nordinary";
-    // Endpoint confirmation cannot return an earlier line just because (?m) is enabled.
-    let index =
-        kingfisher_scanner::primitives::CandidateMatchIndex::new(&db.anchored_regexes()[0], input);
-    assert!(
-        index
-            .captures(&db.anchored_regexes()[0], db.endpoint_regex(0), input, 0)
-            .all(|captures| captures.get(0).unwrap().end() != input.len())
-    );
     let findings = Scanner::with_config(
         db,
         ScannerConfig { enable_base64_decoding: false, ..Default::default() },
@@ -186,20 +178,8 @@ fn repeated_hex_candidates_are_confirmed_once_and_still_filtered() {
     let original = rules.rules.remove("betterleaks.alibaba-sts-access-key-secret").unwrap();
     let input = "key: 0123456789abcdef13579bdf02468ace\n".repeat(2500);
     let db = Arc::new(RulesDatabase::from_rules(vec![Rule::new(original.clone())]).unwrap());
-    // This deterministic work-count assertion guards against the quadratic capture loop.
-    assert_eq!(db.anchored_regexes()[0].captures_iter(input.as_bytes()).count(), 2500);
-    let index = kingfisher_scanner::primitives::CandidateMatchIndex::new(
-        &db.anchored_regexes()[0],
-        input.as_bytes(),
-    );
-    assert_eq!(
-        index
-            .captures(&db.anchored_regexes()[0], db.endpoint_regex(0), input.as_bytes(), 0)
-            .count(),
-        1
-    );
     let scanner = Scanner::new(db);
-    // Keyword rejection must not cause repeated confirmation-window widening.
+    // Keyword rejection suppresses all candidates before confirmation.
     assert!(scanner.scan_bytes(input.as_bytes()).unwrap().is_empty());
     // Include provider context so the next scans exercise the content filter,
     // rather than rejecting the synthetic fixture at the keyword gate.
@@ -264,7 +244,8 @@ fn indexed_confirmation_does_not_merge_lazy_matches_or_add_overlapping_alternati
             vec!["BEGIN alpha END", "BEGIN beta END"],
         ),
         (r"(ab)|(bc)", "abc", vec!["ab"]),
-        (r"(z)|(ar)|(bar$)", "zbar!", vec!["bar"]),
+        (r"(z)|(ar)|(bar$)", "zbar!", vec!["ar"]),
+        (r"(z)|(ar)|(bar$)", "zbar", vec!["bar"]),
     ] {
         let db = Arc::new(
             RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
@@ -409,7 +390,6 @@ fn bounded_fixed_width_runs_preserve_matches_beyond_initial_window() {
         ))])
         .unwrap(),
     );
-    assert_eq!(db.confirmation_match_maximum_len(0), Some(3));
     let scanner = Scanner::with_config(
         db,
         ScannerConfig { enable_base64_decoding: false, ..Default::default() },
@@ -516,7 +496,6 @@ fn indexed_dense_confirmation_preserves_widened_delimiter_runs() {
         ))])
         .unwrap(),
     );
-    assert!(db.confirmation_maximum_len(0).is_some());
     let scanner = Scanner::with_config(
         db,
         ScannerConfig { enable_base64_decoding: false, ..Default::default() },
@@ -537,17 +516,4 @@ fn indexed_dense_confirmation_preserves_widened_delimiter_runs() {
         assert_eq!((finding.location.start_offset, finding.location.end_offset), (start, end));
         assert_eq!(finding.secret, input[start..end]);
     }
-}
-
-#[test]
-fn legacy_confirmation_enum_remains_exhaustively_matchable() {
-    use kingfisher_scanner::primitives::{CandidateMatchIndex, ConfirmationCaptures};
-    let regex = RuleSyntax::new("acme.legacy", "Legacy", "(ab)").as_regex().unwrap();
-    let input = b"ab ab";
-    let index = CandidateMatchIndex::new(&regex, input);
-    let count = match index.captures(&regex, None, input, 0) {
-        ConfirmationCaptures::One(captures) => usize::from(captures.is_some()),
-        ConfirmationCaptures::Search(captures) => captures.count(),
-    };
-    assert_eq!(count, 2);
 }

@@ -9,6 +9,7 @@
 use core::ops::Range;
 use std::cell::{Cell, RefCell};
 
+#[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +25,8 @@ impl OffsetPoint {
 }
 
 /// A span defined by two byte offsets (half-open interval `[start, end)`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct OffsetSpan {
     pub start: usize,
     pub end: usize,
@@ -72,7 +74,8 @@ impl OffsetSpan {
 }
 
 /// A point in source text (1-indexed line, 0-indexed byte column).
-#[derive(Debug, PartialEq, Eq, Hash, Copy, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, PartialEq, Eq, Hash, Copy, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct SourcePoint {
     pub line: usize,
     pub column: usize,
@@ -85,7 +88,8 @@ impl std::fmt::Display for SourcePoint {
 }
 
 /// A span between two source points (closed interval).
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct SourceSpan {
     pub start: SourcePoint,
     pub end: SourcePoint,
@@ -162,7 +166,8 @@ impl<'a> LocationMapping<'a> {
 }
 
 /// Compact representation of a source span to reduce per-match footprint.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct CompactSourceSpan {
     pub start_line: u32,
     pub start_column: u32,
@@ -202,17 +207,15 @@ impl CompactSourceSpan {
 }
 
 /// Combined byte offset and source location information.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct Location {
     /// The byte offset span.
     pub offset_span: OffsetSpan,
     /// The optional source (line/column) span.
-    #[serde(
-        default,
-        serialize_with = "serialize_compact_source_span",
-        deserialize_with = "deserialize_compact_source_span"
-    )]
-    #[schemars(with = "SourceSpan")]
+    #[serde(default, deserialize_with = "deserialize_compact_source_span")]
+    #[cfg_attr(feature = "schemars", serde(serialize_with = "serialize_compact_source_span"))]
+    #[cfg_attr(feature = "schemars", schemars(with = "SourceSpan"))]
     pub source_span: Option<CompactSourceSpan>,
 }
 
@@ -254,6 +257,7 @@ impl Location {
     }
 }
 
+#[cfg(feature = "schemars")]
 fn serialize_compact_source_span<S>(
     span: &Option<CompactSourceSpan>,
     serializer: S,

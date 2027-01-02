@@ -130,7 +130,6 @@ jobs:
               cmp LICENSE "$dir/notices/LICENSE"
               cmp NOTICE "$dir/notices/NOTICE"
               cmp third-party/cli/THIRD_PARTY_NOTICES "$dir/notices/THIRD_PARTY_NOTICES"
-              cmp third-party/kingfisher-vectorscan/NOTICE "$dir/notices/kingfisher-vectorscan-NOTICE"
             fi
           done
 

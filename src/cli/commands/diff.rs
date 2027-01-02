@@ -2,11 +2,9 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, ValueEnum};
-
 use super::output::OutputArgs;
 
-#[derive(Args, Debug)]
+#[derive(Debug)]
 pub struct DiffArgs {
     /// Earlier Kingfisher JSON or JSONL report, or an earlier JSON diff
     pub previous: PathBuf,
@@ -14,13 +12,18 @@ pub struct DiffArgs {
     /// Current Kingfisher JSON or JSONL scan report
     pub current: PathBuf,
 
-    #[command(flatten)]
     pub output: OutputArgs<DiffFormat>,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffFormat {
     Pretty,
     Json,
     Toon,
 }
+
+crate::cli::impl_cli_enum!(DiffFormat {
+    Pretty => "pretty",
+    Json => "json",
+    Toon => "toon",
+});

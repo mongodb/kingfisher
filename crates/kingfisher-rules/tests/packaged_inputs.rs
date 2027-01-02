@@ -2,13 +2,14 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use sha2::{Digest, Sha256};
+use aws_lc_rs::digest::{self, SHA256};
 
 struct GitFixture(PathBuf);
 
 impl GitFixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("kingfisher-inputs-{}", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir()
+            .join(format!("kingfisher-inputs-{}", kingfisher_rules::crypto::uuid_v4()));
         std::fs::create_dir(&path).unwrap();
         let fixture = Self(path);
         let output = fixture.git().args(["init", "--quiet"]).output().unwrap();
@@ -64,7 +65,7 @@ fn git_preserves_the_pinned_compressed_wordlist_bytes() {
         serde_json::from_str(include_str!("../generated/provenance.json")).unwrap();
     let path = "crates/kingfisher-rules/data/betterleaks-words.txt.gz";
     assert_eq!(
-        hex::encode(Sha256::digest(bytes)),
+        kingfisher_core::hex::encode(digest::digest(&SHA256, bytes)),
         provenance["artifact_sha256"][path].as_str().unwrap()
     );
     let mut decoded = String::new();

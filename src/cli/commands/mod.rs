@@ -10,6 +10,7 @@ pub mod gitlab;
 pub mod huggingface;
 pub mod inputs;
 pub mod output;
+pub mod redact;
 pub mod revoke;
 pub mod rules;
 pub mod scan;

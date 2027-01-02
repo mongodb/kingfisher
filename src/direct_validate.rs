@@ -4,7 +4,7 @@
 //! a rule's validator, bypassing the normal pattern-matching detection phase.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeSet, HashMap},
     io::{self, Read},
     sync::Arc,
     time::Duration,
@@ -12,10 +12,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use kingfisher_core::ValidationOutcome;
-use liquid::{Object, ValueView, model::Value};
-use reqwest::Client;
+use kingfisher_rules::liquid::{self, Object, ValueView, model::Value};
+use kingfisher_scanner::validation::http_client::{self, Client};
+use log::debug;
 use serde::Serialize;
-use tracing::debug;
 
 use crate::{
     cli::{commands::validate::ValidateArgs, global::GlobalArgs},
@@ -70,7 +70,7 @@ pub struct DirectValidationResult {
 /// Returns all matching rules, or an error if no rules match.
 pub(crate) fn find_rules_by_selector<'a>(
     selector: &str,
-    rules: &'a BTreeMap<String, Rule>,
+    rules: &'a HashMap<String, Rule>,
 ) -> Result<Vec<&'a Rule>> {
     let mut matches: Vec<&Rule> = Vec::new();
 
@@ -113,10 +113,11 @@ pub(crate) fn find_rules_by_selector<'a>(
         );
     }
 
+    kingfisher_core::sort_stable_by(&mut matches, |a, b| a.id().cmp(b.id()));
     Ok(matches)
 }
 
-fn find_validation_rule<'a>(selector: &str, rules: &'a BTreeMap<String, Rule>) -> Result<&'a Rule> {
+fn find_validation_rule<'a>(selector: &str, rules: &'a HashMap<String, Rule>) -> Result<&'a Rule> {
     let matches = find_rules_by_selector(selector, rules)?;
     if matches.len() > 1 {
         bail!(
@@ -251,7 +252,7 @@ pub(crate) fn build_globals(
         if i < auto_assign_vars.len() {
             let var_name = auto_assign_vars[i];
             debug!("Auto-assigning --arg '{}' to variable '{}'", arg_value, var_name);
-            globals.insert(var_name.clone().into(), Value::scalar(arg_value.clone()));
+            globals.insert(var_name.clone(), Value::scalar(arg_value.clone()));
         }
     }
 
@@ -268,7 +269,7 @@ pub(crate) fn build_globals(
             bail!("Variable name cannot be empty in '{}'", var);
         }
 
-        globals.insert(name.into(), Value::scalar(value));
+        globals.insert(name, Value::scalar(value));
     }
 
     crate::validation::parse_betterleaks_context_globals(&mut globals)?;
@@ -304,7 +305,7 @@ pub(crate) fn backfill_named_captures_from_secret(
         if let Some(matched) = captures.name(name)
             && let Ok(value) = std::str::from_utf8(matched.as_bytes())
         {
-            globals.insert(upper.into(), Value::scalar(value.to_string()));
+            globals.insert(upper, Value::scalar(value.to_string()));
         }
     }
 }
@@ -326,7 +327,7 @@ pub(crate) fn read_secret(secret_arg: Option<&str>) -> Result<String> {
 }
 
 /// Validate one explicitly selected rule after resolving its input variables.
-pub async fn run_direct_validation(
+pub fn run_direct_validation(
     args: &ValidateArgs,
     global_args: &GlobalArgs,
 ) -> Result<Vec<DirectValidationResult>> {
@@ -460,17 +461,15 @@ pub async fn run_direct_validation(
 
         // Check for missing variables and provide helpful error messages
         let missing_vars: Vec<&String> =
-            template_vars.iter().filter(|var| globals.get(var.as_str()).is_none()).collect();
+            template_vars.iter().filter(|var| !globals.contains_key(var.as_str())).collect();
 
         if !missing_vars.is_empty() && !matches!(validation, Validation::Http(_)) {
             // Build a map from variable name to the rule it depends on
-            let depends_on_map: BTreeMap<String, &str> = rule
-                .syntax()
-                .depends_on_rule
-                .iter()
-                .flatten()
-                .map(|dep| (dep.variable.to_uppercase(), dep.rule_id.as_str()))
-                .collect();
+            let mut depends_on_map: kingfisher_core::fx_hash::FxHashMap<String, &str> =
+                kingfisher_core::fx_hash::FxHashMap::default();
+            for dep in rule.syntax().depends_on_rule.iter().flatten() {
+                depends_on_map.insert(dep.variable.to_uppercase(), dep.rule_id.as_str());
+            }
 
             let mut error_parts = Vec::new();
             let mut var_hints = Vec::new();
@@ -495,10 +494,9 @@ pub async fn run_direct_validation(
         }
 
         if matches!(validation, Validation::Http(_)) {
-            let values = globals
-                .iter()
-                .map(|(name, value)| (name.to_string(), value.to_kstr().to_string()))
-                .collect();
+            let values = kingfisher_core::collect_btree_map(
+                globals.iter().map(|(name, value)| (name.to_string(), value.to_kstr().to_string())),
+            );
             let mut issues = Vec::new();
             kingfisher_scanner::validation::inspect_rule_validation(
                 &parser,
@@ -508,14 +506,13 @@ pub async fn run_direct_validation(
                 &mut issues,
             );
             if !issues.is_empty() {
-                let hints = issues
+                let mut hints: Vec<String> = issues
                     .iter()
                     .filter(|issue| issue.code == "missing_variable")
                     .filter_map(|issue| issue.variable.as_deref())
                     .map(|variable| format!("--var {variable}=<value>"))
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
+                    .collect();
+                kingfisher_core::sort_dedup(&mut hints);
                 let hint = if hints.is_empty() {
                     String::new()
                 } else {
@@ -554,7 +551,7 @@ pub async fn run_direct_validation(
             && should_rate_limit_validation(validation)
             && !matches!(validation, Validation::Http(_) | Validation::Betterleaks(_))
         {
-            limiter.wait_for_rule(&rule_id).await;
+            limiter.wait_for_rule(&rule_id);
         }
 
         // The shared engine returns explicit outcomes and credential-safe request
@@ -571,8 +568,7 @@ pub async fn run_direct_validation(
                 }))
                 .allow_internal_ips(allow_internal_ips)
                 .use_lax_tls(use_lax_tls)
-                .validate(rule, &globals)
-                .await;
+                .validate_sync(rule, &globals);
         let mut result = DirectValidationResult {
             rule_id: String::new(),
             rule_name: String::new(),
@@ -621,7 +617,7 @@ pub(crate) fn create_minimal_scan_args() -> crate::cli::commands::scan::ScanArgs
         rules::{RuleCacheArgs, RuleSpecifierArgs},
         scan::{ConfidenceLevel, ScanArgs},
     };
-    use url::Url;
+    use kingfisher_core::url::Url;
 
     ScanArgs {
         num_jobs: 1,
@@ -739,6 +735,7 @@ pub(crate) fn create_minimal_scan_args() -> crate::cli::commands::scan::ScanArgs
             extraction_depth: 2,
             exclude: Vec::new(),
             exclude_vendor: false,
+            exclude_tests: false,
             modified_after: None,
             no_binary: true,
         },
@@ -770,6 +767,7 @@ pub(crate) fn create_minimal_scan_args() -> crate::cli::commands::scan::ScanArgs
         no_inline_ignore: false,
         no_ignore_if_contains: false,
         no_safe_list: false,
+        ignore_expired_certs: false,
         view_report_port: 7890,
         view_report_address: "127.0.0.1".to_string(),
         alert_webhook: Vec::new(),
@@ -873,7 +871,7 @@ fn build_direct_http_client(
         .danger_accept_invalid_certs(use_lax_tls)
         .timeout(timeout)
         .user_agent(GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(http_client::redirect::Policy::none())
         .gzip(true)
         .deflate(true);
     if !allow_internal_ips {
@@ -896,17 +894,17 @@ mod tests {
         let url = format!("http://localhost:{}/probe", server.address().port());
 
         let blocked = build_direct_http_client(Duration::from_secs(5), false, false).unwrap();
-        assert!(blocked.get(&url).send().await.is_err());
+        assert!(blocked.get(&url).send().is_err());
         assert!(server.received_requests().await.unwrap().is_empty());
 
         let allowed = build_direct_http_client(Duration::from_secs(5), false, true).unwrap();
-        let resp = allowed.get(&url).send().await.unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let resp = allowed.get(&url).send().unwrap();
+        assert_eq!(resp.status(), http_client::StatusCode::OK);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
-    #[tokio::test]
-    async fn direct_http_credential_uri_preserves_sanitized_validator_errors() {
+    #[test]
+    fn direct_http_credential_uri_preserves_sanitized_validator_errors() {
         let mut syntax = selector_test_rule("private.uri").syntax().clone();
         syntax.validation = Some(Validation::CredentialUri);
         let rule = Rule::new(syntax);
@@ -917,8 +915,7 @@ mod tests {
             Value::scalar("http://alice:hunter2@example.com"),
         )]);
         let result = kingfisher_scanner::validation::ValidationEngine::new(&client, &parser)
-            .validate(&rule, &globals)
-            .await;
+            .validate_sync(&rule, &globals);
         assert_eq!(result.outcome, ValidationOutcome::Unavailable);
         assert!(!result.response_body.contains("hunter2"));
         assert!(!format!("{result:?}").contains("hunter2"));
@@ -955,7 +952,7 @@ mod tests {
 
     #[test]
     fn ambiguous_selector_lists_matches_and_exact_id_wins() {
-        let rules = BTreeMap::from_iter([
+        let rules = HashMap::from_iter([
             ("betterleaks.github-pat".into(), selector_test_rule("betterleaks.github-pat")),
             (
                 "betterleaks.github-pat-extra".into(),
@@ -973,7 +970,7 @@ mod tests {
 
     #[test]
     fn dotted_legacy_short_selector_resolves_kingfisher_rule() {
-        let rules = BTreeMap::from_iter([(
+        let rules = HashMap::from_iter([(
             "kingfisher.github.1".to_string(),
             selector_test_rule("kingfisher.github.1"),
         )]);
@@ -1012,8 +1009,8 @@ mod tests {
         assert_eq!(validation.components["aws-secret-access-key"], "AWS_SECRET_ACCESS_KEY");
     }
 
-    #[tokio::test]
-    async fn direct_betterleaks_validation_uses_neutral_components_and_skips_canaries() {
+    #[test]
+    fn direct_betterleaks_validation_uses_neutral_components_and_skips_canaries() {
         let args = ValidateArgs {
             rule: "betterleaks.aws-access-token".to_string(),
             secret: Some("AKIAXYZDQCEN4B6JSJQI".to_string()),
@@ -1028,7 +1025,7 @@ mod tests {
             format: "json".to_string(),
         };
 
-        let results = run_direct_validation(&args, &GlobalArgs::default()).await.unwrap();
+        let results = run_direct_validation(&args, &GlobalArgs::default()).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].validation_outcome, ValidationOutcome::Skipped);
         assert!(results[0].message.contains("(skip list entry)"));

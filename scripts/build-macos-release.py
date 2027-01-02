@@ -17,14 +17,52 @@ ROOT = Path(__file__).resolve().parents[1]
 MAX_BYTES = 30_000_000
 TARGETS = {"aarch64-apple-darwin": "arm64", "x86_64-apple-darwin": "x86_64"}
 C_UNWIND_FLAGS = "-fno-asynchronous-unwind-tables -fno-unwind-tables"
-COMMON_RUST_FLAGS = ("-Cforce-unwind-tables=no",)
-PGO_COLD_FLAGS = (
-    "-Cllvm-args=-pgso",
-    "-Cllvm-args=-pgso-cold-code-only",
-    "-Cllvm-args=-enable-machine-outliner=conservative-pgo",
+COMMON_RUST_FLAGS = (
+    "-Cforce-unwind-tables=no",
+    # On x86_64-apple-darwin LLVM defaults to --emit-dwarf-unwind=always, which emits
+    # ~20,000 empty 32-byte DWARF FDEs for frameless MachineOutliner stubs (~810 KiB).
+    # Restricting DWARF unwind to functions without compact unwind matches arm64 and
+    # cuts __eh_frame + __unwind_info back to ~63 KiB.
+    "-Cllvm-args=--emit-dwarf-unwind=no-compact-unwind",
+    "-Cllvm-args=--emit-compact-unwind-non-canonical",
+)
+NO_PGO_SIZE_FLAGS = (
+    "-Cllvm-args=-enable-machine-outliner",
+    "-Cllvm-args=-machine-outliner-reruns=2",
+    "-Cllvm-args=-outliner-leaf-descendants",
+    "-Cllvm-args=-enable-linkonceodr-outlining",
     "-Cllvm-args=-enable-merge-functions",
-    "-Cllvm-args=-hot-cold-split",
+    "-Cllvm-args=-mergefunc-use-aliases",
+    "-Cllvm-args=-enable-global-merge",
+    "-Cllvm-args=-global-merge-on-const",
+    "-Cllvm-args=--inline-threshold=5",
+)
+PGO_PREINLINE_FLAGS = (
+    "-Cllvm-args=--disable-preinline",
+)
+PGO_COLD_FLAGS = (
+    *PGO_PREINLINE_FLAGS,
+    "-Cllvm-args=-pgso",
+    "-Cllvm-args=-pgso-cold-code-only=false",
+    "-Cllvm-args=-pgso-cold-code-only-for-instr-pgo=false",
+    "-Cllvm-args=-pgso-lwss-only=false",
+    "-Cllvm-args=-pgso-cutoff-instr-prof=500000",
+    "-Cllvm-args=-profile-summary-cutoff-hot=500000",
+    "-Cllvm-args=-profile-summary-cutoff-cold=650000",
+    "-Cllvm-args=-icp-allow-hot-only",
+    "-Cllvm-args=-enable-machine-outliner",
+    "-Cllvm-args=-machine-outliner-reruns=2",
+    "-Cllvm-args=-outliner-leaf-descendants",
+    "-Cllvm-args=-enable-linkonceodr-outlining",
+    "-Cllvm-args=-enable-merge-functions",
+    "-Cllvm-args=-mergefunc-use-aliases",
+    "-Cllvm-args=-enable-global-merge",
+    "-Cllvm-args=-global-merge-on-const",
     "-Cllvm-args=-inline-cold-callsite-threshold=0",
+    "-Cllvm-args=--inline-threshold=5",
+    "-Cllvm-args=--inlinehint-threshold=5",
+    "-Cllvm-args=--locally-hot-callsite-threshold=5",
+    "-Cllvm-args=--hot-callsite-threshold=15",
 )
 
 
@@ -111,7 +149,7 @@ def remap_flags(sysroot):
 
 def with_c_unwind_flags(env, target):
     updated = dict(env)
-    # Strip C unwind tables without touching CXXFLAGS so Vectorscan C++ exceptions stay intact.
+    # Strip C unwind tables while leaving CXXFLAGS untouched for any C++ dependencies.
     for key in ("CFLAGS", f"CFLAGS_{target.replace('-', '_')}"):
         if key == "CFLAGS" or key in updated:
             existing = updated.get(key, "").strip()
@@ -188,7 +226,10 @@ def build(args, target_dir, instrument_dir, stage):
 
     lld_args = (
         ("-Cstrip=none", "-Clinker=/usr/bin/cc", f"-Clink-arg=--ld-path={linker}",
-         f"-Clink-arg={icf}")
+         f"-Clink-arg={icf}", "-Clink-arg=-Wl,--tail-merge-strings",
+         "-Clink-arg=-Wl,-no_exported_symbols",
+         "-Clink-arg=-Wl,-no_function_starts",
+         "-Clink-arg=-Wl,-no_data_in_code_info")
         if use_lld
         else ()
     )
@@ -196,7 +237,11 @@ def build(args, target_dir, instrument_dir, stage):
     if use_pgo:
         raw_profiles = stage / "raw"
         raw_profiles.mkdir()
-        compile_cli(instrument_dir, common_env, [f"-Cprofile-generate={instrument_dir / 'raw'}"])
+        compile_cli(
+            instrument_dir,
+            common_env,
+            [f"-Cprofile-generate={instrument_dir / 'raw'}", *PGO_PREINLINE_FLAGS],
+        )
         train_env = {
             **common_env,
             "LLVM_PROFILE_FILE": str(raw_profiles / "%m-%p.profraw"),
@@ -218,7 +263,15 @@ def build(args, target_dir, instrument_dir, stage):
         # Keep the unstripped/unsigned intermediate binary isolated from target_dir so
         # --benchmark-output and failed strip/codesign/smoke checks never clobber the release path.
         build_dir = stage / "optimize"
-        compile_cli(build_dir, common_env, COMMON_RUST_FLAGS, *lld_args)
+        # On Intel Macs an inline-hint threshold of 12 saves one 4 KiB text
+        # page in the stripped CLI. Keep the measured ARM64 threshold.
+        hint_threshold = 12 if target == "x86_64-apple-darwin" else 15
+        flags = [
+            *COMMON_RUST_FLAGS, *NO_PGO_SIZE_FLAGS,
+            f"-Cllvm-args=--inlinehint-threshold={hint_threshold}",
+            "-Cllvm-args=--hot-callsite-threshold=80",
+        ]
+        compile_cli(build_dir, common_env, flags, *lld_args)
 
     optimized = stage / "kingfisher"
     shutil.copy2(build_dir / release_relative, optimized)
@@ -268,7 +321,7 @@ def can_run_target(architecture):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=TARGETS)
-    parser.add_argument("--features", default="system-alloc")
+    parser.add_argument("--features", default="use-mimalloc")
     parser.add_argument("--target-dir", type=Path,
                         default=Path(os.environ.get("CARGO_TARGET_DIR", "target")))
     parser.add_argument("--benchmark-output", type=Path,

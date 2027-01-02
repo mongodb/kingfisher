@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use indicatif::{ProgressBar, ProgressState, ProgressStyle};
+use crate::progress::{ProgressBar, ProgressState, ProgressStyle};
 
 use crate::formatting::comma_grouped;
 

@@ -10,44 +10,171 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use reqwest::{blocking::Client, header};
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use kingfisher_core::hex;
+use kingfisher_core::json_de::Obj;
+#[cfg(test)]
+use kingfisher_core::url;
+use kingfisher_core::url::Url;
+use kingfisher_scanner::__cli_internals::crypto_hash;
+use kingfisher_scanner::validation::http_client::{self, Client, header};
 
 const API_URL: &str = "https://api.github.com";
 const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_EXECUTABLE_BYTES: u64 = 1024 * 1024 * 1024;
 
-#[derive(Deserialize)]
+/// Compact SemVer 2.0.0 version parser and comparator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<String>,
+    build: Option<String>,
+}
+
+impl SemVer {
+    #[cfg(test)]
+    pub(super) fn new(major: u64, minor: u64, patch: u64) -> Self {
+        Self { major, minor, patch, pre: Vec::new(), build: None }
+    }
+
+    pub(super) fn parse(input: &str) -> Result<Self> {
+        let (without_build, build) = match input.split_once('+') {
+            Some((rest, b)) => {
+                ensure!(!b.is_empty(), "empty SemVer build metadata");
+                for part in b.split('.') {
+                    ensure!(
+                        !part.is_empty()
+                            && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+                        "invalid SemVer build identifier"
+                    );
+                }
+                (rest, Some(b.to_owned()))
+            }
+            None => (input, None),
+        };
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) => {
+                ensure!(!p.is_empty(), "empty SemVer pre-release");
+                let mut parts = Vec::new();
+                for part in p.split('.') {
+                    ensure!(
+                        !part.is_empty()
+                            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                        "invalid SemVer pre-release identifier"
+                    );
+                    if part.bytes().all(|b| b.is_ascii_digit())
+                        && part.len() > 1
+                        && part.starts_with('0')
+                    {
+                        bail!("leading zero in numeric SemVer pre-release identifier");
+                    }
+                    parts.push(part.to_owned());
+                }
+                (c, parts)
+            }
+            None => (without_build, Vec::new()),
+        };
+        let mut nums = core.split('.');
+        let parse_num = |s: Option<&str>| -> Result<u64> {
+            let s = s.ok_or_else(|| anyhow!("missing SemVer numeric component"))?;
+            ensure!(
+                !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
+                "invalid SemVer numeric component"
+            );
+            ensure!(s.len() == 1 || !s.starts_with('0'), "leading zero in SemVer component");
+            Ok(s.parse()?)
+        };
+        let major = parse_num(nums.next())?;
+        let minor = parse_num(nums.next())?;
+        let patch = parse_num(nums.next())?;
+        ensure!(nums.next().is_none(), "unexpected extra SemVer component");
+        Ok(Self { major, minor, patch, pre, build })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        self.major
+            .cmp(&other.major)
+            .then_with(|| self.minor.cmp(&other.minor))
+            .then_with(|| self.patch.cmp(&other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(other.pre.iter()) {
+                        let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
+                            (Ok(na), Ok(nb)) => na.cmp(&nb),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => a.cmp(b),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::fmt::Display for SemVer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        if !self.pre.is_empty() {
+            write!(f, "-{}", self.pre.join("."))?;
+        }
+        if let Some(build) = &self.build {
+            write!(f, "+{build}")?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Asset {
     name: String,
     url: String,
     digest: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct ReleaseResponse {
-    tag_name: String,
-    assets: Vec<Asset>,
+impl Asset {
+    fn from_value(v: serde_json::Value) -> Result<Self> {
+        let mut obj = Obj::from_value(v)?;
+        Ok(Self {
+            name: obj.req_str("name")?,
+            url: obj.req_str("url")?,
+            digest: obj.opt_str("digest")?,
+        })
+    }
 }
 
 pub(super) struct Release {
-    pub version: semver::Version,
+    pub version: SemVer,
     assets: Vec<Asset>,
 }
 
 pub(super) struct Updater {
     client: Client,
-    api_url: reqwest::Url,
+    api_url: Url,
     #[cfg(test)]
     mock_http_origin: Option<url::Origin>,
 }
 
 impl Updater {
     pub fn new(base_url: Option<&str>) -> Result<Self> {
-        let api_url = reqwest::Url::parse(base_url.unwrap_or(API_URL))?;
+        let api_url = Url::parse(base_url.unwrap_or(API_URL))?;
         ensure!(api_url.scheme() == "https", "Update URLs must use HTTPS");
         let client = Self::client_builder().build()?;
         Ok(Self {
@@ -58,7 +185,7 @@ impl Updater {
         })
     }
 
-    fn client_builder() -> reqwest::blocking::ClientBuilder {
+    fn client_builder() -> http_client::ClientBuilder {
         Client::builder()
             .user_agent(concat!("kingfisher/", env!("CARGO_PKG_VERSION")))
             // Authenticate both the metadata (including its digest) and the archive.
@@ -70,7 +197,7 @@ impl Updater {
 
     #[cfg(test)]
     pub(super) fn for_mock_server(base_url: &str) -> Result<Self> {
-        let api_url = reqwest::Url::parse(base_url)?;
+        let api_url = Url::parse(base_url)?;
         ensure!(
             api_url.scheme() == "http"
                 && api_url.host().is_some_and(|host| match host {
@@ -84,41 +211,40 @@ impl Updater {
         // redirect or allow HTTP requests to any other origin (including ports).
         let client = Client::builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(http_client::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()?;
         Ok(Self { client, mock_http_origin: Some(api_url.origin()), api_url })
     }
 
-    fn request(
-        &self,
-        mut url: reqwest::Url,
-        accept: &'static str,
-    ) -> Result<reqwest::blocking::RequestBuilder> {
+    fn request(&self, mut url: Url, accept: &'static str) -> Result<http_client::RequestBuilder> {
         let secure = url.scheme() == "https";
         #[cfg(test)]
         let secure =
             secure || self.mock_http_origin.as_ref().is_some_and(|origin| url.origin() == *origin);
         ensure!(secure, "Update URLs must use HTTPS");
         // Public updates are always anonymous, including asset downloads. Ignore
-        // environment tokens and URL credentials (reqwest otherwise adds Basic auth).
+        // environment tokens and URL credentials.
         let _ = url.set_username("");
         let _ = url.set_password(None);
         Ok(self.client.get(url).header(header::ACCEPT, accept))
     }
 
     pub fn get_latest_release(&self) -> Result<Release> {
-        let url = reqwest::Url::parse(&format!(
+        let url = Url::parse(&format!(
             "{}/repos/mongodb/kingfisher/releases/latest",
             self.api_url.as_str().trim_end_matches('/')
         ))?;
-        let response =
-            self.request(url, "application/vnd.github+json")?.send()?.error_for_status()?;
+        let request = self.request(url, "application/vnd.github+json")?;
+        let response = request.send()?.error_for_status()?;
         let mut body = Vec::new();
-        copy_limited(response, &mut body, MAX_METADATA_BYTES)?;
-        let response: ReleaseResponse = serde_json::from_slice(&body)?;
-        let version = semver::Version::parse(response.tag_name.trim_start_matches('v'))?;
-        Ok(Release { version, assets: response.assets })
+        copy_response_limited(response, &mut body, MAX_METADATA_BYTES)?;
+        let mut obj = Obj::from_slice(&body)?;
+        let tag_name = obj.req_str("tag_name")?;
+        let assets =
+            obj.req_array("assets")?.into_iter().map(Asset::from_value).collect::<Result<_>>()?;
+        let version = SemVer::parse(tag_name.trim_start_matches('v'))?;
+        Ok(Release { version, assets })
     }
 
     pub fn install(
@@ -134,11 +260,9 @@ impl Updater {
             .context("No update archive is available for this platform")?;
         let directory = tempfile::tempdir()?;
         let mut archive = tempfile::tempfile_in(directory.path())?;
-        let response = self
-            .request(reqwest::Url::parse(&asset.url)?, "application/octet-stream")?
-            .send()?
-            .error_for_status()?;
-        copy_limited(response, &mut archive, MAX_ARCHIVE_BYTES)?;
+        let request = self.request(Url::parse(&asset.url)?, "application/octet-stream")?;
+        let response = request.send()?.error_for_status()?;
+        copy_response_limited(response, &mut archive, MAX_ARCHIVE_BYTES)?;
         archive.rewind()?;
         verify_digest(&mut archive, asset.digest.as_deref())?;
         archive.rewind()?;
@@ -182,6 +306,20 @@ fn platform_archive(os: &str, arch: &str) -> Result<(&'static str, ArchiveKind)>
     })
 }
 
+fn copy_response_limited(
+    mut response: http_client::Response,
+    writer: &mut impl Write,
+    limit: u64,
+) -> Result<u64> {
+    let mut written = 0u64;
+    while let Some(chunk) = response.chunk()? {
+        written = written.saturating_add(chunk.len() as u64);
+        ensure!(written <= limit, "Update content exceeds its size limit");
+        writer.write_all(&chunk)?;
+    }
+    Ok(written)
+}
+
 fn copy_limited(reader: impl Read, writer: &mut impl Write, limit: u64) -> Result<u64> {
     let length = io::copy(&mut reader.take(limit + 1), writer)?;
     ensure!(length <= limit, "Update content exceeds its size limit");
@@ -197,7 +335,7 @@ fn verify_digest(archive: &mut File, digest: Option<&str>) -> Result<()> {
     let expected = digest.strip_prefix("sha256:").context("Unsupported update archive digest")?;
     let expected = hex::decode(expected).context("Invalid update archive digest")?;
     ensure!(expected.len() == 32, "Invalid update archive digest length");
-    let mut hasher = Sha256::new();
+    let mut hasher = crypto_hash::Sha256Hasher::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let count = archive.read(&mut buffer)?;
@@ -252,7 +390,7 @@ fn extract_executable(reader: File, kind: ArchiveKind, output: &mut impl Write) 
             let mut found = None;
             for index in 0..archive.len() {
                 let entry = archive.by_index(index)?;
-                if is_root_executable(Path::new(entry.name()?.as_ref()), kind.executable()) {
+                if is_root_executable(Path::new(entry.name()), kind.executable()) {
                     ensure!(found.is_none(), "Update archive contains duplicate executables");
                     found = Some(index);
                 }
@@ -414,7 +552,7 @@ mod tests {
         let requests = tokio::task::spawn_blocking(move || {
             let updater = Updater::for_mock_server(&uri).unwrap();
             let mut release = Release {
-                version: semver::Version::new(99, 0, 0),
+                version: SemVer::new(99, 0, 0),
                 assets: vec![
                     Asset {
                         name: "kingfisher-linux-x64.deb".into(),
@@ -424,7 +562,10 @@ mod tests {
                     Asset {
                         name: name.into(),
                         url: format!("{uri}/binary"),
-                        digest: Some(format!("sha256:{}", hex::encode(Sha256::digest(&bytes)))),
+                        digest: Some(format!(
+                            "sha256:{}",
+                            hex::encode(crypto_hash::sha256(&bytes))
+                        )),
                     },
                 ],
             };
@@ -511,10 +652,9 @@ mod tests {
                     "https://api.github.com:8443/binary",
                     "https://example.com/binary",
                 ]
-                .map(|url| reqwest::Url::parse(url).unwrap());
+                .map(|url| Url::parse(url).unwrap());
                 // Construct dummy userinfo without a credential-looking URI in source.
-                let mut credentialed_url =
-                    reqwest::Url::parse("https://api.github.com/binary").unwrap();
+                let mut credentialed_url = Url::parse("https://api.github.com/binary").unwrap();
                 credentialed_url.set_username("user").unwrap();
                 credentialed_url.set_password(Some("password")).unwrap();
                 for url in urls.into_iter().chain([credentialed_url]) {
@@ -534,10 +674,11 @@ mod tests {
             assert!(Updater::new(Some(url)).is_err(), "accepted insecure API URL: {url}");
         }
         let updater = Updater::new(None).unwrap();
-        let url = reqwest::Url::parse("http://127.0.0.1:1/archive").unwrap();
+        let url = Url::parse("http://127.0.0.1:1/archive").unwrap();
         assert!(updater.request(url.clone(), "application/octet-stream").is_err());
         // The transport independently enforces HTTPS even if a caller skips request().
-        assert!(updater.client.get(url).send().unwrap_err().is_builder());
+        let err = updater.client.get(url).send().expect_err("expected insecure URL rejection");
+        assert!(err.is_builder());
     }
 
     #[test]
@@ -546,11 +687,7 @@ mod tests {
         assert!(Updater::for_mock_server("http://192.168.0.1:1").is_err());
         let updater = Updater::for_mock_server("http://127.0.0.1:1").unwrap();
         for url in ["http://127.0.0.1:2/archive", "http://[::1]:1/archive"] {
-            assert!(
-                updater
-                    .request(reqwest::Url::parse(url).unwrap(), "application/octet-stream")
-                    .is_err()
-            );
+            assert!(updater.request(Url::parse(url).unwrap(), "application/octet-stream").is_err());
         }
     }
 
@@ -567,7 +704,7 @@ mod tests {
             let updater = Updater::new(None).unwrap();
             let (name, _) = platform_archive(std::env::consts::OS, std::env::consts::ARCH).unwrap();
             let release = Release {
-                version: semver::Version::new(99, 0, 0),
+                version: SemVer::new(99, 0, 0),
                 assets: vec![Asset { name: name.to_owned(), url: uri, digest: None }],
             };
             let error = updater
@@ -592,7 +729,7 @@ mod tests {
             .mount(&insecure_server)
             .await;
         let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
-        let trust = reqwest::Certificate::from_der(certificate.cert.der())?;
+        let trust = http_client::Certificate::from_der(certificate.cert.der())?;
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -633,7 +770,7 @@ mod tests {
                 .build()
                 .unwrap();
             let error = updater.get_latest_release().err().expect("HTTP downgrade was accepted");
-            assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_redirect(), "{error:#}");
+            assert!(error.downcast_ref::<http_client::Error>().unwrap().is_redirect(), "{error:#}");
         })
         .await?;
         tokio::time::timeout(Duration::from_secs(10), tls_server).await???;
@@ -652,7 +789,7 @@ mod tests {
     fn published_sha256_is_required_and_checked() {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"archive").unwrap();
-        let digest = format!("sha256:{}", hex::encode(Sha256::digest(b"archive")));
+        let digest = format!("sha256:{}", hex::encode(crypto_hash::sha256(b"archive")));
         file.rewind().unwrap();
         verify_digest(&mut file, Some(&digest)).unwrap();
         for digest in

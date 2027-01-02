@@ -1,9 +1,7 @@
 use anyhow::{Result, anyhow};
-use reqwest::{Client, header};
+use kingfisher_scanner::validation::http_client::{Client, header};
+use log::warn;
 use serde_json::Value;
-use tracing::warn;
-
-use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
@@ -20,14 +18,10 @@ struct ShopInfo {
 }
 
 /// Entry point when invoked via the CLI `access-map shopify` subcommand.
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let raw = super::read_credential_file(
-        args,
-        "Shopify credential file",
-        "Shopify access-map requires a credential file with token and subdomain",
-    )?;
-    let (token, subdomain) = parse_shopify_credentials(&raw)?;
-    map_access_from_token_and_subdomain(&token, &subdomain).await
+#[inline(never)]
+pub(super) fn map_access_from_credential_str(raw: &str) -> Result<AccessMapResult> {
+    let (token, subdomain) = parse_shopify_credentials(raw)?;
+    map_access_from_token_and_subdomain(&token, &subdomain)
 }
 
 fn validate_shopify_subdomain(raw: &str) -> Result<String> {
@@ -46,16 +40,16 @@ fn validate_shopify_subdomain(raw: &str) -> Result<String> {
 }
 
 /// Maps a Shopify access token and store subdomain to an access profile.
-pub async fn map_access_from_token_and_subdomain(
+pub fn map_access_from_token_and_subdomain(
     token: &str,
     subdomain: &str,
 ) -> Result<AccessMapResult> {
     let subdomain = validate_shopify_subdomain(subdomain)?;
     let base_url = format!("https://{subdomain}.myshopify.com");
-    map_access_from_token_and_subdomain_at(token, &subdomain, &base_url).await
+    map_access_from_token_and_subdomain_at(token, &subdomain, &base_url)
 }
 
-async fn map_access_from_token_and_subdomain_at(
+fn map_access_from_token_and_subdomain_at(
     token: &str,
     subdomain: &str,
     base_url: &str,
@@ -69,7 +63,7 @@ async fn map_access_from_token_and_subdomain_at(
     let mut detected_scopes: Vec<String> = Vec::new();
 
     // Fetch shop info
-    let shop = fetch_shop(&client, token, &base_url).await?;
+    let shop = fetch_shop(&client, token, &base_url)?;
 
     let shop_id = shop.id.map(|id| id.to_string()).unwrap_or_default();
     let shop_name = shop.name.clone().unwrap_or_default();
@@ -81,7 +75,7 @@ async fn map_access_from_token_and_subdomain_at(
         [("orders", "read_orders"), ("customers", "read_customers"), ("products", "read_products")];
 
     for (resource, scope) in &probes {
-        match probe_endpoint(&client, token, &base_url, resource).await {
+        match probe_endpoint(&client, token, &base_url, resource) {
             Ok(true) => {
                 detected_scopes.push(scope.to_string());
             }
@@ -232,7 +226,7 @@ fn parse_shopify_credentials(raw: &str) -> Result<(String, String)> {
     ))
 }
 
-async fn fetch_shop(client: &Client, token: &str, base_url: &str) -> Result<ShopInfo> {
+fn fetch_shop(client: &Client, token: &str, base_url: &str) -> Result<ShopInfo> {
     let v = super::send_for_json(
         client
             .get(format!("{base_url}/admin/api/{SHOPIFY_API_VERSION}/shop.json"))
@@ -241,8 +235,7 @@ async fn fetch_shop(client: &Client, token: &str, base_url: &str) -> Result<Shop
         "Shopify access-map: failed to query shop endpoint",
         "Shopify access-map: shop endpoint returned",
         "Shopify access-map: invalid shop JSON",
-    )
-    .await?;
+    )?;
     let shop = v.get("shop").ok_or_else(|| anyhow!("Shopify access-map: invalid shop JSON"))?;
     Ok(ShopInfo {
         id: super::json_u64(shop, "id"),
@@ -252,18 +245,12 @@ async fn fetch_shop(client: &Client, token: &str, base_url: &str) -> Result<Shop
     })
 }
 
-async fn probe_endpoint(
-    client: &Client,
-    token: &str,
-    base_url: &str,
-    resource: &str,
-) -> Result<bool> {
+fn probe_endpoint(client: &Client, token: &str, base_url: &str, resource: &str) -> Result<bool> {
     let req = client
         .get(format!("{base_url}/admin/api/{SHOPIFY_API_VERSION}/{resource}.json?limit=1"))
         .header("X-Shopify-Access-Token", token)
         .header(header::ACCEPT, "application/json");
-    let (status, _, _) =
-        super::send_for_bytes(req, "Shopify access-map: probe request failed").await?;
+    let (status, _, _) = super::send_for_bytes(req, "Shopify access-map: probe request failed")?;
     Ok(status.is_success())
 }
 
@@ -298,7 +285,6 @@ mod tests {
 
         assert!(
             map_access_from_token_and_subdomain_at("shpat_secret_token", "demo", &origin.uri())
-                .await
                 .is_err()
         );
         assert!(destination.received_requests().await.unwrap().is_empty());

@@ -1,24 +1,27 @@
 //! SMTP AUTH only: never create a mail transaction or send message data.
-use super::{B64, DynStream, RawValidationOutcome, string_var, tls_connector};
+use super::{
+    B64, DynStream, RawValidationOutcome, SyncBufStream, SyncStream, connect_rustls_stream,
+    string_var, tls_client_config,
+};
 use crate::validation::{
     host_scheduler::HostScheduler,
-    http_validation::{PermanentDnsError, SsrfBlockedError, resolve_host_addresses},
-    limits::timeout,
+    http_client,
+    http_validation::{PermanentDnsError, SsrfBlockedError, resolve_host_addresses_sync},
+    limits::effective_timeout,
 };
 use anyhow::{Result, anyhow, ensure};
 use base64::Engine;
 use http::StatusCode;
-use liquid::Object;
+use kingfisher_core::url::{Host, Url};
+use kingfisher_rules::liquid::Object;
 use percent_encoding::percent_decode_str;
 use rustls::pki_types::ServerName;
 use std::{
+    io::{BufRead, Read, Write},
     net::SocketAddr,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufStream};
-use tokio::net::TcpStream;
-use url::Url;
 
 struct Credentials {
     target: Url,
@@ -61,16 +64,16 @@ pub(crate) fn is_parseable_uri(uri: &str) -> bool {
     uri_credentials(uri).is_ok()
 }
 
-pub(crate) async fn validate_uri_with_scheduler(
+pub(crate) fn validate_uri_with_scheduler_sync(
     uri: &str,
     use_lax_tls: bool,
     allow_internal_ips: bool,
     host_scheduler: Option<&HostScheduler>,
 ) -> Result<RawValidationOutcome> {
-    validate(uri_credentials(uri)?, use_lax_tls, allow_internal_ips, host_scheduler).await
+    validate(uri_credentials(uri)?, use_lax_tls, allow_internal_ips, host_scheduler)
 }
 
-pub(super) async fn validate_components(
+pub(super) fn validate_components_sync(
     globals: &Object,
     use_lax_tls: bool,
     allow_internal_ips: bool,
@@ -101,7 +104,7 @@ pub(super) async fn validate_components(
         password: string_var(globals, "TOKEN").ok_or_else(|| anyhow!("Missing TOKEN"))?,
     };
     check_credentials(&credentials)?;
-    validate(credentials, use_lax_tls, allow_internal_ips, host_scheduler).await
+    validate(credentials, use_lax_tls, allow_internal_ips, host_scheduler)
 }
 
 fn ports(target: &Url) -> Vec<(u16, bool)> {
@@ -114,7 +117,7 @@ fn ports(target: &Url) -> Vec<(u16, bool)> {
     }
 }
 
-async fn validate(
+fn validate(
     credentials: Credentials,
     use_lax_tls: bool,
     allow_internal_ips: bool,
@@ -122,11 +125,11 @@ async fn validate(
 ) -> Result<RawValidationOutcome> {
     let host = match credentials.target.host().expect("checked SMTP host") {
         // URL display brackets IPv6; socket lookup and TLS server names need the bare address.
-        url::Host::Ipv6(address) => address.to_string(),
+        Host::Ipv6(address) => address.to_string(),
         host => host.to_string(),
     };
     let probes = ports(&credentials.target);
-    let addresses = match resolve_host_addresses(&host, probes[0].0, allow_internal_ips).await {
+    let addresses = match resolve_host_addresses_sync(&host, probes[0].0, allow_internal_ips) {
         Ok(addresses) => addresses,
         Err(error) => {
             if let Some(scheduler) = host_scheduler
@@ -164,7 +167,7 @@ async fn validate(
     // Leave time for all common ports within the engine's default ten-second deadline.
     // An explicit port gets a longer budget. The enclosing engine deadline still applies.
     let budget = Duration::from_secs(if probes.len() == 1 { 10 } else { 3 });
-    probe(&host, &addresses, &credentials, probes, budget, use_lax_tls, host_scheduler).await
+    probe(&host, &addresses, &credentials, probes, budget, use_lax_tls, host_scheduler)
 }
 
 #[derive(Debug)]
@@ -182,7 +185,7 @@ impl std::error::Error for SmtpTcpConnectError {
     }
 }
 
-async fn probe(
+fn probe(
     host: &str,
     addresses: &[SocketAddr],
     credentials: &Credentials,
@@ -196,7 +199,7 @@ async fn probe(
 
     for (port, implicit_tls) in probes {
         let _host_permit = match host_scheduler {
-            Some(scheduler) => match scheduler.acquire_host_port_if_healthy(host, port).await {
+            Some(scheduler) => match scheduler.acquire_host_port_if_healthy(host, port) {
                 Ok(permit) => permit,
                 Err(err) => {
                     last_skip_reason = Some(err.skip_reason());
@@ -216,13 +219,16 @@ async fn probe(
             })
             .collect();
         let tcp_connected = AtomicBool::new(false);
-        match timeout(
+        match authenticate(
+            host,
+            &addresses,
+            implicit_tls,
+            credentials,
             budget,
-            authenticate(host, &addresses, implicit_tls, credentials, use_lax_tls, &tcp_connected),
-        )
-        .await
-        {
-            Ok(Ok(code)) => {
+            use_lax_tls,
+            &tcp_connected,
+        ) {
+            Ok(code) => {
                 if let Some(scheduler) = host_scheduler {
                     scheduler.record_host_port_success(host, port);
                 }
@@ -240,19 +246,13 @@ async fn probe(
                     });
                 }
             }
-            Ok(Err(err)) => {
-                if let Some(scheduler) = host_scheduler
-                    && err.downcast_ref::<SmtpTcpConnectError>().is_some()
-                {
-                    scheduler.record_host_port_connect_failure(host, port);
-                }
-            }
-            Err(_) => {
-                // Only count timeouts as dead-host failures if TCP connect itself never
+            Err(err) => {
+                // Only count failures/timeouts as dead-host failures if TCP connect itself never
                 // completed; slow TLS handshakes, greetpause banners, or AUTH tarpits mean
                 // the host is reachable.
                 if let Some(scheduler) = host_scheduler
-                    && !tcp_connected.load(Ordering::Acquire)
+                    && (err.downcast_ref::<SmtpTcpConnectError>().is_some()
+                        || !tcp_connected.load(Ordering::Acquire))
                 {
                     scheduler.record_host_port_connect_failure(host, port);
                 }
@@ -278,15 +278,29 @@ struct Reply {
     lines: Vec<String>,
 }
 
-async fn reply(stream: &mut BufStream<DynStream>) -> Result<Reply> {
+fn apply_deadline(stream: &dyn SyncStream, deadline: Option<Instant>) -> Result<()> {
+    if let Some(end) = deadline {
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow!("SMTP operation timed out"));
+        }
+        stream.set_io_timeout(Some(remaining));
+    } else {
+        stream.set_io_timeout(None);
+    }
+    Ok(())
+}
+
+fn reply(stream: &mut SyncBufStream<DynStream>, deadline: Option<Instant>) -> Result<Reply> {
     let mut code = None;
     let mut lines = Vec::new();
     let mut total = 0;
     // Bound both an unterminated line and an endless multiline response, independently
     // of report-body limits. Retain replies only while interpreting this session.
     for _ in 0..64 {
+        apply_deadline(stream.get_ref(), deadline)?;
         let mut line = String::new();
-        let read = (&mut *stream).take(4097).read_line(&mut line).await?;
+        let read = (&mut *stream).take(4097).read_line(&mut line)?;
         total += read;
         ensure!(read <= 4096 && total <= 16384, "SMTP response too large");
         ensure!(line.ends_with("\r\n"), "Malformed SMTP reply");
@@ -308,50 +322,67 @@ async fn reply(stream: &mut BufStream<DynStream>) -> Result<Reply> {
     Err(anyhow!("Too many SMTP response lines"))
 }
 
-async fn command(stream: &mut BufStream<DynStream>, command: &str) -> Result<Reply> {
-    stream.write_all(command.as_bytes()).await?;
-    stream.write_all(b"\r\n").await?;
-    stream.flush().await?;
-    reply(stream).await
+fn command(
+    stream: &mut SyncBufStream<DynStream>,
+    command: &str,
+    deadline: Option<Instant>,
+) -> Result<Reply> {
+    apply_deadline(stream.get_ref(), deadline)?;
+    stream.write_all(command.as_bytes())?;
+    stream.write_all(b"\r\n")?;
+    stream.flush()?;
+    reply(stream, deadline)
 }
 
-async fn ehlo(stream: &mut BufStream<DynStream>) -> Result<Reply> {
-    let response = command(stream, "EHLO kingfisher.invalid").await?;
+fn ehlo(stream: &mut SyncBufStream<DynStream>, deadline: Option<Instant>) -> Result<Reply> {
+    let response = command(stream, "EHLO kingfisher.invalid", deadline)?;
     ensure!(response.code == 250, "SMTP EHLO failed");
     Ok(response)
 }
 
-async fn authenticate(
+fn authenticate(
     host: &str,
     addresses: &[SocketAddr],
     implicit_tls: bool,
     credentials: &Credentials,
+    budget: Duration,
     use_lax_tls: bool,
     tcp_connected: &AtomicBool,
 ) -> Result<u16> {
+    let deadline = effective_timeout(budget).map(|d| Instant::now() + d);
     // Connecting to socket addresses prevents a second DNS lookup. TLS still verifies the host.
-    let tcp = TcpStream::connect(addresses).await.map_err(SmtpTcpConnectError)?;
+    let tcp = http_client::connect_tcp_with_timeout(addresses, Some(budget))
+        .map_err(SmtpTcpConnectError)?;
     tcp_connected.store(true, Ordering::Release);
+    apply_deadline(&tcp, deadline)?;
     let socket: DynStream = if implicit_tls {
         let server_name = ServerName::try_from(host.to_string())?;
-        Box::new(tls_connector(use_lax_tls)?.connect(server_name, tcp).await?)
+        Box::new(connect_rustls_stream(
+            tls_client_config(use_lax_tls)?,
+            server_name,
+            tcp,
+            deadline,
+        )?)
     } else {
         Box::new(tcp)
     };
-    let mut stream = BufStream::new(socket);
-    ensure!(reply(&mut stream).await?.code == 220, "SMTP greeting failed");
-    let mut capabilities = ehlo(&mut stream).await?;
+    let mut stream = SyncBufStream::new(socket);
+    ensure!(reply(&mut stream, deadline)?.code == 220, "SMTP greeting failed");
+    let mut capabilities = ehlo(&mut stream, deadline)?;
     if !implicit_tls {
         ensure!(
             capabilities.lines.iter().any(|line| line == "STARTTLS"),
             "SMTP STARTTLS unavailable"
         );
-        ensure!(command(&mut stream, "STARTTLS").await?.code == 220, "SMTP STARTTLS rejected");
+        ensure!(command(&mut stream, "STARTTLS", deadline)?.code == 220, "SMTP STARTTLS rejected");
         // Discard plaintext capabilities and buffered bytes at the TLS boundary.
+        let inner = stream.into_inner();
+        apply_deadline(&inner, deadline)?;
         let server_name = ServerName::try_from(host.to_string())?;
-        let tls = tls_connector(use_lax_tls)?.connect(server_name, stream.into_inner()).await?;
-        stream = BufStream::new(Box::new(tls));
-        capabilities = ehlo(&mut stream).await?;
+        let tls =
+            connect_rustls_stream(tls_client_config(use_lax_tls)?, server_name, inner, deadline)?;
+        stream = SyncBufStream::new(Box::new(tls));
+        capabilities = ehlo(&mut stream, deadline)?;
     }
     let mechanisms: Vec<_> = capabilities
         .lines
@@ -359,32 +390,30 @@ async fn authenticate(
         .filter_map(|line| line.strip_prefix("AUTH ").or_else(|| line.strip_prefix("AUTH=")))
         .flat_map(str::split_ascii_whitespace)
         .collect();
-    let code = authenticate_mechanisms(&mut stream, &mechanisms, credentials).await?;
-    quit(&mut stream).await;
+    let code = authenticate_mechanisms(&mut stream, &mechanisms, credentials, deadline)?;
+    quit(&mut stream);
     Ok(code)
 }
 
-async fn quit(stream: &mut BufStream<DynStream>) {
+fn quit(stream: &mut SyncBufStream<DynStream>) {
     // Cleanup must remain bounded even when the validation deadline is disabled.
     // Do not read the reply: slow/closed QUIT handling cannot erase AUTH evidence.
-    let _ = tokio::time::timeout(Duration::from_millis(100), async {
-        stream.write_all(b"QUIT\r\n").await?;
-        stream.flush().await
-    })
-    .await;
+    stream.get_ref().set_write_timeout_raw(Some(Duration::from_millis(100)));
+    let _ = stream.write_all(b"QUIT\r\n").and_then(|()| stream.flush());
 }
 
-async fn authenticate_mechanisms(
-    stream: &mut BufStream<DynStream>,
+fn authenticate_mechanisms(
+    stream: &mut SyncBufStream<DynStream>,
     mechanisms: &[&str],
     credentials: &Credentials,
+    deadline: Option<Instant>,
 ) -> Result<u16> {
     if mechanisms.contains(&"PLAIN") {
-        let response = command(stream, "AUTH PLAIN").await?;
+        let response = command(stream, "AUTH PLAIN", deadline)?;
         if response.code == 334 {
             let payload =
                 B64.encode(format!("\0{}\0{}", credentials.username, credentials.password));
-            return Ok(command(stream, &payload).await?.code);
+            return Ok(command(stream, &payload, deadline)?.code);
         }
         // These replies reject the mechanism before any credentials were sent.
         if !matches!(response.code, 504 | 534) || !mechanisms.contains(&"LOGIN") {
@@ -394,13 +423,13 @@ async fn authenticate_mechanisms(
     if !mechanisms.contains(&"LOGIN") {
         return Err(anyhow!("SMTP server offers no supported AUTH mechanism"));
     }
-    let response = command(stream, "AUTH LOGIN").await?;
+    let response = command(stream, "AUTH LOGIN", deadline)?;
     if response.code != 334 {
         return Err(anyhow!("SMTP AUTH LOGIN challenge unavailable"));
     }
-    let response = command(stream, &B64.encode(&credentials.username)).await?;
+    let response = command(stream, &B64.encode(&credentials.username), deadline)?;
     if response.code == 334 {
-        Ok(command(stream, &B64.encode(&credentials.password)).await?.code)
+        Ok(command(stream, &B64.encode(&credentials.password), deadline)?.code)
     } else {
         ensure!(response.code != 235, "SMTP accepted AUTH without a password");
         Ok(response.code)
@@ -410,26 +439,67 @@ async fn authenticate_mechanisms(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
 
-    #[tokio::test]
-    async fn smtp_quit_stalled_write_is_bounded_without_validation_timeouts() {
-        let (client, _peer) = tokio::io::duplex(1);
-        let mut stream = BufStream::new(Box::new(client) as DynStream);
-        // The peer never reads, so flushing QUIT blocks after its first byte.
-        let cleanup =
-            crate::validation::limits::NetworkLimits { no_timeouts: true, ..Default::default() }
-                .scope(quit(&mut stream));
-        tokio::time::timeout(Duration::from_secs(5), cleanup)
-            .await
-            .expect("SMTP cleanup must not inherit an unlimited validation deadline");
+    struct StalledWriteStream {
+        raw_write_timeout: Mutex<Option<Duration>>,
     }
 
-    #[tokio::test]
-    async fn plain_mechanism_rejection_falls_back_to_advertised_login() {
+    impl Read for StalledWriteStream {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for StalledWriteStream {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            let timeout = *self.raw_write_timeout.lock().unwrap();
+            let timeout =
+                timeout.expect("SMTP cleanup must set a bounded write timeout even without limits");
+            assert!(timeout <= Duration::from_millis(200));
+            std::thread::sleep(timeout);
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "stalled write"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SyncStream for StalledWriteStream {
+        fn set_io_timeout(&self, _timeout: Option<Duration>) {}
+
+        fn set_write_timeout_raw(&self, timeout: Option<Duration>) {
+            *self.raw_write_timeout.lock().unwrap() = timeout;
+        }
+
+        fn shutdown_both(&self) {}
+    }
+
+    #[test]
+    fn smtp_quit_stalled_write_is_bounded_without_validation_timeouts() {
+        let mut stream =
+            SyncBufStream::new(
+                Box::new(StalledWriteStream { raw_write_timeout: Mutex::new(None) }) as DynStream,
+            );
+        let started = Instant::now();
+        crate::validation::limits::NetworkLimits { no_timeouts: true, ..Default::default() }
+            .sync_scope(|| quit(&mut stream));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "SMTP cleanup must not inherit an unlimited validation deadline"
+        );
+    }
+
+    #[test]
+    fn plain_mechanism_rejection_falls_back_to_advertised_login() {
         for code in [504, 534] {
-            let (client, server) = tokio::io::duplex(1024);
-            let server = tokio::spawn(async move {
-                let mut server = BufStream::new(server);
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                let mut server = SyncBufStream::new(socket);
                 for (expected, reply) in [
                     ("AUTH PLAIN".to_string(), format!("{code} mechanism unavailable")),
                     ("AUTH LOGIN".to_string(), "334 username".to_string()),
@@ -437,21 +507,26 @@ mod tests {
                     (B64.encode("password"), "235 accepted".to_string()),
                 ] {
                     let mut line = String::new();
-                    server.read_line(&mut line).await.unwrap();
+                    server.read_line(&mut line).unwrap();
                     assert_eq!(line.trim_end(), expected);
-                    server.write_all(format!("{reply}\r\n").as_bytes()).await.unwrap();
-                    server.flush().await.unwrap();
+                    server.write_all(format!("{reply}\r\n").as_bytes()).unwrap();
+                    server.flush().unwrap();
                 }
             });
-            let mut stream = BufStream::new(Box::new(client) as DynStream);
+            let client = TcpStream::connect(addr).unwrap();
+            let mut stream = SyncBufStream::new(Box::new(client) as DynStream);
             let credentials = uri_credentials("smtps://user:password@example.com").unwrap();
             assert_eq!(
-                authenticate_mechanisms(&mut stream, &["PLAIN", "LOGIN"], &credentials)
-                    .await
-                    .unwrap(),
+                authenticate_mechanisms(
+                    &mut stream,
+                    &["PLAIN", "LOGIN"],
+                    &credentials,
+                    Some(Instant::now() + Duration::from_secs(5)),
+                )
+                .unwrap(),
                 235
             );
-            server.await.unwrap();
+            server.join().unwrap();
         }
     }
 
@@ -470,34 +545,32 @@ mod tests {
         let credentials = uri_credentials("smtp://user%40example.com:p%3A%40ss@[::1]:587").unwrap();
         assert_eq!(credentials.username, "user@example.com");
         assert_eq!(credentials.password, "p:@ss");
-        assert_eq!(credentials.target.host(), Some(url::Host::Ipv6(std::net::Ipv6Addr::LOCALHOST)));
+        assert_eq!(credentials.target.host(), Some(Host::Ipv6(std::net::Ipv6Addr::LOCALHOST)));
         assert!(credentials.target.username().is_empty());
         assert!(credentials.target.password().is_none());
         assert!(!is_parseable_uri("smtp://:password@example.com"));
         assert!(!is_parseable_uri("smtp://user:p%00ss@example.com"));
     }
 
-    #[tokio::test]
-    async fn smtp_fallback_reaches_later_ports_after_connection_failure_and_timeout() {
-        use tokio::net::TcpListener;
-
-        let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    #[test]
+    fn smtp_fallback_reaches_later_ports_after_connection_failure_and_timeout() {
+        let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let closed_port = closed.local_addr().unwrap().port();
         drop(closed);
-        let stalled = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let stalled = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let stalled_port = stalled.local_addr().unwrap().port();
-        let next = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let next = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let next_port = next.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            let (socket, _) = next.accept().await.unwrap();
-            let mut stream = BufStream::new(socket);
-            stream.write_all(b"220 fixture\r\n").await.unwrap();
-            stream.flush().await.unwrap();
+        let task = std::thread::spawn(move || {
+            let (socket, _) = next.accept().unwrap();
+            let mut stream = SyncBufStream::new(socket);
+            stream.write_all(b"220 fixture\r\n").unwrap();
+            stream.flush().unwrap();
             let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
+            stream.read_line(&mut line).unwrap();
             assert_eq!(line, "EHLO kingfisher.invalid\r\n");
-            stream.write_all(b"250 No STARTTLS\r\n").await.unwrap();
-            stream.flush().await.unwrap();
+            stream.write_all(b"250 No STARTTLS\r\n").unwrap();
+            stream.flush().unwrap();
         });
         // The hostname is deliberately unresolvable: every fallback must use the DNS snapshot.
         let credentials = uri_credentials("smtp://u:p@unresolvable.invalid").unwrap();
@@ -510,39 +583,39 @@ mod tests {
             false,
             None,
         )
-        .await
         .unwrap();
         assert_eq!(result.status, StatusCode::BAD_GATEWAY);
-        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        task.join().unwrap();
+        drop(stalled);
     }
 
-    #[tokio::test]
-    async fn smtp_pins_connections_and_preserves_tls_server_name() {
+    #[test]
+    fn smtp_pins_connections_and_preserves_tls_server_name() {
         for implicit_tls in [false, true] {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let address = listener.local_addr().unwrap();
-            let task = tokio::spawn(async move {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut stream = BufStream::new(socket);
+            let task = std::thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                let mut stream = SyncBufStream::new(socket);
                 if !implicit_tls {
-                    stream.write_all(b"220 fixture\r\n").await.unwrap();
-                    stream.flush().await.unwrap();
+                    stream.write_all(b"220 fixture\r\n").unwrap();
+                    stream.flush().unwrap();
                     for (expected, response) in [
                         ("EHLO kingfisher.invalid\r\n", "250-STARTTLS\r\n250 AUTH PLAIN\r\n"),
                         ("STARTTLS\r\n", "220 Start TLS\r\n"),
                     ] {
                         let mut line = String::new();
-                        stream.read_line(&mut line).await.unwrap();
+                        stream.read_line(&mut line).unwrap();
                         assert_eq!(line, expected);
-                        stream.write_all(response.as_bytes()).await.unwrap();
-                        stream.flush().await.unwrap();
+                        stream.write_all(response.as_bytes()).unwrap();
+                        stream.flush().unwrap();
                     }
                 }
                 // Inspect ClientHello without completing TLS or submitting credentials.
                 let mut acceptor = rustls::server::Acceptor::default();
                 let mut buffer = [0; 4096];
                 loop {
-                    let read = stream.read(&mut buffer).await.unwrap();
+                    let read = stream.read(&mut buffer).unwrap();
                     assert!(read > 0, "connection closed before ClientHello");
                     acceptor.read_tls(&mut std::io::Cursor::new(&buffer[..read])).unwrap();
                     match acceptor.accept() {
@@ -568,26 +641,26 @@ mod tests {
                 true,
                 None,
             )
-            .await
             .unwrap();
             assert_eq!(result.status, StatusCode::BAD_GATEWAY);
-            tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+            task.join().unwrap();
         }
     }
 
-    #[tokio::test]
-    async fn smtp_blocks_internal_targets_before_connecting() {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    #[test]
+    fn smtp_blocks_internal_targets_before_connecting() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let uri = format!("smtp://user:password@{}", listener.local_addr().unwrap());
-        let result = validate_uri_with_scheduler(&uri, true, false, None).await.unwrap();
+        let result = validate_uri_with_scheduler_sync(&uri, true, false, None).unwrap();
         assert_eq!(result.status, StatusCode::PRECONDITION_REQUIRED);
         assert_eq!(result.body, "SMTP validation skipped: target blocked");
         assert!(!result.valid);
-        assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
-    #[tokio::test]
-    async fn smtp_replies_are_bounded_and_require_consistent_codes() {
+    #[test]
+    fn smtp_replies_are_bounded_and_require_consistent_codes() {
         for data in [
             "235-First\r\n535 Second\r\n".to_string(),
             "235xInvalid\r\n".to_string(),
@@ -595,28 +668,33 @@ mod tests {
             format!("235 {}\r\n", "x".repeat(4096)),
             "235-Still waiting\r\n".repeat(65),
         ] {
-            let (reader, mut writer) = tokio::io::duplex(20000);
-            writer.write_all(data.as_bytes()).await.unwrap();
-            drop(writer);
-            let mut stream = BufStream::new(Box::new(reader) as DynStream);
-            assert!(reply(&mut stream).await.is_err());
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let writer = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let _ = sock.write_all(data.as_bytes());
+            });
+            let reader = TcpStream::connect(addr).unwrap();
+            let mut stream = SyncBufStream::new(Box::new(reader) as DynStream);
+            assert!(reply(&mut stream, Some(Instant::now() + Duration::from_secs(5))).is_err());
+            let _ = writer.join();
         }
     }
 
-    #[tokio::test]
-    async fn smtp_post_connect_timeout_does_not_trip_host_scheduler() {
-        let stalled = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    #[test]
+    fn smtp_post_connect_timeout_does_not_trip_host_scheduler() {
+        let stalled = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = stalled.local_addr().unwrap();
         // Hold accepted sockets open without sending a 220 banner so TCP connect
         // succeeds and the outer per-port timeout expires post-connect.
-        let accept_task = tokio::spawn(async move {
+        let accept_task = std::thread::spawn(move || {
             let mut held = Vec::new();
             for _ in 0..3 {
-                if let Ok((sock, _)) = stalled.accept().await {
+                if let Ok((sock, _)) = stalled.accept() {
                     held.push(sock);
                 }
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            std::thread::sleep(Duration::from_millis(500));
         });
 
         let scheduler = HostScheduler::new();
@@ -631,7 +709,6 @@ mod tests {
                 false,
                 Some(&scheduler),
             )
-            .await
             .unwrap();
             assert_eq!(outcome.status, StatusCode::BAD_GATEWAY);
             assert!(
@@ -639,6 +716,6 @@ mod tests {
                 "post-connect SMTP timeouts must not trip the dead-host circuit breaker"
             );
         }
-        accept_task.abort();
+        accept_task.join().unwrap();
     }
 }

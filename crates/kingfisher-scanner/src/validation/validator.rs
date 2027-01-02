@@ -1,34 +1,193 @@
 //! Application-owned validation orchestration for scanner findings.
-use super::limits::{ResourceConnectTimeout, ResourceTimeout};
+use super::http_client::{self, Client};
+use super::limits::{
+    CancelOnDrop, CancelSignal, OwnedSyncSemaphorePermit, ResourceConnectTimeout, ResourceTimeout,
+    SyncSemaphore, WaitAbort, run_with_timeout_and_cancel,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
-use futures::{StreamExt, stream};
-use kingfisher_rules::Validation;
-use liquid::{Object, ValueView, model::Value};
-use reqwest::Client;
-use tokio::sync::Semaphore;
+use kingfisher_rules::{
+    Validation,
+    liquid::{self, Object, ValueView, model::Value},
+};
 
 #[cfg(test)]
 use super::engine::text;
-use super::{CredentialInputDiagnostic, ValidationEngine, ValidationReason, ValidationResult};
+use super::{
+    CredentialInputDiagnostic, ValidationEngine, ValidationReason, ValidationResult,
+    limits::run_bounded_unordered_sync,
+};
 use crate::{Finding, ValidationOutcome, scanner::finding_is_within};
+
+fn acquire_permit(
+    permits: &Arc<SyncSemaphore>,
+    deadline: Option<Instant>,
+    cancel: Option<&Arc<CancelSignal>>,
+) -> std::result::Result<OwnedSyncSemaphorePermit, WaitAbort> {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(WaitAbort::Cancelled);
+    }
+    if let Some(permit) = permits.try_acquire_owned() {
+        return Ok(permit);
+    }
+    let Some(cancel) = cancel else {
+        return match deadline {
+            Some(deadline) => permits.try_acquire_owned_until(deadline).ok_or(WaitAbort::TimedOut),
+            None => Ok(permits.acquire_owned()),
+        };
+    };
+    const CANCEL_POLL: Duration = Duration::from_millis(25);
+    loop {
+        if cancel.is_cancelled() {
+            return Err(WaitAbort::Cancelled);
+        }
+        let now = Instant::now();
+        let step_deadline = match deadline {
+            Some(deadline) => {
+                if now >= deadline {
+                    return Err(WaitAbort::TimedOut);
+                }
+                deadline.min(now + CANCEL_POLL)
+            }
+            None => now + CANCEL_POLL,
+        };
+        if let Some(permit) = permits.try_acquire_owned_until(step_deadline) {
+            return Ok(permit);
+        }
+        if cancel.is_cancelled() {
+            return Err(WaitAbort::Cancelled);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(WaitAbort::TimedOut);
+        }
+    }
+}
 
 // Per-call cache: keys hash the complete rule and resolved inputs. Completed
 // provider results, including transient failures, are shared within this batch.
 // A deadline permits one retry with a larger budget; capping retries avoids
 // repeated attempts for nearly equal candidate-search budgets. Cancellation
 // commits nothing; the next validation call always gets a fresh cache.
-type ValidationCacheCell = tokio::sync::Mutex<Option<CachedValidationResult>>;
-
 #[derive(Default)]
+struct CacheCellState {
+    in_flight: bool,
+    entry: Option<CachedValidationResult>,
+}
+
+struct ValidationCacheCell {
+    state: parking_lot::Mutex<CacheCellState>,
+    condvar: parking_lot::Condvar,
+}
+
+impl Default for ValidationCacheCell {
+    fn default() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(CacheCellState::default()),
+            condvar: parking_lot::Condvar::new(),
+        }
+    }
+}
+
+struct CacheCellGuard<'a> {
+    cell: &'a ValidationCacheCell,
+    committed: bool,
+}
+
+impl CacheCellGuard<'_> {
+    fn entry_cloned(&self) -> Option<CachedValidationResult> {
+        self.cell.state.lock().entry.clone()
+    }
+
+    fn commit(mut self, entry: CachedValidationResult) {
+        let mut state = self.cell.state.lock();
+        state.entry = Some(entry);
+        state.in_flight = false;
+        self.committed = true;
+        drop(state);
+        self.cell.condvar.notify_all();
+    }
+}
+
+impl Drop for CacheCellGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut state = self.cell.state.lock();
+            state.in_flight = false;
+            drop(state);
+            self.cell.condvar.notify_all();
+        }
+    }
+}
+
+impl ValidationCacheCell {
+    fn try_acquire(&self) -> Option<CacheCellGuard<'_>> {
+        let mut state = self.state.lock();
+        if state.in_flight {
+            None
+        } else {
+            state.in_flight = true;
+            Some(CacheCellGuard { cell: self, committed: false })
+        }
+    }
+
+    fn acquire_until(
+        self: &Arc<Self>,
+        deadline: Option<Instant>,
+        cancel: Option<&Arc<CancelSignal>>,
+    ) -> std::result::Result<CacheCellGuard<'_>, WaitAbort> {
+        let _waiter = match cancel {
+            Some(signal) => {
+                let wake_cell = Arc::clone(self);
+                match signal.register_wakeup(move || {
+                    let _guard = wake_cell.state.lock();
+                    wake_cell.condvar.notify_all();
+                }) {
+                    Some(guard) => Some(guard),
+                    None => return Err(WaitAbort::Cancelled),
+                }
+            }
+            None => None,
+        };
+        let mut state = self.state.lock();
+        while state.in_flight {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err(WaitAbort::Cancelled);
+            }
+            match deadline {
+                Some(deadline) => {
+                    if self.condvar.wait_until(&mut state, deadline).timed_out() && state.in_flight
+                    {
+                        if cancel.is_some_and(|c| c.is_cancelled()) {
+                            return Err(WaitAbort::Cancelled);
+                        }
+                        return Err(WaitAbort::TimedOut);
+                    }
+                }
+                None => self.condvar.wait(&mut state),
+            }
+        }
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(WaitAbort::Cancelled);
+        }
+        state.in_flight = true;
+        Ok(CacheCellGuard { cell: self, committed: false })
+    }
+
+    #[cfg(test)]
+    fn entry_for_test(&self) -> Option<CachedValidationResult> {
+        self.state.lock().entry.clone()
+    }
+}
+
+#[derive(Clone, Default)]
 struct ValidationCache {
-    entries: parking_lot::Mutex<std::collections::HashMap<[u8; 32], Arc<ValidationCacheCell>>>,
+    entries: Arc<parking_lot::Mutex<std::collections::HashMap<[u8; 32], Arc<ValidationCacheCell>>>>,
     host_scheduler: Arc<super::host_scheduler::HostScheduler>,
 }
 
@@ -41,6 +200,7 @@ impl ValidationCache {
     }
 }
 
+#[derive(Clone)]
 struct CachedValidationResult {
     result: ValidationResult,
     timeout: Duration,
@@ -60,13 +220,12 @@ fn validation_cache_cell(
     cache: &ValidationCache,
     inputs: &impl serde::Serialize,
 ) -> Arc<ValidationCacheCell> {
-    use sha2::{Digest, Sha256};
     let Ok(inputs) = serde_json::to_vec(inputs) else {
         // Memoization is optional: an unsupported future rule representation
         // must not panic or share a result under an incomplete cache key.
         return Arc::default();
     };
-    let key: [u8; 32] = Sha256::digest(inputs).into();
+    let key: [u8; 32] = super::crypto_hash::sha256(&inputs);
     cache.lock().entry(key).or_default().clone()
 }
 
@@ -114,9 +273,12 @@ impl fmt::Debug for RevocationInputs {
 
 impl ResolvedCredential {
     fn globals(&self) -> Object {
-        let mut values = self.variables.clone();
-        values.insert("TOKEN".into(), self.secret.clone());
-        values.into_iter().map(|(k, v)| (k.into(), Value::scalar(v))).collect()
+        let mut globals = Object::new();
+        for (k, v) in &self.variables {
+            globals.insert(k.clone(), Value::scalar(v.clone()));
+        }
+        globals.insert("TOKEN".into(), Value::scalar(self.secret.clone()));
+        globals
     }
 }
 
@@ -285,15 +447,15 @@ impl ValidationResult {
 
 /// Reusable validator. Clones share the HTTP pool and concurrency limit.
 ///
-/// Available with `validation`. Call explicitly: scanning alone never
-/// invokes this type. Requires a Tokio runtime with I/O and time enabled.
+/// Available with `validation`. Scanning alone never invokes this type.
+/// Async calls run blocking provider operations on worker threads.
 /// No process-wide validation cache or configuration is installed.
 #[derive(Clone)]
 pub struct Validator {
     client: Client,
     oauth2_tokens: super::OAuth2TokenCache,
     parser: Arc<liquid::Parser>,
-    permits: Arc<Semaphore>,
+    permits: Arc<SyncSemaphore>,
     concurrency: usize,
     timeout: Duration,
     retries: u32,
@@ -395,13 +557,13 @@ impl ValidatorBuilder {
     /// or Liquid template parser cannot be initialized.
     pub fn build(self) -> Result<Validator> {
         ensure!(
-            self.concurrency > 0 && self.concurrency <= Semaphore::MAX_PERMITS,
+            self.concurrency > 0 && self.concurrency <= SyncSemaphore::MAX_PERMITS,
             "validation concurrency must be between 1 and Semaphore::MAX_PERMITS"
         );
         let client = match self.client {
             Some(client) => client,
             None => Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
+                .redirect(http_client::redirect::Policy::none())
                 .resource_connect_timeout(self.timeout.min(Duration::from_secs(5)))
                 .resource_timeout(self.timeout)
                 .dns_resolver(Arc::new(super::SsrfSafeResolver::new(self.allow_internal_ips)))
@@ -415,7 +577,7 @@ impl ValidatorBuilder {
             client,
             oauth2_tokens: Default::default(),
             parser: Arc::new(parser),
-            permits: Arc::new(Semaphore::new(self.concurrency)),
+            permits: Arc::new(SyncSemaphore::new(self.concurrency)),
             concurrency: self.concurrency,
             timeout: self.timeout,
             retries: self.retries,
@@ -451,6 +613,12 @@ impl Validator {
         self.validate_finding_with_context(finding, &[]).await
     }
 
+    /// Synchronous counterpart to [`Self::validate_finding`].
+    #[doc(hidden)]
+    pub fn validate_finding_sync(&self, finding: &Finding) -> ValidatedFinding {
+        self.validate_finding_with_context_sync(finding, &[])
+    }
+
     /// Validate using supporting findings from the same scan input.
     ///
     /// Association requires the same blob and encoding and honors `within`.
@@ -461,18 +629,40 @@ impl Validator {
         finding: &Finding,
         context: &[Finding],
     ) -> ValidatedFinding {
+        let validator = self.clone();
+        let finding = finding.clone();
+        let context = context.to_vec();
+        let cancel = CancelSignal::new();
+        let _guard = CancelOnDrop(Arc::clone(&cancel));
+        http_client::spawn_blocking_future(move || {
+            let cache = ValidationCache::default();
+            let (result, credential, diagnostics) =
+                validator.check_finding_sync(&finding, &context, false, &cache, Some(&cancel));
+            result.attach(finding, credential, diagnostics, &validator.parser)
+        })
+        .await
+    }
+
+    /// Synchronous counterpart to [`Self::validate_finding_with_context`].
+    #[doc(hidden)]
+    pub fn validate_finding_with_context_sync(
+        &self,
+        finding: &Finding,
+        context: &[Finding],
+    ) -> ValidatedFinding {
         let cache = ValidationCache::default();
         let (result, credential, diagnostics) =
-            self.check_finding(finding, context, false, &cache).await;
+            self.check_finding_sync(finding, context, false, &cache, None);
         result.attach(finding.clone(), credential, diagnostics, &self.parser)
     }
 
-    async fn check_finding(
+    fn check_finding_sync(
         &self,
         finding: &Finding,
         context: &[Finding],
         preflight: bool,
         cache: &ValidationCache,
+        cancel: Option<&Arc<CancelSignal>>,
     ) -> (ValidationResult, Option<ResolvedCredential>, Vec<CredentialInputDiagnostic>) {
         // Missing inputs cannot change states that do not execute validation.
         let syntax = finding.rule().syntax();
@@ -501,50 +691,38 @@ impl Validator {
             return (ValidationResult::skipped(diagnostic_reason(issue)), None, input_diagnostics);
         }
         let mut credential = None;
-        let work = async {
-            if finding.secret == "[REDACTED]"
-                || finding.captures.values().any(|v| v == "[REDACTED]")
-            {
-                return ValidationResult::skipped(ValidationReason::RedactedInput);
-            }
-            let mut bound = match self.bind(finding, context) {
-                Ok(bound) => bound,
+        // Each bound check owns its deadline so a timeout can be shared with
+        // duplicates before cancellation drops the in-flight cache initializer.
+        // Candidate searches separately account for their total remaining budget.
+        let result = if finding.secret == "[REDACTED]"
+            || finding.captures.values().any(|v| v == "[REDACTED]")
+        {
+            ValidationResult::skipped(ValidationReason::RedactedInput)
+        } else {
+            match self.bind(finding, context) {
+                Ok(mut bound) => {
+                    apply_revocation_diagnostics(&mut bound, &input_diagnostics);
+                    let result =
+                        self.validate_bound_sync(finding, &bound, self.timeout, cache, cancel);
+                    credential = Some(bound);
+                    result
+                }
                 Err(ValidationReason::AmbiguousDependency) if can_verify => {
                     let (result, mut selected) =
-                        self.verify_candidates(finding, context, cache).await;
+                        self.verify_candidates_sync(finding, context, cache, cancel);
                     if let Some(bound) = selected.as_mut() {
                         apply_revocation_diagnostics(bound, &input_diagnostics);
                     }
                     credential = selected;
-                    return result;
+                    result
                 }
-                Err(reason) => return ValidationResult::skipped(reason),
-            };
-            apply_revocation_diagnostics(&mut bound, &input_diagnostics);
-            let result = self.validate_bound(finding, &bound, self.timeout, cache).await;
-            credential = Some(bound);
-            result
+                Err(reason) => ValidationResult::skipped(reason),
+            }
         };
-        // Each bound check owns its deadline so a timeout can be shared with
-        // duplicates before cancellation drops the in-flight cache initializer.
-        // Candidate searches separately account for their total remaining budget.
-        let result = work.await;
         if credential.is_some() {
             input_diagnostics.retain(|issue| issue.code != "ambiguous_dependency");
         }
         (result, credential, input_diagnostics)
-    }
-
-    async fn check_finding_indexed(
-        &self,
-        index: usize,
-        finding: &Finding,
-        context: &[Finding],
-        preflight: bool,
-        cache: &ValidationCache,
-    ) -> (usize, (ValidationResult, Option<ResolvedCredential>, Vec<CredentialInputDiagnostic>))
-    {
-        (index, self.check_finding(finding, context, preflight, cache).await)
     }
 
     /// Validate a single scan's full result set, preserving input order.
@@ -553,21 +731,39 @@ impl Validator {
     /// filter reports. Work is bounded; no detached tasks are spawned. Separate
     /// unrelated inputs into separate calls even if their bytes are identical.
     pub async fn validate_findings(&self, findings: Vec<Finding>) -> Vec<ValidatedFinding> {
+        let validator = self.clone();
+        let cancel = CancelSignal::new();
+        let _guard = CancelOnDrop(Arc::clone(&cancel));
+        http_client::spawn_blocking_future(move || {
+            validator.validate_findings_inner(findings, Some(&cancel))
+        })
+        .await
+    }
+
+    /// Synchronous counterpart to [`Self::validate_findings`].
+    #[doc(hidden)]
+    pub fn validate_findings_sync(&self, findings: Vec<Finding>) -> Vec<ValidatedFinding> {
+        self.validate_findings_inner(findings, None)
+    }
+
+    fn validate_findings_inner(
+        &self,
+        findings: Vec<Finding>,
+        cancel: Option<&Arc<CancelSignal>>,
+    ) -> Vec<ValidatedFinding> {
         let cache = ValidationCache::default();
         let len = findings.len();
         let mut checked: Vec<Option<_>> = (0..len).map(|_| None).collect();
-        // Scalar stream items avoid a higher-ranked borrowed-item lifetime in
-        // Map's future type, keeping this batch future Send for async embedders.
-        {
-            let mut completed = stream::iter(0..len)
-                .map(|index| {
-                    self.check_finding_indexed(index, &findings[index], &findings, false, &cache)
-                })
-                .buffer_unordered(self.concurrency);
-            while let Some((index, item)) = completed.next().await {
+        run_bounded_unordered_sync(
+            0..len,
+            self.concurrency,
+            |index| {
+                (index, self.check_finding_sync(&findings[index], &findings, false, &cache, cancel))
+            },
+            |(index, item)| {
                 checked[index] = Some(item);
-            }
-        }
+            },
+        );
         findings
             .into_iter()
             .zip(checked)
@@ -588,19 +784,45 @@ impl Validator {
         candidates: Vec<Finding>,
         context: &[Finding],
     ) -> Vec<ValidatedFinding> {
+        let validator = self.clone();
+        let context = context.to_vec();
+        let cancel = CancelSignal::new();
+        let _guard = CancelOnDrop(Arc::clone(&cancel));
+        http_client::spawn_blocking_future(move || {
+            validator.validate_prepared_findings_inner(candidates, &context, Some(&cancel))
+        })
+        .await
+    }
+
+    /// Synchronous counterpart to [`Self::validate_prepared_findings`].
+    #[doc(hidden)]
+    pub fn validate_prepared_findings_sync(
+        &self,
+        candidates: Vec<Finding>,
+        context: &[Finding],
+    ) -> Vec<ValidatedFinding> {
+        self.validate_prepared_findings_inner(candidates, context, None)
+    }
+
+    fn validate_prepared_findings_inner(
+        &self,
+        candidates: Vec<Finding>,
+        context: &[Finding],
+        cancel: Option<&Arc<CancelSignal>>,
+    ) -> Vec<ValidatedFinding> {
         let cache = ValidationCache::default();
         let len = candidates.len();
         let mut checked: Vec<Option<_>> = (0..len).map(|_| None).collect();
-        {
-            let mut completed = stream::iter(0..len)
-                .map(|index| {
-                    self.check_finding_indexed(index, &candidates[index], context, true, &cache)
-                })
-                .buffer_unordered(self.concurrency);
-            while let Some((index, item)) = completed.next().await {
+        run_bounded_unordered_sync(
+            0..len,
+            self.concurrency,
+            |index| {
+                (index, self.check_finding_sync(&candidates[index], context, true, &cache, cancel))
+            },
+            |(index, item)| {
                 checked[index] = Some(item);
-            }
-        }
+            },
+        );
         candidates
             .into_iter()
             .zip(checked)
@@ -637,6 +859,30 @@ impl Validator {
         &self,
         validated: &ValidatedFinding,
     ) -> Result<serde_json::Value> {
+        let validator = self.clone();
+        let validated = validated.clone();
+        let cancel = CancelSignal::new();
+        let _guard = CancelOnDrop(Arc::clone(&cancel));
+        http_client::spawn_blocking_future(move || {
+            validator.analyze_validated_inner(&validated, Some(&cancel))
+        })
+        .await
+    }
+
+    /// Synchronous counterpart to [`Self::analyze_validated`].
+    #[doc(hidden)]
+    pub fn analyze_validated_sync(
+        &self,
+        validated: &ValidatedFinding,
+    ) -> Result<serde_json::Value> {
+        self.analyze_validated_inner(validated, None)
+    }
+
+    fn analyze_validated_inner(
+        &self,
+        validated: &ValidatedFinding,
+        cancel: Option<&Arc<CancelSignal>>,
+    ) -> Result<serde_json::Value> {
         ensure!(
             validated.outcome.is_verified_active(),
             "Analysis requires verified_active validation"
@@ -663,33 +909,33 @@ impl Validator {
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_kstr().to_string(), 0, 0))
             .collect::<Vec<_>>();
-        super::limits::NetworkLimits {
+        let policy = super::limits::NetworkLimits {
             no_timeouts: self.timeout.is_zero(),
             unlimited_response: self.max_response_bytes == 0,
             unlimited_results: false,
-        }
-        .scope(async {
-            super::limits::timeout(self.timeout, async {
-                let _permit = self
-                    .permits
-                    .acquire()
-                    .await
-                    .map_err(|_| anyhow::anyhow!("Credential analysis executor is closed"))?;
-                super::betterleaks::analyze_with_evidence(
-                    config,
+        };
+        let deadline = (!self.timeout.is_zero()).then(|| Instant::now() + self.timeout);
+        let config = config.clone();
+        let client = self.client.clone();
+        let allow_internal_ips = self.allow_internal_ips;
+        let analysis_data = analysis_data.clone();
+        let evidence = validated.betterleaks_evidence.clone();
+        policy.sync_scope(|| {
+            let _permit = acquire_permit(&self.permits, deadline, cancel)
+                .map_err(|_| anyhow::anyhow!("Credential analysis timed out"))?;
+            run_with_timeout_and_cancel(deadline, cancel, move || {
+                super::betterleaks::analyze_with_evidence_sync(
+                    &config,
                     &captures,
                     &globals,
-                    &self.client,
-                    self.allow_internal_ips,
-                    analysis_data,
-                    validated.betterleaks_evidence.as_ref(),
+                    &client,
+                    allow_internal_ips,
+                    &analysis_data,
+                    evidence.as_ref(),
                 )
-                .await
             })
-            .await
             .map_err(|_| anyhow::anyhow!("Credential analysis timed out"))?
         })
-        .await
     }
 
     /// Inspect one candidate and its complete same-input context without provider
@@ -730,8 +976,10 @@ impl Validator {
                 continue;
             }
             let matching = self.dependency_matches(finding, context, dependency);
-            let distinct: BTreeSet<_> =
-                matching.iter().map(|candidate| candidate.secret.as_str()).collect();
+            let mut distinct = BTreeSet::new();
+            for candidate in &matching {
+                distinct.insert(candidate.secret.as_str());
+            }
             let code = if distinct.len() > 1 {
                 // Render only to inspect template syntax/other inputs. Ambiguity
                 // still blocks requests unless explicit verification resolves it.
@@ -970,12 +1218,33 @@ impl Validator {
             .collect()
     }
 
+    #[cfg(test)]
     async fn validate_bound(
         &self,
         finding: &Finding,
         bound: &ResolvedCredential,
         timeout: Duration,
         cache: &ValidationCache,
+    ) -> ValidationResult {
+        let validator = self.clone();
+        let finding = finding.clone();
+        let bound = bound.clone();
+        let cache = cache.clone();
+        let cancel = CancelSignal::new();
+        let _guard = CancelOnDrop(Arc::clone(&cancel));
+        http_client::spawn_blocking_future(move || {
+            validator.validate_bound_sync(&finding, &bound, timeout, &cache, Some(&cancel))
+        })
+        .await
+    }
+
+    fn validate_bound_sync(
+        &self,
+        finding: &Finding,
+        bound: &ResolvedCredential,
+        timeout: Duration,
+        cache: &ValidationCache,
+        cancel: Option<&Arc<CancelSignal>>,
     ) -> ValidationResult {
         let mut globals = bound.globals();
         let cell = if matches!(finding.rule().syntax().validation, Some(Validation::Betterleaks(_)))
@@ -1007,13 +1276,20 @@ impl Validator {
         } else {
             timeout
         };
-        let started = tokio::time::Instant::now();
-        let (mut cached, attempt_timeout) = match cell.try_lock() {
+        let started = Instant::now();
+        let cell_deadline = (!timeout.is_zero()).then(|| started + timeout);
+        let (cached, attempt_timeout) = match cell.try_acquire() {
             // Keep equal configured budgets equal on the uncontended path.
-            Ok(cached) => (cached, timeout),
-            Err(_) => {
-                let Ok(cached) = super::limits::timeout(timeout, cell.lock()).await else {
-                    return ValidationResult::unavailable(ValidationReason::DeadlineExceeded);
+            Some(cached) => (cached, timeout),
+            None => {
+                let cached = match cell.acquire_until(cell_deadline, cancel) {
+                    Ok(cached) => cached,
+                    Err(WaitAbort::TimedOut) => {
+                        return ValidationResult::unavailable(ValidationReason::DeadlineExceeded);
+                    }
+                    Err(WaitAbort::Cancelled) => {
+                        return ValidationResult::unavailable(ValidationReason::RequestFailed);
+                    }
                 };
                 let remaining = if timeout.is_zero() {
                     Duration::ZERO
@@ -1026,36 +1302,72 @@ impl Validator {
                 (cached, remaining)
             }
         };
-        if let Some(cached) = cached.as_ref()
-            && cached.reusable_with(attempt_timeout)
+        if let Some(entry) = cached.entry_cloned()
+            && entry.reusable_with(attempt_timeout)
         {
-            return cached.result.clone();
+            return entry.result;
         }
-        let deadline_retry_used = cached.as_ref().is_some_and(|cached| {
-            cached.deadline_retry_used
-                || cached.result.reason == Some(ValidationReason::DeadlineExceeded)
+        let deadline_retry_used = cached.entry_cloned().is_some_and(|entry| {
+            entry.deadline_retry_used
+                || entry.result.reason == Some(ValidationReason::DeadlineExceeded)
         });
-        let result = super::limits::timeout(attempt_timeout, async {
-            let Ok(_permit) = self.permits.acquire().await else {
+        let attempt_deadline =
+            (!attempt_timeout.is_zero()).then(|| Instant::now() + attempt_timeout);
+        let _permit = match acquire_permit(&self.permits, attempt_deadline, cancel) {
+            Ok(permit) => permit,
+            Err(WaitAbort::TimedOut) => {
+                let result = ValidationResult::unavailable(ValidationReason::DeadlineExceeded);
+                cached.commit(CachedValidationResult {
+                    result: result.clone(),
+                    timeout: attempt_timeout,
+                    deadline_retry_used,
+                });
+                return result;
+            }
+            Err(WaitAbort::Cancelled) => {
                 return ValidationResult::unavailable(ValidationReason::RequestFailed);
-            };
-            ValidationEngine::new(&self.client, &self.parser)
-                .oauth2_token_cache(self.oauth2_tokens.clone())
-                .with_host_scheduler(Some(Arc::clone(&cache.host_scheduler)))
-                .timeout(attempt_timeout)
-                .retries(self.retries)
-                .http_fallbacks(self.http_fallbacks)
-                .max_response_bytes(self.max_response_bytes)
-                .allow_internal_ips(self.allow_internal_ips)
-                .validate(finding.rule(), &globals)
-                .await
-        })
-        .await
-        .unwrap_or_else(|_| ValidationResult::unavailable(ValidationReason::DeadlineExceeded));
+            }
+        };
+        let result = if attempt_deadline
+            .is_some_and(|deadline| deadline.saturating_duration_since(Instant::now()).is_zero())
+        {
+            ValidationResult::unavailable(ValidationReason::DeadlineExceeded)
+        } else {
+            let client = self.client.clone();
+            let parser = self.parser.clone();
+            let oauth2_tokens = self.oauth2_tokens.clone();
+            let host_scheduler = Arc::clone(&cache.host_scheduler);
+            let retries = self.retries;
+            let http_fallbacks = self.http_fallbacks;
+            let max_response_bytes = self.max_response_bytes;
+            let allow_internal_ips = self.allow_internal_ips;
+            let rule = finding.rule().clone();
+            let worker_cancel = cancel.cloned();
+            match run_with_timeout_and_cancel(attempt_deadline, cancel, move || {
+                ValidationEngine::new(&client, &parser)
+                    .oauth2_token_cache(oauth2_tokens)
+                    .with_host_scheduler(Some(host_scheduler))
+                    .with_cancel(worker_cancel)
+                    .timeout(attempt_timeout)
+                    .retries(retries)
+                    .http_fallbacks(http_fallbacks)
+                    .max_response_bytes(max_response_bytes)
+                    .allow_internal_ips(allow_internal_ips)
+                    .validate_direct_sync(&rule, &globals, attempt_deadline)
+            }) {
+                Ok(result) => result,
+                Err(WaitAbort::TimedOut) => {
+                    ValidationResult::unavailable(ValidationReason::DeadlineExceeded)
+                }
+                Err(WaitAbort::Cancelled) => {
+                    return ValidationResult::unavailable(ValidationReason::RequestFailed);
+                }
+            }
+        };
         // Holding this key's lock coalesces concurrent attempts. External
         // cancellation drops the guard without committing an incomplete result.
         // Record only the budget available after any per-key lock wait.
-        *cached = Some(CachedValidationResult {
+        cached.commit(CachedValidationResult {
             result: result.clone(),
             timeout: attempt_timeout,
             deadline_retry_used,
@@ -1073,7 +1385,10 @@ impl Validator {
         let mut ambiguous = false;
         for dep in rule.depends_on_rule.iter().flatten() {
             let matching = self.dependency_matches(finding, context, dep);
-            let distinct: BTreeSet<_> = matching.iter().map(|f| f.secret.as_str()).collect();
+            let mut distinct = BTreeSet::new();
+            for f in &matching {
+                distinct.insert(f.secret.as_str());
+            }
             if distinct.len() > 1 {
                 if !super::candidates::eligible_dependency(rule, dep) {
                     return false;
@@ -1086,17 +1401,18 @@ impl Validator {
         ambiguous
     }
 
-    async fn verify_candidates(
+    fn verify_candidates_sync(
         &self,
         finding: &Finding,
         context: &[Finding],
         cache: &ValidationCache,
+        cancel: Option<&Arc<CancelSignal>>,
     ) -> (ValidationResult, Option<ResolvedCredential>) {
         use super::candidates::CandidateCheck;
         let mut choices = BTreeMap::new();
         for dep in finding.rule().syntax().depends_on_rule.iter().flatten() {
             let mut matching = self.dependency_matches(finding, context, dep);
-            matching.sort_by_key(|candidate| {
+            let candidate_key = |candidate: &Finding| {
                 let (matching_name, same_scope, distance) =
                     match (self.match_context(finding), self.match_context(candidate)) {
                         (Some(primary), Some(candidate)) => (
@@ -1110,7 +1426,10 @@ impl Validator {
                             candidate.location.start_offset.abs_diff(finding.location.start_offset),
                         ),
                     };
-                (!matching_name, !same_scope, distance, candidate.secret.as_str())
+                (!matching_name, !same_scope, distance)
+            };
+            kingfisher_core::sort_stable_by(&mut matching, |a, b| {
+                candidate_key(a).cmp(&candidate_key(b)).then_with(|| a.secret.cmp(&b.secret))
             });
             let mut seen = BTreeSet::new();
             matching.retain(|candidate| seen.insert(candidate.secret.as_str()));
@@ -1126,21 +1445,19 @@ impl Validator {
         }
         let variables: Vec<_> = choices.keys().cloned().collect();
         let lengths: Vec<_> = choices.values().map(Vec::len).collect();
-        let result = super::candidates::search(&lengths, self.timeout, |indices, remaining| {
-            let selected = variables
-                .iter()
-                .enumerate()
-                .map(|(i, key)| (key.clone(), choices[key][indices[i]]))
-                .collect();
-            let bound = self.bind_selected(finding, context, &selected);
-            async move {
-                let Ok(bound) = bound else {
+        let result =
+            super::candidates::search_sync(&lengths, self.timeout, |indices, remaining| {
+                let mut selected = BTreeMap::new();
+                for (i, key) in variables.iter().enumerate() {
+                    selected.insert(key.clone(), choices[key][indices[i]]);
+                }
+                let Ok(bound) = self.bind_selected(finding, context, &selected) else {
                     return CandidateCheck::Unresolved {
                         reason: "verification was skipped",
                         unavailable: false,
                     };
                 };
-                let result = self.validate_bound(finding, &bound, remaining, cache).await;
+                let result = self.validate_bound_sync(finding, &bound, remaining, cache, cancel);
                 if result.http_status.is_some_and(|status| (300..400).contains(&status)) {
                     CandidateCheck::Unresolved {
                         reason: "verification returned a redirect",
@@ -1164,16 +1481,14 @@ impl Validator {
                         unavailable: !skipped,
                     }
                 }
-            }
-        })
-        .await;
+            });
         match result {
             Ok((result, bound)) => (result, Some(bound)),
             Err(failure) => {
-                tracing::debug!(
-                    attempted = failure.attempted,
-                    reason = failure.reason,
-                    "Credential pairing unresolved"
+                log::debug!(
+                    "Credential pairing unresolved attempted={} reason={}",
+                    failure.attempted,
+                    failure.reason
                 );
                 (
                     if failure.unavailable {
@@ -1215,7 +1530,10 @@ impl Validator {
                 } else {
                     self.dependency_matches(finding, context, dependency)
                 };
-            let candidates: BTreeSet<&str> = matching.iter().map(|f| f.secret.as_str()).collect();
+            let mut candidates: BTreeSet<&str> = BTreeSet::new();
+            for f in &matching {
+                candidates.insert(f.secret.as_str());
+            }
             if candidates.len() > 1 {
                 return Err(ValidationReason::AmbiguousDependency);
             }
@@ -1337,15 +1655,20 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         for _ in 0..2 {
             let cell = validation_cache_cell(&cache, &Unserializable);
-            let mut cached = cell.lock().await;
-            let result = cached.get_or_insert_with(|| {
-                calls.set(calls.get() + 1);
-                CachedValidationResult {
-                    result: ValidationResult::outcome(ValidationOutcome::VerifiedActive),
-                    timeout: Duration::from_secs(1),
-                    deadline_retry_used: false,
+            let cached = cell.try_acquire().unwrap();
+            let result = match cached.entry_cloned() {
+                Some(entry) => entry,
+                None => {
+                    calls.set(calls.get() + 1);
+                    let entry = CachedValidationResult {
+                        result: ValidationResult::outcome(ValidationOutcome::VerifiedActive),
+                        timeout: Duration::from_secs(1),
+                        deadline_retry_used: false,
+                    };
+                    cached.commit(entry.clone());
+                    entry
                 }
-            });
+            };
             assert_eq!(result.result.outcome, ValidationOutcome::VerifiedActive);
         }
         assert_eq!(calls.get(), 2);
@@ -1403,7 +1726,7 @@ mod tests {
                         let response_status = response_status.clone();
                         move || {
                             requests.fetch_add(1, Ordering::SeqCst);
-                            let status = reqwest::StatusCode::from_u16(
+                            let status = http_client::StatusCode::from_u16(
                                 response_status.load(Ordering::SeqCst),
                             )
                             .unwrap();
@@ -1553,7 +1876,7 @@ mod tests {
                     validator.http_fallbacks,
                 ),
             );
-            assert!(cell.lock().await.as_ref().unwrap().deadline_retry_used);
+            assert!(cell.entry_for_test().unwrap().deadline_retry_used);
 
             blocked.store(false, Ordering::SeqCst);
             let recovered = validator.validate_findings(duplicates).await;
@@ -1602,7 +1925,7 @@ mod tests {
             &(finding.rule().syntax(), &bound.secret, &bound.variables, validator.http_fallbacks),
         );
         assert_eq!(
-            cell.lock().await.as_ref().unwrap().result.reason,
+            cell.entry_for_test().unwrap().result.reason,
             Some(ValidationReason::DeadlineExceeded)
         );
         // Equal/smaller budgets share the timed-out attempt even after recovery.
@@ -1692,8 +2015,8 @@ mod tests {
         }
 
         for (status, expected) in [
-            (reqwest::StatusCode::OK, ValidationOutcome::VerifiedActive),
-            (reqwest::StatusCode::UNAUTHORIZED, ValidationOutcome::VerifiedInactive),
+            (http_client::StatusCode::OK, ValidationOutcome::VerifiedActive),
+            (http_client::StatusCode::UNAUTHORIZED, ValidationOutcome::VerifiedInactive),
         ] {
             let requests = Arc::new(AtomicUsize::new(0));
             let app = axum::Router::new().route(
@@ -1767,13 +2090,13 @@ mod tests {
             "/verify",
             axum::routing::get({
                 let requests = requests.clone();
-                move |headers: reqwest::header::HeaderMap| {
+                move |headers: http_client::HeaderMap| {
                     requests.fetch_add(1, Ordering::SeqCst);
                     async move {
                         if headers.get("X-Secret").is_some_and(|value| value == "secret_good1234") {
-                            (reqwest::StatusCode::OK, "authenticated")
+                            (http_client::StatusCode::OK, "authenticated")
                         } else {
-                            (reqwest::StatusCode::UNAUTHORIZED, "rejected")
+                            (http_client::StatusCode::UNAUTHORIZED, "rejected")
                         }
                     }
                 }

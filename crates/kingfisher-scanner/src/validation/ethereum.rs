@@ -1,18 +1,101 @@
 //! Deterministic, network-free validation of Ethereum key material.
 
-use hmac::{Hmac, KeyInit, Mac};
-use kingfisher_core::ValidationOutcome;
+use kingfisher_core::{ValidationOutcome, hex};
 use kingfisher_rules::EthereumValidation;
-use serde::{Deserialize, Serialize};
-use sha2::Sha512;
-use sha3::{Digest, Keccak256};
 use zeroize::{Zeroize, Zeroizing};
+
+use super::crypto_hash::hmac_sha512;
 
 const DEFAULT_DERIVATION_PATH: &str = "m/44'/60'/0'/0/0";
 const DEFAULT_DERIVATION_INDICES: [u32; 5] =
     [44 | 0x8000_0000, 60 | 0x8000_0000, 0x8000_0000, 0, 0];
 
-type HmacSha512 = Hmac<Sha512>;
+// Pure-Rust Keccak-256 (Ethereum / original Keccak padding 0x01, rate = 136 bytes).
+fn keccak256(data: &[u8]) -> [u8; 32] {
+    const RC: [u64; 24] = [
+        0x0000_0000_0000_0001,
+        0x0000_0000_0000_8082,
+        0x8000_0000_0000_808a,
+        0x8000_0000_8000_8000,
+        0x0000_0000_0000_808b,
+        0x0000_0000_8000_0001,
+        0x8000_0000_8000_8081,
+        0x8000_0000_0000_8009,
+        0x0000_0000_0000_008a,
+        0x0000_0000_0000_0088,
+        0x0000_0000_8000_8009,
+        0x0000_0000_8000_000a,
+        0x0000_0000_8000_808b,
+        0x8000_0000_0000_008b,
+        0x8000_0000_0000_8089,
+        0x8000_0000_0000_8003,
+        0x8000_0000_0000_8002,
+        0x8000_0000_0000_0080,
+        0x0000_0000_0000_800a,
+        0x8000_0000_8000_000a,
+        0x8000_0000_8000_8081,
+        0x8000_0000_0000_8080,
+        0x0000_0000_8000_0001,
+        0x8000_0000_8000_8008,
+    ];
+    const PILN: [usize; 24] =
+        [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1];
+    const ROTC: [u32; 24] =
+        [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44];
+
+    fn keccak_f1600(state: &mut [u64; 25]) {
+        for &rc in &RC {
+            let mut c = [0u64; 5];
+            for x in 0..5 {
+                c[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+            }
+            for x in 0..5 {
+                let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+                for y in (0..25).step_by(5) {
+                    state[x + y] ^= d;
+                }
+            }
+            let mut t = state[1];
+            for i in 0..24 {
+                let j = PILN[i];
+                let tmp = state[j];
+                state[j] = t.rotate_left(ROTC[i]);
+                t = tmp;
+            }
+            for y in (0..25).step_by(5) {
+                let row = [state[y], state[y + 1], state[y + 2], state[y + 3], state[y + 4]];
+                for x in 0..5 {
+                    state[y + x] ^= (!row[(x + 1) % 5]) & row[(x + 2) % 5];
+                }
+            }
+            state[0] ^= rc;
+        }
+    }
+
+    let mut state = [0u64; 25];
+    let (chunks, rem) = data.as_chunks::<136>();
+    for chunk in chunks {
+        for (i, lane) in chunk.as_chunks::<8>().0.iter().enumerate() {
+            state[i] ^= u64::from_le_bytes(*lane);
+        }
+        keccak_f1600(&mut state);
+    }
+
+    let mut block = [0u8; 136];
+    block[..rem.len()].copy_from_slice(rem);
+    block[rem.len()] ^= 0x01;
+    block[135] ^= 0x80;
+    for (i, lane) in block.as_chunks::<8>().0.iter().enumerate() {
+        state[i] ^= u64::from_le_bytes(*lane);
+    }
+    keccak_f1600(&mut state);
+
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&state[i].to_le_bytes());
+    }
+    out
+}
 
 // Minimal 256-bit little-endian limb arithmetic for secp256k1 (y^2 = x^3 + 7 mod P) and BIP-32.
 type U256 = [u64; 4];
@@ -273,9 +356,7 @@ fn compressed_sec1(point: AffinePoint) -> [u8; 33] {
 }
 
 fn derive_bip32_key(seed: &[u8], indices: &[u32]) -> Option<Zeroizing<[u8; 32]>> {
-    let mut mac = HmacSha512::new_from_slice(b"Bitcoin seed").ok()?;
-    mac.update(seed);
-    let mut digest = Zeroizing::new(<[u8; 64]>::from(mac.finalize().into_bytes()));
+    let mut digest = Zeroizing::new(hmac_sha512(b"Bitcoin seed", seed));
     let mut key = Zeroizing::new([0u8; 32]);
     let mut chain = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&digest[..32]);
@@ -298,9 +379,7 @@ fn derive_bip32_key(seed: &[u8], indices: &[u32]) -> Option<Zeroizing<[u8; 32]>>
         }
         data[33..37].copy_from_slice(&index.to_be_bytes());
 
-        let mut mac = HmacSha512::new_from_slice(chain.as_ref()).ok()?;
-        mac.update(data.as_ref());
-        let mut child_digest = Zeroizing::new(<[u8; 64]>::from(mac.finalize().into_bytes()));
+        let mut child_digest = Zeroizing::new(hmac_sha512(chain.as_ref(), data.as_ref()));
         data.as_mut().zeroize();
 
         let il = u256_from_be(child_digest[..32].try_into().ok()?);
@@ -326,25 +405,33 @@ pub struct EthereumValidationOutcome {
     pub body: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct DerivedAddressEvidence {
-    validation: String,
-    derived_address: String,
-    derivation: String,
-    key_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bip39_passphrase_assumption: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    derivation_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    derived_address_status: Option<String>,
+const INVALID_MATERIAL_BODY: &str = r#"{"validation":"invalid_key_material"}"#;
+
+fn format_derived_address_evidence(
+    derived_address: &str,
+    key_type: &str,
+    is_mnemonic: bool,
+) -> String {
+    if is_mnemonic {
+        format!(
+            r#"{{"validation":"cryptographically_valid_key_material","derived_address":"{derived_address}","derivation":"local","key_type":"{key_type}","bip39_passphrase_assumption":"empty","derivation_path":"{DEFAULT_DERIVATION_PATH}","derived_address_status":"candidate"}}"#
+        )
+    } else {
+        format!(
+            r#"{{"validation":"cryptographically_valid_key_material","derived_address":"{derived_address}","derivation":"local","key_type":"{key_type}"}}"#
+        )
+    }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct InvalidMaterialEvidence {
-    validation: String,
+fn opt_str_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<Option<&'a str>> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::String(s)) => Some(Some(s.as_str())),
+        Some(_) => None,
+    }
 }
 
 /// Parse key material and derive its EIP-55 address without network access.
@@ -362,41 +449,64 @@ pub fn sanitized_report_body(
     outcome: ValidationOutcome,
     body: &str,
 ) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_slice(body.as_bytes()).ok()?;
+    let obj = parsed.as_object()?;
     match outcome {
         ValidationOutcome::LocallyDerived => {
-            let evidence: DerivedAddressEvidence = serde_json::from_slice(body.as_bytes()).ok()?;
+            for key in obj.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "validation"
+                        | "derived_address"
+                        | "derivation"
+                        | "key_type"
+                        | "bip39_passphrase_assumption"
+                        | "derivation_path"
+                        | "derived_address_status"
+                ) {
+                    return None;
+                }
+            }
+            let validation = obj.get("validation")?.as_str()?;
+            let derived_address = obj.get("derived_address")?.as_str()?;
+            let derivation = obj.get("derivation")?.as_str()?;
+            let key_type = obj.get("key_type")?.as_str()?;
+            let bip39_passphrase_assumption = opt_str_field(obj, "bip39_passphrase_assumption")?;
+            let derivation_path = opt_str_field(obj, "derivation_path")?;
+            let derived_address_status = opt_str_field(obj, "derived_address_status")?;
+
             let expected_key_type = match kind {
                 EthereumValidation::PrivateKey => "secp256k1_private_key",
                 EthereumValidation::PublicKey => "secp256k1_public_key",
                 EthereumValidation::Mnemonic => "bip39_mnemonic",
             };
-            if evidence.validation != "cryptographically_valid_key_material"
-                || evidence.derivation != "local"
-                || evidence.key_type != expected_key_type
-                || !is_checksummed_address(&evidence.derived_address)
+            if validation != "cryptographically_valid_key_material"
+                || derivation != "local"
+                || key_type != expected_key_type
+                || !is_checksummed_address(derived_address)
             {
                 return None;
             }
 
-            let metadata_is_valid = match kind {
-                EthereumValidation::Mnemonic => {
-                    evidence.bip39_passphrase_assumption.as_deref() == Some("empty")
-                        && evidence.derivation_path.as_deref() == Some(DEFAULT_DERIVATION_PATH)
-                        && evidence.derived_address_status.as_deref() == Some("candidate")
-                }
-                EthereumValidation::PrivateKey | EthereumValidation::PublicKey => {
-                    evidence.bip39_passphrase_assumption.is_none()
-                        && evidence.derivation_path.is_none()
-                        && evidence.derived_address_status.is_none()
-                }
+            let is_mnemonic = matches!(kind, EthereumValidation::Mnemonic);
+            let metadata_is_valid = if is_mnemonic {
+                bip39_passphrase_assumption == Some("empty")
+                    && derivation_path == Some(DEFAULT_DERIVATION_PATH)
+                    && derived_address_status == Some("candidate")
+            } else {
+                bip39_passphrase_assumption.is_none()
+                    && derivation_path.is_none()
+                    && derived_address_status.is_none()
             };
-            metadata_is_valid.then(|| serde_json::to_string(&evidence).ok()).flatten()
+            metadata_is_valid
+                .then(|| format_derived_address_evidence(derived_address, key_type, is_mnemonic))
         }
         ValidationOutcome::InvalidMaterial => {
-            let evidence: InvalidMaterialEvidence = serde_json::from_slice(body.as_bytes()).ok()?;
-            (evidence.validation == "invalid_key_material")
-                .then(|| serde_json::to_string(&evidence).ok())
-                .flatten()
+            if obj.len() != 1 {
+                return None;
+            }
+            let validation = obj.get("validation")?.as_str()?;
+            (validation == "invalid_key_material").then(|| INVALID_MATERIAL_BODY.to_string())
         }
         _ => None,
     }
@@ -472,14 +582,14 @@ fn address_from_public_key(key: AffinePoint) -> String {
     let mut xy = [0u8; 64];
     xy[..32].copy_from_slice(&u256_to_be(key.x));
     xy[32..].copy_from_slice(&u256_to_be(key.y));
-    let digest = Keccak256::digest(xy);
+    let digest = keccak256(&xy);
     checksum_address(&digest[12..])
 }
 
 fn checksum_address(address: &[u8]) -> String {
     debug_assert_eq!(address.len(), 20);
     let lower = hex::encode(address);
-    let hash = Keccak256::digest(lower.as_bytes());
+    let hash = keccak256(lower.as_bytes());
     let mut result = String::with_capacity(42);
     result.push_str("0x");
     for (index, byte) in lower.bytes().enumerate() {
@@ -511,28 +621,16 @@ fn valid_outcome(
     key_type: &str,
     is_mnemonic: bool,
 ) -> EthereumValidationOutcome {
-    let evidence = DerivedAddressEvidence {
-        validation: "cryptographically_valid_key_material".to_string(),
-        derived_address,
-        derivation: "local".to_string(),
-        key_type: key_type.to_string(),
-        bip39_passphrase_assumption: is_mnemonic.then(|| "empty".to_string()),
-        derivation_path: is_mnemonic.then(|| DEFAULT_DERIVATION_PATH.to_string()),
-        derived_address_status: is_mnemonic.then(|| "candidate".to_string()),
-    };
     EthereumValidationOutcome {
         outcome: ValidationOutcome::LocallyDerived,
-        body: serde_json::to_string(&evidence).expect("fixed local evidence must serialize"),
+        body: format_derived_address_evidence(&derived_address, key_type, is_mnemonic),
     }
 }
 
 fn invalid_key_material() -> EthereumValidationOutcome {
     EthereumValidationOutcome {
         outcome: ValidationOutcome::InvalidMaterial,
-        body: serde_json::to_string(&InvalidMaterialEvidence {
-            validation: "invalid_key_material".to_string(),
-        })
-        .expect("fixed local evidence must serialize"),
+        body: INVALID_MATERIAL_BODY.to_string(),
     }
 }
 
