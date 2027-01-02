@@ -138,7 +138,7 @@ tempfile = "3.27.0"
 http = "1.6.0"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 parking_lot = "0.13"
-zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tar = { version = "0.4.46", default-features = false }
 blake3 = { version = "1.8.9", features = ["pure"] }
 memchr = "2.8"
