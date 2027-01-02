@@ -69,7 +69,7 @@ pub(crate) fn filter_findings(
         *findings = retained;
     }
     if options.cli_match_semantics {
-        let mut spans = rustc_hash::FxHashMap::default();
+        let mut spans = kingfisher_core::fx_hash::FxHashMap::default();
         let mut retained = Vec::with_capacity(findings.len());
         for finding in std::mem::take(findings) {
             control.check()?;
@@ -96,8 +96,10 @@ pub(crate) fn filter_findings(
     // Group equal candidate values by their native rule index. Confirming the
     // same rule once per finding made dense HTML/CSS inputs quadratic; one
     // confirmed value satisfies all of its occurrences, as in the prior gate.
-    let mut remaining: rustc_hash::FxHashMap<usize, rustc_hash::FxHashMap<&[u8], Vec<usize>>> =
-        rustc_hash::FxHashMap::default();
+    let mut remaining: kingfisher_core::fx_hash::FxHashMap<
+        usize,
+        kingfisher_core::fx_hash::FxHashMap<&[u8], Vec<usize>>,
+    > = kingfisher_core::fx_hash::FxHashMap::default();
     for (index, finding) in findings.iter().enumerate() {
         control.check()?;
         if finding.is_base64_encoded || db.is_rule_self_identifying(finding.rule_index) {

@@ -20,7 +20,7 @@ use bollard::{
         RemoveContainerOptionsBuilder,
     },
 };
-use futures::StreamExt;
+use futures_util::StreamExt;
 
 #[derive(Clone, Copy)]
 pub struct DatabaseImage {

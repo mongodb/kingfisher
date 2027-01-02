@@ -26,12 +26,12 @@ VIEWER_CLI_BOOTSTRAP = (
     "    // GitHub Pages serves this file statically; only the bundled local viewer\n"
     "    // has the CLI's /report endpoint.\n"
     "    const isHostedViewer = window.location.hostname.endsWith(\".github.io\");\n"
-    "    renderInvestigationWorkspace();\n"
-    "    if (!isHostedViewer && /^https?:$/.test(window.location.protocol)) loadCliReport();\n"
+    "    if (!isHostedViewer && /^https?:$/.test(window.location.protocol)) bootCliReport();\n"
+    "    else rA();\n"
 )
 VIEWER_STATIC_BOOTSTRAP = (
     "    // Static docs-site build: skip the CLI-only /report bootstrap.\n"
-    "    renderInvestigationWorkspace();\n"
+    "    rA();\n"
 )
 
 # Mapping: source filename -> (destination path, title, description)
@@ -141,6 +141,11 @@ DOC_MAP = {
         "Architecture",
         "Kingfisher architecture: CLI orchestration, shared detection, Rust/Python/Node embedding, execution controls, validation, and reporting.",
     ),
+    "PERFORMANCE.md": (
+        "reference/performance.md",
+        "Why Kingfisher Is Fast Without Vectorscan",
+        "How Kingfisher uses SIMD filtering, lazy regex compilation and pack-ordered Git scanning to scan large repositories with bounded memory.",
+    ),
     "LIBRARY.md": (
         "reference/library.md",
         "Rust Library Crates",
@@ -154,7 +159,7 @@ DOC_MAP = {
     "JAVASCRIPT.md": (
         "reference/javascript-bindings.md",
         "JavaScript and TypeScript SDK",
-        "Explore Kingfisher's stable Node SDK (1.1.5) with native Node-API detection, validation, revocation, and VS Code workspace extensions.",
+        "Explore Kingfisher's stable Node SDK (1.1.6) with native Node-API detection, validation, revocation, and VS Code workspace extensions.",
     ),
     "COMPARISON.md": (
         "reference/comparison.md",
@@ -198,6 +203,7 @@ LINK_REWRITES = {
     "FINGERPRINT.md": "../features/fingerprints.md",
     "RULES.md": "../rules/overview.md",
     "ARCHITECTURE.md": "../reference/architecture.md",
+    "PERFORMANCE.md": "../reference/performance.md",
     "LIBRARY.md": "../reference/library.md",
     "PYPI.md": "../reference/python-bindings.md",
     "JAVASCRIPT.md": "../reference/javascript-bindings.md",

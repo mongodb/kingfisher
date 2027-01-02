@@ -3,6 +3,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use kingfisher::kingfisher_core::url::Url;
 use kingfisher::{
     findings_store::FindingsStore,
     git_url::GitUrl,
@@ -12,7 +13,6 @@ use kingfisher::{
     },
 };
 use serde_json::{Value, json};
-use url::Url;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path, query_param},
@@ -114,7 +114,6 @@ async fn discovery_retries_pages_without_duplicate_streamed_repositories() {
             streamed.push(url.to_owned());
             Ok(())
         })
-        .await
         .unwrap();
     assert_eq!(
         streamed,
@@ -155,7 +154,6 @@ async fn contributor_discovery_recovers_from_rate_limits() {
         false,
         RepoType::Source,
     )
-    .await
     .unwrap();
     assert_eq!(repos, ["https://github.com/alice/repo.git"]);
 }
@@ -192,7 +190,6 @@ async fn event_discovery_recovers_from_server_errors() {
         None,
         None,
     )
-    .await
     .unwrap();
     assert_eq!(targets.len(), 1);
     assert!(matches!(targets[0].selector, kingfisher::github::GitHubEventScanSelector::Repository));
@@ -248,7 +245,6 @@ async fn repository_artifacts_retry_issue_pages_and_gist_details() {
         temp.path(),
         &datastore,
     )
-    .await
     .unwrap();
     assert_eq!(dirs.len(), 2);
     assert_eq!(

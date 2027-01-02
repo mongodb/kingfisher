@@ -92,9 +92,10 @@ async function capture(browser, name, source, interact) {
 
 async function showCommands(page, hold, click) {
   // Leave room under both commands for the viewer's copy confirmation.
-  const dialog = page.locator(".finding-modal__dialog");
-  const revoke = page.locator("#fd-revoke-box");
-  const distance = await revoke.evaluate(el => el.getBoundingClientRect().bottom + 72 - innerHeight);
+  const dialog = page.locator("#db");
+  const commands = dialog.locator(".cm");
+  const revoke = commands.filter({ hasText: "kingfisher revoke " });
+  const distance = await dialog.evaluate(el => el.scrollHeight - el.clientHeight);
   for (let i = 1; i <= 6; i++) {
     const top = distance * (1 - Math.cos(Math.PI * i / 6)) / 2;
     await dialog.evaluate((el, y) => { el.scrollTop = y; }, top);
@@ -119,9 +120,10 @@ async function showCommands(page, hold, click) {
     ["revoke", 1, "#ffce70", "Report the exposed token to GitHub for revocation."],
     ["validate", 2, "#92c8ff", "Check whether GitHub still accepts the old token."],
   ]) {
-    const command = await page.locator(`#fd-${action}-cmd`).innerText();
+    const row = commands.filter({ hasText: `kingfisher ${action} ` });
+    const command = await row.locator("code").innerText();
     assert.ok(command.startsWith(`kingfisher ${action} `));
-    const box = await page.locator(`#fd-${action}-box`).boundingBox();
+    const box = await row.boundingBox();
     await caption.evaluate((el, { action, step, accent, note, y }) => {
       el.style.setProperty("--accent", accent);
       el.style.top = y + "px";
@@ -130,9 +132,8 @@ async function showCommands(page, hold, click) {
         <div style="font:700 24px Menlo,monospace;margin:8px 0">kingfisher ${action}</div>
         <div style="color:#e4f1f5;font:18px/1.4 system-ui">${note}</div>`;
     }, { action, step, accent, note, y: box.y + box.height / 2 });
-    const copy = page.locator(`#fd-${action}-copy`);
-    await click(copy);
-    await copy.getByText("Copied!").waitFor();
+    await click(row.getByRole("button", { name: "Copy" }));
+    await page.locator("#toast").getByText("Copied", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => navigator.clipboard.text), command);
     const toast = await page.locator("#toast").boundingBox();
     const bottom = await revoke.evaluate(el => el.getBoundingClientRect().bottom);
@@ -142,10 +143,20 @@ async function showCommands(page, hold, click) {
   }
 }
 
+// Keep both observed and conditional permissions in view in the AWS evidence.
+async function showPermissions(page) {
+  await page.locator("#am-out details pre").evaluate(el => {
+    const line = el.textContent.split("\n").findIndex(s => s.includes('"permission": "ListBuckets"'));
+    if (line < 0) throw new Error("Missing ListBuckets evidence");
+    const style = getComputedStyle(el);
+    el.scrollTop = (line - 1) * parseFloat(style.lineHeight) + parseFloat(style.paddingTop);
+  });
+}
+
 // Capture the higher-resolution stills used in the guides and captioned GIF.
 async function captureScreenshots(browser) {
   const page = await browser.newPage({
-    viewport: { width: 1512, height: 1006 },
+    viewport: { width: 1560, height: 922 },
     deviceScaleFactor: 1.5,
     colorScheme: "dark",
     reducedMotion: "reduce",
@@ -154,19 +165,13 @@ async function captureScreenshots(browser) {
     offline: true,
   });
   await page.goto(pathToFileURL(resolve(viewer, "index.html")).href);
-  await page.locator("#file-input").setInputFiles(resolve(viewer, "investigation-demo.json"));
+  await page.locator("#fi").setInputFiles(resolve(viewer, "investigation-demo.json"));
+  await page.locator("#view-overview .mts").waitFor();
+  await page.locator("#toast").waitFor({ state: "hidden" });
 
-  async function screenshot(name, selector, scrollY, offset) {
-    let clip;
+  async function screenshot(name, clip) {
     await page.mouse.move(4, 4);
     await page.evaluate(() => document.fonts.ready);
-    if (selector) {
-      // Position the selected panel below the sticky header, then clip the
-      // evidence or graph. Check these bounds after changing the viewer UI.
-      await page.evaluate(y => window.scrollTo(0, y), scrollY);
-      const panel = await page.locator(selector).first().boundingBox();
-      clip = { x: 208, y: Math.round(panel.y) + offset, width: 1280, height: 700 };
-    }
     const options = { clip, animations: "disabled" };
     await page.screenshot({ ...options, quality: 89, path: name + ".jpg" });
     if (name === "blast-radius-investigation") {
@@ -174,13 +179,18 @@ async function captureScreenshots(browser) {
     }
   }
 
-  await page.locator('[data-view-target="view-dashboard"]:visible').click();
   await screenshot("triager-overview");
-  await page.locator('[data-view-target="view-access"]:visible').click();
-  await page.locator(".id-card__header").filter({ hasText: "example-demo-build" }).click();
-  await screenshot("blast-radius-investigation", ".evidence-workspace", 800, 269);
-  await page.locator("#am-view-map").click();
-  await screenshot("blast-radius-map", "#am-graph-canvas", 243, -148);
+  await page.locator("#workspace-tab-access").click();
+  await page.locator('#am-ch [data-ap="aws"]').click();
+  await page.locator("#am-out article summary").click();
+  await showPermissions(page);
+  const { x, y, width, height } = await page.locator("#am-section .ph").boundingBox();
+  const panel = { x, width, height: Math.round(width * 9 / 16) };
+  await screenshot("blast-radius-investigation", { ...panel, y: Math.round(y + height) });
+  await page.locator("#am-mm").click();
+  await page.getByRole("img", { name: "Blast radius flow map" }).waitFor();
+  const header = await page.locator(".top").boundingBox();
+  await screenshot("blast-radius-map", { ...panel, y: header.y });
   await page.close();
 }
 
@@ -209,26 +219,29 @@ const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PAT
 try {
   await captureScreenshots(browser);
   await capture(browser, "usage", resolve("report.json"), async (page, hold, click) => {
-    const row = page.getByRole("button", { name: /Open details for .*ci\/publish\.env/ });
+    await page.locator("#workspace-tab-findings").click();
+    const row = page.locator("[data-fk]").filter({ hasText: "ci/publish.env" });
     await row.waitFor();
-    const active = page.locator('#validation-filter [data-status="active"]');
+    const active = page.locator('[data-pr="active"]');
     await active.getByText("2", { exact: true }).waitFor();
     await page.screenshot({ path: "findings.png" });
     await hold(1.9);
     await click(active);
-    await page.getByText("2 findings", { exact: true }).first().waitFor();
+    await page.locator("#f-ct").filter({ hasText: "Showing 2" }).waitFor();
     await hold(0.8);
-    const search = page.locator("#search-input");
+    const search = page.locator("#f-q");
     await click(search);
     for (const letter of "publish") {
       await search.press(letter);
       await hold(0.1);
     }
-    await page.getByText("1 finding", { exact: true }).first().waitFor();
+    await page.locator("#f-ct").filter({ hasText: "Showing 1" }).waitFor();
     await hold(0.6);
-    await click(row);
-    await page.locator("#fd-validation-status").getByText("Active Credential").waitFor();
-    const permalink = page.locator("#fd-git-url a");
+    await click(row.getByText("github-pat", { exact: true }));
+    const drawer = page.locator("#db");
+    await drawer.getByText("Active", { exact: true }).waitFor();
+    await drawer.getByText("demo-publish", { exact: true }).waitFor();
+    const permalink = drawer.getByRole("link", { name: "ci/publish.env:2" });
     assert.equal(await permalink.getAttribute("href"), `${blobUrl}/ci/publish.env#L2`);
     await permalink.hover();
     await hold(2.6);
@@ -236,18 +249,22 @@ try {
   });
 
   await capture(browser, "access", resolve(viewer, "investigation-demo.json"), async (page, hold, click) => {
-    await page.locator('[data-view-target="view-dashboard"]:visible').click();
+    await page.locator("#workspace-tab-overview").click();
     await hold(3);
-    await click(page.locator('[data-view-target="view-access"]:visible'));
-    const aws = page.locator(".id-card__header").filter({ hasText: "example-demo-build" });
+    await click(page.locator("#workspace-tab-access"));
     await hold(1.6);
-    await click(aws);
-    await page.locator(".evidence-workspace").first().evaluate(el =>
-      window.scrollBy(0, el.getBoundingClientRect().top + 190));
+    await click(page.locator('#am-ch [data-ap="aws"]'));
+    const aws = page.locator("#am-out article").filter({ hasText: "example-demo-build" });
+    await hold(1.6);
+    await click(aws.locator("summary"));
+    await showPermissions(page);
+    await aws.locator("details pre").scrollIntoViewIfNeeded();
     await hold(4);
-    await click(page.locator("#am-view-map"));
-    await page.locator("#am-graph-canvas").evaluate(el =>
-      window.scrollBy(0, el.getBoundingClientRect().top - 220));
+    // Bring the view switcher back below the sticky header.
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await hold(0.5);
+    await click(page.locator("#am-mm"));
+    await page.getByRole("img", { name: "Blast radius flow map" }).scrollIntoViewIfNeeded();
     await hold(4);
   });
 } finally {

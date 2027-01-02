@@ -1,11 +1,12 @@
 use anyhow::{Context, Result, bail};
-use kingfisher_scanner::validation::limits::{ResourceConnectTimeout, ResourceTimeout};
-use reqwest::{Client, StatusCode};
+use kingfisher_core::url::Url;
+use kingfisher_scanner::validation::{
+    http_client::{self, Client, StatusCode},
+    limits::{ResourceConnectTimeout, ResourceTimeout},
+};
+use log::{debug, warn};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::time::sleep;
-use tracing::{debug, warn};
-use url::Url;
 
 #[derive(Debug, Clone, Default)]
 pub struct PostmanSelectors {
@@ -72,7 +73,7 @@ fn parse_ref_items(
 const MAX_RETRIES: usize = 5;
 const MAX_RETRY_AFTER_SECS: u64 = 60;
 
-fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> u64 {
+fn parse_retry_after_secs(headers: &http::HeaderMap) -> u64 {
     headers
         .get("X-RateLimit-RetryAfter")
         .or_else(|| headers.get("Retry-After"))
@@ -167,11 +168,7 @@ fn resolve_uid(input: &str) -> String {
     input.to_string()
 }
 
-async fn get_with_retries(
-    client: &Client,
-    url: Url,
-    token: &str,
-) -> Result<Option<serde_json::Value>> {
+fn get_with_retries(client: &Client, url: Url, token: &str) -> Result<Option<serde_json::Value>> {
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -180,7 +177,6 @@ async fn get_with_retries(
             .header("X-Api-Key", token)
             .header("Accept", "application/json")
             .send()
-            .await
             .with_context(|| format!("Failed to send Postman request to {}", url))?;
 
         let status = resp.status();
@@ -190,7 +186,7 @@ async fn get_with_retries(
                 "Postman API rate-limited at {} (attempt {}). Sleeping {}s",
                 url, attempt, retry_after
             );
-            sleep(Duration::from_secs(retry_after)).await;
+            std::thread::sleep(Duration::from_secs(retry_after));
             continue;
         }
         if status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN {
@@ -199,8 +195,7 @@ async fn get_with_retries(
         }
         if !status.is_success() {
             let body =
-                crate::util::read_response_text_prefix(resp, crate::util::ERROR_BODY_MAX_BYTES)
-                    .await;
+                crate::util::read_response_text_prefix(resp, crate::util::ERROR_BODY_MAX_BYTES);
             bail!("Postman API request to {} failed with status {}: {}", url, status, body);
         }
         let value: serde_json::Value = serde_json::from_slice(
@@ -208,7 +203,6 @@ async fn get_with_retries(
                 resp,
                 crate::util::ARTIFACT_RESPONSE_MAX_BYTES,
             )
-            .await
             .with_context(|| format!("Failed to read response from {}", url))?,
         )
         .with_context(|| format!("Failed to parse JSON from {}", url))?;
@@ -236,9 +230,9 @@ fn web_url_for_monitor(uid: &str) -> String {
     format!("https://go.postman.co/monitor/{}", uid)
 }
 
-async fn fetch_workspace_ids(client: &Client, api_url: &Url, token: &str) -> Result<Vec<String>> {
+fn fetch_workspace_ids(client: &Client, api_url: &Url, token: &str) -> Result<Vec<String>> {
     let url = api_url.join("workspaces").context("Failed to build workspaces URL")?;
-    let Some(value) = get_with_retries(client, url, token).await? else {
+    let Some(value) = get_with_retries(client, url, token)? else {
         return Ok(Vec::new());
     };
     let obj = value.as_object().context("Failed to parse Postman workspaces response")?;
@@ -257,7 +251,7 @@ async fn fetch_workspace_ids(client: &Client, api_url: &Url, token: &str) -> Res
         .collect()
 }
 
-async fn fetch_workspace_detail(
+fn fetch_workspace_detail(
     client: &Client,
     api_url: &Url,
     token: &str,
@@ -266,7 +260,7 @@ async fn fetch_workspace_detail(
     let url = api_url
         .join(&format!("workspaces/{}", id))
         .with_context(|| format!("Failed to build workspace URL for {}", id))?;
-    let Some(value) = get_with_retries(client, url, token).await? else {
+    let Some(value) = get_with_retries(client, url, token)? else {
         return Ok(None);
     };
     let workspace = value
@@ -291,24 +285,24 @@ async fn fetch_workspace_detail(
     Ok(Some((value, detail)))
 }
 
-async fn fetch_resource(
+fn fetch_resource(
     client: &Client,
     api_url: &Url,
     token: &str,
     path: &str,
 ) -> Result<Option<serde_json::Value>> {
     let url = api_url.join(path).with_context(|| format!("Failed to build URL for {}", path))?;
-    get_with_retries(client, url, token).await
+    get_with_retries(client, url, token)
 }
 
-async fn write_json(dir: &Path, name: &str, value: &serde_json::Value) -> Result<PathBuf> {
-    tokio::fs::create_dir_all(dir).await?;
+fn write_json(dir: &Path, name: &str, value: &serde_json::Value) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
     let path = dir.join(name);
-    tokio::fs::write(&path, serde_json::to_vec_pretty(value)?).await?;
+    std::fs::write(&path, serde_json::to_vec_pretty(value)?)?;
     Ok(path)
 }
 
-pub async fn download_postman_to_dir(
+pub fn download_postman_to_dir(
     api_url: Url,
     selectors: PostmanSelectors,
     max_results: usize,
@@ -324,13 +318,13 @@ pub async fn download_postman_to_dir(
     let token = token_from_env()?;
     let client = Client::builder()
         .danger_accept_invalid_certs(ignore_certs)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(http_client::redirect::Policy::none())
         .resource_connect_timeout(Duration::from_secs(30))
         .resource_timeout(Duration::from_secs(30))
         .build()
         .context("Failed to build HTTP client")?;
 
-    tokio::fs::create_dir_all(output_dir).await?;
+    std::fs::create_dir_all(output_dir)?;
 
     let mut paths: Vec<(PathBuf, String)> = Vec::new();
     let limit_hit = |paths: &Vec<(PathBuf, String)>| {
@@ -350,7 +344,7 @@ pub async fn download_postman_to_dir(
     let mut workspace_ids: Vec<String> =
         selectors.workspaces.iter().map(|s| resolve_uid(s)).collect();
     if selectors.all {
-        let listed = fetch_workspace_ids(&client, &api_url, &token).await?;
+        let listed = fetch_workspace_ids(&client, &api_url, &token)?;
         for id in listed {
             if !workspace_ids.contains(&id) {
                 workspace_ids.push(id);
@@ -373,16 +367,14 @@ pub async fn download_postman_to_dir(
         if !seen_workspaces.insert(ws_id.clone()) {
             continue;
         }
-        let Some((raw, detail)) = fetch_workspace_detail(&client, &api_url, &token, &ws_id).await?
-        else {
+        let Some((raw, detail)) = fetch_workspace_detail(&client, &api_url, &token, &ws_id)? else {
             continue;
         };
         let path = write_json(
             output_dir,
             &format!("workspace_{}.json", sanitize_filename_component(&detail.id)),
             &raw,
-        )
-        .await?;
+        )?;
         paths.push((path, web_url_for_workspace(&detail.id)));
 
         for c in detail.collections {
@@ -423,7 +415,7 @@ pub async fn download_postman_to_dir(
             continue;
         }
         let Some(value) =
-            fetch_resource(&client, &api_url, &token, &format!("collections/{}", uid)).await?
+            fetch_resource(&client, &api_url, &token, &format!("collections/{}", uid))?
         else {
             continue;
         };
@@ -431,8 +423,7 @@ pub async fn download_postman_to_dir(
             output_dir,
             &format!("collection_{}.json", sanitize_filename_component(&uid)),
             &value,
-        )
-        .await?;
+        )?;
         paths.push((path, web_url_for_collection(&uid)));
     }
 
@@ -444,7 +435,7 @@ pub async fn download_postman_to_dir(
             continue;
         }
         let Some(value) =
-            fetch_resource(&client, &api_url, &token, &format!("environments/{}", uid)).await?
+            fetch_resource(&client, &api_url, &token, &format!("environments/{}", uid))?
         else {
             continue;
         };
@@ -452,8 +443,7 @@ pub async fn download_postman_to_dir(
             output_dir,
             &format!("environment_{}.json", sanitize_filename_component(&uid)),
             &value,
-        )
-        .await?;
+        )?;
         paths.push((path, web_url_for_environment(&uid)));
     }
 
@@ -464,8 +454,7 @@ pub async fn download_postman_to_dir(
         if !seen_mocks.insert(uid.clone()) {
             continue;
         }
-        let Some(value) =
-            fetch_resource(&client, &api_url, &token, &format!("mocks/{}", uid)).await?
+        let Some(value) = fetch_resource(&client, &api_url, &token, &format!("mocks/{}", uid))?
         else {
             continue;
         };
@@ -473,8 +462,7 @@ pub async fn download_postman_to_dir(
             output_dir,
             &format!("mock_{}.json", sanitize_filename_component(&uid)),
             &value,
-        )
-        .await?;
+        )?;
         paths.push((path, web_url_for_mock(&uid)));
     }
 
@@ -485,8 +473,7 @@ pub async fn download_postman_to_dir(
         if !seen_monitors.insert(uid.clone()) {
             continue;
         }
-        let Some(value) =
-            fetch_resource(&client, &api_url, &token, &format!("monitors/{}", uid)).await?
+        let Some(value) = fetch_resource(&client, &api_url, &token, &format!("monitors/{}", uid))?
         else {
             continue;
         };
@@ -494,8 +481,7 @@ pub async fn download_postman_to_dir(
             output_dir,
             &format!("monitor_{}.json", sanitize_filename_component(&uid)),
             &value,
-        )
-        .await?;
+        )?;
         paths.push((path, web_url_for_monitor(&uid)));
     }
 
@@ -574,7 +560,7 @@ mod tests {
 
     #[test]
     fn retry_after_header_is_capped() {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::HeaderMap::new();
         headers.insert("Retry-After", "999999".parse().unwrap());
         assert_eq!(parse_retry_after_secs(&headers), MAX_RETRY_AFTER_SECS);
     }
@@ -616,7 +602,6 @@ mod tests {
             false,
             dir.path(),
         )
-        .await
         .unwrap();
 
         assert_eq!(paths.len(), 1);

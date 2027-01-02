@@ -3,11 +3,15 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
-use tracing::{debug, error};
+use kingfisher_scanner::validation::limits;
+use log::{debug, error};
 
 use super::{
     NoScanInputsError, clone_or_update_git_repos_streaming, enumerate_azure_repos,
@@ -25,18 +29,18 @@ use crate::{
     findings_store::FindingsStore,
     gitea, github, gitlab,
     scan_audit::SharedScanAudit,
-    util::tokio_blocking_threads_limit,
 };
 
-async fn enumerate_all_repos(
+fn enumerate_all_repos(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     github_event_targets: &[github::GitHubEventScanTarget],
     datastore: &Arc<Mutex<FindingsStore>>,
+    canceled: &AtomicBool,
     on_repo: &mut (dyn FnMut(crate::git_url::GitUrl) -> Result<()> + Send),
 ) -> Result<Vec<crate::git_url::GitUrl>> {
     let mut repo_urls = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = kingfisher_core::fx_hash::FxHashSet::default();
     let mut emit = |url: crate::git_url::GitUrl| -> Result<()> {
         let mut urls = vec![url.clone()];
         if args.input_specifier_args.repo_artifacts {
@@ -60,7 +64,7 @@ async fn enumerate_all_repos(
         }
         Ok(())
     };
-    let mut pending = std::collections::BTreeSet::new();
+    let mut pending = kingfisher_core::fx_hash::FxHashSet::default();
     let mut explicit = args
         .input_specifier_args
         .git_url
@@ -69,39 +73,51 @@ async fn enumerate_all_repos(
         .enumerate();
     let lookup_args = Arc::new(args.clone());
     let lookup_globals = Arc::new(global_args.clone());
-    let network_limits = kingfisher_scanner::validation::limits::NetworkLimits::current();
-    let mut lookups = tokio::task::JoinSet::new();
-    let mut completed = std::collections::BTreeMap::new();
+    let network_limits = limits::NetworkLimits::current();
+    let max_in_flight = args.num_jobs.clamp(1, 16);
+    let (done_tx, done_rx) = crossbeam_channel::bounded(max_in_flight);
+    let mut in_flight = 0usize;
+    let mut completed = kingfisher_core::fx_hash::FxHashMap::default();
     let mut next = 0;
     loop {
-        // Spawn the bounded window independently of emit(): clone-channel
-        // backpressure must not stop polling in-flight HTTP requests/timeouts.
+        if canceled.load(Ordering::Relaxed) {
+            return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+        }
+        // Dispatch the bounded window on background worker threads independently of
+        // emit(): clone-channel backpressure must not stop in-flight HTTP requests.
         // Count completed, not-yet-emitted results too, to bound the reorder buffer.
-        while lookups.len() + completed.len() < args.num_jobs.clamp(1, 16) {
+        while in_flight + completed.len() < max_in_flight {
             let Some((index, url)) = explicit.next() else { break };
             let url = url.clone();
             let args = Arc::clone(&lookup_args);
             let globals = Arc::clone(&lookup_globals);
             let datastore = Arc::clone(datastore);
-            lookups.spawn(network_limits.scope(async move {
-                // Optional metadata must never prevent an otherwise successful scan.
-                let needs_id = datastore.lock().unwrap().repo_id(url.as_str()).is_none();
-                if needs_id {
-                    match super::repos::fetch_repository_id(&url, &args, &globals).await {
-                        Ok(Some(id)) => {
-                            datastore.lock().unwrap().register_repo_id(url.as_str(), id)
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            debug!("Could not resolve repository ID for {url}: {error:#}")
+            let done_tx = done_tx.clone();
+            in_flight += 1;
+            std::thread::spawn(move || {
+                network_limits.sync_scope(|| {
+                    // Optional metadata must never prevent an otherwise successful scan.
+                    let needs_id = datastore.lock().unwrap().repo_id(url.as_str()).is_none();
+                    if needs_id {
+                        match super::repos::fetch_repository_id(&url, &args, &globals) {
+                            Ok(Some(id)) => {
+                                datastore.lock().unwrap().register_repo_id(url.as_str(), id)
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                debug!("Could not resolve repository ID for {url}: {error:#}")
+                            }
                         }
                     }
-                }
-                (index, url)
-            }));
+                    let _ = done_tx.send((index, url));
+                });
+            });
         }
-        let Some(result) = lookups.join_next().await else { break };
-        let (index, url) = result.context("Repository metadata lookup task failed")?;
+        if in_flight == 0 {
+            break;
+        }
+        let (index, url) = done_rx.recv().context("repository metadata lookup thread panicked")?;
+        in_flight -= 1;
         completed.insert(index, url);
         // Preserve explicit target order, including clone-limit selection.
         while let Some(url) = completed.remove(&next) {
@@ -112,18 +128,36 @@ async fn enumerate_all_repos(
     for target in github_event_targets {
         emit(target.repo_url.clone())?;
     }
-    Box::pin(enumerate_github_repos(args, global_args, datastore, &mut emit)).await?;
-    Box::pin(enumerate_gitlab_repos(args, global_args, datastore, &mut emit)).await?;
-    for url in Box::pin(enumerate_gitea_repos(args, global_args, datastore)).await? {
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
+    enumerate_github_repos(args, global_args, datastore, &mut emit)?;
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
+    enumerate_gitlab_repos(args, global_args, datastore, &mut emit)?;
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
+    for url in enumerate_gitea_repos(args, global_args, datastore)? {
         emit(url)?;
     }
-    for url in Box::pin(enumerate_huggingface_repos(args, global_args, datastore)).await? {
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
+    for url in enumerate_huggingface_repos(args, global_args, datastore)? {
         emit(url)?;
     }
-    for url in Box::pin(enumerate_bitbucket_repos(args, global_args, datastore)).await? {
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
+    for url in enumerate_bitbucket_repos(args, global_args, datastore)? {
         emit(url)?;
     }
-    for url in Box::pin(enumerate_azure_repos(args, global_args, datastore)).await? {
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
+    for url in enumerate_azure_repos(args, global_args, datastore)? {
         emit(url)?;
     }
     Ok(repo_urls)
@@ -141,8 +175,7 @@ pub(super) fn github_event_targets_by_root(
         by_root.entry(root).or_default().push(target.clone());
     }
     for targets in by_root.values_mut() {
-        targets.sort();
-        targets.dedup();
+        kingfisher_core::sort_dedup(targets);
     }
     by_root
 }
@@ -212,29 +245,39 @@ pub(super) fn start_repo_cloning(
 }
 
 pub(super) struct ArtifactFetchHandle {
-    thread: std::thread::JoinHandle<Result<()>>,
-    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    done_rx: crossbeam_channel::Receiver<std::thread::Result<Result<()>>>,
+    cancel_tx: Option<crossbeam_channel::Sender<()>>,
+    cancel_rx: crossbeam_channel::Receiver<()>,
+    canceled: Arc<AtomicBool>,
+    audit: SharedScanAudit,
 }
 
 impl ArtifactFetchHandle {
     pub(super) fn cancel(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
-        }
+        self.canceled.store(true, Ordering::Release);
+        drop(self.cancel_tx.take());
     }
 
     pub(super) fn join(self) -> std::thread::Result<Result<()>> {
-        self.thread.join()
+        crossbeam_channel::select_biased! {
+            recv(self.done_rx) -> res => match res {
+                Ok(thread_result) => thread_result,
+                Err(_) => Err(Box::new("artifact fetch thread exited unexpectedly")),
+            },
+            recv(self.cancel_rx) -> _ => {
+                self.audit.lock().unwrap().run_failed();
+                Ok(Err(anyhow::anyhow!(
+                    "repository discovery or artifact fetching canceled"
+                )))
+            }
+        }
     }
 }
 
-/// Spawns a dedicated thread (with its own multi-threaded tokio runtime)
-/// that discovers repositories into `url_tx`, then streams artifact directories
-/// into `out_tx` as each fetch completes.
-/// Decoupling from the parent runtime ensures the artifact task can make
-/// progress regardless of how the parent runtime is configured (including
-/// `#[tokio::test]`'s default single-threaded runtime), while the scan
-/// loops on the parent thread block on sync `repo_rx.iter()`.
+/// Spawns a dedicated thread that discovers repositories into `url_tx`, then
+/// streams artifact directories into `out_tx` as each fetch completes.
+/// Decoupling onto its own thread ensures discovery and artifact fetching make
+/// progress while the scan loops on the parent thread block on sync `repo_rx.iter()`.
 ///
 /// # Panics
 ///
@@ -255,69 +298,70 @@ pub(super) fn start_discovery_and_artifact_fetching(
 ) -> ArtifactFetchHandle {
     let args = args.clone();
     let global_args = global_args.clone();
-    let audit = Arc::clone(audit);
+    let audit_worker = Arc::clone(audit);
     let datastore = Arc::clone(datastore);
-    let network_limits = kingfisher_scanner::validation::limits::NetworkLimits::current();
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    let thread = std::thread::Builder::new()
+    let network_limits = limits::NetworkLimits::current();
+    let canceled = Arc::new(AtomicBool::new(false));
+    let canceled_worker = Arc::clone(&canceled);
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    let (cancel_tx, cancel_rx) = crossbeam_channel::bounded(0);
+    std::thread::Builder::new()
         .name("artifact-fetcher".to_string())
-        .spawn(move || -> Result<()> {
-            let workers = args.num_jobs.max(1);
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(workers)
-                .max_blocking_threads(tokio_blocking_threads_limit(workers))
-                .enable_all()
-                .build()
-                .context("Failed to build artifact-fetcher runtime")?;
-            let work = network_limits.scope(async {
-                let repo_urls =
-                    enumerate_all_repos(
+        .spawn(move || {
+            // Keep a clone of `out_tx` open until after `done_tx.send(...)` so a
+            // normal scan finishing `repo_rx.iter()` and calling `cancel()` before
+            // `join()` always observes the completed result in `done_rx` first.
+            let keep_open = out_tx.clone();
+            let thread_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                network_limits.sync_scope(|| -> Result<()> {
+                    let repo_urls = enumerate_all_repos(
                         &args,
                         &global_args,
                         &github_event_targets,
                         &datastore,
+                        &canceled_worker,
                         &mut |url| {
-                            audit.lock().unwrap().discover_remote(url.as_str());
+                            audit_worker.lock().unwrap().discover_remote(url.as_str());
                             url_tx.send(url).context("Repository cloning stopped during discovery")
                         },
+                    )?;
+                    drop(url_tx);
+                    let input = &args.input_specifier_args;
+                    if repo_urls.is_empty()
+                        && input.path_inputs.is_empty()
+                        && input.s3_bucket.is_none()
+                        && input.gcs_bucket.is_none()
+                        && input.azure_blob.is_none()
+                        && !has_huggingface_buckets
+                        && !input.has_artifact_sources()
+                    {
+                        return Err(NoScanInputsError.into());
+                    }
+                    fetch_all_artifacts(
+                        &args,
+                        &global_args,
+                        &repo_urls,
+                        &datastore,
+                        &canceled_worker,
+                        out_tx,
+                        progress_enabled,
                     )
-                    .await?;
-                drop(url_tx);
-                let input = &args.input_specifier_args;
-                if repo_urls.is_empty()
-                    && input.path_inputs.is_empty()
-                    && input.s3_bucket.is_none()
-                    && input.gcs_bucket.is_none()
-                    && input.azure_blob.is_none()
-                    && !has_huggingface_buckets
-                    && !input.has_artifact_sources()
-                {
-                    return Err(NoScanInputsError.into());
-                }
-                fetch_all_artifacts(
-                    &args,
-                    &global_args,
-                    &repo_urls,
-                    &datastore,
-                    out_tx,
-                    progress_enabled,
-                )
-                .await
-            });
-            let result = rt.block_on(async {
-                tokio::select! {
-                    biased;
-                    result = work => result,
-                    _ = cancel_rx => Err(anyhow::anyhow!("repository discovery or artifact fetching canceled")),
-                }
-            });
-            if result.is_err() {
-                audit.lock().unwrap().run_failed();
+                })
+            }));
+            if matches!(&thread_res, Ok(Err(_)) | Err(_)) {
+                audit_worker.lock().unwrap().run_failed();
             }
-            result
+            let _ = done_tx.send(thread_res);
+            drop(keep_open);
         })
         .expect("failed to spawn artifact-fetcher thread");
-    ArtifactFetchHandle { thread, cancel: Some(cancel_tx) }
+    ArtifactFetchHandle {
+        done_rx,
+        cancel_tx: Some(cancel_tx),
+        cancel_rx,
+        canceled,
+        audit: Arc::clone(audit),
+    }
 }
 
 /// Fetches artifacts from various platforms (issues, wikis, Jira, Confluence,
@@ -325,11 +369,12 @@ pub(super) fn start_discovery_and_artifact_fetching(
 /// as it is ready, so the scan loop can process them concurrently with
 /// further fetches and with cloning. Returns when all sources are exhausted
 /// or when the receiver has been dropped (scan aborted).
-async fn fetch_all_artifacts(
+fn fetch_all_artifacts(
     args: &scan::ScanArgs,
     global_args: &global::GlobalArgs,
     repo_urls: &[crate::git_url::GitUrl],
     datastore: &Arc<Mutex<FindingsStore>>,
+    canceled: &AtomicBool,
     out_tx: crossbeam_channel::Sender<PathBuf>,
     progress_enabled: bool,
 ) -> Result<()> {
@@ -349,8 +394,12 @@ async fn fetch_all_artifacts(
         }
     };
 
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
+
     if args.input_specifier_args.repo_artifacts {
-        Box::pin(fetch_git_host_artifacts(
+        fetch_git_host_artifacts(
             repo_urls,
             &args.input_specifier_args.github_api_url,
             &args.input_specifier_args.gitlab_api_url,
@@ -361,40 +410,57 @@ async fn fetch_all_artifacts(
             datastore,
             args.num_jobs,
             out_tx.clone(),
-        ))
-        .await?;
+        )?;
     }
 
-    for d in Box::pin(fetch_jira_issues(args, global_args, datastore)).await? {
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
+    for d in fetch_jira_issues(args, global_args, datastore)? {
         if !push(d, &out_tx) {
             return Ok(());
         }
     }
 
-    for d in Box::pin(fetch_confluence_pages(args, global_args, datastore)).await? {
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
+    for d in fetch_confluence_pages(args, global_args, datastore)? {
         if !push(d, &out_tx) {
             return Ok(());
         }
     }
 
-    for d in Box::pin(fetch_slack_messages(args, global_args, datastore)).await? {
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
+    for d in fetch_slack_messages(args, global_args, datastore)? {
         if !push(d, &out_tx) {
             return Ok(());
         }
     }
 
-    for d in Box::pin(fetch_teams_messages(args, global_args, datastore)).await? {
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
+    for d in fetch_teams_messages(args, global_args, datastore)? {
         if !push(d, &out_tx) {
             return Ok(());
         }
     }
 
-    for d in Box::pin(fetch_postman_resources(args, global_args, datastore)).await? {
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
+    for d in fetch_postman_resources(args, global_args, datastore)? {
         if !push(d, &out_tx) {
             return Ok(());
         }
     }
 
+    if canceled.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("repository discovery or artifact fetching canceled"));
+    }
     if !args.input_specifier_args.docker_image.is_empty()
         || !args.input_specifier_args.docker_archive.is_empty()
     {
@@ -403,16 +469,13 @@ async fn fetch_all_artifacts(
             ds.clone_root()
         };
         let mut docker_dirs = Vec::new();
-        docker_dirs.extend(
-            Box::pin(save_docker_images(
-                &args.input_specifier_args.docker_image,
-                &clone_root,
-                progress_enabled,
-                args.content_filtering_args.resource_limits(),
-                global_args.allow_internal_ips,
-            ))
-            .await?,
-        );
+        docker_dirs.extend(save_docker_images(
+            &args.input_specifier_args.docker_image,
+            &clone_root,
+            progress_enabled,
+            args.content_filtering_args.resource_limits(),
+            global_args.allow_internal_ips,
+        )?);
         docker_dirs.extend(save_docker_archives(
             &args.input_specifier_args.docker_archive,
             &clone_root,
@@ -437,8 +500,7 @@ async fn fetch_all_artifacts(
 mod tests {
     use super::*;
     use crate::{github::GitHubEventScanSelector, scan_audit::ScanAuditCollector};
-    use clap::Parser;
-    use tokio::time::Duration;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn explicit_repository_metadata_lookups_are_bounded_and_concurrent() {
@@ -478,8 +540,7 @@ mod tests {
             crate::cli::CommandLineArgs::try_parse_from(["kingfisher", "scan", "."]).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(FindingsStore::new(directory.path().to_path_buf())));
-        let mut emitted = Vec::new();
-        temp_env::async_with_vars(
+        let emitted = temp_env::async_with_vars(
             [
                 ("KF_GITHUB_TOKEN", None::<&str>),
                 ("KF_GITHUB_APP_ID", None),
@@ -488,19 +549,29 @@ mod tests {
                 ("KF_GITHUB_APP_PRIVATE_KEY_PATH", None),
             ],
             async {
-                enumerate_all_repos(&args, &command.global_args, &[], &store, &mut |url| {
-                    if emitted.is_empty() {
-                        assert_eq!(requests.load(Ordering::SeqCst), 2, "metadata lookups must overlap without exceeding the configured concurrency");
-                    }
-                    assert!(
-                        store.lock().unwrap().repo_id(url.as_str()).is_some(),
-                        "ID must be registered before scanning starts"
-                    );
-                    emitted.push(url);
-                    Ok(())
+                let args = args.clone();
+                let global_args = command.global_args.clone();
+                let store = Arc::clone(&store);
+                let requests = Arc::clone(&requests);
+                tokio::task::spawn_blocking(move || {
+                    let canceled = AtomicBool::new(false);
+                    let mut emitted = Vec::new();
+                    enumerate_all_repos(&args, &global_args, &[], &store, &canceled, &mut |url| {
+                        if emitted.is_empty() {
+                            assert_eq!(requests.load(Ordering::SeqCst), 2, "metadata lookups must overlap without exceeding the configured concurrency");
+                        }
+                        assert!(
+                            store.lock().unwrap().repo_id(url.as_str()).is_some(),
+                            "ID must be registered before scanning starts"
+                        );
+                        emitted.push(url);
+                        Ok(())
+                    })
+                    .unwrap();
+                    emitted
                 })
                 .await
-                .unwrap();
+                .unwrap()
             },
         )
         .await;
@@ -555,15 +626,23 @@ mod tests {
                 ("KF_GITHUB_APP_PRIVATE_KEY_PATH", None),
             ],
             async {
-                let mut first = true;
-                enumerate_all_repos(&args, &command.global_args, &[], &store, &mut |url| {
-                    assert!(store.lock().unwrap().repo_id(url.as_str()).is_some());
-                    if first {
-                        blocked_tx.send(()).unwrap();
-                        first = false;
-                    }
-                    tx.send(url).unwrap();
-                    Ok(())
+                let args = args.clone();
+                let global_args = command.global_args.clone();
+                let store = Arc::clone(&store);
+                let tx = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let canceled = AtomicBool::new(false);
+                    let mut first = true;
+                    enumerate_all_repos(&args, &global_args, &[], &store, &canceled, &mut |url| {
+                        assert!(store.lock().unwrap().repo_id(url.as_str()).is_some());
+                        if first {
+                            blocked_tx.send(()).unwrap();
+                            first = false;
+                        }
+                        tx.send(url).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
                 })
                 .await
                 .unwrap();

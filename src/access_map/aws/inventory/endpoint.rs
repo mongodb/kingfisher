@@ -1,10 +1,9 @@
 use std::{collections::HashMap, sync::LazyLock};
 
-use aws_smithy_runtime_api::client::endpoint::{
-    EndpointFuture, EndpointResolverParams, ResolveEndpoint, error::ResolveEndpointError,
+use kingfisher_scanner::validation::aws_types::{
+    BoxError, Endpoint, EndpointResolverParams, Region, ResolveEndpoint, ResolveEndpointError,
+    SdkConfig, ServiceConfigKey,
 };
-use aws_smithy_types::endpoint::Endpoint;
-use aws_types::{SdkConfig, service_config::ServiceConfigKey};
 use regex::Regex;
 
 #[derive(Debug)]
@@ -37,10 +36,8 @@ impl InventoryEndpoint {
 }
 
 impl ResolveEndpoint for InventoryEndpoint {
-    fn resolve_endpoint<'a>(&'a self, _params: &'a EndpointResolverParams) -> EndpointFuture<'a> {
-        EndpointFuture::ready(
-            self.0.clone().map_err(|err| ResolveEndpointError::message(err).into()),
-        )
+    fn resolve_endpoint(&self, _params: &EndpointResolverParams) -> Result<Endpoint, BoxError> {
+        self.0.clone().map_err(|err| ResolveEndpointError::message(err).into())
     }
 }
 
@@ -159,7 +156,7 @@ fn resolve(
     Ok(format!("https://{prefix}{service_name}{fips}.{region}.{suffix}"))
 }
 
-pub(super) fn iam_signing_region(config: &SdkConfig) -> Option<aws_types::region::Region> {
+pub(super) fn iam_signing_region(config: &SdkConfig) -> Option<Region> {
     if endpoint_override(config, "IAM").is_some() {
         return config.region().cloned();
     }
@@ -176,7 +173,7 @@ pub(super) fn iam_signing_region(config: &SdkConfig) -> Option<aws_types::region
         "aws-iso-f" => "us-isof-south-1",
         _ => region,
     };
-    Some(aws_types::region::Region::new(signing.to_owned()))
+    Some(Region::new(signing.to_owned()))
 }
 
 fn resolve_iam_global(
@@ -234,14 +231,9 @@ static PARTITIONS: LazyLock<Result<Partitions, String>> = LazyLock::new(|| {
             parse(&contents)
         }
         Err(_) => {
-            use std::io::Read as _;
-            let mut decoded = Vec::new();
-            flate2::read::GzDecoder::new(
-                include_bytes!(concat!(env!("OUT_DIR"), "/partitions.json.gz")).as_slice(),
-            )
-            .read_to_end(&mut decoded)
-            .map_err(|err| format!("failed to decompress Smithy partition data: {err}"))?;
-            parse(&decoded)
+            let decoded =
+                crate::embedded_assets::asset_bytes(crate::embedded_assets::ASSET_PARTITIONS_JSON);
+            parse(decoded)
         }
     }
 });
@@ -378,7 +370,7 @@ impl Partition {
 
 #[cfg(test)]
 mod tests {
-    use aws_types::{origin::Origin, region::Region, service_config::LoadServiceConfig};
+    use kingfisher_scanner::validation::aws_types::{LoadServiceConfig, Origin, Region};
 
     use super::*;
 

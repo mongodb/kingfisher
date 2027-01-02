@@ -7,7 +7,9 @@
 use std::collections::HashSet;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use tracing::warn;
+use kingfisher_core::url;
+use kingfisher_scanner::validation::http_client;
+use log::warn;
 
 /// A host-issued repository identity, not a repository name or content hash.
 /// Keep numeric IDs lossless, while allowing providers that issue UUIDs.
@@ -69,21 +71,23 @@ pub(crate) fn repository_path(
     Some(path.to_owned())
 }
 
-pub(crate) fn repository_metadata_client(ignore_certs: bool) -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+pub(crate) fn repository_metadata_client(
+    ignore_certs: bool,
+) -> anyhow::Result<http_client::Client> {
+    Ok(http_client::Client::builder()
         .danger_accept_invalid_certs(ignore_certs)
         .timeout(std::time::Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(http_client::redirect::Policy::none())
         .user_agent(crate::validation::GLOBAL_USER_AGENT.as_str())
         .build()?)
 }
 
-pub(crate) async fn repository_id_response(
-    request: reqwest::RequestBuilder,
+pub(crate) fn repository_id_response(
+    request: http_client::RequestBuilder,
     field: &str,
 ) -> anyhow::Result<Option<RepositoryId>> {
     const MAX_METADATA_BYTES: usize = 1024 * 1024;
-    let mut response = request.send().await?;
+    let mut response = request.send()?;
     if !response.status().is_success() {
         return Ok(None);
     }
@@ -91,7 +95,7 @@ pub(crate) async fn repository_id_response(
         return Ok(None);
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk()? {
         if chunk.len() > MAX_METADATA_BYTES.saturating_sub(bytes.len()) {
             return Ok(None);
         }
@@ -220,7 +224,7 @@ pub fn should_exclude_repo(
 mod tests {
     use super::*;
     use crate::git_url::GitUrl;
-    use url::Url;
+    use kingfisher_core::url::Url;
 
     #[test]
     fn metadata_paths_require_a_known_host_and_preserve_self_hosted_prefixes() {
@@ -309,7 +313,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = repository_metadata_client(false).unwrap();
-        assert_eq!(repository_id_response(client.get(server.uri()), "id").await.unwrap(), None);
+        assert_eq!(repository_id_response(client.get(server.uri()), "id").unwrap(), None);
     }
 
     #[tokio::test]
@@ -331,11 +335,13 @@ mod tests {
             // The bounded reader may close the connection before all bytes are written.
             let _ = connection.write_all(&body).await;
         });
-        let client = repository_metadata_client(false).unwrap();
-        assert_eq!(
-            repository_id_response(client.get(format!("http://{address}")), "id").await.unwrap(),
-            None
-        );
+        let result = tokio::task::spawn_blocking(move || {
+            let client = repository_metadata_client(false).unwrap();
+            repository_id_response(client.get(format!("http://{address}")), "id").unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, None);
         tokio::time::timeout(std::time::Duration::from_secs(5), server).await.unwrap().unwrap();
     }
 
@@ -371,7 +377,6 @@ mod tests {
                 .await;
             assert_eq!(
                 repository_id_response(client.get(format!("{}/{index}", server.uri())), "id")
-                    .await
                     .unwrap(),
                 expected
             );
@@ -387,7 +392,6 @@ mod tests {
                 client.get(format!("{}/redirect", server.uri())).bearer_auth("secret"),
                 "id"
             )
-            .await
             .unwrap(),
             None
         );

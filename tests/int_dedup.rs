@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::Result;
+use kingfisher::kingfisher_core::url::Url;
 use kingfisher::{
     cli::{
         GlobalArgs,
@@ -31,12 +32,10 @@ use kingfisher::{
     update::UpdateStatus,
 };
 use tempfile::TempDir;
-use tokio::runtime::Runtime;
-use url::Url;
 
 /// Helper: run a scan with the supplied `no_dedup` flag and return how many
 /// findings the `FindingsStore` ends up containing.
-fn run_scan(count_rt: &Runtime, no_dedup: bool) -> Result<usize> {
+fn run_scan(no_dedup: bool) -> Result<usize> {
     // ── temp workspace ──────────────────────────────────────────────
     let work = TempDir::new()?;
     let rules_dir = work.path().join("rules");
@@ -185,6 +184,7 @@ rules:
             no_extract_archives: false,
             exclude: Vec::new(), // Exclude patterns
             exclude_vendor: false,
+            exclude_tests: false,
             modified_after: None,
         },
         confidence: ConfidenceLevel::Low,
@@ -216,6 +216,7 @@ rules:
         no_inline_ignore: false,
         no_ignore_if_contains: false,
         no_safe_list: false,
+        ignore_expired_certs: false,
         view_report_port: 7890,
         view_report_address: "127.0.0.1".to_string(),
         validation_retries: 1,
@@ -266,26 +267,22 @@ rules:
     fs::create_dir_all(&store_path)?;
     let datastore = Arc::new(Mutex::new(FindingsStore::new(store_path)));
 
-    // run_async_scan is async – use the supplied Tokio runtime
-    count_rt.block_on(run_async_scan(
+    run_async_scan(
         &global_args,
         &scan_args,
         Arc::clone(&datastore),
         &rules_db,
         &update_status,
         false,
-    ))?;
+    )?;
 
     Ok(datastore.lock().unwrap().get_matches().len())
 }
 
 #[test]
 fn test_dedup_branch() -> Result<()> {
-    // A *single* runtime reused for both scans keeps the test fast
-    let rt = Runtime::new().unwrap();
-
-    let findings_with_dups = run_scan(&rt, true)?; // keep duplicates
-    let findings_deduped = run_scan(&rt, false)?; // collapse duplicates
+    let findings_with_dups = run_scan(true)?; // keep duplicates
+    let findings_deduped = run_scan(false)?; // collapse duplicates
 
     assert!(
         findings_with_dups > findings_deduped,

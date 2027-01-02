@@ -9,9 +9,11 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use reqwest::Client;
+use kingfisher_core::url::Url;
+use kingfisher_scanner::validation::http_client::{self, Client};
+use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
+use serde_json::{Map, Value};
 
 use kingfisher_core::ValidationOutcome;
 
@@ -26,10 +28,8 @@ pub mod slack;
 pub mod teams;
 
 /// Trigger condition for an alert.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-#[clap(rename_all = "lowercase")]
-#[derive(Default)]
 pub enum AlertOn {
     /// Only post when at least one finding is reported.
     #[default]
@@ -38,15 +38,19 @@ pub enum AlertOn {
     Always,
 }
 
+crate::cli::impl_cli_enum!(AlertOn {
+    Findings => "findings",
+    Always => "always",
+});
+
 /// How much per-finding detail to include in alert payloads.
 ///
 /// `Auto` switches to `Summary` once the per-sink filtered finding count
 /// exceeds [`AUTO_DETAIL_THRESHOLD`] — at that volume, chat detail blocks add
 /// noise without being actionable, and the operator should be pivoting to the
 /// full report (see `--alert-report-url`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[clap(rename_all = "lowercase")]
 pub enum AlertDetail {
     /// Headline + top-rules + report link only. No per-finding lines.
     Summary,
@@ -56,6 +60,12 @@ pub enum AlertDetail {
     #[default]
     Auto,
 }
+
+crate::cli::impl_cli_enum!(AlertDetail {
+    Summary => "summary",
+    Detail => "detail",
+    Auto => "auto",
+});
 
 /// Auto-mode threshold: if a sink's filtered finding count exceeds this, the
 /// payload drops the per-finding block and points at the full report instead.
@@ -80,9 +90,8 @@ pub struct AlertAccessMapEntry {
 }
 
 /// Webhook payload format / target.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[clap(rename_all = "lowercase")]
 pub enum AlertFormat {
     /// Slack incoming-webhook (Block Kit).
     Slack,
@@ -98,11 +107,20 @@ pub enum AlertFormat {
     Googlechat,
 }
 
+crate::cli::impl_cli_enum!(AlertFormat {
+    Slack => "slack",
+    Teams => "teams",
+    Generic => "generic",
+    Discord => "discord",
+    Mattermost => "mattermost",
+    Googlechat => "googlechat",
+});
+
 impl AlertFormat {
     /// Heuristic: infer the format from the webhook host when the user did
     /// not pass `--alert-format`.
     pub fn infer_from_url(url: &str) -> Self {
-        let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_lowercase));
+        let host = Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_lowercase));
         match host.as_deref() {
             Some(h) if host_matches(h, "slack.com") => AlertFormat::Slack,
             Some(h)
@@ -126,9 +144,8 @@ impl AlertFormat {
 /// `AccessMapOnly` requires both a verified-active finding and a successful
 /// correlated mapping. A mapping alone is insufficient: some capabilities allow
 /// mapping after an inconclusive but reachable validation response.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-#[clap(rename_all = "kebab-case")]
 pub enum AlertFindingFilter {
     /// No filtering by validation status or access-map result.
     #[default]
@@ -142,6 +159,13 @@ pub enum AlertFindingFilter {
     /// and a `VerifiedActive` validation outcome.
     AccessMapOnly,
 }
+
+crate::cli::impl_cli_enum!(AlertFindingFilter {
+    All => "all",
+    ExcludeInactive => "exclude-inactive",
+    OnlyActive => "only-active",
+    AccessMapOnly => "access-map-only",
+});
 
 /// One configured webhook destination. `--alert-webhook` may be repeated to
 /// produce more than one. The config-file equivalent is `alerts.webhooks[]`.
@@ -280,10 +304,10 @@ fn build_client() -> Result<Client> {
     Client::builder()
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(http_client::redirect::Policy::none())
         .user_agent(format!("kingfisher/{}", env!("CARGO_PKG_VERSION")))
         .build()
-        .context("failed to build webhook reqwest::Client")
+        .context("failed to build webhook HTTP client")
 }
 
 /// Tail-match a hostname against a webhook host so substrings like
@@ -308,8 +332,8 @@ pub fn validate_webhook_url(url: &str) -> Result<()> {
     parse_webhook_url(url).map(drop)
 }
 
-fn parse_webhook_url(url: &str) -> Result<url::Url> {
-    let parsed = url::Url::parse(url)
+fn parse_webhook_url(url: &str) -> Result<Url> {
+    let parsed = Url::parse(url)
         .with_context(|| format!("invalid webhook URL `{}`", redact_for_log(url)))?;
     let scheme = parsed.scheme();
     let host = parsed.host_str().unwrap_or("");
@@ -364,7 +388,7 @@ fn redact_for_log(url: &str) -> String {
 /// embedded by Slack/Teams/etc. e.g. `https://hooks.slack.com/services/...` →
 /// `https://hooks.slack.com/<redacted>`.
 pub fn redact_webhook(url: &str) -> String {
-    match url::Url::parse(url) {
+    match Url::parse(url) {
         Ok(u) => {
             let scheme = u.scheme();
             let host = u.host_str().unwrap_or("");
@@ -377,12 +401,8 @@ pub fn redact_webhook(url: &str) -> String {
 
 /// Dispatch the configured alerts. Best-effort: a bad webhook produces a
 /// `warn!` and never propagates as an error to the caller.
-pub async fn dispatch(
-    sinks: &[AlertSink],
-    findings: &[FindingReporterRecord],
-    target: Option<String>,
-) {
-    dispatch_with_context(sinks, findings, &[], target, false).await;
+pub fn dispatch(sinks: &[AlertSink], findings: &[FindingReporterRecord], target: Option<String>) {
+    dispatch_with_context(sinks, findings, &[], target, false);
 }
 
 /// Dispatch alerts with scan-only access-map correlation and dry-run context.
@@ -392,7 +412,7 @@ pub async fn dispatch(
 /// `AlertSummary::impacted_resources`. `dry_run` builds and logs each sink's resolved payload
 /// instead of POSTing it.
 #[doc(hidden)]
-pub async fn dispatch_with_context(
+pub fn dispatch_with_context(
     sinks: &[AlertSink],
     findings: &[FindingReporterRecord],
     access_map: &[AlertAccessMapEntry],
@@ -486,7 +506,7 @@ pub async fn dispatch_with_context(
             };
         }
 
-        match post(client.as_ref().expect("client initialized above"), &sink.url, &payload).await {
+        match post(client.as_ref().expect("client initialized above"), &sink.url, &payload) {
             Ok(()) => {
                 info!("alert posted to {}", redact_webhook(&sink.url));
             }
@@ -566,23 +586,169 @@ fn matches_finding_filter(
     }
 }
 
-async fn post(client: &Client, url: &str, payload: &serde_json::Value) -> Result<()> {
+fn post(client: &Client, url: &str, payload: &serde_json::Value) -> Result<()> {
     let destination = parse_webhook_url(url)?;
     let resp = client
         .post(destination)
         .json(payload)
         .send()
-        .await
-        .map_err(reqwest::Error::without_url)
+        .map_err(http_client::Error::without_url)
         .with_context(|| format!("POST to {} failed", redact_webhook(url)))?;
     let status = resp.status();
     if !status.is_success() {
-        let raw = crate::util::read_response_text_prefix(resp, 1024).await;
+        let raw = crate::util::read_response_text_prefix(resp, 1024);
         let sanitized = kingfisher_core::sanitize_terminal_line(&raw);
         let preview: String = sanitized.chars().take(200).collect();
         anyhow::bail!("webhook returned HTTP {}: {}", status, preview);
     }
     Ok(())
+}
+
+#[inline(never)]
+pub(crate) fn json_obj(entries: &mut [(&str, Value)]) -> Value {
+    let mut map = Map::new();
+    for (k, v) in entries {
+        map.insert((*k).to_string(), std::mem::take(v));
+    }
+    Value::Object(map)
+}
+
+#[inline(never)]
+pub(crate) fn severity_index(summary: &AlertSummary) -> usize {
+    if summary.active > 0 {
+        2
+    } else if summary.total > 0 || summary.unfiltered_total > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+#[inline(never)]
+pub(crate) fn format_header(
+    summary: &AlertSummary,
+    prefix_active_emoji: bool,
+    include_breakdown: bool,
+) -> String {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    if summary.total == 0 {
+        if summary.unfiltered_total > 0 {
+            format!(
+                "Kingfisher: scan complete — 0 of {} finding{} matched this alert's filters",
+                summary.unfiltered_total,
+                plural(summary.unfiltered_total),
+            )
+        } else {
+            "Kingfisher: scan complete — no findings".to_string()
+        }
+    } else if !include_breakdown {
+        format!("Kingfisher: {} finding{}", summary.total, plural(summary.total))
+    } else {
+        let prefix = if prefix_active_emoji && summary.active > 0 { "🚨 " } else { "" };
+        if summary.impacted_resources > 0 {
+            format!(
+                "{prefix}Kingfisher: {} finding{} ({} active, {} inactive, {} unknown, {} impacted resource{})",
+                summary.total,
+                plural(summary.total),
+                summary.active,
+                summary.inactive,
+                summary.unknown,
+                summary.impacted_resources,
+                plural(summary.impacted_resources),
+            )
+        } else {
+            format!(
+                "{prefix}Kingfisher: {} finding{} ({} active, {} inactive, {} unknown)",
+                summary.total,
+                plural(summary.total),
+                summary.active,
+                summary.inactive,
+                summary.unknown,
+            )
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn format_summary_suppressed(total: usize, open_em: &str, close_em: &str) -> String {
+    format!(
+        "{open_em}{total} findings — per-finding detail suppressed (summary mode). See full report for specifics.{close_em}"
+    )
+}
+
+#[inline(never)]
+pub(crate) fn format_version_label(version: &str) -> String {
+    format!("kingfisher v{version}")
+}
+
+#[inline(never)]
+pub(crate) fn truncate_chars(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let prefix: String = s.chars().take(n).collect();
+    format!("{prefix}…")
+}
+
+/// Escape a value before embedding it in a backtick code span. Replace
+/// backticks with U+02CB so a user-controlled value cannot terminate the
+/// span and inject markdown, and collapse newlines so a single finding
+/// does not fragment the bullet list.
+#[inline(never)]
+pub(crate) fn escape_code_span(s: &str) -> String {
+    s.replace('`', "\u{02CB}").replace(['\n', '\r'], " ")
+}
+
+/// Replace bold delimiters, escape underscores/pipes, and normalize newlines
+/// in values rendered inside a `**bold**` span.
+#[inline(never)]
+pub(crate) fn escape_bold(s: &str) -> String {
+    s.replace("**", "\u{02CB}\u{02CB}")
+        .replace('_', "\\_")
+        .replace('|', "\\|")
+        .replace(['\n', '\r'], " ")
+}
+
+#[inline(never)]
+pub(crate) fn format_top_rules_bullets(
+    by_rule: &[(String, usize)],
+    escape: fn(&str) -> String,
+) -> String {
+    by_rule
+        .iter()
+        .map(|(rule, count)| format!("• `{}` — {count}", escape(rule)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[inline(never)]
+pub(crate) fn format_markdown_findings(
+    findings: &[&FindingReporterRecord],
+    limit: usize,
+    include_secret: bool,
+) -> String {
+    let take = findings.len().min(limit);
+    let mut details = String::new();
+    for f in findings.iter().take(take) {
+        let snippet = if include_secret {
+            escape_code_span(&truncate_chars(&f.finding.snippet, 32))
+        } else {
+            "redacted".to_string()
+        };
+        details.push_str(&format!(
+            "- **{}** at `{}:{}` — `{}` (validation: {}) — fp:`{}`\n",
+            escape_bold(&f.rule.id),
+            escape_code_span(&f.finding.path),
+            f.finding.line,
+            snippet,
+            escape_bold(&f.finding.validation.status),
+            escape_code_span(&f.finding.fingerprint),
+        ));
+    }
+    if findings.len() > take {
+        details.push_str(&format!("_…{} more findings omitted_\n", findings.len() - take));
+    }
+    details
 }
 
 /// Shared test helper: build a fully-formed `FindingReporterRecord` so payload
@@ -913,17 +1079,33 @@ mod tests {
     fn dry_run_payload_stays_redacted_when_sink_includes_secrets() {
         let mut sink = test_sink("https://example.com/webhook");
         sink.include_secret = true;
-        let finding =
+        let mut finding =
             record_with("betterleaks.aws-access-token", "fp1", "High", VO::VerifiedActive);
+        finding
+            .finding
+            .dependent_captures
+            .insert("AWS_SECRET_ACCESS_KEY".to_string(), "wJalrXUtnFEMI/K7MDENG/bPxRfiCY".into());
+        finding.finding.validate_command =
+            Some("kingfisher validate --rule aws 'AKIAEXAMPLE_REDACTED_TOKEN_12345'".to_string());
+        finding.finding.revoke_command =
+            Some("kingfisher revoke --rule aws 'AKIAEXAMPLE_REDACTED_TOKEN_12345'".to_string());
+        finding.finding.blast_radius_command =
+            Some("kingfisher access-map aws 'AKIAEXAMPLE_REDACTED_TOKEN_12345'".to_string());
         let findings = vec![&finding];
         let summary = AlertSummary::from_filtered_findings(&findings, None, &HashMap::new());
 
         let dry_run_payload = build_sink_payload(&sink, &summary, &findings, true).to_string();
         assert!(!dry_run_payload.contains("AKIAEXAMPLE_REDACTED_TOKEN_12345"));
+        assert!(!dry_run_payload.contains("wJalrXUtnFEMI/K7MDENG/bPxRfiCY"));
+        assert!(!dry_run_payload.contains("validate_command"));
+        assert!(!dry_run_payload.contains("revoke_command"));
+        assert!(!dry_run_payload.contains("blast_radius_command"));
+        assert!(!dry_run_payload.contains("dependent_captures"));
         assert!(dry_run_payload.contains("<redacted>"));
 
         let live_payload = build_sink_payload(&sink, &summary, &findings, false).to_string();
         assert!(live_payload.contains("AKIAEXAMPLE_REDACTED_TOKEN_12345"));
+        assert!(live_payload.contains("wJalrXUtnFEMI/K7MDENG/bPxRfiCY"));
     }
 
     #[test]
@@ -970,7 +1152,7 @@ mod tests {
                 "Medium",
                 VO::VerifiedActive,
             )];
-            dispatch_with_context(&[sink], &findings, &[], None, false).await;
+            dispatch_with_context(&[sink], &findings, &[], None, false);
 
             assert_eq!(server.received_requests().await.unwrap().len(), 0);
         }
@@ -993,7 +1175,7 @@ mod tests {
                 "Medium",
                 VO::VerifiedActive,
             )];
-            dispatch_with_context(&[sink], &findings, &[], None, false).await;
+            dispatch_with_context(&[sink], &findings, &[], None, false);
 
             let requests = server.received_requests().await.unwrap();
             assert_eq!(requests.len(), 1);
@@ -1017,7 +1199,7 @@ mod tests {
             sink.on = AlertOn::Always;
             sink.prevent_empty = true;
 
-            dispatch_with_context(&[sink], &[], &[], None, false).await;
+            dispatch_with_context(&[sink], &[], &[], None, false);
 
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
         }
@@ -1044,7 +1226,7 @@ mod tests {
                 "High",
                 VO::VerifiedInactive,
             )];
-            dispatch_with_context(&[sink], &findings, &[], None, false).await;
+            dispatch_with_context(&[sink], &findings, &[], None, false);
 
             let requests = server.received_requests().await.unwrap();
             assert_eq!(requests.len(), 1);
@@ -1083,7 +1265,7 @@ mod tests {
                 true,
             )];
 
-            dispatch_with_context(&[sink], &[mapped, unmapped], &access_map, None, false).await;
+            dispatch_with_context(&[sink], &[mapped, unmapped], &access_map, None, false);
 
             let requests = server.received_requests().await.unwrap();
             assert_eq!(requests.len(), 1);
@@ -1114,7 +1296,7 @@ mod tests {
                 record_with("betterleaks.gitlab-pat", "fp-gitlab", "High", VO::VerifiedInactive);
             let access_map = vec![access_map_entry(&["fp-gitlab"], &["group/project"], true)];
 
-            dispatch_with_context(&[sink], &[inactive_but_mapped], &access_map, None, false).await;
+            dispatch_with_context(&[sink], &[inactive_but_mapped], &access_map, None, false);
 
             assert_eq!(server.received_requests().await.unwrap().len(), 0);
         }
@@ -1139,13 +1321,13 @@ mod tests {
             );
             let access_map = vec![access_map_entry(&["fp-mapped"], &["mapping failed"], false)];
 
-            dispatch_with_context(&[sink], &[finding], &access_map, None, false).await;
+            dispatch_with_context(&[sink], &[finding], &access_map, None, false);
 
             assert_eq!(server.received_requests().await.unwrap().len(), 0);
         }
 
-        #[tokio::test]
-        async fn post_does_not_leak_webhook_secret_in_error_chain() {
+        #[test]
+        fn post_does_not_leak_webhook_secret_in_error_chain() {
             // Bind and drop a local listener so the port refuses connections immediately.
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -1154,7 +1336,7 @@ mod tests {
             let secret = "SUPER_SECRET_WEBHOOK_TOKEN_998877";
             let url = format!("https://127.0.0.1:{port}/services/T0/B0/{secret}?sig={secret}");
             let client = build_client().unwrap();
-            let err = post(&client, &url, &serde_json::json!({"ok": true})).await.unwrap_err();
+            let err = post(&client, &url, &serde_json::json!({"ok": true})).unwrap_err();
             let full_chain = format!("{err:?}");
             assert!(
                 !full_chain.contains(secret),
@@ -1163,12 +1345,11 @@ mod tests {
             assert!(!err.to_string().contains(secret));
         }
 
-        #[tokio::test]
-        async fn post_rejects_non_loopback_cleartext() {
+        #[test]
+        fn post_rejects_non_loopback_cleartext() {
             let client = build_client().unwrap();
             let err =
                 post(&client, "http://example.invalid/hook", &serde_json::json!({"ok": true}))
-                    .await
                     .unwrap_err();
             assert!(err.to_string().contains("uses cleartext"));
         }
@@ -1192,9 +1373,8 @@ mod tests {
                 .await;
 
             let client = build_client().unwrap();
-            let err = post(&client, &redirector.uri(), &serde_json::json!({"ok": true}))
-                .await
-                .unwrap_err();
+            let err =
+                post(&client, &redirector.uri(), &serde_json::json!({"ok": true})).unwrap_err();
             assert!(err.to_string().contains("307"));
             assert_eq!(target.received_requests().await.unwrap().len(), 0);
         }
@@ -1225,7 +1405,7 @@ mod tests {
                 true,
             )];
 
-            dispatch_with_context(&[sink], &findings, &access_map, None, false).await;
+            dispatch_with_context(&[sink], &findings, &access_map, None, false);
 
             let requests = server.received_requests().await.unwrap();
             assert_eq!(requests.len(), 1);
@@ -1252,7 +1432,7 @@ mod tests {
                 "High",
                 VO::VerifiedActive,
             )];
-            dispatch_with_context(&[sink], &findings, &[], None, false).await;
+            dispatch_with_context(&[sink], &findings, &[], None, false);
 
             assert_eq!(server.received_requests().await.unwrap().len(), 0);
         }
@@ -1272,7 +1452,7 @@ mod tests {
                 "High",
                 VO::VerifiedActive,
             )];
-            dispatch_with_context(&[sink], &findings, &[], None, true).await;
+            dispatch_with_context(&[sink], &findings, &[], None, true);
 
             assert_eq!(server.received_requests().await.unwrap().len(), 0);
         }
@@ -1302,7 +1482,7 @@ mod tests {
                     VO::VerifiedInactive,
                 ),
             ];
-            dispatch_with_context(&[sink], &findings, &[], None, false).await;
+            dispatch_with_context(&[sink], &findings, &[], None, false);
 
             let requests = server.received_requests().await.unwrap();
             assert_eq!(requests.len(), 1);

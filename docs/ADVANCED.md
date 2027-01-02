@@ -394,108 +394,36 @@ kingfisher scan ./my-project \
 
 ## Compiled Rule Cache
 
-Kingfisher persists the compiled Vectorscan rule database by default so repeated short runs, such as pre-commit hooks and CI jobs, do not pay the full database compilation cost every time.
+Starting with the pure-Rust SIMD matching engine (which retired Vectorscan), Kingfisher
+compiles its read-only `Gate` and `Probe` tables directly in memory in milliseconds and
+compiles confirmation `MetaMatcher` regexes lazily on first gate trigger. No `.vscdb`
+compiled-database files are written to or loaded from disk during normal scans. See
+[Why Kingfisher Is Fast Without Vectorscan](PERFORMANCE.md).
 
-If no cache directory is specified, Kingfisher uses a platform default:
+The existing cache flags, configuration keys, and subcommands remain accepted for
+backward compatibility with existing CI scripts, pre-commit hooks, and SDK callers:
 
-- Windows: `%LOCALAPPDATA%\Kingfisher\rule-cache`
-- macOS: `~/Library/Caches/kingfisher/rule-cache`
-- Linux/Unix: `$XDG_CACHE_HOME/kingfisher/rule-cache`, then `~/.cache/kingfisher/rule-cache`
-
-```bash
-kingfisher scan . --staged
-
-KF_RULE_CACHE_DIR=.kingfisher-cache kingfisher scan . --staged
-
-kingfisher scan . --staged --rule-cache-dir .kingfisher-cache
-```
-
-For Docker runs, the default cache directory lives inside the container and is
-lost when the container is removed. On a Unix host, create a private directory,
-mount it and run as its owner so repeated `docker run --rm` scans reuse the cache:
-
-```bash
-install -d -m 0700 "$HOME/.cache/kingfisher-rule-cache"
-docker run --rm \
-  --user "$(id -u):$(id -g)" \
-  -v "$PWD":/src \
-  -v "$HOME/.cache/kingfisher-rule-cache":/kf-cache \
-  -e KF_RULE_CACHE_DIR=/kf-cache \
-  ghcr.io/mongodb/kingfisher:2.23.0@sha256:2e8dd1e9e27f533401824f73626ffb142f405c38cd3977e068dfd48272c4f61d \
-  scan /src --staged
-```
-
-Docker-managed volumes or user-namespace mappings must likewise give the cache
-directory and entries to the UID visible inside the container. A root container
-cannot reuse an unprivileged user's cache merely because the directory is mounted.
-
-Use `--no-rule-cache` to disable the cache for a scan:
+- `--no-rule-cache`, `--rule-cache-dir`, `KF_RULE_CACHE_DIR`, and `kingfisher.yaml`
+  `rules.cache` / `rules.cache_dir` are accepted as compatibility no-ops.
+- `kingfisher rules compile-cache` succeeds by verifying rule compilation in memory.
+- `kingfisher rules prune-cache` and `kingfisher scan --prune-rule-cache` still inspect
+  and remove legacy `.vscdb` files left behind in the platform cache directory by older
+  Vectorscan-based releases:
+  - Windows: `%LOCALAPPDATA%\Kingfisher\rule-cache`
+  - macOS: `~/Library/Caches/kingfisher/rule-cache`
+  - Linux/Unix: `$XDG_CACHE_HOME/kingfisher/rule-cache`, then `~/.cache/kingfisher/rule-cache`
 
 ```bash
-kingfisher scan . --staged --no-rule-cache
-```
-
-To pre-warm the cache before the first scan, run:
-
-```bash
-kingfisher rules compile-cache
-```
-
-Cache pruning is opt-in. To remove old compiled databases during a scan, pass `--prune-rule-cache`. By default, pruning keeps at least 10 cache entries and removes only entries older than 30 days. Recognized cache temporary files left by interrupted writes are also pruned after the configured age, with a minimum one-day grace period; the entry retention floor does not apply to those temporary files. Tune those thresholds with `--rule-cache-max-entries` and `--rule-cache-max-age`:
-
-```bash
-kingfisher scan . --staged --prune-rule-cache
-
-kingfisher scan . --staged \
-  --prune-rule-cache \
-  --rule-cache-max-entries 20 \
-  --rule-cache-max-age 14d
-```
-
-To inspect or prune the cache without scanning, use `kingfisher rules prune-cache`:
-
-```bash
+# Clean up legacy .vscdb files left by earlier Vectorscan releases
 kingfisher rules prune-cache --dry-run
-
-kingfisher rules prune-cache \
-  --rule-cache-max-entries 20 \
-  --rule-cache-max-age 14d
+kingfisher rules prune-cache
 ```
 
-By default, Kingfisher logs the cache directory in use. Pass `--debug` or `-v` to see cache hit/miss details and when new entries are written.
-
-The cache key includes resolved rule order and patterns, CPU architecture, pointer
-width, endianness, cache format, exact binding/native crate versions and full
-Vectorscan build identity. Use the same wheel or engine build for deployment
-prewarming. A different operating system or native build may require recompilation;
-Vectorscan also checks CPU-feature compatibility during deserialization. This
-applies to built-in and custom rules. Missing, corrupt, stale or incompatible
-entries fall back to compilation and best-effort replacement; older cache formats
-recompile once.
-
-Compiled databases are trusted native engine input. Cache directories and files
-must belong to the current user. Unix cache directories/files exclude group/other
-writes, and parent directories must prevent replacement. Windows DACLs also
-permit Administrators/SYSTEM. New Windows cache objects receive the process user
-SID as owner at creation, including for SYSTEM services. Existing paths still
-require that ownership. Protected Windows ancestors may
-additionally be owned or maintained by TrustedInstaller; other accounts must not
-be able to replace the cache. New Unix directories/files use 0700/0600;
-unsafe ownership, permissions, symlinks or nontrusted writable ACLs disable caching.
-There is no shared temporary-directory fallback: without a per-user location,
-scans compile in memory. SHA-256 payload verification detects corruption before
-native deserialization; it cannot authenticate writers with the same privileges.
-`rules compile-cache` requires successful persistence or reuse and fails if the
-cache is disabled, unsafe or unwritable.
-
-These ownership checks apply to the deployed files; cache bytes are not bound to
-the builder's account or host. For images built as root and run as a service UID,
-transfer the directory and every entry with `COPY --chown` or recursive `chown`
-before deployment. Valid entries can load from a read-only filesystem; rejected
-entries still recompile, but storing a replacement requires a writable cache.
-See the [SDK container prewarming example](PYPI.md#prewarm-a-container-image-for-a-non-root-service).
-
-The [Python SDK](PYPI.md#reuse-the-compiled-rule-cache) uses the same cache by default, including `KF_RULE_CACHE_DIR`. Pass `Rules(cache_dir=...)` to override the location or `Rules(cache=False)` to opt out. Prewarm with matching rules and confidence to share entries between the CLI and SDK. Only the main Vectorscan database is persisted; rule loading and confirmation/path/filter initialization still run.
+The [Python SDK](PYPI.md#reuse-the-compiled-rule-cache) and [Node SDK](JAVASCRIPT.md) keep
+their `cache`, `cache_dir` / `cacheDir`, and `cache_status` / `cacheStatus` APIs for
+compatibility (reporting `bypassed` because compilation runs in memory in milliseconds).
+Keep one reusable `Rules` / `Scanner` instance per process to share the compiled gate and
+lazily compiled confirmation matchers.
 
 ## Default Betterleaks Rules
 
@@ -536,7 +464,7 @@ kingfisher scan ./src --rule kingfisher.connection-string.password \
   --format toon --no-validate --no-update-check
 ```
 
-Kingfisher embeds 603 built-in rules from one prepared compressed bundle. Normal compilation
+Kingfisher embeds 617 built-in rules from one prepared compressed bundle. Normal compilation
 does not download rule sources. Exact upstream inputs, licenses, hashes, source revisions, and
 first-party rule provenance are recorded under `crates/kingfisher-rules/generated/`. Maintainers
 regenerate the bundle with `cargo run --locked -p kingfisher-rule-bundle`; `--refresh` fetches
@@ -545,16 +473,17 @@ generates all three readable source catalogs. Veles import is not available thro
 
 Detection regexes, path constraints, configured confidence, component dependencies, and Betterleaks
 validation, analysis, and revocation expressions are translated into Kingfisher's runtime model. The top-level Betterleaks
-`prefilter` is stored once on the compiled rule database, compiled into its own Vectorscan
-database, and evaluated once per source path before content matching. The top-level finding
+`prefilter` is stored once on the compiled rule database, compiled into pure-Rust
+`regex-automata` matchers, and evaluated once per source path before content matching. The top-level finding
 `filter` and each rule's `filter` are combined and evaluated only after a candidate match; their
-regex helpers are likewise compiled once into shared Vectorscan databases. Betterleaks `keywords`
-filter confirmed matches against their raw or decoded source fragment; they do not avoid native
-candidate matching work. Production
+regex helpers are likewise compiled once as pure-Rust matchers. Betterleaks `keywords`
+feed directly into Kingfisher's SIMD Aho-Corasick prefilter gate (when a rule has no stronger
+regex-derived literal anchor) and also filter confirmed matches against their raw or decoded source
+fragment. Production
 validation runs in Rust; Go and Betterleaks itself are not runtime dependencies. Provider endpoint
 overrides are exposed to Betterleaks validation environment variables.
 
-The pinned Betterleaks v2.0.3 catalog uses namespaced and unqualified expression helpers
+The pinned Betterleaks v2 catalog uses namespaced and unqualified expression helpers
 including `strings.splitTrim`, `type`, `toJSON`, `filter`, `all`, `reduce`, `get`, `toPairs`, `fromPairs`, and `take`.
 Kingfisher evaluates the imported validation expressions and preserves their provider-result checks.
 Upstream and overlay `analyze` expressions run on explicit blast-radius / access-map requests
@@ -660,12 +589,9 @@ reuses completed negative raw scans for those exact bytes and still scans eligib
 Base64 content. Kingfisher streams TAR members directly from Git blobs and nested
 archive bytes. Larger members share a temporary spill file.
 
-The pre-existing compiled-rule database cache is independent of scan data. To
-disable that disk cache as well, use `--no-rule-cache`:
-
-```bash
-kingfisher scan ./repo --no-validate --no-rule-cache --format toon
-```
+The pure-Rust rule engine compiles in memory in milliseconds without writing any
+cache files to disk; `--no-rule-cache` remains accepted for compatibility with
+scripts from earlier releases.
 
 ## Rule Performance Profiling
 
@@ -695,8 +621,8 @@ throughput for lower peak memory usage.
 kingfisher scan /path/to/large-repo --jobs 4
 ```
 
-For project config, set `scan.jobs`. Pass `--jobs` on the command line when the Tokio runtime and
-scanner pool must use the same explicit value; see [Project Configuration caveats](CONFIG.md#caveats).
+For project config, set `scan.jobs`. An explicit CLI `--jobs` flag always
+overrides `scan.jobs`; see [Project Configuration caveats](CONFIG.md#caveats).
 
 ## Disk Offload
 
@@ -958,6 +884,7 @@ disable hostname or chain validation.
 - `--redact`: Replaces discovered secrets with a one-way hash for secure output
 - `--exclude <PATTERN>`: Skip any file or directory whose path matches this glob pattern (repeatable, uses gitignore-style syntax, case sensitive). In full-history Git scans, blobs reachable only under excluded paths are pruned before pack decompression.
 - `--exclude-vendor`: Add the opt-in preset excluding common vendored dependency directories, lockfiles, and static images/fonts (can be combined with `--exclude`).
+- `--exclude-tests`: Add the opt-in preset excluding common test, specification, and fixture directories and test source files (can be combined with `--exclude` and `--exclude-vendor`).
 - `--baseline-file <FILE>`: Ignore matches listed in a baseline YAML file
 - `--manage-baseline`: Create or update the baseline file with current findings (automatically enables `--no-dedup`)
 - `--skip-regex <PATTERN>`: Ignore findings whose text matches this regex (repeatable)
@@ -968,6 +895,7 @@ disable hostname or chain validation.
 - `--no-ignore` disables inline ignore directives.
 - `--no-ignore-if-contains` disables the rule-level `ignore_if_contains` filter.
 - `--no-safe-list` disables the built-in safe-list for likely placeholders, examples, and redactions.
+- `--ignore-expired-certs`: Ignore private-key findings whose paired inline X.509 certificate in the same blob is already expired (`NotAfter < scan timestamp`).
 - `--validation-timeout SECONDS`: per-request and per-match timeout for validation (default: 10; 0 disables timeouts).
 - `--validation-retries N`: number of retry attempts for validation requests (default: 1, range: 0-5).
 - `--max-validation-response-length BYTES`: maximum bytes stored from validation response bodies (default: 2048; `0` disables truncation at storage time).
@@ -1024,6 +952,48 @@ controls run before/after parsing and between pages. Ordinary files and their
 archives have no repository deadline. Individual parser calls cannot be preempted,
 and byte caps are not a process-memory limit. Use a job/process timeout when a
 hard wall-clock limit is required. See [SDK PDF extraction](PYPI.md#extract-pdf-page-text).
+
+### Java heap dumps (HPROF)
+
+A file whose first bytes are `JAVA PROFILE 1.0.` is a Java heap dump, whatever its name
+(`.dmp`, `.bin`, `.hprof`). A password that sits alone in a `String` object has no
+`password=` text around it, so a raw scan misses it, but the field that refers to the string
+is named `password`. The extractor parses the dump (it never runs anything), follows the
+instance and static fields whose name matches a pattern, and writes one line per distinct value:
+
+```text
+com.mchange.v2.c3p0.impl.DbAuth.password = "value"
+```
+
+The keyword rules (`password`, `secret`, `token`, `api key` assignments) match these lines as
+they are. A credential-looking name with a harmless value (`passwordAlgorithm`) is written too;
+the rules decide. Findings point at `<file>!hprof-credentials.txt`, or
+`<archive>!<member>!hprof-credentials.txt` inside an archive. A second blob,
+`hprof-strings.txt`, holds the strings that a raw scan cannot read, the UTF-16 ones (a `char[]`,
+or a compact string stored as UTF-16). The raw bytes stay scanned as well.
+
+- **Field names**: the default pattern is case-insensitive and covers `pass(word|wd|phrase)`,
+  `secret`, `token`, `api_?key`, `credential`, `private_?key`, `access_?key`, `authorization`,
+  `bearer`, `session_?id`, `signing_?key`, `encryption_?key`, `keystore_?pass` and
+  `truststore_?pass`. Set `KF_HPROF_FIELD_PATTERN` to a regular expression to replace it
+  (matched case-insensitively against each field name).
+- **Identifier size**: 4 and 8 bytes, `HEAP DUMP` and `HEAP DUMP SEGMENT`. Compact strings are
+  decoded by their coder (Latin-1, or UTF-16 little-endian as written on x86); a `char[]` is
+  UTF-16 big-endian. A truncated dump, or a sub-record that is not understood (some Android
+  dumps), is read as far as it goes.
+- **Size**: a dump is mapped from disk, never loaded into memory. A dump inside a zip is read in
+  full, up to 2 GiB per member and 4 GiB per archive, and does not use up the 256 MiB budget of
+  the other members; the member is spilled to a temporary file. `--max-file-size` still applies
+  to a file scanned directly and to the zip itself, so a dump above it needs a larger value.
+  The credential lines have a 64 MiB output budget and fail rather than return a partial list;
+  the strings blob stops at 128 MiB with a warning. A dump with more than 8 million distinct
+  names, 2 million classes, 8 million flattened inherited fields, or 8 million object references
+  fails with a warning instead of exhausting memory. `--no-limits` removes these limits,
+  `--no-extract-archives` disables the extraction. A dump that cannot be parsed is scanned as
+  raw bytes.
+- **Other containers**: dumps inside `tar` archives, nested or content-sniffed ZIPs, and single
+  compressed files (such as `.hprof.gz`) are also extracted within those containers' normal
+  decompression budgets.
 
 ### Exclude specific paths
 

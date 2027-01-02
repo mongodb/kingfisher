@@ -1,10 +1,12 @@
 //! High-level scanner API.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
+use kingfisher_core::fx_hash::{FxHashMap, FxHashSet};
 use kingfisher_core::{Blob, BlobId, LocationMapping, OffsetSpan, calculate_shannon_entropy};
 use kingfisher_rules::{
     RulesDatabase,
@@ -12,20 +14,14 @@ use kingfisher_rules::{
         BetterleaksFilterContext, BetterleaksFilterFragment, BetterleaksFilterLineCache,
         BetterleaksFilterPrefix,
     },
+    gate::EncodingBlocks,
 };
+use log::debug;
 use parking_lot::RwLock;
-use rustc_hash::{FxHashMap, FxHashSet};
-use tracing::debug;
 
 use crate::ScanControl;
 use crate::finding::{Finding, FindingLocation};
 use crate::primitives;
-use crate::scanner_pool::ScannerPool;
-
-// Preserve the SDK's historical window alignment, including fixed-width runs.
-// Dense rules use the candidate index to skip earlier matches. Failed confirmation
-// doubles this window below, so this is not a limit on match length.
-const RAW_MATCH_LOOKBACK: usize = 64 * 1024;
 
 pub(crate) struct ScanFinding {
     pub finding: Finding,
@@ -92,7 +88,6 @@ impl Default for ScannerConfig {
 /// scanner. See the crate-level examples for complete, executable usage.
 pub struct Scanner {
     rules_db: Arc<RulesDatabase>,
-    scanner_pool: Arc<ScannerPool>,
     config: ScannerConfig,
     seen_blobs: RwLock<FxHashSet<(BlobId, String, String)>>,
 }
@@ -105,8 +100,7 @@ impl Scanner {
 
     /// Creates a new scanner with custom configuration.
     pub fn with_config(rules_db: Arc<RulesDatabase>, config: ScannerConfig) -> Self {
-        let scanner_pool = Arc::new(ScannerPool::new(Arc::new(rules_db.vectorscan_db().clone())));
-        Self { rules_db, scanner_pool, config, seen_blobs: RwLock::new(FxHashSet::default()) }
+        Self { rules_db, config, seen_blobs: RwLock::new(FxHashSet::default()) }
     }
 
     /// Scans a byte slice for secrets.
@@ -421,7 +415,6 @@ impl Scanner {
         let cli_match_semantics = options.is_some_and(|options| options.cli_match_semantics);
         #[cfg(not(feature = "context"))]
         let cli_match_semantics = false;
-        let lookback = if cli_match_semantics { 4 * 1024 } else { RAW_MATCH_LOOKBACK };
         control.check()?;
         let attribute_key = if self.config.enable_dedup {
             source_attributes.map(serde_json::to_string).transpose()?.unwrap_or_default()
@@ -459,25 +452,28 @@ impl Scanner {
         }
 
         control.check()?;
-        // Run Vectorscan to find candidate matches
-        let mut raw_matches = Vec::new();
-        let scan_result = self.scanner_pool.try_with(|scanner| {
-            scanner.scan(bytes, |rule_id, from, to, _flags| {
-                if control.check().is_err() {
-                    return kingfisher_vectorscan::Scan::Terminate;
-                }
-                if (rule_id as usize) < self.rules_db.num_rules() {
-                    raw_matches.push((rule_id as usize, from as usize, to as usize));
-                }
-                kingfisher_vectorscan::Scan::Continue
-            })
-        });
+        let rule_allowed = |rule_id: usize| {
+            if betterleaks_path_prefiltered && self.rules_db.is_betterleaks_rule(rule_id) {
+                return false;
+            }
+            let Some(rule) = self.rules_db.get_rule(rule_id) else {
+                return false;
+            };
+            if rule.syntax().betterleaks_path_only
+                || (!rule.is_runtime_dependency_helper()
+                    && !rule.confidence().is_at_least(&rule.runtime_minimum_confidence()))
+            {
+                return false;
+            }
+            self.rules_db.rule_matches_path(rule_id, path)
+        };
+        let (regions, encoding_blocks) = self.rules_db.gate().scan_regions(bytes, rule_allowed);
         control.check()?;
-        scan_result??;
-        // Early exit if no matches
-        if raw_matches.is_empty()
+        // Early exit if no candidate regions and no Base64 runs exist.
+        if regions.is_empty()
             && path_only_rules.is_empty()
-            && !self.config.enable_base64_decoding
+            && (!self.config.enable_base64_decoding
+                || !encoding_blocks.may_have_base64(bytes.len()))
         {
             return Ok(Vec::new());
         }
@@ -515,253 +511,100 @@ impl Scanner {
             })
             .collect();
         let mut seen_matches: FxHashSet<u64> = FxHashSet::default();
-        let mut seen_raw_match_ends: FxHashSet<(usize, usize)> = FxHashSet::default();
-        let mut seen_prefilter_rules: FxHashSet<usize> = FxHashSet::default();
-        let mut previous_full_spans: FxHashMap<usize, primitives::MatchSpans> =
-            FxHashMap::default();
-
-        let mut candidate_indexes: FxHashMap<usize, primitives::CandidateMatchCache> =
-            FxHashMap::default();
         let fragment_raw = std::cell::OnceCell::new();
         let filter_fragment = std::cell::OnceCell::new();
         let line_index = std::cell::OnceCell::new();
         let mut filter_lines = FxHashMap::default();
         let mut filter_line_cache = BetterleaksFilterLineCache::default();
-        for (rule_id, _start, end) in raw_matches.into_iter().rev() {
+
+        for (rule_id, search) in regions {
             control.check()?;
-            if betterleaks_path_prefiltered && self.rules_db.is_betterleaks_rule(rule_id) {
-                continue;
-            }
-            let rule = match self.rules_db.get_rule(rule_id) {
-                Some(r) => r,
-                None => continue,
-            };
-            if rule.syntax().betterleaks_path_only
-                || (!rule.is_runtime_dependency_helper()
-                    && !rule.confidence().is_at_least(&rule.runtime_minimum_confidence()))
-            {
-                continue;
-            }
-            if !rule.matches_path(path) {
-                continue;
-            }
-
-            let Some(confirmation_regex) = self.rules_db.anchored_regexes().get(rule_id) else {
+            let Some(rule) = self.rules_db.get_rule(rule_id) else {
                 continue;
             };
+            let matcher = self.rules_db.matcher(rule_id)?;
+            let min_entropy = self.config.min_entropy_override.unwrap_or(rule.min_entropy());
 
-            // Block-mode Vectorscan reports `from` as 0 unless SOM is enabled.
-            let (mut scan_start, scan_end) = if self.rules_db.uses_vectorscan_prefilter(rule_id) {
-                if !seen_prefilter_rules.insert(rule_id) {
-                    continue;
-                }
-                (0, bytes.len())
-            } else {
-                if !seen_raw_match_ends.insert((rule_id, end)) {
-                    continue;
-                }
-                if previous_full_spans.get(&rule_id).is_some_and(|spans| spans.contains_end(end)) {
-                    continue;
-                }
-                let default_start = end.saturating_sub(lookback);
-                let line_start = primitives::confirmation_line_floor(
-                    &self.rules_db,
-                    rule_id,
-                    bytes,
-                    default_start,
-                    end,
-                );
-                (line_start, end)
-            };
-            let bounded_confirmation = !self.rules_db.uses_vectorscan_prefilter(rule_id);
-            let candidate_index = if bounded_confirmation {
-                candidate_indexes.entry(rule_id).or_default().get_or_try_insert_with(
-                    bytes.len(),
-                    scan_end - scan_start,
-                    || {
-                        primitives::CandidateMatchIndex::with_control(
-                            confirmation_regex,
-                            bytes,
-                            control,
-                            self.rules_db.confirmation_maximum_len(rule_id),
-                            self.rules_db.confirmation_match_maximum_len(rule_id),
-                            self.rules_db.confirmation_prefix_stable(rule_id),
-                            self.rules_db.confirmation_line_restart_safe(rule_id),
-                        )
-                    },
-                )?
-            } else {
-                None
-            };
-            let mut endpoint_match = None;
-            loop {
-                control.check()?;
-                let haystack = &bytes[scan_start..scan_end];
-                let mut confirmed = false;
-
-                if !self.rules_db.confirmation_guard_matches(rule_id, haystack) {
-                    if bounded_confirmation
-                        && self
-                            .rules_db
-                            .confirmation_match_maximum_len(rule_id)
-                            .is_some_and(|max_len| haystack.len() >= max_len)
-                    {
-                        endpoint_match = Some(false);
-                    }
-                    if !primitives::confirmation_needs_wider_window(
-                        &self.rules_db,
-                        rule_id,
-                        false,
-                        bytes,
-                        scan_start,
-                        scan_end,
-                        &mut endpoint_match,
-                    ) {
-                        break;
-                    }
-                    let lookback = (scan_end - scan_start).max(1);
-                    let widened = scan_end.saturating_sub(lookback.saturating_mul(2));
-                    scan_start = primitives::confirmation_line_floor(
-                        &self.rules_db,
-                        rule_id,
-                        bytes,
-                        widened,
-                        scan_end,
-                    );
-                    continue;
-                }
-
-                let (mut captures, capture_offset) = if bounded_confirmation {
-                    let (captures, _, offset) =
-                        primitives::bounded_confirmation_captures_with_control(
-                            &self.rules_db,
-                            rule_id,
-                            confirmation_regex,
-                            candidate_index,
-                            bytes,
-                            scan_start,
-                            scan_end,
-                            control,
-                        )?;
-                    (captures, offset)
-                } else if let Some(index) = candidate_index {
-                    (
-                        index.captures_with_control(
-                            confirmation_regex,
-                            if self.rules_db.confirmation_prefix_stable(rule_id) {
-                                None
-                            } else {
-                                self.rules_db.endpoint_regex(rule_id)
-                            },
-                            haystack,
-                            scan_start,
-                            control,
-                        )?,
-                        scan_start,
-                    )
-                } else {
-                    (
-                        crate::confirmation::IndexedCaptures::replay(
-                            confirmation_regex,
-                            haystack,
-                            self.rules_db.replay_regex(rule_id),
-                        ),
-                        scan_start,
-                    )
-                };
-                while let Some(captures) = captures.next_with_control(control)? {
-                    control.check()?;
-                    let full_capture = captures.get(0).unwrap();
-                    let match_start = capture_offset + full_capture.start();
-                    let match_end = capture_offset + full_capture.end();
-                    // confirmation_needs_wider_window relies on rejecting interior matches.
-                    if bounded_confirmation
-                        && ((scan_start > 0 && match_start == scan_start) || match_end != scan_end)
-                    {
-                        continue;
-                    }
-                    confirmed = true;
-                    let full_capture_span = OffsetSpan::from_range(match_start..match_end);
-                    // Whole-blob PREFILTER confirmation runs once per rule, so rejected
-                    // spans cannot be replayed and need no full-span history.
-                    if bounded_confirmation
-                        && !primitives::record_indexed_match(
-                            &mut previous_full_spans,
-                            rule_id,
-                            full_capture_span,
-                        )
-                    {
-                        continue;
+            primitives::for_each_gate_match(
+                matcher,
+                bytes,
+                search,
+                rule.betterleaks_secret_group(),
+                false,
+                control,
+                |captures, full_span, secret_span| -> Result<ControlFlow<()>> {
+                    let full_bytes = &bytes[full_span.range()];
+                    if !rule.matches_keywords(full_bytes) && !rule.matches_keywords(bytes) {
+                        return Ok(ControlFlow::Continue(()));
                     }
 
-                    // A keyword rejection filters a confirmed match; it must not
-                    // widen the confirmation window or rescan earlier matches.
-                    if !rule.matches_keywords(full_capture.as_bytes())
-                        && !rule.matches_keywords(bytes)
-                    {
-                        continue;
-                    }
-
-                    // Get the primary secret value
-                    let secret_capture = primitives::find_secret_capture_with_group(
-                        confirmation_regex,
-                        &captures,
-                        rule.betterleaks_secret_group(),
-                    );
-                    let secret_bytes = secret_capture.as_bytes();
-
-                    // Check entropy
-                    let min_entropy =
-                        self.config.min_entropy_override.unwrap_or(rule.min_entropy());
+                    let secret_bytes = &bytes[secret_span.range()];
                     let entropy = calculate_shannon_entropy(secret_bytes);
                     if entropy <= min_entropy {
                         debug!("Skipping low entropy match: {:.2} <= {:.2}", entropy, min_entropy);
-                        continue;
+                        return Ok(ControlFlow::Continue(()));
                     }
 
-                    if !primitives::check_pattern_requirements(
+                    if !primitives::check_pattern_requirements_meta(
                         &rule,
-                        confirmation_regex,
-                        &captures,
-                        full_capture.as_bytes(),
+                        matcher,
+                        captures,
+                        bytes,
+                        full_bytes,
                         secret_bytes,
                         true,
                     ) {
-                        continue;
+                        return Ok(ControlFlow::Continue(()));
                     }
 
                     #[cfg(feature = "validation")]
-                    if !primitives::check_uri_validation(
+                    if !primitives::check_uri_validation_meta(
                         &rule,
-                        confirmation_regex,
-                        &captures,
+                        matcher,
+                        captures,
+                        bytes,
                         secret_bytes,
                     ) {
-                        continue;
+                        return Ok(ControlFlow::Continue(()));
                     }
 
                     let mut capture_map = None;
                     let filter_outcome = if let Some(expression) = rule.betterleaks_filter() {
                         Some('filter: {
                             let secret = String::from_utf8_lossy(secret_bytes);
+                            let full_match = if full_span == secret_span {
+                                std::borrow::Cow::Borrowed(secret.as_ref())
+                            } else {
+                                String::from_utf8_lossy(full_bytes)
+                            };
                             let expression = match self
                                 .rules_db
-                                .evaluate_betterleaks_filter_prefix(expression, &secret)?
-                            {
+                                .evaluate_betterleaks_filter_prefix_with_match(
+                                    expression,
+                                    &secret,
+                                    &full_match,
+                                )? {
                                 Some(BetterleaksFilterPrefix::Complete(outcome)) => {
                                     break 'filter outcome;
                                 }
                                 Some(BetterleaksFilterPrefix::Remainder(expression)) => expression,
                                 None => expression,
                             };
-                            let full_match = String::from_utf8_lossy(full_capture.as_bytes());
+                            if self.rules_db.is_direct_test_private_key_expr(expression) {
+                                break 'filter kingfisher_rules::betterleaks_filter::BetterleaksFilterOutcome {
+                                    discard: kingfisher_rules::is_test_private_key_in_bytes(
+                                        &secret,
+                                        bytes,
+                                        full_span.start..full_span.end,
+                                    ),
+                                    confidence: None,
+                                };
+                            }
                             let fragment_raw =
                                 fragment_raw.get_or_init(|| String::from_utf8_lossy(bytes));
-                            let match_start_idx = capture_offset + full_capture.start();
-                            let match_end_idx = capture_offset + full_capture.end();
                             let (match_line_start_idx, match_line_end_idx) = line_index
                                 .get_or_init(|| crate::line_index::LineIndex::new(bytes))
-                                .bounds(match_start_idx, match_end_idx);
+                                .bounds(full_span.start, full_span.end);
                             let line = filter_line(
                                 bytes,
                                 match fragment_raw {
@@ -779,13 +622,13 @@ impl Scanner {
                                 full_match: &full_match,
                                 line: &line,
                                 fragment_raw,
-                                match_start_idx,
-                                match_end_idx,
+                                match_start_idx: full_span.start,
+                                match_end_idx: full_span.end,
                                 match_line_start_idx,
                                 match_line_end_idx,
                                 rule_id: rule.id(),
                                 description: rule.name(),
-                                captures: named_captures(confirmation_regex, &captures),
+                                captures: primitives::named_captures_meta(matcher, captures, bytes),
                             };
                             let outcome = self.rules_db.evaluate_betterleaks_filter_with_caches(
                                 expression,
@@ -802,24 +645,20 @@ impl Scanner {
                         None
                     };
                     if filter_outcome.is_some_and(|outcome| outcome.discard) {
-                        continue;
+                        return Ok(ControlFlow::Continue(()));
                     }
 
-                    // Compute match key for dedup
-                    let offset_start = capture_offset + secret_capture.start();
-                    let offset_end = capture_offset + secret_capture.end();
                     let match_key = primitives::compute_match_key(
                         secret_bytes,
                         rule.id().as_bytes(),
-                        offset_start,
-                        offset_end,
+                        secret_span.start,
+                        secret_span.end,
                     );
                     if !seen_matches.insert(match_key) {
-                        continue;
+                        return Ok(ControlFlow::Continue(()));
                     }
 
-                    // Build the finding
-                    let offset_span = OffsetSpan::from_range(offset_start..offset_end);
+                    let offset_span = OffsetSpan::from_range(secret_span.range());
                     let source_span = loc_mapping
                         .get_or_init(|| LocationMapping::new(bytes))
                         .get_source_span(&offset_span);
@@ -851,44 +690,23 @@ impl Scanner {
                             entropy,
                             fingerprint,
                             captures: capture_map
-                                .unwrap_or_else(|| named_captures(confirmation_regex, &captures))
+                                .unwrap_or_else(|| {
+                                    primitives::named_captures_meta(matcher, captures, bytes)
+                                })
                                 .into_iter()
                                 .collect::<HashMap<_, _>>(),
                             is_base64_encoded: false,
                             blob_id: blob.id(),
                         },
-                        association_span: full_capture_span,
+                        association_span: OffsetSpan::from_range(full_span.range()),
                         secret_span: offset_span,
                         #[cfg(feature = "context")]
                         rule_index: rule_id,
                         buffer_id: 0,
                     });
-                }
-
-                if !primitives::confirmation_needs_wider_window(
-                    &self.rules_db,
-                    rule_id,
-                    confirmed,
-                    bytes,
-                    scan_start,
-                    scan_end,
-                    &mut endpoint_match,
-                ) {
-                    break;
-                }
-
-                // Keep the bounded fast path for ordinary candidates and widen only when exact
-                // confirmation may exceed it or recover a different iterator alignment.
-                let lookback = (scan_end - scan_start).max(1);
-                let widened = scan_end.saturating_sub(lookback.saturating_mul(2));
-                scan_start = primitives::confirmation_line_floor(
-                    &self.rules_db,
-                    rule_id,
-                    bytes,
-                    widened,
-                    scan_end,
-                );
-            }
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
         }
 
         if let Some(context) = match_context.as_deref_mut() {
@@ -896,11 +714,12 @@ impl Scanner {
         }
 
         // Scan Base64-encoded content
-        if self.config.enable_base64_decoding {
+        if self.config.enable_base64_decoding && encoding_blocks.may_have_base64(bytes.len()) {
             let b64_findings = self.scan_base64_content(
                 blob,
                 path,
                 betterleaks_path_prefiltered,
+                &encoding_blocks,
                 &loc_mapping,
                 &mut seen_matches,
                 control,
@@ -1063,6 +882,7 @@ impl Scanner {
         blob: &'b Blob<'_>,
         path: &str,
         betterleaks_path_prefiltered: bool,
+        encoding_blocks: &EncodingBlocks,
         loc_mapping: &std::cell::OnceCell<LocationMapping<'b>>,
         seen_matches: &mut FxHashSet<u64>,
         control: &ScanControl,
@@ -1085,14 +905,30 @@ impl Scanner {
         if max_depth == 0 || max_input_bytes.is_some_and(|limit| bytes.len() > limit) {
             return Ok(findings);
         }
-        let mut b64_items: Vec<_> = primitives::get_base64_strings_with_control(bytes, control)?
-            .into_iter()
-            .map(|item| (item, 1))
-            .collect();
+        let mut b64_items: Vec<_> =
+            primitives::get_base64_strings_in_blocks_with_control(bytes, encoding_blocks, control)?
+                .into_iter()
+                .map(|item| (item, 1))
+                .collect();
         // Preserve legacy first-layer order; CLI-compatible scans use a stack for nested decoding.
         if max_depth == 1 {
             b64_items.reverse();
         }
+        let rule_allowed = |rule_id: usize| {
+            if betterleaks_path_prefiltered && self.rules_db.is_betterleaks_rule(rule_id) {
+                return false;
+            }
+            let Some(rule) = self.rules_db.get_rule(rule_id) else {
+                return false;
+            };
+            if rule.syntax().betterleaks_path_only
+                || (!rule.is_runtime_dependency_helper()
+                    && !rule.confidence().is_at_least(&rule.runtime_minimum_confidence()))
+            {
+                return false;
+            }
+            self.rules_db.rule_matches_path(rule_id, path)
+        };
         let mut buffer_id = 0;
         while let Some((item, depth)) = b64_items.pop() {
             control.check()?;
@@ -1108,215 +944,232 @@ impl Scanner {
             let line_index = std::cell::OnceCell::new();
             let mut filter_lines = FxHashMap::default();
             let mut filter_line_cache = BetterleaksFilterLineCache::default();
-            let mut candidate_rule_ids = Vec::new();
-            let mut seen_candidate_rules = FxHashSet::default();
-            let scan_result = self.scanner_pool.try_with(|scanner| {
-                scanner.scan(&item.decoded, |rule_id, _from, _to, _flags| {
-                    if control.check().is_err() {
-                        return kingfisher_vectorscan::Scan::Terminate;
-                    }
-                    let rule_id = rule_id as usize;
-                    if rule_id < self.rules_db.num_rules() && seen_candidate_rules.insert(rule_id) {
-                        candidate_rule_ids.push(rule_id);
-                    }
-                    kingfisher_vectorscan::Scan::Continue
-                })
-            });
+            let (regions, nested_blocks) =
+                self.rules_db.gate().scan_regions(&item.decoded, rule_allowed);
             control.check()?;
-            scan_result??;
-            for rule_id in candidate_rule_ids {
+            for (rule_id, search) in regions {
                 control.check()?;
-                if betterleaks_path_prefiltered && self.rules_db.is_betterleaks_rule(rule_id) {
-                    continue;
-                }
                 let Some(rule) = self.rules_db.get_rule(rule_id) else {
                     continue;
                 };
-                if rule.syntax().betterleaks_path_only
-                    || (!rule.is_runtime_dependency_helper()
-                        && !rule.confidence().is_at_least(&rule.runtime_minimum_confidence()))
-                {
-                    continue;
-                }
-                if !rule.matches_path(path) {
-                    continue;
-                }
-                let regex = &self.rules_db.anchored_regexes()[rule_id];
+                let matcher = self.rules_db.matcher(rule_id)?;
+                let min_entropy = self.config.min_entropy_override.unwrap_or(rule.min_entropy());
 
-                for captures in regex.captures_iter(&item.decoded) {
-                    control.check()?;
-                    let full_capture = captures.get(0).expect("regex captures include group zero");
-                    if !rule.matches_keywords(full_capture.as_bytes())
-                        && !rule.matches_keywords(&item.decoded)
-                    {
-                        continue;
-                    }
-                    let secret_capture = primitives::find_secret_capture_with_group(
-                        regex,
-                        &captures,
-                        rule.betterleaks_secret_group(),
-                    );
-                    let secret_bytes = secret_capture.as_bytes();
+                primitives::for_each_gate_match(
+                    matcher,
+                    &item.decoded,
+                    search,
+                    rule.betterleaks_secret_group(),
+                    false,
+                    control,
+                    |captures, full_span, secret_span| -> Result<ControlFlow<()>> {
+                        let full_bytes = &item.decoded[full_span.range()];
+                        if !rule.matches_keywords(full_bytes)
+                            && !rule.matches_keywords(&item.decoded)
+                        {
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                        let secret_bytes = &item.decoded[secret_span.range()];
 
-                    let min_entropy =
-                        self.config.min_entropy_override.unwrap_or(rule.min_entropy());
-                    let entropy = calculate_shannon_entropy(secret_bytes);
-                    if entropy <= min_entropy {
-                        continue;
-                    }
+                        let entropy = calculate_shannon_entropy(secret_bytes);
+                        if entropy <= min_entropy {
+                            return Ok(ControlFlow::Continue(()));
+                        }
 
-                    if !primitives::check_pattern_requirements(
-                        &rule,
-                        regex,
-                        &captures,
-                        full_capture.as_bytes(),
-                        secret_bytes,
-                        true,
-                    ) {
-                        continue;
-                    }
+                        if !primitives::check_pattern_requirements_meta(
+                            &rule,
+                            matcher,
+                            captures,
+                            &item.decoded,
+                            full_bytes,
+                            secret_bytes,
+                            true,
+                        ) {
+                            return Ok(ControlFlow::Continue(()));
+                        }
 
-                    #[cfg(feature = "validation")]
-                    if !primitives::check_uri_validation(&rule, regex, &captures, secret_bytes) {
-                        continue;
-                    }
+                        #[cfg(feature = "validation")]
+                        if !primitives::check_uri_validation_meta(
+                            &rule,
+                            matcher,
+                            captures,
+                            &item.decoded,
+                            secret_bytes,
+                        ) {
+                            return Ok(ControlFlow::Continue(()));
+                        }
 
-                    let mut capture_map = None;
-                    let filter_outcome = if let Some(expression) = rule.betterleaks_filter() {
-                        Some('filter: {
-                            let secret = String::from_utf8_lossy(secret_bytes);
-                            let expression = match self
-                                .rules_db
-                                .evaluate_betterleaks_filter_prefix(expression, &secret)?
-                            {
-                                Some(BetterleaksFilterPrefix::Complete(outcome)) => {
-                                    break 'filter outcome;
+                        let mut capture_map = None;
+                        let filter_outcome = if let Some(expression) = rule.betterleaks_filter() {
+                            Some('filter: {
+                                let secret = String::from_utf8_lossy(secret_bytes);
+                                let full_match = if full_span == secret_span {
+                                    std::borrow::Cow::Borrowed(secret.as_ref())
+                                } else {
+                                    String::from_utf8_lossy(full_bytes)
+                                };
+                                let expression = match self
+                                    .rules_db
+                                    .evaluate_betterleaks_filter_prefix_with_match(
+                                        expression,
+                                        &secret,
+                                        &full_match,
+                                    )? {
+                                    Some(BetterleaksFilterPrefix::Complete(outcome)) => {
+                                        break 'filter outcome;
+                                    }
+                                    Some(BetterleaksFilterPrefix::Remainder(expression)) => {
+                                        expression
+                                    }
+                                    None => expression,
+                                };
+                                if self.rules_db.is_direct_test_private_key_expr(expression) {
+                                    break 'filter kingfisher_rules::betterleaks_filter::BetterleaksFilterOutcome {
+                                        discard: kingfisher_rules::is_test_private_key_in_bytes(
+                                            &secret,
+                                            &item.decoded,
+                                            full_span.start..full_span.end,
+                                        ),
+                                        confidence: None,
+                                    };
                                 }
-                                Some(BetterleaksFilterPrefix::Remainder(expression)) => expression,
-                                None => expression,
-                            };
-                            let full_match = String::from_utf8_lossy(full_capture.as_bytes());
-                            let fragment_raw =
-                                fragment_raw.get_or_init(|| String::from_utf8_lossy(&item.decoded));
-                            let (match_line_start_idx, match_line_end_idx) = line_index
-                                .get_or_init(|| crate::line_index::LineIndex::new(&item.decoded))
-                                .bounds(full_capture.start(), full_capture.end());
-                            let line = filter_line(
-                                &item.decoded,
-                                match fragment_raw {
-                                    std::borrow::Cow::Borrowed(text) => Some(*text),
-                                    _ => None,
-                                },
-                                (match_line_start_idx, match_line_end_idx),
-                                line_index.get().unwrap(),
-                                &mut filter_lines,
-                            );
-                            let context = BetterleaksFilterContext {
-                                attributes: source_attributes,
-                                path,
-                                secret: &secret,
-                                full_match: &full_match,
-                                line: &line,
-                                fragment_raw,
-                                match_start_idx: full_capture.start(),
-                                match_end_idx: full_capture.end(),
-                                match_line_start_idx,
-                                match_line_end_idx,
-                                rule_id: rule.id(),
-                                description: rule.name(),
-                                captures: named_captures(regex, &captures),
-                            };
-                            let outcome = self.rules_db.evaluate_betterleaks_filter_with_caches(
-                                expression,
-                                &context,
-                                match_line_start_idx..match_line_end_idx,
-                                &mut filter_line_cache,
-                                filter_fragment
-                                    .get_or_init(|| BetterleaksFilterFragment::new(fragment_raw)),
-                            )?;
-                            capture_map = Some(context.captures);
-                            outcome
-                        })
-                    } else {
-                        None
-                    };
-                    if filter_outcome.is_some_and(|outcome| outcome.discard) {
-                        continue;
-                    }
+                                let fragment_raw = fragment_raw
+                                    .get_or_init(|| String::from_utf8_lossy(&item.decoded));
+                                let (match_line_start_idx, match_line_end_idx) = line_index
+                                    .get_or_init(|| {
+                                        crate::line_index::LineIndex::new(&item.decoded)
+                                    })
+                                    .bounds(full_span.start, full_span.end);
+                                let line = filter_line(
+                                    &item.decoded,
+                                    match fragment_raw {
+                                        std::borrow::Cow::Borrowed(text) => Some(*text),
+                                        _ => None,
+                                    },
+                                    (match_line_start_idx, match_line_end_idx),
+                                    line_index.get().unwrap(),
+                                    &mut filter_lines,
+                                );
+                                let context = BetterleaksFilterContext {
+                                    attributes: source_attributes,
+                                    path,
+                                    secret: &secret,
+                                    full_match: &full_match,
+                                    line: &line,
+                                    fragment_raw,
+                                    match_start_idx: full_span.start,
+                                    match_end_idx: full_span.end,
+                                    match_line_start_idx,
+                                    match_line_end_idx,
+                                    rule_id: rule.id(),
+                                    description: rule.name(),
+                                    captures: primitives::named_captures_meta(
+                                        matcher,
+                                        captures,
+                                        &item.decoded,
+                                    ),
+                                };
+                                let outcome =
+                                    self.rules_db.evaluate_betterleaks_filter_with_caches(
+                                        expression,
+                                        &context,
+                                        match_line_start_idx..match_line_end_idx,
+                                        &mut filter_line_cache,
+                                        filter_fragment.get_or_init(|| {
+                                            BetterleaksFilterFragment::new(fragment_raw)
+                                        }),
+                                    )?;
+                                capture_map = Some(context.captures);
+                                outcome
+                            })
+                        } else {
+                            None
+                        };
+                        if filter_outcome.is_some_and(|outcome| outcome.discard) {
+                            return Ok(ControlFlow::Continue(()));
+                        }
 
-                    // CLI-compatible association coordinates translate decoded
-                    // offsets from the outer encoded start, at every depth.
-                    // They are synthetic, not byte positions in the source.
-                    // Public locations always cover the outer encoded span.
-                    let key_span = if cli_match_semantics {
-                        OffsetSpan::from_range(
-                            (item.pos_start + secret_capture.start())
-                                ..(item.pos_start + secret_capture.end()),
-                        )
-                    } else {
-                        OffsetSpan::from_range(item.pos_start..item.pos_end)
-                    };
-                    let match_key = primitives::compute_match_key(
-                        secret_bytes,
-                        rule.id().as_bytes(),
-                        key_span.start,
-                        key_span.end,
-                    );
-                    if !seen_matches.insert(match_key) {
-                        continue;
-                    }
+                        // CLI-compatible association coordinates translate decoded
+                        // offsets from the outer encoded start, at every depth.
+                        // They are synthetic, not byte positions in the source.
+                        // Public locations always cover the outer encoded span.
+                        let key_span = if cli_match_semantics {
+                            OffsetSpan::from_range(
+                                (item.pos_start + secret_span.start)
+                                    ..(item.pos_start + secret_span.end),
+                            )
+                        } else {
+                            OffsetSpan::from_range(item.pos_start..item.pos_end)
+                        };
+                        let match_key = primitives::compute_match_key(
+                            secret_bytes,
+                            rule.id().as_bytes(),
+                            key_span.start,
+                            key_span.end,
+                        );
+                        if !seen_matches.insert(match_key) {
+                            return Ok(ControlFlow::Continue(()));
+                        }
 
-                    let offset_span = OffsetSpan::from_range(item.pos_start..item.pos_end);
-                    let source_span = loc_mapping
-                        .get_or_init(|| LocationMapping::new(bytes))
-                        .get_source_span(&offset_span);
+                        let offset_span = OffsetSpan::from_range(item.pos_start..item.pos_end);
+                        let source_span = loc_mapping
+                            .get_or_init(|| LocationMapping::new(bytes))
+                            .get_source_span(&offset_span);
 
-                    let secret = String::from_utf8_lossy(secret_bytes).to_string();
+                        let secret = String::from_utf8_lossy(secret_bytes).to_string();
 
-                    let fingerprint = primitives::compute_finding_fingerprint(
-                        &secret,
-                        &blob.id().to_string(),
-                        offset_span.start as u64,
-                        offset_span.end as u64,
-                    );
+                        let fingerprint = primitives::compute_finding_fingerprint(
+                            &secret,
+                            &blob.id().to_string(),
+                            offset_span.start as u64,
+                            offset_span.end as u64,
+                        );
 
-                    findings.push(ScanFinding {
-                        finding: Finding {
-                            rule: Arc::clone(&rule),
-                            rule_id: rule.id().to_string(),
-                            rule_name: rule.name().to_string(),
-                            secret,
-                            location: FindingLocation::new(
-                                offset_span.start,
-                                offset_span.end,
-                                source_span.start.line,
-                                source_span.start.column,
-                                source_span.end.line,
-                                source_span.end.column,
+                        findings.push(ScanFinding {
+                            finding: Finding {
+                                rule: Arc::clone(&rule),
+                                rule_id: rule.id().to_string(),
+                                rule_name: rule.name().to_string(),
+                                secret,
+                                location: FindingLocation::new(
+                                    offset_span.start,
+                                    offset_span.end,
+                                    source_span.start.line,
+                                    source_span.start.column,
+                                    source_span.end.line,
+                                    source_span.end.column,
+                                ),
+                                confidence: rule.confidence(),
+                                entropy,
+                                fingerprint,
+                                captures: capture_map
+                                    .unwrap_or_else(|| {
+                                        primitives::named_captures_meta(
+                                            matcher,
+                                            captures,
+                                            &item.decoded,
+                                        )
+                                    })
+                                    .into_iter()
+                                    .collect::<HashMap<_, _>>(),
+                                is_base64_encoded: true,
+                                blob_id: blob.id(),
+                            },
+                            association_span: OffsetSpan::from_range(
+                                (item.pos_start + full_span.start)
+                                    ..(item.pos_start + full_span.end),
                             ),
-                            confidence: rule.confidence(),
-                            entropy,
-                            fingerprint,
-                            captures: capture_map
-                                .unwrap_or_else(|| named_captures(regex, &captures))
-                                .into_iter()
-                                .collect::<HashMap<_, _>>(),
-                            is_base64_encoded: true,
-                            blob_id: blob.id(),
-                        },
-                        association_span: OffsetSpan::from_range(
-                            (item.pos_start + full_capture.start())
-                                ..(item.pos_start + full_capture.end()),
-                        ),
-                        secret_span: OffsetSpan::from_range(
-                            (item.pos_start + secret_capture.start())
-                                ..(item.pos_start + secret_capture.end()),
-                        ),
-                        #[cfg(feature = "context")]
-                        rule_index: rule_id,
-                        buffer_id,
-                    });
-                }
+                            secret_span: OffsetSpan::from_range(
+                                (item.pos_start + secret_span.start)
+                                    ..(item.pos_start + secret_span.end),
+                            ),
+                            #[cfg(feature = "context")]
+                            rule_index: rule_id,
+                            buffer_id,
+                        });
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )?;
             }
             if let Some(context) = match_context.as_deref_mut() {
                 context.record(
@@ -1326,8 +1179,12 @@ impl Scanner {
                     control,
                 )?;
             }
-            if depth < max_depth {
-                for nested in primitives::get_base64_strings_with_control(&item.decoded, control)? {
+            if depth < max_depth && nested_blocks.may_have_base64(item.decoded.len()) {
+                for nested in primitives::get_base64_strings_in_blocks_with_control(
+                    &item.decoded,
+                    &nested_blocks,
+                    control,
+                )? {
                     b64_items.push((
                         primitives::DecodedData {
                             decoded: nested.decoded,
@@ -1393,7 +1250,7 @@ fn enforce_context_components(
         return Ok(());
     }
     type Entries<'a> = Vec<(&'a str, usize, usize)>;
-    let mut buffers: BTreeMap<usize, (Entries<'_>, Entries<'_>)> = BTreeMap::new();
+    let mut buffers: HashMap<usize, (Entries<'_>, Entries<'_>)> = HashMap::new();
     for (index, finding) in findings.iter().enumerate() {
         control.check()?;
         let Some(metadata) = context.get(finding) else {
@@ -1403,18 +1260,17 @@ fn enforce_context_components(
         offsets.push((&finding.rule_id, metadata.location.start_offset, index));
         lines.push((&finding.rule_id, metadata.location.line, index));
     }
-    let mut buffers: BTreeMap<_, _> = buffers
-        .into_iter()
-        .map(|(buffer, (offsets, lines))| {
+    let mut built_buffers = HashMap::with_capacity(buffers.len());
+    for (buffer, (offsets, lines)) in buffers {
+        built_buffers.insert(
+            buffer,
             (
-                buffer,
-                (
-                    crate::postprocess::RuleMatchIndex::new(offsets),
-                    crate::postprocess::RuleMatchIndex::new(lines),
-                ),
-            )
-        })
-        .collect();
+                crate::postprocess::RuleMatchIndex::new(offsets),
+                crate::postprocess::RuleMatchIndex::new(lines),
+            ),
+        );
+    }
+    let mut buffers = built_buffers;
     let keep = crate::components::dependency_keep(
         &counts,
         &mut buffers,
@@ -1690,21 +1546,6 @@ pub(crate) fn locations_are_within(
 ) -> bool {
     let window = FindingWindow::parse(primary, within);
     window.contains_location(component)
-}
-
-fn named_captures(
-    regex: &regex::bytes::Regex,
-    captures: &regex::bytes::Captures<'_>,
-) -> BTreeMap<String, String> {
-    regex
-        .capture_names()
-        .flatten()
-        .filter_map(|name| {
-            captures.name(name).map(|capture| {
-                (name.to_string(), String::from_utf8_lossy(capture.as_bytes()).into_owned())
-            })
-        })
-        .collect()
 }
 
 // Valid UTF-8 fragments let line filters borrow without revalidating each long line.
@@ -2009,8 +1850,6 @@ mod tests {
         let exact =
             Rule::new(RuleSyntax::new("acme.exact", "Exact fixture", r"(EXACT_[A-Za-z0-9]{12})"));
         let database = Arc::new(RulesDatabase::from_rules(vec![generic, exact]).unwrap());
-        assert!(database.uses_vectorscan_prefilter(0));
-        assert!(!database.uses_vectorscan_prefilter(1));
         let scanner = Scanner::with_config(
             database,
             ScannerConfig {
@@ -2307,8 +2146,6 @@ toml_AbCdEfGhIjKlMnOp\nyaml_AbCdEfGhIjKlMnOp\nveles_AbCdEfGhIjKlMnOp"
             ])
             .unwrap(),
         );
-        assert!(!rules_db.uses_vectorscan_prefilter(0));
-        assert!(!rules_db.uses_vectorscan_prefilter(1));
 
         const ALPHABET: &[u8] = b"A1b2C3d4E5f6G7h8I9j0K+L/MnOpQrStUvWxYz";
         let mut token = b"ops_eyJ".to_vec();
@@ -2650,10 +2487,6 @@ test=sk_test_2MaYVU9EhTxxRKdvOPGiykzM",
                 RuleSyntax::new("acme.superset-boundary", "Superset boundary", pattern);
             syntax.min_entropy = 0.0;
             let db = Arc::new(RulesDatabase::from_rules(vec![Rule::new(syntax)]).unwrap());
-            assert!(
-                db.uses_exact_superset(0) && !db.uses_vectorscan_prefilter(0),
-                "single-line over-budget rule should compile via ExactSuperset, not ReplayGate"
-            );
             Scanner::with_config(
                 db,
                 ScannerConfig {

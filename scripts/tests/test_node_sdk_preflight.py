@@ -393,9 +393,7 @@ class RuntimeComparisonTests(unittest.TestCase):
                      "crates/kingfisher-scanner/src/scanner.rs", "crates/kingfisher-rules/generated/builtin-rules.gz",
                      ".cargo/config.toml", "rust-toolchain.toml", "THIRD_PARTY_NOTICES", ".gitattributes",
                      "javascript/.npmignore", "javascript/scripts/targets.cjs", "javascript/scripts/pack-release.cjs",
-                     "crates/kingfisher-rules/LICENSE", "third-party/kingfisher-vectorscan/NOTICE",
-                     "third-party/kingfisher-vectorscan/LICENSE-VECTORSCAN",
-                     "third-party/kingfisher-vectorscan/LICENSE-APACHE", "third-party/kingfisher-vectorscan/LICENSE-MIT"):
+                     "crates/kingfisher-rules/LICENSE"):
             with self.subTest(path=path):
                 self.assertTrue(preflight.packaged_path(path))
         for path in ("src/scan_audit.rs", "docs/JAVASCRIPT.md", "javascript/tests/publishing.test.cjs",

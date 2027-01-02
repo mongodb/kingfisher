@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use kingfisher::kingfisher_core::url::Url;
 use kingfisher::{
     cli::{
         GlobalArgs,
@@ -27,7 +28,6 @@ use kingfisher::{
     update::UpdateStatus,
 };
 use tempfile::TempDir;
-use url::Url;
 
 #[derive(Debug)]
 struct TestCase {
@@ -169,6 +169,7 @@ impl TestContext {
                 no_extract_archives: false,
                 exclude: Vec::new(), // Exclude patterns
                 exclude_vendor: false,
+                exclude_tests: false,
                 modified_after: None,
             },
             confidence: ConfidenceLevel::Low,
@@ -200,6 +201,7 @@ impl TestContext {
             no_inline_ignore: false,
             no_ignore_if_contains: false,
             no_safe_list: false,
+            ignore_expired_certs: false,
             view_report_port: 7890,
             view_report_address: "127.0.0.1".to_string(),
             validation_retries: 1,
@@ -233,7 +235,7 @@ impl TestContext {
         Ok(Self { rules_db: Arc::new(rules_db) })
     }
 
-    async fn scan_file(&self, file_path: &Path) -> Result<usize> {
+    fn scan_file(&self, file_path: &Path) -> Result<usize> {
         let temp_dir = TempDir::new().context("Failed to create temporary directory")?;
         let clone_dir = temp_dir.path().to_path_buf();
 
@@ -363,6 +365,7 @@ impl TestContext {
                 no_extract_archives: false,
                 exclude: Vec::new(), // Exclude patterns
                 exclude_vendor: false,
+                exclude_tests: false,
                 modified_after: None,
             },
             confidence: ConfidenceLevel::Low,
@@ -393,6 +396,7 @@ impl TestContext {
             no_inline_ignore: false,
             no_ignore_if_contains: false,
             no_safe_list: false,
+            ignore_expired_certs: false,
             view_report_port: 7890,
             view_report_address: "127.0.0.1".to_string(),
             validation_retries: 1,
@@ -442,8 +446,7 @@ impl TestContext {
             &self.rules_db,
             &update_status,
             false,
-        )
-        .await?;
+        )?;
 
         let findings = {
             let ds = datastore.lock().unwrap();
@@ -454,8 +457,8 @@ impl TestContext {
     }
 }
 
-#[tokio::test]
-async fn test_scan_vulnerable_files() -> Result<()> {
+#[test]
+fn test_scan_vulnerable_files() -> Result<()> {
     let test_context = TestContext::new()?;
 
     let test_cases = vec![
@@ -490,7 +493,7 @@ async fn test_scan_vulnerable_files() -> Result<()> {
         let test_file = root.join(test_case.file_name);
         println!("Testing file: {}", test_case.file_name);
 
-        let findings = test_context.scan_file(&test_file).await?;
+        let findings = test_context.scan_file(&test_file)?;
 
         assert!(
             findings >= test_case.min_expected_findings,

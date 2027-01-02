@@ -12,6 +12,7 @@ flowchart LR
 
     subgraph Commands[Commands]
         ScanCmd[scan]
+        RedactCmd[redact]
         ValidateCmd[validate]
         RevokeCmd[revoke]
         AccessMapCmd[blast-radius]
@@ -23,6 +24,7 @@ flowchart LR
     end
 
     Main --> ScanCmd
+    Main --> RedactCmd
     Main --> ValidateCmd
     Main --> RevokeCmd
     Main --> AccessMapCmd
@@ -70,8 +72,8 @@ flowchart LR
     NodeNative --> Core
 
     subgraph Engines[Engines]
-        Vector[vectorscan]
-        ScanPool[scanner pool]
+        Gate[SIMD Gate and Probe]
+        Confirm[Lazy MetaMatcher]
         Context["context verifier"]
         Liquid[Liquid templates]
     end
@@ -101,8 +103,9 @@ flowchart LR
     ScannerLib --> Match
     ScannerLib --> Validate
 
-    Match --> Vector --> ScanPool
+    Match --> Gate --> Confirm
     Match --> Context
+    RedactCmd --> ScannerLib
     Validate --> Liquid
     Validate --> APIs
 
@@ -118,18 +121,17 @@ flowchart LR
 
 ## What Lives Where
 
-- `src/main.rs` and `src/app/cli_main.rs`: `src/main.rs` selects the global allocator (`mimalloc`/`jemalloc`/system) and delegates to `src/app/cli_main.rs` for Tokio runtime setup, update checks, and top-level command dispatch.
+- `src/main.rs` and `src/app/cli_main.rs`: `src/main.rs` selects the global allocator (`mimalloc`/`jemalloc`/system) and delegates to `src/app/cli_main.rs` for thread-stack sizing, update checks, and top-level command dispatch. The CLI uses synchronous `std::thread` pools and `ureq` + `rustls` (`aws-lc-rs`) with no Tokio runtime.
 - `src/scanner/runner.rs` coordinates scan phases. Outside pre-commit mode, it
   selects parallel repository scanning for more than ten Git repositories or
   GitHub event roots, provider repository discovery, or contributor expansion.
   `src/scanner/preview.rs` handles `scan --preview` separately.
 - `src/scanner/*`: input enumeration (`enumerate.rs`), repository handling and artifact fetching (`repos.rs`), blob processing (`processing.rs`), validation coordination (`validation.rs`), scan summaries (`summary.rs`), Docker image scanning (`docker.rs`), and utilities (`util.rs`).
-- `src/git_pack_cache.rs`, `src/git_pack_dfs.rs`, and `src/git_candidates.rs`: Git history prepass and blob loading, including a sharded GreedyDual-Size pack delta-base cache with single-flight coalescing, top-down pack delta-tree DFS with lazy piece-table delta reconstruction, and in-place prepass confirmation.
-- `src/matcher/*`: CLI detection orchestration (`mod.rs`), Vectorscan callbacks, capture conversion, filtering (`filter.rs`), and component association. Base64 discovery, fingerprints, confirmation indexes, and postprocessing reuse the scanner crate.
+- `src/scanner/git_packed.rs` and `src/scanner/git_history.rs`: pure-Rust Git pack-file reader (direct `.idx`/`.pack` `mmap`, `.idx` OID reuse, bounded per-thread and shared delta-base caches, and pack-offset parallel scanning) and commit/tree history walker with in-place prepass confirmation.
+- `src/matcher/*`: CLI detection orchestration (`mod.rs`), SIMD gate dispatch, capture conversion, filtering (`filter.rs`), and component association. Base64 discovery, fingerprints, confirmation indexes, and postprocessing reuse the scanner crate.
 - `src/parser.rs` and `src/inline_ignore.rs`: compatibility re-exports of the shared parser and inline-ignore implementations in `crates/kingfisher-scanner/src/context/`.
-- `src/scanner_pool.rs`: compatibility re-export of the shared thread-local Vectorscan scanner pool, providing safe reuse of compiled databases across scan threads.
-- `crates/kingfisher-scanner/src/`: embeddable scan orchestration (`scanner.rs`), matching primitives and indexes (`primitives.rs`), opaque optimized confirmation (`confirmation.rs`), component-window and suppression helpers (`postprocess.rs`), cooperative controls (`scan_control.rs`), and optional context, Git, extraction, archive, and validation modules.
-- `crates/kingfisher-rules/src/rules_database.rs`: compiled rule catalog, confirmation regexes, lazily cached endpoint regexes and byte-length bounds, source-path prefilters, and compiled finding filters.
+- `crates/kingfisher-scanner/src/`: embeddable scan orchestration (`scanner.rs`), streaming and whole-document offline redaction (`redact.rs`), matching primitives and indexes (`primitives.rs`), opaque optimized confirmation (`confirmation.rs`), component-window and suppression helpers (`postprocess.rs`), cooperative controls (`scan_control.rs`), and optional context, Git, extraction, archive, and validation modules.
+- `crates/kingfisher-core/src/gate.rs`, `crates/kingfisher-rules/src/gate.rs`, and `crates/kingfisher-rules/src/rules_database.rs`: HIR literal/prefix/run extraction (`kingfisher-rules`), 6-lane interleaved dense Aho-Corasick DFA and 32-byte `wide` SIMD run summaries (`kingfisher-core`), lazily compiled `MetaMatcher` confirmation regexes, cached endpoint regexes and byte-length bounds, source-path prefilters, and compiled finding filters. See [Why Kingfisher Is Fast Without Vectorscan](PERFORMANCE.md).
 - `crates/kingfisher-python/src/`: PyO3 ownership and conversions, native input/Git adapters, execution controls, and bindings to shared detection, extraction, validation, and revocation.
 - `python/kingfisher_sdk/`: Python argument checks and composition, including `ScanInput` enumeration, explicit content transforms, `Scanner`/`DetectionScanner`, and separate validation, revocation, and reporting interfaces.
 - `crates/kingfisher-node/src/`: napi-rs/Node-API conversion and ownership bridge, async execution controls, and bindings to the same core, rules, scanner, input/Git, extraction, validation, and revocation capabilities.
@@ -169,7 +171,7 @@ continues to own its source discovery, scan-wide storage, provider coordination,
 and report rendering.
 
 The JavaScript/TypeScript SDK is versioned independently of the CLI, Python SDK,
-and Rust crates. The prepared stable release is **1.1.5**. See the
+and Rust crates. The prepared stable release is **1.1.6**. See the
 [Node SDK guide](JAVASCRIPT.md) for its supported APIs and runtime platforms and
 the [Rust library guide](LIBRARY.md) for shared capabilities.
 
@@ -241,8 +243,9 @@ validation, reporting, or fingerprint contracts.
 
 An embeddable scan with the optional settings enabled passes through these stages:
 
-1. Vectorscan selects candidates in raw content and eligible decoded Base64
-   content. Rust regexes confirm captures; entropy and rule filters reject candidates.
+1. The pure-Rust SIMD `Gate` and `Probe` select candidate rules in raw content and
+   eligible decoded Base64 content. Lazily compiled Rust regexes confirm captures;
+   entropy and rule filters reject candidates.
 2. Inline-ignore directives and per-rule secret containment checks remove candidates.
 3. HTML/CSS parser verification checks ambiguous candidates. Self-identifying and
    Base64 candidates bypass this stage; inputs above 2 MiB and secrets with invalid
@@ -255,8 +258,8 @@ An embeddable scan with the optional settings enabled passes through these stage
 
 Filtering precedes component checks so an ignored helper cannot satisfy a required
 credential. `ScanControl` provides cooperative deadlines and cancellation between
-matching/filtering operations and in Vectorscan callbacks. Individual native
-operations, reads, and decoding cannot be preempted. Failed or interrupted scans
+matching/filtering operations and during gate/candidate sweeps. Individual
+reads and decoding steps cannot be preempted. Failed or interrupted scans
 return errors without partial findings or dedup commits. Python maps deadline
 expiry to `TimeoutError` and cancellation to `RuntimeError`. Node exposes
 `TimeoutError` (`ERR_KINGFISHER_TIMEOUT`) and `AbortError`
@@ -273,7 +276,7 @@ before resetting for a new batch. Node's `resetDedup()` rejects while scans are 
 - `context` enables the optional detection-settings API and parser dependencies.
   `git` enables read-only scope enumeration with shared commit metadata and
   tree diffs that skip unchanged subtrees; the CLI reuses the tree-diff adapter.
-  `extraction` enables SQLite/bytecode/PDF helpers and implies `archives`.
+  `extraction` enables SQLite/bytecode/PDF/Java heap dump helpers and implies `archives`.
   `validation` gates all validators and revokers; detection alone remains offline.
 - `__cli-internals` exposes unsupported CLI integration helpers, including parser,
   inline-ignore, index, confirmation, and postprocessing interfaces.
@@ -314,11 +317,11 @@ before resetting for a new batch. Node's `resetDedup()` rejects while scans are 
   and the rule cache. These implementation modules remain private.
 - `src/reporter/commands.rs` generates suggested validation, revocation, and
   access-map commands; the report builder and format-specific renderers consume them.
-- The rules crate owns the shared native scanner pool used by the CLI matcher,
-  embeddable scanner, and compiled rule filters. Its thread-local scratch arenas
-  are dropped before their database, and fallible callers propagate allocation,
-  reentrancy, and matching errors.
-- Pull-request CI checks Clippy and API documentation with warnings denied using Rust 1.99,
+- The rules and core crates compile each rule set into a read-only pure-Rust SIMD `Gate`
+  and `Probe` table (`crates/kingfisher-core/src/gate.rs`, `crates/kingfisher-rules/src/gate.rs`)
+  shared across scan threads with zero C++ dependencies, millisecond startup (no `.vscdb` disk
+  cache needed), and no per-thread native scratch arenas. See [Performance](PERFORMANCE.md).
+- Pull-request CI checks Clippy and API documentation with warnings denied using Rust 1.101,
   the workspace minimum and pinned build compiler. It checks the scanning-only
   feature configuration independently of workspace feature unification.
 - The shared validation layer in `crates/kingfisher-scanner/src/validation/` contains the embeddable
@@ -328,28 +331,18 @@ before resetting for a new batch. Node's `resetDedup()` rejects while scans are 
   `Validator` associates supporting findings and bounds concurrency. The CLI adds candidate
   selection, rate limiting, scan-scoped caches, and reporting around the same engine; see the
   [library integration guide](LIBRARY.md#use-the-validation-builder).
-- Direct `validate`, `revoke`, and standalone `blast-radius` are sibling command paths. They are not downstream stages of `FindingsStore`.
+- Direct `validate`, `revoke`, `redact`, and standalone `blast-radius` are sibling command paths. They are not downstream stages of `FindingsStore`.
 - Reporting is downstream from the datastore, which lets Kingfisher emit multiple output formats and drive the local viewer from the same finding set.
-- Vectorscan selects content candidates in raw and decoded input. Rust regexes
-  confirm captures before filters and eligible parser checks run. The built-in
+- The SIMD `Gate` selects content candidates in raw and decoded input using
+  multi-literal Aho-Corasick / Teddy and vectorized byte-class probes. Lazily
+  initialized Rust `regex-automata` `MetaMatcher`s confirm captures only for rules
+  triggered by the gate, before filters and eligible parser checks run. The built-in
   catalog excludes filename-only rules. Explicit custom path-only rules match
   the logical source path separately.
-- `crates/kingfisher-rules/src/native_pattern_variants.rs` proactively simplifies high-cost
-  single-line nested repetitions inside multi-line rules into endpoint-preserving `ExactSuperset`
-  patterns (`[^\n]*`, `Flag::default()`, bounded confirmation with zero whole-buffer replay), and
-  falls back to selective necessary `ReplayGate`s (`Flag::SINGLEMATCH` + whole-buffer Rust
-  confirmation) only for rules whose multi-line repetitions still exceed the proactive budget
-  (such as `betterleaks.generic-api-key` under `--confidence low`). This keeps cold rule-cache
-  compilation single-pass and compact while preserving exact confirmation parity and warm scan
-  throughput. Bump `CACHE_FORMAT_VERSION` in `crates/kingfisher-rules/src/rules_database.rs`
-  whenever native pattern derivation or cache encoding changes.
-- Betterleaks' top-level source prefilter is compiled once into a separate Vectorscan database and
-  evaluated per source path before content matching. Keyword hints are not imported because
-  Vectorscan already supplies content-candidate selection. Only the global finding filter and
-  per-rule finding filter are combined.
-- Regex helpers inside the combined Betterleaks finding filters are also compiled once into shared
-  Vectorscan databases. `findMatch` uses start-of-match tracking; boolean helpers use normal block
-  matching.
+- Betterleaks' top-level source prefilter and regex helpers inside the combined
+  Betterleaks finding filters are compiled once into pure-Rust `regex-automata`
+  matchers and evaluated per source path or candidate finding. Only the global
+  finding filter and per-rule finding filter are combined.
 - `FindingsStore` uses an in-memory store with cryptographic-digest deduplication, replacing the earlier SQLite-based storage model.
 - Betterleaks validation expressions run through a portable Rust AST evaluator. Kingfisher custom-rule
   validation and revocation templates use Liquid for HTTP request sequences, variable extraction,

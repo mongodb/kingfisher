@@ -2,19 +2,18 @@
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use kingfisher_rules::OAuth2Config;
-use reqwest::{
-    Client, Url,
-    header::{HeaderName, HeaderValue},
-};
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use tokio::{sync::Mutex, time::Instant};
+use parking_lot::Mutex;
 
-use super::{ValidationReason, http_validation::check_url_resolvable, limits::ResourceTimeout};
+use super::{
+    ValidationReason,
+    http_client::{self, Client, HeaderName, HeaderValue, Url},
+    http_validation::check_url_resolvable_sync,
+    limits::{CancelSignal, ResourceTimeout, WaitAbort, run_with_timeout_and_cancel},
+};
 
 const DEFAULT_LIFETIME: u64 = 60;
 const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
@@ -22,7 +21,7 @@ const MAX_CACHED_CONFIGURATIONS: usize = 256;
 type TokenEntries = HashMap<[u8; 32], TokenEntry>;
 
 struct TokenEntry {
-    state: Arc<Mutex<TokenState>>,
+    slot: Arc<TokenSlot>,
     last_used: Instant,
 }
 
@@ -41,17 +40,66 @@ pub struct OAuth2TokenCache {
 
 #[derive(Default)]
 struct TokenState {
+    in_flight: bool,
     token: Option<HeaderValue>,
     expires_at: Option<Instant>,
     retry_at: Option<Instant>,
     failures: u32,
 }
 
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    token_type: String,
-    expires_in: Option<u64>,
+struct TokenSlot {
+    state: Mutex<TokenState>,
+    condvar: parking_lot::Condvar,
+}
+
+impl Default for TokenSlot {
+    fn default() -> Self {
+        Self { state: Mutex::new(TokenState::default()), condvar: parking_lot::Condvar::new() }
+    }
+}
+
+struct TokenSlotGuard<'a> {
+    slot: &'a TokenSlot,
+}
+
+impl Drop for TokenSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.state.lock().in_flight = false;
+        self.slot.condvar.notify_all();
+    }
+}
+
+impl TokenSlot {
+    fn acquire(
+        self: &Arc<Self>,
+        cancel: Option<&Arc<CancelSignal>>,
+    ) -> Result<TokenSlotGuard<'_>, ValidationReason> {
+        let _waiter = match cancel {
+            Some(signal) => {
+                let wake_slot = Arc::clone(self);
+                match signal.register_wakeup(move || {
+                    let _guard = wake_slot.state.lock();
+                    wake_slot.condvar.notify_all();
+                }) {
+                    Some(guard) => Some(guard),
+                    None => return Err(ValidationReason::RequestFailed),
+                }
+            }
+            None => None,
+        };
+        let mut state = self.state.lock();
+        while state.in_flight {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err(ValidationReason::RequestFailed);
+            }
+            self.condvar.wait(&mut state);
+        }
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(ValidationReason::RequestFailed);
+        }
+        state.in_flight = true;
+        Ok(TokenSlotGuard { slot: self })
+    }
 }
 
 fn credential(
@@ -100,14 +148,14 @@ pub(crate) fn fixed_url(raw: &str, allow_internal_ips: bool) -> Result<Url, Vali
 // never send their plaintext passwords or bearer tokens via an ambient proxy.
 // HTTPS keeps the operator's ordinary environment proxy/NO_PROXY policy.
 fn transport_builder(
-    builder: reqwest::ClientBuilder,
+    builder: http_client::ClientBuilder,
     loopback_http: bool,
     allow_internal_ips: bool,
-) -> reqwest::ClientBuilder {
+) -> http_client::ClientBuilder {
     use super::limits::ResourceConnectTimeout;
 
     let mut builder = builder
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(http_client::redirect::Policy::none())
         .resource_connect_timeout(Duration::from_secs(5));
     if loopback_http {
         builder = builder.no_proxy();
@@ -139,24 +187,25 @@ impl OAuth2TokenCache {
         Ok(slot.get().expect("initialized OAuth2 transport").clone())
     }
 
-    async fn state(&self, key: [u8; 32]) -> Arc<Mutex<TokenState>> {
-        let mut entries = self.entries.lock().await;
+    fn state(&self, key: [u8; 32]) -> Arc<TokenSlot> {
+        let mut entries = self.entries.lock();
         let now = Instant::now();
         if entries.len() >= MAX_CACHED_CONFIGURATIONS && !entries.contains_key(&key) {
             // Reclaim expired idle entries before evicting a still-useful token or
             // cooldown. Never remove a state held by an exchange or its waiters:
             // doing so would permit a second exchange for the same credentials.
             entries.retain(|_, entry| {
-                Arc::strong_count(&entry.state) > 1
-                    || entry.state.try_lock().map_or(true, |state| {
-                        state.expires_at.is_some_and(|until| now < until)
+                Arc::strong_count(&entry.slot) > 1
+                    || entry.slot.state.try_lock().is_none_or(|state| {
+                        state.in_flight
+                            || state.expires_at.is_some_and(|until| now < until)
                             || state.retry_at.is_some_and(|until| now < until)
                     })
             });
             while entries.len() >= MAX_CACHED_CONFIGURATIONS {
                 let oldest = entries
                     .iter()
-                    .filter(|(_, entry)| Arc::strong_count(&entry.state) == 1)
+                    .filter(|(_, entry)| Arc::strong_count(&entry.slot) == 1)
                     .min_by_key(|(_, entry)| entry.last_used)
                     .map(|(key, _)| *key);
                 let Some(oldest) = oldest else {
@@ -169,12 +218,13 @@ impl OAuth2TokenCache {
         }
         let entry = entries
             .entry(key)
-            .or_insert_with(|| TokenEntry { state: Arc::default(), last_used: now });
+            .or_insert_with(|| TokenEntry { slot: Arc::default(), last_used: now });
         entry.last_used = now;
-        entry.state.clone()
+        entry.slot.clone()
     }
 
-    pub(crate) async fn header(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn header(
         &self,
         config: &OAuth2Config,
         verifier_template: &str,
@@ -182,6 +232,7 @@ impl OAuth2TokenCache {
         timeout: Duration,
         allow_internal_ips: bool,
         http_request_gate: Option<&dyn super::engine::HttpRequestGate>,
+        cancel: Option<&Arc<CancelSignal>>,
     ) -> Result<(HeaderName, HeaderValue, Client), ValidationReason> {
         let configured = fixed_url(verifier_template, allow_internal_ips)?;
         if configured.origin() != verifier.origin() {
@@ -226,92 +277,119 @@ impl OAuth2TokenCache {
             form.push(("scope", scope.clone()));
         }
 
-        let key: [u8; 32] = Sha256::digest(
-            serde_json::to_vec(&(
-                token_url.as_str(),
-                verifier.origin().ascii_serialization(),
-                config.token_header.as_str(),
-                &form,
-                allow_internal_ips,
-            ))
-            .map_err(|_| ValidationReason::InvalidConfiguration)?,
-        )
-        .into();
-        let state = self.state(key).await;
-        // Hold this lock through the exchange: siblings wait for its result, not
+        let mut key_buf = Vec::with_capacity(256);
+        let push_field = |buf: &mut Vec<u8>, bytes: &[u8]| {
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        };
+        push_field(&mut key_buf, token_url.as_str().as_bytes());
+        push_field(&mut key_buf, verifier.origin().ascii_serialization().as_bytes());
+        push_field(&mut key_buf, config.token_header.as_bytes());
+        key_buf.extend_from_slice(&(form.len() as u64).to_le_bytes());
+        for (k, v) in &form {
+            push_field(&mut key_buf, k.as_bytes());
+            push_field(&mut key_buf, v.as_bytes());
+        }
+        key_buf.push(u8::from(allow_internal_ips));
+        let key: [u8; 32] = super::crypto_hash::sha256(&key_buf);
+        let slot = self.state(key);
+        // Hold this slot through the exchange: siblings wait for its result, not
         // the provisional cooldown. Dropping a waiter cannot cancel its owner;
-        // dropping the owner releases the lock and retains retry-storm protection.
-        let mut state = state.lock().await;
+        // dropping the owner releases the slot and retains retry-storm protection.
+        let _slot_guard = slot.acquire(cancel)?;
         // Select independently: a local token service may authenticate a remote
         // HTTPS verifier, or vice versa. Injected clients/use_lax_tls do not apply.
         let client = self.transport(verifier, allow_internal_ips)?;
         let token_client = self.transport(&token_url, allow_internal_ips)?;
-        let now = Instant::now();
-        if state.expires_at.is_some_and(|until| now < until)
-            && let Some(token) = &state.token
-        {
-            return Ok((name, token.clone(), client));
-        }
-        if state.retry_at.is_some_and(|until| now < until) {
-            return Err(ValidationReason::RequestFailed);
-        }
-        // Set a cooldown before I/O so cancellation also cannot cause a retry storm.
-        let backoff = Duration::from_secs(1 << state.failures.min(6));
-        state.retry_at = Some(now + backoff);
-        state.failures = state.failures.saturating_add(1);
-        let started = Instant::now();
-        let exchanged = async {
-            check_url_resolvable(&token_url, allow_internal_ips)
-                .await
-                .map_err(|_| ValidationReason::TargetBlocked)?;
-            if let Some(gate) = http_request_gate {
-                gate.wait().await;
+        let backoff = {
+            let mut state = slot.state.lock();
+            let now = Instant::now();
+            if state.expires_at.is_some_and(|until| now < until)
+                && let Some(token) = &state.token
+            {
+                return Ok((name, token.clone(), client));
             }
-            let mut response = token_client
-                .post(token_url)
-                .form(&form)
-                .resource_timeout(timeout)
-                .send()
-                .await
-                .map_err(|err| {
-                    if super::error_contains_ssrf_block(&err) {
-                        ValidationReason::TargetBlocked
-                    } else {
-                        ValidationReason::RequestFailed
-                    }
-                })?;
+            if state.retry_at.is_some_and(|until| now < until) {
+                return Err(ValidationReason::RequestFailed);
+            }
+            // Set a cooldown before I/O so cancellation also cannot cause a retry storm.
+            let backoff = Duration::from_secs(1 << state.failures.min(6));
+            state.retry_at = Some(now + backoff);
+            state.failures = state.failures.saturating_add(1);
+            backoff
+        };
+        let started = Instant::now();
+        check_url_resolvable_sync(&token_url, allow_internal_ips).map_err(|_| {
+            slot.state.lock().retry_at = Some(Instant::now() + backoff);
+            ValidationReason::TargetBlocked
+        })?;
+        if let Some(gate) = http_request_gate
+            && !gate.wait_sync_until(None)
+        {
+            return Err(ValidationReason::DeadlineExceeded);
+        }
+        let exchanged = run_with_timeout_and_cancel(None, cancel, move || {
+            let mut response =
+                token_client.post(token_url).form(&form).resource_timeout(timeout).send().map_err(
+                    |err| {
+                        if super::error_contains_ssrf_block(&err) {
+                            ValidationReason::TargetBlocked
+                        } else {
+                            ValidationReason::RequestFailed
+                        }
+                    },
+                )?;
             if !response.status().is_success() {
                 return Err(ValidationReason::RequestFailed);
             }
             let mut body = Vec::new();
-            while let Some(chunk) =
-                response.chunk().await.map_err(|_| ValidationReason::RequestFailed)?
-            {
+            while let Some(chunk) = response.chunk().map_err(|_| ValidationReason::RequestFailed)? {
                 if body.len().saturating_add(chunk.len()) > MAX_TOKEN_RESPONSE {
                     return Err(ValidationReason::ResponseTooLarge);
                 }
                 body.extend_from_slice(&chunk);
             }
-            let token: TokenResponse =
+            let value: serde_json::Value =
                 serde_json::from_slice(&body).map_err(|_| ValidationReason::RequestFailed)?;
-            if !token.token_type.eq_ignore_ascii_case("bearer") || token.access_token.is_empty() {
+            let obj = value.as_object().ok_or(ValidationReason::RequestFailed)?;
+            let access_token = obj
+                .get("access_token")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(ValidationReason::RequestFailed)?;
+            let token_type = obj
+                .get("token_type")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(ValidationReason::RequestFailed)?;
+            let expires_in = match obj.get("expires_in") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(v.as_u64().ok_or(ValidationReason::RequestFailed)?),
+            };
+            if !token_type.eq_ignore_ascii_case("bearer") || access_token.is_empty() {
                 return Err(ValidationReason::RequestFailed);
             }
-            let mut header = HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+            let mut header = HeaderValue::from_str(&format!("Bearer {access_token}"))
                 .map_err(|_| ValidationReason::RequestFailed)?;
             header.set_sensitive(true);
-            let lifetime = token.expires_in.unwrap_or(DEFAULT_LIFETIME).min(86400);
-            Ok::<_, ValidationReason>((header, lifetime))
-        }
-        .await;
+            let lifetime = expires_in.unwrap_or(DEFAULT_LIFETIME).min(86400);
+            Ok((header, lifetime))
+        });
         let (header, lifetime) = match exchanged {
-            Ok(token) => token,
-            Err(reason) => {
-                state.retry_at = Some(Instant::now() + backoff);
+            Ok(Ok(token)) => token,
+            Ok(Err(reason)) => {
+                slot.state.lock().retry_at = Some(Instant::now() + backoff);
                 return Err(reason);
+            }
+            Err(WaitAbort::Cancelled) => {
+                // Keep provisional retry_at intact and release _slot_guard immediately.
+                return Err(ValidationReason::RequestFailed);
+            }
+            Err(WaitAbort::TimedOut) => {
+                slot.state.lock().retry_at = Some(Instant::now() + backoff);
+                return Err(ValidationReason::DeadlineExceeded);
             }
         };
         // Refresh a little early; measure from before the exchange, not after it.
+        let mut state = slot.state.lock();
         state.expires_at =
             Some(started + Duration::from_secs(lifetime.saturating_sub((lifetime / 10).min(30))));
         state.token = Some(header.clone());
@@ -325,7 +403,7 @@ impl OAuth2TokenCache {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_loopback_http_transport_bypasses_configured_proxies() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -356,17 +434,22 @@ mod tests {
             // The false branch is the HTTPS transport's ordinary proxy policy;
             // use an HTTP probe so this test does not need TLS certificates.
             let client = transport_builder(
-                Client::builder().proxy(reqwest::Proxy::all(&proxy).unwrap()),
+                Client::builder().proxy(http_client::Proxy::all(&proxy).unwrap()),
                 loopback_http,
                 true,
             )
             .build()
             .unwrap();
-            let body = tokio::time::timeout(Duration::from_secs(5), async {
-                client.get(&target).send().await.unwrap().text().await.unwrap()
-            })
+            let target_url = target.clone();
+            let body = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || {
+                    client.get(&target_url).send().unwrap().text().unwrap()
+                }),
+            )
             .await
-            .expect("transport probe must finish");
+            .expect("transport probe must finish")
+            .unwrap();
             assert_eq!(body, if loopback_http { "direct" } else { "proxied" });
         }
         assert_eq!(target_hits.load(Ordering::SeqCst), 1);
@@ -379,18 +462,21 @@ mod tests {
         key
     }
 
-    async fn full_cache() -> OAuth2TokenCache {
+    fn full_cache() -> OAuth2TokenCache {
         let cache = OAuth2TokenCache::default();
         let now = Instant::now();
         for index in 0..MAX_CACHED_CONFIGURATIONS {
-            cache.entries.lock().await.insert(
+            cache.entries.lock().insert(
                 key(index),
                 TokenEntry {
-                    state: Arc::new(Mutex::new(TokenState {
-                        token: Some(HeaderValue::from_static("Bearer test-token")),
-                        expires_at: Some(now + Duration::from_secs(3600)),
-                        ..Default::default()
-                    })),
+                    slot: Arc::new(TokenSlot {
+                        state: Mutex::new(TokenState {
+                            token: Some(HeaderValue::from_static("Bearer test-token")),
+                            expires_at: Some(now + Duration::from_secs(3600)),
+                            ..Default::default()
+                        }),
+                        condvar: parking_lot::Condvar::new(),
+                    }),
                     last_used: now + Duration::from_millis(index as u64),
                 },
             );
@@ -398,63 +484,63 @@ mod tests {
         cache
     }
 
-    #[tokio::test]
-    async fn cache_pressure_reclaims_expired_entries_before_live_tokens_or_cooldowns() {
-        let cache = full_cache().await;
-        let entries = cache.entries.lock().await;
-        entries[&key(1)].state.lock().await.expires_at = Some(Instant::now());
-        let mut cooldown = entries[&key(2)].state.lock().await;
+    #[test]
+    fn cache_pressure_reclaims_expired_entries_before_live_tokens_or_cooldowns() {
+        let cache = full_cache();
+        let entries = cache.entries.lock();
+        entries[&key(1)].slot.state.lock().expires_at = Some(Instant::now());
+        let mut cooldown = entries[&key(2)].slot.state.lock();
         cooldown.token = None;
         cooldown.expires_at = None;
         cooldown.retry_at = Some(Instant::now() + Duration::from_secs(60));
         drop(cooldown);
         drop(entries);
 
-        let _new = cache.state(key(MAX_CACHED_CONFIGURATIONS)).await;
-        let entries = cache.entries.lock().await;
+        let _new = cache.state(key(MAX_CACHED_CONFIGURATIONS));
+        let entries = cache.entries.lock();
         assert_eq!(entries.len(), MAX_CACHED_CONFIGURATIONS);
         assert!(entries.contains_key(&key(0)), "oldest live token should survive");
         assert!(!entries.contains_key(&key(1)));
         assert!(entries.contains_key(&key(2)), "failure cooldown should survive");
     }
 
-    #[tokio::test]
-    async fn cache_pressure_evicts_only_the_least_recently_used_idle_entry() {
-        let cache = full_cache().await;
-        let active = cache.state(key(0)).await;
-        cache.entries.lock().await.get_mut(&key(0)).unwrap().last_used =
+    #[test]
+    fn cache_pressure_evicts_only_the_least_recently_used_idle_entry() {
+        let cache = full_cache();
+        let active = cache.state(key(0));
+        cache.entries.lock().get_mut(&key(0)).unwrap().last_used =
             Instant::now() - Duration::from_secs(1);
         // An expired state still belongs to the in-flight exchange/waiters.
-        active.lock().await.expires_at = None;
-        let recently_used = cache.state(key(1)).await;
-        cache.entries.lock().await.get_mut(&key(1)).unwrap().last_used =
+        active.state.lock().expires_at = None;
+        let recently_used = cache.state(key(1));
+        cache.entries.lock().get_mut(&key(1)).unwrap().last_used =
             Instant::now() + Duration::from_secs(60);
         drop(recently_used);
 
-        let _new = cache.state(key(MAX_CACHED_CONFIGURATIONS)).await;
-        assert!(Arc::ptr_eq(&active, &cache.state(key(0)).await));
-        let entries = cache.entries.lock().await;
+        let _new = cache.state(key(MAX_CACHED_CONFIGURATIONS));
+        assert!(Arc::ptr_eq(&active, &cache.state(key(0))));
+        let entries = cache.entries.lock();
         assert_eq!(entries.len(), MAX_CACHED_CONFIGURATIONS);
         assert!(entries.contains_key(&key(1)), "recently used entry should survive");
         assert!(!entries.contains_key(&key(2)), "oldest idle entry should be evicted");
         assert!(entries.contains_key(&key(3)), "do not clear unrelated live entries");
     }
 
-    #[tokio::test]
-    async fn cache_pressure_preserves_all_active_states_and_later_reclaims_idle_overflow() {
-        let cache = full_cache().await;
+    #[test]
+    fn cache_pressure_preserves_all_active_states_and_later_reclaims_idle_overflow() {
+        let cache = full_cache();
         let mut active = Vec::new();
         for index in 0..MAX_CACHED_CONFIGURATIONS {
-            active.push(cache.state(key(index)).await);
+            active.push(cache.state(key(index)));
         }
-        let overflow = cache.state(key(MAX_CACHED_CONFIGURATIONS)).await;
-        assert_eq!(cache.entries.lock().await.len(), MAX_CACHED_CONFIGURATIONS + 1);
+        let overflow = cache.state(key(MAX_CACHED_CONFIGURATIONS));
+        assert_eq!(cache.entries.lock().len(), MAX_CACHED_CONFIGURATIONS + 1);
         for (index, state) in active.iter().enumerate() {
-            assert!(Arc::ptr_eq(state, &cache.state(key(index)).await));
+            assert!(Arc::ptr_eq(state, &cache.state(key(index))));
         }
         drop(active);
-        let _new = cache.state(key(MAX_CACHED_CONFIGURATIONS + 1)).await;
-        assert_eq!(cache.entries.lock().await.len(), MAX_CACHED_CONFIGURATIONS);
-        assert!(Arc::ptr_eq(&overflow, &cache.state(key(MAX_CACHED_CONFIGURATIONS)).await));
+        let _new = cache.state(key(MAX_CACHED_CONFIGURATIONS + 1));
+        assert_eq!(cache.entries.lock().len(), MAX_CACHED_CONFIGURATIONS);
+        assert!(Arc::ptr_eq(&overflow, &cache.state(key(MAX_CACHED_CONFIGURATIONS))));
     }
 }

@@ -17,9 +17,9 @@ on:
   push:
     branches: [main, development]
     tags: ['npm-v*']
-    paths: ['javascript/**', 'crates/**', 'Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain*', '.npmrc', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES', 'third-party/kingfisher-vectorscan/**', 'third-party/aws-inventory/**', 'third-party/cli/**', 'python/THIRD_PARTY_NOTICES', 'scripts/third-party-notices.cjs', 'scripts/tests/third-party-notices.test.cjs', 'scripts/license-overrides/**', 'Makefile', '.gitattributes', 'docs/JAVASCRIPT.md', 'scripts/check-node-sdk-release.py', 'scripts/check-node-sdk-cohort.py', 'scripts/dispatch-node-sdk.py', 'scripts/check-release-source.py', 'scripts/check-sdk-release.py', 'scripts/release-packages.py', 'scripts/tests/test_node_sdk*.py', '.github/actions/setup-node/**', '.github/actions/vectorscan-prebuilt/**', 'scripts/fetch-vectorscan.py', 'scripts/tests/test_fetch_vectorscan.py', '.github/workflows/node-sdk.yml']
+    paths: ['javascript/**', 'crates/**', 'Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain*', '.npmrc', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES', 'third-party/aws-inventory/**', 'third-party/cli/**', 'python/THIRD_PARTY_NOTICES', 'scripts/third-party-notices.cjs', 'scripts/tests/third-party-notices.test.cjs', 'scripts/license-overrides/**', 'Makefile', '.gitattributes', 'docs/JAVASCRIPT.md', 'scripts/check-node-sdk-release.py', 'scripts/check-node-sdk-cohort.py', 'scripts/dispatch-node-sdk.py', 'scripts/check-release-source.py', 'scripts/check-sdk-release.py', 'scripts/release-packages.py', 'scripts/tests/test_node_sdk*.py', '.github/actions/setup-node/**', '.github/workflows/node-sdk.yml']
   pull_request:
-    paths: ['javascript/**', 'crates/**', 'Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain*', '.npmrc', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES', 'third-party/kingfisher-vectorscan/**', 'third-party/aws-inventory/**', 'third-party/cli/**', 'python/THIRD_PARTY_NOTICES', 'scripts/third-party-notices.cjs', 'scripts/tests/third-party-notices.test.cjs', 'scripts/license-overrides/**', 'Makefile', '.gitattributes', 'docs/JAVASCRIPT.md', 'scripts/check-node-sdk-release.py', 'scripts/check-node-sdk-cohort.py', 'scripts/dispatch-node-sdk.py', 'scripts/check-release-source.py', 'scripts/check-sdk-release.py', 'scripts/release-packages.py', 'scripts/tests/test_node_sdk*.py', '.github/actions/setup-node/**', '.github/actions/vectorscan-prebuilt/**', 'scripts/fetch-vectorscan.py', 'scripts/tests/test_fetch_vectorscan.py', '.github/workflows/node-sdk.yml']
+    paths: ['javascript/**', 'crates/**', 'Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain*', '.npmrc', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES', 'third-party/aws-inventory/**', 'third-party/cli/**', 'python/THIRD_PARTY_NOTICES', 'scripts/third-party-notices.cjs', 'scripts/tests/third-party-notices.test.cjs', 'scripts/license-overrides/**', 'Makefile', '.gitattributes', 'docs/JAVASCRIPT.md', 'scripts/check-node-sdk-release.py', 'scripts/check-node-sdk-cohort.py', 'scripts/dispatch-node-sdk.py', 'scripts/check-release-source.py', 'scripts/check-sdk-release.py', 'scripts/release-packages.py', 'scripts/tests/test_node_sdk*.py', '.github/actions/setup-node/**', '.github/workflows/node-sdk.yml']
   workflow_dispatch:
     inputs:
       publish:
@@ -49,6 +49,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  RUST_TOOLCHAIN: "1.101.0"
 
 jobs:
   source:
@@ -78,7 +79,8 @@ jobs:
           npm ci --ignore-scripts
           npm run test:types
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        with: { toolchain: 1.99.0 }
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Check locked all-target dependency attribution
         run: |
           cargo fetch --locked
@@ -117,7 +119,7 @@ jobs:
           cache-dependency-path: javascript/package-lock.json
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: 1.99.0
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
           components: rustfmt, clippy
       - name: Linux native prerequisites
@@ -142,16 +144,17 @@ jobs:
           foreach ($line in $variables) {
             if ($line -match '^([^=]+)=(.*)$') { $line | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
           }
-      # Retain CMake for AWS-LC; Vectorscan uses a prebuilt archive.
       - name: macOS native prerequisites
         if: runner.os == 'macOS'
         run: |
           brew list cmake >/dev/null 2>&1 || brew install cmake
           brew list pkg-config >/dev/null 2>&1 || brew install pkg-config
       - run: npm ci --ignore-scripts
-      - uses: ./.github/actions/vectorscan-prebuilt
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.os == 'Windows'
         with:
-          target: ${{ matrix.target }}
+          python-version: '3.13'
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - name: Check the Windows Node archive selector
         if: runner.os == 'Windows'
         working-directory: .

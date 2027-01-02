@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { assertDistinctOutputs } from '../src/safety.mjs';
+import { assertDistinctOutputs, sameFile } from '../src/safety.mjs';
 
 async function directory(t) {
   const owned = await mkdtemp(path.join(tmpdir(), 'kingfisher-workbench-output-test-'));
@@ -12,6 +12,15 @@ async function directory(t) {
   return owned;
 }
 const collision = { code: 'ERR_WORKBENCH_OUTPUT_COLLISION' };
+
+test('only unknown Windows volume IDs can match a different device', () => {
+  const handle = { dev: 42n, ino: 123n };
+  const unknown = { dev: 0n, ino: handle.ino };
+  assert.equal(sameFile(handle, unknown), process.platform === 'win32');
+  assert.equal(sameFile(unknown, handle), process.platform === 'win32');
+  assert.equal(sameFile(handle, { dev: 43n, ino: handle.ino }), false);
+  assert.equal(sameFile(handle, { dev: 0n, ino: 124n }), false);
+});
 
 test('output identities reject equivalent absolute and relative new paths without writing', async (t) => {
   const root = await directory(t);

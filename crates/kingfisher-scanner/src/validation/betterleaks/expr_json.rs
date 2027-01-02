@@ -1,9 +1,9 @@
-use std::{collections::BTreeMap, fmt::Write};
+use std::fmt::Write;
 
 use anyhow::{Result, ensure};
 use serde_json::{Value as JsonValue, value::RawValue};
 
-use super::Value;
+use super::{ObjectMap, Value};
 
 /// Go decodes numbers in an untyped JSON value as float64, including integral tokens.
 pub(super) fn decode(input: &str, upstream: bool) -> Result<Value> {
@@ -85,12 +85,36 @@ fn from_untyped_json(value: &RawValue, depth: usize) -> Result<Value> {
                 .map(|value| from_untyped_json(value, depth + 1))
                 .collect::<Result<Vec<_>>>()?,
         ),
-        Some(b'{') => Value::Object(
-            serde_json::from_slice::<BTreeMap<String, &RawValue>>(value.as_bytes())?
-                .into_iter()
-                .map(|(key, value)| Ok((key, from_untyped_json(value, depth + 1)?)))
-                .collect::<Result<BTreeMap<_, _>>>()?,
-        ),
+        Some(b'{') => {
+            struct UntypedObjectVisitor(usize);
+
+            impl<'de> serde::de::Visitor<'de> for UntypedObjectVisitor {
+                type Value = ObjectMap;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a JSON object")
+                }
+
+                fn visit_map<A>(self, mut access: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut out = ObjectMap::new();
+                    while let Some((key, raw)) = access.next_entry::<String, &RawValue>()? {
+                        let parsed =
+                            from_untyped_json(raw, self.0).map_err(serde::de::Error::custom)?;
+                        out.insert(key, parsed);
+                    }
+                    Ok(out)
+                }
+            }
+
+            let mut de = serde_json::Deserializer::from_slice(value.as_bytes());
+            let map =
+                serde::Deserializer::deserialize_map(&mut de, UntypedObjectVisitor(depth + 1))?;
+            de.end()?;
+            Value::Object(map)
+        }
         _ => Value::from_json(serde_json::from_slice(value.as_bytes())?),
     })
 }

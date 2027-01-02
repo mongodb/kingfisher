@@ -1,14 +1,15 @@
-use std::{cell::OnceCell, collections::BTreeMap};
+use std::{cell::OnceCell, collections::BTreeMap, time::Instant};
 
 use anyhow::Result;
-use tokio::time::Instant;
-use tracing::{debug_span, trace};
+use log::trace;
+
+use kingfisher_rules::gate::{EncodingBlocks, Search};
 
 use crate::{
     blob::{Blob, BlobMetadata},
     content_type::ContentInspector,
     location::LocationMapping,
-    matcher::{Match, Matcher, NativeScan, ScanResult, SerializableCaptures},
+    matcher::{Match, Matcher, ScanResult, SerializableCaptures},
     origin::{Origin, OriginSet},
     scanner::repos::DatastoreMessage,
 };
@@ -213,20 +214,11 @@ impl<'a> BlobProcessor<'a> {
         no_base64: bool,
         fast_mode: bool,
     ) -> Result<Option<ProcessedBlob>> {
-        self.run_with_native_prepass(
-            origin,
-            &blob,
-            None,
-            no_dedup,
-            redact,
-            no_base64,
-            fast_mode,
-            NativeScan::Required,
-        )
+        self.run_with_gate(origin, &blob, None, no_dedup, redact, no_base64, fast_mode, None)
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn run_with_native_prepass(
+    pub(crate) fn run_with_gate(
         &mut self,
         origin: OriginSet,
         blob: &Blob<'_>,
@@ -235,11 +227,10 @@ impl<'a> BlobProcessor<'a> {
         redact: bool,
         no_base64: bool,
         fast_mode: bool,
-        native_scan: NativeScan,
+        precomputed_gate: Option<(Vec<(usize, Search)>, EncodingBlocks)>,
     ) -> Result<Option<ProcessedBlob>> {
-        let _span = debug_span!("matcher", temp_id = blob.temp_id()).entered();
-        let t1 = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
-        let guess_language = || {
+        let t1 = log::log_enabled!(log::Level::Trace).then(Instant::now);
+        let guess_language = |origin: &OriginSet| {
             if fast_mode {
                 return None;
             }
@@ -253,12 +244,85 @@ impl<'a> BlobProcessor<'a> {
             blob,
             blob_id_override,
             &origin,
+            || language.get_or_init(|| guess_language(&origin)).as_deref(),
+            redact,
+            no_dedup,
+            no_base64,
+            precomputed_gate,
+        )?;
+        Self::finish_scan_result(
+            res,
+            || origin,
+            blob,
+            blob_id_override,
+            fast_mode,
+            language,
+            guess_language,
+            t1,
+        )
+    }
+
+    /// Scan a blob using only borrowed paths (with precomputed Betterleaks
+    /// prefilter flags) and invoke `build_origin` lazily only when the blob
+    /// produces matches (or is a duplicate of a matched blob).
+    /// Requires `self.matcher.path_only_source_attributes() == true`.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn run_with_gate_lazy_origin(
+        &mut self,
+        paths: &[(std::borrow::Cow<'_, str>, bool)],
+        build_origin: impl FnOnce() -> OriginSet,
+        blob: &Blob<'_>,
+        blob_id_override: Option<&crate::blob::BlobId>,
+        no_dedup: bool,
+        redact: bool,
+        no_base64: bool,
+        fast_mode: bool,
+        precomputed_gate: Option<(Vec<(usize, Search)>, EncodingBlocks)>,
+    ) -> Result<Option<ProcessedBlob>> {
+        let t1 = log::log_enabled!(log::Level::Trace).then(Instant::now);
+        let guess_language = || {
+            if fast_mode {
+                return None;
+            }
+            paths.first().and_then(|(path, _)| {
+                ContentInspector::default()
+                    .guess_language(std::path::Path::new(path.as_ref()), blob.bytes())
+            })
+        };
+        let language = OnceCell::new();
+        let res = self.matcher.scan_blob_with_paths(
+            blob,
+            blob_id_override,
+            paths,
             || language.get_or_init(guess_language).as_deref(),
             redact,
             no_dedup,
             no_base64,
-            native_scan,
+            precomputed_gate,
         )?;
+        Self::finish_scan_result(
+            res,
+            build_origin,
+            blob,
+            blob_id_override,
+            fast_mode,
+            language,
+            |_| guess_language(),
+            t1,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn finish_scan_result<'b>(
+        res: ScanResult<'b>,
+        build_origin: impl FnOnce() -> OriginSet,
+        blob: &Blob<'_>,
+        blob_id_override: Option<&crate::blob::BlobId>,
+        fast_mode: bool,
+        language: OnceCell<Option<String>>,
+        guess_language: impl FnOnce(&OriginSet) -> Option<String>,
+        t1: Option<Instant>,
+    ) -> Result<Option<ProcessedBlob>> {
         let matches = match res {
             // blob already seen, but with no matches; nothing to do!
             ScanResult::SeenSansMatches => {
@@ -299,7 +363,7 @@ impl<'a> BlobProcessor<'a> {
                     language: None,
                 };
                 return Ok(Some(ProcessedBlob {
-                    message: (origin, metadata, Vec::new()),
+                    message: (build_origin(), metadata, Vec::new()),
                     duplicate: true,
                     duplicate_observations,
                 }));
@@ -323,11 +387,12 @@ impl<'a> BlobProcessor<'a> {
         if matches.is_empty() {
             return Ok(None);
         }
+        let origin = build_origin();
         let metadata = BlobMetadata {
             id: blob_id_override.copied().unwrap_or_else(|| blob.id()),
             num_bytes: blob.len(),
             mime_essence: (!fast_mode).then(|| detect_mime_essence(blob.bytes()).to_string()),
-            language: language.into_inner().unwrap_or_else(guess_language),
+            language: language.into_inner().unwrap_or_else(|| guess_language(&origin)),
         };
 
         let mut origin_type = "unknown";
@@ -383,20 +448,33 @@ pub(super) fn pdf_match_key(
     ambiguous_dependencies: &BTreeMap<String, usize>,
     dependency_candidates: &BTreeMap<String, Vec<String>>,
 ) -> [u8; 32] {
-    let captures: Vec<_> = groups
-        .captures
-        .iter()
-        .map(|capture| (capture.name, capture.match_number, capture.raw_value()))
-        .collect();
-    let key = serde_json::to_vec(&(
-        rule_id,
-        captures,
+    let mut hasher = blake3::Hasher::new();
+    let push_bytes = |h: &mut blake3::Hasher, bytes: &[u8]| {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    push_bytes(&mut hasher, rule_id.as_bytes());
+    hasher.update(&(groups.captures.len() as u64).to_le_bytes());
+    for capture in &groups.captures {
+        match capture.name {
+            Some(name) => {
+                hasher.update(&[1]);
+                push_bytes(&mut hasher, name.as_bytes());
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        hasher.update(&(capture.match_number as u64).to_le_bytes());
+        push_bytes(&mut hasher, capture.raw_value().as_bytes());
+    }
+    crate::findings_store::update_dependency_maps_hash(
+        &mut hasher,
         dependent_captures,
         ambiguous_dependencies,
         dependency_candidates,
-    ))
-    .expect("PDF finding inputs serialize");
-    *blake3::hash(&key).as_bytes()
+    );
+    *hasher.finalize().as_bytes()
 }
 
 #[cfg(test)]

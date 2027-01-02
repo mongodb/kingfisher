@@ -15,7 +15,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use kingfisher_rules::{Confidence, Rule, Rules, Validation, get_builtin_rules};
+use kingfisher_rules::{Confidence, Rule, Rules, Validation, get_builtin_rules, liquid};
 use kingfisher_scanner::validation::{Revoker, betterleaks, revocation::RevocationIndeterminate};
 use serde_json::{Value, json};
 
@@ -466,7 +466,11 @@ async fn gcp_deletes_only_the_lookup_resource_and_confirms_completed_operation()
         let requests = server.requests();
         assert_eq!(requests.len(), if immediately_done { 2 } else { 3 });
         assert_eq!(requests[0].method, "GET");
-        let url = reqwest::Url::parse(&format!("{}{}", server.url, requests[0].uri)).unwrap();
+        let url = kingfisher_scanner::validation::http_client::Url::parse(&format!(
+            "{}{}",
+            server.url, requests[0].uri
+        ))
+        .unwrap();
         assert_eq!(url.path(), "/v2/keys:lookupKey");
         assert_eq!(url.query_pairs().collect::<Vec<_>>(), [("keyString".into(), token.into())]);
         assert_eq!(requests[1].method, "DELETE");
@@ -902,7 +906,7 @@ async fn cloudflare_discord_npm_terraform_and_heroku_revocations_enforce_their_c
 
 #[tokio::test]
 async fn new_betterleaks_v2_analyzers_produce_expected_identity_and_capabilities() {
-    let client = reqwest::Client::new();
+    let client = kingfisher_scanner::validation::http_client::Client::new();
 
     // DigitalOcean PAT: validates account + x-oauth-scopes and derives read/write capabilities.
     let do_server = Server::with_headers(vec![(

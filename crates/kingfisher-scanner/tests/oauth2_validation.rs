@@ -8,7 +8,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use kingfisher_rules::{Rule, RuleSyntax, Validation};
+use kingfisher_rules::{Rule, RuleSyntax, Validation, liquid};
 use kingfisher_scanner::{
     ValidationOutcome, ValidationReason,
     validation::{OAuth2TokenCache, ValidationEngine},
@@ -64,8 +64,11 @@ fn json_response(value: serde_json::Value) -> String {
 fn parser() -> liquid::Parser {
     liquid::ParserBuilder::with_stdlib().build().unwrap()
 }
-fn client() -> reqwest::Client {
-    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap()
+fn client() -> kingfisher_scanner::validation::http_client::Client {
+    kingfisher_scanner::validation::http_client::Client::builder()
+        .redirect(kingfisher_scanner::validation::http_client::redirect::Policy::none())
+        .build()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -130,7 +133,10 @@ async fn password_form_custom_header_and_concurrent_token_reuse() {
         move |request: Request| { let exchanges = exchanges.clone(); async move {
             assert_eq!(request.headers()["content-type"], "application/x-www-form-urlencoded");
             let body = to_bytes(request.into_body(), 65536).await.unwrap();
-            let fields: std::collections::BTreeMap<_, _> = url::form_urlencoded::parse(&body).into_owned().collect();
+            let fields: std::collections::BTreeMap<_, _> =
+                kingfisher_scanner::validation::http_client::form_urlencoded::parse(&body)
+                    .into_owned()
+                    .collect();
             assert_eq!(fields["grant_type"], "password");
             assert_eq!(fields["username"], "scanner & operator");
             assert_eq!(fields["password"], "password+=value");
@@ -158,7 +164,18 @@ async fn password_form_custom_header_and_concurrent_token_reuse() {
         .allow_internal_ips(true)
         .oauth2_token_cache(cache.clone());
     let globals = liquid::object!({"TOKEN": "candidate"});
-    let results = futures::future::join_all((0..8).map(|_| engine.validate(&rule, &globals))).await;
+    let results = [tokio::join!(
+        engine.validate(&rule, &globals),
+        engine.validate(&rule, &globals),
+        engine.validate(&rule, &globals),
+        engine.validate(&rule, &globals),
+        engine.validate(&rule, &globals),
+        engine.validate(&rule, &globals),
+        engine.validate(&rule, &globals),
+        engine.validate(&rule, &globals),
+    )];
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = results.into_iter().next().unwrap();
+    let results = [r0, r1, r2, r3, r4, r5, r6, r7];
     assert!(results.iter().all(|r| r.outcome == ValidationOutcome::VerifiedActive));
     // A separate engine in the same session also reuses the token.
     assert_eq!(
@@ -250,7 +267,11 @@ async fn delayed_exchange_isolates_credentials_and_shares_failures_only_within_a
         _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("token exchange never reached the gate"),
         _ = &mut batch => panic!("batch completed before token exchange was released"),
     }
-    assert!(futures::poll!(batch.as_mut()).is_pending());
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(batch.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
     assert_eq!(gate.exchanges.load(Ordering::SeqCst), 1);
     gate.release.add_permits(1);
     let results = tokio::time::timeout(Duration::from_secs(5), batch).await.unwrap();
@@ -306,7 +327,11 @@ async fn cancelling_a_waiter_does_not_cancel_the_exchange_or_poison_the_token() 
         _ = &mut owner => panic!("owner completed before token exchange was released"),
     }
     let mut waiter = Box::pin(engine.validate(&rule, &globals));
-    assert!(futures::poll!(waiter.as_mut()).is_pending());
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(waiter.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
     drop(waiter);
     gate.release.add_permits(1);
     assert_eq!(
@@ -323,15 +348,9 @@ async fn cancelling_a_waiter_does_not_cancel_the_exchange_or_poison_the_token() 
     assert_eq!(gate.exchanges.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn cancelling_the_exchange_owner_releases_waiters_and_preserves_cooldown() {
-    // Keep the one-second cooldown fixed during real HTTP I/O. A blocking
-    // guard prevents Tokio from auto-advancing while sockets are pending.
-    let (release_clock, hold_clock) = std::sync::mpsc::channel::<()>();
-    let clock_guard = tokio::task::spawn_blocking(move || {
-        let _ = hold_clock.recv_timeout(Duration::from_secs(5));
-    });
-    let started = tokio::time::Instant::now();
+    let started = std::time::Instant::now();
     let gate = gated_server(false).await;
     let client = client();
     let parser = parser();
@@ -345,16 +364,20 @@ async fn cancelling_the_exchange_owner_releases_waiters_and_preserves_cooldown()
         _ = &mut owner => panic!("owner completed before token exchange was released"),
     }
     let mut waiter = Box::pin(engine.validate(&rule, &globals));
-    assert!(futures::poll!(waiter.as_mut()).is_pending());
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(waiter.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
     drop(owner);
     let result = tokio::time::timeout(Duration::from_secs(5), waiter).await.unwrap();
     assert_eq!(result.reason, Some(ValidationReason::RequestFailed));
     assert!(result.response_body.is_empty());
     assert_eq!(gate.exchanges.load(Ordering::SeqCst), 1);
     assert_eq!(gate.verifications.load(Ordering::SeqCst), 0);
-    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert!(started.elapsed() < Duration::from_millis(500));
 
-    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_millis(1050)).await;
     // Release both the cancelled request, if still served, and its retry.
     gate.release.add_permits(2);
     assert_eq!(
@@ -366,8 +389,6 @@ async fn cancelling_the_exchange_owner_releases_waiters_and_preserves_cooldown()
     );
     assert_eq!(gate.exchanges.load(Ordering::SeqCst), 2);
     assert_eq!(gate.verifications.load(Ordering::SeqCst), 1);
-    drop(release_clock);
-    clock_guard.await.unwrap();
 }
 
 #[tokio::test]
@@ -496,7 +517,7 @@ async fn token_and_verifier_redirects_never_receive_credentials_at_another_host(
                 ),
         )
         .await;
-        let client = reqwest::Client::new();
+        let client = kingfisher_scanner::validation::http_client::Client::new();
         let parser = parser();
         let result = ValidationEngine::new(&client, &parser)
             .allow_internal_ips(true)

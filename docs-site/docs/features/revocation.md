@@ -11,7 +11,7 @@ the exact target and dependent workloads first. Some actions require a separate
 management credential or key ID. Others only report a leak for the provider
 to process.
 
-Kingfisher ships **55 direct revocation bindings** across **603 built-in rules**.
+Kingfisher ships **56 direct revocation bindings** across **617 built-in rules**.
 The [capability overlay](https://github.com/mongodb/kingfisher/blob/main/crates/kingfisher-rules/data/imported-rules-capabilities.yml)
 maps imported detector IDs to reviewed actions. These take precedence over
 imported Betterleaks v2 `revoke` expressions. The [bundled provider rules](https://github.com/mongodb/kingfisher/tree/main/custom-rules/llm-providers/)

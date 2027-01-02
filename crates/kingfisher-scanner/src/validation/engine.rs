@@ -1,19 +1,201 @@
 //! Shared execution for already-resolved rule inputs.
+use super::http_client::{self, Client, HeaderMap, StatusCode, Url, header};
 use super::http_validation::build_request_builder_with_budget;
 use super::{ValidationReason, ValidationResult};
-use super::{check_url_resolvable, validate_response, with_request_template_globals};
+use super::{check_url_resolvable_sync, validate_response, with_request_template_globals};
 use crate::ValidationOutcome;
 use kingfisher_rules::{
-    HttpValidation, ResponseMatcher, Rule, Validation, liquid_filters::TemplateWorkBudget,
+    HttpValidation, ResponseMatcher, Rule, Validation,
+    liquid::{self, Object, ValueView},
+    liquid_filters::TemplateWorkBudget,
 };
-use liquid::{Object, ValueView};
-use reqwest::{Client, StatusCode, Url};
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Application-owned admission control before each HTTP attempt, including retries.
 pub trait HttpRequestGate: Send + Sync {
     fn wait(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
+
+    /// Synchronous admission control used by synchronous validation entry points.
+    #[doc(hidden)]
+    fn wait_sync(&self) {
+        super::limits::block_on(self.wait());
+    }
+
+    /// Synchronous admission control bounded by an optional deadline.
+    /// Returns `false` if the deadline expired before admission was granted.
+    #[doc(hidden)]
+    fn wait_sync_until(&self, deadline: Option<Instant>) -> bool {
+        match deadline {
+            None => {
+                self.wait_sync();
+                true
+            }
+            Some(deadline) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                super::limits::block_on(super::limits::timeout(remaining, self.wait())).is_ok()
+            }
+        }
+    }
+}
+
+enum GateWorkerEvent {
+    Gate(std::sync::mpsc::SyncSender<()>),
+    Done(Box<ValidationResult>),
+    Panicked(Box<dyn std::any::Any + Send>),
+}
+
+struct GateEventQueue {
+    state: parking_lot::Mutex<(VecDeque<GateWorkerEvent>, Option<std::task::Waker>, bool)>,
+    condvar: parking_lot::Condvar,
+}
+
+impl GateEventQueue {
+    fn new() -> Self {
+        Self {
+            state: parking_lot::Mutex::new((VecDeque::new(), None, false)),
+            condvar: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn close(&self) {
+        let waker = {
+            let mut state = self.state.lock();
+            state.2 = true;
+            // Drop any pending Gate reply senders immediately so blocked workers wake up.
+            state.0.clear();
+            self.condvar.notify_all();
+            state.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn push(&self, event: GateWorkerEvent) -> bool {
+        let waker = {
+            let mut state = self.state.lock();
+            if state.2 {
+                return false;
+            }
+            state.0.push_back(event);
+            self.condvar.notify_one();
+            state.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        true
+    }
+
+    fn recv_until(&self, deadline: Option<Instant>) -> Option<GateWorkerEvent> {
+        let mut state = self.state.lock();
+        loop {
+            if let Some(event) = state.0.pop_front() {
+                return Some(event);
+            }
+            if state.2 {
+                return None;
+            }
+            match deadline {
+                Some(deadline) => {
+                    if self.condvar.wait_until(&mut state, deadline).timed_out() {
+                        return state.0.pop_front();
+                    }
+                }
+                None => self.condvar.wait(&mut state),
+            }
+        }
+    }
+
+    fn recv_future(&self) -> impl std::future::Future<Output = GateWorkerEvent> + '_ {
+        std::future::poll_fn(|cx| {
+            let mut state = self.state.lock();
+            if let Some(event) = state.0.pop_front() {
+                std::task::Poll::Ready(event)
+            } else {
+                state.1 = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        })
+    }
+}
+
+struct CloseQueueOnDrop<'a>(&'a GateEventQueue);
+
+impl Drop for CloseQueueOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+struct ChannelGate(Arc<GateEventQueue>);
+
+impl HttpRequestGate for ChannelGate {
+    fn wait(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.wait_sync();
+        Box::pin(std::future::ready(()))
+    }
+
+    fn wait_sync(&self) {
+        let _ = self.wait_sync_until(None);
+    }
+
+    fn wait_sync_until(&self, deadline: Option<Instant>) -> bool {
+        let remaining = match deadline {
+            None => None,
+            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                Some(rem) => Some(rem),
+                None => return false,
+            },
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if !self.0.push(GateWorkerEvent::Gate(reply_tx)) {
+            return false;
+        }
+        match remaining {
+            None => reply_rx.recv().is_ok(),
+            Some(rem) => reply_rx.recv_timeout(rem).is_ok(),
+        }
+    }
+}
+
+struct OwnedEngineConfig {
+    client: Client,
+    credential_uri_client: Client,
+    parser: liquid::Parser,
+    timeout: Option<Duration>,
+    retries: u32,
+    http_fallbacks: bool,
+    max_response_bytes: usize,
+    allow_internal_ips: bool,
+    use_lax_tls: bool,
+    oauth2_tokens: super::OAuth2TokenCache,
+    host_scheduler: Option<Arc<super::host_scheduler::HostScheduler>>,
+    cancel: Option<Arc<super::limits::CancelSignal>>,
+}
+
+impl OwnedEngineConfig {
+    fn as_engine<'a>(&'a self, gate: Option<&'a dyn HttpRequestGate>) -> ValidationEngine<'a> {
+        ValidationEngine {
+            client: &self.client,
+            credential_uri_client: &self.credential_uri_client,
+            parser: &self.parser,
+            timeout: self.timeout,
+            retries: self.retries,
+            http_fallbacks: self.http_fallbacks,
+            http_request_gate: gate,
+            max_response_bytes: self.max_response_bytes,
+            allow_internal_ips: self.allow_internal_ips,
+            use_lax_tls: self.use_lax_tls,
+            oauth2_tokens: self.oauth2_tokens.clone(),
+            host_scheduler: self.host_scheduler.clone(),
+            cancel: self.cancel.clone(),
+        }
+    }
 }
 
 /// Low-level execution for callers that already resolved a rule's input variables.
@@ -35,6 +217,7 @@ pub struct ValidationEngine<'a> {
     use_lax_tls: bool,
     oauth2_tokens: super::OAuth2TokenCache,
     host_scheduler: Option<Arc<super::host_scheduler::HostScheduler>>,
+    cancel: Option<Arc<super::limits::CancelSignal>>,
 }
 impl<'a> ValidationEngine<'a> {
     pub fn new(client: &'a Client, parser: &'a liquid::Parser) -> Self {
@@ -51,6 +234,7 @@ impl<'a> ValidationEngine<'a> {
             use_lax_tls: false,
             oauth2_tokens: Default::default(),
             host_scheduler: None,
+            cancel: None,
         }
     }
     /// Set a separate client for credential-bearing URI challenges.
@@ -120,24 +304,50 @@ impl<'a> ValidationEngine<'a> {
         self.with_host_scheduler(scheduler)
     }
 
-    /// Execute a rule using uppercase scalar variables, including `TOKEN`.
-    ///
-    /// Caller is responsible for associating components and selecting unambiguous
-    /// inputs. Missing required components and redacted values are skipped.
-    /// The returned response may contain credentials; its Debug output omits it.
-    pub async fn validate(&self, rule: &Rule, globals: &Object) -> ValidationResult {
+    pub(crate) fn with_cancel(mut self, cancel: Option<Arc<super::limits::CancelSignal>>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    fn to_owned_config(
+        &self,
+        cancel: Option<Arc<super::limits::CancelSignal>>,
+    ) -> OwnedEngineConfig {
+        OwnedEngineConfig {
+            client: self.client.clone(),
+            credential_uri_client: self.credential_uri_client.clone(),
+            parser: self.parser.clone(),
+            timeout: self.timeout,
+            retries: self.retries,
+            http_fallbacks: self.http_fallbacks,
+            max_response_bytes: self.max_response_bytes,
+            allow_internal_ips: self.allow_internal_ips,
+            use_lax_tls: self.use_lax_tls,
+            oauth2_tokens: self.oauth2_tokens.clone(),
+            host_scheduler: self.host_scheduler.clone(),
+            cancel: cancel.or_else(|| self.cancel.clone()),
+        }
+    }
+
+    fn preflight<'r>(
+        &self,
+        rule: &'r Rule,
+        globals: &Object,
+    ) -> Result<&'r Validation, Box<ValidationResult>> {
         let Some(validation) = &rule.syntax().validation else {
-            return ValidationResult::outcome(ValidationOutcome::NotAttempted);
+            return Err(Box::new(ValidationResult::outcome(ValidationOutcome::NotAttempted)));
         };
         if !rule.syntax().is_authoritative() {
-            return ValidationResult::outcome(ValidationOutcome::NotAttempted)
-                .reason(ValidationReason::NonAuthoritative);
+            return Err(Box::new(
+                ValidationResult::outcome(ValidationOutcome::NotAttempted)
+                    .reason(ValidationReason::NonAuthoritative),
+            ));
         }
         if matches!(validation, Validation::Assumed) {
-            return ValidationResult::outcome(ValidationOutcome::Assumed);
+            return Err(Box::new(ValidationResult::outcome(ValidationOutcome::Assumed)));
         }
         if globals.values().any(|v| v.as_scalar().is_some_and(|v| v.to_kstr() == "[REDACTED]")) {
-            return ValidationResult::skipped(ValidationReason::RedactedInput);
+            return Err(Box::new(ValidationResult::skipped(ValidationReason::RedactedInput)));
         }
         if rule
             .syntax()
@@ -146,38 +356,207 @@ impl<'a> ValidationEngine<'a> {
             .flatten()
             .any(|dep| !dep.optional && text(globals, &dep.variable.to_uppercase()).is_empty())
         {
-            return ValidationResult::skipped(ValidationReason::MissingDependency);
+            return Err(Box::new(ValidationResult::skipped(ValidationReason::MissingDependency)));
         }
-        let deadline = self
-            .timeout
-            .filter(|timeout| !timeout.is_zero())
-            .map(|timeout| tokio::time::Instant::now() + timeout);
+        Ok(validation)
+    }
+
+    fn network_limits(&self) -> super::limits::NetworkLimits {
         super::limits::NetworkLimits {
             no_timeouts: self.timeout.is_none(),
             unlimited_response: self.max_response_bytes == 0,
             unlimited_results: false,
         }
-        .scope(async {
-            super::limits::timeout(
-                self.timeout.unwrap_or_default(),
-                Box::pin(self.dispatch(rule, validation, globals, deadline)),
-            )
+    }
+
+    /// Execute validation synchronously on the current thread without spawning an outer
+    /// timeout thread; callers enforcing their own deadline/cancellation pass `deadline`.
+    pub(crate) fn validate_direct_sync(
+        &self,
+        rule: &Rule,
+        globals: &Object,
+        deadline: Option<Instant>,
+    ) -> ValidationResult {
+        let validation = match self.preflight(rule, globals) {
+            Ok(validation) => validation,
+            Err(result) => return *result,
+        };
+        self.network_limits().sync_scope(|| self.dispatch(rule, validation, globals, deadline))
+    }
+
+    /// Execute a rule using uppercase scalar variables, including `TOKEN`.
+    ///
+    /// Caller is responsible for associating components and selecting unambiguous
+    /// inputs. Missing required components and redacted values are skipped.
+    /// The returned response may contain credentials; its Debug output omits it.
+    pub async fn validate(&self, rule: &Rule, globals: &Object) -> ValidationResult {
+        if let Err(result) = self.preflight(rule, globals) {
+            return *result;
+        }
+        let cancel = super::limits::CancelSignal::new();
+        let _cancel_guard = super::limits::CancelOnDrop(Arc::clone(&cancel));
+        let owned = self.to_owned_config(Some(cancel));
+        let rule_owned = rule.clone();
+        let globals_owned = globals.clone();
+        let Some(gate) = self.http_request_gate else {
+            return http_client::spawn_blocking_future(move || {
+                owned.as_engine(None).validate_sync(&rule_owned, &globals_owned)
+            })
+            .await;
+        };
+        let policy = self.network_limits();
+        let timeout = self.timeout.unwrap_or_default();
+        let deadline = super::limits::bounded_deadline(
+            self.timeout
+                .filter(|timeout| !timeout.is_zero())
+                .map(|timeout| Instant::now() + timeout),
+        );
+        let queue = Arc::new(GateEventQueue::new());
+        let _close_queue = CloseQueueOnDrop(&queue);
+        let worker_queue = Arc::clone(&queue);
+        let worker_queue_panic = Arc::clone(&queue);
+        std::thread::spawn(move || {
+            super::limits::set_worker_deadline(deadline);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let channel_gate = ChannelGate(Arc::clone(&worker_queue));
+                let result = owned.as_engine(Some(&channel_gate)).validate_direct_sync(
+                    &rule_owned,
+                    &globals_owned,
+                    deadline,
+                );
+                (worker_queue, result)
+            }));
+            match outcome {
+                Ok((q, result)) => {
+                    let _ = q.push(GateWorkerEvent::Done(Box::new(result)));
+                }
+                Err(payload) => {
+                    let _ = worker_queue_panic.push(GateWorkerEvent::Panicked(payload));
+                }
+            }
+        });
+        policy
+            .scope(super::limits::timeout(timeout, async {
+                loop {
+                    match queue.recv_future().await {
+                        GateWorkerEvent::Done(result) => return *result,
+                        GateWorkerEvent::Panicked(payload) => std::panic::resume_unwind(payload),
+                        GateWorkerEvent::Gate(reply) => {
+                            gate.wait().await;
+                            let _ = reply.send(());
+                        }
+                    }
+                }
+            }))
             .await
             .unwrap_or_else(|_| ValidationResult::unavailable(ValidationReason::DeadlineExceeded))
-        })
-        .await
     }
-    async fn dispatch(
+
+    /// Synchronous counterpart to [`Self::validate`].
+    #[doc(hidden)]
+    pub fn validate_sync(&self, rule: &Rule, globals: &Object) -> ValidationResult {
+        let validation = match self.preflight(rule, globals) {
+            Ok(validation) => validation,
+            Err(result) => return *result,
+        };
+        let policy = self.network_limits();
+        let timeout = self.timeout.unwrap_or_default();
+        if timeout.is_zero() || policy.no_timeouts {
+            return policy.sync_scope(|| self.dispatch(rule, validation, globals, None));
+        }
+        let deadline = super::limits::bounded_deadline(Some(Instant::now() + timeout));
+        let cancel = self.cancel.clone().unwrap_or_default();
+        let owned = self.to_owned_config(Some(Arc::clone(&cancel)));
+        let rule_owned = rule.clone();
+        let globals_owned = globals.clone();
+        let Some(gate) = self.http_request_gate else {
+            return policy.sync_scope(|| {
+                match super::limits::run_with_timeout_and_cancel(
+                    deadline,
+                    Some(&cancel),
+                    move || {
+                        let validation = rule_owned
+                            .syntax()
+                            .validation
+                            .as_ref()
+                            .expect("preflight verified validation");
+                        owned.as_engine(None).dispatch(
+                            &rule_owned,
+                            validation,
+                            &globals_owned,
+                            deadline,
+                        )
+                    },
+                ) {
+                    Ok(result) => result,
+                    Err(super::limits::WaitAbort::TimedOut) => {
+                        cancel.cancel();
+                        ValidationResult::unavailable(ValidationReason::DeadlineExceeded)
+                    }
+                    Err(super::limits::WaitAbort::Cancelled) => {
+                        ValidationResult::unavailable(ValidationReason::RequestFailed)
+                    }
+                }
+            });
+        };
+        let queue = Arc::new(GateEventQueue::new());
+        let _close_queue = CloseQueueOnDrop(&queue);
+        let worker_queue = Arc::clone(&queue);
+        let worker_queue_panic = Arc::clone(&queue);
+        std::thread::spawn(move || {
+            super::limits::set_worker_deadline(deadline);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let channel_gate = ChannelGate(Arc::clone(&worker_queue));
+                let result = owned.as_engine(Some(&channel_gate)).validate_direct_sync(
+                    &rule_owned,
+                    &globals_owned,
+                    deadline,
+                );
+                (worker_queue, result)
+            }));
+            match outcome {
+                Ok((q, result)) => {
+                    let _ = q.push(GateWorkerEvent::Done(Box::new(result)));
+                }
+                Err(payload) => {
+                    let _ = worker_queue_panic.push(GateWorkerEvent::Panicked(payload));
+                }
+            }
+        });
+        policy.sync_scope(|| {
+            loop {
+                let Some(event) = queue.recv_until(deadline) else {
+                    cancel.cancel();
+                    return ValidationResult::unavailable(ValidationReason::DeadlineExceeded);
+                };
+                match event {
+                    GateWorkerEvent::Done(result) => return *result,
+                    GateWorkerEvent::Panicked(payload) => std::panic::resume_unwind(payload),
+                    GateWorkerEvent::Gate(reply) => {
+                        if !gate.wait_sync_until(deadline) {
+                            cancel.cancel();
+                            return ValidationResult::unavailable(
+                                ValidationReason::DeadlineExceeded,
+                            );
+                        }
+                        let _ = reply.send(());
+                    }
+                }
+            }
+        })
+    }
+
+    fn dispatch(
         &self,
         rule: &Rule,
         validation: &Validation,
         globals: &Object,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<Instant>,
     ) -> ValidationResult {
         let _ = rule;
         match validation {
             Validation::Assumed => ValidationResult::outcome(ValidationOutcome::Assumed),
-            Validation::Http(_) => Box::pin(self.http(rule, globals, deadline)).await,
+            Validation::Http(_) => self.http(rule, globals, deadline),
             Validation::Betterleaks(config) => {
                 let mut globals = globals.clone();
                 globals.insert(
@@ -189,7 +568,7 @@ impl<'a> ValidationEngine<'a> {
                     .map(|(name, value)| (name.to_string(), value.to_kstr().to_string(), 0, 0))
                     .collect();
                 let (result, evidence) =
-                    Box::pin(super::betterleaks::validate_with_evidence_and_scheduler(
+                    super::betterleaks::validate_with_evidence_and_scheduler_sync(
                         config,
                         &captures,
                         &globals,
@@ -197,8 +576,7 @@ impl<'a> ValidationEngine<'a> {
                         self.allow_internal_ips,
                         self.host_scheduler.clone(),
                         self.http_request_gate,
-                    ))
-                    .await;
+                    );
                 let mut check = ValidationResult::outcome(result.outcome)
                     .status(result.status)
                     .body(result.body.clone());
@@ -219,16 +597,14 @@ impl<'a> ValidationEngine<'a> {
                 {
                     return ValidationResult::skipped(ValidationReason::MissingDependency);
                 }
-                match Box::pin(super::raw::validate_raw_with_scheduler(
+                match super::raw::validate_raw_with_scheduler_sync(
                     kind,
                     globals,
                     self.client,
                     self.use_lax_tls,
                     self.allow_internal_ips,
                     self.host_scheduler.as_deref(),
-                ))
-                .await
-                {
+                ) {
                     Ok(result) if result.status == StatusCode::NOT_IMPLEMENTED => {
                         ValidationResult::skipped(ValidationReason::UnsupportedValidator)
                     }
@@ -242,12 +618,11 @@ impl<'a> ValidationEngine<'a> {
                 if akid.is_empty() || secret.is_empty() {
                     return ValidationResult::skipped(ValidationReason::MissingDependency);
                 }
-                let result = Box::pin(super::aws::validate_aws_credential_pair(
+                let result = super::aws::validate_aws_credential_pair_sync(
                     &akid,
                     &secret,
                     session.as_deref(),
-                ))
-                .await;
+                );
                 ValidationResult::outcome(result.outcome).status(result.status).body(result.message)
             }
             Validation::AzureStorage => {
@@ -261,11 +636,8 @@ impl<'a> ValidationEngine<'a> {
                     serde_json::json!({"storage_account": account, "storage_key": text(globals, "TOKEN")}).to_string()
                 };
                 let cache = Arc::default();
-                let result = Box::pin(super::azure::validate_azure_storage_credentials(
-                    &credentials,
-                    &cache,
-                ))
-                .await;
+                let result =
+                    super::azure::validate_azure_storage_credentials_sync(&credentials, &cache);
                 let key = super::azure::generate_azure_cache_key(&credentials);
                 if let Some(entry) = cache.get(&key) {
                     return classify_status(entry.value().is_valid, entry.value().status)
@@ -282,14 +654,13 @@ impl<'a> ValidationEngine<'a> {
                 }
                 let token = text(globals, "TOKEN");
                 let cache = Arc::default();
-                let result = Box::pin(super::coinbase::validate_cdp_api_key(
+                let result = super::coinbase::validate_cdp_api_key_sync(
                     &name,
                     &token,
                     self.client,
                     self.parser,
                     &cache,
-                ))
-                .await;
+                );
                 let key = super::coinbase::generate_coinbase_cache_key(&name, &token);
                 if let Some(entry) = cache.get(&key) {
                     return classify_status(entry.value().is_valid, entry.value().status)
@@ -301,31 +672,28 @@ impl<'a> ValidationEngine<'a> {
             }
             Validation::GCP => match super::gcp::GcpValidator::global() {
                 Ok(validator) => positive_only(
-                    Box::pin(validator.validate_gcp_credentials(text(globals, "TOKEN").as_bytes()))
-                        .await
+                    validator
+                        .validate_gcp_credentials_sync(text(globals, "TOKEN").as_bytes())
                         .map(|(valid, body)| (valid, body.join("\n"))),
                 ),
                 Err(_) => ValidationResult::unavailable(ValidationReason::RequestFailed),
             },
-            Validation::JWT => positive_only(
-                Box::pin(super::jwt::validate_jwt_with_scheduler(
-                    &text(globals, "TOKEN"),
-                    &super::jwt::ValidateOptions::default(),
-                    self.use_lax_tls,
-                    self.allow_internal_ips,
-                    self.host_scheduler.as_deref(),
-                ))
-                .await,
-            ),
+            Validation::JWT => positive_only(super::jwt::validate_jwt_with_scheduler_sync(
+                &text(globals, "TOKEN"),
+                &super::jwt::ValidateOptions::default(),
+                self.use_lax_tls,
+                self.allow_internal_ips,
+                self.host_scheduler.as_deref(),
+            )),
             Validation::MongoDB | Validation::MySQL | Validation::Postgres | Validation::Jdbc => {
-                Box::pin(self.database(validation, &text(globals, "TOKEN"))).await
+                self.database(validation, &text(globals, "TOKEN"))
             }
-            Validation::CredentialUri => Box::pin(self.credential_uri(globals)).await,
-            Validation::Grpc(config) => Box::pin(self.grpc(config, globals)).await,
+            Validation::CredentialUri => self.credential_uri(globals),
+            Validation::Grpc(config) => self.grpc(config, globals),
         }
     }
 
-    async fn url(
+    fn url(
         &self,
         template: &str,
         globals: &Object,
@@ -350,7 +718,7 @@ impl<'a> ValidationEngine<'a> {
                 true,
             ));
         }
-        check_url_resolvable(&url, self.allow_internal_ips).await.map_err(|error| {
+        check_url_resolvable_sync(&url, self.allow_internal_ips).map_err(|error| {
             let is_permanent_dns = error.is::<super::http_validation::PermanentDnsError>();
             if is_permanent_dns && let Some(scheduler) = &self.host_scheduler {
                 scheduler.record_connect_failure(&url);
@@ -361,12 +729,7 @@ impl<'a> ValidationEngine<'a> {
         Ok(url)
     }
 
-    async fn http(
-        &self,
-        rule: &Rule,
-        globals: &Object,
-        deadline: Option<tokio::time::Instant>,
-    ) -> ValidationResult {
+    fn http(&self, rule: &Rule, globals: &Object, deadline: Option<Instant>) -> ValidationResult {
         let configurations = match rule.syntax().http_validations(self.http_fallbacks) {
             Ok(configurations) => configurations,
             Err(_) => return ValidationResult::unavailable(ValidationReason::InvalidConfiguration),
@@ -378,10 +741,10 @@ impl<'a> ValidationEngine<'a> {
                 return ValidationResult::unavailable(ValidationReason::DeadlineExceeded);
             }
             if index > 0 {
-                let values = globals
-                    .iter()
-                    .map(|(name, value)| (name.to_string(), value.to_kstr().to_string()))
-                    .collect();
+                let mut values = std::collections::BTreeMap::new();
+                for (name, value) in globals {
+                    values.insert(name.to_string(), value.to_kstr().to_string());
+                }
                 let mut issues = Vec::new();
                 super::preparation::validation(
                     self.parser,
@@ -412,7 +775,7 @@ impl<'a> ValidationEngine<'a> {
                 }
             }
             let (result, deadline_exhausted) =
-                self.http_endpoint(config, &config.request.url, globals, deadline).await;
+                self.http_endpoint(config, &config.request.url, globals, deadline);
             if result.outcome.is_verified_active() {
                 // Retain the exact rendered URL of the accepted request.
                 let mut result = result;
@@ -439,12 +802,12 @@ impl<'a> ValidationEngine<'a> {
         })
     }
 
-    async fn http_endpoint(
+    fn http_endpoint(
         &self,
         config: &HttpValidation,
         url_template: &str,
         globals: &Object,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<Instant>,
     ) -> (ValidationResult, bool) {
         for attempt in 0..=self.retries {
             let Some(request_timeout) = remaining_budget(deadline) else {
@@ -452,7 +815,7 @@ impl<'a> ValidationEngine<'a> {
             };
             // Rebuild multipart requests rather than cloning their non-cloneable stream.
             let (result, fast_failed, deadline_exhausted) =
-                self.http_once(config, url_template, globals, request_timeout, deadline).await;
+                self.http_once(config, url_template, globals, request_timeout, deadline);
             if deadline_exhausted {
                 return (result, true);
             }
@@ -469,22 +832,22 @@ impl<'a> ValidationEngine<'a> {
             }
             let backoff = Duration::from_millis(500 * (1u64 << attempt.min(2)));
             if let Some(deadline) = deadline
-                && deadline.saturating_duration_since(tokio::time::Instant::now()) <= backoff
+                && deadline.saturating_duration_since(Instant::now()) <= backoff
             {
                 return (ValidationResult::unavailable(ValidationReason::DeadlineExceeded), true);
             }
-            tokio::time::sleep(backoff).await;
+            std::thread::sleep(backoff);
         }
         unreachable!("the inclusive retry range always executes")
     }
 
-    async fn http_once(
+    fn http_once(
         &self,
         config: &HttpValidation,
         url_template: &str,
         globals: &Object,
         request_timeout: Duration,
-        deadline: Option<tokio::time::Instant>,
+        deadline: Option<Instant>,
     ) -> (ValidationResult, bool, bool) {
         let request = &config.request;
         let matchers = request.response_matcher.as_deref().unwrap_or_default();
@@ -503,7 +866,7 @@ impl<'a> ValidationEngine<'a> {
         }
         let globals = with_request_template_globals(globals);
         let mut budget = TemplateWorkBudget::default();
-        let url = match self.url(url_template, &globals, &mut budget).await {
+        let url = match self.url(url_template, &globals, &mut budget) {
             Ok(url) => url,
             Err((check, fast_failed)) => return (*check, fast_failed, false),
         };
@@ -525,18 +888,15 @@ impl<'a> ValidationEngine<'a> {
             );
         }
         let oauth2 = if let Some(auth) = &config.auth {
-            match self
-                .oauth2_tokens
-                .header(
-                    &auth.oauth2,
-                    url_template,
-                    &url,
-                    request_timeout,
-                    self.allow_internal_ips,
-                    self.http_request_gate,
-                )
-                .await
-            {
+            match self.oauth2_tokens.header(
+                &auth.oauth2,
+                url_template,
+                &url,
+                request_timeout,
+                self.allow_internal_ips,
+                self.http_request_gate,
+                self.cancel.as_ref(),
+            ) {
                 Ok(header) => Some(header),
                 Err(reason) => {
                     let exhausted = deadline.is_some()
@@ -618,13 +978,19 @@ impl<'a> ValidationEngine<'a> {
                 ));
             }
             let (content_type, body) = encode_multipart_form_data(&rendered_parts);
-            builder = builder.header(reqwest::header::CONTENT_TYPE, content_type).body(body);
+            builder = builder.header(header::CONTENT_TYPE, content_type).body(body);
         }
-        if let Some(gate) = self.http_request_gate {
-            gate.wait().await;
+        if let Some(gate) = self.http_request_gate
+            && !gate.wait_sync_until(None)
+        {
+            return (
+                ValidationResult::unavailable(ValidationReason::DeadlineExceeded),
+                false,
+                false,
+            );
         }
         let _host_permit = match &self.host_scheduler {
-            Some(scheduler) => match scheduler.acquire_if_healthy(&url).await {
+            Some(scheduler) => match scheduler.acquire_if_healthy(&url) {
                 Ok(permit) => permit,
                 Err(_) => {
                     return (
@@ -636,60 +1002,88 @@ impl<'a> ValidationEngine<'a> {
             },
             None => None,
         };
-        let mut response = match builder.send().await {
-            Ok(response) => {
+        enum FetchError {
+            Send(Box<http_client::Error>),
+            Redirected(StatusCode),
+            TooLarge(StatusCode),
+            Body(StatusCode, Box<http_client::Error>),
+        }
+        let max_response_bytes = self.max_response_bytes;
+        let fetched = (|| -> Result<(StatusCode, HeaderMap, Vec<u8>), FetchError> {
+            let mut response = builder.send().map_err(|err| FetchError::Send(Box::new(err)))?;
+            let status = response.status();
+            if response.url() != &url {
+                return Err(FetchError::Redirected(status));
+            }
+            let headers = response.headers().clone();
+            let mut body = Vec::new();
+            loop {
+                match response.chunk() {
+                    Ok(Some(chunk)) => {
+                        if max_response_bytes != 0
+                            && body.len().saturating_add(chunk.len()) > max_response_bytes
+                        {
+                            return Err(FetchError::TooLarge(status));
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(error) => return Err(FetchError::Body(status, Box::new(error))),
+                }
+            }
+            Ok((status, headers, body))
+        })();
+        let (status, headers, body) = match fetched {
+            Ok(ok) => {
                 if let Some(scheduler) = &self.host_scheduler {
                     scheduler.record_success(&url);
                 }
-                response
+                ok
             }
-            Err(error) => {
+            Err(FetchError::Send(error)) => {
                 let tripped = if let Some(scheduler) = &self.host_scheduler {
-                    scheduler.record_reqwest_error(&url, &error);
+                    scheduler.record_http_error(&url, &error);
                     !scheduler.check_host(&url)
                 } else {
                     false
                 };
-                let non_retryable = super::http_validation::is_non_retryable_reqwest_error(&error);
+                let non_retryable = super::http_validation::is_non_retryable_http_error(&error);
                 let exhausted = deadline.is_some()
                     && (remaining_budget(deadline).is_none()
                         || (error.is_timeout() && !error.is_connect()));
                 return (request_failure(&error), tripped || non_retryable, exhausted);
             }
-        };
-        let status = response.status();
-        if response.url() != &url {
-            return (
-                ValidationResult::unavailable(ValidationReason::ResponseMismatch).status(status),
-                false,
-                false,
-            );
-        }
-        let headers = response.headers().clone();
-        let mut body = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) => {
-                    if self.max_response_bytes != 0
-                        && body.len().saturating_add(chunk.len()) > self.max_response_bytes
-                    {
-                        return (
-                            ValidationResult::unavailable(ValidationReason::ResponseTooLarge)
-                                .status(status),
-                            false,
-                            false,
-                        );
-                    }
-                    body.extend_from_slice(&chunk);
+            Err(FetchError::Redirected(status)) => {
+                if let Some(scheduler) = &self.host_scheduler {
+                    scheduler.record_success(&url);
                 }
-                Ok(None) => break,
-                Err(error) => {
-                    let exhausted = deadline.is_some()
-                        && (remaining_budget(deadline).is_none() || error.is_timeout());
-                    return (request_failure(&error).status(status), false, exhausted);
-                }
+                return (
+                    ValidationResult::unavailable(ValidationReason::ResponseMismatch)
+                        .status(status),
+                    false,
+                    false,
+                );
             }
-        }
+            Err(FetchError::TooLarge(status)) => {
+                if let Some(scheduler) = &self.host_scheduler {
+                    scheduler.record_success(&url);
+                }
+                return (
+                    ValidationResult::unavailable(ValidationReason::ResponseTooLarge)
+                        .status(status),
+                    false,
+                    false,
+                );
+            }
+            Err(FetchError::Body(status, error)) => {
+                if let Some(scheduler) = &self.host_scheduler {
+                    scheduler.record_success(&url);
+                }
+                let exhausted = deadline.is_some()
+                    && (remaining_budget(deadline).is_none() || error.is_timeout());
+                return (request_failure(&error).status(status), false, exhausted);
+            }
+        };
         let mut body = String::from_utf8_lossy(&body).into_owned();
         let valid = validate_response(matchers, &body, &status, &headers, request.response_is_html);
         if let Some((_, value, _)) = &oauth2
@@ -707,47 +1101,40 @@ impl<'a> ValidationEngine<'a> {
         (result, false, false)
     }
 
-    async fn database(&self, validation: &Validation, uri: &str) -> ValidationResult {
+    fn database(&self, validation: &Validation, uri: &str) -> ValidationResult {
         // Each database validator runs localhost and SSRF checks *before*
         // consulting the host scheduler so private/loopback targets are never
         // masked by an open circuit breaker and multi-host URIs track health
         // per actually-dialed `(host, port)`.
         let scheduler = self.host_scheduler.as_deref();
         let result = match validation {
-            Validation::MongoDB => {
-                Box::pin(super::mongodb::validate_mongodb_with_scheduler(
-                    uri,
-                    self.use_lax_tls,
-                    self.allow_internal_ips,
-                    scheduler,
-                ))
-                .await
-            }
-            Validation::MySQL => Box::pin(super::mysql::validate_mysql_with_scheduler(
+            Validation::MongoDB => super::mongodb::validate_mongodb_with_scheduler_sync(
                 uri,
                 self.use_lax_tls,
                 self.allow_internal_ips,
                 scheduler,
-            ))
-            .await
+            ),
+            Validation::MySQL => super::mysql::validate_mysql_with_scheduler_sync(
+                uri,
+                self.use_lax_tls,
+                self.allow_internal_ips,
+                scheduler,
+            )
             .map(|(valid, body)| (valid, body.join("\n"))),
-            Validation::Postgres => Box::pin(super::postgres::validate_postgres_with_scheduler(
+            Validation::Postgres => super::postgres::validate_postgres_with_scheduler_sync(
                 uri,
                 self.use_lax_tls,
                 self.allow_internal_ips,
                 scheduler,
-            ))
-            .await
+            )
             .map(|(valid, body)| (valid, body.join("\n"))),
             Validation::Jdbc => {
-                return match Box::pin(super::jdbc::validate_jdbc_with_scheduler(
+                return match super::jdbc::validate_jdbc_with_scheduler_sync(
                     uri,
                     self.use_lax_tls,
                     self.allow_internal_ips,
                     scheduler,
-                ))
-                .await
-                {
+                ) {
                     Ok(result) => classify_status(result.valid, result.status).body(result.message),
                     Err(_) => ValidationResult::unavailable(ValidationReason::RequestFailed),
                 };
@@ -759,7 +1146,7 @@ impl<'a> ValidationEngine<'a> {
         positive_only(result)
     }
 
-    async fn credential_uri(&self, globals: &Object) -> ValidationResult {
+    fn credential_uri(&self, globals: &Object) -> ValidationResult {
         use super::credential_uri::{
             CredentialUriTarget, classify_credential_uri, smtp_credential_uri,
         };
@@ -767,14 +1154,12 @@ impl<'a> ValidationEngine<'a> {
         let scheme = text(globals, "SCHEME");
         let scheme_hint = (!scheme.is_empty()).then_some(scheme.as_str());
         if let Some(uri) = smtp_credential_uri(&uri, scheme_hint) {
-            return match super::raw::validate_smtp_uri_with_scheduler(
+            return match super::raw::validate_smtp_uri_with_scheduler_sync(
                 &uri,
                 self.use_lax_tls,
                 self.allow_internal_ips,
                 self.host_scheduler.as_deref(),
-            )
-            .await
-            {
+            ) {
                 Ok(result) => classify_status(result.valid, result.status).body(result.body),
                 Err(_) => ValidationResult::unavailable(ValidationReason::RequestFailed),
             };
@@ -786,16 +1171,14 @@ impl<'a> ValidationEngine<'a> {
                     return ValidationResult::unavailable(ValidationReason::InvalidConfiguration)
                         .body("HTTP credential URI validation requires HTTPS".into());
                 }
-                match super::credential_uri::validate_http_credential_uri_with_scheduler(
+                match super::credential_uri::validate_http_credential_uri_with_scheduler_sync(
                     &uri,
                     self.credential_uri_client,
                     self.timeout.unwrap_or_default(),
                     self.retries,
                     self.allow_internal_ips,
                     self.host_scheduler.as_deref(),
-                )
-                .await
-                {
+                ) {
                     Ok((valid, status, body)) => classify_status(valid, status).body(body),
                     Err(_) => ValidationResult::unavailable(ValidationReason::RequestFailed),
                 }
@@ -804,14 +1187,14 @@ impl<'a> ValidationEngine<'a> {
                 ValidationResult::outcome(ValidationOutcome::NotAttempted)
                     .reason(ValidationReason::UnsupportedValidator)
             }
-            CredentialUriTarget::MongoDB(uri) => self.database(&Validation::MongoDB, &uri).await,
-            CredentialUriTarget::MySQL(uri) => self.database(&Validation::MySQL, &uri).await,
-            CredentialUriTarget::Postgres(uri) => self.database(&Validation::Postgres, &uri).await,
-            CredentialUriTarget::Jdbc(uri) => self.database(&Validation::Jdbc, &uri).await,
+            CredentialUriTarget::MongoDB(uri) => self.database(&Validation::MongoDB, &uri),
+            CredentialUriTarget::MySQL(uri) => self.database(&Validation::MySQL, &uri),
+            CredentialUriTarget::Postgres(uri) => self.database(&Validation::Postgres, &uri),
+            CredentialUriTarget::Jdbc(uri) => self.database(&Validation::Jdbc, &uri),
         }
     }
 
-    async fn grpc(
+    fn grpc(
         &self,
         config: &kingfisher_rules::GrpcValidation,
         globals: &Object,
@@ -823,12 +1206,12 @@ impl<'a> ValidationEngine<'a> {
         }
         let globals = with_request_template_globals(globals);
         let mut budget = TemplateWorkBudget::default();
-        let url = match self.url(&request.url, &globals, &mut budget).await {
+        let url = match self.url(&request.url, &globals, &mut budget) {
             Ok(url) => url,
             Err((check, _)) => return *check,
         };
         let _host_permit = match &self.host_scheduler {
-            Some(scheduler) => match scheduler.acquire_if_healthy(&url).await {
+            Some(scheduler) => match scheduler.acquire_if_healthy(&url) {
                 Ok(permit) => permit,
                 Err(err) => {
                     return ValidationResult::unavailable(ValidationReason::RequestFailed)
@@ -846,20 +1229,18 @@ impl<'a> ValidationEngine<'a> {
         ) {
             Ok(request) => request,
             Err(error) => {
-                tracing::debug!(%error, "Failed to prepare gRPC request");
+                log::debug!("Failed to prepare gRPC request error={}", error);
                 return ValidationResult::unavailable(ValidationReason::InvalidConfiguration)
                     .body("Failed to render gRPC request".into());
             }
         };
-        match super::grpc::grpc_unary_call_with_policy(
+        match super::grpc::grpc_unary_call_with_policy_sync(
             &url,
             headers,
             body,
             self.timeout.unwrap_or_default(),
             self.allow_internal_ips,
-        )
-        .await
-        {
+        ) {
             Ok(response) => {
                 if let Some(scheduler) = &self.host_scheduler {
                     scheduler.record_success(&url);
@@ -902,11 +1283,11 @@ impl<'a> ValidationEngine<'a> {
     }
 }
 
-fn remaining_budget(deadline: Option<tokio::time::Instant>) -> Option<Duration> {
+fn remaining_budget(deadline: Option<Instant>) -> Option<Duration> {
     match deadline {
         None => Some(Duration::ZERO),
         Some(deadline) => {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(Instant::now());
             (!remaining.is_zero()).then_some(remaining)
         }
     }
@@ -953,7 +1334,7 @@ fn has_evidence_matcher(matchers: &[ResponseMatcher]) -> bool {
     })
 }
 
-fn request_failure(error: &reqwest::Error) -> ValidationResult {
+fn request_failure(error: &http_client::Error) -> ValidationResult {
     if super::http_validation::error_contains_ssrf_block(error) {
         return ValidationResult::skipped(ValidationReason::TargetBlocked);
     }
@@ -1221,7 +1602,7 @@ mod tests {
             .unwrap();
         let err = client
             .get("http://localhost:9/rebind")
-            .send()
+            .send_async()
             .await
             .expect_err("connect-time SSRF resolver must refuse localhost");
         let result = request_failure(&err);
@@ -1229,43 +1610,25 @@ mod tests {
         assert_eq!(result.reason, Some(ValidationReason::TargetBlocked));
     }
 
-    #[tokio::test]
-    async fn fallback_does_not_probe_secondary_after_primary_exhausts_shared_deadline() {
-        use axum::{Router, routing::get};
-        use std::{
-            net::Ipv4Addr,
-            sync::{
-                Arc,
-                atomic::{AtomicUsize, Ordering},
-            },
-        };
+    #[test]
+    fn fallback_does_not_probe_secondary_after_primary_exhausts_shared_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let primary_calls = Arc::new(AtomicUsize::new(0));
-        let secondary_calls = Arc::new(AtomicUsize::new(0));
-        let primary_seen = Arc::clone(&primary_calls);
-        let secondary_seen = Arc::clone(&secondary_calls);
-        let app = Router::new()
-            .route(
-                "/primary",
-                get(move || {
-                    primary_seen.fetch_add(1, Ordering::SeqCst);
-                    async {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        StatusCode::OK
-                    }
-                }),
-            )
-            .route(
-                "/secondary",
-                get(move || {
-                    secondary_seen.fetch_add(1, Ordering::SeqCst);
-                    async { StatusCode::OK }
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let timeout = Duration::from_millis(60);
+        struct ExpireOnAdmission(AtomicUsize);
+
+        impl HttpRequestGate for ExpireOnAdmission {
+            fn wait(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+                Box::pin(async {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    // Expire the inherited HTTP budget just before sending. The engine
+                    // still has time to retry or fall back if it mishandles the timeout.
+                    super::super::limits::set_worker_deadline(Some(Instant::now()));
+                })
+            }
+        }
+
+        let gate = ExpireOnAdmission(AtomicUsize::new(0));
+        let timeout = Duration::from_secs(30);
         // Mirror direct_revoke's client setup where Client::timeout matches engine timeout.
         let client = Client::builder().no_proxy().timeout(timeout).build().unwrap();
         let parser =
@@ -1280,8 +1643,8 @@ mod tests {
                 "content": {
                     "request": {
                         "method": "GET",
-                        "url": format!("http://{addr}/primary"),
-                        "fallback_urls": [format!("http://{addr}/secondary")],
+                        "url": "http://127.0.0.1/primary",
+                        "fallback_urls": ["http://127.0.0.1/secondary"],
                         "response_matcher": [{"type": "StatusMatch", "status": [200]}]
                     }
                 }
@@ -1291,25 +1654,34 @@ mod tests {
         let rule = Rule::new(rule);
         let engine = ValidationEngine::new(&client, &parser)
             .http_fallbacks(true)
+            .http_request_gate(Some(&gate))
             .allow_internal_ips(true)
             .timeout(timeout)
             .retries(1);
 
-        for _ in 0..5 {
-            let result = engine.validate(&rule, &Object::new()).await;
-            assert_eq!(result.outcome, ValidationOutcome::Unavailable);
-            assert_eq!(result.reason, Some(ValidationReason::DeadlineExceeded));
-        }
-        assert_eq!(primary_calls.load(Ordering::SeqCst), 5);
-        assert_eq!(secondary_calls.load(Ordering::SeqCst), 0);
-        server.abort();
+        // Isolate the thread-local deadline and join the worker before checking attempts.
+        let result = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    engine.validate_direct_sync(
+                        &rule,
+                        &Object::new(),
+                        Some(Instant::now() + timeout),
+                    )
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(result.outcome, ValidationOutcome::Unavailable);
+        assert_eq!(result.reason, Some(ValidationReason::DeadlineExceeded));
+        assert_eq!(gate.0.load(Ordering::SeqCst), 1);
     }
 }
 
 #[cfg(test)]
 mod aws_tests {
     use super::*;
-    use liquid::model::Value;
+    use kingfisher_rules::liquid::model::Value;
     #[test]
     fn static_and_session_rules_bind_their_own_credential_shape() {
         let static_rule =

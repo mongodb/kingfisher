@@ -8,17 +8,15 @@
 
 use std::path::PathBuf;
 
+use crate::cli::ArgSources;
 use crate::cli::CommandLineArgs;
 use crate::cli::commands::output::ReportOutputFormat;
 use crate::cli::commands::scan::{ConfidenceLevel, ScanOperation};
 use crate::cli::config::{KingfisherConfig, parse_str};
 use crate::cli::global::Command;
-use clap::{ArgMatches, CommandFactory, FromArgMatches};
 
-fn parse(argv: &[&str]) -> (CommandLineArgs, ArgMatches) {
-    let matches = CommandLineArgs::command().try_get_matches_from(argv).expect("argv should parse");
-    let args = CommandLineArgs::from_arg_matches(&matches).unwrap();
-    (args, matches)
+fn parse(argv: &[&str]) -> (CommandLineArgs, ArgSources) {
+    CommandLineArgs::try_parse_from_with_sources(argv).expect("argv should parse")
 }
 
 fn into_scan(args: CommandLineArgs) -> crate::cli::commands::scan::ScanArgs {
@@ -109,15 +107,13 @@ fn no_limits_round_trips_and_overrides_individual_budgets() {
     ]);
     let global = args.global_args.clone();
     let scan = into_scan(args);
-    let yaml =
-        super::build_config_yaml(&scan, &global, matches.subcommand_matches("scan").unwrap())
-            .unwrap();
+    let yaml = super::build_config_yaml(&scan, &global, &matches).unwrap();
     let config = parse_str(&yaml).unwrap();
     assert_eq!(config.scan.no_limits, Some(true));
     let (args, matches) = parse(&["kingfisher", "scan", "."]);
     let mut global = args.global_args.clone();
     let mut scan = into_scan(args);
-    super::apply_config(&mut scan, &mut global, &config, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan, &mut global, &config, Some(&matches));
     assert_eq!(scan.content_filtering_args.max_file_size_mb, 1.0);
     assert_eq!(scan.content_filtering_args.max_file_size_bytes(), None);
     assert_eq!(scan.content_filtering_args.archive_depth(), None);
@@ -136,16 +132,14 @@ fn content_and_timeout_options_round_trip_independently() {
         let (args, matches) = parse(&options);
         let global = args.global_args.clone();
         let scan = into_scan(args);
-        let yaml =
-            super::build_config_yaml(&scan, &global, matches.subcommand_matches("scan").unwrap())
-                .unwrap();
+        let yaml = super::build_config_yaml(&scan, &global, &matches).unwrap();
         let config = parse_str(&yaml).unwrap();
         assert_eq!(config.scan.no_limits, content.then_some(true));
         assert_eq!(config.scan.no_timeouts, timeouts.then_some(true));
         let (args, matches) = parse(&["kingfisher", "scan", "."]);
         let mut global = args.global_args.clone();
         let mut scan = into_scan(args);
-        super::apply_config(&mut scan, &mut global, &config, matches.subcommand_matches("scan"));
+        super::apply_config(&mut scan, &mut global, &config, Some(&matches));
         assert_eq!(scan.content_filtering_args.max_file_size_bytes().is_none(), content);
         assert_eq!(scan.content_filtering_args.archive_depth().is_none(), content);
         assert_eq!(
@@ -160,7 +154,7 @@ fn content_and_timeout_options_round_trip_independently() {
     let (args, matches) = parse(&["kingfisher", "scan", ".", "--no-timeouts"]);
     let mut global = args.global_args.clone();
     let mut scan = into_scan(args);
-    super::apply_config(&mut scan, &mut global, &config, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan, &mut global, &config, Some(&matches));
     assert!(scan.no_timeouts, "an explicit CLI option must override configuration");
 }
 
@@ -180,11 +174,108 @@ output:
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
     assert!(!scan_args.no_safe_list);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert_eq!(scan_args.confidence, ConfidenceLevel::High);
     assert!(scan_args.redact);
     assert!(scan_args.no_safe_list);
     assert_eq!(scan_args.output_args.format, ReportOutputFormat::Json);
+}
+
+#[test]
+fn redact_shares_rule_selection_but_keeps_its_own_defaults() {
+    let cfg = parse_str(
+        r#"
+rules:
+  enabled: [team]
+  disabled: [team.old]
+  paths: [custom-rules]
+  load_builtins: false
+scan:
+  confidence: high
+  no_base64: true
+output:
+  path: report.json
+redact:
+  mode: stream
+  resilient: true
+  replacement: '[MASK:{n}]'
+  stats: true
+  max_record_bytes: 2048
+  max_numbered_secrets: 100
+  max_pem_lines: 0
+  max_decode_depth: 3
+"#,
+    )
+    .unwrap();
+    let (args, sources) = parse(&["kingfisher", "redact", "app.log"]);
+    let Command::Redact(mut args) = args.command else { panic!("expected redact") };
+    super::apply_redact_config(&mut args, &cfg, &sources);
+    let rules = args.rule_specifier_args;
+    assert_eq!(rules.rule, ["team"]);
+    assert_eq!(rules.exclude_rule, ["team.old"]);
+    assert_eq!(rules.rules_path, [PathBuf::from("custom-rules")]);
+    assert!(!rules.load_builtins);
+    assert!(args.stream && !args.whole && args.resilient && args.stats);
+    assert_eq!(args.replacement, "[MASK:{n}]");
+    assert_eq!(args.max_record_bytes, Some(2048));
+    assert_eq!(args.max_numbered_secrets, Some(100));
+    assert_eq!(args.max_pem_lines, Some(0));
+    assert_eq!(args.max_decode_depth, Some(3));
+    assert_eq!(args.confidence, ConfidenceLevel::Low);
+    assert!(!args.no_base64);
+    assert!(args.output.is_none());
+}
+
+#[test]
+fn redact_cli_overrides_config_and_combines_explicit_rule_lists() {
+    let cfg = parse_str(
+        r#"
+rules:
+  enabled: [team]
+  disabled: [team.old]
+  load_builtins: false
+redact:
+  mode: whole
+  confidence: high
+  replacement: MASK
+  max_record_bytes: 4096
+  max_decode_depth: 4
+  resilient: false
+  stats: false
+"#,
+    )
+    .unwrap();
+    let (args, sources) = parse(&[
+        "kingfisher",
+        "redact",
+        "--rule",
+        "other",
+        "--exclude-rule",
+        "other.old",
+        "--load-builtins=true",
+        "--line-buffered",
+        "--lossy",
+        "--stats",
+        "--confidence",
+        "low",
+        "--replacement",
+        "[REDACTED]",
+        "--max-record-bytes",
+        "128",
+        "--no-base64",
+    ]);
+    let Command::Redact(mut args) = args.command else { panic!("expected redact") };
+    super::apply_redact_config(&mut args, &cfg, &sources);
+    let rules = args.rule_specifier_args;
+    assert_eq!(rules.rule, ["other", "team"]);
+    assert_eq!(rules.exclude_rule, ["other.old", "team.old"]);
+    assert!(rules.load_builtins);
+    assert!(args.stream && !args.whole && args.resilient && args.stats);
+    assert_eq!(args.confidence, ConfidenceLevel::Low);
+    assert_eq!(args.replacement, "[REDACTED]");
+    assert_eq!(args.max_record_bytes, Some(128));
+    assert!(args.no_base64);
+    assert_eq!(args.max_decode_depth, None);
 }
 
 #[test]
@@ -207,7 +298,7 @@ output:
     // `output_args.output` is still unset.
     assert!(scan_args.validate_audit_log_collisions(None, None).is_ok());
 
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert_eq!(scan_args.output_args.output.as_deref(), Some(path.as_path()));
 
     // After merging, the effective --output collides with --audit-log.
@@ -326,13 +417,47 @@ output:
     ]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     // CLI wins
     assert_eq!(scan_args.confidence, ConfidenceLevel::Low);
     assert_eq!(scan_args.output_args.format, ReportOutputFormat::Toon);
     assert!(scan_args.no_safe_list);
     // Bool with no CLI flag still picks up config
     assert!(scan_args.redact);
+}
+
+#[test]
+fn exclude_tests_and_ignore_expired_certs_respect_config_and_cli_precedence() {
+    let cfg = parse_str(
+        r#"
+filters:
+  exclude_tests: true
+  ignore_expired_certs: true
+"#,
+    )
+    .unwrap();
+    let (args, matches) = parse(&["kingfisher", "scan", "."]);
+    let mut global_args = args.global_args.clone();
+    let mut scan_args = into_scan(args);
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
+    assert!(scan_args.content_filtering_args.exclude_tests);
+    assert!(scan_args.ignore_expired_certs);
+
+    let cfg_false = parse_str(
+        r#"
+filters:
+  exclude_tests: false
+  ignore_expired_certs: false
+"#,
+    )
+    .unwrap();
+    let (args, matches) =
+        parse(&["kingfisher", "scan", "--exclude-tests", "--ignore-expired-certs", "."]);
+    let mut global_args = args.global_args.clone();
+    let mut scan_args = into_scan(args);
+    super::apply_config(&mut scan_args, &mut global_args, &cfg_false, Some(&matches));
+    assert!(scan_args.content_filtering_args.exclude_tests);
+    assert!(scan_args.ignore_expired_certs);
 }
 
 #[test]
@@ -354,7 +479,7 @@ filters:
     ]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert!(scan_args.skip_word.contains(&"FROM_CLI".to_string()));
     assert!(scan_args.skip_word.contains(&"FROM_CONFIG".to_string()));
     assert!(scan_args.content_filtering_args.exclude.contains(&"vendor/".to_string()));
@@ -372,7 +497,7 @@ rules:
     let (args, matches) = parse(&["kingfisher", "scan", "--rule", "default", "."]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert!(scan_args.rules.rule.contains(&"default".to_string()));
     assert!(scan_args.rules.rule.contains(&"custom".to_string()));
 
@@ -382,7 +507,7 @@ rules:
     let (args, matches) = parse(&["kingfisher", "scan", "."]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert_eq!(scan_args.rules.rule, vec!["custom".to_string()]);
 }
 
@@ -397,7 +522,7 @@ rules:
         parse(&["kingfisher", "scan", "--exclude-rule", "betterleaks.openai-api-key", "."]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
 
     assert_eq!(
         scan_args.rules.exclude_rule,
@@ -426,7 +551,7 @@ fn cli_rule_and_exclude_rule_flags_are_repeated_and_preserved() {
         &mut scan_args,
         &mut global_args,
         &crate::cli::config::KingfisherConfig::default(),
-        matches.subcommand_matches("scan"),
+        Some(&matches),
     );
 
     assert_eq!(
@@ -454,7 +579,7 @@ rules:
     let (args, matches) = parse(&["kingfisher", "scan", "."]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert!(!scan_args.rule_cache.enabled(), "config rules.cache=false should disable cache");
 
     let cfg = parse_str(
@@ -467,7 +592,7 @@ rules:
     let (args, matches) = parse(&["kingfisher", "scan", "--no-rule-cache", "."]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert!(!scan_args.rule_cache.enabled(), "CLI --no-rule-cache should beat config");
 
     let cfg = parse_str(
@@ -480,7 +605,7 @@ rules:
     let (args, matches) = parse(&["kingfisher", "scan", "--rule-cache", "."]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert!(scan_args.rule_cache.enabled(), "CLI --rule-cache should beat config");
 }
 
@@ -496,7 +621,7 @@ validation:
         parse(&["kingfisher", "scan", "--validation-rps-rule", "betterleaks.gcp=2.0", "."]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert!(scan_args.validation_rps_rule.contains(&"betterleaks.gcp=2.0".to_string()));
     assert!(scan_args.validation_rps_rule.contains(&"betterleaks.aws=1.5".to_string()));
 }
@@ -516,7 +641,7 @@ alerts:
     let (args, matches) = parse(&["kingfisher", "scan", "."]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert_eq!(scan_args.alert_min_confidence, ConfidenceLevel::High);
     assert!(scan_args.alert_include_secret);
     assert_eq!(scan_args.alert_detail, crate::alerts::AlertDetail::Summary);
@@ -544,7 +669,7 @@ alerts:
     ]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert_eq!(scan_args.alert_min_confidence, ConfidenceLevel::Low);
     assert_eq!(scan_args.alert_finding_filter, crate::alerts::AlertFindingFilter::ExcludeInactive);
 }
@@ -585,12 +710,8 @@ fn config_init_round_trips_supplied_flags_only() {
         "--enable-internal-ips-for",
         "acme.internal",
     ];
-    let matches = CommandLineArgs::command().try_get_matches_from(argv).unwrap();
-    let parsed = CommandLineArgs::from_arg_matches(&matches).unwrap();
+    let (parsed, init_matches) = CommandLineArgs::try_parse_from_with_sources(argv).unwrap();
     let global_args = parsed.global_args.clone();
-
-    let init_matches =
-        matches.subcommand_matches("config").unwrap().subcommand_matches("init").unwrap();
 
     // Recover the ScanArgs from the parsed `Config(Init(...))` branch.
     let scan_args = match parsed.command {
@@ -600,7 +721,7 @@ fn config_init_round_trips_supplied_flags_only() {
         _ => panic!("expected config init"),
     };
 
-    let yaml = super::build_config_yaml(&scan_args, &global_args, init_matches).unwrap();
+    let yaml = super::build_config_yaml(&scan_args, &global_args, &init_matches).unwrap();
     let cfg = parse_str(&yaml).expect("emitted YAML must round-trip");
 
     // Exact set of keys that should be present.
@@ -644,9 +765,7 @@ fn path_selection_policy_round_trips_and_merges_with_cli_selection() {
     ]);
     let global = args.global_args.clone();
     let mut scan = into_scan(args);
-    let yaml =
-        super::build_config_yaml(&scan, &global, matches.subcommand_matches("scan").unwrap())
-            .unwrap();
+    let yaml = super::build_config_yaml(&scan, &global, &matches).unwrap();
     let config = parse_str(&yaml).unwrap();
     assert_eq!(config.filters.path_prefixes, ["configs/"]);
     assert_eq!(config.filters.skip_path_prefixes, ["configs/generated/"]);
@@ -655,7 +774,7 @@ fn path_selection_policy_round_trips_and_merges_with_cli_selection() {
     let config =
         parse_str("filters:\n  path_prefixes: [deploy/]\n  file_extensions: [json]\n").unwrap();
     let mut global = global;
-    super::apply_config(&mut scan, &mut global, &config, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan, &mut global, &config, Some(&matches));
     assert_eq!(
         scan.content_filtering_args.path_selection.include_prefixes,
         ["configs/", "deploy/"]
@@ -682,11 +801,8 @@ fn config_init_preserves_raw_api_url_strings() {
         "--gitlab-api-url",
         "https://gitlab.corp.example.com",
     ];
-    let matches = CommandLineArgs::command().try_get_matches_from(argv).unwrap();
-    let parsed = CommandLineArgs::from_arg_matches(&matches).unwrap();
+    let (parsed, init_matches) = CommandLineArgs::try_parse_from_with_sources(argv).unwrap();
     let global_args = parsed.global_args.clone();
-    let init_matches =
-        matches.subcommand_matches("config").unwrap().subcommand_matches("init").unwrap();
     let scan_args = match parsed.command {
         Command::Config(c) => match c.command {
             crate::cli::commands::config_command::ConfigSubcommand::Init(args) => args.scan_args,
@@ -694,7 +810,7 @@ fn config_init_preserves_raw_api_url_strings() {
         _ => panic!("expected config init"),
     };
 
-    let yaml = super::build_config_yaml(&scan_args, &global_args, init_matches).unwrap();
+    let yaml = super::build_config_yaml(&scan_args, &global_args, &init_matches).unwrap();
     let cfg = parse_str(&yaml).expect("emitted YAML must round-trip");
 
     assert_eq!(
@@ -716,18 +832,15 @@ fn config_init_preserves_raw_api_url_strings() {
         "--github-api-url",
         "https://ghe.corp.example.com/api/v3/",
     ];
-    let matches = CommandLineArgs::command().try_get_matches_from(argv).unwrap();
-    let parsed = CommandLineArgs::from_arg_matches(&matches).unwrap();
+    let (parsed, init_matches) = CommandLineArgs::try_parse_from_with_sources(argv).unwrap();
     let global_args = parsed.global_args.clone();
-    let init_matches =
-        matches.subcommand_matches("config").unwrap().subcommand_matches("init").unwrap();
     let scan_args = match parsed.command {
         Command::Config(c) => match c.command {
             crate::cli::commands::config_command::ConfigSubcommand::Init(args) => args.scan_args,
         },
         _ => panic!("expected config init"),
     };
-    let yaml = super::build_config_yaml(&scan_args, &global_args, init_matches).unwrap();
+    let yaml = super::build_config_yaml(&scan_args, &global_args, &init_matches).unwrap();
     let cfg = parse_str(&yaml).expect("emitted YAML must round-trip");
     assert_eq!(
         cfg.git.github_api_url.as_deref(),
@@ -742,12 +855,8 @@ fn config_init_with_no_flags_emits_placeholder_comment() {
     // emitted file should still be valid YAML / a clear no-op rather
     // than a bare `{}`.
     let argv = &["kingfisher", "config", "init"];
-    let matches = CommandLineArgs::command().try_get_matches_from(argv).unwrap();
-    let parsed = CommandLineArgs::from_arg_matches(&matches).unwrap();
+    let (parsed, init_matches) = CommandLineArgs::try_parse_from_with_sources(argv).unwrap();
     let global_args = parsed.global_args.clone();
-
-    let init_matches =
-        matches.subcommand_matches("config").unwrap().subcommand_matches("init").unwrap();
 
     let scan_args = match parsed.command {
         Command::Config(c) => match c.command {
@@ -756,7 +865,7 @@ fn config_init_with_no_flags_emits_placeholder_comment() {
         _ => panic!("expected config init"),
     };
 
-    let yaml = super::build_config_yaml(&scan_args, &global_args, init_matches).unwrap();
+    let yaml = super::build_config_yaml(&scan_args, &global_args, &init_matches).unwrap();
     assert!(yaml.contains("no flags supplied"), "expected no-op header, got:\n{yaml}");
     assert!(!yaml.trim().ends_with("{}"));
 }
@@ -777,7 +886,7 @@ global:
         parse(&["kingfisher", "scan", ".", "--enable-internal-ips-for", "acme.internal"]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert_eq!(global_args.tls_mode, crate::cli::global::TlsMode::Lax);
     assert!(global_args.allow_internal_ips);
     assert!(global_args.enable_rule_internal_ips);
@@ -808,7 +917,7 @@ git:
     ]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert_eq!(
         scan_args.input_specifier_args.github_api_url.as_str(),
         "https://ghe-from-cli.example.com/api/v3/",
@@ -828,7 +937,7 @@ git:
     let (args, matches) = parse(&["kingfisher", "scan", "github", "--organization", "my-org"]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert_eq!(
         scan_args.input_specifier_args.github_api_url.as_str(),
         "https://ghe-from-config.example.com/api/v3/",
@@ -854,7 +963,7 @@ git:
     ]);
     let mut global_args = args.global_args.clone();
     let mut scan_args = into_scan(args);
-    super::apply_config(&mut scan_args, &mut global_args, &cfg, matches.subcommand_matches("scan"));
+    super::apply_config(&mut scan_args, &mut global_args, &cfg, Some(&matches));
     assert_eq!(
         scan_args.input_specifier_args.gitlab_api_url.as_str(),
         "https://gitlab-from-cli.example.com/",

@@ -1,29 +1,27 @@
 use std::{
-    net::{IpAddr, SocketAddr},
+    io::{Read, Write},
+    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow};
 use aws_lc_rs::rsa::{OAEP_SHA1_MGF1SHA1, OaepPublicEncryptingKey, PublicEncryptingKey};
+use kingfisher_core::{hex, url::Url};
+use kingfisher_rules::crypto::pem;
+use log::debug;
 use percent_encoding::percent_decode_str;
 use rustls::pki_types::ServerName;
-use sha1::{Digest as _, Sha1};
-use sha2::Sha256;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
-    time::error::Elapsed,
-};
-use tracing::debug;
-use url::Url;
 
 use super::host_scheduler::{HostScheduler, TcpConnectError};
+use super::http_client;
 use super::http_validation::{
-    PermanentDnsError, SSRF_BLOCKED_MESSAGE, SsrfBlockedError, resolve_host_addresses,
+    PermanentDnsError, SSRF_BLOCKED_MESSAGE, SsrfBlockedError, resolve_host_addresses_sync,
 };
-use super::limits::timeout;
-use super::raw::tls_connector_with_options;
+use super::limits::effective_timeout;
+use super::raw::{
+    DeadlineRef, DynStream, SyncStream, connect_rustls_stream, tls_client_config_with_options,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PACKET_SIZE: usize = 16 * 1024 * 1024;
@@ -333,9 +331,7 @@ pub fn parse_mysql_url(mysql_url: &str) -> Result<MysqlUrl> {
 }
 
 pub fn generate_mysql_cache_key(mysql_url: &str) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(mysql_url.as_bytes());
-    format!("MySQL:{}", hex::encode(hasher.finalize()))
+    format!("MySQL:{}", hex::encode(super::crypto_hash::sha1(mysql_url.as_bytes())))
 }
 
 fn is_local_host(host: &str) -> bool {
@@ -372,20 +368,59 @@ fn targets_localhost(opts: &MysqlUrl) -> bool {
     is_local_host(&opts.host)
 }
 
-trait MysqlIo: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> MysqlIo for T {}
+#[derive(Debug)]
+struct MysqlTimeoutError;
 
-/// Lightweight async MySQL v10 wire-protocol client used by both validation and access-map.
+impl std::fmt::Display for MysqlTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MySQL operation timed out")
+    }
+}
+
+impl std::error::Error for MysqlTimeoutError {}
+
+fn is_io_timeout(err: &std::io::Error) -> bool {
+    matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+}
+
+fn is_mysql_timeout(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.is::<MysqlTimeoutError>()
+            || cause.downcast_ref::<std::io::Error>().is_some_and(is_io_timeout)
+    })
+}
+
+fn remaining_deadline(deadline: Option<Instant>) -> Result<Option<Duration>> {
+    match deadline {
+        None => Ok(None),
+        Some(dl) => {
+            let now = Instant::now();
+            if now >= dl {
+                Err(anyhow::Error::new(MysqlTimeoutError))
+            } else {
+                Ok(Some((dl - now).max(Duration::from_millis(1))))
+            }
+        }
+    }
+}
+
+/// Lightweight synchronous MySQL v10 wire-protocol client used by both validation and access-map.
 #[doc(hidden)]
 pub struct MysqlClient {
-    stream: Box<dyn MysqlIo>,
+    stream: Option<DynStream>,
     seq: u8,
     caps: u32,
+    io_timeout: Option<Duration>,
 }
 
 impl MysqlClient {
     pub async fn connect(opts: &MysqlUrl, lax_tls: bool) -> Result<Self> {
-        Self::connect_with_state(opts, lax_tls, None, None).await
+        let opts = opts.clone();
+        http_client::spawn_blocking_future(move || Self::connect_sync(&opts, lax_tls)).await
+    }
+
+    pub fn connect_sync(opts: &MysqlUrl, lax_tls: bool) -> Result<Self> {
+        Self::connect_with_state_sync(opts, lax_tls, None, None, None)
     }
 
     /// Resolves the target MySQL host under the SSRF policy and connects using
@@ -395,45 +430,89 @@ impl MysqlClient {
         lax_tls: bool,
         allow_internal_ips: bool,
     ) -> Result<Self> {
-        if opts.host.is_empty() {
-            return Err(anyhow!("Unix-socket MySQL connections are not supported"));
-        }
-        let pinned_addrs = resolve_host_addresses(&opts.host, opts.port, allow_internal_ips)
-            .await
-            .map_err(|e| {
-                if e.downcast_ref::<SsrfBlockedError>().is_some() {
-                    anyhow!("{SSRF_BLOCKED_MESSAGE}: {e}")
-                } else {
-                    anyhow!("MySQL DNS resolution failed: {e}")
-                }
-            })?;
-        Self::connect_with_state(opts, lax_tls, Some(&pinned_addrs), None).await
+        let opts = opts.clone();
+        http_client::spawn_blocking_future(move || {
+            Self::connect_with_policy_sync(&opts, lax_tls, allow_internal_ips)
+        })
+        .await
     }
 
-    async fn connect_with_state(
+    /// Synchronous counterpart to [`Self::connect_with_policy`].
+    pub fn connect_with_policy_sync(
         opts: &MysqlUrl,
         lax_tls: bool,
-        pinned_addrs: Option<&[SocketAddr]>,
-        tcp_connected: Option<&AtomicBool>,
+        allow_internal_ips: bool,
     ) -> Result<Self> {
         if opts.host.is_empty() {
             return Err(anyhow!("Unix-socket MySQL connections are not supported"));
         }
-        let tcp = match pinned_addrs {
-            Some(addrs) => TcpStream::connect(addrs).await,
-            None => TcpStream::connect((opts.host.as_str(), opts.port)).await,
+        let pinned_addrs = resolve_host_addresses_sync(&opts.host, opts.port, allow_internal_ips)
+            .map_err(|e| {
+            if e.downcast_ref::<SsrfBlockedError>().is_some() {
+                anyhow!("{SSRF_BLOCKED_MESSAGE}: {e}")
+            } else {
+                anyhow!("MySQL DNS resolution failed: {e}")
+            }
+        })?;
+        Self::connect_with_state_sync(opts, lax_tls, Some(&pinned_addrs), None, None)
+    }
+
+    /// Set read/write timeouts on the underlying socket.
+    pub fn set_io_timeout(&mut self, timeout: Option<Duration>) {
+        self.io_timeout = timeout;
+        if let Some(stream) = &self.stream {
+            stream.set_io_timeout(timeout);
         }
-        .map_err(|e| anyhow::Error::new(TcpConnectError(format!("TCP connect failed: {e}"))))?;
+    }
+
+    fn connect_with_state_sync(
+        opts: &MysqlUrl,
+        lax_tls: bool,
+        pinned_addrs: Option<&[SocketAddr]>,
+        tcp_connected: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
+        if opts.host.is_empty() {
+            return Err(anyhow!("Unix-socket MySQL connections are not supported"));
+        }
+        let resolved: Vec<SocketAddr>;
+        let addrs: &[SocketAddr] = match pinned_addrs {
+            Some(addrs) => addrs,
+            None => {
+                resolved = (opts.host.as_str(), opts.port)
+                    .to_socket_addrs()
+                    .map_err(|e| {
+                        anyhow::Error::new(TcpConnectError(format!("TCP connect failed: {e}")))
+                    })?
+                    .collect();
+                &resolved
+            }
+        };
+        let tcp = http_client::connect_tcp_with_timeout(addrs, remaining_deadline(deadline)?)
+            .map_err(|e| {
+                if is_io_timeout(&e) {
+                    anyhow::Error::new(MysqlTimeoutError)
+                } else {
+                    anyhow::Error::new(TcpConnectError(format!("TCP connect failed: {e}")))
+                }
+            })?;
         if let Some(flag) = tcp_connected {
             flag.store(true, Ordering::Release);
         }
         let _ = tcp.set_nodelay(true);
-        Self::handshake(tcp, opts, lax_tls).await
+        Self::handshake_sync(tcp, opts, lax_tls, deadline)
     }
 
-    async fn handshake(tcp: TcpStream, opts: &MysqlUrl, lax_tls: bool) -> Result<Self> {
-        let mut stream: Box<dyn MysqlIo> = Box::new(tcp);
-        let (seq, greeting) = read_packet(&mut *stream).await?;
+    fn handshake_sync(
+        mut tcp: TcpStream,
+        opts: &MysqlUrl,
+        lax_tls: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
+        let (seq, greeting) = {
+            let mut bounded = DeadlineRef::new(&mut tcp, deadline);
+            read_packet(&mut bounded)?
+        };
         let mut next_seq = seq.wrapping_add(1);
 
         let hs = parse_handshake_v10(&greeting)?;
@@ -463,31 +542,37 @@ impl MysqlClient {
             }
         };
 
-        if use_tls {
+        let mut stream: DynStream = if use_tls {
             client_caps |= CLIENT_SSL;
             let mut ssl_req = Vec::with_capacity(32);
             ssl_req.extend_from_slice(&client_caps.to_le_bytes());
             ssl_req.extend_from_slice(&(MAX_PACKET_SIZE as u32).to_le_bytes());
             ssl_req.push(45); // utf8mb4_0900_ai_ci / utf8mb4
             ssl_req.extend_from_slice(&[0u8; 23]);
-            write_packet(&mut *stream, next_seq, &ssl_req).await?;
+            tcp.set_io_timeout(remaining_deadline(deadline)?);
+            write_packet(&mut tcp, next_seq, &ssl_req)?;
             next_seq = next_seq.wrapping_add(1);
 
             // Honor the caller's strict/lax TLS policy; never weaken strict TLS for
             // PREFERRED/REQUIRED. VERIFY_CA verifies the CA chain without hostname identity;
             // all other strict TLS modes verify both CA chain and hostname identity.
             let verify_hostname = !matches!(opts.ssl_mode, MysqlSslMode::VerifyCa);
-            let connector =
-                tls_connector_with_options(lax_tls, verify_hostname, opts.built_in_roots)?;
+            let config =
+                tls_client_config_with_options(lax_tls, verify_hostname, opts.built_in_roots)?;
             let server_name = ServerName::try_from(opts.host.clone())
                 .map_err(|_| anyhow!("invalid TLS server name: {}", opts.host))?;
-            // Upgrade the raw stream via Box<dyn MysqlIo> (works directly with tokio_rustls).
-            let tls = connector
-                .connect(server_name, stream)
-                .await
-                .map_err(|e| anyhow!("MySQL TLS handshake failed: {e}"))?;
-            stream = Box::new(tls);
-        }
+            tcp.set_io_timeout(remaining_deadline(deadline)?);
+            let tls = connect_rustls_stream(config, server_name, tcp, deadline).map_err(|e| {
+                if is_mysql_timeout(&e) {
+                    anyhow::Error::new(MysqlTimeoutError)
+                } else {
+                    anyhow!("MySQL TLS handshake failed: {e}")
+                }
+            })?;
+            Box::new(tls)
+        } else {
+            Box::new(tcp)
+        };
 
         let mut plugin = if hs.plugin_name.is_empty() {
             "mysql_native_password".to_string()
@@ -523,18 +608,29 @@ impl MysqlClient {
             resp.push(0);
         }
 
-        write_packet(&mut *stream, next_seq, &resp).await?;
+        {
+            let mut bounded = DeadlineRef::new(&mut *stream, deadline);
+            write_packet(&mut bounded, next_seq, &resp)?;
+        }
 
         // Authentication exchange loop (bounded to avoid infinite challenge loops).
         for _ in 0..8 {
-            let (srv_seq, pkt) = read_packet(&mut *stream).await?;
+            let (srv_seq, pkt) = {
+                let mut bounded = DeadlineRef::new(&mut *stream, deadline);
+                read_packet(&mut bounded)?
+            };
             next_seq = srv_seq.wrapping_add(1);
             if pkt.is_empty() {
                 return Err(anyhow!("empty MySQL authentication packet"));
             }
             match pkt[0] {
                 0x00 => {
-                    return Ok(Self { stream, seq: 0, caps: client_caps });
+                    return Ok(Self {
+                        stream: Some(stream),
+                        seq: 0,
+                        caps: client_caps,
+                        io_timeout: None,
+                    });
                 }
                 0xFF => return Err(parse_err_packet(&pkt)),
                 0xFE => {
@@ -546,7 +642,8 @@ impl MysqlClient {
                     scramble = raw_scramble.strip_suffix(&[0]).unwrap_or(raw_scramble).to_vec();
                     let switched =
                         compute_auth_response(&plugin, &opts.password, &scramble, use_tls)?;
-                    write_packet(&mut *stream, next_seq, &switched).await?;
+                    let mut bounded = DeadlineRef::new(&mut *stream, deadline);
+                    write_packet(&mut bounded, next_seq, &switched)?;
                 }
                 0x01 => {
                     // AuthMoreData (caching_sha2_password)
@@ -563,11 +660,13 @@ impl MysqlClient {
                             if use_tls {
                                 let mut plain = opts.password.as_bytes().to_vec();
                                 plain.push(0);
-                                write_packet(&mut *stream, next_seq, &plain).await?;
+                                let mut bounded = DeadlineRef::new(&mut *stream, deadline);
+                                write_packet(&mut bounded, next_seq, &plain)?;
                             } else {
                                 // Request server's RSA public key (0x02).
-                                write_packet(&mut *stream, next_seq, &[0x02]).await?;
-                                let (key_seq, key_pkt) = read_packet(&mut *stream).await?;
+                                let mut bounded = DeadlineRef::new(&mut *stream, deadline);
+                                write_packet(&mut bounded, next_seq, &[0x02])?;
+                                let (key_seq, key_pkt) = read_packet(&mut bounded)?;
                                 next_seq = key_seq.wrapping_add(1);
                                 if key_pkt.first() == Some(&0xFF) {
                                     return Err(parse_err_packet(&key_pkt));
@@ -583,7 +682,7 @@ impl MysqlClient {
                                     &opts.password,
                                     &scramble,
                                 )?;
-                                write_packet(&mut *stream, next_seq, &encrypted).await?;
+                                write_packet(&mut bounded, next_seq, &encrypted)?;
                             }
                         }
                         code => {
@@ -602,13 +701,46 @@ impl MysqlClient {
 
     /// Execute a SQL query using `COM_QUERY` and return all text rows.
     pub async fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let Some(stream) = self.stream.take() else {
+            return Err(anyhow!("MySQL connection is closed or unavailable"));
+        };
+        let mut temp = Self {
+            stream: Some(stream),
+            seq: self.seq,
+            caps: self.caps,
+            io_timeout: self.io_timeout,
+        };
+        let sql = sql.to_owned();
+        let (temp, result) = http_client::spawn_blocking_future(move || {
+            let result = temp.query_rows_sync(&sql);
+            (temp, result)
+        })
+        .await;
+        self.stream = temp.stream;
+        self.seq = temp.seq;
+        result
+    }
+
+    /// Synchronous counterpart to [`Self::query_rows`].
+    pub fn query_rows_sync(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        const MAX_MYSQL_COLUMNS: usize = 4_096;
+        const MAX_MYSQL_QUERY_ROWS: usize = 100_000;
+        const MAX_MYSQL_QUERY_BYTES: usize = 16 * 1024 * 1024;
+
+        let deadline = self.io_timeout.and_then(effective_timeout).map(|d| Instant::now() + d);
+        let stream = self
+            .stream
+            .as_deref_mut()
+            .ok_or_else(|| anyhow!("MySQL connection is closed or unavailable"))?;
+        let mut bounded = DeadlineRef::new(stream, deadline);
+
         self.seq = 0;
         let mut cmd = Vec::with_capacity(1 + sql.len());
         cmd.push(0x03); // COM_QUERY
         cmd.extend_from_slice(sql.as_bytes());
-        write_packet(&mut *self.stream, self.seq, &cmd).await?;
+        write_packet(&mut bounded, self.seq, &cmd)?;
 
-        let (_, first) = read_packet(&mut *self.stream).await?;
+        let (_, first) = read_packet(&mut bounded)?;
         if first.is_empty() {
             return Err(anyhow!("empty MySQL query response"));
         }
@@ -621,30 +753,39 @@ impl MysqlClient {
         let (col_count, _) = read_lenenc_int(&first)?;
         let col_count = usize::try_from(col_count)
             .map_err(|_| anyhow!("MySQL column count overflow: {col_count}"))?;
+        if col_count > MAX_MYSQL_COLUMNS {
+            return Err(anyhow!(
+                "MySQL query result exceeded {MAX_MYSQL_COLUMNS} column limit ({col_count})"
+            ));
+        }
 
-        // Read column definitions.
+        let mut total_bytes = first.len();
+
+        // Read column definitions under the same aggregate byte budget and deadline.
         for _ in 0..col_count {
-            let (_, pkt) = read_packet(&mut *self.stream).await?;
+            let (_, pkt) = read_packet(&mut bounded)?;
             if pkt.first() == Some(&0xFF) {
                 return Err(parse_err_packet(&pkt));
+            }
+            total_bytes = total_bytes.saturating_add(pkt.len());
+            if total_bytes > MAX_MYSQL_QUERY_BYTES {
+                return Err(anyhow!(
+                    "MySQL query result exceeded {MAX_MYSQL_QUERY_BYTES} byte limit"
+                ));
             }
         }
 
         // Read intermediate EOF packet unless CLIENT_DEPRECATE_EOF was negotiated.
         if (self.caps & CLIENT_DEPRECATE_EOF) == 0 {
-            let (_, eof) = read_packet(&mut *self.stream).await?;
+            let (_, eof) = read_packet(&mut bounded)?;
             if eof.first() == Some(&0xFF) {
                 return Err(parse_err_packet(&eof));
             }
         }
 
-        const MAX_MYSQL_QUERY_ROWS: usize = 100_000;
-        const MAX_MYSQL_QUERY_BYTES: usize = 16 * 1024 * 1024;
-
         let mut rows = Vec::new();
-        let mut total_bytes = 0usize;
         loop {
-            let (_, pkt) = read_packet(&mut *self.stream).await?;
+            let (_, pkt) = read_packet(&mut bounded)?;
             if pkt.is_empty() {
                 return Err(anyhow!("empty MySQL row packet"));
             }
@@ -668,7 +809,7 @@ impl MysqlClient {
                     "MySQL query result exceeded {MAX_MYSQL_QUERY_BYTES} byte limit"
                 ));
             }
-            let mut row = Vec::with_capacity(col_count);
+            let mut row = Vec::with_capacity(col_count.min(64));
             let mut pos = 0usize;
             for _ in 0..col_count {
                 if pos >= pkt.len() {
@@ -699,9 +840,16 @@ impl MysqlClient {
         Ok(rows)
     }
 
-    pub async fn disconnect(mut self) -> Result<()> {
-        let _ = write_packet(&mut *self.stream, 0, &[0x01]).await; // COM_QUIT
-        let _ = self.stream.shutdown().await;
+    pub async fn disconnect(self) -> Result<()> {
+        http_client::spawn_blocking_future(move || self.disconnect_sync()).await
+    }
+
+    pub fn disconnect_sync(mut self) -> Result<()> {
+        if let Some(mut stream) = self.stream.take() {
+            stream.set_write_timeout_raw(Some(Duration::from_millis(100)));
+            let _ = write_packet(&mut *stream, 0, &[0x01]); // COM_QUIT
+            stream.shutdown_both();
+        }
         Ok(())
     }
 }
@@ -773,21 +921,15 @@ fn compute_auth_response(
     }
     match plugin {
         "mysql_native_password" => {
-            let stage1 = Sha1::digest(password.as_bytes());
-            let stage2 = Sha1::digest(stage1);
-            let mut h = Sha1::new();
-            h.update(scramble);
-            h.update(stage2);
-            let mixed = h.finalize();
+            let stage1 = super::crypto_hash::sha1(password.as_bytes());
+            let stage2 = super::crypto_hash::sha1(&stage1);
+            let mixed = super::crypto_hash::sha1_parts(&[scramble, &stage2]);
             Ok(stage1.iter().zip(mixed.iter()).map(|(a, b)| a ^ b).collect())
         }
         "caching_sha2_password" => {
-            let stage1 = Sha256::digest(password.as_bytes());
-            let stage2 = Sha256::digest(stage1);
-            let mut h = Sha256::new();
-            h.update(stage2);
-            h.update(scramble);
-            let mixed = h.finalize();
+            let stage1 = super::crypto_hash::sha256(password.as_bytes());
+            let stage2 = super::crypto_hash::sha256(&stage1);
+            let mixed = super::crypto_hash::sha256_parts(&[&stage2, scramble]);
             Ok(stage1.iter().zip(mixed.iter()).map(|(a, b)| a ^ b).collect())
         }
         "mysql_clear_password" => {
@@ -839,12 +981,18 @@ fn parse_err_packet(pkt: &[u8]) -> anyhow::Error {
     anyhow!("MySQL error {code}: {msg}")
 }
 
-async fn read_packet<R: AsyncRead + Unpin + ?Sized>(stream: &mut R) -> Result<(u8, Vec<u8>)> {
+fn read_packet<R: Read + ?Sized>(stream: &mut R) -> Result<(u8, Vec<u8>)> {
     let mut payload = Vec::new();
     let mut last_seq;
     loop {
         let mut header = [0u8; 4];
-        stream.read_exact(&mut header).await.map_err(|e| anyhow!("MySQL read failed: {e}"))?;
+        stream.read_exact(&mut header).map_err(|e| {
+            if is_io_timeout(&e) {
+                anyhow::Error::new(MysqlTimeoutError)
+            } else {
+                anyhow!("MySQL read failed: {e}")
+            }
+        })?;
         let len = (header[0] as usize) | ((header[1] as usize) << 8) | ((header[2] as usize) << 16);
         last_seq = header[3];
         if payload.len().saturating_add(len) > MAX_PACKET_SIZE {
@@ -853,10 +1001,13 @@ async fn read_packet<R: AsyncRead + Unpin + ?Sized>(stream: &mut R) -> Result<(u
         let start = payload.len();
         payload.resize(start + len, 0);
         if len > 0 {
-            stream
-                .read_exact(&mut payload[start..])
-                .await
-                .map_err(|e| anyhow!("MySQL read payload failed: {e}"))?;
+            stream.read_exact(&mut payload[start..]).map_err(|e| {
+                if is_io_timeout(&e) {
+                    anyhow::Error::new(MysqlTimeoutError)
+                } else {
+                    anyhow!("MySQL read payload failed: {e}")
+                }
+            })?;
         }
         if len < 0xFF_FFFF {
             break;
@@ -865,11 +1016,7 @@ async fn read_packet<R: AsyncRead + Unpin + ?Sized>(stream: &mut R) -> Result<(u
     Ok((last_seq, payload))
 }
 
-async fn write_packet<W: AsyncWrite + Unpin + ?Sized>(
-    stream: &mut W,
-    mut seq: u8,
-    payload: &[u8],
-) -> Result<()> {
+fn write_packet<W: Write + ?Sized>(stream: &mut W, mut seq: u8, payload: &[u8]) -> Result<()> {
     let mut offset = 0usize;
     loop {
         let chunk_len = (payload.len() - offset).min(0xFF_FFFF);
@@ -879,12 +1026,21 @@ async fn write_packet<W: AsyncWrite + Unpin + ?Sized>(
             ((chunk_len >> 16) & 0xFF) as u8,
             seq,
         ];
-        stream.write_all(&header).await.map_err(|e| anyhow!("MySQL write header failed: {e}"))?;
+        stream.write_all(&header).map_err(|e| {
+            if is_io_timeout(&e) {
+                anyhow::Error::new(MysqlTimeoutError)
+            } else {
+                anyhow!("MySQL write header failed: {e}")
+            }
+        })?;
         if chunk_len > 0 {
-            stream
-                .write_all(&payload[offset..offset + chunk_len])
-                .await
-                .map_err(|e| anyhow!("MySQL write payload failed: {e}"))?;
+            stream.write_all(&payload[offset..offset + chunk_len]).map_err(|e| {
+                if is_io_timeout(&e) {
+                    anyhow::Error::new(MysqlTimeoutError)
+                } else {
+                    anyhow!("MySQL write payload failed: {e}")
+                }
+            })?;
         }
         offset += chunk_len;
         seq = seq.wrapping_add(1);
@@ -892,7 +1048,13 @@ async fn write_packet<W: AsyncWrite + Unpin + ?Sized>(
             break;
         }
     }
-    stream.flush().await.map_err(|e| anyhow!("MySQL flush failed: {e}"))?;
+    stream.flush().map_err(|e| {
+        if is_io_timeout(&e) {
+            anyhow::Error::new(MysqlTimeoutError)
+        } else {
+            anyhow!("MySQL flush failed: {e}")
+        }
+    })?;
     Ok(())
 }
 
@@ -936,10 +1098,24 @@ pub async fn validate_mysql(
     lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<(bool, Vec<String>)> {
-    validate_mysql_with_scheduler(mysql_url, lax_tls, allow_internal_ips, None).await
+    let mysql_url = mysql_url.to_string();
+    http_client::spawn_blocking_future(move || {
+        validate_mysql_sync(&mysql_url, lax_tls, allow_internal_ips)
+    })
+    .await
 }
 
-pub(crate) async fn validate_mysql_with_scheduler(
+/// Synchronous counterpart to [`validate_mysql`].
+#[doc(hidden)]
+pub fn validate_mysql_sync(
+    mysql_url: &str,
+    lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<(bool, Vec<String>)> {
+    validate_mysql_with_scheduler_sync(mysql_url, lax_tls, allow_internal_ips, None)
+}
+
+pub(crate) fn validate_mysql_with_scheduler_sync(
     mysql_url: &str,
     lax_tls: bool,
     allow_internal_ips: bool,
@@ -955,7 +1131,7 @@ pub(crate) async fn validate_mysql_with_scheduler(
     // SSRF gate: resolve and pin the verified addresses *before* consulting
     // the host scheduler or dialing TCP so private targets are never masked by
     // an open circuit breaker and cannot rebind between DNS check and connect.
-    let pinned_addrs = match resolve_host_addresses(&opts.host, opts.port, allow_internal_ips).await
+    let pinned_addrs = match resolve_host_addresses_sync(&opts.host, opts.port, allow_internal_ips)
     {
         Ok(addrs) => addrs,
         Err(e) if e.downcast_ref::<SsrfBlockedError>().is_some() => {
@@ -976,14 +1152,12 @@ pub(crate) async fn validate_mysql_with_scheduler(
     };
 
     let _host_permit = match host_scheduler {
-        Some(scheduler) => {
-            match scheduler.acquire_host_port_if_healthy(&opts.host, opts.port).await {
-                Ok(permit) => permit,
-                Err(err) => {
-                    return Err(anyhow!("Database validation skipped: {}", err.skip_reason()));
-                }
+        Some(scheduler) => match scheduler.acquire_host_port_if_healthy(&opts.host, opts.port) {
+            Ok(permit) => permit,
+            Err(err) => {
+                return Err(anyhow!("Database validation skipped: {}", err.skip_reason()));
             }
-        }
+        },
         None => None,
     };
 
@@ -992,22 +1166,23 @@ pub(crate) async fn validate_mysql_with_scheduler(
     let user = opts.user.clone();
 
     let tcp_connected = AtomicBool::new(false);
-    let res: Result<Result<()>, Elapsed> = timeout(CONNECT_TIMEOUT, async {
-        let mut conn = MysqlClient::connect_with_state(
+    let deadline = effective_timeout(CONNECT_TIMEOUT).map(|d| Instant::now() + d);
+    let res: Result<()> = (|| {
+        let mut conn = MysqlClient::connect_with_state_sync(
             &opts,
             lax_tls,
             Some(pinned_addrs.as_slice()),
             Some(&tcp_connected),
-        )
-        .await?;
-        conn.query_rows("SELECT 1").await?;
-        conn.disconnect().await?;
+            deadline,
+        )?;
+        conn.set_io_timeout(remaining_deadline(deadline)?);
+        conn.query_rows_sync("SELECT 1")?;
+        conn.disconnect_sync()?;
         Ok(())
-    })
-    .await;
+    })();
 
     match res {
-        Ok(Ok(())) => {
+        Ok(()) => {
             if let Some(scheduler) = host_scheduler {
                 scheduler.record_host_port_success(&opts.host, opts.port);
             }
@@ -1016,7 +1191,18 @@ pub(crate) async fn validate_mysql_with_scheduler(
                 vec![format!("user={user}"), format!("host={host}"), format!("database={db_name}")],
             ))
         }
-        Ok(Err(e)) => {
+        Err(e) if is_mysql_timeout(&e) => {
+            let msg = format!("MySQL connection timed out after {CONNECT_TIMEOUT:?}");
+            if !tcp_connected.load(Ordering::Acquire) {
+                if let Some(scheduler) = host_scheduler {
+                    scheduler.record_host_port_connect_failure(&opts.host, opts.port);
+                }
+                Err(anyhow::Error::new(TcpConnectError(msg)))
+            } else {
+                Err(anyhow!("{msg}"))
+            }
+        }
+        Err(e) => {
             if e.chain().any(|c| c.is::<TcpConnectError>()) {
                 if let Some(scheduler) = host_scheduler {
                     scheduler.record_host_port_connect_failure(&opts.host, opts.port);
@@ -1029,17 +1215,6 @@ pub(crate) async fn validate_mysql_with_scheduler(
                     scheduler.record_host_port_success(&opts.host, opts.port);
                 }
                 Err(anyhow!("MySQL connection failed: {e}"))
-            }
-        }
-        Err(_) => {
-            let msg = format!("MySQL connection timed out after {CONNECT_TIMEOUT:?}");
-            if !tcp_connected.load(Ordering::Acquire) {
-                if let Some(scheduler) = host_scheduler {
-                    scheduler.record_host_port_connect_failure(&opts.host, opts.port);
-                }
-                Err(anyhow::Error::new(TcpConnectError(msg)))
-            } else {
-                Err(anyhow!("{msg}"))
             }
         }
     }
@@ -1055,7 +1230,30 @@ fn is_mysql_protocol_reply(err: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpListener;
+    use std::net::TcpListener;
+
+    #[test]
+    fn rejects_excessive_mysql_column_count() {
+        // Send a COM_QUERY reply declaring col_count = 0x0001_0000 (65536 > MAX_MYSQL_COLUMNS).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = read_packet(&mut sock).unwrap();
+            // Length-encoded integer 65536 = 0xFD 0x00 0x00 0x01 (0xFE? wait: 0xFC=2B, 0xFD=3B)
+            write_packet(&mut sock, 1, &[0xFD, 0x00, 0x00, 0x01]).unwrap();
+        });
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut client = MysqlClient {
+            stream: Some(Box::new(tcp)),
+            seq: 0,
+            caps: CLIENT_DEPRECATE_EOF,
+            io_timeout: Some(Duration::from_secs(2)),
+        };
+        let err = client.query_rows_sync("SELECT 1").unwrap_err();
+        assert!(err.to_string().contains("column limit"), "unexpected error: {err:#}");
+        server.join().unwrap();
+    }
 
     #[test]
     fn debug_omits_connection_secrets() {
@@ -1063,36 +1261,54 @@ mod tests {
         assert!(!format!("{parsed:?}").contains("synthetic-secret"));
     }
 
-    #[tokio::test]
-    async fn rejects_private_ipv4_host() {
-        let (valid, meta) =
-            validate_mysql("mysql://user:pass@10.0.0.1:3306/app", false, false).await.unwrap();
+    #[test]
+    fn rejects_private_ipv4_host() {
+        let (valid, meta) = validate_mysql_with_scheduler_sync(
+            "mysql://user:pass@10.0.0.1:3306/app",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
         assert!(!valid);
         assert_eq!(meta, vec![SSRF_BLOCKED_MESSAGE.to_string()]);
     }
 
-    #[tokio::test]
-    async fn rejects_link_local_metadata_host() {
-        let (valid, meta) =
-            validate_mysql("mysql://user:pass@169.254.169.254:3306/app", false, false)
-                .await
-                .unwrap();
+    #[test]
+    fn rejects_link_local_metadata_host() {
+        let (valid, meta) = validate_mysql_with_scheduler_sync(
+            "mysql://user:pass@169.254.169.254:3306/app",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
         assert!(!valid);
         assert_eq!(meta, vec![SSRF_BLOCKED_MESSAGE.to_string()]);
     }
 
-    #[tokio::test]
-    async fn rejects_ipv6_unique_local_host() {
-        let (valid, meta) =
-            validate_mysql("mysql://user:pass@[fd00::1]:3306/app", false, false).await.unwrap();
+    #[test]
+    fn rejects_ipv6_unique_local_host() {
+        let (valid, meta) = validate_mysql_with_scheduler_sync(
+            "mysql://user:pass@[fd00::1]:3306/app",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
         assert!(!valid);
         assert_eq!(meta, vec![SSRF_BLOCKED_MESSAGE.to_string()]);
     }
 
-    #[tokio::test]
-    async fn still_skips_loopback_with_the_dedicated_message() {
-        let (valid, meta) =
-            validate_mysql("mysql://user:pass@127.0.0.1:3306/app", false, false).await.unwrap();
+    #[test]
+    fn still_skips_loopback_with_the_dedicated_message() {
+        let (valid, meta) = validate_mysql_with_scheduler_sync(
+            "mysql://user:pass@127.0.0.1:3306/app",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
         assert!(!valid);
         assert_eq!(meta, vec!["skipped localhost/loopback host".to_string()]);
     }
@@ -1117,25 +1333,25 @@ mod tests {
         p
     }
 
-    #[tokio::test]
-    async fn mysql_wire_caching_sha2_and_query_roundtrip() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    #[test]
+    fn mysql_wire_caching_sha2_and_query_roundtrip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let scramble = *b"0123456789abcdefghij";
         let expected_auth =
             compute_auth_response("caching_sha2_password", "s3cret", &scramble, false).unwrap();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
             let caps = CLIENT_PROTOCOL_41
                 | CLIENT_SECURE_CONNECTION
                 | CLIENT_PLUGIN_AUTH
                 | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
                 | CLIENT_DEPRECATE_EOF;
             let hs = build_handshake_packet("caching_sha2_password", &scramble, caps);
-            write_packet(&mut sock, 0, &hs).await.unwrap();
+            write_packet(&mut sock, 0, &hs).unwrap();
 
-            let (seq, resp) = read_packet(&mut sock).await.unwrap();
+            let (seq, resp) = read_packet(&mut sock).unwrap();
             assert_eq!(seq, 1);
             // Verify user & auth token appear in HandshakeResponse41
             assert!(resp[32..].starts_with(b"alice\0"));
@@ -1147,71 +1363,71 @@ mod tests {
             );
 
             // Fast-auth success (0x01, 0x03) followed by OK packet (0x00)
-            write_packet(&mut sock, 2, &[0x01, 0x03]).await.unwrap();
-            write_packet(&mut sock, 3, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]).await.unwrap();
+            write_packet(&mut sock, 2, &[0x01, 0x03]).unwrap();
+            write_packet(&mut sock, 3, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]).unwrap();
 
             // Expect COM_QUERY "SHOW DATABASES"
-            let (qseq, qpkt) = read_packet(&mut sock).await.unwrap();
+            let (qseq, qpkt) = read_packet(&mut sock).unwrap();
             assert_eq!(qseq, 0);
             assert_eq!(qpkt[0], 0x03);
             assert_eq!(&qpkt[1..], b"SHOW DATABASES");
 
             // 1 column resultset with 2 rows ("app", NULL)
-            write_packet(&mut sock, 1, &[0x01]).await.unwrap();
-            write_packet(&mut sock, 2, &[0x03, b'd', b'e', b'f']).await.unwrap();
-            write_packet(&mut sock, 3, &[0x03, b'a', b'p', b'p']).await.unwrap();
-            write_packet(&mut sock, 4, &[0xFB]).await.unwrap();
-            write_packet(&mut sock, 5, &[0xFE, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]).await.unwrap();
+            write_packet(&mut sock, 1, &[0x01]).unwrap();
+            write_packet(&mut sock, 2, &[0x03, b'd', b'e', b'f']).unwrap();
+            write_packet(&mut sock, 3, &[0x03, b'a', b'p', b'p']).unwrap();
+            write_packet(&mut sock, 4, &[0xFB]).unwrap();
+            write_packet(&mut sock, 5, &[0xFE, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]).unwrap();
 
-            let (_, quit) = read_packet(&mut sock).await.unwrap();
+            let (_, quit) = read_packet(&mut sock).unwrap();
             assert_eq!(quit, &[0x01]);
         });
 
         let opts = parse_mysql_url(&format!("mysql://alice:s3cret@127.0.0.1:{port}/mydb")).unwrap();
-        let mut client = MysqlClient::connect(&opts, false).await.unwrap();
-        let rows = client.query_rows("SHOW DATABASES").await.unwrap();
+        let mut client = MysqlClient::connect_sync(&opts, false).unwrap();
+        let rows = client.query_rows_sync("SHOW DATABASES").unwrap();
         assert_eq!(rows, vec![vec![Some("app".to_string())], vec![None]]);
-        client.disconnect().await.unwrap();
-        server.await.unwrap();
+        client.disconnect_sync().unwrap();
+        server.join().unwrap();
     }
 
-    #[tokio::test]
-    async fn mysql_wire_auth_switch_to_native_password() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    #[test]
+    fn mysql_wire_auth_switch_to_native_password() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let scramble1 = *b"aaaaaaaaaaaaaaaaaaaa";
         let scramble2 = *b"bbbbbbbbbbbbbbbbbbbb";
         let expected_native =
             compute_auth_response("mysql_native_password", "pass123", &scramble2, false).unwrap();
 
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
             let caps = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
             let hs = build_handshake_packet("caching_sha2_password", &scramble1, caps);
-            write_packet(&mut sock, 0, &hs).await.unwrap();
-            let _ = read_packet(&mut sock).await.unwrap();
+            write_packet(&mut sock, 0, &hs).unwrap();
+            let _ = read_packet(&mut sock).unwrap();
 
             // Send AuthSwitchRequest to mysql_native_password with scramble2
             let mut sw = vec![0xFE];
             sw.extend_from_slice(b"mysql_native_password\0");
             sw.extend_from_slice(&scramble2);
             sw.push(0);
-            write_packet(&mut sock, 2, &sw).await.unwrap();
+            write_packet(&mut sock, 2, &sw).unwrap();
 
-            let (seq, switched) = read_packet(&mut sock).await.unwrap();
+            let (seq, switched) = read_packet(&mut sock).unwrap();
             assert_eq!(seq, 3);
             assert_eq!(switched, expected_native);
-            write_packet(&mut sock, 4, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]).await.unwrap();
+            write_packet(&mut sock, 4, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]).unwrap();
         });
 
         let opts = parse_mysql_url(&format!("mysql://bob:pass123@127.0.0.1:{port}/")).unwrap();
-        let client = MysqlClient::connect(&opts, false).await.unwrap();
-        client.disconnect().await.unwrap();
-        server.await.unwrap();
+        let client = MysqlClient::connect_sync(&opts, false).unwrap();
+        client.disconnect_sync().unwrap();
+        server.join().unwrap();
     }
 
-    #[tokio::test]
-    async fn mysql_handles_large_deprecate_eof_ok_packet_and_rejects_clear_password_without_tls() {
+    #[test]
+    fn mysql_handles_large_deprecate_eof_ok_packet_and_rejects_clear_password_without_tls() {
         assert!(compute_auth_response("mysql_clear_password", "pw", b"1234", false).is_err());
         assert!(compute_auth_response("mysql_clear_password", "pw", b"1234", true).is_ok());
 
@@ -1289,25 +1505,25 @@ mod tests {
 
         // Verify CLIENT_DEPRECATE_EOF OK packet >= 9 bytes (e.g. with session state info)
         // terminates query_rows cleanly instead of being misparsed as a data row.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let scramble = *b"0123456789abcdefghij";
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
             let caps = CLIENT_PROTOCOL_41
                 | CLIENT_SECURE_CONNECTION
                 | CLIENT_PLUGIN_AUTH
                 | CLIENT_DEPRECATE_EOF;
             let hs = build_handshake_packet("mysql_native_password", &scramble, caps);
-            write_packet(&mut sock, 0, &hs).await.unwrap();
-            let _ = read_packet(&mut sock).await.unwrap();
-            write_packet(&mut sock, 2, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]).await.unwrap();
+            write_packet(&mut sock, 0, &hs).unwrap();
+            let _ = read_packet(&mut sock).unwrap();
+            write_packet(&mut sock, 2, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]).unwrap();
 
-            let _ = read_packet(&mut sock).await.unwrap();
+            let _ = read_packet(&mut sock).unwrap();
             // 1 column resultset, 1 row, terminated by a 14-byte 0xFE OK packet
-            write_packet(&mut sock, 1, &[0x01]).await.unwrap();
-            write_packet(&mut sock, 2, &[0x03, b'd', b'e', b'f']).await.unwrap();
-            write_packet(&mut sock, 3, &[0x02, b'o', b'k']).await.unwrap();
+            write_packet(&mut sock, 1, &[0x01]).unwrap();
+            write_packet(&mut sock, 2, &[0x03, b'd', b'e', b'f']).unwrap();
+            write_packet(&mut sock, 3, &[0x02, b'o', b'k']).unwrap();
             write_packet(
                 &mut sock,
                 4,
@@ -1316,45 +1532,42 @@ mod tests {
                     b'e',
                 ],
             )
-            .await
             .unwrap();
-            let _ = read_packet(&mut sock).await.unwrap();
+            let _ = read_packet(&mut sock).unwrap();
         });
 
         let opts = parse_mysql_url(&format!("mysql://u:p@127.0.0.1:{port}/db")).unwrap();
-        let mut client = MysqlClient::connect(&opts, false).await.unwrap();
-        let rows = client.query_rows("SELECT 1").await.unwrap();
+        let mut client = MysqlClient::connect_sync(&opts, false).unwrap();
+        let rows = client.query_rows_sync("SELECT 1").unwrap();
         assert_eq!(rows, vec![vec![Some("ok".to_string())]]);
-        client.disconnect().await.unwrap();
-        server.await.unwrap();
+        client.disconnect_sync().unwrap();
+        server.join().unwrap();
     }
 
-    #[tokio::test]
-    async fn mysql_ssrf_runs_before_circuit_breaker_and_nxdomain_is_not_ssrf() {
+    #[test]
+    fn mysql_ssrf_runs_before_circuit_breaker_and_nxdomain_is_not_ssrf() {
         let scheduler = HostScheduler::for_test(8, 1, Duration::from_secs(60));
         scheduler.record_host_port_connect_failure("10.0.0.1", 3306);
         assert!(!scheduler.check_host_port("10.0.0.1", 3306));
 
-        let (valid, meta) = validate_mysql_with_scheduler(
+        let (valid, meta) = validate_mysql_with_scheduler_sync(
             "mysql://user:pass@10.0.0.1:3306/app",
             false,
             false,
             Some(&scheduler),
         )
-        .await
         .unwrap();
         assert!(!valid);
         assert_eq!(meta, vec![SSRF_BLOCKED_MESSAGE.to_string()]);
 
         // Unresolvable hostname (NXDOMAIN) must NOT be misclassified as SSRF blocked.
         let nx_host = "definitely-nonexistent-kf-mysql-test.invalid";
-        let nx_res = validate_mysql_with_scheduler(
+        let nx_res = validate_mysql_with_scheduler_sync(
             &format!("mysql://user:pass@{nx_host}:3306/app"),
             false,
             true,
             Some(&scheduler),
-        )
-        .await;
+        );
         assert!(nx_res.is_err(), "NXDOMAIN must return Err, not SSRF_BLOCKED_MESSAGE");
     }
 }

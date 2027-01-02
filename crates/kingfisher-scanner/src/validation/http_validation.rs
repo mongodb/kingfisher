@@ -1,29 +1,25 @@
+use super::http_client::{
+    self, Client, HeaderMap, HeaderName, HeaderValue, Method, RequestBuilder, Response, Url, header,
+};
 use super::limits::ResourceTimeout;
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     str::FromStr,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use anyhow::{Error, Result, anyhow, bail};
+use aws_lc_rs::digest::{Context as DigestContext, SHA1_FOR_LEGACY_USE_ONLY};
 use http::StatusCode;
 use jiff::Timestamp;
-use liquid::{Object, model::Value};
-use parking_lot::Mutex;
-use quick_xml::{Reader as XmlReader, events::Event as XmlEvent};
-use reqwest::{
-    Client, Method, RequestBuilder, Response, Url, header,
-    header::{HeaderMap, HeaderName, HeaderValue},
-};
-use sha1::{Digest, Sha1};
-use tokio::{net::lookup_host, sync::Notify, time::sleep};
-use tracing::debug;
+use kingfisher_core::hex;
+use kingfisher_core::xml::{XmlEvent, XmlReader};
+use kingfisher_rules::liquid::{self, Object, model::Value};
+use log::debug;
+use parking_lot::{Condvar, Mutex};
 
 /// Error returned by [`check_url_resolvable`] when an IP address fails the
 /// SSRF safety check. Callers can downcast `Box<dyn Error>` to distinguish
@@ -60,7 +56,7 @@ pub fn generate_http_cache_key_parts(
 ) -> String {
     let method = method.to_uppercase();
 
-    let mut hasher = Sha1::new();
+    let mut hasher = DigestContext::new(&SHA1_FOR_LEGACY_USE_ONLY);
     hasher.update(method.as_bytes());
     hasher.update(b"\0");
     hasher.update(url.as_bytes());
@@ -79,7 +75,7 @@ pub fn generate_http_cache_key_parts(
         hasher.update(b"\0");
     }
 
-    format!("HTTP:{}", hex::encode(hasher.finalize()))
+    format!("HTTP:{}", hex::encode(hasher.finish().as_ref()))
 }
 
 /// Parse an HTTP method from a string.
@@ -88,7 +84,7 @@ pub fn parse_http_method(method_str: &str) -> Result<Method, String> {
 }
 
 fn format_rfc1123(now: Timestamp) -> String {
-    now.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string()
+    kingfisher_core::time_fmt::format_http_gmt(now.as_second())
 }
 
 pub fn is_auto_provided_request_var(var: &str) -> bool {
@@ -140,7 +136,7 @@ pub fn with_cache_key_template_globals(globals: &Object) -> Object {
     out
 }
 
-/// Build a reqwest RequestBuilder using the provided parameters.
+/// Build an HTTP [`RequestBuilder`] using the provided parameters.
 #[allow(clippy::too_many_arguments)]
 pub fn build_request_builder(
     client: &Client,
@@ -193,7 +189,7 @@ pub(crate) fn build_request_builder_with_budget(
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
         ),
         (header::ACCEPT_LANGUAGE, "en-US,en;q=0.5"),
-        (header::ACCEPT_ENCODING, "gzip, deflate, br"),
+        (header::ACCEPT_ENCODING, "gzip, deflate"),
         (header::CONNECTION, "keep-alive"),
     ];
     let mut combined_headers = HeaderMap::new();
@@ -303,44 +299,13 @@ fn process_headers_with_budget(
     Ok(headers_map)
 }
 
-/// Exponential‐backoff retry helper that always returns `Result<T, anyhow::Error>`.
-async fn retry_with_backoff<F, Fut, T>(
-    mut operation: F,
-    is_retryable: impl Fn(&Result<T, Error>, usize) -> bool,
-    max_retries: usize,
-    backoff_min: Duration,
-    backoff_max: Duration,
-) -> Result<T, Error>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, Error>>,
-{
-    let mut retries = 0;
-    while retries <= max_retries {
-        let result = operation().await;
-        if !is_retryable(&result, retries) {
-            return result;
-        }
-        retries += 1;
-        if retries > max_retries {
-            // Keep the transport error chain for safe operational classification.
-            // Formatting it into a new error discarded DNS/TLS/timeout identity.
-            if let Err(error) = result {
-                return Err(error.context("Max retries reached"));
-            }
-            break;
-        }
-        let backoff =
-            backoff_min.saturating_mul(2u32.saturating_pow(retries as u32)).min(backoff_max);
-        sleep(backoff).await;
-    }
-    Err(anyhow!("Max retries reached"))
-}
-
-/// Returns `true` when a `reqwest::Error` is permanently non-retryable (SSRF
+/// Returns `true` when an [`http_client::Error`] is permanently non-retryable (SSRF
 /// block, permanent DNS NXDOMAIN/EAI_NONAME, or TLS/certificate failure).
-pub(crate) fn is_non_retryable_reqwest_error(req_err: &reqwest::Error) -> bool {
-    if error_contains_ssrf_block(req_err) || super::host_scheduler::is_tls_error(req_err) {
+pub(crate) fn is_non_retryable_http_error(req_err: &http_client::Error) -> bool {
+    if req_err.is_builder()
+        || error_contains_ssrf_block(req_err)
+        || super::host_scheduler::is_tls_error(req_err)
+    {
         return true;
     }
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(req_err);
@@ -363,8 +328,8 @@ pub(crate) fn is_non_retryable_reqwest_error(req_err: &reqwest::Error) -> bool {
 /// permanent DNS NXDOMAIN/EAI_NONAME, TLS/certificate failure, or a tripped
 /// dead-host circuit breaker).
 pub(crate) fn is_non_retryable_request_error(err: &Error) -> bool {
-    if let Some(req_err) = err.downcast_ref::<reqwest::Error>()
-        && is_non_retryable_reqwest_error(req_err)
+    if let Some(req_err) = err.downcast_ref::<http_client::Error>()
+        && is_non_retryable_http_error(req_err)
     {
         return true;
     }
@@ -406,20 +371,60 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = RequestBuilder>,
 {
-    retry_with_backoff(
-        move || {
-            let fut = build_request();
-            async move {
-                let rb = fut.await;
-                rb.send().await.map_err(Error::from)
+    let mut retries = 0;
+    while retries <= max_retries {
+        let rb = build_request().await;
+        let result =
+            http_client::spawn_blocking_future(move || rb.send().map_err(Error::from)).await;
+        if !should_retry_http_result(&result, retries) {
+            return result;
+        }
+        retries += 1;
+        if retries > max_retries {
+            // Keep the transport error chain for safe operational classification.
+            // Formatting it into a new error discarded DNS/TLS/timeout identity.
+            if let Err(error) = result {
+                return Err(error.context("Max retries reached"));
             }
-        },
-        should_retry_http_result,
-        max_retries,
-        backoff_min,
-        backoff_max,
-    )
-    .await
+            break;
+        }
+        let backoff =
+            backoff_min.saturating_mul(2u32.saturating_pow(retries as u32)).min(backoff_max);
+        http_client::spawn_blocking_future(move || std::thread::sleep(backoff)).await;
+    }
+    Err(anyhow!("Max retries reached"))
+}
+
+/// Synchronous counterpart to [`retry_multipart_request`].
+#[doc(hidden)]
+pub fn retry_multipart_request_sync<F>(
+    mut build_request: F,
+    max_retries: usize,
+    backoff_min: Duration,
+    backoff_max: Duration,
+) -> Result<Response, Error>
+where
+    F: FnMut() -> RequestBuilder,
+{
+    let mut retries = 0;
+    while retries <= max_retries {
+        let rb = build_request();
+        let result = rb.send().map_err(Error::from);
+        if !should_retry_http_result(&result, retries) {
+            return result;
+        }
+        retries += 1;
+        if retries > max_retries {
+            if let Err(error) = result {
+                return Err(error.context("Max retries reached"));
+            }
+            break;
+        }
+        let backoff =
+            backoff_min.saturating_mul(2u32.saturating_pow(retries as u32)).min(backoff_max);
+        std::thread::sleep(backoff);
+    }
+    Err(anyhow!("Max retries reached"))
 }
 
 pub async fn retry_request(
@@ -428,11 +433,36 @@ pub async fn retry_request(
     backoff_min: Duration,
     backoff_max: Duration,
 ) -> Result<Response, Error> {
-    retry_request_with_scheduler(request_builder, max_retries, backoff_min, backoff_max, None, None)
-        .await
+    http_client::spawn_blocking_future(move || {
+        retry_request_with_scheduler_sync(
+            request_builder,
+            max_retries,
+            backoff_min,
+            backoff_max,
+            None,
+            None,
+        )
+    })
+    .await
 }
 
-pub(crate) async fn retry_request_with_scheduler(
+pub fn retry_request_sync(
+    request_builder: RequestBuilder,
+    max_retries: u32,
+    backoff_min: Duration,
+    backoff_max: Duration,
+) -> Result<Response, Error> {
+    retry_request_with_scheduler_sync(
+        request_builder,
+        max_retries,
+        backoff_min,
+        backoff_max,
+        None,
+        None,
+    )
+}
+
+pub(crate) fn retry_request_with_scheduler_sync(
     request_builder: RequestBuilder,
     max_retries: u32,
     backoff_min: Duration,
@@ -440,17 +470,19 @@ pub(crate) async fn retry_request_with_scheduler(
     scheduler: Option<&super::host_scheduler::HostScheduler>,
     target_url: Option<&Url>,
 ) -> Result<Response, Error> {
+    // Builder errors are deferred until build. Resolve them before reserving a
+    // host permit or cloning the request for a retry.
+    let (client, request) = request_builder.build_split();
+    let request = request?;
     for attempt in 0..=max_retries as usize {
         let host_permit = match (scheduler, target_url) {
-            (Some(scheduler), Some(url)) => match scheduler.acquire_if_healthy(url).await {
+            (Some(scheduler), Some(url)) => match scheduler.acquire_if_healthy(url) {
                 Ok(permit) => permit,
                 Err(err) => return Err(anyhow!("Validation skipped: {}", err.skip_reason())),
             },
             _ => None,
         };
-        let rb =
-            request_builder.try_clone().expect("retry_request: failed to clone RequestBuilder");
-        let res = rb.send().await;
+        let res = client.execute(request.clone());
         drop(host_permit);
         match res {
             Ok(resp) => {
@@ -464,7 +496,7 @@ pub(crate) async fn retry_request_with_scheduler(
             }
             Err(err) => {
                 let tripped = if let (Some(scheduler), Some(url)) = (scheduler, target_url) {
-                    scheduler.record_reqwest_error(url, &err);
+                    scheduler.record_http_error(url, &err);
                     !scheduler.check_host(url)
                 } else {
                     false
@@ -482,8 +514,8 @@ pub(crate) async fn retry_request_with_scheduler(
         let max_ms = backoff_max.as_millis() as u64;
         let exp = 2u64.saturating_pow(attempt as u32);
         let max_delay = min_ms.saturating_mul(exp).min(max_ms).max(min_ms);
-        let jitter = rand::RngExt::random_range(&mut rand::rng(), min_ms..=max_delay);
-        sleep(Duration::from_millis(jitter)).await;
+        let jitter = super::crypto_hash::random_range_u64(min_ms, max_delay);
+        std::thread::sleep(Duration::from_millis(jitter));
     }
     Err(anyhow!("Max retries reached"))
 }
@@ -608,14 +640,13 @@ pub fn validate_response(
 
 fn is_valid_xml(body: &str) -> bool {
     let body = body.strip_prefix('\u{feff}').unwrap_or(body);
-    let mut reader = XmlReader::from_str(body);
-    reader.config_mut().check_end_names = true;
+    let mut reader = XmlReader::new(body);
     let mut depth = 0usize;
     let mut root_count = 0usize;
     loop {
         match reader.read_event() {
             Ok(XmlEvent::Start(e)) => {
-                if e.attributes().any(|attr| attr.is_err()) {
+                if e.validate_attributes().is_err() {
                     return false;
                 }
                 if depth == 0 {
@@ -627,7 +658,7 @@ fn is_valid_xml(body: &str) -> bool {
                 depth += 1;
             }
             Ok(XmlEvent::Empty(e)) => {
-                if e.attributes().any(|attr| attr.is_err()) {
+                if e.validate_attributes().is_err() {
                     return false;
                 }
                 if depth == 0 {
@@ -643,9 +674,8 @@ fn is_valid_xml(body: &str) -> bool {
                 }
                 depth -= 1;
             }
-            Ok(XmlEvent::Text(e)) => {
-                if depth == 0 && !e.xml_content(quick_xml::XmlVersion::default()).trim().is_empty()
-                {
+            Ok(XmlEvent::Text(text)) => {
+                if depth == 0 && !text.trim().is_empty() {
                     return false;
                 }
             }
@@ -654,13 +684,7 @@ fn is_valid_xml(body: &str) -> bool {
                     return false;
                 }
             }
-            Ok(XmlEvent::GeneralRef(e)) => {
-                if depth == 0 || e.resolve_char_ref().is_err() {
-                    return false;
-                }
-            }
             Ok(XmlEvent::Eof) => break,
-            Ok(_) => {}
             Err(_) => return false,
         }
     }
@@ -810,13 +834,18 @@ pub fn is_ssrf_safe_ip(ip: &IpAddr) -> bool {
 /// Returns `true` if `error` or any error in its `.source()` chain is an
 /// [`SsrfBlockedError`].
 ///
-/// This lets HTTP callers distinguish a connect-time SSRF refusal from
-/// [`SsrfSafeResolver`] (which `reqwest` wraps inside a connect `reqwest::Error`)
-/// from ordinary network or DNS failures.
+/// This lets HTTP callers distinguish a connect-time refusal by
+/// [`SsrfSafeResolver`] from ordinary network or DNS failures.
 pub fn error_contains_ssrf_block(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(err) = current {
         if err.is::<SsrfBlockedError>() {
+            return true;
+        }
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && error_contains_ssrf_block(inner)
+        {
             return true;
         }
         current = err.source();
@@ -824,11 +853,12 @@ pub fn error_contains_ssrf_block(error: &(dyn std::error::Error + 'static)) -> b
     false
 }
 
-/// `reqwest::dns::Resolve` implementation that validates every resolved IP address against
-/// [`is_ssrf_safe_ip`] at connection time.
+/// [`http_client::DnsResolver`] implementation that validates every resolved IP
+/// address against [`is_ssrf_safe_ip`] at connection time.
 ///
-/// Attaching this resolver to a `reqwest::Client` eliminates the DNS-rebinding TOCTOU
-/// window between preflight [`check_url_resolvable`] and the actual socket dial.
+/// Attaching this resolver to an [`http_client::Client`] eliminates the
+/// DNS-rebinding TOCTOU window between preflight [`check_url_resolvable`] and
+/// the actual socket dial.
 #[derive(Debug, Clone, Copy)]
 pub struct SsrfSafeResolver {
     allow_internal_ips: bool,
@@ -840,32 +870,52 @@ impl SsrfSafeResolver {
     }
 }
 
-impl reqwest::dns::Resolve for SsrfSafeResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
-        let allow_internal_ips = self.allow_internal_ips;
-        Box::pin(async move {
-            let addrs = resolve_host_addresses(&host, 0, allow_internal_ips).await?;
-            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-            Ok(iter)
-        })
+impl http_client::DnsResolver for SsrfSafeResolver {
+    fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+        resolve_host_addresses_sync(host, port, self.allow_internal_ips)
     }
+}
+
+/// Synchronously check if a URL can be resolved via DNS, with SSRF protection
+/// against internal/private IP addresses.
+pub fn check_url_resolvable_sync(
+    url: &Url,
+    allow_internal_ips: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let host = url.host_str().ok_or("No host in URL")?;
+    let port = url.port().unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
+    check_host_resolvable_sync(host, port, allow_internal_ips)
 }
 
 /// Check if a URL can be resolved via DNS, with SSRF protection against
 /// internal/private IP addresses.
 ///
-/// Callers making HTTP requests with `reqwest` should also attach
-/// [`SsrfSafeResolver`] to their `reqwest::Client` so resolved IP addresses are
-/// validated again at connection time (closing the DNS-rebinding TOCTOU window)
-/// and disable automatic redirects.
+/// Callers making HTTP requests should also attach [`SsrfSafeResolver`] to their
+/// [`http_client::Client`] so resolved IP addresses are validated again at
+/// connection time (closing the DNS-rebinding TOCTOU window) and disable
+/// automatic redirects.
 pub async fn check_url_resolvable(
     url: &Url,
     allow_internal_ips: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let host = url.host_str().ok_or("No host in URL")?;
-    let port = url.port().unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-    check_host_resolvable(host, port, allow_internal_ips).await
+    let url = url.clone();
+    http_client::spawn_blocking_future(move || check_url_resolvable_sync(&url, allow_internal_ips))
+        .await
+        .map_err(|err| err as Box<dyn std::error::Error>)
+}
+
+/// Synchronously apply the same SSRF gate as [`check_url_resolvable_sync`] to a
+/// bare `host` / `port` pair.
+pub fn check_host_resolvable_sync(
+    host: &str,
+    port: u16,
+    allow_internal_ips: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    resolve_host_addresses_sync(host, port, allow_internal_ips).map(|_| ())
 }
 
 /// Apply the same SSRF gate as [`check_url_resolvable`] to a bare `host` /
@@ -881,10 +931,12 @@ pub async fn check_host_resolvable(
     port: u16,
     allow_internal_ips: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    resolve_host_addresses(host, port, allow_internal_ips)
-        .await
-        .map(|_| ())
-        .map_err(|err| err as Box<dyn std::error::Error>)
+    let host = host.to_owned();
+    http_client::spawn_blocking_future(move || {
+        resolve_host_addresses_sync(&host, port, allow_internal_ips).map(|_| ())
+    })
+    .await
+    .map_err(|err| err as Box<dyn std::error::Error>)
 }
 
 const DNS_POSITIVE_TTL: Duration = Duration::from_secs(30);
@@ -944,8 +996,8 @@ struct DnsCacheEntry {
 }
 
 struct DnsInFlight {
-    notify: Notify,
-    completed: AtomicBool,
+    done: Mutex<bool>,
+    condvar: Condvar,
 }
 
 static DNS_CACHE: OnceLock<Mutex<HashMap<String, DnsCacheEntry>>> = OnceLock::new();
@@ -1009,8 +1061,10 @@ impl Drop for DnsInFlightGuard {
         if inflight.get(&self.key).is_some_and(|existing| Arc::ptr_eq(existing, &self.state)) {
             inflight.remove(&self.key);
         }
-        self.state.completed.store(true, Ordering::Release);
-        self.state.notify.notify_waiters();
+        drop(inflight);
+        let mut done = self.state.done.lock();
+        *done = true;
+        self.state.condvar.notify_all();
     }
 }
 
@@ -1041,8 +1095,9 @@ fn finish_dns_result(
     }
 }
 
-/// Resolve once and retain the SSRF-approved addresses for callers that can pin connections.
-pub(crate) async fn resolve_host_addresses(
+/// Synchronously resolve once and retain the SSRF-approved addresses for callers
+/// that can pin connections.
+pub(crate) fn resolve_host_addresses_sync(
     host: &str,
     port: u16,
     allow_internal_ips: bool,
@@ -1092,10 +1147,8 @@ pub(crate) async fn resolve_host_addresses(
             } else if let Some(existing) = inflight.get(&cache_key) {
                 Role::Waiter(Arc::clone(existing))
             } else {
-                let state = Arc::new(DnsInFlight {
-                    notify: Notify::new(),
-                    completed: AtomicBool::new(false),
-                });
+                let state =
+                    Arc::new(DnsInFlight { done: Mutex::new(false), condvar: Condvar::new() });
                 inflight.insert(cache_key.clone(), Arc::clone(&state));
                 Role::Owner(DnsInFlightGuard { key: cache_key.clone(), state })
             }
@@ -1104,15 +1157,13 @@ pub(crate) async fn resolve_host_addresses(
         match role {
             Role::Hit(hit) => return finish_dns_result(hit, host, port, allow_internal_ips),
             Role::Waiter(existing) => {
-                let notified = existing.notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if !existing.completed.load(Ordering::Acquire) {
-                    notified.await;
+                let mut done = existing.done.lock();
+                while !*done {
+                    existing.condvar.wait(&mut done);
                 }
             }
             Role::Owner(guard) => {
-                let lookup_res = lookup_host((host, port)).await;
+                let lookup_res = (host, port).to_socket_addrs();
                 let value = match lookup_res {
                     Ok(addrs) => {
                         let mut ips = Vec::new();
@@ -1151,6 +1202,20 @@ pub(crate) async fn resolve_host_addresses(
     }
 }
 
+/// Resolve once and retain the SSRF-approved addresses for callers that can pin connections.
+#[cfg(test)]
+pub(crate) async fn resolve_host_addresses(
+    host: &str,
+    port: u16,
+    allow_internal_ips: bool,
+) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    let host = host.to_owned();
+    http_client::spawn_blocking_future(move || {
+        resolve_host_addresses_sync(&host, port, allow_internal_ips)
+    })
+    .await
+}
+
 /// Backwards-compatible wrapper: checks URL resolvability with SSRF protection
 /// enabled (i.e., `allow_internal_ips = false`).
 #[deprecated(since = "0.1.0", note = "use check_url_resolvable(url, allow_internal_ips) instead")]
@@ -1161,7 +1226,7 @@ pub async fn check_url_resolvable_safe(url: &Url) -> Result<(), Box<dyn std::err
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liquid::ValueView;
+    use kingfisher_rules::liquid::ValueView;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     #[test]
@@ -1332,7 +1397,7 @@ mod tests {
         let millis = rendered.get("REQUEST_UNIX_MILLIS").unwrap().to_kstr().to_string();
 
         assert!(date.ends_with(" GMT"), "unexpected date format: {date}");
-        assert!(jiff::fmt::rfc2822::parse(&date.replace(" GMT", " +0000")).is_ok());
+        assert!(kingfisher_core::time_fmt::parse_rfc2822_unix_secs(&date).is_some());
 
         let millis_val: i128 = millis.parse().unwrap();
         assert!(millis_val > 0);
@@ -1626,7 +1691,7 @@ mod tests {
         assert!(check_host_resolvable("   ", 3306, false).await.is_err());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ssrf_safe_resolver_blocks_localhost_at_connect_time_and_preserves_error_type() {
         use std::sync::{
             Arc,
@@ -1649,14 +1714,15 @@ mod tests {
             .dns_resolver(Arc::new(SsrfSafeResolver::new(false)))
             .build()
             .unwrap();
-        let err = blocking_client
-            .get(format!("http://localhost:{port}/rebind"))
-            .send()
-            .await
-            .expect_err("connect-time SSRF resolver must refuse localhost");
+        let err = tokio::task::spawn_blocking(move || {
+            blocking_client.get(format!("http://localhost:{port}/rebind")).send()
+        })
+        .await
+        .unwrap()
+        .expect_err("connect-time SSRF resolver must refuse localhost");
         assert!(
             error_contains_ssrf_block(&err),
-            "reqwest connect error should preserve SsrfBlockedError in source chain: {err:?}"
+            "HTTP connect error should preserve SsrfBlockedError in source chain: {err:?}"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
@@ -1665,8 +1731,12 @@ mod tests {
             .dns_resolver(Arc::new(SsrfSafeResolver::new(true)))
             .build()
             .unwrap();
-        let resp =
-            allowing_client.get(format!("http://localhost:{port}/rebind")).send().await.unwrap();
+        let resp = tokio::task::spawn_blocking(move || {
+            allowing_client.get(format!("http://localhost:{port}/rebind")).send()
+        })
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
@@ -1732,8 +1802,6 @@ mod tests {
 
     #[test]
     fn validate_response_status_and_json_matchers() {
-        use reqwest::header::HeaderMap;
-
         let status_matcher = vec![ResponseMatcher::StatusMatch {
             r#type: "StatusMatch".into(),
             status: vec![200, 204],
@@ -1762,33 +1830,63 @@ mod tests {
         assert!(!validate_response(&json_matcher, "not json", &StatusCode::OK, &headers, false));
     }
 
+    #[test]
+    fn retry_request_returns_deferred_builder_errors_without_retrying() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let invalid = || client.get("https://example.invalid").header("X-Test", "invalid\nvalue");
+        let err = retry_request_sync(invalid(), 2, Duration::ZERO, Duration::ZERO).unwrap_err();
+        assert!(err.downcast_ref::<http_client::Error>().unwrap().is_builder());
+
+        let mut attempts = 0;
+        let err = retry_multipart_request_sync(
+            || {
+                attempts += 1;
+                invalid()
+            },
+            2,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(err.downcast_ref::<http_client::Error>().unwrap().is_builder());
+        assert_eq!(attempts, 1);
+    }
+
     #[tokio::test]
     async fn retry_request_fast_fails_on_ssrf_block_without_backoff() {
-        let client = Client::builder()
-            .no_proxy()
-            .dns_resolver(Arc::new(SsrfSafeResolver::new(false)))
-            .build()
-            .unwrap();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Count connection attempts directly. Elapsed time also includes
+        // scheduling and localhost resolution, which vary across CI hosts.
+        #[derive(Debug, Default)]
+        struct CountingResolver(AtomicUsize);
+        impl http_client::DnsResolver for CountingResolver {
+            fn resolve(
+                &self,
+                host: &str,
+                port: u16,
+            ) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                SsrfSafeResolver::new(false).resolve(host, port)
+            }
+        }
+
+        let resolver = Arc::new(CountingResolver::default());
+        let client = Client::builder().no_proxy().dns_resolver(resolver.clone()).build().unwrap();
         let req = client.get("http://localhost:9/ssrf-fast-fail");
-        let started = std::time::Instant::now();
-        let err = retry_request(req, 3, Duration::from_secs(2), Duration::from_secs(5))
+        let err = retry_request(req, 3, Duration::ZERO, Duration::ZERO)
             .await
             .expect_err("SSRF-blocked request must fail");
         assert!(
             err.chain().any(|cause| cause.downcast_ref::<SsrfBlockedError>().is_some()),
             "SSRF block must be preserved in error chain: {err:?}"
         );
-        assert!(
-            started.elapsed() < Duration::from_millis(800),
-            "SSRF block must fast-fail without sleeping through 3 retries (elapsed={:?})",
-            started.elapsed()
-        );
+        assert_eq!(resolver.0.load(Ordering::Relaxed), 1, "SSRF blocks must not be retried");
     }
 
-    #[tokio::test]
-    async fn retry_request_with_scheduler_short_circuits_after_dead_host_trips() {
-        let listener =
-            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    #[test]
+    fn retry_request_with_scheduler_short_circuits_after_dead_host_trips() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
 
@@ -1799,7 +1897,7 @@ mod tests {
         let parsed = Url::parse(&url).unwrap();
 
         // First call with 1 retry records 2 connect failures and trips the breaker.
-        let _ = retry_request_with_scheduler(
+        let _ = retry_request_with_scheduler_sync(
             client.get(&url),
             1,
             Duration::from_millis(10),
@@ -1807,7 +1905,6 @@ mod tests {
             Some(&scheduler),
             Some(&parsed),
         )
-        .await
         .expect_err("closed port must fail");
 
         assert!(!scheduler.check_host(&parsed), "breaker should be open after 2 connect failures");

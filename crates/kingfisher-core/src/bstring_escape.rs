@@ -8,7 +8,111 @@ use std::{
     fmt::{Display, Formatter},
 };
 
-use console::strip_ansi_codes;
+/// Strips ANSI CSI, OSC, DCS/SOS/PM/APC, character-set, and 2-byte ESC sequences.
+fn strip_ansi_codes(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    // Fast path: no ESC (0x1B) and no 8-bit CSI (U+009B = 0xC2 0x9B).
+    if !bytes.contains(&0x1B) && !bytes.windows(2).any(|w| w == [0xC2, 0x9B]) {
+        return Cow::Borrowed(s);
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_esc = bytes[i] == 0x1B;
+        let is_csi_8bit = bytes[i] == 0xC2 && bytes.get(i + 1) == Some(&0x9B);
+        if !is_esc && !is_csi_8bit {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && bytes[i] != 0x1B
+                && !(bytes[i] == 0xC2 && bytes.get(i + 1) == Some(&0x9B))
+            {
+                i += 1;
+            }
+            out.push_str(&s[start..i]);
+            continue;
+        }
+
+        if is_csi_8bit {
+            if let Some(end) = scan_csi_tail(bytes, i + 2) {
+                i = end;
+            } else {
+                i += 2;
+            }
+            continue;
+        }
+
+        // ESC (0x1B)
+        let Some(&next) = bytes.get(i + 1) else {
+            i += 1;
+            continue;
+        };
+        match next {
+            // CSI: ESC [ params intermediates final
+            b'[' => {
+                if let Some(end) = scan_csi_tail(bytes, i + 2) {
+                    i = end;
+                } else {
+                    // Incomplete CSI: drop only ESC, leaving '[' and trailing bytes.
+                    i += 1;
+                }
+            }
+            // OSC: ESC ] ... (BEL | ST | EOF)
+            b']' => {
+                i = scan_string_terminator(bytes, i + 2, true);
+            }
+            // DCS (P), SOS (X), PM (^), APC (_): ESC <ch> ... (ST | EOF)
+            b'P' | b'X' | b'^' | b'_' => {
+                i = scan_string_terminator(bytes, i + 2, false);
+            }
+            // nF escape sequences (e.g. character set designation ESC ( 0): 0x20..=0x2F* 0x30..=0x7E
+            0x20..=0x2F => {
+                let mut j = i + 2;
+                while j < bytes.len() && (0x20..=0x2F).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && (0x30..=0x7E).contains(&bytes[j]) {
+                    i = j + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            // Standard 2-byte ESC sequence (0x30..=0x7E)
+            0x30..=0x7E => {
+                i += 2;
+            }
+            // Unrecognized byte after ESC: drop ESC and keep the following character.
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn scan_csi_tail(bytes: &[u8], mut j: usize) -> Option<usize> {
+    while j < bytes.len() && (0x30..=0x3F).contains(&bytes[j]) {
+        j += 1;
+    }
+    while j < bytes.len() && (0x20..=0x2F).contains(&bytes[j]) {
+        j += 1;
+    }
+    if j < bytes.len() && (0x40..=0x7E).contains(&bytes[j]) { Some(j + 1) } else { None }
+}
+
+fn scan_string_terminator(bytes: &[u8], mut j: usize, allow_bel: bool) -> usize {
+    while j < bytes.len() {
+        if allow_bel && bytes[j] == 0x07 {
+            return j + 1;
+        }
+        if bytes[j] == 0x1B && bytes.get(j + 1) == Some(&b'\\') {
+            return j + 2;
+        }
+        j += 1;
+    }
+    bytes.len()
+}
 
 /// Returns `true` for Unicode bidi/zero-width format controls that can reorder
 /// or disguise rendered terminal output.

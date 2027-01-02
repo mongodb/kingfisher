@@ -3,7 +3,8 @@
 //! This module provides functionality to validate AWS access keys by making
 //! an STS GetCallerIdentity call.
 
-use super::limits::timeout;
+use super::http_client::{self, Client, Method, Url, form_urlencoded};
+use super::limits::{Elapsed, SyncSemaphore, timeout_sync};
 use kingfisher_core::ValidationOutcome;
 use std::{
     collections::HashSet,
@@ -11,44 +12,30 @@ use std::{
     time::Duration,
 };
 
+use super::aws_types::{
+    ConnectorError, HttpConnector, HttpConnectorSettings, HttpRequest, HttpResponse,
+    RuntimeComponents, SdkBody, ServiceConfigKey, SharedHttpClient, SharedHttpConnector,
+    http_client_fn,
+};
+pub use super::aws_types::{
+    Credentials, ProvideCredentials, Region, SdkConfig, SharedCredentialsProvider,
+};
 use anyhow::{Result, anyhow};
-use aws_credential_types::{
-    Credentials,
-    provider::{ProvideCredentials, SharedCredentialsProvider},
-};
-use aws_smithy_runtime_api::{
-    box_error::BoxError,
-    client::{
-        http::{
-            HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
-            SharedHttpClient, SharedHttpConnector, http_client_fn,
-        },
-        orchestrator::{HttpRequest, HttpResponse},
-        result::ConnectorError,
-        runtime_components::{RuntimeComponents, RuntimeComponentsBuilder},
-    },
-};
-use aws_smithy_types::body::SdkBody;
-use aws_smithy_types::config_bag::ConfigBag;
-use aws_types::{SdkConfig, region::Region, service_config::ServiceConfigKey};
-use bytes::Bytes;
-use hmac::{Hmac, KeyInit, Mac};
 use http::{
     StatusCode,
     header::{CONTENT_TYPE, HeaderName, HeaderValue, USER_AGENT},
 };
-use http_body_util::BodyExt;
-use rand::{RngExt, rng};
+use kingfisher_core::hex;
 use regex::Regex;
 use serde::Serialize;
-use sha2::{Digest as _, Sha256};
-use tokio::{sync::Semaphore, time::sleep};
+
+use super::crypto_hash::{hmac_sha256, random_range_u64, sha1_parts, sha256};
 
 use super::GLOBAL_USER_AGENT;
 
-static AWS_VALIDATION_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
-static AWS_REQWEST_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-static AWS_NO_TIMEOUT_REQWEST_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static AWS_VALIDATION_SEMAPHORE: OnceLock<SyncSemaphore> = OnceLock::new();
+static AWS_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+static AWS_NO_TIMEOUT_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 
 const AWS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 const AWS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -74,41 +61,42 @@ static AWS_SKIP_ACCOUNT_IDS: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(|
     RwLock::new(set)
 });
 
-fn aws_reqwest_client() -> &'static reqwest::Client {
+fn aws_http_client() -> &'static Client {
     if super::limits::NetworkLimits::current().no_timeouts {
-        AWS_NO_TIMEOUT_REQWEST_CLIENT.get_or_init(|| {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
+        AWS_NO_TIMEOUT_HTTP_CLIENT.get_or_init(|| {
+            Client::builder()
+                .redirect(http_client::redirect::Policy::none())
                 .build()
-                .expect("failed to build shared AWS reqwest client")
+                .expect("failed to build shared AWS HTTP client")
         })
     } else {
-        AWS_REQWEST_CLIENT.get_or_init(|| {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
+        AWS_HTTP_CLIENT.get_or_init(|| {
+            Client::builder()
+                .redirect(http_client::redirect::Policy::none())
                 .connect_timeout(AWS_CONNECT_TIMEOUT)
+                .timeout(AWS_ATTEMPT_TIMEOUT)
                 .build()
-                .expect("failed to build shared AWS reqwest client")
+                .expect("failed to build shared AWS HTTP client")
         })
     }
 }
 
 const MAX_AWS_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-async fn read_bounded_reqwest_bytes(mut resp: reqwest::Response) -> Result<Bytes> {
+fn read_bounded_response_bytes(mut resp: http_client::Response) -> Result<Vec<u8>> {
     if let Some(len) = resp.content_length()
         && len > MAX_AWS_RESPONSE_BYTES as u64
     {
         return Err(anyhow!("AWS response exceeded {MAX_AWS_RESPONSE_BYTES} byte limit"));
     }
     let mut out = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp.chunk()? {
         if out.len().saturating_add(chunk.len()) > MAX_AWS_RESPONSE_BYTES {
             return Err(anyhow!("AWS response exceeded {MAX_AWS_RESPONSE_BYTES} byte limit"));
         }
         out.extend_from_slice(&chunk);
     }
-    Ok(Bytes::from(out))
+    Ok(out)
 }
 
 fn is_definitive_sts_auth_rejection(err: &AwsQueryError) -> bool {
@@ -135,78 +123,66 @@ fn is_definitive_sts_auth_rejection(err: &AwsQueryError) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct ReqwestSmithyConnector {
+struct HttpSmithyConnector {
     read_timeout: Option<Duration>,
 }
 
-impl HttpConnector for ReqwestSmithyConnector {
-    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+impl HttpConnector for HttpSmithyConnector {
+    fn call(&self, request: HttpRequest) -> Result<HttpResponse, ConnectorError> {
         let no_timeouts = super::limits::NetworkLimits::current().no_timeouts;
-        let client = aws_reqwest_client().clone();
+        let client = aws_http_client().clone();
         let read_timeout = if no_timeouts { None } else { self.read_timeout };
-        HttpConnectorFuture::new(async move {
-            let method = reqwest::Method::from_bytes(request.method().as_bytes())
-                .map_err(|err| ConnectorError::user(Box::new(err)))?;
-            let url = request.uri().to_string();
-            let mut req_builder = client.request(method, &url);
-            for (name, value) in request.headers().iter() {
-                if name.eq_ignore_ascii_case("host") {
-                    continue;
-                }
-                req_builder = req_builder.header(name, value);
+        let method = Method::from_bytes(request.method().as_bytes())
+            .map_err(|err| ConnectorError::user(Box::new(err)))?;
+        let url = request.uri().to_string();
+        let mut req_builder = client.request(method, &url);
+        for (name, value) in request.headers().iter() {
+            if name.eq_ignore_ascii_case("host") {
+                continue;
             }
-            if let Some(t) = read_timeout {
-                req_builder = req_builder.timeout(t);
-            }
+            req_builder = req_builder.header(name, value);
+        }
+        if let Some(t) = read_timeout {
+            req_builder = req_builder.timeout(t);
+        }
 
-            let body_bytes = if let Some(bytes) = request.body().bytes() {
-                Bytes::copy_from_slice(bytes)
+        let body_bytes = request.into_body().into_bytes();
+        if !body_bytes.is_empty() {
+            req_builder = req_builder.body(body_bytes);
+        }
+
+        let resp = req_builder.send().map_err(|err| {
+            if err.is_timeout() {
+                ConnectorError::timeout(Box::new(err))
+            } else if err.is_connect() {
+                ConnectorError::io(Box::new(err)).never_connected()
             } else {
-                request
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|err| ConnectorError::other(err, None))?
-                    .to_bytes()
-            };
-            if !body_bytes.is_empty() {
-                req_builder = req_builder.body(body_bytes);
+                ConnectorError::io(Box::new(err))
             }
+        })?;
 
-            let resp = req_builder.send().await.map_err(|err| {
-                if err.is_timeout() {
-                    ConnectorError::timeout(Box::new(err))
-                } else if err.is_connect() {
-                    ConnectorError::io(Box::new(err)).never_connected()
-                } else {
-                    ConnectorError::io(Box::new(err))
-                }
-            })?;
+        let status_u16 = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let resp_bytes = read_bounded_response_bytes(resp)
+            .map_err(|err| ConnectorError::io(Box::new(std::io::Error::other(err))))?;
 
-            let status_u16 = resp.status().as_u16();
-            let headers = resp.headers().clone();
-            let resp_bytes = read_bounded_reqwest_bytes(resp)
-                .await
-                .map_err(|err| ConnectorError::io(Box::new(std::io::Error::other(err))))?;
-
-            let smithy_status = aws_smithy_runtime_api::http::StatusCode::try_from(status_u16)
-                .map_err(|err| ConnectorError::other(Box::new(err), None))?;
-            let mut out = HttpResponse::new(smithy_status, SdkBody::from(resp_bytes));
-            for (name, value) in headers.iter() {
-                if let Ok(val_str) = value.to_str() {
-                    out.headers_mut().append(name.as_str().to_string(), val_str.to_string());
-                }
+        let smithy_status = StatusCode::from_u16(status_u16)
+            .map_err(|err| ConnectorError::other(Box::new(err), None))?;
+        let mut out = HttpResponse::new(smithy_status, SdkBody::from(resp_bytes));
+        for (name, value) in headers.iter() {
+            if let Ok(val_str) = value.to_str() {
+                out.headers_mut().append(name.as_str().to_string(), val_str.to_string());
             }
-            Ok(out)
-        })
+        }
+        Ok(out)
     }
 }
 
-/// Shared reqwest-backed `SharedHttpClient` for AWS Smithy runtime callers.
+/// Shared HTTP-client-backed `SharedHttpClient` for AWS Smithy runtime callers.
 #[doc(hidden)]
 pub fn shared_smithy_http_client() -> SharedHttpClient {
     http_client_fn(|settings, _rc| {
-        SharedHttpConnector::new(ReqwestSmithyConnector { read_timeout: settings.read_timeout() })
+        SharedHttpConnector::new(HttpSmithyConnector { read_timeout: settings.read_timeout() })
     })
 }
 
@@ -234,11 +210,11 @@ fn extract_account_id(input: &str) -> Option<String> {
 
 /// Set the maximum number of concurrent AWS validations. Call before first use.
 pub fn set_aws_validation_concurrency(max: usize) {
-    AWS_VALIDATION_SEMAPHORE.set(Semaphore::new(max)).ok();
+    AWS_VALIDATION_SEMAPHORE.set(SyncSemaphore::new(max)).ok();
 }
 
-fn aws_validation_semaphore() -> &'static Semaphore {
-    AWS_VALIDATION_SEMAPHORE.get_or_init(|| Semaphore::new(15))
+fn aws_validation_semaphore() -> &'static SyncSemaphore {
+    AWS_VALIDATION_SEMAPHORE.get_or_init(|| SyncSemaphore::new(15))
 }
 
 /// Configure the list of AWS account IDs to skip during validation.
@@ -265,7 +241,7 @@ where
         if let Some(normalized) = extract_account_id(&value) {
             guard.insert(normalized);
         } else {
-            tracing::warn!("Ignoring invalid AWS account ID in skip list: {value}");
+            log::warn!("Ignoring invalid AWS account ID in skip list: {value}");
         }
     }
 }
@@ -289,16 +265,19 @@ pub fn generate_aws_cache_key(
     aws_secret_access_key: &str,
     session_token: Option<&str>,
 ) -> String {
-    use sha1::{Digest, Sha1};
-    let mut hasher = Sha1::new();
-    hasher.update(aws_access_key_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(aws_secret_access_key.as_bytes());
-    if let Some(session_token) = session_token {
-        hasher.update(b"\0");
-        hasher.update(session_token.as_bytes());
-    }
-    format!("AWS:{}", hex::encode(hasher.finalize()))
+    let digest = match session_token {
+        Some(tok) => sha1_parts(&[
+            aws_access_key_id.as_bytes(),
+            b"\0",
+            aws_secret_access_key.as_bytes(),
+            b"\0",
+            tok.as_bytes(),
+        ]),
+        None => {
+            sha1_parts(&[aws_access_key_id.as_bytes(), b"\0", aws_secret_access_key.as_bytes()])
+        }
+    };
+    format!("AWS:{}", hex::encode(digest))
 }
 
 /// Validate AWS credentials format before attempting validation.
@@ -798,18 +777,16 @@ fn sts_endpoint_and_signing_region(config: &SdkConfig, region: &str) -> (String,
 }
 
 fn parse_sts_get_caller_identity_xml(body: &[u8]) -> AwsCallerIdentity {
-    use quick_xml::{Reader, events::Event};
+    use kingfisher_core::xml::{XmlEvent, XmlReader};
 
     let text = String::from_utf8_lossy(body);
-    let mut reader = Reader::from_str(&text);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
+    let mut reader = XmlReader::new(&text).trim_text(true);
     let mut out = AwsCallerIdentity::default();
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                let target = match e.local_name().as_ref() {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(e)) => {
+                let target = match e.local_name() {
                     "Arn" if out.arn.is_none() => Some(&mut out.arn),
                     "Account" if out.account.is_none() => Some(&mut out.account),
                     "UserId" if out.user_id.is_none() => Some(&mut out.user_id),
@@ -817,24 +794,22 @@ fn parse_sts_get_caller_identity_xml(body: &[u8]) -> AwsCallerIdentity {
                 };
                 if let Some(slot) = target
                     && let Ok(val) = reader.read_text(e.name())
+                    && !val.is_empty()
                 {
-                    let val = val.into_inner();
-                    if !val.is_empty() {
-                        *slot = Some(val.into_owned());
-                    }
+                    *slot = Some(val);
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(XmlEvent::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
     out
 }
 
-async fn send_sts_get_caller_identity(
+fn send_sts_get_caller_identity(
     config: &SdkConfig,
     region: &str,
+    attempt_timeout: Duration,
 ) -> std::result::Result<AwsCallerIdentity, AwsQueryError> {
     let (endpoint, signing_region) = sts_endpoint_and_signing_region(config, region);
     let body = send_aws_query(
@@ -845,21 +820,32 @@ async fn send_sts_get_caller_identity(
         "GetCallerIdentity",
         "2011-06-15",
         &[],
-    )
-    .await?;
+        attempt_timeout,
+    )?;
     Ok(parse_sts_get_caller_identity_xml(&body))
 }
 
 /// Calls STS `GetCallerIdentity` using SigV4 over the supplied `SdkConfig`.
 #[doc(hidden)]
 pub async fn get_caller_identity(config: &SdkConfig) -> Result<AwsCallerIdentity> {
+    let config = config.clone();
+    http_client::spawn_blocking_future(move || get_caller_identity_sync(&config)).await
+}
+
+/// Synchronous counterpart to [`get_caller_identity`].
+#[doc(hidden)]
+pub fn get_caller_identity_sync(config: &SdkConfig) -> Result<AwsCallerIdentity> {
     let region = config.region().map(|r| r.as_ref()).unwrap_or(AWS_DEFAULT_REGION);
     let max_attempts = config
         .retry_config()
         .map(|retry| usize::try_from(retry.max_attempts()).unwrap_or(1).max(1))
         .unwrap_or(AWS_IDENTITY_MAX_ATTEMPTS);
     for attempt in 1..=max_attempts {
-        match timeout(AWS_ATTEMPT_TIMEOUT, send_sts_get_caller_identity(config, region)).await {
+        let attempt_config = config.clone();
+        let attempt_region = region.to_owned();
+        match timeout_sync(AWS_ATTEMPT_TIMEOUT, move || {
+            send_sts_get_caller_identity(&attempt_config, &attempt_region, AWS_ATTEMPT_TIMEOUT)
+        }) {
             Ok(Ok(identity)) => return Ok(identity),
             Ok(Err(error)) => {
                 if !is_query_error_transient(&error) || attempt == max_attempts {
@@ -872,20 +858,24 @@ pub async fn get_caller_identity(config: &SdkConfig) -> Result<AwsCallerIdentity
             Err(_) => {}
         }
         let max_delay = 100u64 * 2u64.pow((attempt - 1) as u32);
-        let sleep_ms = rng().random_range(0..=max_delay);
-        sleep(Duration::from_millis(sleep_ms)).await;
+        let sleep_ms = random_range_u64(0, max_delay);
+        std::thread::sleep(Duration::from_millis(sleep_ms));
     }
     unreachable!("get_caller_identity loop always returns")
 }
 
-async fn lookup_aws_identity(
+fn lookup_aws_identity(
     config: &SdkConfig,
     region: &str,
     attempt_timeout: Duration,
 ) -> std::result::Result<AwsIdentity, AwsIdentityFailure> {
     // Keep read retries explicit and bounded. IAM mutations use a separate, single-attempt client.
     for attempt in 1..=AWS_IDENTITY_MAX_ATTEMPTS {
-        match timeout(attempt_timeout, send_sts_get_caller_identity(config, region)).await {
+        let attempt_config = config.clone();
+        let attempt_region = region.to_owned();
+        match timeout_sync(attempt_timeout, move || {
+            send_sts_get_caller_identity(&attempt_config, &attempt_region, attempt_timeout)
+        }) {
             Ok(Ok(identity)) => {
                 let Some(arn) = identity.arn.filter(|arn| !arn.is_empty()) else {
                     return Err(AwsIdentityFailure {
@@ -917,10 +907,8 @@ async fn lookup_aws_identity(
         }
 
         let max_delay = 100u64 * 2u64.pow((attempt - 1) as u32);
-        // Drop the thread-local RNG before awaiting: keeping its temporary in
-        // the sleep expression makes the entire revocation future non-Send.
-        let sleep_ms = rng().random_range(0..=max_delay);
-        sleep(Duration::from_millis(sleep_ms)).await;
+        let sleep_ms = random_range_u64(0, max_delay);
+        std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 
     unreachable!("identity lookup loop always returns")
@@ -1076,20 +1064,18 @@ fn iam_endpoint_and_signing_region(config: &SdkConfig, region: &str) -> (String,
 }
 
 fn parse_iam_error_xml(body: &[u8]) -> (Option<String>, Option<String>, Option<String>) {
-    use quick_xml::{Reader, events::Event};
+    use kingfisher_core::xml::{XmlEvent, XmlReader};
 
     let text = String::from_utf8_lossy(body);
-    let mut reader = Reader::from_str(&text);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
+    let mut reader = XmlReader::new(&text).trim_text(true);
     let mut code = None;
     let mut message = None;
     let mut request_id = None;
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                let target = match e.local_name().as_ref() {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(e)) => {
+                let target = match e.local_name() {
                     "Code" if code.is_none() => Some(&mut code),
                     "Message" if message.is_none() => Some(&mut message),
                     "RequestId" if request_id.is_none() => Some(&mut request_id),
@@ -1097,17 +1083,14 @@ fn parse_iam_error_xml(body: &[u8]) -> (Option<String>, Option<String>, Option<S
                 };
                 if let Some(slot) = target
                     && let Ok(val) = reader.read_text(e.name())
+                    && !val.is_empty()
                 {
-                    let val = val.into_inner();
-                    if !val.is_empty() {
-                        *slot = Some(val.into_owned());
-                    }
+                    *slot = Some(val);
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(XmlEvent::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
     (code, message, request_id)
 }
@@ -1127,20 +1110,21 @@ pub fn sign_aws_v4_headers(
     time: std::time::SystemTime,
     s3_mode: bool,
 ) -> Result<Vec<(String, String)>> {
-    let parsed = url::Url::parse(url).map_err(|e| anyhow!("invalid SigV4 URL {url:?}: {e}"))?;
+    let parsed = Url::parse(url).map_err(|e| anyhow!("invalid SigV4 URL {url:?}: {e}"))?;
     let host_part = parsed.host_str().ok_or_else(|| anyhow!("SigV4 URL missing host: {url:?}"))?;
     let host_header = match parsed.port() {
         Some(port) => format!("{host_part}:{port}"),
         None => host_part.to_string(),
     };
 
-    let amz_date = jiff::Timestamp::try_from(time)
-        .map_err(|e| anyhow!("invalid SigV4 timestamp: {e}"))?
-        .strftime("%Y%m%dT%H%M%SZ")
-        .to_string();
+    let amz_date = kingfisher_core::time_fmt::format_amz_date(
+        jiff::Timestamp::try_from(time)
+            .map_err(|e| anyhow!("invalid SigV4 timestamp: {e}"))?
+            .as_second(),
+    );
     let date_stamp = &amz_date[..8];
 
-    let payload_hash = hex::encode(Sha256::digest(body));
+    let payload_hash = hex::encode(sha256(body));
 
     // Canonical URI path
     let raw_path = parsed.path();
@@ -1161,14 +1145,23 @@ pub fn sign_aws_v4_headers(
             let dec_v = percent_encoding::percent_decode_str(raw_v).collect::<Vec<u8>>();
             query_pairs.push((sigv4_uri_encode(&dec_k, false), sigv4_uri_encode(&dec_v, false)));
         }
-        query_pairs.sort();
+        kingfisher_core::sort_stable(&mut query_pairs);
     }
     let canonical_query =
         query_pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
 
     // Collect and normalize headers to sign.
-    let mut header_map: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
+    let mut header_entries: Vec<(String, Vec<String>)> = Vec::with_capacity(headers.len() + 4);
+    let mut push_header = |name: String, val: String, replace: bool| {
+        if let Some((_, vals)) = header_entries.iter_mut().find(|(k, _)| *k == name) {
+            if replace {
+                vals.clear();
+            }
+            vals.push(val);
+        } else {
+            header_entries.push((name, vec![val]));
+        }
+    };
     let mut has_host = false;
     for &(k, v) in headers {
         let lower = k.to_ascii_lowercase();
@@ -1178,28 +1171,29 @@ pub fn sign_aws_v4_headers(
         if lower == "host" {
             has_host = true;
         }
-        header_map.entry(lower).or_default().push(normalize_header_value(v));
+        push_header(lower, normalize_header_value(v), false);
     }
     if !has_host {
-        header_map.entry("host".to_string()).or_default().push(host_header);
+        push_header("host".to_string(), host_header, false);
     }
 
     let mut out_headers: Vec<(String, String)> = Vec::with_capacity(4);
-    header_map.insert("x-amz-date".to_string(), vec![amz_date.clone()]);
+    push_header("x-amz-date".to_string(), amz_date.clone(), true);
     out_headers.push(("x-amz-date".to_string(), amz_date.clone()));
 
     if s3_mode {
-        header_map.insert("x-amz-content-sha256".to_string(), vec![payload_hash.clone()]);
+        push_header("x-amz-content-sha256".to_string(), payload_hash.clone(), true);
         out_headers.push(("x-amz-content-sha256".to_string(), payload_hash.clone()));
     }
     if let Some(token) = credentials.session_token() {
-        header_map.insert("x-amz-security-token".to_string(), vec![normalize_header_value(token)]);
+        push_header("x-amz-security-token".to_string(), normalize_header_value(token), true);
         out_headers.push(("x-amz-security-token".to_string(), token.to_string()));
     }
+    kingfisher_core::sort_stable_by(&mut header_entries, |a, b| a.0.cmp(&b.0));
 
     let mut canonical_headers = String::new();
     let mut signed_headers = String::new();
-    for (idx, (k, vals)) in header_map.iter().enumerate() {
+    for (idx, (k, vals)) in header_entries.iter().enumerate() {
         if idx > 0 {
             signed_headers.push(';');
         }
@@ -1213,7 +1207,7 @@ pub fn sign_aws_v4_headers(
     let canonical_request = format!(
         "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
     );
-    let canonical_req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let canonical_req_hash = hex::encode(sha256(canonical_request.as_bytes()));
 
     let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
     let string_to_sign =
@@ -1235,12 +1229,6 @@ pub fn sign_aws_v4_headers(
     out_headers.push(("authorization".to_string(), authorization));
 
     Ok(out_headers)
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key");
-    mac.update(data);
-    mac.finalize().into_bytes().into()
 }
 
 fn normalize_header_value(val: &str) -> String {
@@ -1327,7 +1315,7 @@ fn build_signed_aws_query_request(
         AwsQueryError::Construction(format!("invalid {service} endpoint URL {endpoint:?}: {err}"))
     })?;
 
-    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    let mut form = form_urlencoded::Serializer::new(String::new());
     form.append_pair("Action", action).append_pair("Version", version);
     for (k, v) in params {
         form.append_pair(k, v);
@@ -1374,116 +1362,18 @@ fn build_signed_aws_query_request(
     HttpRequest::try_from(req).map_err(|err| AwsQueryError::Construction(err.to_string()))
 }
 
-/// Build an `SharedHttpConnector` for an `SdkConfig` without requiring `aws-smithy-runtime`.
+/// Build a `SharedHttpConnector` for an `SdkConfig`.
 #[doc(hidden)]
 pub fn smithy_http_connector(
     config: &SdkConfig,
     settings: &HttpConnectorSettings,
 ) -> std::result::Result<SharedHttpConnector, String> {
     let http_client = config.http_client().unwrap_or_else(shared_smithy_http_client);
-    let components = iam_runtime_components(config)?;
-    Ok(http_client.http_connector(settings, &components))
+    Ok(http_client.http_connector(settings, &RuntimeComponents))
 }
 
-fn iam_runtime_components(config: &SdkConfig) -> std::result::Result<RuntimeComponents, String> {
-    use aws_smithy_runtime_api::client::{
-        auth::{AuthScheme, AuthSchemeId, Sign, static_resolver::StaticAuthSchemeOptionResolver},
-        endpoint::{EndpointFuture, EndpointResolverParams, ResolveEndpoint},
-        identity::{
-            IdentityFuture, ResolveCachedIdentity, ResolveIdentity, SharedIdentityResolver,
-        },
-        interceptors::context::InterceptorContext,
-        retries::{RetryStrategy, ShouldAttempt},
-        runtime_components::GetIdentityResolver,
-    };
-
-    #[derive(Debug)]
-    struct UnusedEndpointResolver;
-    impl ResolveEndpoint for UnusedEndpointResolver {
-        fn resolve_endpoint<'a>(&'a self, _: &'a EndpointResolverParams) -> EndpointFuture<'a> {
-            unreachable!("endpoint resolved directly for IAM revocation")
-        }
-    }
-
-    #[derive(Debug)]
-    struct UnusedAuthScheme;
-    impl AuthScheme for UnusedAuthScheme {
-        fn scheme_id(&self) -> AuthSchemeId {
-            AuthSchemeId::new("unused")
-        }
-
-        fn identity_resolver(&self, _: &dyn GetIdentityResolver) -> Option<SharedIdentityResolver> {
-            None
-        }
-
-        fn signer(&self) -> &dyn Sign {
-            unreachable!("signing performed directly for IAM revocation")
-        }
-    }
-
-    #[derive(Debug)]
-    struct UnusedIdentityResolver;
-    impl ResolveIdentity for UnusedIdentityResolver {
-        fn resolve_identity<'a>(
-            &'a self,
-            _: &'a RuntimeComponents,
-            _: &'a ConfigBag,
-        ) -> IdentityFuture<'a> {
-            unreachable!("credentials resolved directly for IAM revocation")
-        }
-    }
-
-    #[derive(Debug)]
-    struct UnusedIdentityCache;
-    impl ResolveCachedIdentity for UnusedIdentityCache {
-        fn resolve_cached_identity<'a>(
-            &'a self,
-            _: SharedIdentityResolver,
-            _: &'a RuntimeComponents,
-            _: &'a ConfigBag,
-        ) -> IdentityFuture<'a> {
-            unreachable!("credentials resolved directly for IAM revocation")
-        }
-    }
-
-    #[derive(Debug)]
-    struct UnusedRetryStrategy;
-    impl RetryStrategy for UnusedRetryStrategy {
-        fn should_attempt_initial_request(
-            &self,
-            _: &RuntimeComponents,
-            _: &ConfigBag,
-        ) -> std::result::Result<ShouldAttempt, BoxError> {
-            unreachable!("retries managed directly for IAM revocation")
-        }
-
-        fn should_attempt_retry(
-            &self,
-            _: &InterceptorContext,
-            _: &RuntimeComponents,
-            _: &ConfigBag,
-        ) -> std::result::Result<ShouldAttempt, BoxError> {
-            unreachable!("retries managed directly for IAM revocation")
-        }
-    }
-
-    let mut builder = RuntimeComponentsBuilder::new("kingfisher-iam")
-        .with_auth_scheme(UnusedAuthScheme)
-        .with_auth_scheme_option_resolver(Some(StaticAuthSchemeOptionResolver::new(vec![])))
-        .with_endpoint_resolver(Some(UnusedEndpointResolver))
-        .with_identity_resolver(AuthSchemeId::new("unused"), UnusedIdentityResolver)
-        .with_identity_cache(Some(UnusedIdentityCache))
-        .with_retry_strategy(Some(UnusedRetryStrategy));
-    if let Some(time_source) = config.time_source() {
-        builder = builder.with_time_source(Some(time_source));
-    }
-    if let Some(sleep_impl) = config.sleep_impl() {
-        builder = builder.with_sleep_impl(Some(sleep_impl));
-    }
-    builder.build().map_err(|err| err.to_string())
-}
-
-async fn send_aws_query(
+#[allow(clippy::too_many_arguments)]
+fn send_aws_query(
     config: &SdkConfig,
     service: &str,
     signing_region: &str,
@@ -1491,11 +1381,12 @@ async fn send_aws_query(
     action: &str,
     version: &str,
     params: &[(&str, &str)],
-) -> std::result::Result<Bytes, AwsQueryError> {
+    attempt_timeout: Duration,
+) -> std::result::Result<Vec<u8>, AwsQueryError> {
     let provider = config.credentials_provider().ok_or_else(|| {
         AwsQueryError::Construction("no AWS credentials provider configured".to_string())
     })?;
-    let credentials = provider.provide_credentials().await.map_err(|err| {
+    let credentials = provider.provide_credentials().map_err(|err| {
         AwsQueryError::Construction(format!("failed to load AWS credentials: {err}"))
     })?;
 
@@ -1511,41 +1402,33 @@ async fn send_aws_query(
     )?;
 
     let (status, header_request_id, collected) = if let Some(http_client) = config.http_client() {
-        let runtime_components =
-            iam_runtime_components(config).map_err(AwsQueryError::Construction)?;
         let connector = http_client
-            .http_connector(&HttpConnectorSettings::builder().build(), &runtime_components);
+            .http_connector(&HttpConnectorSettings::builder().build(), &RuntimeComponents);
 
         let response = connector
             .call(http_request)
-            .await
             .map_err(|err| AwsQueryError::Transport(err.to_string()))?;
 
-        let status: StatusCode = response.status().into();
+        let status: StatusCode = response.status();
         let header_request_id = response
             .headers()
             .get("x-amzn-requestid")
             .or_else(|| response.headers().get("x-amz-request-id"))
             .map(str::to_string);
-        let mut body = response.into_body();
-        let mut collected = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|err| {
-                AwsQueryError::Transport(format!("failed to read {service} response: {err}"))
-            })?;
-            if let Some(chunk) = frame.data_ref() {
-                if collected.len().saturating_add(chunk.len()) > MAX_AWS_RESPONSE_BYTES {
-                    return Err(AwsQueryError::Transport(format!(
-                        "{service} response exceeded {MAX_AWS_RESPONSE_BYTES} byte limit"
-                    )));
-                }
-                collected.extend_from_slice(chunk);
-            }
+        let collected = response.into_body().into_bytes();
+        if collected.len() > MAX_AWS_RESPONSE_BYTES {
+            return Err(AwsQueryError::Transport(format!(
+                "{service} response exceeded {MAX_AWS_RESPONSE_BYTES} byte limit"
+            )));
         }
-        (status, header_request_id, Bytes::from(collected))
+        (status, header_request_id, collected)
     } else {
+        let client = aws_http_client();
         let url = http_request.uri().to_string();
-        let mut req = aws_reqwest_client().post(&url);
+        let mut req = client.post(&url);
+        if !super::limits::NetworkLimits::current().no_timeouts && !attempt_timeout.is_zero() {
+            req = req.timeout(attempt_timeout);
+        }
         for (name, value) in http_request.headers().iter() {
             if name.eq_ignore_ascii_case("host") {
                 continue;
@@ -1553,9 +1436,9 @@ async fn send_aws_query(
             req = req.header(name, value);
         }
         if let Some(body) = http_request.body().bytes() {
-            req = req.body(Bytes::copy_from_slice(body));
+            req = req.body(body.to_vec());
         }
-        let response = req.send().await.map_err(|err| AwsQueryError::Transport(err.to_string()))?;
+        let response = req.send().map_err(|err| AwsQueryError::Transport(err.to_string()))?;
         let status = response.status();
         let header_request_id = response
             .headers()
@@ -1563,7 +1446,7 @@ async fn send_aws_query(
             .or_else(|| response.headers().get("x-amz-request-id"))
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let collected = read_bounded_reqwest_bytes(response).await.map_err(|err| {
+        let collected = read_bounded_response_bytes(response).map_err(|err| {
             AwsQueryError::Transport(format!("failed to read {service} response: {err}"))
         })?;
         (status, header_request_id, collected)
@@ -1582,14 +1465,24 @@ async fn send_aws_query(
     })
 }
 
-async fn send_iam_query(
+fn send_iam_query(
     config: &SdkConfig,
     region: &str,
     action: &str,
     params: &[(&str, &str)],
+    attempt_timeout: Duration,
 ) -> std::result::Result<(), AwsQueryError> {
     let (endpoint, signing_region) = iam_endpoint_and_signing_region(config, region);
-    send_aws_query(config, "iam", signing_region, &endpoint, action, "2010-05-08", params).await?;
+    send_aws_query(
+        config,
+        "iam",
+        signing_region,
+        &endpoint,
+        action,
+        "2010-05-08",
+        params,
+        attempt_timeout,
+    )?;
     Ok(())
 }
 
@@ -1613,21 +1506,21 @@ fn is_definitive_iam_throttling(error: &AwsQueryError) -> bool {
             ))
 }
 
-async fn retry_iam_throttling<F, Fut>(
+fn retry_iam_throttling<F>(
     attempt_timeout: Duration,
-    mut request: F,
-) -> std::result::Result<std::result::Result<(), AwsQueryError>, tokio::time::error::Elapsed>
+    request: F,
+) -> std::result::Result<std::result::Result<(), AwsQueryError>, Elapsed>
 where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = std::result::Result<(), AwsQueryError>>,
+    F: Fn() -> std::result::Result<(), AwsQueryError> + Clone + Send + 'static,
 {
     for attempt in 1..=3 {
-        let result = timeout(attempt_timeout, request()).await;
+        let req = request.clone();
+        let result = timeout_sync(attempt_timeout, req);
         if attempt == 3 || !matches!(&result, Ok(Err(error)) if is_definitive_iam_throttling(error))
         {
             return result;
         }
-        sleep(Duration::from_millis(100 * (1 << (attempt - 1)))).await;
+        std::thread::sleep(Duration::from_millis(100 * (1 << (attempt - 1))));
     }
     unreachable!("bounded IAM retry loop always returns")
 }
@@ -1686,10 +1579,43 @@ pub async fn revoke_aws_access_key_with_options(
     aws_secret_access_key: &str,
     options: AwsRevocationOptions<'_>,
 ) -> Result<AwsRevocationResult> {
-    revoke_aws_access_key_impl(aws_access_key_id, aws_secret_access_key, options, None).await
+    let aws_access_key_id = aws_access_key_id.to_owned();
+    let aws_secret_access_key = aws_secret_access_key.to_owned();
+    let action = options.action;
+    let responder = match options.credentials {
+        AwsRevocationCredentials::SelfCredentials => None,
+        AwsRevocationCredentials::Responder(config) => Some(config.clone()),
+    };
+    let target_user_name = options.target_user_name.map(str::to_owned);
+    let region = options.region.map(str::to_owned);
+    let attempt_timeout = options.attempt_timeout;
+    http_client::spawn_blocking_future(move || {
+        let options = AwsRevocationOptions {
+            action,
+            credentials: match responder.as_ref() {
+                Some(config) => AwsRevocationCredentials::Responder(config),
+                None => AwsRevocationCredentials::SelfCredentials,
+            },
+            target_user_name: target_user_name.as_deref(),
+            region: region.as_deref(),
+            attempt_timeout,
+        };
+        revoke_aws_access_key_with_options_sync(&aws_access_key_id, &aws_secret_access_key, options)
+    })
+    .await
 }
 
-async fn revoke_aws_access_key_impl(
+/// Synchronous counterpart to [`revoke_aws_access_key_with_options`].
+#[doc(hidden)]
+pub fn revoke_aws_access_key_with_options_sync(
+    aws_access_key_id: &str,
+    aws_secret_access_key: &str,
+    options: AwsRevocationOptions<'_>,
+) -> Result<AwsRevocationResult> {
+    revoke_aws_access_key_impl(aws_access_key_id, aws_secret_access_key, options, None)
+}
+
+fn revoke_aws_access_key_impl(
     aws_access_key_id: &str,
     aws_secret_access_key: &str,
     options: AwsRevocationOptions<'_>,
@@ -1765,8 +1691,7 @@ async fn revoke_aws_access_key_impl(
                 Some(config) => config.clone(),
                 None => build_base_config_with_region(target_credentials, region),
             };
-            let identity = match lookup_aws_identity(&target_config, region, attempt_timeout).await
-            {
+            let identity = match lookup_aws_identity(&target_config, region, attempt_timeout) {
                 Ok(identity) => identity,
                 Err(failure) => {
                     return Ok(identity_failure_result(
@@ -1873,13 +1798,12 @@ async fn revoke_aws_access_key_impl(
                     Some(config) => config.clone(),
                     None => build_base_config_with_region(target_credentials, region),
                 };
-                let identity =
-                    match lookup_aws_identity(&target_config, region, attempt_timeout).await {
-                        Ok(identity) => identity,
-                        Err(failure) => {
-                            return Ok(identity_failure_result(failure, action, actor, None, None));
-                        }
-                    };
+                let identity = match lookup_aws_identity(&target_config, region, attempt_timeout) {
+                    Ok(identity) => identity,
+                    Err(failure) => {
+                        return Ok(identity_failure_result(failure, action, actor, None, None));
+                    }
+                };
                 match parse_aws_principal_arn(&identity.arn) {
                     Ok(AwsPrincipal::User { account_id, user_name }) => {
                         (Some(account_id), Some(user_name), false)
@@ -1913,7 +1837,7 @@ async fn revoke_aws_access_key_impl(
             };
 
             let responder_identity =
-                match lookup_aws_identity(responder_config, region, attempt_timeout).await {
+                match lookup_aws_identity(responder_config, region, attempt_timeout) {
                     Ok(identity) => identity,
                     Err(failure) => {
                         return Ok(identity_failure_result(
@@ -1987,11 +1911,15 @@ async fn revoke_aws_access_key_impl(
         ),
     };
 
-    match retry_iam_throttling(attempt_timeout, || {
-        send_iam_query(&iam_config_source, region, iam_action, &params)
-    })
-    .await
-    {
+    let owned_params: Vec<(String, String)> =
+        params.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    let owned_region = region.to_owned();
+    let retry_config = iam_config_source.clone();
+    match retry_iam_throttling(attempt_timeout, move || {
+        let param_refs: Vec<(&str, &str)> =
+            owned_params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        send_iam_query(&retry_config, &owned_region, iam_action, &param_refs, attempt_timeout)
+    }) {
         Ok(Ok(())) => Ok(base_revocation_result(
             AwsRevocationStatus::Succeeded,
             action,
@@ -2021,12 +1949,25 @@ pub async fn revoke_aws_access_key(
     aws_access_key_id: &str,
     aws_secret_access_key: &str,
 ) -> Result<(bool, String)> {
-    let result = revoke_aws_access_key_with_options(
+    let aws_access_key_id = aws_access_key_id.to_owned();
+    let aws_secret_access_key = aws_secret_access_key.to_owned();
+    http_client::spawn_blocking_future(move || {
+        revoke_aws_access_key_sync(&aws_access_key_id, &aws_secret_access_key)
+    })
+    .await
+}
+
+/// Synchronous counterpart to [`revoke_aws_access_key`].
+#[doc(hidden)]
+pub fn revoke_aws_access_key_sync(
+    aws_access_key_id: &str,
+    aws_secret_access_key: &str,
+) -> Result<(bool, String)> {
+    let result = revoke_aws_access_key_with_options_sync(
         aws_access_key_id,
         aws_secret_access_key,
         AwsRevocationOptions::default(),
-    )
-    .await?;
+    )?;
     match result.status {
         AwsRevocationStatus::Unknown => {
             Err(anyhow!(result.message).context(super::revocation::RevocationSubmitted))
@@ -2043,9 +1984,28 @@ pub async fn validate_aws_credentials(
     aws_secret_access_key: &str,
     session_token: Option<&str>,
 ) -> Result<(bool, String)> {
+    let aws_access_key_id = aws_access_key_id.to_owned();
+    let aws_secret_access_key = aws_secret_access_key.to_owned();
+    let session_token = session_token.map(str::to_owned);
+    http_client::spawn_blocking_future(move || {
+        validate_aws_credentials_sync(
+            &aws_access_key_id,
+            &aws_secret_access_key,
+            session_token.as_deref(),
+        )
+    })
+    .await
+}
+
+/// Synchronous counterpart to [`validate_aws_credentials`].
+#[doc(hidden)]
+pub fn validate_aws_credentials_sync(
+    aws_access_key_id: &str,
+    aws_secret_access_key: &str,
+    session_token: Option<&str>,
+) -> Result<(bool, String)> {
     let result =
-        validate_aws_credentials_detailed(aws_access_key_id, aws_secret_access_key, session_token)
-            .await?;
+        validate_aws_credentials_detailed(aws_access_key_id, aws_secret_access_key, session_token)?;
     Ok((result.is_valid, result.message))
 }
 
@@ -2062,12 +2022,12 @@ struct AwsStsValidation {
     details: AwsValidationDetails,
 }
 
-async fn validate_aws_credentials_detailed(
+fn validate_aws_credentials_detailed(
     aws_access_key_id: &str,
     aws_secret_access_key: &str,
     session_token: Option<&str>,
 ) -> Result<AwsStsValidation> {
-    let _permit = aws_validation_semaphore().acquire().await.expect("semaphore closed");
+    let _permit = aws_validation_semaphore().acquire();
 
     // Create static credentials
     let credentials = Credentials::new(
@@ -2079,16 +2039,20 @@ async fn validate_aws_credentials_detailed(
     );
     let config = build_base_config(credentials);
 
-    execute_sts_validation(&config).await
+    execute_sts_validation(&config)
 }
 
-async fn execute_sts_validation(config: &SdkConfig) -> Result<AwsStsValidation> {
+fn execute_sts_validation(config: &SdkConfig) -> Result<AwsStsValidation> {
     const MAX_ATTEMPTS: usize = 3;
     const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
     let region = config.region().map(|r| r.as_ref()).unwrap_or(AWS_DEFAULT_REGION);
 
     for attempt in 1..=MAX_ATTEMPTS {
-        let result = timeout(ATTEMPT_TIMEOUT, send_sts_get_caller_identity(config, region)).await;
+        let attempt_config = config.clone();
+        let attempt_region = region.to_owned();
+        let result = timeout_sync(ATTEMPT_TIMEOUT, move || {
+            send_sts_get_caller_identity(&attempt_config, &attempt_region, ATTEMPT_TIMEOUT)
+        });
         match result {
             Ok(Ok(identity)) => {
                 let arn = identity.arn.unwrap_or_else(|| "Unknown".to_string());
@@ -2128,8 +2092,8 @@ async fn execute_sts_validation(config: &SdkConfig) -> Result<AwsStsValidation> 
             }
         }
         let max_delay = 100u64 * 2u64.pow((attempt - 1) as u32);
-        let sleep_ms = rng().random_range(0..=max_delay);
-        sleep(Duration::from_millis(sleep_ms)).await;
+        let sleep_ms = random_range_u64(0, max_delay);
+        std::thread::sleep(Duration::from_millis(sleep_ms));
     }
     Err(anyhow!("AWS validation failed"))
 }
@@ -2213,6 +2177,114 @@ pub fn aws_key_to_account_number(aws_key_id: &str) -> Result<String, Box<dyn std
 
     // Return the account number formatted as a 12-digit string
     Ok(format!("{:012}", account_num))
+}
+
+#[derive(Debug)]
+pub struct AwsCredentialValidation {
+    pub is_valid: bool,
+    pub status: StatusCode,
+    pub outcome: ValidationOutcome,
+    pub message: String,
+    pub identity: Option<String>,
+    pub account_id: Option<String>,
+}
+
+/// Validate one explicit AWS credential pair using the policy shared by scan and direct paths.
+pub async fn validate_aws_credential_pair(
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+) -> AwsCredentialValidation {
+    let access_key_id = access_key_id.to_owned();
+    let secret_access_key = secret_access_key.to_owned();
+    let session_token = session_token.map(str::to_owned);
+    http_client::spawn_blocking_future(move || {
+        validate_aws_credential_pair_sync(
+            &access_key_id,
+            &secret_access_key,
+            session_token.as_deref(),
+        )
+    })
+    .await
+}
+
+/// Synchronous counterpart to [`validate_aws_credential_pair`].
+#[doc(hidden)]
+pub fn validate_aws_credential_pair_sync(
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+) -> AwsCredentialValidation {
+    validate_aws_credential_pair_detailed(access_key_id, secret_access_key, session_token).0
+}
+
+pub(super) fn validate_aws_credential_pair_detailed(
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+) -> (AwsCredentialValidation, AwsValidationDetails) {
+    let account_id = aws_key_to_account_number(access_key_id).ok();
+
+    if let Some(account_id) = should_skip_aws_validation(access_key_id) {
+        return (
+            AwsCredentialValidation {
+                is_valid: false,
+                status: StatusCode::PRECONDITION_REQUIRED,
+                outcome: ValidationOutcome::Skipped,
+                message: format!(
+                    "(skip list entry) AWS validation not attempted for account {}.",
+                    account_id
+                ),
+                identity: None,
+                account_id: Some(account_id),
+            },
+            AwsValidationDetails::default(),
+        );
+    }
+
+    if let Err(message) = validate_aws_credentials_input(access_key_id, secret_access_key) {
+        return (
+            AwsCredentialValidation {
+                is_valid: false,
+                status: StatusCode::BAD_REQUEST,
+                outcome: ValidationOutcome::Unavailable,
+                message,
+                identity: None,
+                account_id,
+            },
+            AwsValidationDetails::default(),
+        );
+    }
+
+    match validate_aws_credentials_detailed(access_key_id, secret_access_key, session_token) {
+        Ok(result) => {
+            let details = result.details;
+            let outcome = AwsCredentialValidation {
+                is_valid: result.is_valid,
+                status: if result.is_valid { StatusCode::OK } else { StatusCode::FORBIDDEN },
+                outcome: if result.is_valid {
+                    ValidationOutcome::VerifiedActive
+                } else {
+                    ValidationOutcome::VerifiedInactive
+                },
+                identity: result.is_valid.then(|| result.message.clone()),
+                message: result.message,
+                account_id: details.account_id.clone().or(account_id),
+            };
+            (outcome, details)
+        }
+        Err(error) => (
+            AwsCredentialValidation {
+                is_valid: false,
+                status: StatusCode::BAD_GATEWAY,
+                outcome: ValidationOutcome::Unavailable,
+                message: error.to_string(),
+                identity: None,
+                account_id,
+            },
+            AwsValidationDetails::default(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -2361,14 +2433,16 @@ mod tests {
             });
             let target = test_config(&endpoint, key).await;
             let responder = test_config(&endpoint, "AKIARESPONDEREXAMPLE").await;
-            let options = if let Some(user) = explicit_user {
-                AwsRevocationOptions::default().with_target_user_name(user)
-            } else {
-                AwsRevocationOptions::responder(&responder)
-            };
-            let result = revoke_aws_access_key_impl(key, "fixtureSecret", options, Some(&target))
-                .await
-                .unwrap();
+            let result = http_client::spawn_blocking_future(move || {
+                let options = if let Some(user) = explicit_user {
+                    AwsRevocationOptions::default().with_target_user_name(user)
+                } else {
+                    AwsRevocationOptions::responder(&responder)
+                };
+                revoke_aws_access_key_impl(key, "fixtureSecret", options, Some(&target))
+            })
+            .await
+            .unwrap();
             server.abort();
             assert_eq!(result.status, AwsRevocationStatus::Unsupported);
             assert_eq!(mutations.load(Ordering::SeqCst), 0);
@@ -2408,7 +2482,10 @@ mod tests {
                 .unwrap();
             });
             let config = test_config(&endpoint, "AKIAIOSFODNN7EXAMPLE").await;
-            let result = execute_sts_validation(&config).await.unwrap();
+            let result =
+                http_client::spawn_blocking_future(move || execute_sts_validation(&config))
+                    .await
+                    .unwrap();
             assert_eq!(result.is_valid, status == StatusCode::OK);
             assert_eq!(result.details.user_id.as_deref(), expected_user);
             assert_eq!(result.details.error_code.as_deref(), expected_error);
@@ -2755,93 +2832,5 @@ mod tests {
 
         assert_eq!(result.status, AwsRevocationStatus::Failed);
         assert!(result.message.contains("greater than zero"));
-    }
-}
-
-#[derive(Debug)]
-pub struct AwsCredentialValidation {
-    pub is_valid: bool,
-    pub status: StatusCode,
-    pub outcome: ValidationOutcome,
-    pub message: String,
-    pub identity: Option<String>,
-    pub account_id: Option<String>,
-}
-
-/// Validate one explicit AWS credential pair using the policy shared by scan and direct paths.
-pub async fn validate_aws_credential_pair(
-    access_key_id: &str,
-    secret_access_key: &str,
-    session_token: Option<&str>,
-) -> AwsCredentialValidation {
-    validate_aws_credential_pair_detailed(access_key_id, secret_access_key, session_token).await.0
-}
-
-pub(super) async fn validate_aws_credential_pair_detailed(
-    access_key_id: &str,
-    secret_access_key: &str,
-    session_token: Option<&str>,
-) -> (AwsCredentialValidation, AwsValidationDetails) {
-    let account_id = aws_key_to_account_number(access_key_id).ok();
-
-    if let Some(account_id) = should_skip_aws_validation(access_key_id) {
-        return (
-            AwsCredentialValidation {
-                is_valid: false,
-                status: StatusCode::PRECONDITION_REQUIRED,
-                outcome: ValidationOutcome::Skipped,
-                message: format!(
-                    "(skip list entry) AWS validation not attempted for account {}.",
-                    account_id
-                ),
-                identity: None,
-                account_id: Some(account_id),
-            },
-            AwsValidationDetails::default(),
-        );
-    }
-
-    if let Err(message) = validate_aws_credentials_input(access_key_id, secret_access_key) {
-        return (
-            AwsCredentialValidation {
-                is_valid: false,
-                status: StatusCode::BAD_REQUEST,
-                outcome: ValidationOutcome::Unavailable,
-                message,
-                identity: None,
-                account_id,
-            },
-            AwsValidationDetails::default(),
-        );
-    }
-
-    match validate_aws_credentials_detailed(access_key_id, secret_access_key, session_token).await {
-        Ok(result) => {
-            let details = result.details;
-            let outcome = AwsCredentialValidation {
-                is_valid: result.is_valid,
-                status: if result.is_valid { StatusCode::OK } else { StatusCode::FORBIDDEN },
-                outcome: if result.is_valid {
-                    ValidationOutcome::VerifiedActive
-                } else {
-                    ValidationOutcome::VerifiedInactive
-                },
-                identity: result.is_valid.then(|| result.message.clone()),
-                message: result.message,
-                account_id: details.account_id.clone().or(account_id),
-            };
-            (outcome, details)
-        }
-        Err(error) => (
-            AwsCredentialValidation {
-                is_valid: false,
-                status: StatusCode::BAD_GATEWAY,
-                outcome: ValidationOutcome::Unavailable,
-                message: error.to_string(),
-                identity: None,
-                account_id,
-            },
-            AwsValidationDetails::default(),
-        ),
     }
 }

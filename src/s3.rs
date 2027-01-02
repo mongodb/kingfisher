@@ -7,16 +7,17 @@ use std::{
 
 use crate::access_map::aws::inventory::xml_dom::{Document, try_data};
 use anyhow::{Context, Result};
-use aws_credential_types::{
-    Credentials,
-    provider::{ProvideCredentials, SharedCredentialsProvider},
-};
+use kingfisher_core::url::{Host, Url};
 use kingfisher_scanner::validation::{
     aws::sign_aws_v4_headers,
+    aws_types::{
+        Credentials, ProvideCredentials, SdkConfig, ServiceConfigKey, SharedCredentialsProvider,
+    },
+    http_client,
     limits::{ResourceConnectTimeout, ResourceTimeout},
 };
+use log::warn;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use tracing::warn;
 
 #[cfg(test)]
 use crate::object_cache::ObjectCache;
@@ -71,7 +72,7 @@ impl std::error::Error for S3ApiError {}
 
 #[derive(Clone)]
 struct S3Client {
-    http: reqwest::Client,
+    http: http_client::Client,
     region: String,
     endpoint: Option<String>,
     force_path_style: bool,
@@ -85,7 +86,8 @@ impl S3Client {
         force_path_style: bool,
         credentials: Option<SharedCredentialsProvider>,
     ) -> Result<Self> {
-        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let mut builder =
+            http_client::Client::builder().redirect(http_client::redirect::Policy::none());
         if !kingfisher_scanner::validation::limits::NetworkLimits::current().no_timeouts {
             builder = builder
                 .resource_connect_timeout(Duration::from_secs(30))
@@ -95,17 +97,12 @@ impl S3Client {
         Ok(Self { http, region, endpoint, force_path_style, credentials })
     }
 
-    async fn cache_auth_scope(
-        &self,
-        profile: Option<&str>,
-        role_arn: Option<&str>,
-    ) -> Result<String> {
+    fn cache_auth_scope(&self, profile: Option<&str>, role_arn: Option<&str>) -> Result<String> {
         let Some(provider) = &self.credentials else {
             return Ok("anonymous".to_owned());
         };
         let creds = provider
             .provide_credentials()
-            .await
             .context("Failed to resolve AWS credentials for S3 cache scope")?;
         let profile = profile.unwrap_or("");
         let account_id = creds.account_id().map(|id| id.as_str()).unwrap_or("");
@@ -148,7 +145,7 @@ impl S3Client {
             if use_path_style {
                 return Ok(format!("{trimmed}/{}", encode_s3_segment(bucket)));
             }
-            let mut url = reqwest::Url::parse(trimmed).context("Invalid custom S3 endpoint URL")?;
+            let mut url = Url::parse(trimmed).context("Invalid custom S3 endpoint URL")?;
             let host = url.host_str().context("Custom S3 endpoint URL has no host")?;
             url.set_host(Some(&format!("{bucket}.{host}")))
                 .context("Failed to construct virtual-hosted custom S3 endpoint")?;
@@ -163,12 +160,11 @@ impl S3Client {
         }
     }
 
-    async fn send_get(&self, url: &str, timeout: Duration) -> Result<reqwest::Response> {
+    fn send_get(&self, url: &str, timeout: Duration) -> Result<http_client::Response> {
         let mut request = self.http.get(url).resource_timeout(timeout);
         if let Some(provider) = &self.credentials {
             let creds = provider
                 .provide_credentials()
-                .await
                 .context("Failed to load AWS credentials for S3 request")?;
             let signed = sign_aws_v4_headers(
                 "GET",
@@ -186,10 +182,10 @@ impl S3Client {
                 request = request.header(name, value);
             }
         }
-        request.send().await.context("Failed to send S3 HTTP request")
+        request.send().context("Failed to send S3 HTTP request")
     }
 
-    async fn list_objects_v2(
+    fn list_objects_v2(
         &self,
         bucket: &str,
         prefix: &str,
@@ -207,7 +203,7 @@ impl S3Client {
             params.push(format!("prefix={}", encode_s3_segment(prefix)));
         }
         let url = format!("{base}/?{}", params.join("&"));
-        let response = self.send_get(&url, S3_LIST_TIMEOUT).await?;
+        let response = self.send_get(&url, S3_LIST_TIMEOUT)?;
         let status = response.status();
         if !status.is_success() {
             let bucket_region = extract_bucket_region(response.headers());
@@ -215,21 +211,19 @@ impl S3Client {
                 response,
                 crate::util::ERROR_BODY_MAX_BYTES,
             )
-            .await
             .unwrap_or_default();
             return Err(parse_s3_error(status.as_u16(), &body, bucket_region).into());
         }
         let body = crate::util::read_response_bytes_limited(response, S3_MAX_LIST_BYTES)
-            .await
             .context("Failed to read S3 listing response body")?;
         parse_list_objects_v2(&body).context("Failed to parse S3 ListObjectsV2 XML response")
     }
 
-    async fn get_object(
+    fn get_object(
         &self,
         bucket: &str,
         key: &str,
-    ) -> std::result::Result<reqwest::Response, S3GetError> {
+    ) -> std::result::Result<http_client::Response, S3GetError> {
         if key_has_dot_segment(key) {
             return Err(S3GetError::Other(anyhow::anyhow!(
                 "Refusing S3 key containing dot traversal segment"
@@ -238,7 +232,7 @@ impl S3Client {
         let base = self.bucket_base_url(bucket).map_err(S3GetError::Other)?;
         let encoded_key = encode_s3_key(key);
         let url = format!("{base}/{encoded_key}");
-        let response = self.send_get(&url, S3_OBJECT_TIMEOUT).await.map_err(S3GetError::Other)?;
+        let response = self.send_get(&url, S3_OBJECT_TIMEOUT).map_err(S3GetError::Other)?;
         let status = response.status();
         if !status.is_success() {
             let bucket_region = extract_bucket_region(response.headers());
@@ -246,7 +240,6 @@ impl S3Client {
                 response,
                 crate::util::ERROR_BODY_MAX_BYTES,
             )
-            .await
             .unwrap_or_default();
             return Err(S3GetError::Api(parse_s3_error(status.as_u16(), &body, bucket_region)));
         }
@@ -287,12 +280,12 @@ fn is_virtual_hostable_bucket(bucket: &str) -> bool {
 }
 
 fn endpoint_prefers_path_style(endpoint: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(endpoint) else {
+    let Ok(url) = Url::parse(endpoint) else {
         return true;
     };
     match url.host() {
-        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => true,
-        Some(url::Host::Domain(host)) => {
+        Some(Host::Ipv4(_) | Host::Ipv6(_)) => true,
+        Some(Host::Domain(host)) => {
             host.eq_ignore_ascii_case("localhost") || !url.path().trim_matches('/').is_empty()
         }
         None => true,
@@ -317,7 +310,7 @@ fn s3_partition_dns_suffix(region: &str) -> &'static str {
     }
 }
 
-fn extract_bucket_region(headers: &reqwest::header::HeaderMap) -> Option<String> {
+fn extract_bucket_region(headers: &http::HeaderMap) -> Option<String> {
     headers
         .get("x-amz-bucket-region")
         .and_then(|v| v.to_str().ok())
@@ -404,7 +397,7 @@ fn object_version(object: &ListedObject) -> ObjectVersion {
     }
 }
 
-pub async fn visit_bucket_objects<F>(
+pub fn visit_bucket_objects<F>(
     bucket: &str,
     prefix: Option<&str>,
     role_arn: Option<&str>,
@@ -418,11 +411,11 @@ where
         include_prefixes: prefix.map(str::to_owned).into_iter().collect(),
         ..Default::default()
     };
-    visit_bucket_objects_filtered(bucket, &filters, role_arn, profile, visitor).await
+    visit_bucket_objects_filtered(bucket, &filters, role_arn, profile, visitor)
 }
 
 /// List only included scopes and download objects that pass all configured filters.
-pub async fn visit_bucket_objects_filtered<F>(
+pub fn visit_bucket_objects_filtered<F>(
     bucket: &str,
     filters: &S3ObjectFilters,
     role_arn: Option<&str>,
@@ -432,12 +425,12 @@ pub async fn visit_bucket_objects_filtered<F>(
 where
     F: FnMut(String, Vec<u8>) -> Result<()>,
 {
-    visit_bucket_objects_cached(bucket, filters, role_arn, profile, None, None, visitor).await
+    visit_bucket_objects_cached(bucket, filters, role_arn, profile, None, None, visitor)
 }
 
 /// Optionally persist listing progress and content to resume interrupted scans
 /// and avoid downloading unchanged objects. Cached objects are still scanned.
-pub async fn visit_bucket_objects_cached<F>(
+pub fn visit_bucket_objects_cached<F>(
     bucket: &str,
     filters: &S3ObjectFilters,
     role_arn: Option<&str>,
@@ -457,10 +450,9 @@ where
         ObjectScanOptions { cache_dir: state_dir, max_object_bytes, ..Default::default() },
         &mut visitor,
     )
-    .await
 }
 
-pub(crate) async fn visit_bucket_objects_with_options(
+pub(crate) fn visit_bucket_objects_with_options(
     bucket: &str,
     filters: &S3ObjectFilters,
     role_arn: Option<&str>,
@@ -483,8 +475,7 @@ pub(crate) async fn visit_bucket_objects_with_options(
         anonymous,
         no_timeouts: kingfisher_scanner::validation::limits::NetworkLimits::current().no_timeouts,
         ..Default::default()
-    })
-    .await;
+    });
     let endpoint = configured_endpoint(&config);
     let region =
         config.region().map(|r| r.as_ref().to_owned()).unwrap_or_else(|| "us-east-1".into());
@@ -512,15 +503,14 @@ pub(crate) async fn visit_bucket_objects_with_options(
         role_arn,
         visitor,
     )
-    .await
 }
 
 // Match the SDK's endpoint override precedence, including service-specific profile settings.
-fn configured_endpoint(config: &aws_types::SdkConfig) -> Option<String> {
+fn configured_endpoint(config: &SdkConfig) -> Option<String> {
     if config.get_origin("endpoint_url").is_client_config() {
         return config.endpoint_url().map(str::to_owned);
     }
-    let key = aws_types::service_config::ServiceConfigKey::builder()
+    let key = ServiceConfigKey::builder()
         .service_id("S3")
         .env("AWS_ENDPOINT_URL")
         .profile("endpoint_url")
@@ -543,7 +533,7 @@ fn cache_source(bucket: &str, endpoint: Option<&str>) -> String {
 }
 
 #[cfg(test)]
-async fn visit_with_client<F>(
+fn visit_with_client<F>(
     client: S3Client,
     bucket: &str,
     filters: &S3ObjectFilters,
@@ -562,11 +552,10 @@ where
         None,
         &mut visitor,
     )
-    .await
 }
 
 #[cfg(test)]
-async fn visit_with_client_cached<F>(
+fn visit_with_client_cached<F>(
     client: S3Client,
     bucket: &str,
     filters: &S3ObjectFilters,
@@ -588,11 +577,10 @@ where
         None,
         &mut visitor,
     )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn visit_with_client_cached_dyn(
+fn visit_with_client_cached_dyn(
     mut client: S3Client,
     bucket: &str,
     filters: &S3ObjectFilters,
@@ -606,7 +594,7 @@ async fn visit_with_client_cached_dyn(
     let max_object_bytes = options.max_object_bytes;
     let excludes = crate::build_exclude_globset(options.exclusions)?;
     let auth_scope = if options.cache_dir.is_some() {
-        client.cache_auth_scope(profile, role_arn).await?
+        client.cache_auth_scope(profile, role_arn)?
     } else {
         "anonymous".to_owned()
     };
@@ -642,7 +630,6 @@ async fn visit_with_client_cached_dyn(
                 endpoint,
                 &mut region_redirected,
             )
-            .await
             .context("Failed to list objects in bucket")?;
 
             if !pending_replay.is_empty()
@@ -666,7 +653,10 @@ async fn visit_with_client_cached_dyn(
                         continue;
                     }
                     if key_has_dot_segment(key) {
-                        warn!(object = %key, "Skipping S3 object key containing dot traversal segment");
+                        warn!(
+                            "Skipping S3 object key containing dot traversal segment object={}",
+                            key
+                        );
                         continue;
                     }
                     let cached = state
@@ -677,13 +667,16 @@ async fn visit_with_client_cached_dyn(
                     let data = if let Some(data) = cached {
                         data
                     } else {
-                        let response = match client.get_object(bucket, key).await {
+                        let response = match client.get_object(bucket, key) {
                             Ok(response) => response,
                             Err(S3GetError::Api(api_err))
                                 if api_err.code.as_deref() == Some("NoSuchKey")
                                     || api_err.status == 404 =>
                             {
-                                warn!(object = %key, "S3 object disappeared after listing; skipping it until the next scan");
+                                warn!(
+                                    "S3 object disappeared after listing; skipping it until the next scan object={}",
+                                    key
+                                );
                                 continue;
                             }
                             Err(S3GetError::Api(api_err)) => {
@@ -700,7 +693,7 @@ async fn visit_with_client_cached_dyn(
                         }) {
                             continue;
                         }
-                        let Some(data) = read_body(response, max_object_bytes).await? else {
+                        let Some(data) = read_body(response, max_object_bytes)? else {
                             continue;
                         };
                         data
@@ -746,7 +739,6 @@ async fn visit_with_client_cached_dyn(
             endpoint,
             &mut region_redirected,
         )
-        .await
         .context("Failed to verify bucket access before replaying cached objects")?;
         for key in std::mem::take(&mut pending_replay) {
             visitor(key.clone(), cache.read(&key)?)?;
@@ -760,7 +752,7 @@ async fn visit_with_client_cached_dyn(
     Ok(())
 }
 
-async fn list_objects_with_redirect_retry(
+fn list_objects_with_redirect_retry(
     client: &mut S3Client,
     bucket: &str,
     prefix: &str,
@@ -769,7 +761,7 @@ async fn list_objects_with_redirect_retry(
     region_redirected: &mut bool,
 ) -> Result<ListObjectsPage> {
     loop {
-        match client.list_objects_v2(bucket, prefix, continuation_token).await {
+        match client.list_objects_v2(bucket, prefix, continuation_token) {
             Ok(resp) => return Ok(resp),
             Err(err) => {
                 if let Some(api_err) = err.downcast_ref::<S3ApiError>()
@@ -783,15 +775,14 @@ async fn list_objects_with_redirect_retry(
                         None if endpoint.is_some() => None,
                         None => {
                             let url = format!("https://{bucket}.s3.amazonaws.com");
-                            let head = reqwest::Client::builder()
-                                .redirect(reqwest::redirect::Policy::none())
+                            let head = http_client::Client::builder()
+                                .redirect(http_client::redirect::Policy::none())
                                 .resource_connect_timeout(Duration::from_secs(30))
                                 .resource_timeout(Duration::from_secs(30))
                                 .build()
                                 .context("Failed to build S3 region lookup HTTP client")?
                                 .head(&url)
                                 .send()
-                                .await
                                 .context("Failed to HEAD bucket for region")?;
                             extract_bucket_region(head.headers())
                         }
@@ -812,9 +803,9 @@ async fn list_objects_with_redirect_retry(
     }
 }
 
-async fn read_body(mut response: reqwest::Response, limit: Option<u64>) -> Result<Option<Vec<u8>>> {
+fn read_body(mut response: http_client::Response, limit: Option<u64>) -> Result<Option<Vec<u8>>> {
     let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("Failed to read S3 object body")? {
+    while let Some(chunk) = response.chunk().context("Failed to read S3 object body")? {
         if limit.is_some_and(|limit| data.len() as u64 + chunk.len() as u64 > limit) {
             return Ok(None);
         }
@@ -884,7 +875,6 @@ mod tests {
                 Some(&server.uri()),
                 |_, _| Ok(())
             )
-            .await
             .is_err()
         );
         server.verify().await;
@@ -922,7 +912,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         assert_eq!(
             replayed,
@@ -968,7 +957,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         assert_eq!(
             current,
@@ -987,7 +975,7 @@ mod tests {
         let filters = S3ObjectFilters::default();
         let policy = (&filters, Some(10u64));
         let test_client = client(&server);
-        let auth_scope = test_client.cache_auth_scope(None, None).await.unwrap();
+        let auth_scope = test_client.cache_auth_scope(None, None).unwrap();
         let old_version = ObjectVersion { identity: Some("old".into()), ..Default::default() };
         {
             let mut cache =
@@ -1033,7 +1021,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         assert_eq!(
             seen,
@@ -1044,11 +1031,10 @@ mod tests {
             ObjectCache::open_scoped(root.path(), "s3://bucket", &auth_scope, &policy).unwrap();
         assert!(cache.cached("deleted", &old_version).unwrap().is_none());
         // Exercise the streaming guard independently of HTTP Content-Length preflight.
-        let make_response = |bytes: &'static [u8]| {
-            reqwest::Response::from(http::Response::new(reqwest::Body::from(bytes)))
-        };
-        assert!(read_body(make_response(b"1234"), Some(3)).await.unwrap().is_none());
-        assert_eq!(read_body(make_response(b"123"), Some(3)).await.unwrap().unwrap(), b"123");
+        let make_response =
+            |bytes: &'static [u8]| http_client::Response::from(http::Response::new(bytes.to_vec()));
+        assert!(read_body(make_response(b"1234"), Some(3)).unwrap().is_none());
+        assert_eq!(read_body(make_response(b"123"), Some(3)).unwrap().unwrap(), b"123");
     }
 
     #[tokio::test]
@@ -1078,7 +1064,6 @@ mod tests {
                     Ok(())
                 },
             )
-            .await
             .unwrap();
             assert_eq!(seen, [body.as_bytes().to_vec()]);
             server.verify().await;
@@ -1087,26 +1072,25 @@ mod tests {
 
     #[test]
     fn endpoint_identity_respects_sdk_override_precedence_without_persisting_credentials() {
+        use kingfisher_scanner::validation::aws_types::{LoadServiceConfig, Origin};
+
         #[derive(Debug)]
         struct ServiceEndpoint;
-        impl aws_types::service_config::LoadServiceConfig for ServiceEndpoint {
-            fn load_config(
-                &self,
-                key: aws_types::service_config::ServiceConfigKey<'_>,
-            ) -> Option<String> {
+        impl LoadServiceConfig for ServiceEndpoint {
+            fn load_config(&self, key: ServiceConfigKey<'_>) -> Option<String> {
                 assert_eq!(key.service_id(), "S3");
                 assert_eq!(key.env(), "AWS_ENDPOINT_URL");
                 assert_eq!(key.profile(), "endpoint_url");
                 Some("https://service.example".into())
             }
         }
-        let config = aws_types::SdkConfig::builder()
+        let config = SdkConfig::builder()
             .endpoint_url("https://global.example")
             .service_config(ServiceEndpoint)
             .build();
         assert_eq!(configured_endpoint(&config).as_deref(), Some("https://service.example"));
         let mut builder = config.to_builder();
-        builder.insert_origin("endpoint_url", aws_types::origin::Origin::shared_config());
+        builder.insert_origin("endpoint_url", Origin::shared_config());
         assert_eq!(
             configured_endpoint(&builder.build()).as_deref(),
             Some("https://global.example")
@@ -1164,7 +1148,6 @@ mod tests {
                 Some(&server.uri()),
                 |_, _| Ok(()),
             )
-            .await
             .is_err()
         );
         server.verify().await;
@@ -1190,7 +1173,6 @@ mod tests {
                     Ok(())
                 },
             )
-            .await
             .is_err()
         );
         assert!(replayed.is_empty(), "cached objects must not replay before listing succeeds");
@@ -1220,7 +1202,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         visit_with_client_cached(
             client(&server),
@@ -1234,7 +1215,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         assert!(seen.is_empty());
         server.verify().await;
@@ -1270,7 +1250,7 @@ mod tests {
             .await;
 
         let s3 = client(&server);
-        s3.list_objects_v2("bucket", "my folder/a+b/", Some("tok en+1")).await.unwrap();
+        s3.list_objects_v2("bucket", "my folder/a+b/", Some("tok en+1")).unwrap();
         let reqs = server.received_requests().await.unwrap();
         assert_eq!(reqs.len(), 1);
         let raw_query = reqs[0].url.query().unwrap();
@@ -1356,7 +1336,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         assert_eq!(keys, strings(&["configs/key.json", "configs/nested/.env", "deploy/key.json"]));
         assert_eq!(server.received_requests().await.unwrap().len(), 6);
@@ -1381,7 +1360,6 @@ mod tests {
                     &S3ObjectFilters::default(),
                     |_, _| Ok(())
                 )
-                .await
                 .is_err()
             );
             assert!(server.received_requests().await.unwrap().len() <= 2);
@@ -1402,7 +1380,6 @@ mod tests {
                 &S3ObjectFilters::default(),
                 |_, _| Ok(())
             )
-            .await
             .is_err()
         );
     }
@@ -1441,7 +1418,6 @@ mod tests {
             Some(endpoint.as_str()),
             |_, _| Ok(()),
         )
-        .await
         .unwrap();
 
         let no_header_server = MockServer::start().await;
@@ -1465,7 +1441,6 @@ mod tests {
                 Some(custom_endpoint.as_str()),
                 |_, _| Ok(()),
             )
-            .await
             .is_err()
         );
     }
@@ -1497,11 +1472,10 @@ mod tests {
             seen.push(key);
             Ok(())
         })
-        .await
         .unwrap();
         assert_eq!(seen, vec!["configs/safe.env"]);
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
-        assert!(client(&server).get_object("bucket", "a/../b").await.is_err());
+        assert!(client(&server).get_object("bucket", "a/../b").is_err());
     }
 
     #[test]

@@ -20,7 +20,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
-  RUST_TOOLCHAIN: "1.99.0"
+  RUST_TOOLCHAIN: "1.101.0"
 
 jobs:
   packaging:
@@ -43,9 +43,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends rpm
           cargo install --locked --version 3.8.0 cargo-deb
           cargo install --locked --version 0.21.1 cargo-generate-rpm
-      - uses: ./.github/actions/vectorscan-prebuilt
-        with:
-          target: x86_64-unknown-linux-musl
       - name: Build and verify real Linux packages
         env:
           CARGO_BUILD_JOBS: 2
@@ -71,7 +68,6 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends cmake pkg-config perl curl
-      - uses: ./.github/actions/vectorscan-prebuilt
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
         env:
           CARGO_BUILD_JOBS: 2
@@ -99,7 +95,6 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends cmake pkg-config perl curl
-      - uses: ./.github/actions/vectorscan-prebuilt
       - name: Check workspace and all targets
         run: cargo check --locked --workspace --all-targets
         env:
@@ -138,7 +133,6 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends cmake pkg-config perl curl libboost-all-dev ragel
-      - uses: ./.github/actions/vectorscan-prebuilt
       # Plain cargo test includes doctests, unlike --all-targets and nextest.
       - name: Test libraries, consumer contracts, and README examples
         env:
@@ -203,14 +197,12 @@ jobs:
           shared-key: kingfisher-tests-v2-${{ runner.os }}-${{ runner.arch }}
           cache-on-failure: true
 
-      # Vectorscan uses a prebuilt archive; CMake is retained for AWS-LC.
       - name: Install Linux test dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             cmake pkg-config perl curl
 
-      - uses: ./.github/actions/vectorscan-prebuilt
       - name: Run tests
         run: make tests
         env:
@@ -246,14 +238,12 @@ jobs:
           shared-key: kingfisher-tests-v2-${{ runner.os }}-${{ runner.arch }}
           cache-on-failure: true
       
-      # Vectorscan uses a prebuilt archive; CMake is retained for AWS-LC.
       - name: Install Linux test dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             cmake pkg-config perl curl
 
-      - uses: ./.github/actions/vectorscan-prebuilt
       - name: Run tests
         run: make tests
         env:
@@ -283,13 +273,11 @@ jobs:
           shared-key: kingfisher-tests-v2-${{ runner.os }}-${{ runner.arch }}
           cache-on-failure: true
 
-      # Retain CMake for AWS-LC; Vectorscan uses a prebuilt archive.
       - name: Install macOS test dependencies
         run: |
           brew list cmake >/dev/null 2>&1 || brew install cmake
           brew list pkg-config >/dev/null 2>&1 || brew install pkg-config
 
-      - uses: ./.github/actions/vectorscan-prebuilt
       - name: Run tests
         run: make tests
 
@@ -356,9 +344,6 @@ jobs:
           shared-key: kingfisher-tests-v2-${{ runner.os }}-${{ runner.arch }}
           cache-on-failure: true
 
-      - uses: ./.github/actions/vectorscan-prebuilt
-        with:
-          target: ${{ matrix.arch == 'x64' && 'x86_64-pc-windows-gnu' || 'aarch64-pc-windows-gnullvm' }}
       - name: Prepare Windows dependencies
         shell: msys2 {0}
         run: WINDOWS_ONLY_DEPS=1 make windows-${{ matrix.arch }}
@@ -400,12 +385,14 @@ jobs:
           & $gitBinary --version
           if ($LASTEXITCODE -ne 0) { throw 'Git for Windows is unavailable' }
           $triple = if ('${{ matrix.arch }}' -eq 'arm64') { 'aarch64-pc-windows-gnullvm' } else { 'x86_64-pc-windows-gnu' }
-          # These paths match the ci-test profile and default target directory used by
-          # make windows-test-* above. Keep them in sync if those build settings change.
-          $harnesses = Get-ChildItem "target/$triple/ci-test/deps/kingfisher-*.exe" | Sort-Object LastWriteTime -Descending
+          # Cargo can place test binaries in deps or in per-package build directories.
+          # Search only the requested target and profile, then verify the test names below.
+          $executables = Get-ChildItem -LiteralPath "target/$triple/ci-test" -Recurse -File -Filter '*.exe' |
+            Sort-Object LastWriteTime -Descending
+          $harnesses = $executables | Where-Object { $_.Name -like 'kingfisher-*.exe' }
           $gitHarness = $null
           foreach ($harness in $harnesses) {
-            # Cargo also places the regular CLI executable in deps; it rejects --list.
+            # The regular CLI executable also matches the pattern and rejects --list.
             $previousPreference = $ErrorActionPreference
             try {
               $ErrorActionPreference = 'Continue'
@@ -427,7 +414,7 @@ jobs:
             }
           }
           if (-not $gitHarness) { throw 'Native Git/audit regression harness was not found' }
-          $stagedHarness = Get-ChildItem "target/$triple/ci-test/deps/smoke_branch-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $stagedHarness = $executables | Where-Object { $_.Name -like 'smoke_branch-*.exe' } | Select-Object -First 1
           if (-not $stagedHarness) { throw 'Staged scan regression harness was not found' }
           $stagedCases = & $stagedHarness.FullName --list
           if ($LASTEXITCODE -ne 0 -or -not ($stagedCases -match '^staged_scan_does_not_require_a_git_executable: test$')) {

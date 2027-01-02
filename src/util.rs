@@ -4,17 +4,31 @@ use std::{
     fs::{File, OpenOptions},
     io::{BufReader, BufWriter, stdin, stdout},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use std::sync::LazyLock;
 
 use blake3::Hasher;
-use dashmap::DashSet;
-use rand::RngExt;
+use kingfisher_core::fx_hash::FxHashSet;
+use kingfisher_core::hex;
+use kingfisher_scanner::__cli_internals::crypto_hash;
+use parking_lot::RwLock;
 // Generate a random salt once and use it for the entire application runtime
 static APP_SALT: LazyLock<String> = LazyLock::new(generate_salt);
 static REDACTION_ENABLED: AtomicBool = AtomicBool::new(false);
+static SCAN_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets the configured scan worker thread count (from `--jobs`).
+pub(crate) fn set_scan_threads(num_threads: usize) {
+    SCAN_THREADS.store(num_threads.max(1), Ordering::Relaxed);
+}
+
+/// Returns the configured scan worker thread count, defaulting to available CPU parallelism.
+pub(crate) fn current_scan_threads() -> usize {
+    let n = SCAN_THREADS.load(Ordering::Relaxed);
+    if n > 0 { n } else { std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1) }
+}
 
 const MIN_TOKIO_BLOCKING_THREADS: usize = 32;
 const TOKIO_BLOCKING_THREADS_PER_JOB: usize = 8;
@@ -28,7 +42,7 @@ pub fn progress_log_writer() -> impl std::io::Write {
 
 struct ProgressLogWriter<W> {
     writer: W,
-    terminal: Option<indicatif::ProgressBar>,
+    terminal: Option<crate::progress::ProgressBar>,
 }
 
 impl<W: std::io::Write> std::io::Write for ProgressLogWriter<W> {
@@ -74,8 +88,8 @@ pub(crate) const ARTIFACT_MAX_ITEMS: usize = 50_000;
 /// Read an HTTP response body into bytes up to `max_bytes`, failing fast if
 /// `Content-Length` or streamed bytes exceed the limit.
 #[inline(never)]
-pub(crate) async fn read_response_bytes_limited(
-    mut resp: reqwest::Response,
+pub(crate) fn read_response_bytes_limited(
+    mut resp: kingfisher_scanner::validation::http_client::Response,
     max_bytes: usize,
 ) -> anyhow::Result<Vec<u8>> {
     if let Some(len) = resp.content_length()
@@ -85,7 +99,7 @@ pub(crate) async fn read_response_bytes_limited(
     }
     let initial = resp.content_length().map(|n| n.min(64 * 1024) as usize).unwrap_or(0);
     let mut buf = Vec::with_capacity(initial);
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp.chunk()? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             anyhow::bail!("HTTP response body exceeded maximum allowed {max_bytes} bytes");
         }
@@ -94,21 +108,23 @@ pub(crate) async fn read_response_bytes_limited(
     Ok(buf)
 }
 
-/// Read an HTTP response body into bytes without monomorphizing `reqwest::Response::json::<T>`.
+/// Read an HTTP response body into bytes without monomorphizing `Response::json::<T>`.
 #[inline(never)]
-pub(crate) async fn read_response_bytes(resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
-    read_response_bytes_limited(resp, DEFAULT_API_RESPONSE_MAX_BYTES).await
+pub(crate) fn read_response_bytes(
+    resp: kingfisher_scanner::validation::http_client::Response,
+) -> anyhow::Result<Vec<u8>> {
+    read_response_bytes_limited(resp, DEFAULT_API_RESPONSE_MAX_BYTES)
 }
 
 /// Read at most `max_bytes` from an HTTP response body as lossy UTF-8 text (for error diagnostics).
 #[inline(never)]
-pub(crate) async fn read_response_text_prefix(
-    mut resp: reqwest::Response,
+pub(crate) fn read_response_text_prefix(
+    mut resp: kingfisher_scanner::validation::http_client::Response,
     max_bytes: usize,
 ) -> String {
     let mut buf = Vec::with_capacity(max_bytes.min(8 * 1024));
     let mut truncated = false;
-    while let Ok(Some(chunk)) = resp.chunk().await {
+    while let Ok(Some(chunk)) = resp.chunk() {
         let remaining = max_bytes.saturating_sub(buf.len());
         if remaining == 0 {
             truncated = true;
@@ -130,72 +146,47 @@ pub(crate) async fn read_response_text_prefix(
 
 /// Format a UTC `jiff::Timestamp` in RFC 3339 matching chrono's `SecondsFormat::AutoSi` + `use_z`.
 pub(crate) fn format_rfc3339_auto_si(ts: jiff::Timestamp) -> String {
-    let nanos = ts.subsec_nanosecond();
-    let precision = if nanos == 0 {
-        Some(0)
-    } else if nanos % 1_000_000 == 0 {
-        Some(3)
-    } else if nanos % 1_000 == 0 {
-        Some(6)
-    } else {
-        Some(9)
-    };
-    jiff::fmt::temporal::DateTimePrinter::new().precision(precision).timestamp_to_string(&ts)
+    kingfisher_core::time_fmt::format_rfc3339_utc(ts.as_second(), ts.subsec_nanosecond(), None)
 }
 
 /// Format a UTC `jiff::Timestamp` in whole-second RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
 pub(crate) fn format_rfc3339_secs(ts: jiff::Timestamp) -> String {
-    jiff::fmt::temporal::DateTimePrinter::new().precision(Some(0)).timestamp_to_string(&ts)
+    kingfisher_core::time_fmt::format_rfc3339_utc(ts.as_second(), 0, Some(0))
 }
 
 /// Format a UTC `jiff::Timestamp` in millisecond RFC 3339 (`YYYY-MM-DDTHH:MM:SS.sssZ`).
 pub(crate) fn format_rfc3339_millis(ts: jiff::Timestamp) -> String {
-    jiff::fmt::temporal::DateTimePrinter::new().precision(Some(3)).timestamp_to_string(&ts)
+    kingfisher_core::time_fmt::format_rfc3339_utc(ts.as_second(), ts.subsec_nanosecond(), Some(3))
 }
 
 /// Format a UTC `jiff::Timestamp` in RFC 3339 with `+00:00` offset (matching `chrono::DateTime::<Utc>::to_rfc3339`).
 pub(crate) fn format_rfc3339_utc_offset(ts: jiff::Timestamp) -> String {
-    let nanos = ts.subsec_nanosecond();
-    let precision = if nanos == 0 {
-        Some(0)
-    } else if nanos % 1_000_000 == 0 {
-        Some(3)
-    } else if nanos % 1_000 == 0 {
-        Some(6)
-    } else {
-        Some(9)
-    };
-    jiff::fmt::temporal::DateTimePrinter::new()
-        .precision(precision)
-        .timestamp_with_offset_to_string(&ts, jiff::tz::Offset::UTC)
+    kingfisher_core::time_fmt::format_rfc3339_offset(
+        ts.as_second(),
+        ts.subsec_nanosecond(),
+        0,
+        None,
+    )
 }
 
 /// Format a `jiff::ZonedDateTime` in strict RFC 3339 with its numeric offset (no `[IANA]` suffix).
 pub(crate) fn format_zoned_rfc3339(zdt: &jiff::ZonedDateTime) -> String {
     let ts = zdt.timestamp();
-    let nanos = ts.subsec_nanosecond();
-    let precision = if nanos == 0 {
-        Some(0)
-    } else if nanos % 1_000_000 == 0 {
-        Some(3)
-    } else if nanos % 1_000 == 0 {
-        Some(6)
-    } else {
-        Some(9)
-    };
-    jiff::fmt::temporal::DateTimePrinter::new()
-        .precision(precision)
-        .timestamp_with_offset_to_string(&ts, zdt.offset())
+    kingfisher_core::time_fmt::format_rfc3339_offset(
+        ts.as_second(),
+        ts.subsec_nanosecond(),
+        zdt.offset().seconds(),
+        None,
+    )
 }
 
 /// Parse an RFC 3339 / ISO 8601 timestamp with numeric offset (including `Z`, `+HH:MM`, or `+HHMM`).
 pub(crate) fn parse_rfc3339_with_offset(
     input: &str,
 ) -> Option<(jiff::Timestamp, jiff::tz::Offset)> {
-    let pieces = jiff::fmt::temporal::Pieces::parse(input).ok()?;
-    let time = pieces.time()?;
-    let offset = pieces.to_numeric_offset()?;
-    let ts = offset.to_timestamp(pieces.date().to_datetime(time)).ok()?;
+    let (secs, nanos, off_secs) = kingfisher_core::time_fmt::parse_rfc3339_with_offset(input)?;
+    let ts = jiff::Timestamp::new(secs, nanos).ok()?;
+    let offset = jiff::tz::Offset::from_seconds(off_secs).ok()?;
     Some((ts, offset))
 }
 
@@ -206,16 +197,21 @@ pub(crate) fn parse_rfc3339_timestamp(input: &str) -> Option<jiff::Timestamp> {
 
 /// Interns a string once and returns a `'static` reference to it.
 pub fn intern(s: &str) -> &'static str {
-    static INTERN: LazyLock<DashSet<&'static str>> = LazyLock::new(|| DashSet::with_capacity(512));
+    static INTERN: LazyLock<RwLock<FxHashSet<&'static str>>> =
+        LazyLock::new(|| RwLock::new(FxHashSet::with_capacity_and_hasher(512, Default::default())));
 
     // Fast path: string already interned?
-    if let Some(existing) = INTERN.get(s) {
-        return *existing;
+    if let Some(&existing) = INTERN.read().get(s) {
+        return existing;
     }
 
-    // Slow path: allocate one new copy for eternity.
+    // Slow path: re-check under write lock before leaking a `'static` copy.
+    let mut table = INTERN.write();
+    if let Some(&existing) = table.get(s) {
+        return existing;
+    }
     let static_str: &'static str = Box::leak(s.to_owned().into_boxed_str());
-    INTERN.insert(static_str);
+    table.insert(static_str);
     static_str
 }
 
@@ -320,10 +316,139 @@ pub fn redaction_enabled() -> bool {
 pub fn display_value(value: &str) -> Cow<'_, str> {
     if redaction_enabled() { Cow::Owned(redact_value(value)) } else { Cow::Borrowed(value) }
 }
-// Generate a random salt (16-character alphanumeric string)
+// Generate a random salt (32-character hex string)
 fn generate_salt() -> String {
-    let bytes: [u8; 16] = rand::rng().random();
+    let mut bytes = [0u8; 16];
+    crypto_hash::fill_random(&mut bytes);
     hex::encode(bytes)
+}
+
+/// Minimal POSIX-shell word splitter matching `shlex::split`.
+///
+/// Supports single-quoted strings (literal), double-quoted strings (with `\\`,
+/// `\"`, `\$`, `` \` ``, and `\<newline>` escapes), unquoted backslash escapes,
+/// and `#` comments at the start of an unquoted word. Returns `None` on
+/// unclosed quotes or trailing backslash.
+pub(crate) fn shlex_split(input: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut chars = input.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '#' {
+            for ch in chars.by_ref() {
+                if ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        let mut word = String::new();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_ascii_whitespace() {
+                break;
+            }
+            chars.next();
+            match ch {
+                '\'' => {
+                    let mut closed = false;
+                    for q in chars.by_ref() {
+                        if q == '\'' {
+                            closed = true;
+                            break;
+                        }
+                        word.push(q);
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                '"' => {
+                    let mut closed = false;
+                    while let Some(q) = chars.next() {
+                        if q == '"' {
+                            closed = true;
+                            break;
+                        }
+                        if q == '\\' {
+                            let next = chars.next()?;
+                            match next {
+                                '\n' => {}
+                                '"' | '\\' | '$' | '`' => word.push(next),
+                                other => {
+                                    word.push('\\');
+                                    word.push(other);
+                                }
+                            }
+                        } else {
+                            word.push(q);
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                '\\' => {
+                    let next = chars.next()?;
+                    if next != '\n' {
+                        word.push(next);
+                    }
+                }
+                other => word.push(other),
+            }
+        }
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// Compact UUID value supporting parsing, equality, formatting, and v4 generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Uuid([u8; 16]);
+
+impl Uuid {
+    pub(crate) fn new_v4() -> String {
+        kingfisher_rules::crypto::uuid_v4()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn from_u128(v: u128) -> Self {
+        Self(v.to_be_bytes())
+    }
+
+    pub(crate) fn parse_str(input: &str) -> Result<Self, &'static str> {
+        let s = input.strip_prefix("urn:uuid:").unwrap_or(input);
+        let s = s.strip_prefix('{').and_then(|v| v.strip_suffix('}')).unwrap_or(s);
+        let bytes = s.as_bytes();
+        let mut hex_buf = [0u8; 32];
+        match bytes.len() {
+            32 => hex_buf.copy_from_slice(bytes),
+            36 => {
+                if bytes[8] != b'-' || bytes[13] != b'-' || bytes[18] != b'-' || bytes[23] != b'-' {
+                    return Err("invalid UUID hyphen placement");
+                }
+                hex_buf[0..8].copy_from_slice(&bytes[0..8]);
+                hex_buf[8..12].copy_from_slice(&bytes[9..13]);
+                hex_buf[12..16].copy_from_slice(&bytes[14..18]);
+                hex_buf[16..20].copy_from_slice(&bytes[19..23]);
+                hex_buf[20..32].copy_from_slice(&bytes[24..36]);
+            }
+            _ => return Err("invalid UUID length"),
+        }
+        let hex_str = std::str::from_utf8(&hex_buf).map_err(|_| "non-UTF8 UUID")?;
+        let decoded = hex::decode(hex_str).map_err(|_| "invalid UUID hex")?;
+        let out: [u8; 16] = decoded.try_into().map_err(|_| "invalid UUID byte count")?;
+        Ok(Self(out))
+    }
+}
+
+impl std::fmt::Display for Uuid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let h = hex::encode(self.0);
+        write!(f, "{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    }
 }
 // Convert full hash to shorter identifier
 fn hash_to_short_id(hash: &blake3::Hash) -> String {
@@ -488,7 +613,9 @@ pub fn json_escapes(text: &str) -> bool {
 }
 
 /// A dropped connection, a timeout or a body cut short: another attempt may succeed.
-pub fn is_transient_reqwest_error(error: &reqwest::Error) -> bool {
+pub fn is_transient_reqwest_error(
+    error: &kingfisher_scanner::validation::http_client::Error,
+) -> bool {
     error.is_connect()
         || error.is_timeout()
         || error.is_request()
@@ -498,9 +625,11 @@ pub fn is_transient_reqwest_error(error: &reqwest::Error) -> bool {
 
 /// Like [`is_transient_reqwest_error`], for an error that wraps one.
 pub fn is_transient_transport_error(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some_and(is_transient_reqwest_error))
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<kingfisher_scanner::validation::http_client::Error>()
+            .is_some_and(is_transient_reqwest_error)
+    })
 }
 
 /// How long to wait before retry number `attempt` (counted from 0): 1, 2, 4 seconds.
@@ -517,24 +646,25 @@ pub(crate) struct AtlassianRetries {
 }
 
 impl AtlassianRetries {
-    pub(crate) async fn get<T, F: Future<Output = anyhow::Result<T>>>(
+    pub(crate) fn get<T>(
         &mut self,
-        request: impl Fn() -> reqwest::RequestBuilder,
+        request: impl Fn() -> kingfisher_scanner::validation::http_client::RequestBuilder,
         context: &'static str,
-        read: impl Fn(reqwest::Response) -> F,
+        read: impl Fn(kingfisher_scanner::validation::http_client::Response) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        use kingfisher_scanner::validation::http_client;
         use std::time::Duration;
 
         const MAX_RETRIES: u32 = 3;
         loop {
-            let result = match request().send().await {
+            let result = match request().send() {
                 Ok(response) => {
                     let status = response.status().as_u16();
                     if self.retries < MAX_RETRIES && matches!(status, 429 | 502..=504) {
                         let delay = if status == 429 {
                             response
                                 .headers()
-                                .get(reqwest::header::RETRY_AFTER)
+                                .get(http_client::header::RETRY_AFTER)
                                 .and_then(|v| v.to_str().ok())
                                 .and_then(|v| v.parse::<u64>().ok())
                                 .map(|secs| Duration::from_secs(secs.min(30)))
@@ -544,10 +674,10 @@ impl AtlassianRetries {
                         };
                         drop(response);
                         self.retries += 1;
-                        tokio::time::sleep(delay).await;
+                        std::thread::sleep(delay);
                         continue;
                     }
-                    read(response).await
+                    read(response)
                 }
                 // Query strings can include search text or signed download parameters.
                 Err(error) => Err(anyhow::Error::new(error.without_url()).context(context)),
@@ -556,10 +686,10 @@ impl AtlassianRetries {
                 Err(error)
                     if self.retries < MAX_RETRIES && is_transient_transport_error(&error) =>
                 {
-                    tracing::debug!("Retrying an Atlassian GET after: {error:#}");
+                    log::debug!("Retrying an Atlassian GET after: {error:#}");
                     let delay = retry_delay(self.retries);
                     self.retries += 1;
-                    tokio::time::sleep(delay).await;
+                    std::thread::sleep(delay);
                 }
                 result => return result,
             }
@@ -586,40 +716,43 @@ pub(crate) fn stable_partition_vec<T>(items: &mut Vec<T>, mut predicate: impl Fn
     *items = keep;
 }
 
-/// Non-generic stable index sort used by [`sort_stable_by`] so cold call sites share
-/// one `slice::sort_by` monomorphization instead of instantiating driftsort per element type.
-#[inline(never)]
-fn sort_indices_stable(
-    len: usize,
-    cmp: &mut dyn FnMut(usize, usize) -> std::cmp::Ordering,
-) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..len).collect();
-    order.sort_by(|&a, &b| cmp(a, b));
-    order
-}
+/// Stably sorts `items` in place using the workspace-shared non-generic index sort.
+pub(crate) use kingfisher_core::sort_stable_by;
 
-/// Stably sorts `items` in place using a shared non-generic index sort and O(n) cycle swaps.
-pub(crate) fn sort_stable_by<T>(
-    items: &mut [T],
-    mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
-) {
-    let len = items.len();
-    if len < 2 {
-        return;
+/// Shared non-generic helpers for reading cold JSON payloads from [`serde_json::Value`]
+/// without monomorphizing `serde_json::de` per internal response struct.
+pub(crate) mod json_val {
+    use anyhow::{Context, Result, anyhow};
+    use serde_json::Value;
+
+    #[inline(never)]
+    pub(crate) fn parse_slice(bytes: &[u8]) -> Result<Value> {
+        serde_json::from_slice(bytes).context("invalid JSON")
     }
-    let mut order = sort_indices_stable(len, &mut |a, b| cmp(&items[a], &items[b]));
-    for i in 0..len {
-        if order[i] == i {
-            continue;
-        }
-        let mut cur = i;
-        while order[cur] != i {
-            let next = order[cur];
-            items.swap(cur, next);
-            order[cur] = cur;
-            cur = next;
-        }
-        order[cur] = cur;
+
+    #[inline(never)]
+    pub(crate) fn str_opt(v: &Value, key: &str) -> Option<String> {
+        v.get(key).and_then(Value::as_str).map(str::to_owned)
+    }
+
+    #[inline(never)]
+    pub(crate) fn str_req(v: &Value, key: &str) -> Result<String> {
+        str_opt(v, key).ok_or_else(|| anyhow!("missing string field `{key}`"))
+    }
+
+    #[inline(never)]
+    pub(crate) fn bool_opt(v: &Value, key: &str) -> Option<bool> {
+        v.get(key).and_then(Value::as_bool)
+    }
+
+    #[inline(never)]
+    pub(crate) fn u64_opt(v: &Value, key: &str) -> Option<u64> {
+        v.get(key).and_then(Value::as_u64)
+    }
+
+    #[inline(never)]
+    pub(crate) fn arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+        v.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
     }
 }
 
@@ -649,13 +782,14 @@ mod sort_tests {
 
 /// Stream an attachment into a fresh file on every attempt. Discard a partial
 /// file before retrying or skipping an oversized download.
-pub(crate) async fn save_atlassian_attachment(
-    mut response: reqwest::Response,
+pub(crate) fn save_atlassian_attachment(
+    mut response: kingfisher_scanner::validation::http_client::Response,
     dest: &Path,
     limit: Option<u64>,
 ) -> anyhow::Result<bool> {
     use anyhow::Context;
-    use tokio::io::AsyncWriteExt;
+    use kingfisher_scanner::validation::http_client;
+    use std::io::Write;
 
     if let (Some(limit), Some(length)) = (limit, response.content_length())
         && length > limit
@@ -663,15 +797,13 @@ pub(crate) async fn save_atlassian_attachment(
         return Ok(false);
     }
 
-    let mut file = tokio::fs::File::create(dest)
-        .await
+    let mut file = std::fs::File::create(dest)
         .with_context(|| format!("Failed to create {}", dest.display()))?;
     let mut written = 0u64;
-    let result = async {
+    let result: anyhow::Result<bool> = (|| {
         while let Some(chunk) = response
             .chunk()
-            .await
-            .map_err(reqwest::Error::without_url)
+            .map_err(http_client::Error::without_url)
             .context("Failed while downloading an attachment")?
         {
             written = written.saturating_add(chunk.len() as u64);
@@ -679,16 +811,14 @@ pub(crate) async fn save_atlassian_attachment(
                 return Ok(false);
             }
             file.write_all(&chunk)
-                .await
                 .with_context(|| format!("Failed to write {}", dest.display()))?;
         }
-        file.flush().await.with_context(|| format!("Failed to write {}", dest.display()))?;
+        file.flush().with_context(|| format!("Failed to write {}", dest.display()))?;
         Ok(true)
-    }
-    .await;
+    })();
     drop(file);
     if !matches!(result, Ok(true)) {
-        let _ = tokio::fs::remove_file(dest).await;
+        let _ = std::fs::remove_file(dest);
     }
     result
 }
@@ -969,7 +1099,7 @@ mod tests {
 
     #[test]
     fn progress_log_writer_preserves_diagnostics_with_and_without_a_spinner() {
-        for terminal in [None, Some(indicatif::ProgressBar::hidden())] {
+        for terminal in [None, Some(crate::progress::ProgressBar::hidden())] {
             let mut writer = ProgressLogWriter { writer: Vec::new(), terminal };
             writer.write_all(b"warning: actionable diagnostic\n").unwrap();
             writer.flush().unwrap();

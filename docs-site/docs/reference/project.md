@@ -31,16 +31,22 @@ If your organization or project uses Kingfisher and would like to be included, o
 
 ## Lineage and Evolution
 
-Kingfisher started as an internal fork of
-[Nosey Parker](https://github.com/praetorian-inc/noseyparker), building on its fast Rust and
-Vectorscan scanning engine. Since then, MongoDB has expanded it into a tool for finding exposed
-secrets, checking which credentials still work, understanding what they can access, and revoking
-them where supported.
+Kingfisher originally started as an internal fork of
+[Nosey Parker](https://github.com/praetorian-inc/noseyparker), inheriting its Rust and C++
+Vectorscan scanning core. Since then, MongoDB expanded Kingfisher into an end-to-end
+credential detection, validation, blast-radius, redaction, and revocation platform, and
+subsequently **retired Vectorscan and all remaining Nosey Parker code after v2.25**.
+
+The [pure-Rust scanning engine](../reference/performance.md) starts in milliseconds without
+a compiled rule cache or C++ regex dependencies. On Apple Silicon, the CLI
+uses 59% fewer dependencies and takes up 49% less space than in v2.25.0.
 
 Kingfisher's additions cover the full workflow:
 
 | Area | What Kingfisher adds |
 | --- | --- |
+| **[Pure-Rust SIMD scanning](../reference/performance.md)** | 6-lane interleaved dense Aho-Corasick DFA, 32-byte SIMD run summaries, lazy `regex-automata` confirmation, and pack-ordered Git scanning with `gix`. |
+| **[Offline redaction](../usage/basic-scanning.md#offline-text-and-log-stream-redaction-with-kingfisher-redact)** | `kingfisher redact` rewrites UTF-8 files and live log streams offline with zero network calls. |
 | **Live credential validation** | HTTP, gRPC, and provider-specific checks that distinguish active credentials, inactive credentials, and inconclusive results. Known secrets can also be checked directly with `validate`. |
 | **[Blast-radius mapping](../features/blast-radius.md)** | Provider-specific identity, permission, and resource discovery to help teams understand what an exposed credential can reach. Available during scans and through the standalone `blast-radius` command. |
 | **[Credential revocation](../features/multi-step-revocation.md)** | Explicit revocation of supported credentials, including multi-step provider API workflows and a standalone `revoke` command. |
@@ -59,7 +65,7 @@ Kingfisher's additions cover the full workflow:
 | **Visual triage** | A [local browser viewer](../usage/basic-scanning.md#report-viewer-local-and-hosted) with finding filters and an interactive blast-radius graph. |
 | **[Additional report formats](../usage/basic-scanning.md)** | Token-efficient TOON for agents and LLMs, BSON, and standalone HTML audit reports, with credential validation and blast-radius context in supported outputs. |
 | **[Notifications](../usage/alerts.md)** | Filtered scan summaries and finding details sent to Slack, Teams, Discord, Mattermost, Google Chat, or generic webhooks. |
-| **[Rust](../reference/library.md), [Python](../reference/python-bindings.md), and [JavaScript/TypeScript](../reference/javascript-bindings.md) SDKs** | Composable scanning APIs backed by the same core, rules, and scanner crates, with separate validation and revocation. Python and Node call the native engine in process, not through the CLI; detection stays offline. The prepared stable Node SDK release **1.1.5** is versioned independently. |
+| **[Rust](../reference/library.md), [Python](../reference/python-bindings.md), and [JavaScript/TypeScript](../reference/javascript-bindings.md) SDKs** | Composable scanning APIs backed by the same core, rules, and scanner crates, with separate validation and revocation. Python and Node call the native engine in process, not through the CLI; detection stays offline. The prepared stable Node SDK release **1.1.6** is versioned independently. |
 | **[Native Windows support](../getting-started/installation.md)** | Windows builds alongside Linux and macOS, across x64 and ARM64. |
 
 Kingfisher stores findings in memory and can temporarily offload completed inputs

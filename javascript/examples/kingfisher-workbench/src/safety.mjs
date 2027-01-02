@@ -63,6 +63,14 @@ export function dedupeEntries(entries) {
   return [...best.values()];
 }
 
+// On Windows, Node 22.13 can report dev=0 for a path but a volume ID for
+// the same file via a junction, symlink or open handle. If the volume is
+// unknown, conservatively treat matching file IDs as a possible collision.
+export function sameFile(left, right) {
+  return left.ino === right.ino && (left.dev === right.dev ||
+    (process.platform === 'win32' && (left.dev === 0n || right.dev === 0n)));
+}
+
 async function destinationIdentity(destination) {
   let ancestor = path.resolve(destination);
   const missing = [];
@@ -89,7 +97,7 @@ export async function assertDistinctOutputs(destinations) {
     // reject case-only missing suffixes even on case-sensitive filesystems: no
     // portable read-only query can determine a new name's case sensitivity.
     const identity = await destinationIdentity(destination);
-    if (seen.some((previous) => previous.dev === identity.dev && previous.ino === identity.ino && previous.suffix === identity.suffix)) {
+    if (seen.some((previous) => sameFile(previous, identity) && previous.suffix === identity.suffix)) {
       throw new WorkbenchInputError('OUTPUT_COLLISION');
     }
     seen.push(identity);

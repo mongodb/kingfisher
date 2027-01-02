@@ -1,12 +1,14 @@
-use kingfisher_scanner::validation::limits::ResourceTimeout;
+use kingfisher_core::url::Url;
+use kingfisher_scanner::validation::{
+    http_client::{self, StatusCode},
+    limits::ResourceTimeout,
+};
 use std::{collections::HashSet, env, str::FromStr, time::Duration};
 
+use crate::progress::{ProgressBar, ProgressStyle};
 use anyhow::{Result, anyhow};
-use indicatif::{ProgressBar, ProgressStyle};
-use reqwest::StatusCode;
-use serde::Deserialize;
-use tracing::warn;
-use url::Url;
+use log::warn;
+use serde_json::Value;
 
 use crate::{git_host, git_url::GitUrl, validation::GLOBAL_USER_AGENT};
 
@@ -42,18 +44,54 @@ impl RepoSpecifiers {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct GiteaRepository {
     id: Option<u64>,
     full_name: String,
     clone_url: String,
-    #[serde(default)]
     fork: bool,
 }
 
-#[derive(Debug, Deserialize)]
+impl GiteaRepository {
+    fn from_value(value: &Value) -> Result<Self> {
+        let obj = value.as_object().ok_or_else(|| anyhow!("expected Gitea repository object"))?;
+        let id = match obj.get("id") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| anyhow!("invalid integer field `id`"))?),
+        };
+        let full_name = obj
+            .get("full_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing string field `full_name`"))?
+            .to_owned();
+        let clone_url = obj
+            .get("clone_url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing string field `clone_url`"))?
+            .to_owned();
+        let fork = match obj.get("fork") {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| anyhow!("invalid boolean field `fork`"))?,
+        };
+        Ok(Self { id, full_name, clone_url, fork })
+    }
+}
+
+#[derive(Debug)]
 struct GiteaOrganization {
     username: String,
+}
+
+impl GiteaOrganization {
+    fn from_value(value: &Value) -> Result<Self> {
+        let username = value
+            .as_object()
+            .and_then(|obj| obj.get("username"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing string field `username`"))?
+            .to_owned();
+        Ok(Self { username })
+    }
 }
 
 fn normalize_repo_identifier(raw: &str) -> Option<String> {
@@ -100,7 +138,7 @@ fn should_exclude_repo(repo: &GiteaRepository, excludes: &git_host::ExcludeMatch
     excludes.matches(&repo.full_name.to_lowercase())
 }
 
-pub(crate) async fn fetch_repository_id(
+pub(crate) fn fetch_repository_id(
     repo_url: &GitUrl,
     api_url: &Url,
     ignore_certs: bool,
@@ -118,14 +156,14 @@ pub(crate) async fn fetch_repository_id(
     if let Some(token) = env::var("KF_GITEA_TOKEN").ok().filter(|token| !token.is_empty()) {
         request = request.header("Authorization", format!("token {token}"));
     }
-    git_host::repository_id_response(request, "id").await
+    git_host::repository_id_response(request, "id")
 }
 
 const MAX_GITEA_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_GITEA_PAGES: u32 = 10_000;
 
-async fn fetch_paginated_repos(
-    client: &reqwest::Client,
+fn fetch_paginated_repos(
+    client: &http_client::Client,
     token: Option<&str>,
     mut url: Url,
     repo_filter: RepoType,
@@ -156,7 +194,7 @@ async fn fetch_paginated_repos(
         if let Some(token) = token {
             req = req.header("Authorization", format!("token {token}"));
         }
-        let resp = req.send().await?;
+        let resp = req.send()?;
         match resp.status() {
             StatusCode::OK => {}
             StatusCode::NOT_FOUND => {
@@ -167,8 +205,13 @@ async fn fetch_paginated_repos(
                 return Err(anyhow!("Failed to fetch repositories from {} (status {status})", url));
             }
         }
-        let body = crate::util::read_response_bytes_limited(resp, MAX_GITEA_RESPONSE_BYTES).await?;
-        let page_repos: Vec<GiteaRepository> = serde_json::from_slice(&body)?;
+        let body = crate::util::read_response_bytes_limited(resp, MAX_GITEA_RESPONSE_BYTES)?;
+        let raw_repos: Vec<Value> = match serde_json::from_slice::<Value>(&body)? {
+            Value::Array(items) => items,
+            _ => return Err(anyhow!("expected JSON array of Gitea repositories")),
+        };
+        let page_repos: Vec<GiteaRepository> =
+            raw_repos.iter().map(GiteaRepository::from_value).collect::<Result<_>>()?;
         if page_repos.is_empty() {
             break;
         }
@@ -233,8 +276,8 @@ fn is_allowed_gitea_clone_url(clone_url: &str, api_url: &Url) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_user_repos(
-    client: &reqwest::Client,
+fn fetch_user_repos(
+    client: &http_client::Client,
     token: Option<&str>,
     api_url: &Url,
     username: &str,
@@ -245,12 +288,12 @@ async fn fetch_user_repos(
 ) -> Result<Vec<String>> {
     let endpoint = format!("users/{}/repos", username);
     let url = api_url.join(&endpoint)?;
-    fetch_paginated_repos(client, token, url, repo_filter, excludes, progress, on_repo).await
+    fetch_paginated_repos(client, token, url, repo_filter, excludes, progress, on_repo)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_org_repos(
-    client: &reqwest::Client,
+fn fetch_org_repos(
+    client: &http_client::Client,
     token: Option<&str>,
     api_url: &Url,
     org: &str,
@@ -261,11 +304,11 @@ async fn fetch_org_repos(
 ) -> Result<Vec<String>> {
     let endpoint = format!("orgs/{}/repos", org);
     let url = api_url.join(&endpoint)?;
-    fetch_paginated_repos(client, token, url, repo_filter, excludes, progress, on_repo).await
+    fetch_paginated_repos(client, token, url, repo_filter, excludes, progress, on_repo)
 }
 
-async fn fetch_authenticated_orgs(
-    client: &reqwest::Client,
+fn fetch_authenticated_orgs(
+    client: &http_client::Client,
     token: Option<&str>,
     api_url: &Url,
 ) -> Result<Vec<String>> {
@@ -277,8 +320,7 @@ async fn fetch_authenticated_orgs(
         .get(url.clone())
         .header("User-Agent", GLOBAL_USER_AGENT.as_str())
         .header("Authorization", format!("token {token}"))
-        .send()
-        .await?;
+        .send()?;
     match resp.status() {
         StatusCode::OK => {}
         StatusCode::NOT_FOUND => {
@@ -292,13 +334,17 @@ async fn fetch_authenticated_orgs(
             ));
         }
     }
-    let orgs: Vec<GiteaOrganization> = serde_json::from_slice(
-        &crate::util::read_response_bytes_limited(resp, MAX_GITEA_RESPONSE_BYTES).await?,
-    )?;
+    let body = crate::util::read_response_bytes_limited(resp, MAX_GITEA_RESPONSE_BYTES)?;
+    let raw_orgs: Vec<Value> = match serde_json::from_slice::<Value>(&body)? {
+        Value::Array(items) => items,
+        _ => return Err(anyhow!("expected JSON array of Gitea organizations")),
+    };
+    let orgs: Vec<GiteaOrganization> =
+        raw_orgs.iter().map(GiteaOrganization::from_value).collect::<Result<_>>()?;
     Ok(orgs.into_iter().map(|org| org.username).collect())
 }
 
-pub async fn enumerate_repo_urls(
+pub fn enumerate_repo_urls(
     specifiers: &RepoSpecifiers,
     api_url: Url,
     ignore_certs: bool,
@@ -307,18 +353,22 @@ pub async fn enumerate_repo_urls(
     enumerate_repo_urls_with_metadata(specifiers, api_url, ignore_certs, progress, &mut |_, _| {
         Ok(())
     })
-    .await
 }
 
-pub(crate) async fn enumerate_repo_urls_with_metadata(
+pub(crate) fn enumerate_repo_urls_with_metadata(
     specifiers: &RepoSpecifiers,
     api_url: Url,
     ignore_certs: bool,
     mut progress: Option<&mut ProgressBar>,
     on_repo: &mut (dyn FnMut(&str, Option<u64>) -> Result<()> + Send),
 ) -> Result<Vec<String>> {
+    // `Url::join` replaces the last path segment unless the base ends with a slash.
+    let mut api_url = api_url;
+    if !api_url.path().ends_with('/') {
+        api_url.set_path(&format!("{}/", api_url.path()));
+    }
     let excludes = build_exclude_matcher(&specifiers.exclude_repos);
-    let client = reqwest::Client::builder()
+    let client = http_client::Client::builder()
         .resource_timeout(Duration::from_secs(30))
         .danger_accept_invalid_certs(ignore_certs)
         .build()?;
@@ -340,9 +390,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
             &excludes,
             progress.as_deref(),
             on_repo,
-        )
-        .await
-        {
+        ) {
             Ok(mut urls) => {
                 for url in urls.drain(..) {
                     if seen.insert(url.clone()) {
@@ -358,13 +406,12 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
 
     let mut organizations = specifiers.organization.clone();
     if specifiers.all_organizations {
-        match fetch_authenticated_orgs(&client, token.as_deref(), &api_url).await {
+        match fetch_authenticated_orgs(&client, token.as_deref(), &api_url) {
             Ok(mut orgs) => organizations.append(&mut orgs),
             Err(err) => warn!("Failed to enumerate Gitea organizations: {err}"),
         }
     }
-    organizations.sort();
-    organizations.dedup();
+    kingfisher_core::sort_dedup(&mut organizations);
 
     for org in organizations {
         if let Some(pb) = progress.as_mut() {
@@ -379,9 +426,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
             &excludes,
             progress.as_deref(),
             on_repo,
-        )
-        .await
-        {
+        ) {
             Ok(mut urls) => {
                 for url in urls.drain(..) {
                     if seen.insert(url.clone()) {
@@ -395,13 +440,12 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
         }
     }
 
-    repos.sort();
-    repos.dedup();
+    kingfisher_core::sort_dedup(&mut repos);
     Ok(repos)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn list_repositories(
+pub fn list_repositories(
     api_url: Url,
     ignore_certs: bool,
     progress_enabled: bool,
@@ -429,7 +473,7 @@ pub async fn list_repositories(
         exclude_repos: exclude_repos.to_vec(),
     };
 
-    let urls = enumerate_repo_urls(&specifiers, api_url, ignore_certs, Some(&mut progress)).await?;
+    let urls = enumerate_repo_urls(&specifiers, api_url, ignore_certs, Some(&mut progress))?;
     for url in urls {
         println!("{}", url);
     }
@@ -472,18 +516,61 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        temp_env::async_with_vars([("KF_GITEA_TOKEN", Some(""))], async {
+        temp_env::with_vars([("KF_GITEA_TOKEN", Some(""))], || {
             let repo = format!("{}/acme/repo.git", server.uri()).parse().unwrap();
             let api = Url::parse(&format!("{}/api/v1", server.uri())).unwrap();
-            assert_eq!(
-                fetch_repository_id(&repo, &api, false).await.unwrap(),
-                Some(123_u64.into())
-            );
-        })
-        .await;
+            assert_eq!(fetch_repository_id(&repo, &api, false).unwrap(), Some(123_u64.into()));
+        });
         assert!(
             !server.received_requests().await.unwrap()[0].headers.contains_key("authorization")
         );
+    }
+
+    #[tokio::test]
+    async fn enumeration_accepts_api_urls_without_a_trailing_slash() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path, query_param},
+        };
+        let server = MockServer::start().await;
+        let mut expected = Vec::new();
+        for (endpoint, name) in [("users/alice", "alice/tool"), ("orgs/acme", "acme/repo")] {
+            let clone_url = format!("{}/gitea/{name}.git", server.uri());
+            for (page, body) in [
+                ("1", serde_json::json!([{"id": 1, "clone_url": clone_url, "full_name": name}])),
+                ("2", serde_json::json!([])),
+            ] {
+                Mock::given(method("GET"))
+                    .and(path(format!("/gitea/api/v1/{endpoint}/repos")))
+                    .and(query_param("page", page))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .mount(&server)
+                    .await;
+            }
+            expected.push(clone_url);
+        }
+        expected.sort();
+        Mock::given(method("GET"))
+            .and(path("/gitea/api/v1/user/orgs"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{"username": "acme"}])),
+            )
+            .mount(&server)
+            .await;
+        let specifiers = RepoSpecifiers {
+            user: vec!["alice".into()],
+            organization: Vec::new(),
+            all_organizations: true,
+            repo_filter: RepoType::All,
+            exclude_repos: Vec::new(),
+        };
+        temp_env::with_vars([("KF_GITEA_TOKEN", Some("fixture"))], || {
+            for suffix in ["/gitea/api/v1/", "/gitea/api/v1"] {
+                let api_url = Url::parse(&format!("{}{suffix}", server.uri())).unwrap();
+                let repos = enumerate_repo_urls(&specifiers, api_url, false, None).unwrap();
+                assert_eq!(repos, expected, "{suffix}");
+            }
+        });
     }
 
     #[test]
@@ -531,7 +618,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = reqwest::Client::new();
+        let client = kingfisher_scanner::validation::http_client::Client::new();
         let url = Url::parse(&format!("{}/api/v1/orgs/org/repos", server.uri())).unwrap();
         let excludes = build_exclude_matcher(&[]);
         let err = fetch_paginated_repos(
@@ -543,7 +630,6 @@ mod tests {
             None,
             &mut |_, _| Ok(()),
         )
-        .await
         .unwrap_err();
         assert!(err.to_string().contains("repeated"), "{err}");
     }

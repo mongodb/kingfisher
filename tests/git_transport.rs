@@ -942,6 +942,32 @@ fn authenticated_redirect_does_not_leak_credentials() -> Result<()> {
 }
 
 #[test]
+fn configured_git_headers_stay_on_the_original_authority() -> Result<()> {
+    isolated("configured_git_headers_stay_on_the_original_authority", || {
+        let temp = tempfile::tempdir()?;
+        let (source, _, _) = source(&temp.path().join("source.git"))?;
+        let snapshot = git_server::Snapshot::from_repo(&source)?;
+        let destination = git_server::Server::new(snapshot.clone(), true, None)?;
+        let original = git_server::Server::new(snapshot, true, Some("Bearer fixture".into()))?;
+        original.state.lock().unwrap().redirect = Some(destination.url());
+        let url = original.url().parse::<GitUrl>().map_err(anyhow::Error::msg)?;
+        temp_env::with_vars(
+            [
+                ("GIT_CONFIG_COUNT", Some("1")),
+                ("GIT_CONFIG_KEY_0", Some("http.extraHeader")),
+                ("GIT_CONFIG_VALUE_0", Some("Authorization: Bearer fixture")),
+            ],
+            || Git::new(true).create_fresh_clone(&url, &temp.path().join("clone"), CloneMode::Bare),
+        )?;
+        let requests = &destination.state.lock().unwrap().requests;
+        assert!(requests.iter().any(|r| r.path.contains("/info/refs")));
+        assert!(requests.iter().any(|r| r.path.ends_with("/git-upload-pack")));
+        assert!(requests.iter().all(|r| r.authorization.is_none()));
+        Ok(())
+    })
+}
+
+#[test]
 fn clone_and_update_timeouts_are_bounded() -> Result<()> {
     isolated("clone_and_update_timeouts_are_bounded", || {
         let temp = tempfile::tempdir()?;

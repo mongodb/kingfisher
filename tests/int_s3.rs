@@ -1,8 +1,8 @@
 use anyhow::Result;
 use kingfisher::s3::visit_bucket_objects;
 
-#[tokio::test]
-async fn test_visit_public_bucket() -> Result<()> {
+#[test]
+fn test_visit_public_bucket() -> Result<()> {
     let mut objects = Vec::new();
     visit_bucket_objects(
         "awsglue-datasets",
@@ -13,8 +13,7 @@ async fn test_visit_public_bucket() -> Result<()> {
             objects.push((key, data));
             Ok(())
         },
-    )
-    .await?;
+    )?;
 
     assert!(
         objects.iter().any(|(k, _)| k.ends_with("events.json")),

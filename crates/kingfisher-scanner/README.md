@@ -1,6 +1,6 @@
 # kingfisher-scanner
 
-Embeddable, synchronous secret detection for Rust 1.99+. The public Rust API
+Embeddable, synchronous secret detection for Rust 1.101+. The public Rust API
 follows semantic versioning; breaking changes require a new major version.
 
 **No Git executable required.** The optional `git` feature reads local Git history,
@@ -8,7 +8,7 @@ snapshots, diffs, and staged changes directly from the repository.
 
 ```toml
 [dependencies]
-kingfisher-scanner = "6.0.1"
+kingfisher-scanner = "7.0.0"
 anyhow = "1"
 ```
 
@@ -66,6 +66,13 @@ The selected environment stays in the private credential snapshot. See the
 custom filters can use `Scanner::scan_blob_with_attributes` with caller-supplied
 `path`, `git.sha`, or other metadata. See the [library guide](../../docs/LIBRARY.md)
 and [rule format guide](../../docs/RULES.md).
+
+## Migrating to 7.0
+
+Pair scanner 7.x with core 4.x and rules 6.x. Use `Scanner::new` with an
+`Arc<RulesDatabase>` for detection. The new engine removes `CandidateMatchIndex`
+and `CandidateMatchCache`. See the [migration guide](../../docs/LIBRARY.md#dependency-modernization-migration)
+for changes to lower-level integration APIs.
 
 ## Migrating to 6.0
 
@@ -127,7 +134,7 @@ Core uses the compatible 1.0.4 patch release; Python SDK 1.5.0 remains compatibl
 
 ## Custom rules and configuration
 
-To load rule files, add `kingfisher-rules = "5.0.1"` and use
+To load rule files, add `kingfisher-rules = "6.0.0"` and use
 `Rules::from_paths` with `RulesDatabase::from_rule_collection` as in
 [scan_custom_rules.rs](examples/scan_custom_rules.rs). A directory may mix
 Kingfisher YAML and Betterleaks TOML. YAML IDs are preserved and TOML IDs gain
@@ -258,7 +265,7 @@ scratch allocation or reentrant borrowing errors; prefer `try_with`.
 Validation is disabled by default. Enable all supported validators and revocation:
 
 ```toml
-kingfisher-scanner = { version = "6.0.1", features = ["validation"] }
+kingfisher-scanner = { version = "7.0.0", features = ["validation"] }
 ```
 
 `validation` enables every supported family and its dependencies. Legacy
@@ -267,10 +274,11 @@ complete feature. Enabling validation does not make `Scanner` perform network
 requests automatically.
 Validation clients and runtime lifecycles are managed by the embedding application.
 
-Vectorscan is a native dependency. Its build may download a platform archive;
-compiling the embedded rule catalog does not download rules. For offline builds,
-prepare `VECTORSCAN_PREBUILT_DIR` or `HYPERSCAN_ROOT` and set `VECTORSCAN_OFFLINE=1`.
+Kingfisher's matching engine is pure Rust (`wide`, `memchr`, `aho-corasick`, and
+`regex-automata`) with no external C++ Vectorscan dependency; building and compiling
+the embedded rule catalog require no downloads.
 See the repository's [library guide](https://github.com/mongodb/kingfisher/blob/main/docs/LIBRARY.md)
+and [performance guide](https://github.com/mongodb/kingfisher/blob/main/docs/PERFORMANCE.md)
 for versioning, deployment, and migration details.
 
 ## Scan and validate
@@ -374,6 +382,29 @@ to inspect only your custom catalog. `redacted_for_inspection()` masks literal
 OAuth2 usernames, passwords and client secrets. Other custom literals can
 still be sensitive. See `--help` for all options.
 
+## Offline text and log-stream redaction
+
+`redact::Redactor` rewrites detected secrets in UTF-8 strings and streams offline
+without network requests. `Mode::Stream` streams line by line with bounded parallel
+workers (`StreamOptions::jobs`, `0` = auto up to 16, `1` = single-threaded) while
+preserving exact input order, multiline PEM protection, and `{n}` numbering.
+
+```rust
+use kingfisher_scanner::redact::{Redactor, StreamOptions};
+
+fn main() -> anyhow::Result<()> {
+    let redactor = Redactor::new()?;
+    let line = format!("token=ghp_{}\n", "M8t6Ry3dB9qF2cK7hJ4vL5pN1xZ0sU6wE8aD");
+    let mut out = Vec::new();
+    let mut opts = StreamOptions::resilient_stream();
+    opts.replacement = "[SECRET:{n}]".into();
+    let stats = redactor.redact_reader("", line.as_bytes(), &mut out, &opts)?;
+    assert_eq!(out, b"token=[SECRET:1]\n");
+    assert_eq!(stats.redactions, 1);
+    Ok(())
+}
+```
+
 ## Runnable examples
 
 From the repository checkout:
@@ -399,6 +430,7 @@ More complete integrations (all included in the crate source):
 | Example | Demonstrates |
 | ------- | ------------ |
 | `inspect_rules` | Catalog summaries, exact definitions, regexes, filters, validation/revocation configurations |
+| `redact` | Offline string and parallel streaming log redaction with `{n}` numbering |
 | `scan_files` | File batches, path-aware detection, JSON Lines reports without credentials |
 | `scan_custom_rules` | Load private YAML/TOML rules and scan a file |
 | `scan_async` | Shared scanner, Tokio blocking workers, bounded concurrency |
@@ -406,6 +438,7 @@ More complete integrations (all included in the crate source):
 | `validate_file` | Scan a file with built-ins and validate against actual providers |
 
 ```sh
+cargo run -p kingfisher-scanner --example redact
 cargo run -p kingfisher-scanner --example scan_files -- Cargo.toml README.md
 cargo run -p kingfisher-scanner --example scan_custom_rules -- crates/kingfisher-scanner/examples/fixtures/acme-http.yml README.md
 cargo run -p kingfisher-scanner --example scan_async
@@ -620,7 +653,11 @@ marshal strings without executing Python. These low-level helpers use the CLI's
 best-effort limits and may skip/truncate content. The strict
 `extract_sqlite_contents_with_budget` and `extract_pyc_strings_from_bytes_with_budget`
 counterparts enforce output budgets and controls during extraction, propagating
-`ExtractionLimitExceeded` without partial text. Extraction is explicit and
+`ExtractionLimitExceeded` without partial text. `extraction::hprof::extract_hprof_file`
+and `extract_hprof` parse Java heap dumps (never executing them) into
+`hprof-credentials.txt` and `hprof-strings.txt` text blobs, with the same
+`ResourceLimits` and `ScanControl` arguments; a dump past the object or output
+budgets fails with `ExtractionLimitExceeded::Bytes`. Extraction is explicit and
 separate from scanning; findings refer to extracted content. The Python
 `expand_content()` adapter stages a separate copy and adds per-input budgets and
 cooperative controls. Choose a protected `temp_dir` parent on every platform.

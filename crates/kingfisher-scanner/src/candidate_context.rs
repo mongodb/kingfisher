@@ -55,7 +55,10 @@ pub fn scopes(
     bytes: &[u8],
     offsets: impl Iterator<Item = usize>,
 ) -> std::collections::BTreeMap<usize, usize> {
-    let mut result: std::collections::BTreeMap<usize, usize> = offsets.map(|o| (o, 0)).collect();
+    let mut result = std::collections::BTreeMap::new();
+    for o in offsets {
+        result.insert(o, 0);
+    }
     let mut stack = Vec::new();
     let mut quote = None;
     let mut escaped = false;

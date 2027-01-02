@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use kingfisher_core::ValidationOutcome;
+#[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 use serde::Serialize;
 use xxhash_rust::xxh3::xxh3_64;
@@ -163,7 +164,8 @@ impl OwnedBlobMatch {
 // Match
 // -------------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct Match {
     /// The location of the entire matching content
     pub location: Location,
@@ -179,7 +181,7 @@ pub struct Match {
 
     /// The rule that produced this match
     #[serde(skip_serializing)]
-    #[schemars(skip)]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
     pub rule: Arc<Rule>,
 
     /// Validation Body
@@ -188,7 +190,7 @@ pub struct Match {
         serialize_with = "validation_body::serialize",
         deserialize_with = "validation_body::deserialize"
     )]
-    #[schemars(schema_with = "validation_body::schema")]
+    #[cfg_attr(feature = "schemars", schemars(schema_with = "validation_body::schema"))]
     pub validation_response_body: ValidationResponseBody,
 
     /// Validation Status Code
@@ -215,12 +217,12 @@ pub struct Match {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub ambiguous_dependencies: std::collections::BTreeMap<String, usize>,
     #[serde(skip)]
-    #[schemars(skip)]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
     pub dependency_candidates: std::collections::BTreeMap<String, Vec<String>>,
     /// Precomputed 0-based UTF-16 code-unit `(start_column, end_column_exclusive)`
     /// for SARIF reporting on non-rereadable sources (Git blobs, archives, stdin, modified files).
     #[serde(skip)]
-    #[schemars(skip)]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
     pub utf16_columns: Option<(u32, u32)>,
 }
 

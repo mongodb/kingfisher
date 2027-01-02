@@ -993,7 +993,10 @@ fn validate_rule(rule: &ImportedRule) -> Result<()> {
         bail!("Veles rule {} must capture the reported secret", rule.id);
     }
     if let Some(path) = rule.path.as_deref() {
-        Regex::new(path).with_context(|| format!("invalid path regex on {}", rule.id))?;
+        regex::bytes::RegexBuilder::new(path)
+            .build()
+            .or_else(|_| regex::bytes::RegexBuilder::new(path).unicode(false).build())
+            .with_context(|| format!("invalid path regex on {}", rule.id))?;
     }
     Ok(())
 }

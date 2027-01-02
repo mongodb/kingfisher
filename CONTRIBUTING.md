@@ -41,23 +41,9 @@ Use the repository issue templates when they fit your case.
 
 ## Development Setup
 
-Kingfisher is a Rust workspace. The workspace minimum Rust version is `1.99`.
+Kingfisher is a Rust workspace. The workspace minimum Rust version is `1.101`.
 
-The workspace uses the published [`kingfisher-vectorscan`](https://crates.io/crates/kingfisher-vectorscan)
-crate, pinned to **0.1.4**. On supported Linux GNU/musl, macOS, and Windows
-GNU/LLVM or MSVC targets, Cargo downloads
-the checksum-verified Vectorscan archive, so Vectorscan itself does not need a local
-CMake/Boost build. Cargo still builds Rust code and other native dependencies, and
-needs the target linker/runtime libraries and network access for the archive.
-Windows MSVC x64/ARM64 consumers need the matching Microsoft target SDK/linker and
-C++ runtime, not MinGW libraries. The published MSVC archives use the **MSVC 14.44
-(Visual Studio 2022)** STL/CRT baseline and support newer compatible toolsets,
-including VS 2026, without disabling engine or STL SIMD optimizations. The existing
-Makefile CLI packaging targets keep using MSYS2 MINGW64 x64 and CLANGARM64 ARM64.
-MSVC Vectorscan source builds use
-clang-cl, Ninja and standalone Boost headers rather than cl.exe. See the crate's
-[build guide](https://github.com/micksmix/kingfisher-vectorscan#build-requirements-and-portability)
-for offline and source-build options.
+Pattern matching uses Kingfisher's pure-Rust SIMD gate and lazy `regex-automata` confirmation engine, so building the CLI or SDKs requires no external C++ regex library, CMake, or Boost headers. The existing Makefile CLI packaging targets on Windows use MSYS2 MINGW64 x64 and CLANGARM64 ARM64.
 
 Helpful commands:
 
@@ -78,12 +64,12 @@ For repository layout and project-specific guidance, see:
 
 ### JavaScript/TypeScript SDK Development
 
-This checkout prepares the stable **1.1.5** release of the
+This checkout prepares the stable **1.1.6** release of the
 `kingfisher-secret-scanner` npm SDK.
 Its version is independent of the CLI, Python SDK, and Rust crates. Use the
 checkout instructions below for SDK development.
 
-Use **Node 22, 24 or 26 only**, tested minimum **22.13.0**, and Rust **1.99** with the
+Use **Node 22, 24 or 26 only**, tested minimum **22.13.0**, and Rust **1.101** with the
 [native build prerequisites](docs/LIBRARY.md#build-and-deployment). From the repository root:
 
 ```sh
@@ -99,8 +85,8 @@ The facade calls the same core, rules, and scanner crates in process through
 Read [Node contributor guidance](javascript/AGENTS.md) for Node-facing changes,
 including behavior implemented in shared Rust crates. See the
 [SDK guide](docs/JAVASCRIPT.md) and [runnable examples](javascript/examples) for APIs
-and the canonical runtime support contract; Vectorscan's broader Rust target support
-above does not imply Node SDK musl or additional Node-major support.
+and the canonical runtime support contract; broader Rust target support above does not
+imply Node SDK musl or additional Node-major support.
 
 Rebuild the addon after native changes. For loader/packaging changes, also run
 `npm run test:package` against a correctly staged release tree to verify a clean,
@@ -128,7 +114,7 @@ same command also generates separate notices for the release CLI, Python SDK and
 native npm packages from their locked dependency graphs. Each release notice
 prints identical license text once and lists the applicable crate versions above
 it. Distinct copyright text and incorporated material, including the rule
-catalog and Vectorscan, are preserved. The JavaScript-only npm package carries
+catalog, are preserved. The JavaScript-only npm package carries
 its project license and notice; the platform packages carry native attribution.
 The CLI PyPI wheels inherit the same license files as the binary archives.
 

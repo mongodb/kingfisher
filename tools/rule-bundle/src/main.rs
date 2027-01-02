@@ -9,8 +9,18 @@ mod builtin_docs;
 mod imported_capabilities;
 #[path = "../../../crates/kingfisher-rules/build_support/tokenizer_data.rs"]
 mod tokenizer_data;
+#[allow(dead_code)]
+#[path = "../../../crates/kingfisher-rules/build_support/toml_lite.rs"]
+pub(crate) mod toml_lite;
 #[path = "../../../crates/kingfisher-rules/build_support/veles.rs"]
 mod veles;
+
+pub(crate) fn sort_stable_by<T>(
+    items: &mut [T],
+    mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+) {
+    items.sort_by(|a, b| cmp(a, b));
+}
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,9 +36,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-// Betterleaks v2.0.3.
-const BETTERLEAKS_REVISION: &str = "bc75d2b1c15aa90276023ec7fd4c61ef5853af76";
-const BETTERLEAKS_SHA256: &str = "6c675adc3afd513c5a2b613d3ad6a20784a823809a2c0bc750d2c05d03c3d6de";
+// Betterleaks post-v2.0.3 HEAD (adds 12 new rules, expanded upstream validate/analyze/revoke).
+const BETTERLEAKS_REVISION: &str = "3364b2f25368756eba154fd46ff6d68b8d1bd6a1";
+const BETTERLEAKS_SHA256: &str = "8c028f464fbc2d633f0ec9668b1f438c10108c02095a2136eb354bba757cc28c";
 const BETTERLEAKS_WORDS_SHA256: &str =
     "d4dd5530d98f4ff343864ed71cfc0064abeae34e4f078edc0b46590c2da8fb47";
 const RULES: &str = "crates/kingfisher-rules";
@@ -283,6 +293,7 @@ fn generate(root: &Path, mode: Option<&str>) -> Result<()> {
         "crates/kingfisher-rules/build_support/builtin_docs.rs",
         "crates/kingfisher-rules/build_support/imported_capabilities.rs",
         "crates/kingfisher-rules/build_support/tokenizer_data.rs",
+        "crates/kingfisher-rules/build_support/toml_lite.rs",
         "crates/kingfisher-rules/build_support/veles.rs",
         "crates/kingfisher-rules/data/imported-rules-capabilities.yml",
         "crates/kingfisher-rules/data/veles-rules.yml",

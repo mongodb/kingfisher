@@ -2,10 +2,12 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use kingfisher_rules::{Confidence, Rule, RuleSyntax, Rules, Validation, get_builtin_rules};
+use kingfisher_rules::{
+    Confidence, Rule, RuleSyntax, Rules, Validation, get_builtin_rules,
+    liquid::{self, Object, model::Value},
+};
 use kingfisher_scanner::validation::{ValidationEngine, ValidationResult, raw::validate_raw};
 use kingfisher_scanner::{RulesDatabase, Scanner, ValidationOutcome, ValidationReason, Validator};
-use liquid::{Object, model::Value};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
 use tokio::{
@@ -125,7 +127,7 @@ async fn check_uri(port: u16, implicit: bool, lax: bool, allow_internal: bool) -
         if implicit { "smtps" } else { "smtp" }
     );
     let globals = Object::from_iter([("TOKEN".into(), Value::scalar(uri))]);
-    let client = reqwest::Client::new();
+    let client = kingfisher_scanner::validation::http_client::Client::new();
     let parser = liquid::ParserBuilder::with_stdlib().build().unwrap();
     ValidationEngine::new(&client, &parser)
         .use_lax_tls(lax)
@@ -268,7 +270,7 @@ async fn smtp_blocks_internal_targets_and_handles_closed_connections_and_timeout
         "TOKEN".into(),
         Value::scalar(format!("smtp://u:p@{}", listener.local_addr().unwrap())),
     )]);
-    let client = reqwest::Client::new();
+    let client = kingfisher_scanner::validation::http_client::Client::new();
     let parser = liquid::ParserBuilder::with_stdlib().build().unwrap();
     let result = ValidationEngine::new(&client, &parser)
         .allow_internal_ips(true)
@@ -321,7 +323,15 @@ async fn smtp_custom_rule_associates_environment_and_config_fields() {
         ("SMTP_USERNAME".into(), Value::scalar("user@example.com")),
         ("SMTP_PORT".into(), Value::scalar(port.to_string())),
     ]);
-    let result = validate_raw("smtp", &globals, &reqwest::Client::new(), true, true).await.unwrap();
+    let result = validate_raw(
+        "smtp",
+        &globals,
+        &kingfisher_scanner::validation::http_client::Client::new(),
+        true,
+        true,
+    )
+    .await
+    .unwrap();
     assert!(result.valid);
     task.await.unwrap();
 }

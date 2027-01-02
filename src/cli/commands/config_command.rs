@@ -14,18 +14,15 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Subcommand};
-
 use crate::cli::commands::scan::ScanArgs;
 
 /// `kingfisher config <subcommand>` umbrella.
-#[derive(Args, Debug)]
+#[derive(Debug)]
 pub struct ConfigArgs {
-    #[command(subcommand)]
     pub command: ConfigSubcommand,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Debug)]
 pub enum ConfigSubcommand {
     /// Convert the supplied CLI flags into a reusable `kingfisher.yaml`.
     ///
@@ -40,17 +37,14 @@ pub enum ConfigSubcommand {
     Init(ConfigInitArgs),
 }
 
-#[derive(Args, Debug)]
+#[derive(Debug)]
 pub struct ConfigInitArgs {
     /// Where to write the generated YAML. Default: stdout.
-    #[arg(long = "out", value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
     pub out: Option<PathBuf>,
 
     /// Overwrite `--out` if it already exists. Without this flag, an existing
     /// file is left untouched and the command exits non-zero.
-    #[arg(long = "force", default_value_t = false)]
     pub force: bool,
 
-    #[command(flatten)]
     pub scan_args: ScanArgs,
 }

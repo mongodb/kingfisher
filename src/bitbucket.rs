@@ -8,12 +8,13 @@ use std::{
 };
 
 use crate::git_host;
+use crate::progress::{ProgressBar, ProgressStyle};
 use anyhow::{Context, Result};
-use indicatif::{ProgressBar, ProgressStyle};
-use reqwest::Url;
-use serde::Deserialize;
+use http::StatusCode;
+use kingfisher_core::url::Url;
+use kingfisher_scanner::validation::http_client;
+use log::warn;
 use serde_json::Value;
-use tracing::warn;
 
 use crate::{findings_store, git_url::GitUrl, validation::GLOBAL_USER_AGENT};
 
@@ -89,7 +90,7 @@ impl AuthConfig {
         Self::from_options(None, None, None)
     }
 
-    fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    fn apply(&self, request: http_client::RequestBuilder) -> http_client::RequestBuilder {
         if let Some(token) = &self.bearer_token {
             request.bearer_auth(token)
         } else if let (Some(username), Some(password)) = (&self.username, &self.password) {
@@ -137,7 +138,7 @@ impl BitbucketKind {
     }
 }
 
-pub(crate) async fn fetch_repository_id(
+pub(crate) fn fetch_repository_id(
     repo_url: &GitUrl,
     api_url: &Url,
     ignore_certs: bool,
@@ -162,7 +163,7 @@ pub(crate) async fn fetch_repository_id(
     base.set_path(&format!("{}/", base.path().trim_end_matches('/')));
     let client = git_host::repository_metadata_client(ignore_certs)?;
     let request = AuthConfig::from_env().apply(client.get(base.join(&endpoint)?));
-    git_host::repository_id_response(request, field).await
+    git_host::repository_id_response(request, field)
 }
 
 fn normalize_repo_identifier(owner: &str, repo: &str) -> Option<String> {
@@ -231,74 +232,22 @@ fn repo_clone_url_from_links(links: &[CloneLink]) -> Option<String> {
         .map(|link| link.href.clone())
 }
 
-#[derive(Deserialize)]
 struct CloneLink {
     href: String,
     name: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct CloudRepoLinks {
-    #[serde(default)]
-    clone: Vec<CloneLink>,
-}
-
-#[derive(Deserialize)]
-struct CloudRepo {
-    uuid: Option<String>,
-    links: CloudRepoLinks,
-    #[serde(default)]
-    parent: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct CloudRepoList {
-    values: Vec<CloudRepo>,
-    #[serde(default)]
-    next: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CloudWorkspaceList {
-    values: Vec<CloudWorkspace>,
-    #[serde(default)]
-    next: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CloudWorkspace {
-    slug: String,
-}
-
-#[derive(Deserialize)]
-struct ServerRepo {
-    id: Option<u64>,
-    links: CloudRepoLinks,
-    #[serde(default)]
-    origin: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct ServerRepoList {
-    values: Vec<ServerRepo>,
-    #[serde(default, rename = "isLastPage")]
-    is_last_page: bool,
-    #[serde(default, rename = "nextPageStart")]
-    next_page_start: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct ServerProjectList {
-    values: Vec<ServerProject>,
-    #[serde(default, rename = "isLastPage")]
-    is_last_page: bool,
-    #[serde(default, rename = "nextPageStart")]
-    next_page_start: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct ServerProject {
-    key: String,
+fn parse_clone_links(repo: &Value) -> Vec<CloneLink> {
+    let Some(links) = repo.get("links") else { return Vec::new() };
+    crate::util::json_val::arr(links, "clone")
+        .iter()
+        .filter_map(|item| {
+            Some(CloneLink {
+                href: crate::util::json_val::str_opt(item, "href")?,
+                name: crate::util::json_val::str_opt(item, "name"),
+            })
+        })
+        .collect()
 }
 
 const MAX_BITBUCKET_PAGES: usize = 10_000;
@@ -328,8 +277,8 @@ fn validate_bitbucket_page_url(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_cloud_repositories(
-    client: &reqwest::Client,
+fn fetch_cloud_repositories(
+    client: &http_client::Client,
     base: &Url,
     owner: &str,
     auth: &AuthConfig,
@@ -347,27 +296,30 @@ async fn fetch_cloud_repositories(
         validate_bitbucket_page_url(base, &next, &mut seen_pages, "repositories")?;
         let mut req = client.get(next.clone()).header("User-Agent", GLOBAL_USER_AGENT.as_str());
         req = auth.apply(req);
-        let resp = req.send().await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let resp = req.send()?;
+        if resp.status() == StatusCode::NOT_FOUND {
             break;
         }
         let resp = resp.error_for_status()?;
-        let payload: CloudRepoList =
-            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
-        for repo in payload.values {
-            let is_fork = repo.parent.is_some();
+        let payload = crate::util::json_val::parse_slice(&crate::util::read_response_bytes(resp)?)?;
+        for repo in crate::util::json_val::arr(&payload, "values") {
+            let is_fork = repo.get("parent").is_some_and(|v| !v.is_null());
             if !repo_filter.allows(is_fork) {
                 continue;
             }
-            if let Some(clone) = repo_clone_url_from_links(&repo.links.clone) {
+            let links = parse_clone_links(repo);
+            if let Some(clone) = repo_clone_url_from_links(&links) {
                 if should_exclude_repo(&clone, excludes) {
                     continue;
                 }
-                on_repo(&clone, repo.uuid.filter(|id| !id.is_empty()).map(Into::into))?;
+                let uuid = crate::util::json_val::str_opt(repo, "uuid")
+                    .filter(|id| !id.is_empty())
+                    .map(Into::into);
+                on_repo(&clone, uuid)?;
                 results.push(clone);
             }
         }
-        if let Some(next_url) = payload.next {
+        if let Some(next_url) = crate::util::json_val::str_opt(&payload, "next") {
             next = next.join(&next_url)?;
         } else {
             break;
@@ -377,19 +329,8 @@ async fn fetch_cloud_repositories(
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct CloudSnippet {
-    links: CloudRepoLinks,
-}
-
-#[derive(Deserialize)]
-struct CloudSnippetList {
-    values: Vec<CloudSnippet>,
-    next: Option<String>,
-}
-
-async fn fetch_cloud_snippets(
-    client: &reqwest::Client,
+fn fetch_cloud_snippets(
+    client: &http_client::Client,
     base: &Url,
     owner: &str,
     auth: &AuthConfig,
@@ -408,25 +349,22 @@ async fn fetch_cloud_snippets(
         let request = client.get(next.clone()).header("User-Agent", GLOBAL_USER_AGENT.as_str());
         let response = auth
             .apply(request)
-            .send()
-            .await?
+            .send()?
             .error_for_status()
             .with_context(|| format!("Failed to list Bitbucket snippets for '{owner}'"))?;
-        let snippets: CloudSnippetList =
-            serde_json::from_slice(&crate::util::read_response_bytes(response).await?)?;
-        for snippet in snippets.values {
-            let Some(clone) = snippet
-                .links
-                .clone
-                .iter()
-                .find(|link| matches!(link.name.as_deref(), Some("https" | "http")))
+        let snippets =
+            crate::util::json_val::parse_slice(&crate::util::read_response_bytes(response)?)?;
+        for snippet in crate::util::json_val::arr(&snippets, "values") {
+            let links = parse_clone_links(snippet);
+            let Some(clone) =
+                links.iter().find(|link| matches!(link.name.as_deref(), Some("https" | "http")))
             else {
                 warn!("Skipping Bitbucket snippet without an HTTP clone URL for '{owner}'");
                 continue;
             };
             urls.push(clone.href.clone());
         }
-        let Some(next_url) = snippets.next else {
+        let Some(next_url) = crate::util::json_val::str_opt(&snippets, "next") else {
             break;
         };
         next = next.join(&next_url)?;
@@ -435,8 +373,8 @@ async fn fetch_cloud_snippets(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_server_repositories(
-    client: &reqwest::Client,
+fn fetch_server_repositories(
+    client: &http_client::Client,
     base: &Url,
     path: &str,
     auth: &AuthConfig,
@@ -456,36 +394,37 @@ async fn fetch_server_repositories(
             .get(base.join(&api_path).context("failed to build Bitbucket Server URL")?)
             .header("User-Agent", GLOBAL_USER_AGENT.as_str());
         req = auth.apply(req);
-        let resp = req.send().await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let resp = req.send()?;
+        if resp.status() == StatusCode::NOT_FOUND {
             break;
         }
         let resp = resp.error_for_status()?;
-        let payload: ServerRepoList =
-            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
-        for repo in payload.values {
-            let is_fork = repo.origin.is_some();
+        let payload = crate::util::json_val::parse_slice(&crate::util::read_response_bytes(resp)?)?;
+        for repo in crate::util::json_val::arr(&payload, "values") {
+            let is_fork = repo.get("origin").is_some_and(|v| !v.is_null());
             if !repo_filter.allows(is_fork) {
                 continue;
             }
-            if let Some(clone) = repo_clone_url_from_links(&repo.links.clone) {
+            let links = parse_clone_links(repo);
+            if let Some(clone) = repo_clone_url_from_links(&links) {
                 if should_exclude_repo(&clone, excludes) {
                     continue;
                 }
-                on_repo(&clone, repo.id.map(Into::into))?;
+                on_repo(&clone, crate::util::json_val::u64_opt(repo, "id").map(Into::into))?;
                 results.push(clone);
             }
         }
-        if payload.is_last_page {
+        if crate::util::json_val::bool_opt(&payload, "isLastPage").unwrap_or(false) {
             break;
         }
-        start = payload.next_page_start.unwrap_or_else(|| start + 100);
+        start = crate::util::json_val::u64_opt(&payload, "nextPageStart")
+            .unwrap_or_else(|| start + 100);
     }
     Ok(())
 }
 
-async fn list_cloud_workspaces(
-    client: &reqwest::Client,
+fn list_cloud_workspaces(
+    client: &http_client::Client,
     base: &Url,
     auth: &AuthConfig,
 ) -> Result<Vec<String>> {
@@ -498,17 +437,16 @@ async fn list_cloud_workspaces(
         validate_bitbucket_page_url(base, &next, &mut seen_pages, "workspaces")?;
         let mut req = client.get(next.clone()).header("User-Agent", GLOBAL_USER_AGENT.as_str());
         req = auth.apply(req);
-        let resp = req.send().await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let resp = req.send()?;
+        if resp.status() == StatusCode::NOT_FOUND {
             break;
         }
         let resp = resp.error_for_status()?;
-        let payload: CloudWorkspaceList =
-            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
-        for ws in payload.values {
-            workspaces.push(ws.slug);
+        let payload = crate::util::json_val::parse_slice(&crate::util::read_response_bytes(resp)?)?;
+        for ws in crate::util::json_val::arr(&payload, "values") {
+            workspaces.push(crate::util::json_val::str_req(ws, "slug")?);
         }
-        if let Some(next_url) = payload.next {
+        if let Some(next_url) = crate::util::json_val::str_opt(&payload, "next") {
             next = next.join(&next_url)?;
         } else {
             break;
@@ -517,8 +455,8 @@ async fn list_cloud_workspaces(
     Ok(workspaces)
 }
 
-async fn list_server_projects(
-    client: &reqwest::Client,
+fn list_server_projects(
+    client: &http_client::Client,
     base: &Url,
     auth: &AuthConfig,
 ) -> Result<Vec<String>> {
@@ -532,25 +470,25 @@ async fn list_server_projects(
             )
             .header("User-Agent", GLOBAL_USER_AGENT.as_str());
         req = auth.apply(req);
-        let resp = req.send().await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let resp = req.send()?;
+        if resp.status() == StatusCode::NOT_FOUND {
             break;
         }
         let resp = resp.error_for_status()?;
-        let payload: ServerProjectList =
-            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
-        for project in payload.values {
-            projects.push(project.key);
+        let payload = crate::util::json_val::parse_slice(&crate::util::read_response_bytes(resp)?)?;
+        for project in crate::util::json_val::arr(&payload, "values") {
+            projects.push(crate::util::json_val::str_req(project, "key")?);
         }
-        if payload.is_last_page {
+        if crate::util::json_val::bool_opt(&payload, "isLastPage").unwrap_or(false) {
             break;
         }
-        start = payload.next_page_start.unwrap_or_else(|| start + 100);
+        start = crate::util::json_val::u64_opt(&payload, "nextPageStart")
+            .unwrap_or_else(|| start + 100);
     }
     Ok(projects)
 }
 
-pub async fn enumerate_repo_urls(
+pub fn enumerate_repo_urls(
     repo_specifiers: &RepoSpecifiers,
     api_url: Url,
     auth: &AuthConfig,
@@ -565,10 +503,9 @@ pub async fn enumerate_repo_urls(
         progress,
         &mut |_, _| Ok(()),
     )
-    .await
 }
 
-pub(crate) async fn enumerate_repo_urls_with_metadata(
+pub(crate) fn enumerate_repo_urls_with_metadata(
     repo_specifiers: &RepoSpecifiers,
     api_url: Url,
     auth: &AuthConfig,
@@ -576,7 +513,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
     mut progress: Option<&mut ProgressBar>,
     on_repo: &mut (dyn FnMut(&str, Option<git_host::RepositoryId>) -> Result<()> + Send),
 ) -> Result<Vec<String>> {
-    let client = reqwest::Client::builder()
+    let client = http_client::Client::builder()
         .danger_accept_invalid_certs(ignore_certs)
         .resource_timeout(Duration::from_secs(30))
         .build()?;
@@ -599,7 +536,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
             owners.extend(repo_specifiers.user.iter().cloned());
             owners.extend(repo_specifiers.workspace.iter().cloned());
             if repo_specifiers.all_workspaces {
-                match list_cloud_workspaces(&client, &api_url, auth).await {
+                match list_cloud_workspaces(&client, &api_url, auth) {
                     Ok(ws) => owners.extend(ws),
                     Err(err) if repo_specifiers.include_snippets => {
                         return Err(err)
@@ -626,13 +563,11 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
                     &excludes,
                     &mut repo_urls,
                     on_repo,
-                )
-                .await
-                {
+                ) {
                     warn!("Failed to fetch Bitbucket repositories for '{owner}': {err:#}");
                 }
                 if repo_specifiers.include_snippets && snippet_owners.contains(&owner) {
-                    repo_urls.extend(fetch_cloud_snippets(&client, &api_url, &owner, auth).await?);
+                    repo_urls.extend(fetch_cloud_snippets(&client, &api_url, &owner, auth)?);
                 }
                 if let Some(progress) = progress.as_mut() {
                     progress.inc(1);
@@ -644,7 +579,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
             projects.extend(repo_specifiers.workspace.iter().cloned());
             projects.extend(repo_specifiers.project.iter().cloned());
             if repo_specifiers.all_workspaces {
-                match list_server_projects(&client, &api_url, auth).await {
+                match list_server_projects(&client, &api_url, auth) {
                     Ok(p) => projects.extend(p),
                     Err(err) => warn!("Failed to enumerate Bitbucket projects: {err:#}"),
                 }
@@ -659,9 +594,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
                     &excludes,
                     &mut repo_urls,
                     on_repo,
-                )
-                .await
-                {
+                ) {
                     warn!("Failed to fetch Bitbucket repositories for user '{user}': {err:#}");
                 }
                 if let Some(progress) = progress.as_mut() {
@@ -678,9 +611,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
                     &excludes,
                     &mut repo_urls,
                     on_repo,
-                )
-                .await
-                {
+                ) {
                     warn!(
                         "Failed to fetch Bitbucket repositories for project '{project}': {err:#}"
                     );
@@ -692,13 +623,12 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
         }
     }
 
-    repo_urls.sort();
-    repo_urls.dedup();
+    kingfisher_core::sort_dedup(&mut repo_urls);
     Ok(repo_urls)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn list_repositories(
+pub fn list_repositories(
     api_url: Url,
     auth: AuthConfig,
     ignore_certs: bool,
@@ -732,8 +662,7 @@ pub async fn list_repositories(
         exclude_repos: exclude_repos.to_vec(),
     };
     let repos =
-        enumerate_repo_urls(&repo_specifiers, api_url, &auth, ignore_certs, Some(&mut progress))
-            .await?;
+        enumerate_repo_urls(&repo_specifiers, api_url, &auth, ignore_certs, Some(&mut progress))?;
     for repo in repos {
         println!("{repo}");
     }
@@ -758,7 +687,7 @@ pub fn wiki_url(_repo_url: &GitUrl) -> Option<GitUrl> {
     None
 }
 
-pub async fn fetch_repo_items(
+pub fn fetch_repo_items(
     repo_url: &GitUrl,
     api_base: &Url,
     auth: &AuthConfig,
@@ -768,7 +697,11 @@ pub async fn fetch_repo_items(
 ) -> Result<Vec<PathBuf>> {
     let (_host, owner, repo) = parse_repo(repo_url).context("invalid Bitbucket repo URL")?;
 
-    let client = reqwest::Client::builder().danger_accept_invalid_certs(ignore_certs).build()?;
+    let client = http_client::Client::builder()
+        .resource_timeout(Duration::from_secs(30))
+        .redirect(http_client::redirect::Policy::none())
+        .danger_accept_invalid_certs(ignore_certs)
+        .build()?;
 
     let mut dirs = Vec::new();
     let issues_dir = output_root.join("bitbucket_issues").join(format!("{owner}_{repo}"));
@@ -788,12 +721,11 @@ pub async fn fetch_repo_items(
         validate_bitbucket_page_url(api_base, &next, &mut seen_pages, "issues")?;
         let mut req = client.get(next.clone()).header("User-Agent", GLOBAL_USER_AGENT.as_str());
         req = auth.apply(req);
-        let resp = req.send().await?;
+        let resp = req.send()?;
         if resp.status().is_client_error() {
             break;
         }
-        let payload: Value =
-            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
+        let payload: Value = serde_json::from_slice(&crate::util::read_response_bytes(resp)?)?;
         if payload.get("type").and_then(|v| v.as_str()) == Some("error") {
             break;
         }

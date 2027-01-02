@@ -1,3 +1,4 @@
+#[cfg(feature = "schemars")]
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serializer};
 use std::borrow::Cow;
@@ -21,6 +22,7 @@ where
     Ok(from_string(body))
 }
 
+#[cfg(feature = "schemars")]
 pub fn schema(generator: &mut SchemaGenerator) -> Schema {
     String::json_schema(generator)
 }

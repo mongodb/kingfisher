@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 
 fn escape_html(input: &str) -> Cow<'_, str> {
@@ -30,21 +32,22 @@ fn escape_html(input: &str) -> Cow<'_, str> {
 fn format_timestamp(input: &str) -> String {
     crate::util::parse_rfc3339_with_offset(input)
         .map(|(ts, offset)| {
-            let zoned = ts.to_zoned_datetime(jiff::tz::TimeZone::fixed(offset));
-            zoned.strftime("%Y-%m-%d %H:%M:%S %:z").to_string()
+            kingfisher_core::time_fmt::format_human_offset(ts.as_second(), offset.seconds())
         })
         .unwrap_or_else(|| input.to_string())
 }
 
 #[derive(Clone, Copy)]
 struct LastUse<'a> {
-    date: jiff::civil::Date,
-    time: Option<jiff::civil::Time>,
+    date: (i32, u8, u8),
+    time: Option<(u8, u8, u8, i32)>,
     source: Option<&'a str>,
 }
 
+type LastUseSortKey = ((i32, u8, u8), Option<(u8, u8, u8, i32)>, bool);
+
 impl LastUse<'_> {
-    fn sort_key(self) -> (jiff::civil::Date, Option<jiff::civil::Time>, bool) {
+    fn sort_key(self) -> LastUseSortKey {
         (self.date, self.time, self.source.is_some())
     }
 }
@@ -57,30 +60,28 @@ fn last_used_at(entry: &AccessMapEntry) -> Option<LastUse<'_>> {
         .and_then(|metadata| metadata.credential_last_used_source.as_deref())
         .map(str::trim)
         .filter(|source| !source.is_empty());
-    if let Ok(date) = timestamp.parse::<jiff::civil::Date>()
-        && date.to_string() == timestamp
-    {
+    if let Some(date) = kingfisher_core::time_fmt::parse_yyyy_mm_dd(timestamp) {
         return Some(LastUse { date, time: None, source });
     }
-    let timestamp =
-        crate::util::parse_rfc3339_timestamp(timestamp)?.to_zoned_datetime(jiff::tz::TimeZone::UTC);
-    Some(LastUse { date: timestamp.date(), time: Some(timestamp.time()), source })
+    let ts = crate::util::parse_rfc3339_timestamp(timestamp)?;
+    let (y, m, d, h, min, s, _) = kingfisher_core::time_fmt::civil_from_unix_secs(ts.as_second());
+    Some(LastUse { date: (y, m, d), time: Some((h, min, s, ts.subsec_nanosecond())), source })
 }
 
 fn render_last_used(last_use: Option<LastUse<'_>>) -> String {
     let mut value = last_use.map_or_else(
         || "Unavailable".to_string(),
-        |LastUse { date, time, .. }| {
-            let Some(time) = time else {
+        |LastUse { date: (y, m, d), time, .. }| {
+            let Some((h, min, s, nanos)) = time else {
+                let date = format!("{y:04}-{m:02}-{d:02}");
                 return format!("<time datetime=\"{date}\">{date}</time>");
             };
-            let timestamp = jiff::tz::Offset::UTC
-                .to_timestamp(date.to_datetime(time))
+            let secs = kingfisher_core::time_fmt::unix_secs_from_civil(y, m, d, h, min, s)
                 .expect("valid UTC datetime");
             format!(
                 "<time datetime=\"{}\">{}</time>",
-                crate::util::format_rfc3339_utc_offset(timestamp),
-                timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
+                kingfisher_core::time_fmt::format_rfc3339_offset(secs, nanos, 0, None),
+                kingfisher_core::time_fmt::format_human_utc(secs)
             )
         },
     );
@@ -313,7 +314,8 @@ fn validation_status_class(outcome: kingfisher_core::ValidationOutcome) -> &'sta
 }
 
 fn is_safe_http_url(raw: &str) -> bool {
-    url::Url::parse(raw.trim()).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+    kingfisher_core::url::Url::parse(raw.trim())
+        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
 }
 
 fn finding_git_url(record: &FindingReporterRecord) -> Option<&str> {
@@ -378,16 +380,14 @@ fn render_findings_table(
         return "<p>No findings detected.</p>".to_string();
     }
 
-    let mut last_used_by_fingerprint: BTreeMap<_, Option<LastUse<'_>>> = BTreeMap::new();
+    let mut last_used_by_fingerprint: HashMap<_, Option<LastUse<'_>>> = HashMap::new();
     for entry in access_map {
         let timestamp = last_used_at(entry);
         // A credential found in several places maps once but applies to every finding.
-        let fingerprints = entry
-            .fingerprint
-            .iter()
-            .chain(&entry.finding_fingerprints)
-            .map(String::as_str)
-            .collect::<std::collections::BTreeSet<_>>();
+        let mut fingerprints = std::collections::HashSet::new();
+        for fp in entry.fingerprint.iter().chain(&entry.finding_fingerprints) {
+            fingerprints.insert(fp.as_str());
+        }
         for fingerprint in fingerprints {
             last_used_by_fingerprint
                 .entry(fingerprint)
@@ -528,13 +528,13 @@ fn render_access_map(entries: &[AccessMapEntry]) -> String {
             .groups
             .iter()
             .flat_map(|g| &g.resources)
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<std::collections::HashSet<_>>()
             .len();
         let permissions = entry
             .groups
             .iter()
             .flat_map(|g| &g.permissions)
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<std::collections::HashSet<_>>()
             .len();
         let mut paths = String::new();
         for group in &entry.groups {
@@ -640,15 +640,6 @@ fn render_assessment(assessment: &crate::access_map::AccessAssessment) -> String
     )
 }
 
-fn decompress_embedded_str(gzipped: &[u8]) -> String {
-    use std::io::Read as _;
-    let mut out = String::new();
-    flate2::read::GzDecoder::new(gzipped)
-        .read_to_string(&mut out)
-        .expect("valid embedded gzipped UTF-8 asset");
-    out
-}
-
 fn write_html(writer: &mut dyn std::io::Write, envelope: &ReportEnvelope) -> std::io::Result<()> {
     let metadata_html = envelope.metadata.as_ref().map(render_metadata).unwrap_or_default();
     let repository_audit_html = render_repository_audit(envelope.audit.as_ref());
@@ -656,11 +647,11 @@ fn write_html(writer: &mut dyn std::io::Write, envelope: &ReportEnvelope) -> std
     let findings_html = render_findings_table(&envelope.findings, access_map);
     let access_map_html = render_access_map(access_map);
     let report_css =
-        decompress_embedded_str(include_bytes!(concat!(env!("OUT_DIR"), "/html-report.css.gz")));
+        crate::embedded_assets::asset_str(crate::embedded_assets::ASSET_HTML_REPORT_CSS);
     let finding_filter_script =
-        decompress_embedded_str(include_bytes!(concat!(env!("OUT_DIR"), "/finding-filters.js.gz")));
+        crate::embedded_assets::asset_str(crate::embedded_assets::ASSET_FINDING_FILTERS_JS);
     let interactive_table_script =
-        decompress_embedded_str(include_bytes!(concat!(env!("OUT_DIR"), "/html-table.js.gz")));
+        crate::embedded_assets::asset_str(crate::embedded_assets::ASSET_HTML_TABLE_JS);
 
     writeln!(
         writer,

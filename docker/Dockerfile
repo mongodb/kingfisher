@@ -36,7 +36,7 @@ RUN set -eux; \
     if [ -z "$KF_PATH" ]; then echo "No executable kingfisher binary found" >&2; exit 1; fi; \
     install -m 0755 "$KF_PATH" /usr/local/bin/kingfisher; \
     install -d /usr/share/doc/kingfisher; \
-    for file in LICENSE NOTICE THIRD_PARTY_NOTICES kingfisher-vectorscan-NOTICE; do \
+    for file in LICENSE NOTICE THIRD_PARTY_NOTICES; do \
         install -m 0644 "notices/$file" "/usr/share/doc/kingfisher/$file"; \
     done; \
     # optional cleanup to keep the image small

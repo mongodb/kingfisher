@@ -1,9 +1,12 @@
 use std::sync::LazyLock;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{Algorithm, DecodingKey, Header, Validation, decode, errors::ErrorKind};
+use jsonwebtoken::{
+    Algorithm, DecodingKey as JsonwebtokenDecodingKey, Header, Validation, decode,
+    errors::ErrorKind,
+};
 use kingfisher_scanner::validation::jwt::{
-    ValidateOptions, ensure_crypto_provider, validate_jwt_with,
+    DecodingKey, ValidateOptions, ensure_crypto_provider, validate_jwt_with,
 };
 use rsa::{
     PrivateKey,
@@ -76,9 +79,11 @@ async fn assert_fallback_rsa_verification(
     for &algorithm in algorithms {
         let token = sign_rsa(private_key, algorithm, &claims);
         // PEM, raw PKCS#1 DER and JWK modulus/exponent representations.
-        for decoding_key in decoding_keys(private_key) {
+        for (decoding_key, jwt_decoding_key) in
+            decoding_keys(private_key).into_iter().zip(jsonwebtoken_decoding_keys(private_key))
+        {
             assert_eq!(
-                decode::<Value>(&token, &decoding_key, &Validation::new(algorithm)).is_ok(),
+                decode::<Value>(&token, &jwt_decoding_key, &Validation::new(algorithm)).is_ok(),
                 normal_provider_accepts,
                 "unexpected AWS verification policy for {algorithm:?}"
             );
@@ -232,7 +237,7 @@ async fn malformed_audiences_are_rejected_for_strong_and_legacy_rsa() {
         let token = sign_rsa(&STRONG_KEY, Algorithm::RS256, &claims);
         let error = decode::<Value>(
             &token,
-            &decoding_keys(&STRONG_KEY)[0],
+            &jsonwebtoken_decoding_keys(&STRONG_KEY)[0],
             &Validation::new(Algorithm::RS256),
         )
         .expect_err("the ordinary provider must reject malformed audiences");
@@ -277,11 +282,17 @@ async fn legacy_and_strong_rsa_have_identical_critical_header_policy() {
             let token =
                 sign_rsa_with_header(private_key, Algorithm::RS256, &valid_claims(), &header);
             let mut representations = Vec::new();
-            for decoding_key in decoding_keys(private_key) {
+            for (decoding_key, jwt_decoding_key) in
+                decoding_keys(private_key).into_iter().zip(jsonwebtoken_decoding_keys(private_key))
+            {
                 if is_strong {
                     assert_eq!(
-                        decode::<Value>(&token, &decoding_key, &Validation::new(Algorithm::RS256))
-                            .is_ok(),
+                        decode::<Value>(
+                            &token,
+                            &jwt_decoding_key,
+                            &Validation::new(Algorithm::RS256)
+                        )
+                        .is_ok(),
                         accepted,
                         "unexpected ordinary header policy: {name}",
                     );
@@ -368,6 +379,19 @@ fn decoding_keys(private_key: &PrivateKey) -> [DecodingKey; 3] {
         DecodingKey::from_rsa_pem(pem.as_bytes()).expect("valid RSA key"),
         DecodingKey::from_rsa_der(der.as_bytes()),
         DecodingKey::from_rsa_raw_components(&public_key.n().to_be_bytes(), &exponent),
+    ]
+}
+
+fn jsonwebtoken_decoding_keys(private_key: &PrivateKey) -> [JsonwebtokenDecodingKey; 3] {
+    let public_key = private_key.to_public_key();
+    let pem = public_key.to_public_key_pem(LineEnding::LF).expect("encode public key");
+    let der = public_key.to_pkcs1_der().expect("encode PKCS#1 public key");
+    let exponent = public_key.e().to_be_bytes();
+    let exponent = exponent.iter().copied().skip_while(|byte| *byte == 0).collect::<Vec<_>>();
+    [
+        JsonwebtokenDecodingKey::from_rsa_pem(pem.as_bytes()).expect("valid RSA key"),
+        JsonwebtokenDecodingKey::from_rsa_der(der.as_bytes()),
+        JsonwebtokenDecodingKey::from_rsa_raw_components(&public_key.n().to_be_bytes(), &exponent),
     ]
 }
 

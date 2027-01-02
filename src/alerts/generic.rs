@@ -4,14 +4,15 @@
 //! JSON POST and you get the same shape Kingfisher's reporter produces, wrapped
 //! in a stable envelope so consumers can version against `schema_version`.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::alerts::{AlertDetail, AlertSummary};
+use crate::alerts::{AlertDetail, AlertSummary, json_obj};
 use crate::reporter::FindingReporterRecord;
 
 const PER_FINDING_LIMIT: usize = 200;
 const SCHEMA_VERSION: &str = "1";
 
+#[inline(never)]
 pub fn build_payload(
     summary: &AlertSummary,
     findings: &[&FindingReporterRecord],
@@ -34,32 +35,43 @@ pub fn build_payload(
                 && let Some(obj) = record.get_mut("finding").and_then(|v| v.as_object_mut())
             {
                 obj.insert("snippet".into(), Value::String("<redacted>".to_string()));
+                obj.remove("dependent_captures");
+                obj.remove("validate_command");
+                obj.remove("revoke_command");
+                obj.remove("blast_radius_command");
             }
             record
         })
         .collect();
 
-    let mut summary_obj = json!({
-        "total": summary.total,
-        "active": summary.active,
-        "inactive": summary.inactive,
-        "unknown": summary.unknown,
-        "impacted_resources": summary.impacted_resources,
-        "unfiltered_total": summary.unfiltered_total,
-        "by_rule": summary.by_rule.iter().map(|(r, c)| json!({"rule_id": r, "count": c})).collect::<Vec<_>>(),
-        "target": summary.target,
-    });
+    let by_rule: Vec<Value> = summary
+        .by_rule
+        .iter()
+        .map(|(r, c)| {
+            json_obj(&mut [("rule_id", Value::from(r.as_str())), ("count", Value::from(*c))])
+        })
+        .collect();
+    let mut summary_obj = json_obj(&mut [
+        ("total", Value::from(summary.total)),
+        ("active", Value::from(summary.active)),
+        ("inactive", Value::from(summary.inactive)),
+        ("unknown", Value::from(summary.unknown)),
+        ("impacted_resources", Value::from(summary.impacted_resources)),
+        ("unfiltered_total", Value::from(summary.unfiltered_total)),
+        ("by_rule", Value::Array(by_rule)),
+        ("target", summary.target.as_deref().map(Value::from).unwrap_or(Value::Null)),
+    ]);
     if let Some(url) = &summary.report_url {
         summary_obj["report_url"] = Value::String(url.clone());
     }
 
-    json!({
-        "schema_version": SCHEMA_VERSION,
-        "kingfisher_version": summary.kingfisher_version,
-        "summary": summary_obj,
-        "findings": included,
-        "findings_omitted": findings.len().saturating_sub(take),
-    })
+    json_obj(&mut [
+        ("schema_version", Value::from(SCHEMA_VERSION)),
+        ("kingfisher_version", Value::from(summary.kingfisher_version.as_str())),
+        ("summary", summary_obj),
+        ("findings", Value::Array(included)),
+        ("findings_omitted", Value::from(findings.len().saturating_sub(take))),
+    ])
 }
 
 #[cfg(test)]

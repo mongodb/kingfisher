@@ -1,25 +1,100 @@
 //! Provider-independent durable listing checkpoints and object-content cache.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeSet, HashSet},
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use anyhow::{Context, Result, anyhow, ensure};
+use kingfisher_core::fx_hash::FxHashMap;
+use serde::Serialize;
+use serde_json::Value;
 
-#[derive(Serialize, Deserialize)]
 struct Manifest {
     version: u32,
     source: String,
-    #[serde(default)]
     auth_scope: String,
-    policy: serde_json::Value,
+    policy: Value,
     in_progress: bool,
-    scopes: BTreeMap<String, Scope>,
+    scopes: FxHashMap<String, Scope>,
     completed_objects: BTreeSet<String>,
-    objects: BTreeMap<String, CachedObject>,
+    objects: FxHashMap<String, CachedObject>,
+}
+
+impl Manifest {
+    fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let v = crate::util::json_val::parse_slice(bytes)?;
+        let version = crate::util::json_val::u64_opt(&v, "version")
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| anyhow!("missing field `version`"))?;
+        let source = crate::util::json_val::str_req(&v, "source")?;
+        let auth_scope = crate::util::json_val::str_opt(&v, "auth_scope").unwrap_or_default();
+        let policy = v.get("policy").cloned().ok_or_else(|| anyhow!("missing field `policy`"))?;
+        let in_progress = crate::util::json_val::bool_opt(&v, "in_progress")
+            .ok_or_else(|| anyhow!("missing field `in_progress`"))?;
+        let scopes = parse_scopes_map(v.get("scopes"))?;
+        let mut completed_objects = BTreeSet::new();
+        for item in v
+            .get("completed_objects")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("missing field `completed_objects`"))?
+        {
+            completed_objects.insert(
+                item.as_str().ok_or_else(|| anyhow!("invalid completed_objects entry"))?.to_owned(),
+            );
+        }
+        let objects = parse_objects_map(v.get("objects"))?;
+        Ok(Self {
+            version,
+            source,
+            auth_scope,
+            policy,
+            in_progress,
+            scopes,
+            completed_objects,
+            objects,
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        let mut scopes = serde_json::Map::with_capacity(self.scopes.len());
+        for (k, s) in &self.scopes {
+            scopes.insert(k.clone(), s.to_value());
+        }
+        let mut objects = serde_json::Map::with_capacity(self.objects.len());
+        for (k, o) in &self.objects {
+            objects.insert(k.clone(), o.to_value());
+        }
+        serde_json::json!({
+            "version": self.version,
+            "source": self.source,
+            "auth_scope": self.auth_scope,
+            "policy": self.policy,
+            "in_progress": self.in_progress,
+            "scopes": Value::Object(scopes),
+            "completed_objects": self.completed_objects.iter().cloned().map(Value::String).collect::<Vec<_>>(),
+            "objects": Value::Object(objects),
+        })
+    }
+}
+
+fn parse_scopes_map(v: Option<&Value>) -> Result<FxHashMap<String, Scope>> {
+    let map = v.and_then(Value::as_object).ok_or_else(|| anyhow!("missing object `scopes`"))?;
+    let mut out = FxHashMap::with_capacity_and_hasher(map.len(), Default::default());
+    for (k, item) in map {
+        out.insert(k.clone(), Scope::from_value(item)?);
+    }
+    Ok(out)
+}
+
+fn parse_objects_map(v: Option<&Value>) -> Result<FxHashMap<String, CachedObject>> {
+    let map = v.and_then(Value::as_object).ok_or_else(|| anyhow!("missing object `objects`"))?;
+    let mut out = FxHashMap::with_capacity_and_hasher(map.len(), Default::default());
+    for (k, item) in map {
+        out.insert(k.clone(), CachedObject::from_value(item)?);
+    }
+    Ok(out)
 }
 
 /// Derives a non-secret, domain-separated fingerprint binding an object cache namespace
@@ -36,37 +111,114 @@ pub(crate) fn auth_scope_fingerprint(kind: &str, parts: &[&[u8]]) -> String {
     format!("{kind}:{}", hasher.finalize().to_hex())
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 struct Scope {
     next_token: Option<String>,
     complete: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+impl Scope {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self {
+            next_token: crate::util::json_val::str_opt(v, "next_token"),
+            complete: crate::util::json_val::bool_opt(v, "complete")
+                .ok_or_else(|| anyhow!("missing field `complete`"))?,
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        serde_json::json!({
+            "next_token": self.next_token,
+            "complete": self.complete,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ObjectVersion {
     pub identity: Option<String>,
     pub modified: Option<String>,
     pub size: Option<u64>,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+impl ObjectVersion {
+    fn from_value(v: &Value) -> Result<Self> {
+        ensure!(v.is_object(), "expected object for ObjectVersion");
+        Ok(Self {
+            identity: crate::util::json_val::str_opt(v, "identity"),
+            modified: crate::util::json_val::str_opt(v, "modified"),
+            size: crate::util::json_val::u64_opt(v, "size"),
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        serde_json::json!({
+            "identity": self.identity,
+            "modified": self.modified,
+            "size": self.size,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct CachedObject {
     version: ObjectVersion,
     digest: String,
 }
 
+impl CachedObject {
+    fn from_value(v: &Value) -> Result<Self> {
+        let version = ObjectVersion::from_value(
+            v.get("version").ok_or_else(|| anyhow!("missing field `version`"))?,
+        )?;
+        let digest = crate::util::json_val::str_req(v, "digest")?;
+        Ok(Self { version, digest })
+    }
+
+    fn to_value(&self) -> Value {
+        serde_json::json!({
+            "version": self.version.to_value(),
+            "digest": self.digest,
+        })
+    }
+}
+
 /// One durable page contains only that page's objects and its continuation marker.
-#[derive(Serialize, Deserialize)]
 struct PageCheckpoint {
     prefix: String,
     scope: Scope,
-    objects: BTreeMap<String, CachedObject>,
+    objects: FxHashMap<String, CachedObject>,
+}
+
+impl PageCheckpoint {
+    fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let v = crate::util::json_val::parse_slice(bytes)?;
+        Ok(Self {
+            prefix: crate::util::json_val::str_req(&v, "prefix")?,
+            scope: Scope::from_value(
+                v.get("scope").ok_or_else(|| anyhow!("missing field `scope`"))?,
+            )?,
+            objects: parse_objects_map(v.get("objects"))?,
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        let mut objects = serde_json::Map::with_capacity(self.objects.len());
+        for (k, o) in &self.objects {
+            objects.insert(k.clone(), o.to_value());
+        }
+        serde_json::json!({
+            "prefix": self.prefix,
+            "scope": self.scope.to_value(),
+            "objects": Value::Object(objects),
+        })
+    }
 }
 
 pub(crate) struct ObjectCache {
     directory: PathBuf,
     manifest: Manifest,
-    pending_objects: BTreeMap<String, CachedObject>,
+    pending_objects: FxHashMap<String, CachedObject>,
     // The OS releases this lock after a crash as well as after a clean exit.
     _lock: File,
 }
@@ -139,8 +291,8 @@ impl ObjectCache {
         let path = directory.join("manifest.json");
         let mut manifest = match std::fs::read(&path) {
             Ok(bytes) => {
-                let manifest: Manifest =
-                    serde_json::from_slice(&bytes).context("Invalid object cache manifest")?;
+                let manifest =
+                    Manifest::from_slice(&bytes).context("Invalid object cache manifest")?;
                 ensure!(
                     manifest.version == 1
                         && manifest.source == source
@@ -156,9 +308,9 @@ impl ObjectCache {
                 auth_scope: auth_scope.into(),
                 policy,
                 in_progress: false,
-                scopes: BTreeMap::new(),
+                scopes: FxHashMap::default(),
                 completed_objects: BTreeSet::new(),
-                objects: BTreeMap::new(),
+                objects: FxHashMap::default(),
             },
             Err(error) => return Err(error).context("Cannot read object cache manifest"),
         };
@@ -168,7 +320,8 @@ impl ObjectCache {
             manifest.completed_objects.clear();
             manifest.in_progress = true;
         }
-        let mut state = Self { directory, manifest, pending_objects: BTreeMap::new(), _lock: lock };
+        let mut state =
+            Self { directory, manifest, pending_objects: FxHashMap::default(), _lock: lock };
         if fresh {
             // A completed manifest supersedes any journal left by a crash during finish().
             // Reset the journal before publishing the new in-progress manifest.
@@ -206,8 +359,8 @@ impl ObjectCache {
                 reader.get_ref().sync_all()?;
                 break;
             }
-            let page: PageCheckpoint =
-                serde_json::from_slice(&line).context("Invalid object cache page checkpoint")?;
+            let page = PageCheckpoint::from_slice(&line)
+                .context("Invalid object cache page checkpoint")?;
             for (key, object) in page.objects {
                 self.manifest.completed_objects.insert(key.clone());
                 self.manifest.objects.insert(key, object);
@@ -288,7 +441,7 @@ impl ObjectCache {
             scope: scope.clone(),
             objects: std::mem::take(&mut self.pending_objects),
         };
-        let mut bytes = serde_json::to_vec(&page)?;
+        let mut bytes = serde_json::to_vec(&page.to_value())?;
         bytes.push(b'\n');
         let mut journal =
             OpenOptions::new().append(true).open(self.directory.join("pages.jsonl"))?;
@@ -309,7 +462,7 @@ impl ObjectCache {
                 "Object cache directory must be a real directory, not a symlink"
             );
         }
-        let referenced: BTreeSet<_> =
+        let referenced: HashSet<_> =
             self.manifest.completed_objects.iter().map(|key| self.object_path(key)).collect();
         for entry in std::fs::read_dir(&object_directory)? {
             let entry = entry?;
@@ -330,7 +483,10 @@ impl ObjectCache {
     }
 
     fn save(&self) -> Result<()> {
-        atomic_write(&self.directory.join("manifest.json"), &serde_json::to_vec(&self.manifest)?)
+        atomic_write(
+            &self.directory.join("manifest.json"),
+            &serde_json::to_vec(&self.manifest.to_value())?,
+        )
     }
 }
 

@@ -1,10 +1,12 @@
 //! Bounded finding channels and batched datastore writes.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
-use tokio::time::{Duration, Instant};
-use tracing::{debug, error_span};
+use log::debug;
 
 use crate::findings_store::{self, FindingsStore};
 
@@ -28,7 +30,6 @@ pub(super) fn spawn_datastore_writer_thread(
     std::thread::Builder::new()
         .name("in-memory-storage".to_string())
         .spawn(move || -> Result<_> {
-            let _span = error_span!("in-memory-storage").entered();
             let mut total_recording_time = Duration::default();
             let mut num_matches_added = 0;
             let mut total_messages = 0;

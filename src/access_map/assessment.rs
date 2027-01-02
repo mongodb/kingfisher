@@ -1,9 +1,12 @@
 //! Versioned investigation assessments. Legacy severities and report fields are untouched.
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use globset::Glob;
+use kingfisher_core::json_de::JsonObj;
+#[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 use serde::Serialize;
+use serde_json::Value;
 
 use super::{
     AccessMapResult, AuthorizationEvidence, AuthorizationStatement, PolicyEvidence,
@@ -14,7 +17,8 @@ const MAX_CAPABILITIES: usize = 4096;
 const MAX_RESOURCES: usize = 1000;
 const MAX_RESOURCE_PERMISSIONS: usize = 256;
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct AccessAssessment {
     pub schema_version: u8,
     pub observed_at: String,
@@ -27,7 +31,31 @@ pub struct AccessAssessment {
     pub risk_notes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+impl AccessAssessment {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.u64("schema_version", u64::from(self.schema_version));
+        o.str("observed_at", &self.observed_at);
+        o.str("legacy_severity", &self.legacy_severity);
+        o.str("capability_risk", &self.capability_risk);
+        o.str("coverage", &self.coverage);
+        o.vals("capabilities", self.capabilities.iter().map(CapabilityEvidence::to_json).collect());
+        o.vals("resources", self.resources.iter().map(ResourceEvidence::to_json).collect());
+        o.strs("recommendations", &self.recommendations);
+        o.strs("risk_notes", &self.risk_notes);
+        o.into_value()
+    }
+}
+
+impl Serialize for AccessAssessment {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct CapabilityEvidence {
     pub permission: String,
     pub category: String,
@@ -39,13 +67,52 @@ pub struct CapabilityEvidence {
     pub scope: String,
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+impl CapabilityEvidence {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("permission", &self.permission);
+        o.str("category", &self.category);
+        o.str("reach", &self.reach);
+        o.str("evidence", &self.evidence);
+        o.str("scope", &self.scope);
+        o.into_value()
+    }
+}
+
+impl Serialize for CapabilityEvidence {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct ResourceEvidence {
     pub resource_type: String,
     pub name: String,
     pub permissions: Vec<String>,
     pub risk: String,
     pub reason: String,
+}
+
+impl ResourceEvidence {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("resource_type", &self.resource_type);
+        o.str("name", &self.name);
+        o.strs("permissions", &self.permissions);
+        o.str("risk", &self.risk);
+        o.str("reason", &self.reason);
+        o.into_value()
+    }
+}
+
+impl Serialize for ResourceEvidence {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
 }
 
 /// Add risk and coverage explanations without rewriting existing report fields.
@@ -72,7 +139,7 @@ fn assess_at(result: &AccessMapResult, observed_at: String) -> AccessAssessment 
     let evidence =
         result.provider_metadata.as_ref().and_then(|m| m.authorization_evidence.as_ref());
     let mut builder =
-        CapabilityBuilder { cloud: &result.cloud, capabilities: Vec::new(), seen: BTreeSet::new() };
+        CapabilityBuilder { cloud: &result.cloud, capabilities: Vec::new(), seen: HashSet::new() };
     let mut assessment_notes = Vec::new();
     if let Some(evidence) = evidence {
         // Preserve exact observed operations before less certain grants can fill the cap.
@@ -96,7 +163,7 @@ fn assess_at(result: &AccessMapResult, observed_at: String) -> AccessAssessment 
             };
             builder.add(&permission, "direct", "observed", &scope);
         }
-        let reachable_roles: BTreeSet<_> =
+        let reachable_roles: HashSet<_> =
             evidence.role_impacts.iter().map(|i| i.role.as_str()).collect();
         for policy in &evidence.policies {
             if builder.capabilities.len() > MAX_CAPABILITIES {
@@ -289,8 +356,7 @@ fn assess_at(result: &AccessMapResult, observed_at: String) -> AccessAssessment 
     if let Some(evidence) = evidence {
         notes.extend(evidence.limitations.iter().cloned());
     }
-    assessment_notes.sort();
-    assessment_notes.dedup();
+    kingfisher_core::sort_dedup(&mut assessment_notes);
     notes.extend(assessment_notes);
     let mut capabilities = builder.capabilities;
     // Include the overflow record: it can be the only high-risk observation.
@@ -315,7 +381,7 @@ fn assess_at(result: &AccessMapResult, observed_at: String) -> AccessAssessment 
         notes.push(format!("Detailed assessment is limited to {MAX_CAPABILITIES} capabilities, {MAX_RESOURCES} resources, and {MAX_RESOURCE_PERMISSIONS} permissions per resource; legacy data is retained."));
     }
     let failed = result.identity.access_type == "unknown";
-    let mut seen_notes = BTreeSet::new();
+    let mut seen_notes = HashSet::new();
     notes.retain(|note| seen_notes.insert(note.clone()));
     let coverage = if failed {
         "unknown"
@@ -413,7 +479,7 @@ fn has_constraint_context(
 struct CapabilityBuilder<'a> {
     cloud: &'a str,
     capabilities: Vec<CapabilityEvidence>,
-    seen: BTreeSet<(String, String, String, String)>,
+    seen: HashSet<(String, String, String, String)>,
 }
 
 impl CapabilityBuilder<'_> {

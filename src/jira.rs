@@ -1,18 +1,20 @@
-use anyhow::{Context, Result, bail};
-use futures::{StreamExt, stream};
-use kingfisher_scanner::validation::limits::NetworkLimits;
-use reqwest::{Client, RequestBuilder};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use anyhow::{Context, Result, anyhow, bail};
+use kingfisher_core::url::Url;
+use kingfisher_scanner::validation::{
+    http_client::{self, Client, RequestBuilder},
+    limits::{self, NetworkLimits},
+};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
-use url::Url;
 
 /// A Jira issue with its complete, untyped field map, including custom fields.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
 pub struct JiraIssue {
     #[serde(rename = "self")]
     pub self_link: String,
@@ -22,6 +24,34 @@ pub struct JiraIssue {
 }
 
 impl JiraIssue {
+    fn from_value(mut v: Value) -> Result<Self> {
+        let obj = v.as_object_mut().ok_or_else(|| anyhow!("expected object for JiraIssue"))?;
+        let self_link = obj
+            .get("self")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing field `self`"))?
+            .to_owned();
+        let key = obj
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing field `key`"))?
+            .to_owned();
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing field `id`"))?
+            .to_owned();
+        let raw_fields = match obj.get_mut("fields").map(Value::take) {
+            Some(Value::Object(map)) => map,
+            _ => bail!("missing object field `fields`"),
+        };
+        let mut fields = BTreeMap::new();
+        for (k, val) in raw_fields {
+            fields.insert(k, val);
+        }
+        Ok(Self { self_link, key, id, fields })
+    }
+
     /// Read a typed field without changing the raw fields in the issue artifact.
     pub fn field<F: DeserializeOwned>(&self, name: &str) -> Option<serde_json::Result<F>> {
         self.fields
@@ -31,7 +61,13 @@ impl JiraIssue {
 
     /// Invalid or absent embedded pages fall back to the comments endpoint.
     pub fn comments(&self) -> Option<JiraComments> {
-        self.field("comment").and_then(std::result::Result::ok)
+        self.fields.get("comment").and_then(|v| JiraComments::from_value(v).ok())
+    }
+}
+
+impl<'de> Deserialize<'de> for JiraIssue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::from_value(Value::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -39,7 +75,7 @@ impl JiraIssue {
 // null optional fields and ISO8601 timestamps. The original comment JSON (and
 // arbitrary custom comment properties) remains untouched in JiraIssue::fields;
 // responses from the standalone comments endpoint also remain untyped.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Debug)]
 pub struct JiraComments {
     pub comments: Vec<JiraComment>,
     #[serde(rename = "self")]
@@ -51,9 +87,43 @@ pub struct JiraComments {
     pub start_at: u32,
 }
 
+impl JiraComments {
+    fn from_value(v: &Value) -> Result<Self> {
+        let arr = v
+            .get("comments")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("missing field `comments`"))?;
+        let mut comments = Vec::with_capacity(arr.len());
+        for item in arr {
+            comments.push(JiraComment::from_value(item)?);
+        }
+        Ok(Self {
+            comments,
+            self_link: crate::util::json_val::str_req(v, "self")?,
+            max_results: value_u32_req(v, "maxResults")?,
+            total: value_u32_req(v, "total")?,
+            start_at: value_u32_req(v, "startAt")?,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for JiraComments {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::from_value(&Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+fn value_u32_req(v: &Value, key: &str) -> Result<u32> {
+    crate::util::json_val::u64_opt(v, key)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| anyhow!("missing u32 field `{key}`"))
+}
+
 mod jira_iso8601_option {
+    use anyhow::{Result, bail};
     use jiff::{ZonedDateTime, tz::TimeZone};
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::Serializer;
+    use serde_json::Value;
 
     pub fn serialize<S>(value: &Option<ZonedDateTime>, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -86,12 +156,11 @@ mod jira_iso8601_option {
         }
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<ZonedDateTime>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let Some(raw) = Option::<String>::deserialize(deserializer)? else {
-            return Ok(None);
+    pub fn parse_field(v: &Value, key: &str) -> Result<Option<ZonedDateTime>> {
+        let raw = match v.get(key) {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => bail!("invalid Jira timestamp field `{key}`"),
         };
         let normalized = if raw.starts_with("+00")
             && raw.len() > 7
@@ -99,15 +168,15 @@ mod jira_iso8601_option {
         {
             &raw[3..]
         } else {
-            raw.as_str()
+            raw
         };
         let (ts, offset) = crate::util::parse_rfc3339_with_offset(normalized)
-            .ok_or_else(|| serde::de::Error::custom(format!("invalid Jira timestamp: {raw}")))?;
+            .ok_or_else(|| anyhow::anyhow!("invalid Jira timestamp: {raw}"))?;
         Ok(Some(ts.to_zoned_datetime(TimeZone::fixed(offset))))
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Debug)]
 pub struct JiraComment {
     pub id: Option<String>,
     #[serde(rename = "self")]
@@ -115,9 +184,9 @@ pub struct JiraComment {
     pub author: Option<JiraUser>,
     #[serde(rename = "updateAuthor")]
     pub update_author: Option<JiraUser>,
-    #[serde(default, with = "jira_iso8601_option")]
+    #[serde(with = "jira_iso8601_option")]
     pub created: Option<jiff::ZonedDateTime>,
-    #[serde(default, with = "jira_iso8601_option")]
+    #[serde(with = "jira_iso8601_option")]
     pub updated: Option<jiff::ZonedDateTime>,
     // Retain the raw string/ADF value; flatten_comment_bodies handles ADF using
     // the same extractor as issue descriptions, without an extra text cache.
@@ -125,14 +194,63 @@ pub struct JiraComment {
     pub visibility: Option<JiraCommentVisibility>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+impl JiraComment {
+    fn from_value(v: &Value) -> Result<Self> {
+        let author = match v.get("author") {
+            None | Some(Value::Null) => None,
+            Some(u) => Some(JiraUser::from_value(u)?),
+        };
+        let update_author = match v.get("updateAuthor") {
+            None | Some(Value::Null) => None,
+            Some(u) => Some(JiraUser::from_value(u)?),
+        };
+        let visibility = match v.get("visibility") {
+            None | Some(Value::Null) => None,
+            Some(vis) => Some(JiraCommentVisibility::from_value(vis)?),
+        };
+        let body = v.get("body").cloned().ok_or_else(|| anyhow!("missing field `body`"))?;
+        Ok(Self {
+            id: crate::util::json_val::str_opt(v, "id"),
+            self_link: crate::util::json_val::str_req(v, "self")?,
+            author,
+            update_author,
+            created: jira_iso8601_option::parse_field(v, "created")?,
+            updated: jira_iso8601_option::parse_field(v, "updated")?,
+            body,
+            visibility,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for JiraComment {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::from_value(&Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Serialize, Debug)]
 pub struct JiraCommentVisibility {
     #[serde(rename = "type")]
     pub visibility_type: String,
     pub value: String,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+impl JiraCommentVisibility {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self {
+            visibility_type: crate::util::json_val::str_req(v, "type")?,
+            value: crate::util::json_val::str_req(v, "value")?,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for JiraCommentVisibility {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::from_value(&Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Serialize, Debug, Clone)]
 pub struct JiraUser {
     #[serde(rename = "accountId")]
     pub account_id: Option<String>,
@@ -151,22 +269,105 @@ pub struct JiraUser {
     pub timezone: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+impl JiraUser {
+    fn from_value(v: &Value) -> Result<Self> {
+        let avatar_urls = match v.get("avatarUrls") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(map)) => {
+                let mut out = BTreeMap::new();
+                for (k, val) in map {
+                    out.insert(
+                        k.clone(),
+                        val.as_str()
+                            .ok_or_else(|| anyhow!("invalid `avatarUrls` entry"))?
+                            .to_owned(),
+                    );
+                }
+                Some(out)
+            }
+            Some(_) => bail!("invalid `avatarUrls`"),
+        };
+        Ok(Self {
+            account_id: crate::util::json_val::str_opt(v, "accountId"),
+            active: crate::util::json_val::bool_opt(v, "active")
+                .ok_or_else(|| anyhow!("missing field `active`"))?,
+            avatar_urls,
+            display_name: crate::util::json_val::str_req(v, "displayName")?,
+            email_address: crate::util::json_val::str_opt(v, "emailAddress"),
+            key: crate::util::json_val::str_opt(v, "key"),
+            name: crate::util::json_val::str_opt(v, "name"),
+            self_link: crate::util::json_val::str_req(v, "self")?,
+            timezone: crate::util::json_val::str_opt(v, "timeZone"),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for JiraUser {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::from_value(&Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Serialize, Debug, Clone)]
 pub struct JiraChangelog {
     #[serde(rename = "values")]
     pub histories: Vec<JiraHistory>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+impl JiraChangelog {
+    fn from_value(v: &Value) -> Result<Self> {
+        let arr = v
+            .get("values")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("missing field `values`"))?;
+        let mut histories = Vec::with_capacity(arr.len());
+        for item in arr {
+            histories.push(JiraHistory::from_value(item)?);
+        }
+        Ok(Self { histories })
+    }
+}
+
+impl<'de> Deserialize<'de> for JiraChangelog {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::from_value(&Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Serialize, Debug, Clone)]
 pub struct JiraHistory {
     /// Absent for anonymous or system edits (for example on Jira Server).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<JiraUser>,
     pub created: String,
     pub items: Vec<JiraHistoryItem>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+impl JiraHistory {
+    fn from_value(v: &Value) -> Result<Self> {
+        let author = match v.get("author") {
+            None | Some(Value::Null) => None,
+            Some(u) => Some(JiraUser::from_value(u)?),
+        };
+        let arr = v
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("missing field `items`"))?;
+        let mut items = Vec::with_capacity(arr.len());
+        for item in arr {
+            items.push(JiraHistoryItem::from_value(item)?);
+        }
+        Ok(Self { author, created: crate::util::json_val::str_req(v, "created")?, items })
+    }
+}
+
+impl<'de> Deserialize<'de> for JiraHistory {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::from_value(&Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Serialize, Debug, Clone)]
 pub struct JiraHistoryItem {
     pub field: String,
     pub from: Option<String>,
@@ -175,6 +376,24 @@ pub struct JiraHistoryItem {
     pub to: Option<String>,
     #[serde(rename = "toString")]
     pub to_string: Option<String>,
+}
+
+impl JiraHistoryItem {
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(Self {
+            field: crate::util::json_val::str_req(v, "field")?,
+            from: crate::util::json_val::str_opt(v, "from"),
+            from_string: crate::util::json_val::str_opt(v, "fromString"),
+            to: crate::util::json_val::str_opt(v, "to"),
+            to_string: crate::util::json_val::str_opt(v, "toString"),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for JiraHistoryItem {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::from_value(&Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
 }
 
 const JIRA_COMMENTS_PAGE_SIZE: u32 = 1000;
@@ -464,11 +683,12 @@ fn collect_adf_attributes(node: &serde_json::Value, out: &mut Vec<serde_json::Va
     match node {
         serde_json::Value::Object(map) => {
             if let Some(attrs) = map.get("attrs").and_then(|attrs| attrs.as_object()) {
-                let kept: serde_json::Map<String, serde_json::Value> = attrs
-                    .iter()
-                    .filter(|(key, _)| !ADF_LAYOUT_ATTRIBUTES.contains(&key.as_str()))
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
+                let mut kept = serde_json::Map::new();
+                for (key, value) in attrs {
+                    if !ADF_LAYOUT_ATTRIBUTES.contains(&key.as_str()) {
+                        kept.insert(key.clone(), value.clone());
+                    }
+                }
                 if !kept.is_empty() {
                     out.push(serde_json::json!({"type": map.get("type"), "attrs": kept}));
                 }
@@ -555,10 +775,9 @@ fn flatten_comment_bodies(
     attributes
 }
 
-fn http_client_builder(ignore_certs: bool) -> Result<reqwest::ClientBuilder> {
+fn http_client_builder(ignore_certs: bool) -> Result<http_client::ClientBuilder> {
     Ok(Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .http1_only()
+        .redirect(http_client::redirect::Policy::none())
         .danger_accept_invalid_certs(ignore_certs))
 }
 
@@ -581,17 +800,16 @@ fn build_download_client(ignore_certs: bool) -> Result<Client> {
     builder.build().context("Failed to build HTTP client")
 }
 
-async fn jira_response_body(mut response: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+fn jira_response_body(mut response: http_client::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    let unlimited_response = NetworkLimits::current().unlimited_response;
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)
+        .map_err(http_client::Error::without_url)
         .context("Failed to read Jira response body")?
     {
         anyhow::ensure!(
-            NetworkLimits::current().unlimited_response
-                || body.len().saturating_add(chunk.len()) <= max_bytes,
+            unlimited_response || body.len().saturating_add(chunk.len()) <= max_bytes,
             "Jira response exceeded the {max_bytes}-byte decoded body limit"
         );
         body.extend_from_slice(&chunk);
@@ -599,9 +817,10 @@ async fn jira_response_body(mut response: reqwest::Response, max_bytes: usize) -
     Ok(body)
 }
 
-async fn jira_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
-    let body = jira_response_body(response, MAX_JIRA_RESPONSE_BYTES).await?;
-    serde_json::from_slice(&body).context("Invalid Jira JSON response")
+#[inline(never)]
+fn jira_json(response: http_client::Response) -> Result<Value> {
+    let body = jira_response_body(response, MAX_JIRA_RESPONSE_BYTES)?;
+    crate::util::json_val::parse_slice(&body).context("Invalid Jira JSON response")
 }
 
 /// Preserve explicit API roots and reverse-proxy context paths.
@@ -623,7 +842,7 @@ fn jira_api_url(jira_url: &Url, endpoint: &str) -> Result<Url> {
 
 const JIRA_CONNECTION_ERROR: &str = "Cannot reach Jira API; check --url and network connectivity";
 
-fn jira_checked(response: reqwest::Response) -> Result<reqwest::Response> {
+fn jira_checked(response: http_client::Response) -> Result<http_client::Response> {
     match response.status().as_u16() {
         200..=299 => Ok(response),
         401 | 403 => bail!(
@@ -636,81 +855,74 @@ fn jira_checked(response: reqwest::Response) -> Result<reqwest::Response> {
 }
 
 #[inline(never)]
-async fn jira_get_bytes(client: &Client, auth: &JiraAuth, url: Url) -> Result<Vec<u8>> {
-    crate::util::AtlassianRetries::default()
-        .get(
-            || auth.apply(client.get(url.clone())),
-            JIRA_CONNECTION_ERROR,
-            |response| async move {
-                jira_response_body(jira_checked(response)?, MAX_JIRA_RESPONSE_BYTES).await
-            },
-        )
-        .await
+fn jira_get_bytes(client: &Client, auth: &JiraAuth, url: Url) -> Result<Vec<u8>> {
+    crate::util::AtlassianRetries::default().get(
+        || auth.apply(client.get(url.clone())),
+        JIRA_CONNECTION_ERROR,
+        |response| jira_response_body(jira_checked(response)?, MAX_JIRA_RESPONSE_BYTES),
+    )
 }
 
-async fn jira_get<T: DeserializeOwned>(
+#[inline(never)]
+fn jira_get(
     client: &Client,
     auth: &JiraAuth,
     url: Url,
     parse_context: &'static str,
-) -> Result<T> {
-    jira_get_with_len(client, auth, url, parse_context).await.map(|(value, _)| value)
+) -> Result<Value> {
+    jira_get_with_len(client, auth, url, parse_context).map(|(value, _)| value)
 }
 
-async fn jira_get_with_len<T: DeserializeOwned>(
+#[inline(never)]
+fn jira_get_with_len(
     client: &Client,
     auth: &JiraAuth,
     url: Url,
     parse_context: &'static str,
-) -> Result<(T, usize)> {
-    let body = jira_get_bytes(client, auth, url).await?;
+) -> Result<(Value, usize)> {
+    let body = jira_get_bytes(client, auth, url)?;
     let len = body.len();
-    let parsed = serde_json::from_slice(&body)
+    let parsed = crate::util::json_val::parse_slice(&body)
         .context("Invalid Jira JSON response")
         .context(parse_context)?;
     Ok((parsed, len))
 }
 
 /// A key without a readable issue is an outcome rather than an error.
-async fn jira_get_issue(client: &Client, auth: &JiraAuth, url: Url) -> Result<KeyRead> {
-    crate::util::AtlassianRetries::default()
-        .get(
-            || auth.apply(client.get(url.clone())),
-            JIRA_CONNECTION_ERROR,
-            |response| async move {
-                match response.status().as_u16() {
-                    404 => Ok(KeyRead::Missing),
-                    403 => Ok(KeyRead::Forbidden),
-                    _ => jira_json(jira_checked(response)?).await.map(KeyRead::Issue),
-                }
-            },
-        )
-        .await
+fn jira_get_issue(client: &Client, auth: &JiraAuth, url: Url) -> Result<KeyRead> {
+    crate::util::AtlassianRetries::default().get(
+        || auth.apply(client.get(url.clone())),
+        JIRA_CONNECTION_ERROR,
+        |response| match response.status().as_u16() {
+            404 => Ok(KeyRead::Missing),
+            403 => Ok(KeyRead::Forbidden),
+            _ => {
+                let raw = jira_json(jira_checked(response)?)?;
+                JiraIssue::from_value(raw).context("Invalid Jira JSON response").map(KeyRead::Issue)
+            }
+        },
+    )
 }
 
 /// The address people open the site at, for links shown in reports. Only the Atlassian API
 /// gateway (`/ex/jira/<cloudId>`) needs it, because a browser cannot use that address; every
 /// other `--url` returns `None` without a request, as does any failure.
-pub async fn browser_site_url(jira_url: &Url, ignore_certs: bool) -> Option<String> {
+pub fn browser_site_url(jira_url: &Url, ignore_certs: bool) -> Option<String> {
     if !jira_url.path().starts_with("/ex/jira/") {
         return None;
     }
-    #[derive(Deserialize)]
-    struct ServerInfo {
-        #[serde(rename = "baseUrl")]
-        base_url: String,
-    }
-    let fetched: Result<ServerInfo> = async {
+    let fetched: Result<String> = (|| {
         let client = build_http_client(ignore_certs)?;
         let auth = JiraAuth::from_env()?;
         let url = jira_api_url(jira_url, "serverInfo")?;
-        jira_get(&client, &auth, url, "Failed to parse Jira server information").await
-    }
-    .await;
+        let raw = jira_get(&client, &auth, url, "Failed to parse Jira server information")?;
+        crate::util::json_val::str_req(&raw, "baseUrl")
+            .context("Failed to parse Jira server information")
+    })();
     let base = match fetched {
-        Ok(info) => Url::parse(&info.base_url).ok(),
+        Ok(base_url) => Url::parse(&base_url).ok(),
         Err(error) => {
-            tracing::debug!("Could not resolve the Jira site address for links: {error:#}");
+            log::debug!("Could not resolve the Jira site address for links: {error:#}");
             None
         }
     }?;
@@ -722,7 +934,7 @@ pub async fn browser_site_url(jira_url: &Url, ignore_certs: bool) -> Option<Stri
 }
 
 /// Fail before acquiring issue artifacts when a URL or credentials are invalid.
-pub async fn check_access(jira_url: &Url, ignore_certs: bool) -> Result<()> {
+pub fn check_access(jira_url: &Url, ignore_certs: bool) -> Result<()> {
     let auth = JiraAuth::from_env()?;
     let endpoint = if matches!(auth, JiraAuth::Anonymous) { "serverInfo" } else { "myself" };
     let body: serde_json::Value = jira_get(
@@ -730,8 +942,7 @@ pub async fn check_access(jira_url: &Url, ignore_certs: bool) -> Result<()> {
         &auth,
         jira_api_url(jira_url, endpoint)?,
         "Jira access check returned invalid JSON; check --url",
-    )
-    .await?;
+    )?;
     anyhow::ensure!(
         body.is_object(),
         "Jira access check did not return an API object; check --url"
@@ -754,7 +965,7 @@ pub fn excluding_projects(jql: &str, projects: &[String]) -> Result<String> {
         keys.push(format!("\"{}\"", key.to_ascii_uppercase()));
     }
     // ORDER BY belongs after the predicate, not inside parenthesized JQL.
-    let ordering = regex::Regex::new(r"(?i)\border\s+by\b").expect("constant JQL pattern");
+    let ordering = regex::Regex::new(r"(?i-u)\border\s+by\b").expect("constant JQL pattern");
     let mut candidates = ordering.find_iter(jql).peekable();
     let mut quote = None;
     let mut escaped = false;
@@ -904,14 +1115,6 @@ fn issue_artifact_dir(output_dir: &Path, issue_key: &str) -> PathBuf {
     output_dir.join(issue_key)
 }
 
-#[derive(serde::Deserialize)]
-struct JiraCommentsPage {
-    comments: Vec<serde_json::Value>,
-    #[serde(rename = "startAt")]
-    start_at: u32,
-    total: u32,
-}
-
 /// Reads the pages of a JQL search one at a time, so a caller can write each page out before
 /// asking for the next instead of holding every issue of a large project in memory.
 struct SearchPager {
@@ -952,7 +1155,7 @@ impl SearchPager {
 
     /// The next page of issues, or `None` once the search is exhausted or `max_results` reached.
     /// Errors propagate: a rate limit partway through must not look like "no more issues".
-    async fn next_page(&mut self) -> Result<Option<Vec<JiraIssue>>> {
+    fn next_page(&mut self) -> Result<Option<Vec<JiraIssue>>> {
         if self.done || (!self.unlimited && self.kept >= self.max_results) {
             return Ok(None);
         }
@@ -974,20 +1177,23 @@ impl SearchPager {
             url.query_pairs_mut().append_pair("startAt", &self.start_at.to_string());
         }
 
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct SearchPage {
-            issues: Vec<JiraIssue>,
-            total: Option<u64>,
-            is_last: Option<bool>,
-            #[serde(alias = "next_page_token")]
-            next_page_token: Option<String>,
+        let mut raw =
+            jira_get(&self.client, &self.auth, url, "Failed to parse Jira search response")?;
+        let total = crate::util::json_val::u64_opt(&raw, "total");
+        let is_last = crate::util::json_val::bool_opt(&raw, "isLast");
+        let next_page_token = crate::util::json_val::str_opt(&raw, "nextPageToken")
+            .or_else(|| crate::util::json_val::str_opt(&raw, "next_page_token"));
+        let raw_issues = match raw.get_mut("issues").map(Value::take) {
+            Some(Value::Array(arr)) => arr,
+            _ => bail!("Failed to parse Jira search response: missing `issues`"),
+        };
+        let mut issues = Vec::with_capacity(raw_issues.len());
+        for item in raw_issues {
+            issues
+                .push(JiraIssue::from_value(item).context("Failed to parse Jira search response")?);
         }
-        let results: SearchPage =
-            jira_get(&self.client, &self.auth, url, "Failed to parse Jira search response").await?;
-        let received = results.issues.len();
+        let received = issues.len();
         self.received += received as u64;
-        let mut issues = results.issues;
         if !self.unlimited {
             issues.truncate(self.max_results - self.kept);
         }
@@ -995,12 +1201,12 @@ impl SearchPager {
 
         // An empty page keeps the loop bounded if the server keeps advertising more.
         if received == 0
-            || results.is_last == Some(true)
-            || results.total.is_some_and(|total| self.received >= total)
+            || is_last == Some(true)
+            || total.is_some_and(|total| self.received >= total)
         {
             self.done = true;
         } else {
-            match results.next_page_token {
+            match next_page_token {
                 Some(token) => {
                     anyhow::ensure!(
                         self.seen_cursors.insert(token.clone()),
@@ -1018,7 +1224,7 @@ impl SearchPager {
     }
 }
 
-pub async fn fetch_issues(
+pub fn fetch_issues(
     jira_url: &Url,
     jql: &str,
     max_results: usize,
@@ -1026,7 +1232,7 @@ pub async fn fetch_issues(
 ) -> Result<Vec<JiraIssue>> {
     let mut pager = SearchPager::new(jira_url, jql, max_results, ignore_certs)?;
     let mut issues = Vec::new();
-    while let Some(page) = pager.next_page().await? {
+    while let Some(page) = pager.next_page()? {
         issues.extend(page);
     }
     Ok(issues)
@@ -1088,7 +1294,7 @@ impl KeyWalker {
 
     fn finish(&mut self) {
         if !self.done && self.forbidden > 0 {
-            tracing::warn!(
+            log::warn!(
                 "{} issue(s) of Jira project {} answered HTTP 403 and were skipped; the account \
                  may lack permission on the project or on those issues",
                 self.forbidden,
@@ -1099,7 +1305,7 @@ impl KeyWalker {
     }
 
     /// The issues of the next batch of keys, or `None` when the walk is over.
-    async fn next_batch(&mut self) -> Result<Option<Vec<JiraIssue>>> {
+    fn next_batch(&mut self) -> Result<Option<Vec<JiraIssue>>> {
         loop {
             if self.done {
                 return Ok(None);
@@ -1114,15 +1320,20 @@ impl KeyWalker {
             };
             let (client, auth, jira_url, project) =
                 (&self.client, &self.auth, &self.jira_url, self.project.as_str());
-            let batch: Vec<Result<KeyRead>> = stream::iter(self.next..end)
-                .map(|number| async move {
+            let mut batch: Vec<Result<KeyRead>> = Vec::with_capacity((end - self.next) as usize);
+            limits::try_run_bounded_ordered_sync(
+                self.next..end,
+                KEY_WALK_BATCH as usize,
+                |number| {
                     let url =
                         jira_api_url(jira_url, &format!("issue/{project}-{number}?fields=*all"))?;
-                    jira_get_issue(client, auth, url).await
-                })
-                .buffered(KEY_WALK_BATCH as usize)
-                .collect()
-                .await;
+                    jira_get_issue(client, auth, url)
+                },
+                |result| {
+                    batch.push(result);
+                    Ok::<(), anyhow::Error>(())
+                },
+            )?;
             let mut issues = Vec::new();
             for result in batch {
                 match result? {
@@ -1165,7 +1376,7 @@ impl KeyWalker {
     }
 }
 
-pub async fn fetch_issues_by_key(
+pub fn fetch_issues_by_key(
     jira_url: &Url,
     project: &str,
     max_number: Option<u64>,
@@ -1174,7 +1385,7 @@ pub async fn fetch_issues_by_key(
 ) -> Result<Vec<JiraIssue>> {
     let mut walker = KeyWalker::new(jira_url, project, max_number, max_issues, ignore_certs)?;
     let mut issues = Vec::new();
-    while let Some(batch) = walker.next_batch().await? {
+    while let Some(batch) = walker.next_batch()? {
         issues.extend(batch);
     }
     Ok(issues)
@@ -1284,18 +1495,18 @@ impl JiraExportBudget {
     }
 }
 
-pub async fn fetch_comments(
+pub fn fetch_comments(
     jira_url: &Url,
     issue_key: &str,
     ignore_certs: bool,
 ) -> Result<Vec<serde_json::Value>> {
-    let mut comments = fetch_raw_comments(jira_url, issue_key, ignore_certs).await?;
+    let mut comments = fetch_raw_comments(jira_url, issue_key, ignore_certs)?;
     flatten_comment_bodies(&mut comments);
     Ok(comments)
 }
 
 /// All comments of an issue with their bodies as the server returns them.
-async fn fetch_raw_comments(
+fn fetch_raw_comments(
     jira_url: &Url,
     issue_key: &str,
     ignore_certs: bool,
@@ -1308,10 +1519,9 @@ async fn fetch_raw_comments(
         MAX_JIRA_COMMENTS_BYTES_PER_ISSUE,
         None,
     )
-    .await
 }
 
-async fn fetch_raw_comments_with_limits(
+fn fetch_raw_comments_with_limits(
     jira_url: &Url,
     issue_key: &str,
     ignore_certs: bool,
@@ -1336,8 +1546,16 @@ async fn fetch_raw_comments_with_limits(
                 "issue/{issue_key}/comment?startAt={start_at}&maxResults={JIRA_COMMENTS_PAGE_SIZE}"
             ),
         )?;
-        let (page, page_bytes): (JiraCommentsPage, usize) =
-            jira_get_with_len(&client, &auth, url, "Failed to parse Jira comments JSON").await?;
+        let (mut raw_page, page_bytes) =
+            jira_get_with_len(&client, &auth, url, "Failed to parse Jira comments JSON")?;
+        let page_start_at =
+            value_u32_req(&raw_page, "startAt").context("Failed to parse Jira comments JSON")?;
+        let page_total =
+            value_u32_req(&raw_page, "total").context("Failed to parse Jira comments JSON")?;
+        let page_comments = match raw_page.get_mut("comments").map(Value::take) {
+            Some(Value::Array(arr)) => arr,
+            _ => bail!("Failed to parse Jira comments JSON: missing `comments`"),
+        };
         total_bytes = total_bytes.saturating_add(page_bytes);
         anyhow::ensure!(
             unlimited_response || total_bytes <= max_bytes,
@@ -1346,19 +1564,19 @@ async fn fetch_raw_comments_with_limits(
         if let Some(budget) = scan_budget {
             budget.reserve_optional(page_bytes as u64)?;
         }
-        let received = page.comments.len() as u32;
+        let received = page_comments.len() as u32;
         anyhow::ensure!(
             unlimited_results
-                || all_comments.len().saturating_add(page.comments.len()) <= max_comments,
+                || all_comments.len().saturating_add(page_comments.len()) <= max_comments,
             "Jira comments for {issue_key} exceeded the {max_comments}-comment aggregate limit"
         );
-        all_comments.extend(page.comments);
+        all_comments.extend(page_comments);
 
-        if received == 0 || start_at.saturating_add(received) >= page.total {
+        if received == 0 || start_at.saturating_add(received) >= page_total {
             break;
         }
 
-        let next = page.start_at.saturating_add(received);
+        let next = page_start_at.saturating_add(received);
         anyhow::ensure!(next > start_at, "Jira comments pagination did not advance");
         start_at = next;
     }
@@ -1366,17 +1584,7 @@ async fn fetch_raw_comments_with_limits(
     Ok(all_comments)
 }
 
-#[derive(Deserialize)]
-struct JiraChangelogPage {
-    values: Vec<JiraHistory>,
-    #[serde(rename = "startAt")]
-    start_at: Option<u64>,
-    total: Option<u64>,
-    #[serde(rename = "isLast")]
-    is_last: Option<bool>,
-}
-
-pub async fn fetch_changelog(
+pub fn fetch_changelog(
     jira_url: &Url,
     issue_key: &str,
     ignore_certs: bool,
@@ -1389,10 +1597,9 @@ pub async fn fetch_changelog(
         MAX_JIRA_CHANGELOG_BYTES_PER_ISSUE,
         None,
     )
-    .await
 }
 
-async fn fetch_changelog_with_limits(
+fn fetch_changelog_with_limits(
     jira_url: &Url,
     issue_key: &str,
     ignore_certs: bool,
@@ -1415,9 +1622,22 @@ async fn fetch_changelog_with_limits(
                 "issue/{issue_key}/changelog?startAt={start_at}&maxResults={JIRA_CHANGELOG_PAGE_SIZE}"
             ),
         )?;
-        let (page, page_bytes): (JiraChangelogPage, usize) =
-            jira_get_with_len(&client, &auth, url, "Failed to parse Jira changelog response")
-                .await?;
+        let (raw_page, page_bytes) =
+            jira_get_with_len(&client, &auth, url, "Failed to parse Jira changelog response")?;
+        let raw_values = raw_page
+            .get("values")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("missing field `values`"))
+            .context("Failed to parse Jira changelog response")?;
+        let mut page_values = Vec::with_capacity(raw_values.len());
+        for item in raw_values {
+            page_values.push(
+                JiraHistory::from_value(item).context("Failed to parse Jira changelog response")?,
+            );
+        }
+        let page_start_at = crate::util::json_val::u64_opt(&raw_page, "startAt");
+        let page_total = crate::util::json_val::u64_opt(&raw_page, "total");
+        let page_is_last = crate::util::json_val::bool_opt(&raw_page, "isLast");
         total_bytes = total_bytes.saturating_add(page_bytes);
         anyhow::ensure!(
             unlimited_response || total_bytes <= max_bytes,
@@ -1426,18 +1646,18 @@ async fn fetch_changelog_with_limits(
         if let Some(budget) = scan_budget {
             budget.reserve_optional(page_bytes as u64)?;
         }
-        let received = page.values.len() as u64;
+        let received = page_values.len() as u64;
         anyhow::ensure!(
-            unlimited_results || histories.len().saturating_add(page.values.len()) <= max_histories,
+            unlimited_results || histories.len().saturating_add(page_values.len()) <= max_histories,
             "Jira changelog for {issue_key} exceeded the {max_histories}-history aggregate limit"
         );
-        histories.extend(page.values);
-        let page_start = page.start_at.unwrap_or(start_at);
+        histories.extend(page_values);
+        let page_start = page_start_at.unwrap_or(start_at);
         let next = page_start.saturating_add(received);
         // Stop on the last page or a response without pagination metadata (treated
         // as complete, as before). An empty page that claims more would silently
         // truncate the changelog, so it is an error like a non-advancing cursor.
-        let more = match (page.is_last, page.total) {
+        let more = match (page_is_last, page_total) {
             (Some(is_last), _) => !is_last,
             (None, Some(total)) => next < total,
             (None, None) => false,
@@ -1455,26 +1675,9 @@ async fn fetch_changelog_with_limits(
     Ok(JiraChangelog { histories })
 }
 
-#[derive(Deserialize)]
-struct JiraPropertyKeys {
-    #[serde(default)]
-    keys: Vec<JiraPropertyKey>,
-}
-
-#[derive(Deserialize)]
-struct JiraPropertyKey {
-    key: String,
-}
-
-#[derive(Deserialize)]
-struct JiraProperty {
-    #[serde(default)]
-    value: serde_json::Value,
-}
-
 /// Every property stored on a project, by key. Apps keep their configuration here, and some
 /// store credentials in it.
-pub async fn fetch_project_properties(
+pub fn fetch_project_properties(
     jira_url: &Url,
     project_key: &str,
     ignore_certs: bool,
@@ -1487,10 +1690,9 @@ pub async fn fetch_project_properties(
         MAX_JIRA_PROJECT_PROPERTIES_BYTES,
         None,
     )
-    .await
 }
 
-async fn fetch_project_properties_with_limits(
+fn fetch_project_properties_with_limits(
     jira_url: &Url,
     project_key: &str,
     ignore_certs: bool,
@@ -1502,17 +1704,23 @@ async fn fetch_project_properties_with_limits(
     let client = build_http_client(ignore_certs)?;
     let auth = JiraAuth::from_env()?;
     let list_url = jira_api_url(jira_url, &format!("project/{project_key}/properties"))?;
-    let (listed, list_bytes): (JiraPropertyKeys, usize) = jira_get_with_len(
+    let (raw_listed, list_bytes) = jira_get_with_len(
         &client,
         &auth,
         list_url.clone(),
         "Failed to parse Jira project properties response",
-    )
-    .await?;
+    )?;
+    let mut keys = Vec::new();
+    for item in crate::util::json_val::arr(&raw_listed, "keys") {
+        keys.push(
+            crate::util::json_val::str_req(item, "key")
+                .context("Failed to parse Jira project properties response")?,
+        );
+    }
     let unlimited_results = NetworkLimits::current().unlimited_results;
     let unlimited_response = NetworkLimits::current().unlimited_response;
     anyhow::ensure!(
-        unlimited_results || listed.keys.len() <= max_properties,
+        unlimited_results || keys.len() <= max_properties,
         "Jira project {project_key} properties exceeded the {max_properties}-property aggregate limit"
     );
     let mut total_bytes = list_bytes;
@@ -1525,32 +1733,35 @@ async fn fetch_project_properties_with_limits(
     }
 
     let (client, auth, list_url) = (&client, &auth, &list_url);
-    let mut values = stream::iter(listed.keys)
-        .map(|entry| async move {
+    let mut properties = BTreeMap::new();
+    limits::try_run_bounded_ordered_sync(
+        keys.into_iter(),
+        4,
+        |key| {
             // `push` percent-encodes the key, which may hold characters such as `:` or `*`.
             let mut url = list_url.clone();
             url.path_segments_mut()
                 .map_err(|_| anyhow::anyhow!("Jira URL cannot be used as an API base"))?
-                .push(&entry.key);
-            let (property, prop_bytes): (JiraProperty, usize) =
-                jira_get_with_len(client, auth, url, "Failed to parse a Jira project property")
-                    .await?;
-            anyhow::Ok((entry.key, property.value, prop_bytes))
-        })
-        .buffered(4);
-    let mut properties = BTreeMap::new();
-    while let Some(property) = values.next().await {
-        let (key, value, prop_bytes) = property?;
-        total_bytes = total_bytes.saturating_add(prop_bytes);
-        anyhow::ensure!(
-            unlimited_response || total_bytes <= max_bytes,
-            "Jira project {project_key} properties exceeded the {max_bytes}-byte aggregate limit"
-        );
-        if let Some(budget) = scan_budget {
-            budget.reserve_optional(prop_bytes as u64)?;
-        }
-        properties.insert(key, value);
-    }
+                .push(&key);
+            let (mut raw_prop, prop_bytes) =
+                jira_get_with_len(client, auth, url, "Failed to parse a Jira project property")?;
+            let value = raw_prop.get_mut("value").map(Value::take).unwrap_or(Value::Null);
+            anyhow::Ok((key, value, prop_bytes))
+        },
+        |property| {
+            let (key, value, prop_bytes) = property?;
+            total_bytes = total_bytes.saturating_add(prop_bytes);
+            anyhow::ensure!(
+                unlimited_response || total_bytes <= max_bytes,
+                "Jira project {project_key} properties exceeded the {max_bytes}-byte aggregate limit"
+            );
+            if let Some(budget) = scan_budget {
+                budget.reserve_optional(prop_bytes as u64)?;
+            }
+            properties.insert(key, value);
+            Ok(())
+        },
+    )?;
     Ok(properties)
 }
 
@@ -1616,7 +1827,7 @@ fn attachment_file_name(id: &str, filename: &str) -> String {
 }
 
 /// Downloads one attachment to `dest`. Returns false when it exceeds `limit`.
-async fn download_attachment_with_retry(
+fn download_attachment_with_retry(
     client: &Client,
     auth: &JiraAuth,
     url: &Url,
@@ -1626,20 +1837,16 @@ async fn download_attachment_with_retry(
     // Without this Jira Cloud answers with a redirect to its media service.
     let mut url = url.clone();
     url.query_pairs_mut().append_pair("redirect", "false");
-    crate::util::AtlassianRetries::default()
-        .get(
-            || auth.apply(client.get(url.clone())),
-            JIRA_CONNECTION_ERROR,
-            |response| async move {
-                crate::util::save_atlassian_attachment(jira_checked(response)?, dest, limit).await
-            },
-        )
-        .await
+    crate::util::AtlassianRetries::default().get(
+        || auth.apply(client.get(url.clone())),
+        JIRA_CONNECTION_ERROR,
+        |response| crate::util::save_atlassian_attachment(jira_checked(response)?, dest, limit),
+    )
 }
 
 /// Downloads the files attached to an issue into `<issue dir>/attachments`.
 #[allow(clippy::too_many_arguments)]
-async fn download_issue_attachments(
+fn download_issue_attachments(
     client: &Client,
     auth: &JiraAuth,
     jira_url: &Url,
@@ -1657,7 +1864,7 @@ async fn download_issue_attachments(
     let dir = issue_dir.join("attachments");
     for entry in entries {
         if !unlimited_results && saved.len() >= MAX_JIRA_ATTACHMENTS_PER_ISSUE {
-            tracing::warn!(
+            log::warn!(
                 "Stopping Jira attachment downloads for {}: reached per-issue limit ({})",
                 issue.key,
                 MAX_JIRA_ATTACHMENTS_PER_ISSUE
@@ -1668,14 +1875,14 @@ async fn download_issue_attachments(
             continue;
         };
         let Some(id) = attachment.id() else {
-            tracing::debug!(issue = issue.key.as_str(), "Jira attachment has no numeric id");
+            log::debug!("Jira attachment has no numeric id issue={}", issue.key.as_str());
             continue;
         };
         if selection.skips_file_name(&attachment.filename) {
-            tracing::debug!(
-                issue = issue.key.as_str(),
-                "Not downloading Jira attachment {:?} ({id}): its extension is skipped",
-                attachment.filename
+            log::debug!(
+                "Not downloading Jira attachment {:?} ({id}): its extension is skipped issue={}",
+                attachment.filename,
+                issue.key.as_str()
             );
             continue;
         }
@@ -1695,7 +1902,7 @@ async fn download_issue_attachments(
         if let (Some(limit), Some(size)) = (limit, attachment.size)
             && size > limit
         {
-            tracing::warn!(
+            log::warn!(
                 "Skipping Jira attachment {:?} ({id}) of {}: {} exceeds --max-file-size ({})",
                 attachment.filename,
                 issue.key,
@@ -1725,33 +1932,26 @@ async fn download_issue_attachments(
             Some(url) => url,
             None => jira_api_url(jira_url, &format!("attachment/content/{id}"))?,
         };
-        tokio::fs::create_dir_all(&dir).await?;
+        std::fs::create_dir_all(&dir)?;
         let dest = dir.join(attachment_file_name(&id, &attachment.filename));
-        let complete = match download_attachment_with_retry(
-            client,
-            auth,
-            &url,
-            &dest,
-            effective_limit,
-        )
-        .await
-        {
-            Ok(complete) => complete,
-            Err(error) => {
-                // One unreadable attachment, such as a restricted one, must not end the scan.
-                let _ = tokio::fs::remove_file(&dest).await;
-                tracing::warn!(
-                    "Skipping Jira attachment {:?} ({id}) of {}: {error:#}",
-                    attachment.filename,
-                    issue.key
-                );
-                continue;
-            }
-        };
+        let complete =
+            match download_attachment_with_retry(client, auth, &url, &dest, effective_limit) {
+                Ok(complete) => complete,
+                Err(error) => {
+                    // One unreadable attachment, such as a restricted one, must not end the scan.
+                    let _ = std::fs::remove_file(&dest);
+                    log::warn!(
+                        "Skipping Jira attachment {:?} ({id}) of {}: {error:#}",
+                        attachment.filename,
+                        issue.key
+                    );
+                    continue;
+                }
+            };
         if complete {
-            let written = tokio::fs::metadata(&dest).await.map(|m| m.len()).unwrap_or(0);
+            let written = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
             if let Err(err) = budget.record_attachment_bytes(written) {
-                let _ = tokio::fs::remove_file(&dest).await;
+                let _ = std::fs::remove_file(&dest);
                 return Err(err);
             }
             saved.push(dest);
@@ -1761,7 +1961,7 @@ async fn download_issue_attachments(
                 budget.max_attachment_bytes
             );
         } else {
-            tracing::warn!(
+            log::warn!(
                 "Skipping Jira attachment {:?} ({id}) of {}: its download exceeds \
                  --max-file-size",
                 attachment.filename,
@@ -1779,7 +1979,7 @@ fn mib(bytes: u64) -> String {
 
 /// Download issues matching a JQL query, including any requested comments and history.
 #[allow(clippy::ptr_arg)] // Preserve the original function signature.
-pub async fn download_issues_to_dir(
+pub fn download_issues_to_dir(
     jira_url: &Url,
     jql: &str,
     max_results: usize,
@@ -1799,11 +1999,10 @@ pub async fn download_issues_to_dir(
             ..Default::default()
         },
     )
-    .await
 }
 
 /// Download issues by JQL, project walk, or both. An empty JQL string remains a search.
-pub async fn download_issues_to_dir_with_options(
+pub fn download_issues_to_dir_with_options(
     jira_url: &Url,
     jql: Option<&str>,
     max_results: usize,
@@ -1811,7 +2010,7 @@ pub async fn download_issues_to_dir_with_options(
     output_dir: &Path,
     options: JiraFetchOptions,
 ) -> Result<Vec<PathBuf>> {
-    check_access(jira_url, ignore_certs).await?;
+    check_access(jira_url, ignore_certs)?;
     std::fs::create_dir_all(output_dir)?;
     let attachment_http = if options.include_attachments {
         Some((build_download_client(ignore_certs)?, JiraAuth::from_env()?))
@@ -1835,13 +2034,15 @@ pub async fn download_issues_to_dir_with_options(
     // An empty query is still a search (Server and Data Center return every visible issue).
     if let Some(jql) = jql {
         let mut pager = SearchPager::new(jira_url, jql, max_results, ignore_certs)?;
-        let mut page = pager.next_page().await?;
+        let mut page = pager.next_page()?;
         while let Some(current) = page {
             let fresh: Vec<JiraIssue> =
                 current.into_iter().filter(|issue| seen.insert(issue.key.clone())).collect();
             // The next page is requested while this one is written.
-            let (next, written) =
-                tokio::join!(pager.next_page(), sink.write_all(fresh, &mut paths, &mut projects));
+            let (next, written) = limits::join2_sync(
+                || pager.next_page(),
+                || sink.write_all(fresh, &mut paths, &mut projects),
+            );
             written?;
             page = next?;
         }
@@ -1849,12 +2050,14 @@ pub async fn download_issues_to_dir_with_options(
     for project in &options.walk_projects {
         let mut walker =
             KeyWalker::new(jira_url, project, options.walk_max_number, max_results, ignore_certs)?;
-        let mut batch = walker.next_batch().await?;
+        let mut batch = walker.next_batch()?;
         while let Some(current) = batch {
             let fresh: Vec<JiraIssue> =
                 current.into_iter().filter(|issue| seen.insert(issue.key.clone())).collect();
-            let (next, written) =
-                tokio::join!(walker.next_batch(), sink.write_all(fresh, &mut paths, &mut projects));
+            let (next, written) = limits::join2_sync(
+                || walker.next_batch(),
+                || sink.write_all(fresh, &mut paths, &mut projects),
+            );
             written?;
             batch = next?;
         }
@@ -1868,29 +2071,28 @@ pub async fn download_issues_to_dir_with_options(
             MAX_JIRA_PROJECT_PROPERTIES,
             MAX_JIRA_PROJECT_PROPERTIES_BYTES,
             Some(&budget),
-        )
-        .await
-        {
+        ) {
             Ok(properties) if !properties.is_empty() => {
                 // The first path segment is the project, so findings link to `/browse/<project>`.
                 let dir = issue_artifact_dir(output_dir, &project);
                 let file = dir.join("project-properties.json");
-                let bytes = serde_json::to_vec(&properties)?;
+                let properties_value = serde_json::to_value(&properties)?;
+                let bytes = serde_json::to_vec(&properties_value)?;
                 // A key the file system cannot name (such as CON on Windows) must not end the scan.
                 match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, bytes)) {
                     Ok(()) => {
                         paths.push(file);
                         let mut texts = Vec::new();
-                        collect_escaped_strings(&serde_json::to_value(&properties)?, &mut texts);
+                        collect_escaped_strings(&properties_value, &mut texts);
                         let text_file = dir.join("project-properties.txt");
                         if let Err(error) = write_plain_text(text_file, &texts, &mut paths) {
-                            tracing::warn!(
+                            log::warn!(
                                 "Skipping the plain-text properties of Jira project {project}: \
                                  {error:#}"
                             );
                         }
                     }
-                    Err(error) => tracing::warn!(
+                    Err(error) => log::warn!(
                         "Skipping the properties of Jira project {project}: cannot write {}: \
                          {error}",
                         file.display()
@@ -1899,7 +2101,7 @@ pub async fn download_issues_to_dir_with_options(
             }
             Ok(_) => {}
             Err(error) => {
-                tracing::warn!("Skipping the properties of Jira project {project}: {error:#}");
+                log::warn!("Skipping the properties of Jira project {project}: {error:#}");
             }
         }
     }
@@ -1919,23 +2121,26 @@ struct IssueSink<'a> {
 impl IssueSink<'_> {
     /// Writes a page of issues, several at a time: each one needs its own requests for
     /// comments, changelog and attachments, which would otherwise run one after the other.
-    async fn write_all(
+    fn write_all(
         &self,
         issues: Vec<JiraIssue>,
         paths: &mut Vec<PathBuf>,
         projects: &mut std::collections::BTreeSet<String>,
     ) -> Result<()> {
-        let mut written =
-            stream::iter(issues).map(|issue| self.write(issue)).buffered(ISSUE_CONCURRENCY);
-        while let Some(result) = written.next().await {
-            let (issue_paths, issue_projects) = result?;
-            paths.extend(issue_paths);
-            projects.extend(issue_projects);
-        }
-        Ok(())
+        limits::try_run_bounded_ordered_sync(
+            issues.into_iter(),
+            ISSUE_CONCURRENCY,
+            |issue| self.write(issue),
+            |result| {
+                let (issue_paths, issue_projects) = result?;
+                paths.extend(issue_paths);
+                projects.extend(issue_projects);
+                Ok(())
+            },
+        )
     }
 
-    async fn write(
+    fn write(
         &self,
         issue: JiraIssue,
     ) -> Result<(Vec<PathBuf>, std::collections::BTreeSet<String>)> {
@@ -1944,7 +2149,7 @@ impl IssueSink<'_> {
         let IssueSink { jira_url, ignore_certs, output_dir, options, attachment_http, budget } =
             *self;
         if let Err(error) = validate_issue_key(&issue.key) {
-            tracing::warn!("Skipping Jira issue with unsafe key {:?}: {error}", issue.key);
+            log::warn!("Skipping Jira issue with unsafe key {:?}: {error}", issue.key);
             return Ok((paths, projects));
         }
         if options.include_project_properties {
@@ -1958,7 +2163,7 @@ impl IssueSink<'_> {
         }
         let issue_dir = issue_artifact_dir(output_dir, &issue.key);
         if let Err(error) = std::fs::create_dir_all(&issue_dir) {
-            tracing::warn!(
+            log::warn!(
                 "Skipping Jira issue {}: cannot create {}: {error}",
                 issue.key,
                 issue_dir.display()
@@ -1969,7 +2174,7 @@ impl IssueSink<'_> {
         let issue_value = normalize_issue(&issue)?;
         let file = issue_dir.join("issue.json");
         if let Err(error) = std::fs::write(&file, serde_json::to_vec(&issue_value)?) {
-            tracing::warn!(
+            log::warn!(
                 "Skipping Jira issue {}: cannot write {}: {error}",
                 issue.key,
                 file.display()
@@ -1995,15 +2200,14 @@ impl IssueSink<'_> {
             let (mut comments, fetched) = match raw_embedded_comments(&issue)? {
                 Some((comments, true)) => (comments, false),
                 Some((_, false)) | None => (
-                    Box::pin(fetch_raw_comments_with_limits(
+                    fetch_raw_comments_with_limits(
                         jira_url,
                         &issue.key,
                         ignore_certs,
                         MAX_JIRA_COMMENTS_PER_ISSUE,
                         MAX_JIRA_COMMENTS_BYTES_PER_ISSUE,
                         Some(budget),
-                    ))
-                    .await?,
+                    )?,
                     true,
                 ),
             };
@@ -2039,39 +2243,36 @@ impl IssueSink<'_> {
         }
 
         if options.include_changelog {
-            let changelog = Box::pin(fetch_changelog_with_limits(
+            let changelog = fetch_changelog_with_limits(
                 jira_url,
                 &issue.key,
                 ignore_certs,
                 MAX_JIRA_CHANGELOG_HISTORIES_PER_ISSUE,
                 MAX_JIRA_CHANGELOG_BYTES_PER_ISSUE,
                 Some(budget),
-            ))
-            .await?;
+            )?;
+            let changelog_value = serde_json::to_value(&changelog)?;
             let file = issue_dir.join("changelog.json");
-            std::fs::write(&file, serde_json::to_vec(&changelog)?)?;
+            std::fs::write(&file, serde_json::to_vec(&changelog_value)?)?;
             paths.push(file);
 
             // The old and new text of a description or comment edit is free text.
             let mut texts = Vec::new();
-            collect_escaped_strings(&serde_json::to_value(&changelog)?, &mut texts);
+            collect_escaped_strings(&changelog_value, &mut texts);
             write_plain_text(issue_dir.join("changelog.txt"), &texts, &mut paths)?;
         }
 
         if let Some((client, auth)) = &attachment_http {
-            paths.extend(
-                Box::pin(download_issue_attachments(
-                    client,
-                    auth,
-                    jira_url,
-                    &issue,
-                    &issue_dir,
-                    &options.path_selection,
-                    options.max_attachment_bytes,
-                    budget,
-                ))
-                .await?,
-            );
+            paths.extend(download_issue_attachments(
+                client,
+                auth,
+                jira_url,
+                &issue,
+                &issue_dir,
+                &options.path_selection,
+                options.max_attachment_bytes,
+                budget,
+            )?);
         }
         Ok((paths, projects))
     }
@@ -2216,12 +2417,9 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let changelog = without_jira_credentials(super::fetch_changelog(
-            &Url::parse(&server.uri()).unwrap(),
-            "COMPAT-1",
-            false,
-        ))
-        .await
+        let changelog = without_jira_credentials(|| {
+            super::fetch_changelog(&Url::parse(&server.uri()).unwrap(), "COMPAT-1", false)
+        })
         .unwrap();
         assert_eq!(changelog.histories.len(), 1);
         assert_eq!(changelog.histories[0].items[0].from_string.as_deref(), Some("before-secret"));
@@ -2258,18 +2456,19 @@ mod tests {
                 .await;
         }
         let dir = tempfile::tempdir().unwrap();
-        let paths = without_jira_credentials(super::download_issues_to_dir(
-            &Url::parse(&server.uri()).unwrap(),
-            "project = COMPAT",
-            1,
-            false,
-            &dir.path().to_path_buf(),
-            super::DownloadIssueArtifactsOptions {
-                include_comments: true,
-                include_changelog: false,
-            },
-        ))
-        .await
+        let paths = without_jira_credentials(|| {
+            super::download_issues_to_dir(
+                &Url::parse(&server.uri()).unwrap(),
+                "project = COMPAT",
+                1,
+                false,
+                &dir.path().to_path_buf(),
+                super::DownloadIssueArtifactsOptions {
+                    include_comments: true,
+                    include_changelog: false,
+                },
+            )
+        })
         .unwrap();
         assert_eq!(paths.len(), 2);
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
@@ -2321,18 +2520,19 @@ mod tests {
                 .await;
         }
         let dir = tempfile::tempdir().unwrap();
-        without_jira_credentials(super::download_issues_to_dir(
-            &Url::parse(&server.uri()).unwrap(),
-            "project = COMPAT",
-            1,
-            false,
-            &dir.path().to_path_buf(),
-            super::DownloadIssueArtifactsOptions {
-                include_comments: true,
-                include_changelog: false,
-            },
-        ))
-        .await
+        without_jira_credentials(|| {
+            super::download_issues_to_dir(
+                &Url::parse(&server.uri()).unwrap(),
+                "project = COMPAT",
+                1,
+                false,
+                &dir.path().to_path_buf(),
+                super::DownloadIssueArtifactsOptions {
+                    include_comments: true,
+                    include_changelog: false,
+                },
+            )
+        })
         .unwrap();
         let output: serde_json::Value = serde_json::from_slice(
             &std::fs::read(dir.path().join("COMPAT-1").join("comments.json")).unwrap(),
@@ -2370,17 +2570,11 @@ mod tests {
             NetworkLimits { no_timeouts: true, ..Default::default() },
             NetworkLimits { unlimited_response: true, ..Default::default() },
         ] {
-            let result = limits
-                .scope(async {
-                    let response = super::build_http_client(false)
-                        .unwrap()
-                        .get(server.uri())
-                        .send()
-                        .await
-                        .unwrap();
-                    super::jira_response_body(response, 64).await
-                })
-                .await;
+            let result = limits.sync_scope(|| {
+                let response =
+                    super::build_http_client(false).unwrap().get(server.uri()).send().unwrap();
+                super::jira_response_body(response, 64)
+            });
             if limits.unlimited_response {
                 assert_eq!(
                     serde_json::from_slice::<serde_json::Value>(&result.unwrap()).unwrap(),
@@ -2392,14 +2586,14 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn decoded_response_limit_accepts_exactly_the_limit_and_keeps_json_errors() {
+    #[test]
+    fn decoded_response_limit_accepts_exactly_the_limit_and_keeps_json_errors() {
         let response = http::Response::builder().body(vec![b'x'; 64]).unwrap().into();
-        assert_eq!(super::jira_response_body(response, 64).await.unwrap(), vec![b'x'; 64]);
+        assert_eq!(super::jira_response_body(response, 64).unwrap(), vec![b'x'; 64]);
         let response = http::Response::builder().body(vec![b'x'; 65]).unwrap().into();
-        assert!(super::jira_response_body(response, 64).await.is_err());
+        assert!(super::jira_response_body(response, 64).is_err());
         let response = http::Response::builder().body("not JSON").unwrap().into();
-        let error = super::jira_json::<serde_json::Value>(response).await.unwrap_err();
+        let error = super::jira_json(response).unwrap_err();
         assert!(error.to_string().contains("Invalid Jira JSON response"));
     }
 
@@ -2419,12 +2613,10 @@ mod tests {
         }
         let base = Url::parse(&server.uri()).unwrap();
         let comments =
-            without_jira_credentials(fetch_comments(&base, "MY_EXAMPLE_PROJECT-1", false))
-                .await
+            without_jira_credentials(|| fetch_comments(&base, "MY_EXAMPLE_PROJECT-1", false))
                 .unwrap();
         assert_eq!(comments[0]["body"], "preserved");
-        without_jira_credentials(super::fetch_changelog(&base, "MY_EXAMPLE_PROJECT-1", false))
-            .await
+        without_jira_credentials(|| super::fetch_changelog(&base, "MY_EXAMPLE_PROJECT-1", false))
             .unwrap();
     }
 
@@ -2463,16 +2655,20 @@ mod tests {
                 stream.shutdown().await.unwrap();
                 true
             });
-            let response = super::build_http_client(ignore_certs)
-                .unwrap()
-                .get(format!("https://{address}/"))
-                .timeout(std::time::Duration::from_secs(5))
-                .send()
-                .await;
+            let result = tokio::task::spawn_blocking(move || {
+                let response = super::build_http_client(ignore_certs)
+                    .unwrap()
+                    .get(format!("https://{address}/"))
+                    .timeout(std::time::Duration::from_secs(5))
+                    .send();
+                response.map(|r| r.text().unwrap())
+            })
+            .await
+            .unwrap();
             if ignore_certs {
-                assert_eq!(response.unwrap().text().await.unwrap(), "{}");
+                assert_eq!(result.unwrap(), "{}");
             } else {
-                assert!(response.unwrap_err().is_connect());
+                assert!(result.unwrap_err().is_connect());
             }
             assert_eq!(
                 tokio::time::timeout(std::time::Duration::from_secs(5), server)
@@ -2532,22 +2728,23 @@ mod tests {
                 .await;
         }
         let dir = tempfile::tempdir().unwrap();
-        let paths = temp_env::async_with_vars(
+        let paths = temp_env::with_vars(
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
-            super::download_issues_to_dir_with_options(
-                &url::Url::parse(&format!("{}/jira", server.uri())).unwrap(),
-                Some("project = TEST"),
-                10,
-                false,
-                dir.path(),
-                super::JiraFetchOptions {
-                    include_comments: true,
-                    include_changelog: true,
-                    ..Default::default()
-                },
-            ),
+            || {
+                super::download_issues_to_dir_with_options(
+                    &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
+                    Some("project = TEST"),
+                    10,
+                    false,
+                    dir.path(),
+                    super::JiraFetchOptions {
+                        include_comments: true,
+                        include_changelog: true,
+                        ..Default::default()
+                    },
+                )
+            },
         )
-        .await
         .unwrap();
         assert_eq!(paths.len(), 3);
         let read = |name| -> serde_json::Value {
@@ -2595,12 +2792,12 @@ mod tests {
             ("https://example.atlassian.net", "/rest/api/3/search"),
         ] {
             assert_eq!(
-                super::jira_api_url(&url::Url::parse(base).unwrap(), "search").unwrap().path(),
+                super::jira_api_url(&Url::parse(base).unwrap(), "search").unwrap().path(),
                 expected
             );
         }
         for url in ["https://jira.example.com/?x=1", "https://jira.example.com/jira#fragment"] {
-            let error = super::jira_api_url(&url::Url::parse(url).unwrap(), "search").unwrap_err();
+            let error = super::jira_api_url(&Url::parse(url).unwrap(), "search").unwrap_err();
             assert!(error.to_string().contains("--url must not contain"));
         }
     }
@@ -2615,20 +2812,21 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let base = url::Url::parse(&format!("{}/jira", server.uri())).unwrap();
+            let base = Url::parse(&format!("{}/jira", server.uri())).unwrap();
             let dir = tempfile::tempdir().unwrap();
-            let result = temp_env::async_with_vars(
+            let result = temp_env::with_vars(
                 [("KF_JIRA_TOKEN", Some("test-token")), ("KF_JIRA_USER", None)],
-                super::download_issues_to_dir_with_options(
-                    &base,
-                    Some("project = APP"),
-                    10,
-                    false,
-                    dir.path(),
-                    Default::default(),
-                ),
-            )
-            .await;
+                || {
+                    super::download_issues_to_dir_with_options(
+                        &base,
+                        Some("project = APP"),
+                        10,
+                        false,
+                        dir.path(),
+                        Default::default(),
+                    )
+                },
+            );
             assert!(result.is_err());
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -2649,12 +2847,11 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let url = url::Url::parse(&format!("{}{base}", server.uri())).unwrap();
-        let site = temp_env::async_with_vars(
+        let url = Url::parse(&format!("{}{base}", server.uri())).unwrap();
+        let site = temp_env::with_vars(
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
-            super::browser_site_url(&url, false),
-        )
-        .await;
+            || super::browser_site_url(&url, false),
+        );
         assert_eq!(server.received_requests().await.unwrap().len() as u64, expected);
         site
     }
@@ -2695,13 +2892,9 @@ mod tests {
             .expect(4)
             .mount(&server)
             .await;
-        let result = without_jira_credentials(super::fetch_issues(
-            &url::Url::parse(&server.uri()).unwrap(),
-            "project = APP",
-            10,
-            false,
-        ))
-        .await;
+        let result = without_jira_credentials(|| {
+            super::fetch_issues(&Url::parse(&server.uri()).unwrap(), "project = APP", 10, false)
+        });
         assert!(result.unwrap_err().to_string().contains("after 3 retries"));
     }
 
@@ -2720,12 +2913,10 @@ mod tests {
             .mount(&server)
             .await;
         let client = super::build_http_client(false).unwrap();
-        let url = url::Url::parse(&format!("{}/x", server.uri())).unwrap();
+        let url = Url::parse(&format!("{}/x", server.uri())).unwrap();
 
         let response: serde_json::Value =
-            super::jira_get(&client, &super::JiraAuth::Anonymous, url, "invalid JSON")
-                .await
-                .unwrap();
+            super::jira_get(&client, &super::JiraAuth::Anonymous, url, "invalid JSON").unwrap();
 
         assert_eq!(response, json!({"ok": 1}));
     }
@@ -2754,9 +2945,12 @@ mod tests {
                 b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"issues\":[]}",
             ])
             .await;
-            let issues = without_jira_credentials(fetch_issues(&url, "project = APP", 10, false))
-                .await
-                .unwrap();
+            let issues = tokio::task::spawn_blocking(move || {
+                without_jira_credentials(|| fetch_issues(&url, "project = APP", 10, false))
+            })
+            .await
+            .unwrap()
+            .unwrap();
             assert!(issues.is_empty());
         }
     }
@@ -2777,11 +2971,20 @@ mod tests {
         let client = super::build_download_client(false).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("file");
-        let error =
-            super::download_attachment_with_retry(&client, &JiraAuth::Anonymous, &url, &dest, None)
-                .await
-                .unwrap_err();
-        let transport = error.downcast_ref::<reqwest::Error>().unwrap();
+        let dest_for_task = dest.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            super::download_attachment_with_retry(
+                &client,
+                &JiraAuth::Anonymous,
+                &url,
+                &dest_for_task,
+                None,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        let transport = error.downcast_ref::<super::http_client::Error>().unwrap();
         assert!(transport.url().is_none(), "{error:#}");
         assert!(!format!("{error:#}").contains("private-fixture"));
         assert!(!dest.exists());
@@ -2797,15 +3000,19 @@ mod tests {
         let client = super::build_download_client(false).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("file");
+        let dest_for_task = dest.clone();
 
-        let complete = super::download_attachment_with_retry(
-            &client,
-            &super::JiraAuth::Anonymous,
-            &url,
-            &dest,
-            None,
-        )
+        let complete = tokio::task::spawn_blocking(move || {
+            super::download_attachment_with_retry(
+                &client,
+                &super::JiraAuth::Anonymous,
+                &url,
+                &dest_for_task,
+                None,
+            )
+        })
         .await
+        .unwrap()
         .unwrap();
 
         assert!(complete);
@@ -2816,26 +3023,24 @@ mod tests {
         extract_embedded_comments, fetch_comments, fetch_issues, fetch_issues_by_key,
         flatten_adf_fields, flatten_comment_bodies, is_adf,
     };
+    use kingfisher_core::url::Url;
     use kingfisher_scanner::validation::limits::NetworkLimits;
     use serde_json::json;
     use std::path::{Path, PathBuf};
-    use url::Url;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path, query_param, query_param_is_missing},
     };
 
-    async fn without_jira_credentials<T>(future: impl std::future::Future<Output = T>) -> T {
-        temp_env::async_with_vars([("KF_JIRA_USER", None::<&str>), ("KF_JIRA_TOKEN", None)], future)
-            .await
+    fn without_jira_credentials<T>(f: impl FnOnce() -> T) -> T {
+        temp_env::with_vars([("KF_JIRA_USER", None::<&str>), ("KF_JIRA_TOKEN", None)], f)
     }
 
-    async fn with_jira_credentials<T>(future: impl std::future::Future<Output = T>) -> T {
-        temp_env::async_with_vars(
+    fn with_jira_credentials<T>(f: impl FnOnce() -> T) -> T {
+        temp_env::with_vars(
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
-            future,
+            f,
         )
-        .await
     }
 
     #[test]
@@ -3228,8 +3433,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn comments_and_changelog_reject_invalid_issue_keys_without_echoing_input() {
+    #[test]
+    fn comments_and_changelog_reject_invalid_issue_keys_without_echoing_input() {
         let jira_url = Url::parse("https://jira.example.com").unwrap();
         for issue_key in [
             "",
@@ -3242,10 +3447,8 @@ mod tests {
             "TEST-1%2Fcomment",
         ] {
             let comments_error = fetch_comments(&jira_url, issue_key, false)
-                .await
                 .expect_err("invalid issue key must be rejected before making a request");
             let changelog_error = super::fetch_changelog(&jira_url, issue_key, false)
-                .await
                 .expect_err("invalid issue key must be rejected before making a request");
             assert_eq!(comments_error.to_string(), "Invalid Jira issue key");
             assert_eq!(changelog_error.to_string(), "Invalid Jira issue key");
@@ -3275,12 +3478,9 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let changelog = without_jira_credentials(super::fetch_changelog(
-            &Url::parse(&server.uri()).unwrap(),
-            "TEST-1",
-            false,
-        ))
-        .await
+        let changelog = without_jira_credentials(|| {
+            super::fetch_changelog(&Url::parse(&server.uri()).unwrap(), "TEST-1", false)
+        })
         .unwrap();
         assert_eq!(changelog.histories.len(), 2);
         assert!(changelog.histories[0].author.is_some());
@@ -3305,12 +3505,9 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let error = without_jira_credentials(super::fetch_changelog(
-            &Url::parse(&server.uri()).unwrap(),
-            "TEST-1",
-            false,
-        ))
-        .await
+        let error = without_jira_credentials(|| {
+            super::fetch_changelog(&Url::parse(&server.uri()).unwrap(), "TEST-1", false)
+        })
         .unwrap_err();
         assert!(error.to_string().contains("empty page before the last page"), "{error:#}");
     }
@@ -3353,12 +3550,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let comments = without_jira_credentials(fetch_comments(
-            &Url::parse(&server.uri()).expect("server URL"),
-            "TEST-1",
-            false,
-        ))
-        .await
+        let comments = without_jira_credentials(|| {
+            fetch_comments(&Url::parse(&server.uri()).expect("server URL"), "TEST-1", false)
+        })
         .expect("comments should be fetched");
 
         assert_eq!(comments.len(), 3);
@@ -3389,8 +3583,7 @@ mod tests {
             .await;
 
         let jira_url = Url::parse(&format!("{}/jira", server.uri())).expect("server URL");
-        let comments = without_jira_credentials(fetch_comments(&jira_url, "TEST-1", false))
-            .await
+        let comments = without_jira_credentials(|| fetch_comments(&jira_url, "TEST-1", false))
             .expect("comments should be fetched");
 
         assert_eq!(comments.len(), 1);
@@ -3445,8 +3638,7 @@ mod tests {
 
         let jira_url = Url::parse(&server.uri()).expect("server URL");
         let issues =
-            without_jira_credentials(fetch_issues(&jira_url, "project = TEST", 150, false))
-                .await
+            without_jira_credentials(|| fetch_issues(&jira_url, "project = TEST", 150, false))
                 .expect("issues should be fetched");
 
         assert_eq!(issues.len(), 150);
@@ -3491,10 +3683,10 @@ mod tests {
             .await;
 
         let jira_url = Url::parse(&server.uri()).expect("server URL");
-        let issues =
-            without_jira_credentials(fetch_issues(&jira_url, "project = TEST", usize::MAX, false))
-                .await
-                .expect("issues should be fetched");
+        let issues = without_jira_credentials(|| {
+            fetch_issues(&jira_url, "project = TEST", usize::MAX, false)
+        })
+        .expect("issues should be fetched");
 
         assert_eq!(issues.len(), 150);
     }
@@ -3534,10 +3726,10 @@ mod tests {
             .await;
 
         let jira_url = Url::parse(&server.uri()).expect("server URL");
-        let issues =
-            without_jira_credentials(fetch_issues(&jira_url, "project = TEST", usize::MAX, false))
-                .await
-                .expect("issues should be fetched");
+        let issues = without_jira_credentials(|| {
+            fetch_issues(&jira_url, "project = TEST", usize::MAX, false)
+        })
+        .expect("issues should be fetched");
 
         assert_eq!(issues.len(), 130);
         assert_eq!(issues[129].key, "TEST-130");
@@ -3564,9 +3756,9 @@ mod tests {
             .await;
 
         let jira_url = Url::parse(&server.uri()).expect("server URL");
-        let issues = without_jira_credentials(fetch_issues(&jira_url, "project = TEST", 40, false))
-            .await
-            .expect("issues should be fetched");
+        let issues =
+            without_jira_credentials(|| fetch_issues(&jira_url, "project = TEST", 40, false))
+                .expect("issues should be fetched");
 
         assert_eq!(issues.len(), 40);
     }
@@ -3601,7 +3793,7 @@ mod tests {
 
         let jira_url = Url::parse(&server.uri()).expect("server URL");
         let result =
-            without_jira_credentials(fetch_issues(&jira_url, "project = TEST", 150, false)).await;
+            without_jira_credentials(|| fetch_issues(&jira_url, "project = TEST", 150, false));
 
         assert!(result.is_err(), "a mid-pagination failure must not be reported as success");
     }
@@ -3636,9 +3828,9 @@ mod tests {
             .await;
 
         let jira_url = Url::parse(&server.uri()).expect("server URL");
-        let issues = without_jira_credentials(fetch_issues(&jira_url, "project = TEST", 50, false))
-            .await
-            .expect("issues should be fetched");
+        let issues =
+            without_jira_credentials(|| fetch_issues(&jira_url, "project = TEST", 50, false))
+                .expect("issues should be fetched");
 
         assert_eq!(issues.len(), 1);
         // Must survive into the scanned artifact, not just the HTTP response.
@@ -3692,8 +3884,7 @@ mod tests {
 
         let jira_url = Url::parse(&server.uri()).expect("server URL");
         let issues =
-            without_jira_credentials(fetch_issues_by_key(&jira_url, "OLD", Some(8), 100, false))
-                .await
+            without_jira_credentials(|| fetch_issues_by_key(&jira_url, "OLD", Some(8), 100, false))
                 .expect("walk should succeed");
 
         let keys: Vec<_> = issues.iter().map(|issue| issue.key.as_str()).collect();
@@ -3710,8 +3901,7 @@ mod tests {
 
         let jira_url = Url::parse(&server.uri()).expect("server URL");
         let issues =
-            without_jira_credentials(fetch_issues_by_key(&jira_url, "OLD", None, 100, false))
-                .await
+            without_jira_credentials(|| fetch_issues_by_key(&jira_url, "OLD", None, 100, false))
                 .expect("walk should succeed");
 
         assert_eq!(issues.len(), 3);
@@ -3735,8 +3925,7 @@ mod tests {
 
         let jira_url = Url::parse(&server.uri()).expect("server URL");
         let issues =
-            without_jira_credentials(fetch_issues_by_key(&jira_url, "OLD", Some(3), 100, false))
-                .await
+            without_jira_credentials(|| fetch_issues_by_key(&jira_url, "OLD", Some(3), 100, false))
                 .expect("walk should succeed");
 
         let keys: Vec<_> = issues.iter().map(|issue| issue.key.as_str()).collect();
@@ -3753,8 +3942,7 @@ mod tests {
 
         let jira_url = Url::parse(&server.uri()).expect("server URL");
         let issues =
-            without_jira_credentials(fetch_issues_by_key(&jira_url, "OLD", Some(30), 12, false))
-                .await
+            without_jira_credentials(|| fetch_issues_by_key(&jira_url, "OLD", Some(30), 12, false))
                 .expect("walk should succeed");
 
         assert_eq!(issues.len(), 12);
@@ -3771,20 +3959,14 @@ mod tests {
         let jira_url = Url::parse(&server.uri()).expect("server URL");
 
         let error =
-            without_jira_credentials(fetch_issues_by_key(&jira_url, "OLD", Some(3), 100, false))
-                .await
+            without_jira_credentials(|| fetch_issues_by_key(&jira_url, "OLD", Some(3), 100, false))
                 .unwrap_err();
         assert!(error.to_string().contains("authentication"));
 
         for project in ["OLD-1", "../OLD", ""] {
-            let result = without_jira_credentials(fetch_issues_by_key(
-                &jira_url,
-                project,
-                Some(3),
-                100,
-                false,
-            ))
-            .await;
+            let result = without_jira_credentials(|| {
+                fetch_issues_by_key(&jira_url, project, Some(3), 100, false)
+            });
             assert!(result.is_err(), "{project:?} must be rejected");
         }
     }
@@ -3811,19 +3993,20 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = with_jira_credentials(super::download_issues_to_dir_with_options(
-            &Url::parse(&server.uri()).unwrap(),
-            Some("project = LIVE"),
-            10,
-            false,
-            dir.path(),
-            super::JiraFetchOptions {
-                walk_projects: vec!["OLD".to_string()],
-                walk_max_number: Some(3),
-                ..Default::default()
-            },
-        ))
-        .await
+        let paths = with_jira_credentials(|| {
+            super::download_issues_to_dir_with_options(
+                &Url::parse(&server.uri()).unwrap(),
+                Some("project = LIVE"),
+                10,
+                false,
+                dir.path(),
+                super::JiraFetchOptions {
+                    walk_projects: vec!["OLD".to_string()],
+                    walk_max_number: Some(3),
+                    ..Default::default()
+                },
+            )
+        })
         .unwrap();
 
         assert_eq!(paths.len(), 3);
@@ -3852,19 +4035,20 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = with_jira_credentials(super::download_issues_to_dir_with_options(
-            &Url::parse(&server.uri()).unwrap(),
-            None,
-            10,
-            false,
-            dir.path(),
-            super::JiraFetchOptions {
-                walk_projects: vec!["OLD".to_string()],
-                walk_max_number: Some(2),
-                ..Default::default()
-            },
-        ))
-        .await
+        let paths = with_jira_credentials(|| {
+            super::download_issues_to_dir_with_options(
+                &Url::parse(&server.uri()).unwrap(),
+                None,
+                10,
+                false,
+                dir.path(),
+                super::JiraFetchOptions {
+                    walk_projects: vec!["OLD".to_string()],
+                    walk_max_number: Some(2),
+                    ..Default::default()
+                },
+            )
+        })
         .unwrap();
 
         assert_eq!(paths.len(), 1);
@@ -3935,15 +4119,16 @@ mod tests {
         mount_search_returning(&server, json!([rich_text_issue()])).await;
         let dir = tempfile::tempdir().unwrap();
 
-        with_jira_credentials(super::download_issues_to_dir_with_options(
-            &Url::parse(&server.uri()).unwrap(),
-            Some("project = RICH"),
-            10,
-            false,
-            dir.path(),
-            super::JiraFetchOptions { include_comments: true, ..Default::default() },
-        ))
-        .await
+        with_jira_credentials(|| {
+            super::download_issues_to_dir_with_options(
+                &Url::parse(&server.uri()).unwrap(),
+                Some("project = RICH"),
+                10,
+                false,
+                dir.path(),
+                super::JiraFetchOptions { include_comments: true, ..Default::default() },
+            )
+        })
         .unwrap();
 
         let read = |name: &str| {
@@ -3993,15 +4178,16 @@ mod tests {
         mount_search_returning(&server, json!([issue])).await;
         let dir = tempfile::tempdir().unwrap();
 
-        with_jira_credentials(super::download_issues_to_dir_with_options(
-            &Url::parse(&server.uri()).unwrap(),
-            Some("project = RICH"),
-            10,
-            false,
-            dir.path(),
-            super::JiraFetchOptions { include_comments: true, ..Default::default() },
-        ))
-        .await
+        with_jira_credentials(|| {
+            super::download_issues_to_dir_with_options(
+                &Url::parse(&server.uri()).unwrap(),
+                Some("project = RICH"),
+                10,
+                false,
+                dir.path(),
+                super::JiraFetchOptions { include_comments: true, ..Default::default() },
+            )
+        })
         .unwrap();
 
         let read = |name: &str| {
@@ -4032,15 +4218,16 @@ mod tests {
         mount_search_returning(&server, json!([issue])).await;
         for (include_comments, file) in [(false, "issue.txt"), (true, "comments.txt")] {
             let dir = tempfile::tempdir().unwrap();
-            with_jira_credentials(super::download_issues_to_dir_with_options(
-                &Url::parse(&server.uri()).unwrap(),
-                Some("project = EMB"),
-                10,
-                false,
-                dir.path(),
-                super::JiraFetchOptions { include_comments, ..Default::default() },
-            ))
-            .await
+            with_jira_credentials(|| {
+                super::download_issues_to_dir_with_options(
+                    &Url::parse(&server.uri()).unwrap(),
+                    Some("project = EMB"),
+                    10,
+                    false,
+                    dir.path(),
+                    super::JiraFetchOptions { include_comments, ..Default::default() },
+                )
+            })
             .unwrap();
 
             let text = std::fs::read_to_string(dir.path().join("EMB-1").join(file)).unwrap();
@@ -4069,15 +4256,16 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        with_jira_credentials(super::download_issues_to_dir_with_options(
-            &Url::parse(&server.uri()).unwrap(),
-            Some("project = CHG"),
-            10,
-            false,
-            dir.path(),
-            super::JiraFetchOptions { include_changelog: true, ..Default::default() },
-        ))
-        .await
+        with_jira_credentials(|| {
+            super::download_issues_to_dir_with_options(
+                &Url::parse(&server.uri()).unwrap(),
+                Some("project = CHG"),
+                10,
+                false,
+                dir.path(),
+                super::JiraFetchOptions { include_changelog: true, ..Default::default() },
+            )
+        })
         .unwrap();
 
         let read = |name: &str| std::fs::read_to_string(dir.path().join("CHG-1").join(name));
@@ -4097,15 +4285,16 @@ mod tests {
         mount_search_returning(&server, json!([issue])).await;
         let dir = tempfile::tempdir().unwrap();
 
-        with_jira_credentials(super::download_issues_to_dir_with_options(
-            &Url::parse(&server.uri()).unwrap(),
-            Some("project = RICH"),
-            10,
-            false,
-            dir.path(),
-            super::JiraFetchOptions::default(),
-        ))
-        .await
+        with_jira_credentials(|| {
+            super::download_issues_to_dir_with_options(
+                &Url::parse(&server.uri()).unwrap(),
+                Some("project = RICH"),
+                10,
+                false,
+                dir.path(),
+                super::JiraFetchOptions::default(),
+            )
+        })
         .unwrap();
 
         assert!(dir.path().join("RICH-1").join("issue.json").is_file());
@@ -4134,15 +4323,16 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = with_jira_credentials(super::download_issues_to_dir_with_options(
-            &Url::parse(&server.uri()).unwrap(),
-            Some(""),
-            10,
-            false,
-            dir.path(),
-            super::JiraFetchOptions::default(),
-        ))
-        .await
+        let paths = with_jira_credentials(|| {
+            super::download_issues_to_dir_with_options(
+                &Url::parse(&server.uri()).unwrap(),
+                Some(""),
+                10,
+                false,
+                dir.path(),
+                super::JiraFetchOptions::default(),
+            )
+        })
         .unwrap();
 
         assert_eq!(paths.len(), 1);
@@ -4175,15 +4365,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let result = with_jira_credentials(super::download_issues_to_dir_with_options(
-            &Url::parse(&format!("{}/rest/api/3", server.uri())).unwrap(),
-            Some("project = STR"),
-            10,
-            false,
-            dir.path(),
-            super::JiraFetchOptions::default(),
-        ))
-        .await;
+        let result = with_jira_credentials(|| {
+            super::download_issues_to_dir_with_options(
+                &Url::parse(&format!("{}/rest/api/3", server.uri())).unwrap(),
+                Some("project = STR"),
+                10,
+                false,
+                dir.path(),
+                super::JiraFetchOptions::default(),
+            )
+        });
 
         // Collecting every page first would have left nothing on disk.
         assert!(result.is_err());
@@ -4211,15 +4402,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let started = std::time::Instant::now();
 
-        let paths = with_jira_credentials(super::download_issues_to_dir_with_options(
-            &Url::parse(&server.uri()).unwrap(),
-            Some("project = PAR"),
-            100,
-            false,
-            dir.path(),
-            super::JiraFetchOptions { include_changelog: true, ..Default::default() },
-        ))
-        .await
+        let paths = with_jira_credentials(|| {
+            super::download_issues_to_dir_with_options(
+                &Url::parse(&server.uri()).unwrap(),
+                Some("project = PAR"),
+                100,
+                false,
+                dir.path(),
+                super::JiraFetchOptions { include_changelog: true, ..Default::default() },
+            )
+        })
         .unwrap();
 
         // One after the other this takes 12 x 300 ms.
@@ -4273,28 +4465,29 @@ mod tests {
         }
     }
 
-    async fn download_attachments_with(
+    fn download_attachments_with(
         server: &MockServer,
         dir: &Path,
         include_attachments: bool,
         max_attachment_bytes: Option<u64>,
     ) -> anyhow::Result<Vec<PathBuf>> {
-        temp_env::async_with_vars(
+        temp_env::with_vars(
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
-            super::download_issues_to_dir_with_options(
-                &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
-                Some("project = TEST"),
-                10,
-                false,
-                dir,
-                super::JiraFetchOptions {
-                    include_attachments,
-                    max_attachment_bytes,
-                    ..Default::default()
-                },
-            ),
+            || {
+                super::download_issues_to_dir_with_options(
+                    &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
+                    Some("project = TEST"),
+                    10,
+                    false,
+                    dir,
+                    super::JiraFetchOptions {
+                        include_attachments,
+                        max_attachment_bytes,
+                        ..Default::default()
+                    },
+                )
+            },
         )
-        .await
     }
 
     const CONTENT_501: &str = "/jira/rest/api/latest/attachment/content/501";
@@ -4315,7 +4508,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = download_attachments_with(&server, dir.path(), false, None).await.unwrap();
+        let paths = download_attachments_with(&server, dir.path(), false, None).unwrap();
 
         assert_eq!(paths.len(), 1);
     }
@@ -4338,7 +4531,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = download_attachments_with(&server, dir.path(), true, None).await.unwrap();
+        let paths = download_attachments_with(&server, dir.path(), true, None).unwrap();
 
         let expected = dir.path().join("TEST-1").join("attachments").join("501-config.txt");
         assert_eq!(paths.len(), 2);
@@ -4362,7 +4555,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = download_attachments_with(&server, dir.path(), true, Some(5)).await.unwrap();
+        let paths = download_attachments_with(&server, dir.path(), true, Some(5)).unwrap();
 
         assert_eq!(paths.len(), 1);
     }
@@ -4383,7 +4576,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = download_attachments_with(&server, dir.path(), true, Some(5)).await.unwrap();
+        let paths = download_attachments_with(&server, dir.path(), true, Some(5)).unwrap();
 
         assert_eq!(paths.len(), 1);
         assert!(!dir.path().join("TEST-1").join("attachments").join("501-big.bin").exists());
@@ -4405,7 +4598,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = download_attachments_with(&server, dir.path(), true, None).await.unwrap();
+        let paths = download_attachments_with(&server, dir.path(), true, None).unwrap();
 
         assert_eq!(paths.len(), 2);
     }
@@ -4425,7 +4618,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = download_attachments_with(&server, dir.path(), true, None).await;
+        let paths = download_attachments_with(&server, dir.path(), true, None);
 
         assert_eq!(paths.unwrap().len(), 1);
     }
@@ -4445,7 +4638,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = download_attachments_with(&server, dir.path(), true, None).await.unwrap();
+        let paths = download_attachments_with(&server, dir.path(), true, None).unwrap();
 
         let saved = paths.last().unwrap();
         assert_eq!(saved.parent().unwrap(), dir.path().join("TEST-1").join("attachments"));
@@ -4468,7 +4661,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = download_attachments_with(&server, dir.path(), true, None).await.unwrap();
+        let paths = download_attachments_with(&server, dir.path(), true, None).unwrap();
 
         assert_eq!(paths, [dir.path().join("TEST-1").join("issue.json")]);
         assert!(!dir.path().join("TEST-1").join("attachments").join("501-a.txt").exists());
@@ -4499,25 +4692,26 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = temp_env::async_with_vars(
+        let paths = temp_env::with_vars(
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
-            super::download_issues_to_dir_with_options(
-                &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
-                Some("project = TEST"),
-                10,
-                false,
-                dir.path(),
-                super::JiraFetchOptions {
-                    include_attachments: true,
-                    path_selection: crate::path_selection::PathSelection {
-                        exclude_extensions: vec!["mp4".into()],
+            || {
+                super::download_issues_to_dir_with_options(
+                    &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
+                    Some("project = TEST"),
+                    10,
+                    false,
+                    dir.path(),
+                    super::JiraFetchOptions {
+                        include_attachments: true,
+                        path_selection: crate::path_selection::PathSelection {
+                            exclude_extensions: vec!["mp4".into()],
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
-                    ..Default::default()
-                },
-            ),
+                )
+            },
         )
-        .await
         .unwrap();
 
         let names: Vec<_> =
@@ -4525,23 +4719,24 @@ mod tests {
         assert_eq!(names, ["issue.json", "501-notes.txt"]);
     }
 
-    async fn download_with_project_properties(
+    fn download_with_project_properties(
         server: &MockServer,
         dir: &Path,
         include_project_properties: bool,
     ) -> anyhow::Result<Vec<PathBuf>> {
-        temp_env::async_with_vars(
+        temp_env::with_vars(
             [("KF_JIRA_USER", Some("user@example.com")), ("KF_JIRA_TOKEN", Some("test-token"))],
-            super::download_issues_to_dir_with_options(
-                &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
-                Some("project = TEST"),
-                10,
-                false,
-                dir,
-                super::JiraFetchOptions { include_project_properties, ..Default::default() },
-            ),
+            || {
+                super::download_issues_to_dir_with_options(
+                    &Url::parse(&format!("{}/jira", server.uri())).unwrap(),
+                    Some("project = TEST"),
+                    10,
+                    false,
+                    dir,
+                    super::JiraFetchOptions { include_project_properties, ..Default::default() },
+                )
+            },
         )
-        .await
     }
 
     const PROJECT_PROPERTIES: &str = "/jira/rest/api/latest/project/TEST/properties";
@@ -4558,7 +4753,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = download_with_project_properties(&server, dir.path(), false).await.unwrap();
+        let paths = download_with_project_properties(&server, dir.path(), false).unwrap();
 
         assert_eq!(paths.len(), 1);
     }
@@ -4595,7 +4790,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = download_with_project_properties(&server, dir.path(), true).await.unwrap();
+        let paths = download_with_project_properties(&server, dir.path(), true).unwrap();
 
         // The project directory is named after the project, so findings link to its page.
         let file = dir.path().join("TEST").join("project-properties.json");
@@ -4622,7 +4817,7 @@ mod tests {
                 .await;
             let dir = tempfile::tempdir().unwrap();
 
-            let paths = download_with_project_properties(&server, dir.path(), true).await.unwrap();
+            let paths = download_with_project_properties(&server, dir.path(), true).unwrap();
 
             assert_eq!(paths.len(), 1);
             assert!(!dir.path().join("TEST").exists());
@@ -4651,7 +4846,7 @@ mod tests {
         // A file where the project directory belongs stands in for a name the system refuses.
         std::fs::write(dir.path().join("TEST"), b"in the way").unwrap();
 
-        let paths = download_with_project_properties(&server, dir.path(), true).await.unwrap();
+        let paths = download_with_project_properties(&server, dir.path(), true).unwrap();
 
         assert_eq!(paths.len(), 1);
     }
@@ -4708,7 +4903,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
 
-        let paths = download_with_project_properties(&server, dir.path(), true).await.unwrap();
+        let paths = download_with_project_properties(&server, dir.path(), true).unwrap();
 
         let json_file = dir.path().join("TEST").join("project-properties.json");
         let text_file = dir.path().join("TEST").join("project-properties.txt");
@@ -4766,14 +4961,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let issues = with_jira_credentials(super::fetch_issues_by_key(
-            &Url::parse(&server.uri()).unwrap(),
-            "OLD",
-            None,
-            100,
-            false,
-        ))
-        .await
+        let issues = with_jira_credentials(|| {
+            super::fetch_issues_by_key(&Url::parse(&server.uri()).unwrap(), "OLD", None, 100, false)
+        })
         .unwrap();
         assert!(issues.is_empty());
         let requests = server.received_requests().await.unwrap().len();
@@ -4794,15 +4984,16 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let err = with_jira_credentials(super::fetch_raw_comments_with_limits(
-            &Url::parse(&server.uri()).unwrap(),
-            "LIM-1",
-            false,
-            2,
-            1024 * 1024,
-            None,
-        ))
-        .await
+        let err = with_jira_credentials(|| {
+            super::fetch_raw_comments_with_limits(
+                &Url::parse(&server.uri()).unwrap(),
+                "LIM-1",
+                false,
+                2,
+                1024 * 1024,
+                None,
+            )
+        })
         .unwrap_err();
         assert!(err.to_string().contains("aggregate limit"), "{err}");
 
@@ -4814,15 +5005,16 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let err = with_jira_credentials(super::fetch_changelog_with_limits(
-            &Url::parse(&server.uri()).unwrap(),
-            "LIM-1",
-            false,
-            1,
-            1024 * 1024,
-            None,
-        ))
-        .await
+        let err = with_jira_credentials(|| {
+            super::fetch_changelog_with_limits(
+                &Url::parse(&server.uri()).unwrap(),
+                "LIM-1",
+                false,
+                1,
+                1024 * 1024,
+                None,
+            )
+        })
         .unwrap_err();
         assert!(err.to_string().contains("aggregate limit"), "{err}");
 
@@ -4833,15 +5025,16 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let err = with_jira_credentials(super::fetch_project_properties_with_limits(
-            &Url::parse(&server.uri()).unwrap(),
-            "LIM",
-            false,
-            1,
-            1024 * 1024,
-            None,
-        ))
-        .await
+        let err = with_jira_credentials(|| {
+            super::fetch_project_properties_with_limits(
+                &Url::parse(&server.uri()).unwrap(),
+                "LIM",
+                false,
+                1,
+                1024 * 1024,
+                None,
+            )
+        })
         .unwrap_err();
         assert!(err.to_string().contains("aggregate limit"), "{err}");
 
@@ -4880,15 +5073,16 @@ mod tests {
         )
         .await;
 
-        let paths = with_jira_credentials(super::download_issues_to_dir_with_options(
-            &Url::parse(&server.uri()).unwrap(),
-            Some("project = GOOD"),
-            10,
-            false,
-            dir.path(),
-            super::JiraFetchOptions::default(),
-        ))
-        .await
+        let paths = with_jira_credentials(|| {
+            super::download_issues_to_dir_with_options(
+                &Url::parse(&server.uri()).unwrap(),
+                Some("project = GOOD"),
+                10,
+                false,
+                dir.path(),
+                super::JiraFetchOptions::default(),
+            )
+        })
         .unwrap();
 
         assert_eq!(paths, vec![dir.path().join("GOOD-1").join("issue.json")]);

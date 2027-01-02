@@ -11,7 +11,7 @@ fn pdf() -> Vec<u8> {
         include_str!("../crates/kingfisher-scanner/src/extraction/testdata/pages.pdf.hex")
             .split_whitespace()
             .collect();
-    hex::decode(text).unwrap()
+    kingfisher_core::hex::decode(&text).unwrap()
 }
 
 fn overlapping_pdf() -> Vec<u8> {

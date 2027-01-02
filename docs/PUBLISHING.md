@@ -22,18 +22,23 @@ The manifests currently prepare these releases; a Git tag does not override Carg
 
 | Package | Version | Published targets |
 | ------- | ------- | ----------------- |
-| `kingfisher-core` | `3.0.1` | `kingfisher_core` library |
-| `kingfisher-rules` | `5.0.1` | `kingfisher_rules` library |
-| `kingfisher-scanner` | `6.0.1` | `kingfisher_scanner` library |
-| `kingfisher-bin` | `2.25.1` | `kingfisher` executable and library |
+| `kingfisher-core` | `4.0.0` | `kingfisher_core` library |
+| `kingfisher-rules` | `6.0.0` | `kingfisher_rules` library |
+| `kingfisher-scanner` | `7.0.0` | `kingfisher_scanner` library |
+| `kingfisher-bin` | `2.26.0` | `kingfisher` executable and library |
 
 The Python SDK (`kingfisher-secret-scanner`) is independently versioned at
-`1.7.5` in `crates/kingfisher-python/Cargo.toml`. Python modules share that version.
-The prepared npm SDK uses **1.1.5** in `crates/kingfisher-node/Cargo.toml` and
+`1.7.6` in `crates/kingfisher-python/Cargo.toml`. Python modules share that version.
+The prepared npm SDK uses **1.1.6** in `crates/kingfisher-node/Cargo.toml` and
 `javascript/package.json`, with six same-version native packages. Versions remain
 independent, but release triggers share the coordinated build gate below.
 
 The libraries follow semantic versioning and do not inherit the CLI version.
+Core 4.0.0, rules 6.0.0 and scanner 7.0.0 change public error types,
+matching APIs and low-level provider interfaces. Upgrade them together using the
+[Rust migration guide](LIBRARY.md#dependency-modernization-migration).
+Scanner 7.0.0 adds offline redaction with no extra features required. Enable
+`extraction` for Java HPROF heap dumps.
 Rules 5.0.1 speeds up Vectorscan rule-database compilation via proactive
 endpoint-preserving `ExactSuperset` simplification (with `ReplayGate` fallback) and
 bumps the rule-cache format version to 12; scanner 6.0.1 requires rules 5.0.1.
@@ -81,34 +86,19 @@ high-level SDK results still omit provider responses. Public signatures are unch
 but strict budgeted TAR/ZIP/ASAR expansion now rejects malformed/unsafe members or
 staging errors for the whole root. Legacy best-effort CLI defaults are unchanged.
 See the [3.0 migration guide](LIBRARY.md#migrating-to-rules-and-scanner-30).
-`kingfisher-rule-bundle` is `0.1.0` with `publish = false`. The external
-`kingfisher-vectorscan` dependency is versioned separately.
-The binding and sys crate are now pinned to published **0.1.4**, including
-MSVC x64/ARM64 archives with a VS 2022 / MSVC 14.44 STL/CRT baseline. The compiled-rule
-cache identity includes both exact versions, so older engine-build entries cannot be
-reused silently.
-
-Native CI jobs stage the same pinned archive through GitHub's release asset API,
-which remains usable when browser download URLs return gateway errors. The fetcher
-reads SHA-256 pins from the immutable Cargo registry sys crate, not mutable release
-metadata; the sys build script verifies them again. To use the same path locally:
-
-```sh
-python3 scripts/fetch-vectorscan.py
-export VECTORSCAN_PREBUILT_DIR="$PWD/target/vectorscan-prebuilt"
-```
-
-Pass `--target <Rust-target-triple>` for cross builds. The Docker-based Linux
-Makefile targets mount this directory read-only; source builds remain explicit.
+`kingfisher-rule-bundle` is `0.1.0` with `publish = false`. Vectorscan was retired in
+favor of Kingfisher's pure-Rust SIMD matching engine (see
+[Why Kingfisher Is Fast Without Vectorscan](PERFORMANCE.md)), so releases no longer stage
+or pin external `kingfisher-vectorscan` archives.
 
 After publishing, consumers can install the CLI with:
 
 ```sh
-cargo install --locked kingfisher-bin --version 2.25.1
+cargo install --locked kingfisher-bin --version 2.26.0
 ```
 
 This installs the `kingfisher` command. See [library usage](LIBRARY.md#quick-start)
-for registry dependency examples. All four packages require Rust 1.99 or newer.
+for registry dependency examples. All four packages require Rust 1.101 or newer.
 The [release workflow](../.github/workflows/release.yml) publishes missing crate versions
 only in `mongodb/kingfisher`; forks and the private development mirror do not publish.
 
@@ -235,13 +225,10 @@ Use `--allow-dirty` only for direct Cargo pre-commit checks, never in CI. Inspec
 The root package's explicit file list avoids shipping fixtures and generated documentation.
 `cargo package` verifies extracted packages; a `--no-verify` run alone is insufficient.
 
-For a network-denied build check, first cache Cargo dependencies and native prerequisites,
-then build extracted packages in an OS network sandbox. Cargo's `--offline` flag alone does
-not prevent arbitrary build scripts from accessing the network. Vectorscan's default native
-backend can download its release archive independently of rule generation. For an offline
-build, set `VECTORSCAN_PREBUILT_DIR` to a directory containing the verified archive for the
-selected target, or use `HYPERSCAN_ROOT` for an installed native library; set
-`VECTORSCAN_OFFLINE=1` to reject a missing native archive.
+For a network-denied build check, first cache Cargo dependencies and platform build tools,
+then build extracted packages in an OS network sandbox with `cargo --offline`. Because
+Vectorscan was retired in favor of Kingfisher's pure-Rust SIMD matching engine, builds do
+not download external regex archives or require `VECTORSCAN_PREBUILT_DIR`/`HYPERSCAN_ROOT`.
 
 ## Stable API release gate
 
@@ -253,14 +240,14 @@ cargo test --locked -p kingfisher-scanner --all-features
 ```
 
 Compare each library against its last published version with and without optional
-features. For the 2.25.1 release, use these baselines with a version of
+features. For the 2.26.0 release, use these baselines with a version of
 `cargo-semver-checks` compatible with the workspace toolchain.
 
 ```sh
 for feature_set in --only-explicit-features --all-features; do
   cargo semver-checks -p kingfisher-core --baseline-version 3.0.1 "$feature_set"
-  cargo semver-checks -p kingfisher-rules --baseline-version 5.0.0 "$feature_set"
-  cargo semver-checks -p kingfisher-scanner --baseline-version 6.0.0 "$feature_set"
+  cargo semver-checks -p kingfisher-rules --baseline-version 5.0.1 "$feature_set"
+  cargo semver-checks -p kingfisher-scanner --baseline-version 6.0.1 "$feature_set"
 done
 ```
 
@@ -558,7 +545,7 @@ OIDC or tag-write permission. Build runners remain read-only. Use those exact
 publisher pins for local publishing setup as well; consumer runtime support is
 separate. Self-hosted publishers are unsupported.
 
-The prepared SDK version is **1.1.5**. Synchronize the Node crate, all seven npm
+The prepared SDK version is **1.1.6**. Synchronize the Node crate, all seven npm
 manifests, `Cargo.lock` and `javascript/package-lock.json`, then regenerate rule
 provenance after lockfile changes. Merge the reviewed version bump into upstream
 `main`. **An npm release tag is required**; merging alone does not authorize npm
@@ -694,7 +681,7 @@ Python 3.11+ is required for the publishing helper. From a clean checkout contai
 only tracked inputs, build fresh verified archives and inspect the plan without publishing:
 
 ```sh
-python3 scripts/publish-crates.py --package --tag v2.25.1
+python3 scripts/publish-crates.py --package --tag v2.26.0
 python3 -m unittest discover -s scripts/tests -v
 ```
 

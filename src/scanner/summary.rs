@@ -3,11 +3,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use indicatif::HumanBytes;
+use crate::progress::HumanBytes;
 use jiff::ZonedDateTime;
+use log::debug;
 use serde_json::json;
-use tokio::time::Instant;
-use tracing::debug;
+use std::time::Instant;
 
 use crate::{
     cli::{
@@ -76,24 +76,25 @@ fn print_rule_stats(args: &scan::ScanArgs, profiler: Option<&ConcurrentRuleProfi
     let name_w = stats.iter().map(|s| s.rule_name.len()).max().unwrap_or(4);
     let id_w = stats.iter().map(|s| s.rule_id.len()).max().unwrap_or(2);
     let render = |out: &mut dyn Write| -> io::Result<()> {
-        writeln!(out, "\n{:-^1$}", " Rule Performance Stats ", name_w + id_w + 47)?;
+        writeln!(out, "\n{:-^1$}", " Rule Performance Stats ", name_w + id_w + 64)?;
         writeln!(
             out,
             "Confirmation/filter stage only; average = total stage time / accepted matches."
         )?;
         writeln!(
             out,
-            "{: <name_w$}  {: <id_w$}  {: >8}  {: >15}  {: >15}",
-            "Rule", "ID", "Matches", "Slowest", "Average"
+            "{: <name_w$}  {: <id_w$}  {: >8}  {: >15}  {: >15}  {: >15}",
+            "Rule", "ID", "Matches", "Total", "Slowest", "Average"
         )?;
-        writeln!(out, "{:-<width$}", "", width = name_w + id_w + 49)?;
+        writeln!(out, "{:-<width$}", "", width = name_w + id_w + 66)?;
         for rs in stats {
             writeln!(
                 out,
-                "{: <name_w$}  {: <id_w$}  {: >8}  {: >15?}  {: >15?}",
+                "{: <name_w$}  {: <id_w$}  {: >8}  {: >15?}  {: >15?}  {: >15?}",
                 rs.rule_name,
                 rs.rule_id,
                 rs.total_matches,
+                rs.total_processing_time,
                 rs.slowest_match_time,
                 rs.average_match_time
             )?;
@@ -252,7 +253,10 @@ pub fn print_scan_summary(
     } else if args.output_args.format == ReportOutputFormat::Pretty
         || args.output_args.output.is_some()
     {
-        let scan_date = scan_started_at.strftime("%Y-%m-%d %H:%M:%S %:z");
+        let scan_date = kingfisher_core::time_fmt::format_human_offset(
+            scan_started_at.timestamp().as_second(),
+            scan_started_at.offset().seconds(),
+        );
         let latest_version = match update_status.check_status {
             UpdateCheckStatus::Disabled => "Update check disabled (--no-update-check)".to_string(),
             UpdateCheckStatus::Failed => "Unknown (update check failed)".to_string(),

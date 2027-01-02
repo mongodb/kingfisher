@@ -8,9 +8,13 @@
 //! Uses Slack-compatible `attachments` for the red/amber/green sidebar and
 //! report link, independently of the Slack sink's Block Kit payload.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::alerts::{AlertDetail, AlertSummary};
+use crate::alerts::{
+    AlertDetail, AlertSummary, escape_code_span, format_header, format_markdown_findings,
+    format_summary_suppressed, format_top_rules_bullets, format_version_label, json_obj,
+    severity_index,
+};
 use crate::reporter::FindingReporterRecord;
 
 const PER_FINDING_LIMIT: usize = 10;
@@ -18,119 +22,55 @@ const PER_FINDING_LIMIT: usize = 10;
 const COLOR_RED: &str = "#C0392B";
 const COLOR_AMBER: &str = "#F39C12";
 const COLOR_GREEN: &str = "#27AE60";
+const COLORS: [&str; 3] = [COLOR_GREEN, COLOR_AMBER, COLOR_RED];
 
+#[inline(never)]
 pub fn build_payload(
     summary: &AlertSummary,
     findings: &[&FindingReporterRecord],
     include_secret: bool,
 ) -> Value {
-    let header = if summary.total == 0 {
-        if summary.unfiltered_total > 0 {
-            format!(
-                "Kingfisher: scan complete — 0 of {} finding{} matched this alert's filters",
-                summary.unfiltered_total,
-                plural(summary.unfiltered_total)
-            )
-        } else {
-            "Kingfisher: scan complete — no findings".to_string()
-        }
-    } else if summary.impacted_resources > 0 {
-        format!(
-            "Kingfisher: {} finding{} ({} active, {} inactive, {} unknown, {} impacted resource{})",
-            summary.total,
-            plural(summary.total),
-            summary.active,
-            summary.inactive,
-            summary.unknown,
-            summary.impacted_resources,
-            plural(summary.impacted_resources)
-        )
-    } else {
-        format!(
-            "Kingfisher: {} finding{} ({} active, {} inactive, {} unknown)",
-            summary.total,
-            plural(summary.total),
-            summary.active,
-            summary.inactive,
-            summary.unknown
-        )
-    };
+    let header = format_header(summary, false, true);
+    let color = COLORS[severity_index(summary)];
 
-    let color = if summary.active > 0 {
-        COLOR_RED
-    } else if summary.total > 0 || summary.unfiltered_total > 0 {
-        COLOR_AMBER
-    } else {
-        COLOR_GREEN
+    let field = |short: bool, title: &str, value: String| -> Value {
+        json_obj(&mut [
+            ("short", Value::Bool(short)),
+            ("title", Value::from(title)),
+            ("value", Value::from(value)),
+        ])
     };
-
     let mut fields: Vec<Value> = vec![
-        json!({ "short": true, "title": "Active",   "value": summary.active.to_string() }),
-        json!({ "short": true, "title": "Inactive", "value": summary.inactive.to_string() }),
-        json!({ "short": true, "title": "Unknown",  "value": summary.unknown.to_string() }),
+        field(true, "Active", summary.active.to_string()),
+        field(true, "Inactive", summary.inactive.to_string()),
+        field(true, "Unknown", summary.unknown.to_string()),
     ];
     if summary.impacted_resources > 0 {
-        fields.push(json!({
-            "short": true,
-            "title": "Impacted resources",
-            "value": summary.impacted_resources.to_string(),
-        }));
+        fields.push(field(true, "Impacted resources", summary.impacted_resources.to_string()));
     }
     if let Some(t) = &summary.target {
-        fields.push(json!({
-            "short": false,
-            "title": "Target",
-            "value": format!("`{}`", escape_for_code_span(t)),
-        }));
+        fields.push(field(false, "Target", format!("`{}`", escape_code_span(t))));
     }
     if !summary.by_rule.is_empty() {
-        let lines: Vec<String> = summary
-            .by_rule
-            .iter()
-            .map(|(rule, count)| format!("• `{}` — {count}", escape_for_code_span(rule)))
-            .collect();
-        fields.push(json!({
-            "short": false,
-            "title": "Top rules",
-            "value": lines.join("\n"),
-        }));
+        fields.push(field(
+            false,
+            "Top rules",
+            format_top_rules_bullets(&summary.by_rule, escape_code_span),
+        ));
     }
 
-    let mut attachment = json!({
-        "color": color,
-        "title": header,
-        "fields": fields,
-        "footer": format!("kingfisher v{}", summary.kingfisher_version),
-    });
+    let mut attachment = json_obj(&mut [
+        ("color", Value::from(color)),
+        ("title", Value::from(header.as_str())),
+        ("fields", Value::Array(fields)),
+        ("footer", Value::from(format_version_label(&summary.kingfisher_version))),
+    ]);
 
     if !findings.is_empty() && summary.detail == AlertDetail::Detail {
-        let take = findings.len().min(PER_FINDING_LIMIT);
-        let mut details = String::new();
-        for f in findings.iter().take(take) {
-            let snippet = if include_secret {
-                escape_for_code_span(&truncate(&f.finding.snippet, 32))
-            } else {
-                "redacted".to_string()
-            };
-            details.push_str(&format!(
-                "- **{}** at `{}:{}` — `{}` (validation: {}) — fp:`{}`\n",
-                escape_bold(&f.rule.id),
-                escape_for_code_span(&f.finding.path),
-                f.finding.line,
-                snippet,
-                escape_bold(&f.finding.validation.status),
-                escape_for_code_span(&f.finding.fingerprint),
-            ));
-        }
-        if findings.len() > take {
-            details.push_str(&format!("_…{} more findings omitted_\n", findings.len() - take));
-        }
-        attachment["text"] = Value::String(details);
+        attachment["text"] =
+            Value::String(format_markdown_findings(findings, PER_FINDING_LIMIT, include_secret));
     } else if summary.detail == AlertDetail::Summary && summary.total > 0 {
-        attachment["text"] = Value::String(format!(
-            "_{} findings — per-finding detail suppressed (summary mode). See full report for specifics._",
-            summary.total
-        ));
+        attachment["text"] = Value::String(format_summary_suppressed(summary.total, "_", "_"));
     }
 
     if let Some(url) = &summary.report_url {
@@ -139,47 +79,11 @@ pub fn build_payload(
         // visible regardless of how a given client/version renders.
         attachment["title_link"] = Value::String(url.clone());
         if let Some(fields_arr) = attachment["fields"].as_array_mut() {
-            fields_arr.push(json!({
-                "short": false,
-                "title": "Full report",
-                "value": format!("[Open]({})", url),
-            }));
+            fields_arr.push(field(false, "Full report", format!("[Open]({url})")));
         }
     }
 
-    json!({
-        "text": header,
-        "attachments": [attachment],
-    })
-}
-
-fn plural(n: usize) -> &'static str {
-    if n == 1 { "" } else { "s" }
-}
-
-/// Escape a value before embedding it in a backtick code span. Replace
-/// backticks with U+02CB so a user-controlled value cannot terminate the
-/// span and inject markdown, and collapse newlines so a single finding
-/// does not fragment the bullet list.
-fn escape_for_code_span(s: &str) -> String {
-    s.replace('`', "\u{02CB}").replace(['\n', '\r'], " ")
-}
-
-/// Replace bold delimiters, escape underscores/pipes, and normalize newlines
-/// in values rendered inside a `**bold**` span.
-fn escape_bold(s: &str) -> String {
-    s.replace("**", "\u{02CB}\u{02CB}")
-        .replace('_', "\\_")
-        .replace('|', "\\|")
-        .replace(['\n', '\r'], " ")
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        return s.to_string();
-    }
-    let prefix: String = s.chars().take(n).collect();
-    format!("{prefix}…")
+    json_obj(&mut [("text", Value::from(header)), ("attachments", Value::Array(vec![attachment]))])
 }
 
 #[cfg(test)]

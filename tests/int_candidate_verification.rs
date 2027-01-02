@@ -343,6 +343,9 @@ async fn cache_reuses_exact_pairs_and_does_not_consume_a_secret_for_other_ids() 
             finding["finding"]["dependent_captures"]["GITHUB_API_BASE_URL"],
             "https://github.example.test/api/v3"
         );
+        // The template uses one GitHub endpoint. Other provider settings are
+        // internal configuration, including the GitHub web and legacy aliases.
+        assert_eq!(finding["finding"]["dependent_captures"].as_object().unwrap().len(), 2);
         assert!(
             finding["finding"]["validate_command"]
                 .as_str()

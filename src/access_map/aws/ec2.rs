@@ -1,6 +1,6 @@
 //! EC2 DescribeInstances protocol fields consumed by access-map inventory.
 
-use aws_smithy_types::error::metadata::{Builder as ErrorMetadataBuilder, ErrorMetadata};
+use kingfisher_scanner::validation::aws_types::{ErrorMetadata, ErrorMetadataBuilder};
 
 use super::inventory::{
     EndpointRules, Operation, query_request,
@@ -102,10 +102,10 @@ fn parse_error_metadata(body: &[u8]) -> Result<ErrorMetadataBuilder, XmlDecodeEr
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
-    use aws_smithy_types::error::metadata::ProvideErrorMetadata;
-    use aws_smithy_types::retry::RetryConfig;
-    use aws_types::{SdkConfig, region::Region};
+    use kingfisher_scanner::validation::aws_types::{
+        BehaviorVersion, Credentials, ProvideErrorMetadata, Region, RequestId, RetryConfig,
+        SdkConfig, SharedCredentialsProvider,
+    };
 
     use crate::access_map::aws::inventory::Client;
     use wiremock::{
@@ -145,9 +145,7 @@ mod tests {
             .await;
 
         let config = SdkConfig::builder()
-            .behavior_version(
-                aws_smithy_runtime_api::client::behavior_version::BehaviorVersion::latest(),
-            )
+            .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-gov-west-1"))
             .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
                 "AKIAIOSFODNN7EXAMPLE",
@@ -160,16 +158,13 @@ mod tests {
             .retry_config(RetryConfig::standard().with_max_attempts(2))
             .build();
         let client = Client::new(&config, DESCRIBE_INSTANCES);
-        let first_page = client.send(None).await.unwrap();
+        let first_page = client.send(None).unwrap();
         assert_eq!(first_page.instance_ids, ["i-example"]);
         assert_eq!(first_page.next_token.as_deref(), Some("next+page &x"));
 
-        let error = client.send(first_page.next_token).await.unwrap_err();
+        let error = client.send(first_page.next_token).unwrap_err();
         assert_eq!(error.code(), Some("UnauthorizedOperation"));
         assert_eq!(error.message(), Some("denied & restricted"));
-        assert_eq!(
-            aws_types::request_id::RequestId::request_id(error.as_ref()),
-            Some("fixture-request-id")
-        );
+        assert_eq!(RequestId::request_id(error.as_ref()), Some("fixture-request-id"));
     }
 }

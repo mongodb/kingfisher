@@ -15,6 +15,7 @@
 !testdata/parsers/tree_sitter_capture_baseline.json
 !scripts/license-overrides/index.json
 !/src/access_map/aws/inventory/partitions.json
+!/src/cli/cli-help.json
 !/crates/kingfisher-rules/src/fixtures/crypto-known-answers.json
 !/custom-rules/llm-providers/coverage-comparison.json
 *.jsonl
@@ -29,6 +30,7 @@ logs/*
 !testdata/html_vulnerable.html
 !testdata/html_embedded_vulnerable.html
 !docs/viewer/index.html
+!/src/access_map/access-map-report.html
 !docs-site/overrides/*.html
 private-notes/
 *.dot

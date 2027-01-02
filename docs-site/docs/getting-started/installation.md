@@ -415,21 +415,11 @@ docker run --rm \
 kingfisher scan . --staged --quiet --no-update-check
 ```
 
-For faster repeated hook runs, pre-warm the compiled rule cache:
-
-```bash
-kingfisher rules compile-cache
-kingfisher scan . --staged --quiet --no-update-check
-```
-
-Kingfisher caches compiled rules by default and uses a platform default cache directory when `--rule-cache-dir` is omitted. See [ADVANCED.md](../usage/advanced.md#compiled-rule-cache) for cache locations, custom-rule behavior, and the `--no-rule-cache` opt-out.
-
-For long-lived developer machines or shared CI cache volumes, prune old compiled rule databases explicitly:
-
-```bash
-kingfisher rules prune-cache --dry-run
-kingfisher rules prune-cache
-```
+Kingfisher's pure-Rust SIMD engine compiles its rule database in memory in milliseconds
+with no disk cache warmup required. The legacy `kingfisher rules compile-cache` and
+`--no-rule-cache` options remain accepted for script compatibility, and
+`kingfisher rules prune-cache` can clean up old `.vscdb` files left by earlier Vectorscan-based
+releases. See [ADVANCED.md](../usage/advanced.md#compiled-rule-cache).
 
 **Windows with PowerShell:**
 
@@ -467,27 +457,26 @@ cargo install --locked kingfisher-bin
 kingfisher --version
 ```
 
-This compiles from source and requires Rust 1.99 or newer and the platform's native build
+This compiles from source and requires Rust 1.101 or newer and the platform's native build
 prerequisites described below. The rule catalog is bundled; installation does not fetch
 Betterleaks or Veles sources.
 
 ## Compile from Source
 
-Source builds embed the prepared 603-rule catalog. Cargo dependencies and native build
-prerequisites must be available.
+Source builds embed the prepared 617-rule catalog. Kingfisher's scanning engine is pure
+Rust with no external Vectorscan/C++ regex dependency or CMake step.
 The repository preserves license texts, source headers, and provenance under
 `crates/kingfisher-rules/generated/`; the source archive includes those files.
 
-After installing the native prerequisites, build the headless CLI for the host with:
+Build the headless CLI for the host with:
 
 ```bash
 cargo build --release --locked --bin kingfisher
 ```
 
-Release builds retain the throughput-focused optimization profile and losslessly
-compressed tokenizer vocabulary. No extra machine-outlining or inlining-threshold
-flags are required. On Windows, use the MSYS2 targets below to select the supported
-GNU/LLVM toolchain and static libraries.
+Release builds use `opt-level = "z"` for most crates and higher optimization
+levels for performance-sensitive code such as pattern matching and decompression.
+See [how Kingfisher balances speed and binary size](../reference/performance.md#7-memory-and-binary-size).
 
 Static release builds for `x86_64-unknown-linux-musl` pack relative relocations
 with `-Wl,-z,pack-relative-relocs`. Use GNU binutils 2.38 or newer, or a compatible
@@ -511,9 +500,8 @@ make windows-x64
 make windows-arm64
 ```
 
-These Windows targets use the published GNU/LLVM Vectorscan archives. The
-Vectorscan crate does not support MSVC targets; use the matching MSYS2 target
-environment when building Kingfisher from source.
+Native `cargo build --release --locked --bin kingfisher` also builds directly on Windows
+MSVC toolchains; the `make windows-*` targets use MSYS2 for release packaging parity.
 
 ```bash
 # Build all targets

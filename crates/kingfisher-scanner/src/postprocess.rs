@@ -1,13 +1,10 @@
 //! Internal indexes shared by the embedding scanner and CLI matcher.
-use std::{
-    collections::{BTreeSet, VecDeque},
-    ops::Range,
-};
+use std::{collections::VecDeque, ops::Range};
 
 use bstr::ByteSlice;
 use kingfisher_core::OffsetSpan;
+use kingfisher_core::fx_hash::{FxHashMap, FxHashSet};
 use kingfisher_rules::Rule;
-use rustc_hash::FxHashMap;
 
 use crate::{ScanAborted, ScanControl};
 
@@ -42,15 +39,22 @@ pub fn specificity_keep<'a>(
         lines.entry(*line).or_default().push(index);
     }
     for indexes in lines.values_mut() {
-        indexes.sort_by_key(|&index| std::cmp::Reverse(entries[index].0.syntax().specificity));
+        kingfisher_core::sort_stable_by(indexes, |&a, &b| {
+            entries[b]
+                .0
+                .syntax()
+                .specificity
+                .cmp(&entries[a].0.syntax().specificity)
+                .then(a.cmp(&b))
+        });
     }
 
     // First find same-line candidate suppression pairs under a strict work cap.
     // Most inputs produce no same-line specificity pairs and can return
     // immediately without expanding dependency graphs.
     let mut direct_suppressors: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
-    let mut active_suppressors = rustc_hash::FxHashSet::default();
-    let mut relevant_seed_rules = rustc_hash::FxHashSet::default();
+    let mut active_suppressors = FxHashSet::default();
+    let mut relevant_seed_rules = FxHashSet::default();
     let mut checks = 0usize;
     let mut edges = 0usize;
     for indexes in lines.values() {
@@ -92,7 +96,7 @@ pub fn specificity_keep<'a>(
     // threatened finding via `depends_on_rule` so unrelated dependencies are
     // never expanded.
     let mut parent_rules: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
-    let mut seen_rule_ids = rustc_hash::FxHashSet::default();
+    let mut seen_rule_ids = FxHashSet::default();
     for (rule, _, _) in &entries {
         if seen_rule_ids.insert(rule.id()) {
             for dependency in rule.syntax().depends_on_rule.iter().flatten() {
@@ -182,7 +186,7 @@ pub fn specificity_keep<'a>(
     // its visible ancestors. Deduplicate owners shared by several helpers.
     let mut dependents = vec![Vec::new(); entries.len()];
     let mut remaining = vec![0usize; entries.len()];
-    let mut causes = rustc_hash::FxHashSet::default();
+    let mut causes = FxHashSet::default();
     for (index, suppressors) in direct_suppressors.iter().enumerate() {
         if suppressors.is_empty() {
             continue;
@@ -318,17 +322,26 @@ pub fn catalog_keep<'a>(
     Ok(keep)
 }
 
+#[derive(Default)]
+struct RulePositions {
+    entries: Vec<(usize, usize)>,
+    removed: Vec<bool>,
+}
+
 /// Candidate positions sorted separately by rule and coordinate.
 #[derive(Default)]
 pub struct RuleMatchIndex<'a> {
-    positions: FxHashMap<&'a str, BTreeSet<(usize, usize)>>,
+    positions: FxHashMap<&'a str, RulePositions>,
 }
 
 impl<'a> RuleMatchIndex<'a> {
     pub fn new(entries: impl IntoIterator<Item = (&'a str, usize, usize)>) -> Self {
         let mut index = Self::default();
         for (rule, position, finding) in entries {
-            index.positions.entry(rule).or_default().insert((position, finding));
+            index.positions.entry(rule).or_default().entries.push((position, finding));
+        }
+        for positions in index.positions.values_mut() {
+            kingfisher_core::sort_dedup(&mut positions.entries);
         }
         index
     }
@@ -339,15 +352,28 @@ impl<'a> RuleMatchIndex<'a> {
         range: Range<usize>,
     ) -> impl Iterator<Item = &(usize, usize)> {
         let end = range.end.max(range.start);
-        self.positions
-            .get(rule)
-            .into_iter()
-            .flat_map(move |positions| positions.range((range.start, 0)..(end, 0)))
+        self.positions.get(rule).into_iter().flat_map(move |positions| {
+            let start_idx = positions.entries.partition_point(|&(pos, _)| pos < range.start);
+            let end_idx =
+                positions.entries[start_idx..].partition_point(|&(pos, _)| pos < end) + start_idx;
+            (start_idx..end_idx).filter_map(move |idx| {
+                if positions.removed.get(idx).copied().unwrap_or(false) {
+                    None
+                } else {
+                    Some(&positions.entries[idx])
+                }
+            })
+        })
     }
 
     pub fn remove(&mut self, rule: &str, position: usize, finding: usize) {
-        if let Some(positions) = self.positions.get_mut(rule) {
-            positions.remove(&(position, finding));
+        if let Some(positions) = self.positions.get_mut(rule)
+            && let Ok(idx) = positions.entries.binary_search(&(position, finding))
+        {
+            if positions.removed.is_empty() {
+                positions.removed.resize(positions.entries.len(), false);
+            }
+            positions.removed[idx] = true;
         }
     }
 }
@@ -364,7 +390,7 @@ impl OverlapIndex {
     #[cfg(any(test, feature = "__cli-internals"))]
     pub fn new(entries: impl IntoIterator<Item = (OffsetSpan, usize)>) -> Self {
         let mut spans: Vec<_> = entries.into_iter().collect();
-        spans.sort_unstable_by_key(|(span, index)| (span.start, *index));
+        kingfisher_core::sort_stable_by(&mut spans, |a, b| (a.0.start, a.1).cmp(&(b.0.start, b.1)));
         Self::from_sorted_spans(spans)
     }
 
@@ -384,7 +410,9 @@ impl OverlapIndex {
         let mut spans: Vec<_> = entries.into_iter().collect();
         // Decoded findings share their encoded span. Keep their rules together so queries can
         // skip whole groups of same-rule findings, which cannot suppress a URI fallback.
-        spans.sort_unstable_by_key(|(span, index)| (span.start, rules[*index], *index));
+        kingfisher_core::sort_stable_by(&mut spans, |a, b| {
+            (a.0.start, rules[a.1], a.1).cmp(&(b.0.start, rules[b.1], b.1))
+        });
         let mut index = Self::from_sorted_spans(spans);
         index.uniform_rule = vec![usize::MAX; index.leaves * 2];
         for (position, (_, finding)) in index.spans.iter().enumerate() {

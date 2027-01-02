@@ -2,10 +2,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use kingfisher_scanner::validation::{
-    limits::timeout,
-    postgres::{PostgresClient, connect_client_with_policy, parse_postgres_url},
+    limits::{effective_timeout, timeout_sync},
+    postgres::{PostgresClient, connect_client_with_policy_sync, parse_postgres_url},
 };
-use tracing::{debug, warn};
+use log::{debug, warn};
 
 use crate::cli::commands::access_map::AccessMapArgs;
 
@@ -21,7 +21,7 @@ const MAX_DATABASES: usize = 100;
 const MAX_TABLES: usize = 250;
 
 /// Entry point when invoked via `kingfisher access-map postgres <CREDENTIAL>`.
-pub(super) async fn map_access_with_policy(
+pub(super) fn map_access_with_policy(
     args: &AccessMapArgs,
     lax_tls: bool,
     allow_internal_ips: bool,
@@ -32,23 +32,23 @@ pub(super) async fn map_access_with_policy(
         "Postgres access-map requires a credential file containing the connection URI",
     )?;
     let uri = raw.trim().to_string();
-    map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips).await
+    map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips)
 }
 
 /// Map access for a Postgres connection URI with explicit TLS and SSRF policy.
-pub(super) async fn map_access_from_uri_with_policy(
+pub(super) fn map_access_from_uri_with_policy(
     pg_url: &str,
     lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<AccessMapResult> {
-    let mut client = connect(pg_url, lax_tls, allow_internal_ips).await?;
+    let mut client = connect(pg_url, lax_tls, allow_internal_ips)?;
 
     let mut risk_notes: Vec<String> = Vec::new();
 
     // ── 1. Identity ──────────────────────────────────────────────────────────
-    let current_user = query_scalar(&mut client, "SELECT current_user").await?;
+    let current_user = query_scalar(&mut client, "SELECT current_user")?;
     let server_version =
-        query_scalar(&mut client, "SELECT version()").await.unwrap_or_else(|_| "unknown".into());
+        query_scalar(&mut client, "SELECT version()").unwrap_or_else(|_| "unknown".into());
 
     // PostgreSQL documents role attributes in pg_roles and effective memberships in
     // pg_auth_members:
@@ -58,23 +58,21 @@ pub(super) async fn map_access_from_uri_with_policy(
     // https://www.postgresql.org/docs/current/functions-info.html
 
     // ── 2. Role attributes ───────────────────────────────────────────────────
-    let role_attrs = query_role_attributes(&mut client, &current_user).await.unwrap_or_else(|e| {
+    let role_attrs = query_role_attributes(&mut client, &current_user).unwrap_or_else(|e| {
         warn!("Postgres access-map: failed to query role attributes: {e}");
         risk_notes.push(format!("Role attribute enumeration failed: {e}"));
         RoleAttributes::default()
     });
 
     // ── 3. Role memberships ──────────────────────────────────────────────────
-    let memberships =
-        query_role_memberships(&mut client, &current_user).await.unwrap_or_else(|e| {
-            warn!("Postgres access-map: failed to query role memberships: {e}");
-            risk_notes.push(format!("Role membership enumeration failed: {e}"));
-            Vec::new()
-        });
+    let memberships = query_role_memberships(&mut client, &current_user).unwrap_or_else(|e| {
+        warn!("Postgres access-map: failed to query role memberships: {e}");
+        risk_notes.push(format!("Role membership enumeration failed: {e}"));
+        Vec::new()
+    });
 
     // ── 4. Database privileges ───────────────────────────────────────────────
     let db_privs = query_database_privileges(&mut client, &current_user, &mut risk_notes)
-        .await
         .unwrap_or_else(|e| {
             warn!("Postgres access-map: failed to query database privileges: {e}");
             risk_notes.push(format!("Database privilege enumeration failed: {e}"));
@@ -83,14 +81,13 @@ pub(super) async fn map_access_from_uri_with_policy(
 
     // ── 5. Table privileges (in current database) ────────────────────────────
     let table_privs = query_table_privileges(&mut client, &current_user, &mut risk_notes)
-        .await
         .unwrap_or_else(|e| {
             warn!("Postgres access-map: failed to query table privileges: {e}");
             risk_notes.push(format!("Table privilege enumeration failed: {e}"));
             Vec::new()
         });
 
-    client.close().await;
+    client.close_sync();
 
     // ── Build roles ──────────────────────────────────────────────────────────
     let mut roles = Vec::new();
@@ -279,32 +276,31 @@ struct TablePrivilege {
     privileges: Vec<String>,
 }
 
-async fn connect(pg_url: &str, lax_tls: bool, allow_internal_ips: bool) -> Result<PostgresClient> {
+fn connect(pg_url: &str, lax_tls: bool, allow_internal_ips: bool) -> Result<PostgresClient> {
     let cfg = parse_postgres_url(pg_url)?;
-    timeout(CONNECT_TIMEOUT, connect_client_with_policy(cfg, lax_tls, allow_internal_ips))
-        .await
-        .map_err(|_| anyhow!("Postgres connection timed out after {CONNECT_TIMEOUT:?}"))?
-        .map_err(|e| anyhow!("Postgres connection failed: {e}"))
+    let client = timeout_sync(CONNECT_TIMEOUT, move || {
+        connect_client_with_policy_sync(cfg, lax_tls, allow_internal_ips, Some(CONNECT_TIMEOUT))
+    })
+    .map_err(|_| anyhow!("Postgres connection timed out after {CONNECT_TIMEOUT:?}"))?
+    .map_err(|e| anyhow!("Postgres connection failed: {e}"))?;
+    client.set_io_timeout(effective_timeout(QUERY_TIMEOUT));
+    Ok(client)
 }
 
-async fn pg_query_one(
+fn pg_query_one(
     client: &mut PostgresClient,
     query: &str,
     params: &[&str],
 ) -> Result<Vec<Option<String>>> {
-    timeout(QUERY_TIMEOUT, client.query_one(query, params))
-        .await
-        .map_err(|_| anyhow!("Postgres query timed out after {QUERY_TIMEOUT:?}"))?
+    client.query_one_sync(query, params)
 }
 
-async fn pg_query(
+fn pg_query(
     client: &mut PostgresClient,
     query: &str,
     params: &[&str],
 ) -> Result<Vec<Vec<Option<String>>>> {
-    timeout(QUERY_TIMEOUT, client.query(query, params))
-        .await
-        .map_err(|_| anyhow!("Postgres query timed out after {QUERY_TIMEOUT:?}"))?
+    client.query_sync(query, params)
 }
 
 fn col_str(row: &[Option<String>], idx: usize) -> String {
@@ -315,22 +311,18 @@ fn col_bool(row: &[Option<String>], idx: usize) -> bool {
     row.get(idx).and_then(|v| v.as_deref()) == Some("t")
 }
 
-async fn query_scalar(client: &mut PostgresClient, query: &str) -> Result<String> {
-    let row = pg_query_one(client, query, &[]).await.context("query_scalar failed")?;
+fn query_scalar(client: &mut PostgresClient, query: &str) -> Result<String> {
+    let row = pg_query_one(client, query, &[]).context("query_scalar failed")?;
     Ok(col_str(&row, 0))
 }
 
-async fn query_role_attributes(
-    client: &mut PostgresClient,
-    username: &str,
-) -> Result<RoleAttributes> {
+fn query_role_attributes(client: &mut PostgresClient, username: &str) -> Result<RoleAttributes> {
     let row = pg_query_one(
         client,
         "SELECT rolsuper, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolinherit \
          FROM pg_roles WHERE rolname = $1",
         &[username],
     )
-    .await
     .context("Failed to query pg_roles")?;
 
     Ok(RoleAttributes {
@@ -344,10 +336,7 @@ async fn query_role_attributes(
     })
 }
 
-async fn query_role_memberships(
-    client: &mut PostgresClient,
-    username: &str,
-) -> Result<Vec<String>> {
+fn query_role_memberships(client: &mut PostgresClient, username: &str) -> Result<Vec<String>> {
     let rows = pg_query(
         client,
         "SELECT r.rolname FROM pg_roles r \
@@ -357,13 +346,12 @@ async fn query_role_memberships(
          LIMIT 500",
         &[username],
     )
-    .await
     .context("Failed to query role memberships")?;
 
     Ok(rows.iter().map(|r| col_str(r, 0)).collect())
 }
 
-async fn query_database_privileges(
+fn query_database_privileges(
     client: &mut PostgresClient,
     username: &str,
     risk_notes: &mut Vec<String>,
@@ -380,7 +368,6 @@ async fn query_database_privileges(
         ),
         &[],
     )
-    .await
     .context("Failed to query pg_database")?;
 
     if rows.len() > MAX_DATABASES {
@@ -409,9 +396,7 @@ async fn query_database_privileges(
                     has_database_privilege($1, $2, 'CREATE'), \
                     has_database_privilege($1, $2, 'TEMP')",
             &[username, &db_name],
-        )
-        .await
-        {
+        ) {
             Ok(r) => {
                 for (idx, priv_name) in ["CONNECT", "CREATE", "TEMP"].iter().enumerate() {
                     if col_bool(&r, idx) {
@@ -432,12 +417,12 @@ async fn query_database_privileges(
     Ok(results)
 }
 
-async fn query_table_privileges(
+fn query_table_privileges(
     client: &mut PostgresClient,
     username: &str,
     risk_notes: &mut Vec<String>,
 ) -> Result<Vec<TablePrivilege>> {
-    let current_db = query_scalar(client, "SELECT current_database()").await?;
+    let current_db = query_scalar(client, "SELECT current_database()")?;
 
     // Enumerate ordinary user tables (bounded), then ask PostgreSQL's effective-privilege function
     // for the complete table permission set in a single query per table.
@@ -453,7 +438,6 @@ async fn query_table_privileges(
         ),
         &[],
     )
-    .await
     .context("Failed to query pg_tables")?;
 
     if rows.len() > MAX_TABLES {
@@ -487,7 +471,6 @@ async fn query_table_privileges(
                     has_table_privilege($1, $2, 'TRIGGER')",
             &[username, &qualified],
         )
-        .await
         .with_context(|| format!("Failed to check privileges on {qualified}"))?;
         let mut privileges = Vec::new();
         for (idx, privilege) in TABLE_PRIVS.iter().enumerate() {

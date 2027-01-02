@@ -5,8 +5,7 @@ use crate::{
     path_selection::PathSelection,
 };
 use anyhow::{Context, Result};
-use futures::TryStreamExt;
-use tracing::{debug, warn};
+use log::{debug, warn};
 
 mod client;
 use client::{
@@ -31,7 +30,7 @@ fn version_disappeared(error: &StorageError) -> bool {
     matches!(error.status().map(|status| status.as_u16()), Some(404 | 412))
 }
 
-async fn download_current_object(
+fn download_current_object(
     client: &Client,
     bucket: &str,
     mut object: Object,
@@ -48,12 +47,11 @@ async fn download_current_object(
             object: object.name.clone(),
             generation: (object.generation > 0).then_some(object.generation),
         };
-        match client.download_streamed_object(&request).await {
-            Ok(stream) => {
-                futures::pin_mut!(stream);
+        match client.download_object_response(&request) {
+            Ok(mut response) => {
                 let mut data = Vec::new();
                 while let Some(chunk) =
-                    stream.try_next().await.context("Failed to read GCS object body")?
+                    response.chunk().context("Failed to read GCS object body")?
                 {
                     if max_object_bytes
                         .is_some_and(|limit| data.len() as u64 + chunk.len() as u64 > limit)
@@ -66,14 +64,23 @@ async fn download_current_object(
             }
             Err(error) if version_disappeared(&error) => {
                 if attempt == 1 {
-                    warn!(object = %object.name, "GCS object changed again while downloading; skipping it until the next scan");
+                    warn!(
+                        "GCS object changed again while downloading; skipping it until the next scan object={}",
+                        object.name
+                    );
                     return Ok(None);
                 }
-                debug!(object = %object.name, "Listed GCS generation disappeared; refreshing object metadata");
-                match client.get_object(&GetObjectRequest { generation: None, ..request }).await {
+                debug!(
+                    "Listed GCS generation disappeared; refreshing object metadata object={}",
+                    object.name
+                );
+                match client.get_object(&GetObjectRequest { generation: None, ..request }) {
                     Ok(current) => object = current,
                     Err(error) if version_disappeared(&error) => {
-                        warn!(object = %object.name, "GCS object disappeared after listing; skipping it until the next scan");
+                        warn!(
+                            "GCS object disappeared after listing; skipping it until the next scan object={}",
+                            object.name
+                        );
                         return Ok(None);
                     }
                     Err(error) => {
@@ -95,7 +102,7 @@ async fn download_current_object(
 /// Authentication is attempted via Application Default Credentials. When that
 /// fails and no explicit service account path was provided, the client falls
 /// back to anonymous access so public buckets can still be scanned.
-pub async fn visit_bucket_objects<F>(
+pub fn visit_bucket_objects<F>(
     bucket: &str,
     prefix: Option<&str>,
     service_account_path: Option<&Path>,
@@ -113,10 +120,9 @@ where
         None,
         visitor,
     )
-    .await
 }
 
-pub async fn visit_bucket_objects_selected<F>(
+pub fn visit_bucket_objects_selected<F>(
     bucket: &str,
     prefix: Option<&str>,
     service_account_path: Option<&Path>,
@@ -136,10 +142,9 @@ where
         ObjectScanOptions { cache_dir, max_object_bytes, ..Default::default() },
         visitor,
     )
-    .await
 }
 
-pub(crate) async fn visit_bucket_objects_with_options<F>(
+pub(crate) fn visit_bucket_objects_with_options<F>(
     bucket: &str,
     prefix: Option<&str>,
     service_account_path: Option<&Path>,
@@ -154,14 +159,13 @@ where
     let Some(selection) = selection.within_prefix(prefix) else { return Ok(()) };
     let config_result = if let Some(path) = service_account_path {
         let credentials = CredentialsFile::new_from_file(path.to_string_lossy().into_owned())
-            .await
             .with_context(|| {
                 format!("Failed to read GCS service account credentials from {}", path.display())
             })?;
 
-        ClientConfig::default().with_credentials(credentials).await
+        ClientConfig::default().with_credentials(credentials)
     } else {
-        ClientConfig::default().with_auth().await
+        ClientConfig::default().with_auth()
     };
 
     let config = match config_result {
@@ -179,11 +183,11 @@ where
         }
     };
 
-    visit_with_client_options(&Client::new(config), bucket, &selection, options, visitor).await
+    visit_with_client_options(&Client::new(config), bucket, &selection, options, visitor)
 }
 
 #[cfg(test)]
-async fn visit_with_client<F>(
+fn visit_with_client<F>(
     client: &Client,
     bucket: &str,
     selection: &PathSelection,
@@ -201,10 +205,9 @@ where
         ObjectScanOptions { cache_dir, max_object_bytes, ..Default::default() },
         visitor,
     )
-    .await
 }
 
-async fn visit_with_client_options<F>(
+fn visit_with_client_options<F>(
     client: &Client,
     bucket: &str,
     selection: &PathSelection,
@@ -242,7 +245,6 @@ where
 
             let mut response: ListObjectsResponse = client
                 .list_objects(&request)
-                .await
                 .with_context(|| format!("Failed to list objects in bucket {bucket}"))?;
 
             if !pending_replay.is_empty()
@@ -278,8 +280,7 @@ where
                             bucket,
                             object.clone(),
                             max_object_bytes,
-                        )
-                        .await?
+                        )?
                         else {
                             continue;
                         };
@@ -326,7 +327,6 @@ where
         };
         client
             .list_objects(&request)
-            .await
             .with_context(|| format!("Failed to verify access to bucket {bucket}"))?;
         for key in std::mem::take(&mut pending_replay) {
             visitor(key.clone(), cache.read(&key)?)?;
@@ -373,7 +373,7 @@ mod tests {
         let mut metadata = object("secret.env", i64::MAX);
         metadata["etag"] = json!("fixture-etag");
         metadata["updated"] = json!("2024-01-01T00:00:00Z");
-        let parsed: Object = serde_json::from_value(metadata.clone()).unwrap();
+        let parsed = Object::from_value(&metadata).unwrap();
         assert_eq!(parsed.updated.unwrap().as_second(), 1_704_067_200);
         let version = object_version(&parsed);
         assert_eq!(version.identity.as_deref(), Some("9223372036854775807"));
@@ -382,12 +382,12 @@ mod tests {
 
         metadata["generation"] = json!("0");
         metadata["size"] = json!("-1");
-        let version = object_version(&serde_json::from_value(metadata.clone()).unwrap());
+        let version = object_version(&Object::from_value(&metadata).unwrap());
         assert_eq!(version.identity.as_deref(), Some("fixture-etag"));
         assert_eq!(version.size, None);
 
         metadata.as_object_mut().unwrap().remove("generation");
-        assert!(serde_json::from_value::<Object>(metadata).is_err());
+        assert!(Object::from_value(&metadata).is_err());
     }
 
     #[tokio::test]
@@ -433,7 +433,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         assert_eq!(seen, [(key, b"secret".to_vec())]);
         let requests = server.received_requests().await.unwrap();
@@ -491,7 +490,7 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
-            let config = ClientConfig::default().with_credentials(credentials).await.unwrap();
+            let config = ClientConfig::default().with_credentials(credentials).unwrap();
             let client = Client::new(ClientConfig { storage_endpoint: server.uri(), ..config });
             let mut seen = Vec::new();
             visit_with_client(
@@ -505,7 +504,6 @@ mod tests {
                     Ok(())
                 },
             )
-            .await
             .unwrap();
             assert_eq!(seen, [("secret.env".into(), b"secret".to_vec())]);
         }
@@ -543,13 +541,12 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let config = ClientConfig::default().with_credentials(credentials).await.unwrap();
+        let config = ClientConfig::default().with_credentials(credentials).unwrap();
         let client = Client::new(ClientConfig { storage_endpoint: server.uri(), ..config });
         let error =
             visit_with_client(&client, "bucket", &PathSelection::default(), None, None, |_, _| {
                 panic!("an expired credential must not visit objects anonymously")
             })
-            .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("GCS token source failed"));
     }
@@ -573,7 +570,6 @@ mod tests {
             None,
             |_, _| panic!("an empty listing must not visit objects"),
         )
-        .await
         .unwrap();
     }
 
@@ -611,7 +607,6 @@ mod tests {
                 None,
                 |_, _| Ok(())
             )
-            .await
             .is_err()
         );
         server.verify().await;
@@ -643,7 +638,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         assert_eq!(keys, ["configs/first.env", "configs/second.env"]);
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
@@ -675,7 +669,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         assert_eq!(bodies, [b"secret".to_vec(), b"new secret".to_vec()]);
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
@@ -700,7 +693,6 @@ mod tests {
             None,
             |_, _| Ok(()),
         )
-        .await
         .unwrap_err();
         assert!(error.to_string().contains("repeated"));
     }
@@ -754,7 +746,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         assert_eq!(
             seen,
@@ -782,7 +773,6 @@ mod tests {
             None,
             |_, _| Ok(()),
         )
-        .await
         .unwrap();
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
@@ -819,7 +809,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         assert_eq!(
             seen,
@@ -860,7 +849,6 @@ mod tests {
             Some(10),
             |_, _| panic!("oversized replacement must not be visited"),
         )
-        .await
         .unwrap();
         assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
@@ -897,7 +885,6 @@ mod tests {
             None,
             |_, _| panic!("unstable object must not be visited"),
         )
-        .await
         .unwrap();
         server.verify().await;
         server.reset().await;
@@ -922,7 +909,6 @@ mod tests {
                 None,
                 |_, _| Ok(())
             )
-            .await
             .is_err()
         );
     }
@@ -952,7 +938,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let config_a = ClientConfig::default().with_credentials(creds_a).await.unwrap();
+        let config_a = ClientConfig::default().with_credentials(creds_a).unwrap();
         let client_a = Client::new(ClientConfig { storage_endpoint: server.uri(), ..config_a });
 
         Mock::given(path("/storage/v1/b/bucket/o"))
@@ -985,7 +971,6 @@ mod tests {
                 None,
                 |_, _| Ok(()),
             )
-            .await
             .is_err()
         );
         server.verify().await;
@@ -1010,7 +995,6 @@ mod tests {
                     Ok(())
                 },
             )
-            .await
             .is_err()
         );
         assert!(replayed.is_empty());
@@ -1035,7 +1019,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         assert!(anon_seen.is_empty());
     }

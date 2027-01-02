@@ -58,11 +58,9 @@ Best when you want Kingfisher scanning inside a Rust, Python, or Node.js applica
 - Install `kingfisher-secret-scanner` and import `kingfisher_sdk` for Python.
 - For JavaScript/TypeScript, the `kingfisher-secret-scanner` npm SDK is versioned
   independently of the CLI, Python SDK, and Rust crates. The prepared stable
-  release is **1.1.5**. The SDK calls the same Rust crates in process through Node-API.
-- For Python services, prewarm the compiled rule cache during image construction
-  with the same SDK wheel, rules and confidence used at startup. Give the runtime account ownership
-  of both the directory and files; `COPY --chown` supports root builds with a
-  non-root service. See the [container prewarming guide](../reference/python-bindings.md#prewarm-a-container-image-for-a-non-root-service).
+  release is **1.1.6**. The SDK calls the same Rust crates in process through Node-API.
+- For Python services, reuse a scanner in each process. The engine compiles
+  rules in memory and runs in a [read-only container](../reference/python-bindings.md#run-a-non-root-service-in-a-read-only-container).
 - Compose local input enumeration and extraction explicitly; detection stays offline,
   while validation and revocation are separate calls.
 

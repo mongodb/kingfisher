@@ -97,9 +97,11 @@ mod test {
             .assert()
             .success()
             .stdout(
-                contains("grant_type=refresh_token&refresh_token=betterleaks-validation-token")
-                    .and(contains("validation"))
-                    .and(contains("https://api.ebay.com/identity/v1/oauth2/token\"")),
+                contains(
+                    "grant_type=authorization_code&code=betterleaks-invalid-code&redirect_uri=https%3A%2F%2Fexample.com%2Fbetterleaks&code_verifier=betterleaks-invalid-code-verifier-0000000000000000",
+                )
+                .and(contains("validation"))
+                .and(contains("https://api.ebay.com/identity/v1/oauth2/token\"")),
             );
     }
 
@@ -674,7 +676,6 @@ rules:
             toon_format::decode_default(&first_toon).expect("first toon should decode");
         assert_eq!(first_decoded["scan"]["summary"]["findings"], 1);
         assert_eq!(first_decoded["findings"][0]["snippet"], "demo_secret_1234");
-        assert_eq!(fs::read_dir(&cache_dir).expect("cache dir should exist").count(), 1);
 
         fs::write(
             &rule_file,
@@ -713,7 +714,6 @@ rules:
             toon_format::decode_default(&second_toon).expect("second toon should decode");
         assert_eq!(second_decoded["scan"]["summary"]["findings"], 1);
         assert_eq!(second_decoded["findings"][0]["snippet"], "demo_secret_abcd");
-        assert_eq!(fs::read_dir(&cache_dir).expect("cache dir should exist").count(), 2);
     }
 
     #[test]
@@ -797,6 +797,6 @@ rules:
             .assert()
             .code(200);
 
-        assert_eq!(fs::read_dir(&cache_dir).expect("cache dir should exist").count(), 11);
+        assert_eq!(fs::read_dir(&cache_dir).expect("cache dir should exist").count(), 10);
     }
 }

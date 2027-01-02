@@ -1,13 +1,11 @@
 //! Compact English BIP-39 mnemonic validation and PBKDF2-HMAC-SHA512 seed derivation.
 //!
-//! Uses a gzip-compressed canonical English wordlist (lazy-decompressed on first use)
-//! alongside the workspace's existing `sha2` and `aws-lc-rs` crates, avoiding the
-//! separate `bip39` + `bitcoin_hashes` dependency stack.
+//! Uses a compressed canonical English wordlist (lazy-decompressed on first use)
+//! alongside `aws-lc-rs`, avoiding the separate `bip39` + `bitcoin_hashes` dependency stack.
 
-use std::{io::Read, num::NonZeroU32, sync::OnceLock};
+use std::{num::NonZeroU32, sync::OnceLock};
 
-use flate2::read::GzDecoder;
-use sha2::{Digest, Sha256};
+use aws_lc_rs::digest::{self, SHA256};
 use zeroize::Zeroizing;
 
 /// Upper bound matching the maximum length of a valid 24-word English BIP-39 phrase with
@@ -18,8 +16,6 @@ const WORD_COUNT: usize = 2048;
 const MAX_WORDS: usize = 24;
 const PBKDF2_ITERATIONS: u32 = 2048;
 
-static ENGLISH_WORDLIST_GZ: &[u8] = include_bytes!("../data/bip39-english.txt.gz");
-
 struct WordList {
     packed: String,
     offsets: Vec<u16>,
@@ -29,9 +25,10 @@ impl WordList {
     fn load() -> &'static Self {
         static CACHE: OnceLock<WordList> = OnceLock::new();
         CACHE.get_or_init(|| {
-            let mut decoder = GzDecoder::new(ENGLISH_WORDLIST_GZ);
-            let mut raw = String::with_capacity(13_200);
-            decoder.read_to_string(&mut raw).expect("embedded BIP-39 English wordlist is valid gz");
+            let bytes = crate::defaults::read_rules_asset(crate::defaults::ASSET_BIP39_ENGLISH)
+                .expect("embedded BIP-39 English wordlist is valid xz");
+            let raw =
+                String::from_utf8(bytes).expect("embedded BIP-39 English wordlist is valid UTF-8");
 
             let mut packed = String::with_capacity(11_100);
             let mut offsets = Vec::with_capacity(WORD_COUNT + 1);
@@ -101,9 +98,9 @@ fn parse_english_indices(input: &str) -> Option<(Zeroizing<[u16; MAX_WORDS]>, us
 
     let checksum_bits = count / 3;
     let entropy_bytes = checksum_bits * 4;
-    let digest = Sha256::digest(&packed[..entropy_bytes]);
+    let digest = digest::digest(&SHA256, &packed[..entropy_bytes]);
     let mask = 0xFFu8 << (8 - checksum_bits);
-    if (packed[entropy_bytes] & mask) != (digest[0] & mask) {
+    if (packed[entropy_bytes] & mask) != (digest.as_ref()[0] & mask) {
         return None;
     }
 
@@ -159,14 +156,14 @@ mod tests {
         // Official BIP-39 seed for empty passphrase ("")
         let seed = english_mnemonic_to_seed(phrase, "").expect("valid mnemonic");
         assert_eq!(
-            hex::encode(seed.as_slice()),
+            kingfisher_core::hex::encode(seed.as_slice()),
             "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4"
         );
 
         // Official BIP-39 seed for passphrase "TREZOR"
         let seed_trezor = english_mnemonic_to_seed(phrase, "TREZOR").expect("valid mnemonic");
         assert_eq!(
-            hex::encode(seed_trezor.as_slice()),
+            kingfisher_core::hex::encode(seed_trezor.as_slice()),
             "c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e53495531f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04"
         );
 

@@ -8,7 +8,8 @@ can affect the CLI, [Python SDK](../../python/AGENTS.md) and
 
 ## Design Expectations
 
-- Keep the public API centered on `Scanner`, `ScannerConfig`, `Finding`, and `ScannerPool`.
+- Keep the public API centered on `Scanner`, `ScannerConfig`, `Finding`, `ScannerPool`,
+  and offline `redact::{Redactor, StreamOptions}`.
 - Prefer small, composable changes over broad API reshaping.
 - Avoid pulling binary-crate concerns into this crate unless they are truly reusable.
 - Re-export shared types from `kingfisher-core` and `kingfisher-rules` only when it materially improves embedding ergonomics.
@@ -19,8 +20,8 @@ can affect the CLI, [Python SDK](../../python/AGENTS.md) and
 - Gate validators and revokers behind `validation`. Legacy provider feature
   names enable the entire feature. Preserve explicit provider operations.
 - Use `context` for CLI detection policies, `git` for local Git enumeration,
-  `archives` for archive expansion and `extraction` for SQLite, bytecode and PDF
-  support. The latter also enables `archives`. Keep `__cli-internals` private
+  `archives` for archive expansion and `extraction` for SQLite, bytecode, `.hprof`
+  and PDF support. The latter also enables `archives`. Keep `__cli-internals` private
   to CLI integration. Check [Cargo.toml](Cargo.toml) for feature dependencies.
 
 ## API Stability
@@ -46,10 +47,15 @@ can affect the CLI, [Python SDK](../../python/AGENTS.md) and
 - Preserve the crate's focus on efficient multi-pattern scanning.
 - Be cautious with allocations, duplicate conversions, and cross-thread contention in hot paths.
 - Keep scanner-pool and primitive changes benchmark-minded, even when benchmarks are not run in the current task.
+- Keep `redact::Redactor` strictly offline, streaming line-by-line by default with bounded
+  parallel workers (`StreamOptions::jobs`), exact output ordering, immediate live-pipe
+  flushing, bounded per-worker `RuleScratch` caches, and strict line-isolated confirmation
+  when batch-prefiltering dense chunks via `Gate::scan_regions_into`.
 
 ## Validation
 
-- Run the narrowest relevant tests first for scanner changes.
+- Run the narrowest relevant tests first for scanner changes (for example
+  `cargo test -p kingfisher-scanner --test redact` for offline redaction changes).
 - The README doubles as crate-level rustdoc. Run
   `cargo test --locked -p kingfisher-scanner --doc` and add
   `--features context,validation` for the optional examples.

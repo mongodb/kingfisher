@@ -26,6 +26,16 @@ impl ResourceLimits {
     pub fn reader<R: Read>(self, reader: R, limit: u64) -> LimitedReader<R> {
         LimitedReader { inner: reader, remaining: self.limit(limit) }
     }
+
+    #[inline(never)]
+    pub fn read_to_end_limited(
+        self,
+        reader: &mut dyn Read,
+        limit: u64,
+        buf: &mut Vec<u8>,
+    ) -> io::Result<usize> {
+        self.reader(reader, limit).read_to_end(buf)
+    }
 }
 
 pub struct LimitedReader<R> {

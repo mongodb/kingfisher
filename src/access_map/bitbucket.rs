@@ -1,10 +1,8 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, anyhow};
-use reqwest::{Client, Url};
-use tracing::warn;
-
-use crate::cli::commands::access_map::AccessMapArgs;
+use kingfisher_scanner::validation::http_client::{Client, Url};
+use log::warn;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
@@ -39,21 +37,11 @@ struct BitbucketWorkspacePermission {
     workspace: Option<BitbucketWorkspace>,
 }
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = super::read_credential_file(
-        args,
-        "Bitbucket token",
-        "Bitbucket access-map requires a validated token from scan results",
-    )?;
-
-    map_access_from_token(&token).await
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+    map_access_from_token_at(token, BITBUCKET_API, MAX_PAGES)
 }
 
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_at(token, BITBUCKET_API, MAX_PAGES).await
-}
-
-async fn map_access_from_token_at(
+fn map_access_from_token_at(
     token: &str,
     api_base: &str,
     max_pages: usize,
@@ -70,8 +58,7 @@ async fn map_access_from_token_at(
         "Bitbucket access-map: failed to fetch user info",
         "Bitbucket access-map: user lookup failed with",
         "Bitbucket access-map: invalid user JSON",
-    )
-    .await?;
+    )?;
     let user = BitbucketUser {
         display_name: super::json_string(&user_val, "display_name"),
         username: super::json_string(&user_val, "username"),
@@ -102,7 +89,7 @@ async fn map_access_from_token_at(
 
     // Enumerate workspace memberships and permissions.
     let (workspace_perms, workspace_note) =
-        list_workspace_permissions(&client, api_base, &base_origin, token, max_pages).await;
+        list_workspace_permissions(&client, api_base, &base_origin, token, max_pages);
     if let Some(note) = workspace_note {
         risk_notes.push(note);
     }
@@ -144,7 +131,7 @@ async fn map_access_from_token_at(
 
     // Enumerate accessible repositories.
     let (repos, repo_note) =
-        list_accessible_repos(&client, api_base, &base_origin, token, max_pages).await;
+        list_accessible_repos(&client, api_base, &base_origin, token, max_pages);
     if let Some(note) = repo_note {
         risk_notes.push(note);
     }
@@ -239,7 +226,7 @@ fn validate_next_page_url(base_origin: &Url, next_url: &str) -> Result<Url> {
     Ok(parsed)
 }
 
-async fn list_paginated<T, F>(
+fn list_paginated<T, F>(
     client: &Client,
     first_url: String,
     base_origin: &Url,
@@ -265,9 +252,7 @@ where
             &format!("Bitbucket access-map: failed to list {kind}"),
             &format!("Bitbucket access-map: {kind} enumeration failed with"),
             &format!("Bitbucket access-map: invalid {kind} JSON"),
-        )
-        .await
-        {
+        ) {
             Ok(page_json) => page_json,
             Err(err) => {
                 let note = if page == 1 {
@@ -335,7 +320,7 @@ where
     (items, None)
 }
 
-async fn list_accessible_repos(
+fn list_accessible_repos(
     client: &Client,
     api_base: &str,
     base_origin: &Url,
@@ -355,10 +340,9 @@ async fn list_accessible_repos(
             slug: super::json_string(item, "slug"),
         },
     )
-    .await
 }
 
-async fn list_workspace_permissions(
+fn list_workspace_permissions(
     client: &Client,
     api_base: &str,
     base_origin: &Url,
@@ -384,7 +368,6 @@ async fn list_workspace_permissions(
             }
         },
     )
-    .await
 }
 
 fn derive_severity(
@@ -438,7 +421,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let result = map_access_from_token_at("bb-token", &server.uri(), 5).await.unwrap();
+        let result = map_access_from_token_at("bb-token", &server.uri(), 5).unwrap();
         assert!(
             result.risk_notes.iter().any(|n| n.contains("workspace permission enumeration failed")),
             "risk_notes: {:?}",
@@ -500,7 +483,7 @@ mod tests {
             .mount(&second_origin)
             .await;
 
-        let result = map_access_from_token_at("bb-token", &origin.uri(), 2).await.unwrap();
+        let result = map_access_from_token_at("bb-token", &origin.uri(), 2).unwrap();
         assert!(
             second_origin.received_requests().await.unwrap().is_empty(),
             "Bitbucket pagination must never follow cross-origin next URLs"

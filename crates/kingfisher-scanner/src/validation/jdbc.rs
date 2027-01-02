@@ -1,10 +1,10 @@
 use anyhow::{Context, Result, anyhow};
 use http::StatusCode;
-use tracing::debug;
-use url::Url;
+use kingfisher_core::url::Url;
+use log::debug;
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::{host_scheduler::HostScheduler, postgres};
+use super::{host_scheduler::HostScheduler, http_client, postgres};
 
 /// Result of attempting to validate a JDBC connection string.
 pub struct JdbcValidationOutcome {
@@ -24,10 +24,24 @@ pub async fn validate_jdbc(
     lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<JdbcValidationOutcome> {
-    validate_jdbc_with_scheduler(jdbc_conn, lax_tls, allow_internal_ips, None).await
+    let jdbc_conn = jdbc_conn.to_string();
+    http_client::spawn_blocking_future(move || {
+        validate_jdbc_sync(&jdbc_conn, lax_tls, allow_internal_ips)
+    })
+    .await
 }
 
-pub(crate) async fn validate_jdbc_with_scheduler(
+/// Synchronous counterpart to [`validate_jdbc`].
+#[doc(hidden)]
+pub fn validate_jdbc_sync(
+    jdbc_conn: &str,
+    lax_tls: bool,
+    allow_internal_ips: bool,
+) -> Result<JdbcValidationOutcome> {
+    validate_jdbc_with_scheduler_sync(jdbc_conn, lax_tls, allow_internal_ips, None)
+}
+
+pub(crate) fn validate_jdbc_with_scheduler_sync(
     jdbc_conn: &str,
     lax_tls: bool,
     allow_internal_ips: bool,
@@ -48,7 +62,6 @@ pub(crate) async fn validate_jdbc_with_scheduler(
     match subprotocol_lower.as_str() {
         "postgres" | "postgresql" | "postgis" => {
             validate_postgres_jdbc(subname, lax_tls, allow_internal_ips, host_scheduler)
-                .await
                 .context("Postgres JDBC validation failed")
         }
         other => {
@@ -65,20 +78,19 @@ pub(crate) async fn validate_jdbc_with_scheduler(
     }
 }
 
-async fn validate_postgres_jdbc(
+fn validate_postgres_jdbc(
     subname: &str,
     lax_tls: bool,
     allow_internal_ips: bool,
     host_scheduler: Option<&HostScheduler>,
 ) -> Result<JdbcValidationOutcome> {
     let normalized = normalize_postgres_url(subname)?;
-    let (ok, meta) = postgres::validate_postgres_with_scheduler(
+    let (ok, meta) = postgres::validate_postgres_with_scheduler_sync(
         &normalized,
         lax_tls,
         allow_internal_ips,
         host_scheduler,
-    )
-    .await?;
+    )?;
 
     let mut message = if ok {
         "JDBC Postgres connection is valid.".to_string()
@@ -143,10 +155,12 @@ fn normalize_postgres_url(subname: &str) -> Result<String> {
     }
 
     if let Some(user) = user {
-        url.set_username(&user).map_err(|_| anyhow!("Failed to apply Postgres username"))?;
+        let escaped = user.replace('%', "%25");
+        url.set_username(&escaped).map_err(|_| anyhow!("Failed to apply Postgres username"))?;
     }
     if let Some(password) = password {
-        url.set_password(Some(&password))
+        let escaped = password.replace('%', "%25");
+        url.set_password(Some(&escaped))
             .map_err(|_| anyhow!("Failed to apply Postgres password"))?;
     }
 
@@ -157,12 +171,15 @@ fn normalize_postgres_url(subname: &str) -> Result<String> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn rejects_private_ipv4_host() {
-        let outcome =
-            validate_jdbc("jdbc:postgresql://10.0.0.1:5432/app?user=u&password=p", false, false)
-                .await
-                .unwrap();
+    #[test]
+    fn rejects_private_ipv4_host() {
+        let outcome = validate_jdbc_with_scheduler_sync(
+            "jdbc:postgresql://10.0.0.1:5432/app?user=u&password=p",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
         assert!(!outcome.valid);
         assert_eq!(outcome.status, StatusCode::CONTINUE);
         assert!(
@@ -172,30 +189,33 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn rejects_link_local_metadata_host() {
+    #[test]
+    fn rejects_link_local_metadata_host() {
         // 169.254.0.0/16 is additionally caught by the Postgres validator's own
         // legacy link-local check, so only assert that it is refused — not which
         // of the two gates refused it.
-        let outcome = validate_jdbc(
+        let outcome = validate_jdbc_with_scheduler_sync(
             "jdbc:postgresql://169.254.169.254:5432/app?user=u&password=p",
             false,
             false,
+            None,
         )
-        .await
         .unwrap();
         assert!(!outcome.valid);
         assert_eq!(outcome.status, StatusCode::CONTINUE);
     }
 
-    #[tokio::test]
-    async fn rejects_rfc1918_host_that_the_legacy_check_missed() {
+    #[test]
+    fn rejects_rfc1918_host_that_the_legacy_check_missed() {
         // 192.168.0.0/16 is not loopback, not unspecified, and not link-local,
         // so before the SSRF gate this connection string was dialed for real.
-        let outcome =
-            validate_jdbc("jdbc:postgresql://192.168.1.5:5432/app?user=u&password=p", false, false)
-                .await
-                .unwrap();
+        let outcome = validate_jdbc_with_scheduler_sync(
+            "jdbc:postgresql://192.168.1.5:5432/app?user=u&password=p",
+            false,
+            false,
+            None,
+        )
+        .unwrap();
         assert!(!outcome.valid);
         assert_eq!(outcome.status, StatusCode::CONTINUE);
         assert!(

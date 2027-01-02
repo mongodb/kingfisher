@@ -8,25 +8,146 @@
 use std::{io::Read, sync::LazyLock};
 
 use anyhow::{Context, Result, ensure};
-use flate2::read::GzDecoder;
+use kingfisher_core::fx_hash::FxHashMap;
+use lzma_rust2::XzReader;
+#[cfg(test)]
 use regex::Regex;
-use rustc_hash::FxHashMap;
 
 #[path = "../build_support/tokenizer_data.rs"]
 mod data;
 
-const VOCABULARY: &[u8] = include_bytes!("../data/cl100k-base.bin.gz");
+const VOCABULARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cl100k-base.bin.xz"));
 
-// Equivalent to cl100k's splitting pattern without possessive quantifiers or lookahead:
-// `'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s`
-// The four whitespace branches (`\s++$|\s*[\r\n]|\s+(?!\S)|\s`) are disjoint from the
-// first four branches and handled directly on each `\s+` match in `split_next`.
-const SPLIT_PATTERN: &str =
-    r"(?i:'(?:[sdmt]|ll|ve|re))|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s+";
+// Code points where Rust's `char::is_alphabetic` (`Alphabetic` property) is true but
+// Unicode General Category `Letter` (`\p{L}`, matching `tiktoken-rs` / `regex-syntax`
+// Unicode 16.0) is false (`Other_Alphabetic`, `Nl`, and Unicode 17.0/18.0 additions).
+#[rustfmt::skip]
+const ALPHABETIC_NON_LETTER: &[(u32, u32)] = &[
+    (0x0345, 0x0345), (0x0363, 0x036F), (0x0558, 0x0558), (0x058B, 0x058C),
+    (0x05B0, 0x05BD), (0x05BF, 0x05BF), (0x05C1, 0x05C2), (0x05C4, 0x05C5),
+    (0x05C7, 0x05C9), (0x0610, 0x061A), (0x064B, 0x0657), (0x0659, 0x065F),
+    (0x0670, 0x0670), (0x06D6, 0x06DC), (0x06E1, 0x06E4), (0x06E7, 0x06E8),
+    (0x06ED, 0x06ED), (0x0711, 0x0711), (0x0730, 0x073F), (0x07A6, 0x07B0),
+    (0x0816, 0x0817), (0x081B, 0x0823), (0x0825, 0x0827), (0x0829, 0x082C),
+    (0x088F, 0x088F), (0x0897, 0x0897), (0x08D4, 0x08DF), (0x08E3, 0x08E9),
+    (0x08F0, 0x0903), (0x093A, 0x093B), (0x093E, 0x094C), (0x094E, 0x094F),
+    (0x0955, 0x0957), (0x0962, 0x0963), (0x0981, 0x0983), (0x09BE, 0x09C4),
+    (0x09C7, 0x09C8), (0x09CB, 0x09CC), (0x09D7, 0x09D7), (0x09E2, 0x09E3),
+    (0x0A01, 0x0A03), (0x0A3E, 0x0A42), (0x0A47, 0x0A48), (0x0A4B, 0x0A4C),
+    (0x0A51, 0x0A51), (0x0A70, 0x0A71), (0x0A75, 0x0A75), (0x0A81, 0x0A83),
+    (0x0ABE, 0x0AC5), (0x0AC7, 0x0AC9), (0x0ACB, 0x0ACC), (0x0AE2, 0x0AE3),
+    (0x0AFA, 0x0AFC), (0x0B01, 0x0B03), (0x0B3E, 0x0B44), (0x0B47, 0x0B48),
+    (0x0B4B, 0x0B4C), (0x0B56, 0x0B57), (0x0B62, 0x0B63), (0x0B82, 0x0B82),
+    (0x0BBE, 0x0BC2), (0x0BC6, 0x0BC8), (0x0BCA, 0x0BCC), (0x0BD7, 0x0BD7),
+    (0x0C00, 0x0C04), (0x0C3E, 0x0C44), (0x0C46, 0x0C48), (0x0C4A, 0x0C4C),
+    (0x0C55, 0x0C56), (0x0C5C, 0x0C5C), (0x0C62, 0x0C63), (0x0C81, 0x0C83),
+    (0x0CBE, 0x0CC4), (0x0CC6, 0x0CC8), (0x0CCA, 0x0CCC), (0x0CD5, 0x0CD6),
+    (0x0CDC, 0x0CDC), (0x0CE2, 0x0CE3), (0x0CF3, 0x0CF3), (0x0D00, 0x0D03),
+    (0x0D3E, 0x0D44), (0x0D46, 0x0D48), (0x0D4A, 0x0D4C), (0x0D57, 0x0D57),
+    (0x0D62, 0x0D63), (0x0D81, 0x0D83), (0x0DCF, 0x0DD4), (0x0DD6, 0x0DD6),
+    (0x0DD8, 0x0DDF), (0x0DF2, 0x0DF3), (0x0E31, 0x0E31), (0x0E34, 0x0E3A),
+    (0x0E4D, 0x0E4D), (0x0EB1, 0x0EB1), (0x0EB4, 0x0EB9), (0x0EBB, 0x0EBC),
+    (0x0ECD, 0x0ECD), (0x0F71, 0x0F83), (0x0F8D, 0x0F97), (0x0F99, 0x0FBC),
+    (0x102B, 0x1036), (0x1038, 0x1038), (0x103B, 0x103E), (0x1056, 0x1059),
+    (0x105E, 0x1060), (0x1062, 0x1064), (0x1067, 0x106D), (0x1071, 0x1074),
+    (0x1082, 0x108D), (0x108F, 0x108F), (0x109A, 0x109D), (0x16EE, 0x16F0),
+    (0x1712, 0x1713), (0x1732, 0x1733), (0x1752, 0x1753), (0x1772, 0x1773),
+    (0x17B6, 0x17C8), (0x1885, 0x1886), (0x18A9, 0x18A9), (0x1920, 0x192B),
+    (0x1930, 0x1938), (0x1A17, 0x1A1B), (0x1A55, 0x1A5E), (0x1A61, 0x1A74),
+    (0x1ABF, 0x1AC0), (0x1ACC, 0x1ACE), (0x1B00, 0x1B04), (0x1B35, 0x1B43),
+    (0x1B80, 0x1B82), (0x1BA1, 0x1BA9), (0x1BAC, 0x1BAD), (0x1BE7, 0x1BF1),
+    (0x1C24, 0x1C36), (0x1DD3, 0x1DF4), (0x208F, 0x208F), (0x209D, 0x209F),
+    (0x2160, 0x2182), (0x2185, 0x2188), (0x24B6, 0x24E9), (0x2DE0, 0x2DFF),
+    (0x3007, 0x3007), (0x3021, 0x3029), (0x3038, 0x303A), (0xA674, 0xA67B),
+    (0xA69E, 0xA69F), (0xA6E6, 0xA6EF), (0xA7CE, 0xA7CF), (0xA7D2, 0xA7D2),
+    (0xA7D4, 0xA7D4), (0xA7DD, 0xA7DD), (0xA7E2, 0xA7E2), (0xA7F1, 0xA7F1),
+    (0xA802, 0xA802), (0xA80B, 0xA80B), (0xA823, 0xA827), (0xA880, 0xA881),
+    (0xA8B4, 0xA8C3), (0xA8C5, 0xA8C5), (0xA8FF, 0xA8FF), (0xA926, 0xA92A),
+    (0xA947, 0xA952), (0xA980, 0xA983), (0xA9B4, 0xA9BF), (0xA9E5, 0xA9E5),
+    (0xAA29, 0xAA36), (0xAA43, 0xAA43), (0xAA4C, 0xAA4D), (0xAA7B, 0xAA7D),
+    (0xAAB0, 0xAAB0), (0xAAB2, 0xAAB4), (0xAAB7, 0xAAB8), (0xAABE, 0xAABE),
+    (0xAAEB, 0xAAEF), (0xAAF5, 0xAAF5), (0xAB6C, 0xAB6D), (0xABE3, 0xABEA),
+    (0xFB1E, 0xFB1E), (0x10140, 0x10174), (0x10341, 0x10341), (0x1034A, 0x1034A),
+    (0x10376, 0x1037A), (0x103D1, 0x103D5), (0x107BB, 0x107BF), (0x10940, 0x10959),
+    (0x10A01, 0x10A03), (0x10A05, 0x10A06), (0x10A0C, 0x10A0F), (0x10D24, 0x10D27),
+    (0x10D69, 0x10D69), (0x10EAB, 0x10EAC), (0x10EC5, 0x10EC7), (0x10ECB, 0x10ECD),
+    (0x10ED9, 0x10EEE), (0x10EF3, 0x10EF3), (0x10EF5, 0x10EF5), (0x10EF7, 0x10EF8),
+    (0x10EFA, 0x10EFC), (0x11000, 0x11002), (0x11038, 0x11045), (0x11073, 0x11074),
+    (0x11080, 0x11082), (0x110B0, 0x110B8), (0x110C2, 0x110C2), (0x11100, 0x11102),
+    (0x11127, 0x11132), (0x11145, 0x11146), (0x11180, 0x11182), (0x111B3, 0x111BF),
+    (0x111CE, 0x111CF), (0x1122C, 0x11234), (0x11237, 0x11237), (0x1123E, 0x1123E),
+    (0x11241, 0x11241), (0x112DF, 0x112E8), (0x11300, 0x11303), (0x1133E, 0x11344),
+    (0x11347, 0x11348), (0x1134B, 0x1134C), (0x11357, 0x11357), (0x11362, 0x11363),
+    (0x113B8, 0x113C0), (0x113C2, 0x113C2), (0x113C5, 0x113C5), (0x113C7, 0x113CA),
+    (0x113CC, 0x113CD), (0x11435, 0x11441), (0x11443, 0x11445), (0x114B0, 0x114C1),
+    (0x115AF, 0x115B5), (0x115B8, 0x115BE), (0x115DC, 0x115DD), (0x11630, 0x1163E),
+    (0x11640, 0x11640), (0x116AB, 0x116B5), (0x1171D, 0x1172A), (0x1182C, 0x11838),
+    (0x11930, 0x11935), (0x11937, 0x11938), (0x1193B, 0x1193C), (0x11940, 0x11940),
+    (0x11942, 0x11942), (0x119D1, 0x119D7), (0x119DA, 0x119DF), (0x119E4, 0x119E4),
+    (0x11A01, 0x11A0A), (0x11A35, 0x11A39), (0x11A3B, 0x11A3E), (0x11A51, 0x11A5B),
+    (0x11A8A, 0x11A97), (0x11B0A, 0x11B0A), (0x11B60, 0x11B67), (0x11C2F, 0x11C36),
+    (0x11C38, 0x11C3E), (0x11C92, 0x11CA7), (0x11CA9, 0x11CB6), (0x11D31, 0x11D36),
+    (0x11D3A, 0x11D3A), (0x11D3C, 0x11D3D), (0x11D3F, 0x11D41), (0x11D43, 0x11D43),
+    (0x11D47, 0x11D47), (0x11D8A, 0x11D8E), (0x11D90, 0x11D91), (0x11D93, 0x11D96),
+    (0x11DB0, 0x11DDB), (0x11DF0, 0x11DF1), (0x11EF3, 0x11EF6), (0x11F00, 0x11F01),
+    (0x11F03, 0x11F03), (0x11F34, 0x11F3A), (0x11F3E, 0x11F40), (0x12400, 0x1246F),
+    (0x12475, 0x1247F), (0x12550, 0x12686), (0x1611E, 0x1612E), (0x16EA0, 0x16EB8),
+    (0x16EBB, 0x16ED3), (0x16F4F, 0x16F4F), (0x16F51, 0x16F87), (0x16F8F, 0x16F92),
+    (0x16FF0, 0x16FF6), (0x187F8, 0x187FF), (0x18CD6, 0x18CDA), (0x18D09, 0x18D20),
+    (0x18D80, 0x18DF2), (0x18E00, 0x19191), (0x191A0, 0x191D2), (0x1B123, 0x1B128),
+    (0x1B168, 0x1B168), (0x1BC9E, 0x1BC9E), (0x1D6A6, 0x1D6A6), (0x1DF1F, 0x1DF24),
+    (0x1DF2B, 0x1DF81), (0x1DF90, 0x1DF96), (0x1DFCD, 0x1E006), (0x1E008, 0x1E018),
+    (0x1E01B, 0x1E021), (0x1E023, 0x1E024), (0x1E026, 0x1E02A), (0x1E08F, 0x1E08F),
+    (0x1E6C0, 0x1E6DE), (0x1E6E0, 0x1E6F5), (0x1E6FE, 0x1E6FF), (0x1E947, 0x1E947),
+    (0x1F130, 0x1F149), (0x1F150, 0x1F169), (0x1F170, 0x1F189), (0x2B73A, 0x2B73F),
+    (0x2B81E, 0x2B81E), (0x2CEA2, 0x2CEAD), (0x323B0, 0x33479), (0x3D000, 0x3FC3F),
+];
+
+#[inline]
+fn is_unicode_letter(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphabetic();
+    }
+    if !c.is_alphabetic() {
+        return false;
+    }
+    let cp = c as u32;
+    ALPHABETIC_NON_LETTER
+        .binary_search_by(|&(start, end)| {
+            if cp < start {
+                std::cmp::Ordering::Greater
+            } else if cp > end {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_err()
+}
+
+#[inline]
+fn is_unicode_number(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_digit();
+    }
+    c.is_numeric()
+        && !matches!(
+            c,
+            '\u{11DE0}'..='\u{11DE9}'
+                | '\u{1246F}'
+                | '\u{12475}'..='\u{1247F}'
+                | '\u{12550}'..='\u{12686}'
+                | '\u{16FF4}'..='\u{16FF6}'
+        )
+}
+
+#[inline]
+fn is_punct_like(c: char) -> bool {
+    !c.is_whitespace() && !is_unicode_letter(c) && !is_unicode_number(c)
+}
 
 pub(crate) struct Cl100kTokenizer {
     encoder: FxHashMap<Vec<u8>, u32>,
-    splitter: Regex,
     #[cfg(test)]
     decoder: Vec<Vec<u8>>,
     #[cfg(test)]
@@ -40,7 +161,7 @@ impl Cl100kTokenizer {
         let mut out = Vec::new();
         let mut pos = 0;
         while pos < text.len() {
-            let end = self.next_piece_end(text, pos);
+            let end = next_piece_end(text, pos);
             let piece = &text.as_bytes()[pos..end];
             if let Some(&rank) = self.encoder.get(piece) {
                 out.push(rank);
@@ -50,33 +171,6 @@ impl Cl100kTokenizer {
             pos = end;
         }
         out
-    }
-
-    fn next_piece_end(&self, text: &str, pos: usize) -> usize {
-        let m = self
-            .splitter
-            .find_at(text, pos)
-            .expect("cl100k splitter covers every valid UTF-8 character");
-        debug_assert_eq!(m.start(), pos);
-        let end = m.end();
-        let matched = m.as_str();
-        // Branches 1..4 always contain at least one non-whitespace character; only
-        // branch 5 (`\s+`) produces an all-whitespace match.
-        if !matched.chars().all(char::is_whitespace) {
-            return end;
-        }
-        // `\s++$`
-        if end == text.len() {
-            return end;
-        }
-        // `\s*[\r\n]`
-        if let Some(rel_rn) = matched.rfind(['\r', '\n']) {
-            return pos + rel_rn + 1;
-        }
-        // `\s+(?!\S)` vs `\s`: split before the last whitespace char if >= 2 chars.
-        let last_char_len = matched.chars().next_back().map_or(0, char::len_utf8);
-        let before_last = end - last_char_len;
-        if before_last > pos { before_last } else { end }
     }
 
     #[cfg(test)]
@@ -274,8 +368,8 @@ fn decode_tiered_ranks(reader: &mut impl Read, count: usize) -> Result<Vec<u32>>
     Ok(out)
 }
 
-fn load(compressed: &[u8]) -> Result<Cl100kTokenizer> {
-    let mut reader = GzDecoder::new(compressed);
+fn load(mut compressed: &[u8]) -> Result<Cl100kTokenizer> {
+    let mut reader = XzReader::new(&mut compressed as &mut dyn Read, true);
     let mut magic = [0; data::MAGIC.len()];
     reader.read_exact(&mut magic).context("truncated cl100k header")?;
     ensure!(magic == data::MAGIC, "invalid cl100k header");
@@ -318,7 +412,6 @@ fn load(compressed: &[u8]) -> Result<Cl100kTokenizer> {
         ensure!(encoder.insert(token, rank as u32).is_none(), "duplicate cl100k token");
     }
 
-    let splitter = Regex::new(SPLIT_PATTERN).context("compile cl100k splitter")?;
     #[cfg(test)]
     let (special_tokens, special_regex) = {
         use tiktoken_rs::{ENDOFPROMPT, ENDOFTEXT, FIM_MIDDLE, FIM_PREFIX, FIM_SUFFIX};
@@ -337,7 +430,6 @@ fn load(compressed: &[u8]) -> Result<Cl100kTokenizer> {
 
     Ok(Cl100kTokenizer {
         encoder,
-        splitter,
         #[cfg(test)]
         decoder,
         #[cfg(test)]
@@ -347,11 +439,123 @@ fn load(compressed: &[u8]) -> Result<Cl100kTokenizer> {
     })
 }
 
+/// Direct UTF-8 implementation of cl100k_base's splitting pattern:
+/// `'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s`
+fn next_piece_end(text: &str, pos: usize) -> usize {
+    let rest = &text[pos..];
+    let bytes = rest.as_bytes();
+
+    // Branch 1: `(?i-u:'(?:[sdmt]|ll|ve|re))`
+    if bytes[0] == b'\'' {
+        if bytes.len() >= 2 && matches!(bytes[1].to_ascii_lowercase(), b's' | b'd' | b'm' | b't') {
+            return pos + 2;
+        }
+        if bytes.len() >= 3
+            && matches!(
+                (bytes[1].to_ascii_lowercase(), bytes[2].to_ascii_lowercase()),
+                (b'l', b'l') | (b'v', b'e') | (b'r', b'e')
+            )
+        {
+            return pos + 3;
+        }
+    }
+
+    let mut chars = rest.chars();
+    let c0 = chars.next().expect("pos < text.len()");
+    let len0 = c0.len_utf8();
+
+    // Branch 2: `[^\r\n\p{L}\p{N}]?\p{L}+`
+    if is_unicode_letter(c0) {
+        let mut end = pos + len0;
+        for c in chars {
+            if !is_unicode_letter(c) {
+                break;
+            }
+            end += c.len_utf8();
+        }
+        return end;
+    }
+    if c0 != '\r' && c0 != '\n' && !is_unicode_number(c0) {
+        let mut next_chars = chars.clone();
+        if let Some(c1) = next_chars.next()
+            && is_unicode_letter(c1)
+        {
+            let mut end = pos + len0 + c1.len_utf8();
+            for c in next_chars {
+                if !is_unicode_letter(c) {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            return end;
+        }
+    }
+
+    // Branch 3: `\p{N}{1,3}`
+    if is_unicode_number(c0) {
+        let mut end = pos + len0;
+        for c in chars.take(2) {
+            if !is_unicode_number(c) {
+                break;
+            }
+            end += c.len_utf8();
+        }
+        return end;
+    }
+
+    // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+    let punct_start = if is_punct_like(c0) {
+        Some((pos + len0, chars.clone()))
+    } else if c0 == ' ' {
+        let mut next_chars = chars.clone();
+        match next_chars.next() {
+            Some(c1) if is_punct_like(c1) => Some((pos + len0 + c1.len_utf8(), next_chars)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some((mut end, tail)) = punct_start {
+        for c in tail {
+            if !is_punct_like(c) {
+                break;
+            }
+            end += c.len_utf8();
+        }
+        while end < text.len() && matches!(text.as_bytes()[end], b'\r' | b'\n') {
+            end += 1;
+        }
+        return end;
+    }
+
+    // Branch 5: `\s++$|\s*[\r\n]|\s+(?!\S)|\s`
+    let mut end = pos + len0;
+    for c in chars {
+        if !c.is_whitespace() {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    // `\s++$`
+    if end == text.len() {
+        return end;
+    }
+    let matched = &text[pos..end];
+    // `\s*[\r\n]`
+    if let Some(rel_rn) = matched.rfind(['\r', '\n']) {
+        return pos + rel_rn + 1;
+    }
+    // `\s+(?!\S)` vs `\s`: split before the last whitespace char if >= 2 chars.
+    let last_char_len = matched.chars().next_back().map_or(0, char::len_utf8);
+    let before_last = end - last_char_len;
+    if before_last > pos { before_last } else { end }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
 
-    use flate2::{Compression, write::GzEncoder};
+    use lzma_rust2::{XzOptions, XzWriter};
     use proptest::prelude::*;
 
     use super::*;
@@ -426,7 +630,7 @@ mod tests {
             [data::MAGIC, &0_u32.to_le_bytes()].concat(),
             [data::MAGIC, &data::MERGEABLE_RANKS.to_le_bytes(), &[0]].concat(),
         ] {
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            let mut encoder = XzWriter::new(Vec::new(), XzOptions::with_preset(1)).unwrap();
             encoder.write_all(&data).unwrap();
             assert!(load(&encoder.finish().unwrap()).is_err());
         }

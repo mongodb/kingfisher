@@ -2,6 +2,7 @@
 
 use std::io::Write;
 
+use crate::reporter::styles::Term;
 use crate::{
     cli::{
         self,
@@ -12,15 +13,11 @@ use crate::{
     },
     matcher::{rule_matches_example, rule_matches_example_ignoring_substrings},
     rule_loader::RuleLoader,
-    rules_database::{
-        RuleCacheConfig, RuleCachePruneConfig, RuleCacheStatus, RulesDatabase, prune_rule_cache,
-    },
+    rules_database::{RuleCacheConfig, RuleCachePruneConfig, RulesDatabase, prune_rule_cache},
 };
-use anyhow::{Context, Result, bail};
-use clap::Parser;
-use console::Term;
+use anyhow::{Context, Result};
+use log::warn;
 use serde_json::json;
-use tracing::{info, warn};
 
 /// Explain rejected examples and preserve the legacy warning for ignored substrings.
 /// The matcher is authoritative; this is called only after all matches in an example are rejected.
@@ -98,26 +95,17 @@ pub(crate) fn run_rules_compile_cache(args: &RulesCompileCacheArgs) -> Result<()
     let loaded = loader.load(&scan_args).context("Failed to load rules")?;
     let resolved = loaded.resolve_enabled_rules_owned().context("Failed to resolve rules")?;
     let betterleaks_prefilter = loaded.betterleaks_prefilter_for(&resolved);
-    let cache = RuleCacheConfig::from_dir_or_env(args.cache.rule_cache_dir.clone());
-    if !cache.is_enabled() {
-        bail!("No per-user rule cache directory is available; provide --rule-cache-dir");
+    // The compatibility command checks all confirmation matchers, including
+    // those that would otherwise be compiled lazily during a scan.
+    let rules_db =
+        RulesDatabase::from_rules_with_betterleaks_prefilter(resolved, betterleaks_prefilter)
+            .context("Failed to compile rules")?;
+    for (index, rule) in rules_db.rules().iter().enumerate() {
+        if !rule.syntax().betterleaks_path_only {
+            rules_db.matcher(index)?;
+        }
     }
-    info!(cache_dir = %cache.cache_dir().display(), "Using Vectorscan rule cache");
-    let rules_db = RulesDatabase::from_rules_with_cache_and_betterleaks_prefilter(
-        resolved,
-        &cache,
-        betterleaks_prefilter,
-    )
-    .context("Failed to compile rules with Vectorscan cache")?;
-
-    if rules_db.cache_status() == RuleCacheStatus::Bypassed {
-        bail!(
-            "Rules compiled, but the cache could not be persisted in {}. Check directory ownership, permissions, and available disk space",
-            cache.cache_dir().display()
-        );
-    }
-
-    println!("Rule cache ready: {} rules in {}", rules_db.num_rules(), cache.cache_dir().display());
+    println!("Compiled {} rules in memory", rules_db.num_rules());
     Ok(())
 }
 
@@ -373,7 +361,11 @@ pub(crate) fn run_rules_list(args: &RulesListArgs) -> Result<()> {
                     value
                 })
                 .collect();
-            serde_json::to_writer_pretty(&mut writer, &rules_json)?;
+            kingfisher_core::json_de::write_json(
+                &mut writer,
+                &serde_json::Value::Array(rules_json),
+                true,
+            )?;
             writeln!(writer)?;
         }
     }

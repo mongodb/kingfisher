@@ -109,8 +109,8 @@ fn long_legacy_url_lists_keep_primary_validation_and_bound_alternatives() {
 
 #[test]
 fn unmodified_legacy_toml_still_loads_without_new_fields() {
-    let directory =
-        std::env::temp_dir().join(format!("kingfisher-legacy-{}", uuid::Uuid::new_v4()));
+    let directory = std::env::temp_dir()
+        .join(format!("kingfisher-legacy-{}", kingfisher_rules::crypto::uuid_v4()));
     std::fs::create_dir(&directory).unwrap();
     let path = directory.join("legacy.toml");
     std::fs::write(

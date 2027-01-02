@@ -8,13 +8,13 @@ use base64::{
     Engine as _,
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
-use hmac::{Hmac, KeyInit, Mac};
+use kingfisher_core::hex;
 use kingfisher_rules::{
     BetterleaksExpr,
     crypto::{self as primitives, InvalidCryptoInput, WorkBudget, WorkBudgetExceeded},
 };
-use sha2::{Digest, Sha384, Sha512};
 
+use super::super::crypto_hash;
 use super::{Value, static_name};
 
 #[derive(Debug, thiserror::Error)]
@@ -73,9 +73,9 @@ pub(super) fn call(name: &str, args: &[Value], budget: &mut WorkBudget) -> Resul
             arity(args, 1, 1)?;
             let input = bytes(args, 0)?;
             Ok(Value::String(if name == "crypto.sha384" {
-                hex::encode(Sha384::digest(input))
+                hex::encode(crypto_hash::sha384(input))
             } else {
-                hex::encode(Sha512::digest(input))
+                hex::encode(crypto_hash::sha512(input))
             }))
         }
         "crypto.hmacSha384" | "crypto.hmacSha512" => {
@@ -83,15 +83,9 @@ pub(super) fn call(name: &str, args: &[Value], budget: &mut WorkBudget) -> Resul
             let key = bytes(args, 0)?;
             let message = bytes(args, 1)?;
             let digest = if name == "crypto.hmacSha384" {
-                let mut mac = Hmac::<Sha384>::new_from_slice(key)
-                    .map_err(|_| anyhow::anyhow!("invalid HMAC key"))?;
-                mac.update(message);
-                mac.finalize().into_bytes().to_vec()
+                crypto_hash::hmac_sha384(key, message).to_vec()
             } else {
-                let mut mac = Hmac::<Sha512>::new_from_slice(key)
-                    .map_err(|_| anyhow::anyhow!("invalid HMAC key"))?;
-                mac.update(message);
-                mac.finalize().into_bytes().to_vec()
+                crypto_hash::hmac_sha512(key, message).to_vec()
             };
             Ok(Value::bytes(digest))
         }
@@ -294,12 +288,12 @@ mod tests {
         },
     };
 
+    use crate::validation::http_client::{self, Client, StatusCode};
     use axum::Router;
     use base64::engine::general_purpose::STANDARD;
     use kingfisher_core::ValidationOutcome;
+    use kingfisher_rules::liquid::{self, Object, model::Value as LiquidValue};
     use kingfisher_rules::{BetterleaksValidation, Confidence, Rule, Rules};
-    use liquid::{Object, model::Value as LiquidValue};
-    use reqwest::{Client, StatusCode};
     use serde_json::Value as JsonValue;
 
     use super::*;
@@ -626,7 +620,7 @@ mod tests {
                 .unwrap();
         let client = Client::builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(http_client::redirect::Policy::none())
             .build()
             .unwrap();
         let mut globals = Object::new();

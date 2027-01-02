@@ -1,14 +1,15 @@
 # kingfisher-core
 
 Shared content, location, provenance, entropy, and validation-outcome types for
-embedding Kingfisher in Rust 1.99+ applications. The `3.x` public Rust API follows
-semantic versioning; breaking changes require a new major version.
+embedding Kingfisher in Rust 1.101+ applications. The `4.x` public Rust API follows
+semantic versioning. In 4.0, `Error::HexDecode` wraps `kingfisher_core::hex::FromHexError`.
+Keep the default `schemars` feature enabled for JSON Schema implementations.
 
 **No Git executable required.** Git object IDs and commit metadata use native Rust types.
 
 ```toml
 [dependencies]
-kingfisher-core = "3.0.1"
+kingfisher-core = "4.0.0"
 ```
 
 ```rust

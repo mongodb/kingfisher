@@ -11,12 +11,14 @@ class ValidationFeaturesTests(unittest.TestCase):
         manifest = tomllib.loads(
             (ROOT / "crates/kingfisher-scanner/Cargo.toml").read_text(encoding="utf-8"))
         features = manifest["features"]
-        self.assertEqual(features["default"], [])
-        # Offline scanner capabilities have independent optional dependency gates.
+        self.assertEqual(features["default"], ["schemars"])
+        # HTTP response decoding and SASLprep tables share codecs with archives.
         scanning_dependencies = {
-            entry for feature in ("context", "archives", "extraction", "git")
+            entry for feature in ("schemars", "context", "archives", "extraction", "git")
             for entry in features[feature] if entry.startswith("dep:")
         }
+        shared = {"dep:flate2", "dep:lzma-rust2"}
+        self.assertEqual(scanning_dependencies.intersection(features["validation"]), shared)
         dependency_sets = [manifest["dependencies"]]
         dependency_sets.extend(target.get("dependencies", {})
                                for target in manifest.get("target", {}).values())
@@ -24,7 +26,7 @@ class ValidationFeaturesTests(unittest.TestCase):
             for name, specification in dependencies.items():
                 if isinstance(specification, dict) and specification.get("optional"):
                     entry = f"dep:{name}"
-                    if entry in scanning_dependencies:
+                    if entry in scanning_dependencies - shared:
                         self.assertNotIn(entry, features["validation"], name)
                     else:
                         self.assertIn(entry, features["validation"], name)

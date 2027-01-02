@@ -1,7 +1,10 @@
-use crate::{ScanControl, archive::limits::ResourceLimits};
+use crate::{
+    ScanControl,
+    archive::{ReadSeek, limits::ResourceLimits, ole2::CompoundFile},
+};
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     fs,
     io::{BufReader, Read, Write},
     path::{Component, Path, PathBuf},
@@ -9,13 +12,12 @@ use std::{
 
 use anyhow::Result;
 use bzip2_rs::DecoderReader;
-use cfb::CompoundFile;
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
-use lzma_rs::xz_decompress;
+use flate2::read::{DeflateDecoder, ZlibDecoder};
+use kingfisher_rules::crypto::uuid_v4;
+use lzma_rust2::XzReader;
 use memmap2::Mmap;
 use tar::Archive;
 use tempfile::TempDir;
-use uuid::Uuid;
 use zip::ZipArchive;
 
 fn archive_tempdir() -> std::io::Result<TempDir> {
@@ -63,6 +65,11 @@ impl ArchiveBudget<'_> {
     }
 
     fn read(&self, mut reader: impl Read, remaining: u64) -> Result<Vec<u8>> {
+        self.read_dyn(&mut reader, remaining)
+    }
+
+    #[inline(never)]
+    fn read_dyn(&self, reader: &mut dyn Read, remaining: u64) -> Result<Vec<u8>> {
         let mut output = Vec::new();
         let mut buffer = [0u8; 32 * 1024];
         loop {
@@ -96,7 +103,8 @@ pub fn extract_zip_archive_in_memory_with_budget(
 ) -> Result<(Vec<(String, Vec<u8>)>, usize)> {
     let budget =
         ArchiveBudget { bytes: max_bytes, entries: max_entries, control, inspected: Cell::new(0) };
-    let mut zip = ZipArchive::new(std::io::Cursor::new(data))?;
+    let reader: Box<dyn ReadSeek + Send + '_> = Box::new(std::io::Cursor::new(data));
+    let mut zip = ZipArchive::new(reader)?;
     let mut entries = Vec::new();
     let mut total = 0u64;
     for index in 0..zip.len() {
@@ -105,7 +113,7 @@ pub fn extract_zip_archive_in_memory_with_budget(
         if !file.is_file() {
             continue;
         }
-        let file_name = file.name()?;
+        let file_name = file.name();
         let normalized_name = file_name.replace('\\', "/");
         if !is_safe_extract_path(Path::new(&normalized_name)) {
             anyhow::bail!("archive contains an unsafe ZIP member path");
@@ -313,7 +321,7 @@ fn handle_tar_archive_streaming_with_limits(
             if strict {
                 return Err(e.into());
             }
-            tracing::debug!("failed to open tar archive {}: {}", archive_path.display(), e);
+            log::debug!("failed to open tar archive {}: {}", archive_path.display(), e);
             return Ok((CompressedContent::RawFile(archive_path.to_owned()), 0, 0));
         }
     };
@@ -327,7 +335,7 @@ fn handle_tar_archive_streaming_with_limits(
             if strict {
                 anyhow::bail!("archive exceeds max_entries budget");
             }
-            tracing::debug!(
+            log::debug!(
                 "tar archive {} exceeded {} entry cap; truncating",
                 archive_path.display(),
                 limits.max_entries
@@ -341,7 +349,7 @@ fn handle_tar_archive_streaming_with_limits(
                 if strict {
                     return Err(e.into());
                 }
-                tracing::debug!("tar archive {} ended early: {}", archive_path.display(), e);
+                log::debug!("tar archive {} ended early: {}", archive_path.display(), e);
                 truncated = true;
                 break;
             }
@@ -353,7 +361,7 @@ fn handle_tar_archive_streaming_with_limits(
                     if strict {
                         return Err(e.into());
                     }
-                    tracing::debug!(
+                    log::debug!(
                         "failed to read tar entry path in {}: {}",
                         archive_path.display(),
                         e
@@ -366,7 +374,7 @@ fn handle_tar_archive_streaming_with_limits(
                 if strict {
                     anyhow::bail!("archive contains an unsafe TAR member path");
                 }
-                tracing::debug!("unsafe tar path: {path_in_tar}");
+                log::debug!("unsafe tar path: {path_in_tar}");
                 continue;
             }
 
@@ -375,7 +383,7 @@ fn handle_tar_archive_streaming_with_limits(
                 if strict {
                     anyhow::bail!("archive exceeds max_bytes budget");
                 }
-                tracing::debug!(
+                log::debug!(
                     "tar entry {} in {} exceeds {} byte per-entry cap; skipping",
                     path_in_tar,
                     archive_path.display(),
@@ -390,7 +398,7 @@ fn handle_tar_archive_streaming_with_limits(
                 if strict {
                     anyhow::bail!("archive exceeds max_bytes budget");
                 }
-                tracing::debug!(
+                log::debug!(
                     "tar archive {} exceeded {} byte aggregate cap; truncating",
                     archive_path.display(),
                     limits.max_total_bytes
@@ -410,7 +418,7 @@ fn handle_tar_archive_streaming_with_limits(
                 if strict {
                     return Err(e.into());
                 }
-                tracing::debug!("failed to create directory {}: {}", parent.display(), e);
+                log::debug!("failed to create directory {}: {}", parent.display(), e);
                 continue;
             }
             match fs::File::create(&out_path) {
@@ -421,7 +429,7 @@ fn handle_tar_archive_streaming_with_limits(
                     let copied = match copy_controlled(&mut limited, &mut out_file, budget) {
                         Ok(n) => n,
                         Err(e) => {
-                            tracing::debug!("failed to extract {}: {}", out_path.display(), e);
+                            log::debug!("failed to extract {}: {}", out_path.display(), e);
                             // Drop the handle before removing so the partial
                             // file is deletable on Windows, then discard it so
                             // it doesn't accumulate in the temp extraction dir.
@@ -435,7 +443,7 @@ fn handle_tar_archive_streaming_with_limits(
                         }
                     };
                     if copied != expected_size {
-                        tracing::debug!(
+                        log::debug!(
                             "tar entry {} in {} was truncated after {copied} of {expected_size} bytes",
                             path_in_tar,
                             archive_path.display()
@@ -455,7 +463,7 @@ fn handle_tar_archive_streaming_with_limits(
                     if strict {
                         return Err(e.into());
                     }
-                    tracing::debug!("failed to create file {}: {}", out_path.display(), e);
+                    log::debug!("failed to create file {}: {}", out_path.display(), e);
                     continue;
                 }
             }
@@ -463,7 +471,7 @@ fn handle_tar_archive_streaming_with_limits(
     }
 
     if truncated && entries_on_disk.is_empty() {
-        tracing::debug!(
+        log::debug!(
             "tar archive {} was truncated before any entry completed; falling back to raw scan",
             archive_path.display()
         );
@@ -517,11 +525,11 @@ pub fn extract_zip_archive_in_memory_with_limits(
 
 /// Decode one ZIP entry at a time. The iterator owns its reader, so a caller can
 /// scan and release each entry before allocating the next decompressed buffer.
-pub fn zip_entries<R: std::io::Read + std::io::Seek>(
+pub fn zip_entries<'a, R: std::io::Read + std::io::Seek + Send + 'a>(
     reader: R,
     archive_label: String,
     resources: ResourceLimits,
-) -> Result<impl Iterator<Item = (String, Vec<u8>)>> {
+) -> Result<impl Iterator<Item = (String, Vec<u8>)> + 'a> {
     zip_entries_with_budget(reader, archive_label, resources, MAX_INMEM_ZIP_DECOMPRESSED_BYTES)
 }
 
@@ -529,12 +537,22 @@ pub fn zip_entries<R: std::io::Read + std::io::Seek>(
 /// when resource limits are enabled.
 pub const MAX_ZIP_ARCHIVE_ENTRIES: usize = MAX_TAR_ARCHIVE_ENTRIES;
 
-fn zip_entries_with_budget<R: Read + std::io::Seek>(
+fn zip_entries_with_budget<'a, R: Read + std::io::Seek + Send + 'a>(
     reader: R,
     archive_label: String,
     resources: ResourceLimits,
     budget: u64,
-) -> Result<impl Iterator<Item = (String, Vec<u8>)>> {
+) -> Result<impl Iterator<Item = (String, Vec<u8>)> + 'a> {
+    zip_entries_with_budget_dyn(Box::new(reader), archive_label, resources, budget)
+}
+
+#[inline(never)]
+fn zip_entries_with_budget_dyn<'a>(
+    reader: Box<dyn ReadSeek + Send + 'a>,
+    archive_label: String,
+    resources: ResourceLimits,
+    budget: u64,
+) -> Result<impl Iterator<Item = (String, Vec<u8>)> + 'a> {
     let mut zip = ZipArchive::new(reader)?;
     let entry_limit =
         if resources.unlimited { zip.len() } else { zip.len().min(MAX_ZIP_ARCHIVE_ENTRIES) };
@@ -547,20 +565,14 @@ fn zip_entries_with_budget<R: Read + std::io::Seek>(
             let mut file = match zip.by_index(i) {
                 Ok(file) => file,
                 Err(e) => {
-                    tracing::debug!("zip entry {i} read failed: {e}");
+                    log::debug!("zip entry {i} read failed: {e}");
                     continue;
                 }
             };
             if !file.is_file() {
                 continue;
             }
-            let file_name = match file.name() {
-                Ok(name) => name.replace('\\', "/"),
-                Err(e) => {
-                    tracing::debug!("zip entry {i} name decoding failed: {e}");
-                    continue;
-                }
-            };
+            let file_name = file.name().replace('\\', "/");
             if !is_safe_extract_path(Path::new(&file_name)) {
                 continue;
             }
@@ -568,8 +580,8 @@ fn zip_entries_with_budget<R: Read + std::io::Seek>(
             let remaining =
                 resources.limit(budget).map_or(u64::MAX, |limit| limit.saturating_sub(total));
             let mut bytes = Vec::new();
-            if let Err(e) = resources.reader(&mut file, remaining).read_to_end(&mut bytes) {
-                tracing::debug!("failed to decompress zip entry {logical}: {e}");
+            if let Err(e) = resources.read_to_end_limited(&mut file, remaining, &mut bytes) {
+                log::debug!("failed to decompress zip entry {logical}: {e}");
                 continue;
             }
             total = total.saturating_add(bytes.len() as u64);
@@ -589,9 +601,10 @@ pub fn looks_like_zip(data: &[u8]) -> bool {
         || data.starts_with(b"PK\x07\x08")
 }
 
+#[inline(never)]
 fn copy_controlled(
-    mut reader: impl Read,
-    mut writer: impl Write,
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
     budget: Option<&ArchiveBudget<'_>>,
 ) -> Result<u64> {
     let mut total = 0u64;
@@ -621,7 +634,8 @@ fn handle_zip_archive_streaming(
     // nosemgrep: this is the defensive cap — do not flag for missing-limit rules.
     const MAX_ZIP_ENTRY_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 
-    let mut zip = ZipArchive::new(file)?;
+    let reader: Box<dyn ReadSeek + Send + '_> = Box::new(file);
+    let mut zip = ZipArchive::new(reader)?;
     let mut entries_on_disk = Vec::new();
     let mut total_decompressed: u64 = 0;
 
@@ -632,7 +646,7 @@ fn handle_zip_archive_streaming(
         if let Some(budget) = budget {
             budget.check_entry(i)?;
         } else if !resources.unlimited && i >= MAX_ZIP_ARCHIVE_ENTRIES {
-            tracing::debug!(
+            log::debug!(
                 "zip archive {} exceeded {} entry cap ({} total entries); truncating",
                 archive_path.display(),
                 MAX_ZIP_ARCHIVE_ENTRIES,
@@ -641,7 +655,7 @@ fn handle_zip_archive_streaming(
             break;
         }
         if budget.is_none() && resources.reached(total_decompressed, aggregate_cap) {
-            tracing::debug!(
+            log::debug!(
                 "zip archive {} exceeded {} byte aggregate cap at entry {i}/{}; truncating",
                 archive_path.display(),
                 MAX_INMEM_ZIP_DECOMPRESSED_BYTES,
@@ -652,12 +666,12 @@ fn handle_zip_archive_streaming(
 
         let mut zipped_file = zip.by_index(i)?;
         if zipped_file.is_file() {
-            let name_in_zip = zipped_file.name()?.replace('\\', "/");
+            let name_in_zip = zipped_file.name().replace('\\', "/");
             if !is_safe_extract_path(Path::new(&name_in_zip)) {
                 if budget.is_some() {
                     anyhow::bail!("archive contains an unsafe ZIP member path");
                 }
-                tracing::debug!("unsafe zip path: {name_in_zip}");
+                log::debug!("unsafe zip path: {name_in_zip}");
                 continue;
             }
             let logical_path = format!("{}!{}", archive_path.display(), name_in_zip);
@@ -675,16 +689,17 @@ fn handle_zip_archive_streaming(
                 if budget.is_some() {
                     return Err(e.into());
                 }
-                tracing::debug!("failed to create directory {}: {}", parent.display(), e);
+                log::debug!("failed to create directory {}: {}", parent.display(), e);
                 continue;
             }
             match fs::File::create(&out_path) {
                 Ok(mut out_file) => {
-                    let mut limited = resources.reader(&mut zipped_file, entry_cap);
+                    let mut limited =
+                        resources.reader(&mut zipped_file as &mut dyn Read, entry_cap);
                     let copied = match copy_controlled(&mut limited, &mut out_file, budget) {
                         Ok(n) => n,
                         Err(e) => {
-                            tracing::debug!("failed to extract {}: {}", out_path.display(), e);
+                            log::debug!("failed to extract {}: {}", out_path.display(), e);
                             drop(out_file);
                             let _ = fs::remove_file(&out_path);
                             if budget.is_some() {
@@ -708,7 +723,7 @@ fn handle_zip_archive_streaming(
                         && copied == entry_cap
                         && entry_cap == MAX_ZIP_ENTRY_DECOMPRESSED_BYTES
                     {
-                        tracing::debug!(
+                        log::debug!(
                             "zip entry {} exceeded {} byte cap; truncating",
                             out_path.display(),
                             MAX_ZIP_ENTRY_DECOMPRESSED_BYTES
@@ -716,7 +731,7 @@ fn handle_zip_archive_streaming(
                     }
                     entries_on_disk.push((logical_path, out_path));
                     if budget.is_none() && resources.reached(total_decompressed, aggregate_cap) {
-                        tracing::debug!(
+                        log::debug!(
                             "zip archive {} reached {} byte aggregate cap; truncating remaining entries",
                             archive_path.display(),
                             MAX_INMEM_ZIP_DECOMPRESSED_BYTES
@@ -728,7 +743,7 @@ fn handle_zip_archive_streaming(
                     if budget.is_some() {
                         return Err(e.into());
                     }
-                    tracing::debug!("failed to create file {}: {}", out_path.display(), e);
+                    log::debug!("failed to create file {}: {}", out_path.display(), e);
                     continue;
                 }
             }
@@ -750,7 +765,7 @@ fn extract_zip_bytes_via_streaming(
     base_dir: &Path,
     resources: ResourceLimits,
 ) -> Result<CompressedContent> {
-    let staged = base_dir.join(format!("{}.zip", Uuid::new_v4()));
+    let staged = base_dir.join(format!("{}.zip", uuid_v4()));
     let mut out = safe_create_for_write(&staged, false)?;
     out.write_all(buffer)?;
     drop(out);
@@ -785,28 +800,28 @@ fn handle_hwp_archive_in_memory(
 
     let file = safe_open_for_read(path)?;
     let mut cf = CompoundFile::open(file)?;
-    let mut stream_paths = Vec::new();
+    let mut stream_entries = Vec::new();
     for entry in cf.walk().filter(|e| e.is_stream()) {
         if let Some(budget) = budget {
-            budget.check_entry(stream_paths.len())?;
-        } else if !resources.unlimited && stream_paths.len() >= MAX_HWP_ENTRIES {
-            tracing::debug!(
+            budget.check_entry(stream_entries.len())?;
+        } else if !resources.unlimited && stream_entries.len() >= MAX_HWP_ENTRIES {
+            log::debug!(
                 "hwp archive {} exceeded {} stream entry cap; truncating",
                 archive_path.display(),
                 MAX_HWP_ENTRIES
             );
             break;
         }
-        stream_paths.push(entry.path().to_path_buf());
+        stream_entries.push((entry.path().to_path_buf(), entry.dir_idx()));
     }
 
-    let mut out = Vec::with_capacity(stream_paths.len());
+    let mut out = Vec::with_capacity(stream_entries.len());
     let mut total = 0u64;
-    for sp in stream_paths {
+    for (sp, dir_idx) in stream_entries {
         if let Some(budget) = budget {
             budget.control.check()?;
         } else if resources.reached(total, MAX_HWP_AGGREGATE_DECODED_BYTES) {
-            tracing::debug!(
+            log::debug!(
                 "hwp archive {} reached {} byte aggregate cap; truncating remaining streams",
                 archive_path.display(),
                 MAX_HWP_AGGREGATE_DECODED_BYTES
@@ -817,29 +832,28 @@ fn handle_hwp_archive_in_memory(
             .limit(MAX_HWP_AGGREGATE_DECODED_BYTES)
             .map_or(MAX_HWP_DECODED_BYTES, |cap| cap.saturating_sub(total));
         let mut raw = Vec::new();
-        match cf.open_stream(&sp) {
-            Ok(s) => {
+        match cf.open_stream_by_index(dir_idx) {
+            Ok(mut s) => {
                 if let Some(budget) = budget {
                     raw = budget
                         .read(s, MAX_HWP_RAW_BYTES.min(budget.bytes.saturating_sub(total)))?;
                 } else {
                     let raw_cap = MAX_HWP_RAW_BYTES.min(non_budget_remaining);
-                    let mut limited = resources.reader(s, raw_cap);
-                    if let Err(e) = limited.read_to_end(&mut raw) {
-                        tracing::debug!("failed to read hwp stream {}: {}", sp.display(), e);
+                    if let Err(e) = resources.read_to_end_limited(&mut s, raw_cap, &mut raw) {
+                        log::debug!("failed to read hwp stream {}: {}", sp.display(), e);
                         continue;
                     }
                 }
             }
             Err(e) => {
-                tracing::debug!("failed to open hwp stream {}: {}", sp.display(), e);
+                log::debug!("failed to open hwp stream {}: {}", sp.display(), e);
                 continue;
             }
         }
 
-        let try_decode = |mut decoder: Box<dyn Read>| -> Option<Vec<u8>> {
+        let try_decode = |decoder: &mut dyn Read, decode_cap: u64| -> Option<Vec<u8>> {
             let mut buf = Vec::new();
-            match decoder.read_to_end(&mut buf) {
+            match resources.read_to_end_limited(decoder, decode_cap, &mut buf) {
                 Ok(_) if !buf.is_empty() => Some(buf),
                 _ => None,
             }
@@ -870,14 +884,12 @@ fn handle_hwp_archive_in_memory(
             raw
         } else {
             let decode_cap = MAX_HWP_DECODED_BYTES.min(non_budget_remaining);
-            let deflate =
-                try_decode(Box::new(resources.reader(DeflateDecoder::new(&raw[..]), decode_cap)));
-            if let Some(buf) = deflate {
+            let mut deflate_dec = DeflateDecoder::new(&raw[..]);
+            if let Some(buf) = try_decode(&mut deflate_dec, decode_cap) {
                 buf
             } else {
-                let zlib =
-                    try_decode(Box::new(resources.reader(ZlibDecoder::new(&raw[..]), decode_cap)));
-                zlib.unwrap_or(raw)
+                let mut zlib_dec = ZlibDecoder::new(&raw[..]);
+                try_decode(&mut zlib_dec, decode_cap).unwrap_or(raw)
             }
         };
 
@@ -975,15 +987,15 @@ fn handle_msg_archive_in_memory(
         if let Some(budget) = budget {
             budget.check_entry(streams.len())?;
         }
-        streams.push(entry.path().to_path_buf());
+        streams.push((entry.path().to_path_buf(), entry.dir_idx()));
     }
 
-    let mut read_stream = |sp: &Path, remaining: u64| -> Result<Option<Vec<u8>>> {
-        let stream = match cf.open_stream(sp) {
+    let mut read_stream = |sp: &Path, dir_idx: usize, remaining: u64| -> Result<Option<Vec<u8>>> {
+        let mut stream = match cf.open_stream_by_index(dir_idx) {
             Ok(stream) => stream,
             Err(e) if budget.is_some() => return Err(e.into()),
             Err(e) => {
-                tracing::debug!("failed to open msg stream {}: {}", sp.display(), e);
+                log::debug!("failed to open msg stream {}: {}", sp.display(), e);
                 return Ok(None);
             }
         };
@@ -991,10 +1003,10 @@ fn handle_msg_archive_in_memory(
             return budget.read(stream, MAX_MSG_STREAM_BYTES.min(remaining)).map(Some);
         }
         let mut raw = Vec::new();
-        match resources.reader(stream, MAX_MSG_STREAM_BYTES).read_to_end(&mut raw) {
+        match resources.read_to_end_limited(&mut stream, MAX_MSG_STREAM_BYTES, &mut raw) {
             Ok(_) => Ok(Some(raw)),
             Err(e) => {
-                tracing::debug!("failed to read msg stream {}: {}", sp.display(), e);
+                log::debug!("failed to read msg stream {}: {}", sp.display(), e);
                 Ok(None)
             }
         }
@@ -1009,12 +1021,14 @@ fn handle_msg_archive_in_memory(
 
     // Attachment data can precede its name. Collect both in the same pass so
     // filename properties are read and decoded under the same aggregate budget.
-    let mut attachment_names: BTreeMap<&Path, (usize, String)> = BTreeMap::new();
+    let mut attachment_names: std::collections::HashMap<&Path, (usize, String)> =
+        std::collections::HashMap::new();
     let mut attachments = Vec::new();
     let mut message = Vec::new();
     let mut properties = Vec::new();
     let mut remaining = budget.map_or(u64::MAX, |b| b.bytes);
-    for (index, sp) in streams.iter().enumerate() {
+    for (index, (sp, dir_idx)) in streams.iter().enumerate() {
+        let sp = sp.as_path();
         if let Some(budget) = budget {
             budget.control.check()?;
         }
@@ -1029,7 +1043,7 @@ fn handle_msg_archive_in_memory(
         if !is_attachment_data && !is_text && ty != "0102" {
             continue;
         }
-        let Some(raw) = read_stream(sp, remaining)? else { continue };
+        let Some(raw) = read_stream(sp, *dir_idx, remaining)? else { continue };
         if raw.is_empty() {
             continue;
         }
@@ -1109,17 +1123,18 @@ fn handle_asar_archive_in_memory(
 
 /// Reports whether any two non-empty members share payload bytes. Members are
 /// slices of `buffer`, so their offsets are recovered from the slice addresses.
-fn asar_members_overlap(buffer: &[u8], members: &BTreeMap<PathBuf, &[u8]>) -> bool {
+fn asar_members_overlap(buffer: &[u8], members: &[(PathBuf, &[u8])]) -> bool {
     let base = buffer.as_ptr() as usize;
     let mut ranges: Vec<(usize, usize)> = members
-        .values()
+        .iter()
+        .map(|(_, data)| *data)
         .filter(|data| !data.is_empty())
         .map(|data| {
             let start = data.as_ptr() as usize - base;
             (start, start + data.len())
         })
         .collect();
-    ranges.sort_unstable();
+    kingfisher_core::sort_stable(&mut ranges);
     ranges.windows(2).any(|pair| pair[1].0 < pair[0].1)
 }
 
@@ -1166,7 +1181,7 @@ fn handle_asar_archive_with_total_cap(
             if budget.is_some() {
                 anyhow::bail!("archive contains an unsafe ASAR member path");
             }
-            tracing::debug!("unsafe asar path: {inner_path}");
+            log::debug!("unsafe asar path: {inner_path}");
             continue;
         }
 
@@ -1188,16 +1203,12 @@ fn handle_asar_archive_with_total_cap(
         }
         total += take as u64;
         if take < data.len() {
-            tracing::debug!(
-                "asar entry {} exceeded {} byte cap; truncating",
-                inner_path,
-                entry_cap
-            );
+            log::debug!("asar entry {} exceeded {} byte cap; truncating", inner_path, entry_cap);
         }
         contents.push((logical_path, data[..take].to_vec()));
     }
     if skipped_overlap {
-        tracing::debug!(
+        log::debug!(
             "asar archive {} members exceed the archive size (overlapping member offsets); \
              skipped members that did not fit",
             archive_path.display()
@@ -1215,7 +1226,7 @@ fn materialize_in_memory_archive_entries(
         let normalized_rel = rel.replace('\\', "/");
         let rel_path = Path::new(&normalized_rel);
         if !is_safe_extract_path(rel_path) {
-            tracing::debug!("unsafe archive path: {normalized_rel}");
+            log::debug!("unsafe archive path: {normalized_rel}");
             continue;
         }
 
@@ -1349,12 +1360,33 @@ fn stream_to_file_capped<R: Read>(
     fail_on_truncation: bool,
     budget: Option<&ArchiveBudget<'_>>,
 ) -> Result<CompressedContent> {
+    stream_to_file_capped_dyn(
+        &mut decoder,
+        out_path,
+        owned_temporary,
+        cap,
+        resources,
+        fail_on_truncation,
+        budget,
+    )
+}
+
+#[inline(never)]
+fn stream_to_file_capped_dyn(
+    decoder: &mut dyn Read,
+    out_path: &Path,
+    owned_temporary: bool,
+    cap: u64,
+    resources: ResourceLimits,
+    fail_on_truncation: bool,
+    budget: Option<&ArchiveBudget<'_>>,
+) -> Result<CompressedContent> {
     let out_file = safe_create_for_write(out_path, owned_temporary)?;
     let mut capped = CappedWriter::new(out_file, cap);
     capped.remaining = resources.limit(cap);
     capped.fail_on_truncation = fail_on_truncation;
     capped.control = budget.map(|budget| budget.control.clone());
-    match copy_controlled(&mut decoder, &mut capped, budget) {
+    match copy_controlled(decoder, &mut capped, budget) {
         Ok(_) => {}
         Err(err)
             if !fail_on_truncation
@@ -1363,42 +1395,8 @@ fn stream_to_file_capped<R: Read>(
     }
     capped.flush()?;
     if capped.truncated() {
-        tracing::debug!(
+        log::debug!(
             "decompressed stream written to {} exceeded {cap} byte cap; truncating",
-            out_path.display()
-        );
-    }
-    Ok(CompressedContent::RawFile(out_path.to_owned()))
-}
-
-fn stream_xz_to_file_capped(
-    path: &Path,
-    out_path: &Path,
-    owned_temporary: bool,
-    cap: u64,
-    resources: ResourceLimits,
-    fail_on_truncation: bool,
-    budget: Option<&ArchiveBudget<'_>>,
-) -> Result<CompressedContent> {
-    let input = safe_open_for_read(path)?;
-    let mut reader = BufReader::new(input);
-    let out_file = safe_create_for_write(out_path, owned_temporary)?;
-    let mut capped = CappedWriter::new(out_file, cap);
-    capped.remaining = resources.limit(cap);
-    capped.fail_on_truncation = fail_on_truncation;
-    capped.control = budget.map(|budget| budget.control.clone());
-    let mut dyn_in: &mut dyn std::io::BufRead = &mut reader;
-    let mut dyn_out: &mut dyn Write = &mut capped;
-    match xz_decompress(&mut dyn_in, &mut dyn_out) {
-        Ok(()) => {}
-        Err(lzma_rs::error::Error::IoError(err))
-            if !fail_on_truncation && io_error_is_stream_cap(&err) => {}
-        Err(err) => return Err(err.into()),
-    }
-    capped.flush()?;
-    if capped.truncated() {
-        tracing::debug!(
-            "decompressed xz stream written to {} exceeded {cap} byte cap; truncating",
             out_path.display()
         );
     }
@@ -1485,7 +1483,9 @@ fn decompress_once_with_single_stream_cap(
             }
             "gz" | "gzip" | "tgz" => {
                 let out_path = make_output_path(path, base_dir, "decomp.tar");
-                let decoder = GzDecoder::new(BufReader::new(safe_open_for_read(path)?));
+                let mut reader = BufReader::new(safe_open_for_read(path)?);
+                let decoder =
+                    flate2::bufread::GzDecoder::new(&mut reader as &mut dyn std::io::BufRead);
                 return stream_to_file_capped(
                     decoder,
                     &out_path,
@@ -1498,7 +1498,8 @@ fn decompress_once_with_single_stream_cap(
             }
             "bz2" | "bzip2" => {
                 let out_path = make_output_path(path, base_dir, "decomp.tar");
-                let decoder = DecoderReader::new(BufReader::new(safe_open_for_read(path)?));
+                let mut reader = BufReader::new(safe_open_for_read(path)?);
+                let decoder = DecoderReader::new(&mut reader as &mut dyn Read);
                 return stream_to_file_capped(
                     decoder,
                     &out_path,
@@ -1511,8 +1512,10 @@ fn decompress_once_with_single_stream_cap(
             }
             "xz" => {
                 let out_path = make_output_path(path, base_dir, "decomp.tar");
-                return stream_xz_to_file_capped(
-                    path,
+                let mut reader = BufReader::new(safe_open_for_read(path)?);
+                let decoder = XzReader::new(&mut reader as &mut dyn Read, true);
+                return stream_to_file_capped(
+                    decoder,
                     &out_path,
                     base_dir.is_none(),
                     single_stream_cap,
@@ -1523,7 +1526,9 @@ fn decompress_once_with_single_stream_cap(
             }
             "zlib" => {
                 let out_path = make_output_path(path, base_dir, "decomp.tar");
-                let decoder = ZlibDecoder::new(BufReader::new(safe_open_for_read(path)?));
+                let mut reader = BufReader::new(safe_open_for_read(path)?);
+                let decoder =
+                    flate2::bufread::ZlibDecoder::new(&mut reader as &mut dyn std::io::BufRead);
                 return stream_to_file_capped(
                     decoder,
                     &out_path,
@@ -1565,7 +1570,7 @@ fn decompress_once_with_single_stream_cap(
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    tracing::debug!(
+                    log::debug!(
                         "content-sniffed zip extract failed for {archive_label}: {e:#}; scanning raw bytes"
                     );
                 }
@@ -1579,7 +1584,7 @@ fn decompress_once_with_single_stream_cap(
             match extract_zip_bytes_via_streaming(&buffer, path, base, resources) {
                 Ok(content) => return Ok(content),
                 Err(e) => {
-                    tracing::debug!(
+                    log::debug!(
                         "content-sniffed streaming zip extract failed for {archive_label}: {e:#}; scanning raw bytes"
                     );
                 }
@@ -1809,7 +1814,7 @@ fn make_output_path(path: &Path, base: Option<&Path>, extension: &str) -> PathBu
         std::env::temp_dir().join(format!(
             "kingfisher-{}-{}-{}",
             std::process::id(),
-            Uuid::new_v4(),
+            uuid_v4(),
             extension
         ))
     }
@@ -3067,7 +3072,7 @@ mod tests {
         assert!(error.to_string().contains("index path byte cap"));
         let files = index(Some(path_bytes)).unwrap();
         assert_eq!(files.len(), 1);
-        assert!(files.values().all(|bytes| bytes.is_empty()));
+        assert!(files.iter().all(|(_, bytes)| bytes.is_empty()));
     }
 
     #[test]

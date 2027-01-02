@@ -54,6 +54,7 @@ Guidance for editing documentation under `docs/`.
 - Library embedding guidance belongs in `LIBRARY.md`.
 - Rule-authoring and validation schema guidance belongs in `RULES.md`.
 - Architecture overviews belong in `ARCHITECTURE.md`.
+- Performance, SIMD gating, memory, and binary-size engineering belong in `PERFORMANCE.md`.
 
 ## Validation
 

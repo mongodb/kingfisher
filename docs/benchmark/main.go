@@ -976,10 +976,15 @@ func buildRuntimeChartConfig(results []RepoResult, tools []string, versions map[
 		}
 		// Put labels above nearby bars; when that would exceed the chart, move
 		// the label left of its arrow, as in the reference's Linux annotation.
-		arrowTop := math.Max(y+ceiling*0.2, highest+ceiling*0.025)
+		arrowHeight := ceiling * 0.2
+		if y < 1 {
+			// Leave room for the extra text below the first grid line.
+			arrowHeight = ceiling * 0.16
+		}
+		arrowTop := math.Max(y+arrowHeight, highest+ceiling*0.025)
 		labelOffset := 0
 		if arrowTop > ceiling*0.9 {
-			arrowTop = math.Max(y+ceiling*0.2, ceiling*0.6)
+			arrowTop = math.Max(y+arrowHeight, ceiling*0.6)
 			labelOffset = -45
 		}
 		annotations = append(annotations, fmt.Sprintf(`"arrow%d":{
@@ -994,15 +999,26 @@ func buildRuntimeChartConfig(results []RepoResult, tools []string, versions map[
    backgroundColor:'transparent',color:'#011e2a',font:{family:'Noto Sans',size:%d,weight:%q}
   }`, id, i, x, arrowTop, float64(labelOffset)+horizontal, vertical, content, size, weight))
 		}
-		addLabel("scanner", "Kingfisher", 18, -39, 0, "normal")
+		// Label sub-second bars without inflating their height on the shared axis.
+		if y < 1 {
+			addLabel("scanner", "Kingfisher <1 s", 15, -39, 0, "normal")
+		} else {
+			addLabel("scanner", "Kingfisher", 18, -39, 0, "normal")
+		}
+		offset := -60
+		for _, tool := range tools {
+			if s := r.Scans[tool]; tool != toolKingfisher && s.Error == "" && s.Duration > 0 && s.Duration < time.Second {
+				addLabel("runtime"+tool, tool+" <1 s", 15, offset, 0, "normal")
+				offset -= 21
+			}
+		}
 		switch {
 		case pct > 0:
-			// Separate the number and the word so only "faster" is bold.
-			// At this font size digits take about 8.6 px and the percent sign 12.5 px.
+			// The percentage measures elapsed time saved, not a throughput gain.
 			percentage := fmt.Sprintf("%.0f%%", pct)
 			percentageWidth := 8.6*float64(len(percentage)-1) + 12.5
-			addLabel("percentage", percentage, 15, -18, -22.5, "normal")
-			addLabel("faster", "faster", 15, -18, (percentageWidth+4)/2, "bold")
+			addLabel("percentage", percentage, 15, -18, -35, "normal")
+			addLabel("saved", "less time", 15, -18, (percentageWidth+4)/2, "bold")
 		case pct < 0:
 			addLabel("slower", fmt.Sprintf("%.0f%% slower", -pct), 15, -18, 0, "normal")
 		default:
@@ -1022,6 +1038,9 @@ func buildRuntimeChartConfig(results []RepoResult, tools []string, versions map[
 	for i, tool := range tools {
 		textCenter := left + 32 + (legendWidths[i]-32)/2
 		legendName := tool
+		if tool == toolGitLeaks {
+			legendName = "Gitleaks"
+		}
 		if headToHead && tool == toolKingfisher {
 			legendName += "*"
 		}
@@ -1178,6 +1197,7 @@ func loadResultsFromReport(dir string, includeNoseyParker bool) ([]RepoResult, [
 
 	scanMonth := ""
 	analysisMonth := ""
+	baselineMonth := ""
 	trials := 0
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
@@ -1187,6 +1207,13 @@ func loadResultsFromReport(dir string, includeNoseyParker bool) ([]RepoResult, [
 				return nil, nil, nil, "", fmt.Errorf("invalid or repeated Scan date in %s", matches[0])
 			}
 			scanMonth = date.Format(analysisMonthLayout)
+		}
+		if value, ok := strings.CutPrefix(line, "Baseline date:"); ok {
+			date, err := time.Parse(scanDateLayout, strings.TrimSpace(value))
+			if err != nil || baselineMonth != "" {
+				return nil, nil, nil, "", fmt.Errorf("invalid or repeated Baseline date in %s", matches[0])
+			}
+			baselineMonth = date.Format(analysisMonthLayout)
 		}
 		if value, ok := strings.CutPrefix(line, "Analysis month:"); ok {
 			date, err := time.Parse(analysisMonthLayout, strings.TrimSpace(value))
@@ -1283,6 +1310,9 @@ func loadResultsFromReport(dir string, includeNoseyParker bool) ([]RepoResult, [
 	}
 	if includeNoseyParker && strings.TrimSpace(versions[toolNoseyParker]) == "" {
 		return nil, nil, nil, "", fmt.Errorf("%s version required in %s", toolNoseyParker, matches[0])
+	}
+	if baselineMonth != "" {
+		scanMonth = fmt.Sprintf("Kingfisher %s · Baselines %s", scanMonth, baselineMonth)
 	}
 	return results, tools, versions, runtimeChartSubtitle(scanMonth, trials), nil
 }

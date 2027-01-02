@@ -6,23 +6,27 @@
 //! - [`ExtendedOrigin`] - Content from other sources (Jira, Confluence, etc.)
 //! - [`OriginSet`] - A non-empty collection of origins
 
+#[cfg(feature = "schemars")]
+use std::borrow::Cow;
 use std::{
-    borrow::Cow,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
 };
 
-use dashmap::DashMap;
-use rustc_hash::FxHashSet;
+use parking_lot::RwLock;
+#[cfg(feature = "schemars")]
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize, ser::SerializeSeq};
+#[cfg(feature = "schemars")]
 use serde_json::json;
 use smallvec::SmallVec;
 
+use crate::fx_hash::{FxHashMap, FxHashSet};
 use crate::git_commit_metadata::CommitMetadata;
 
 // Cache for git remote URLs to avoid repeated lookups
-static URL_CACHE: LazyLock<DashMap<PathBuf, Arc<str>>> = LazyLock::new(DashMap::default);
+static URL_CACHE: LazyLock<RwLock<FxHashMap<PathBuf, Arc<str>>>> =
+    LazyLock::new(|| RwLock::new(FxHashMap::default()));
 
 fn compute_url(repo_path: &Path) -> anyhow::Result<String> {
     let repo = gix::open(repo_path)?;
@@ -54,18 +58,19 @@ fn compute_url(repo_path: &Path) -> anyhow::Result<String> {
 /// Gets the remote URL for a git repository, with caching.
 pub fn get_repo_url(repo_path: &Path) -> anyhow::Result<Arc<str>> {
     // Fast path: cache hit
-    if let Some(u) = URL_CACHE.get(repo_path) {
+    if let Some(u) = URL_CACHE.read().get(repo_path) {
         return Ok(u.clone());
     }
 
     // Slow path: compute, intern, cache
     let url_arc: Arc<str> = compute_url(repo_path)?.into();
-    URL_CACHE.insert(repo_path.to_path_buf(), url_arc.clone());
+    URL_CACHE.write().insert(repo_path.to_path_buf(), url_arc.clone());
     Ok(url_arc)
 }
 
 /// The provenance of a scanned blob.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Origin {
     /// Content from a file on disk.
@@ -141,7 +146,8 @@ impl std::fmt::Display for Origin {
 }
 
 /// Origin information for a file on disk.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct FileOrigin {
     /// The file path.
     pub path: Arc<PathBuf>,
@@ -155,7 +161,8 @@ impl FileOrigin {
 }
 
 /// Origin information for a blob in a git repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct GitRepoOrigin {
     /// Path to the repository on disk.
     pub repo_path: Arc<PathBuf>,
@@ -164,7 +171,8 @@ pub struct GitRepoOrigin {
 }
 
 /// Information about where a blob was first seen in git history.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct CommitOrigin {
     /// Metadata about the commit.
     pub commit_metadata: Arc<CommitMetadata>,
@@ -175,7 +183,8 @@ pub struct CommitOrigin {
 /// An extended origin with arbitrary JSON metadata.
 ///
 /// This is used for sources like Jira, Confluence, Slack, etc.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct ExtendedOrigin(pub serde_json::Value);
 
 impl std::fmt::Display for ExtendedOrigin {
@@ -212,6 +221,7 @@ impl serde::Serialize for OriginSet {
     }
 }
 
+#[cfg(feature = "schemars")]
 impl JsonSchema for OriginSet {
     fn schema_name() -> Cow<'static, str> {
         "OriginSet".into()

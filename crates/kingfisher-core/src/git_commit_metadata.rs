@@ -3,11 +3,15 @@
 //! This module provides types for tracking commit information associated
 //! with blobs found in git history.
 
-use std::{borrow::Cow, sync::Arc};
+#[cfg(feature = "schemars")]
+use std::borrow::Cow;
+use std::sync::Arc;
 
 use gix::{ObjectId, date::Time};
+#[cfg(feature = "schemars")]
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "schemars")]
 use serde_json::json;
 
 // Wrapper for serializing gix::date::Time as text
@@ -63,6 +67,7 @@ mod text_time {
     }
 }
 
+#[cfg(feature = "schemars")]
 impl JsonSchema for TextTime {
     fn schema_name() -> Cow<'static, str> {
         "Time".into()
@@ -126,6 +131,7 @@ mod hex_object_id {
     }
 }
 
+#[cfg(feature = "schemars")]
 impl JsonSchema for HexObjectId {
     fn schema_name() -> Cow<'static, str> {
         "ObjectId".into()
@@ -143,7 +149,8 @@ impl JsonSchema for HexObjectId {
 /// Metadata about a Git commit.
 ///
 /// This is used to track the provenance of blobs found in git history.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct CommitMetadata {
     /// The SHA-1 commit ID.
     #[serde(with = "HexObjectId")]

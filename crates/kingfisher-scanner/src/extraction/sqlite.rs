@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use super::ExtractionLimitExceeded;
 use crate::{ScanControl, archive::limits::ResourceLimits};
-use tracing::debug;
+use log::debug;
 
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const SQLITE_HEADER_LEN: usize = 100;
@@ -1247,7 +1247,7 @@ fn list_user_tables_with_control_status(
             && let (Some(limit), Some(cap)) = (max_bytes, soft_cap)
             && raw_total > cap
         {
-            raw_tables.sort_by(|a, b| a.name.cmp(&b.name));
+            kingfisher_core::sort_stable_by(&mut raw_tables, |a, b| a.name.cmp(&b.name));
             let mut kept_total = 0usize;
             let mut keep_len = raw_tables.len();
             for (idx, t) in raw_tables.iter().enumerate() {
@@ -1268,7 +1268,7 @@ fn list_user_tables_with_control_status(
         Ok(TraverseControl::Continue)
     })?;
 
-    raw_tables.sort_by(|a, b| a.name.cmp(&b.name));
+    kingfisher_core::sort_stable_by(&mut raw_tables, |a, b| a.name.cmp(&b.name));
 
     let mut tables = Vec::with_capacity(raw_tables.len());
     let mut total = 0usize;

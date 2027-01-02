@@ -1,7 +1,5 @@
 #![cfg(feature = "validation")]
 
-use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
-use aws_types::{SdkConfig, region::Region};
 use axum::{
     Router,
     body::Bytes,
@@ -11,7 +9,10 @@ use axum::{
 };
 use kingfisher_rules::{
     HttpMultiStepRevocation, HttpRequest, HttpValidation, ResponseExtractor, ResponseMatcher,
-    Revocation, RevocationStep,
+    Revocation, RevocationStep, liquid,
+};
+use kingfisher_scanner::validation::aws_types::{
+    Credentials, Region, SdkConfig, SharedCredentialsProvider,
 };
 use kingfisher_scanner::validation::{
     AwsRevocationAction, AwsRevocationActor, AwsRevocationCredentials, AwsRevocationOptions,
@@ -534,7 +535,7 @@ async fn explicit_http_retries_never_repeat_mutations() {
                 "TOKEN".into(),
                 liquid::model::Value::scalar("fixture-token"),
             )]),
-            &reqwest::Client::new(),
+            &kingfisher_scanner::validation::http_client::Client::new(),
             &parser,
             Duration::from_secs(2),
             2,
@@ -603,7 +604,7 @@ async fn explicit_http_retries_only_repeat_read_only_lookup_steps() {
             let result = execute_multi_step_revocation(
                 &steps,
                 &mut globals,
-                &reqwest::Client::new(),
+                &kingfisher_scanner::validation::http_client::Client::new(),
                 &parser,
                 Duration::from_secs(2),
                 2,
@@ -657,7 +658,7 @@ async fn final_http_step_is_not_retried_even_with_read_only_method() {
         let result = execute_multi_step_revocation(
             &steps,
             &mut globals,
-            &reqwest::Client::new(),
+            &kingfisher_scanner::validation::http_client::Client::new(),
             &parser,
             Duration::from_secs(2),
             2,

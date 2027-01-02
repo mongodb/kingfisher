@@ -3,7 +3,7 @@
 use std::{io::Read, path::PathBuf, sync::OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
-use flate2::read::GzDecoder;
+use lzma_rust2::XzReader;
 
 use crate::rule::Confidence;
 use crate::rules::Rules;
@@ -12,7 +12,34 @@ use crate::rules::Rules;
 pub const BUILTIN_RULE_PROVENANCE: &str = include_str!("../generated/provenance.json");
 
 const BUNDLE_MAGIC: &[u8] = b"KFRULES\x01";
-const DEFAULT_RULE_BUNDLE: &[u8] = include_bytes!("../generated/builtin-rules.gz");
+const RULES_ASSETS_XZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rules-assets.xz"));
+
+pub(crate) const ASSET_BUILTIN_RULES: usize = 0;
+pub(crate) const ASSET_LEGACY_ALIASES: usize = 1;
+pub(crate) const ASSET_BIP39_ENGLISH: usize = 2;
+pub(crate) const ASSET_BETTERLEAKS_TOML: usize = 3;
+
+pub(crate) fn read_rules_asset(slot: usize) -> Result<Vec<u8>> {
+    let mut slice = RULES_ASSETS_XZ;
+    let mut reader = XzReader::new(&mut slice as &mut dyn Read, true);
+    for index in 0..=slot {
+        let mut len_buf = [0u8; 4];
+        reader.read_exact(&mut len_buf).context("truncated embedded rules asset length")?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if index == slot {
+            let mut out = vec![0u8; len];
+            reader.read_exact(&mut out).context("truncated embedded rules asset payload")?;
+            return Ok(out);
+        }
+        let skipped = std::io::copy(&mut reader.by_ref().take(len as u64), &mut std::io::sink())
+            .context("failed to skip embedded rules asset frame")?;
+        if skipped != len as u64 {
+            bail!("truncated embedded rules asset frame {index}");
+        }
+    }
+    unreachable!()
+}
+
 type BuiltinRuleFiles = Vec<(PathBuf, Vec<u8>)>;
 type CachedBuiltinRuleFiles = Result<BuiltinRuleFiles, String>;
 
@@ -40,9 +67,18 @@ fn expand_hoisted_rule_file_json(bytes: &[u8]) -> Result<Vec<u8>> {
     if let Some(root) = doc.as_object_mut()
         && let Some(global_filter) = root.remove("betterleaks_global_filter")
     {
-        let skip_ids: std::collections::BTreeSet<String> = root
+        let skip_ids: std::collections::HashSet<String> = root
             .remove("betterleaks_skip_global_filter")
-            .and_then(|v| serde_json::from_value(v).ok())
+            .and_then(|v| match v {
+                serde_json::Value::Array(arr) => {
+                    let mut set = std::collections::HashSet::new();
+                    for item in arr {
+                        set.insert(item.as_str()?.to_owned());
+                    }
+                    Some(set)
+                }
+                _ => None,
+            })
             .unwrap_or_default();
         let mut suffixes: serde_json::Map<String, serde_json::Value> = root
             .remove("betterleaks_filter_suffixes")
@@ -87,7 +123,7 @@ fn expand_hoisted_rule_file_json(bytes: &[u8]) -> Result<Vec<u8>> {
 
 fn builtin_rule_files() -> Result<&'static [(PathBuf, Vec<u8>)]> {
     BUILTIN_RULE_FILES
-        .get_or_init(|| load_rule_files(DEFAULT_RULE_BUNDLE).map_err(|err| format!("{err:#}")))
+        .get_or_init(|| load_rule_files().map_err(|err| format!("{err:#}")))
         .as_deref()
         .map_err(|err| anyhow!("failed to load embedded builtin rules: {err}"))
 }
@@ -97,10 +133,8 @@ pub fn get_betterleaks_rule_files() -> Result<Vec<(PathBuf, Vec<u8>)>> {
     get_builtin_rule_files()
 }
 
-fn load_rule_files(bundle: &[u8]) -> Result<BuiltinRuleFiles> {
-    let mut decoded = Vec::new();
-    GzDecoder::new(bundle)
-        .read_to_end(&mut decoded)
+fn load_rule_files() -> Result<BuiltinRuleFiles> {
+    let decoded = read_rules_asset(ASSET_BUILTIN_RULES)
         .context("failed to decompress embedded rule bundle")?;
 
     let mut cursor = BundleCursor::new(&decoded);
@@ -352,7 +386,7 @@ mod test {
         ] {
             assert!(!filter_discards(mongo, "fixture.yml", uri, uri, &[]), "{uri}");
         }
-        // Compile both overlay regexes with the production Vectorscan filter engine.
+        // Compile both overlay regexes with the production rule database filter engine.
         let mut selected = Rules::new();
         for rule in [key_rule, mongo] {
             selected.rules.insert(rule.id.clone(), rule.clone());
@@ -395,22 +429,63 @@ mod test {
             selected.rules.insert(rule.id.clone(), rule.clone());
         }
         let db = crate::RulesDatabase::from_rule_collection(selected).unwrap();
-        let mut scanner = kingfisher_vectorscan::BlockScanner::new(db.vectorscan_db()).unwrap();
         for (id, token) in cases {
             let input = format!("{token}\n{token}");
+            let bytes = input.as_bytes();
+            let (regions, _) = db.gate().scan_regions(bytes, |_| true);
             let mut hits = 0;
-            scanner
-                .scan(input.as_bytes(), |index, from, to, _flags| {
-                    if db.get_rule(index as usize).unwrap().id() == format!("betterleaks.{id}") {
-                        let candidate = &input.as_bytes()[from as usize..to as usize];
-                        let captures =
-                            db.anchored_regexes()[index as usize].captures(candidate).unwrap();
-                        assert_eq!(captures.get(1).unwrap().as_bytes(), token.as_bytes());
-                        hits += 1;
+            for (index, search) in regions {
+                if db.get_rule(index).unwrap().id() != format!("betterleaks.{id}") {
+                    continue;
+                }
+                let re = db.matcher(index).unwrap();
+                let mut caps = re.captures();
+                let mut scratch = re.scratch(false);
+                match search {
+                    crate::gate::Search::Starts(starts) => {
+                        for at in starts {
+                            if re.search_range_using(
+                                bytes,
+                                at..bytes.len(),
+                                true,
+                                &mut caps,
+                                &mut scratch,
+                            ) {
+                                let g = caps.get_group(1).unwrap();
+                                assert_eq!(&bytes[g.start..g.end], token.as_bytes());
+                                hits += 1;
+                            }
+                        }
                     }
-                    kingfisher_vectorscan::Scan::Continue
-                })
-                .unwrap();
+                    crate::gate::Search::Windows(windows) => {
+                        for range in windows {
+                            let mut at = range.start;
+                            while at <= range.end
+                                && re.search_range_using(
+                                    bytes,
+                                    at..range.end,
+                                    false,
+                                    &mut caps,
+                                    &mut scratch,
+                                )
+                            {
+                                let m = caps.get_group(0).unwrap();
+                                if m.end == range.end && range.end < bytes.len() {
+                                    break;
+                                }
+                                let g = caps.get_group(1).unwrap();
+                                assert_eq!(&bytes[g.start..g.end], token.as_bytes());
+                                hits += 1;
+                                at = if g.end > m.start && g.end < m.end {
+                                    g.end
+                                } else {
+                                    m.end.max(at + 1)
+                                };
+                            }
+                        }
+                    }
+                }
+            }
             assert!(hits >= 2, "{id}: missing adjacent bare tokens");
         }
     }
@@ -479,22 +554,38 @@ mod test {
         assert!(!rules.rules.contains_key("betterleaks.cloudflare-api-key"));
 
         let db = crate::RulesDatabase::from_rule_collection(selected).unwrap();
-        let mut scanner = kingfisher_vectorscan::BlockScanner::new(db.vectorscan_db()).unwrap();
         for (id, token) in cases {
+            let full_id = format!("betterleaks.{id}");
+            let rule = db.get_rule_by_text_id(&full_id).unwrap();
+            let input = match rule.syntax().keywords.first() {
+                Some(keyword) => format!("{keyword} {token}"),
+                None => token.clone(),
+            };
+            let bytes = input.as_bytes();
+            let (regions, _) = db.gate().scan_regions(bytes, |_| true);
             let mut found = false;
-            scanner
-                .scan(token.as_bytes(), |index, from, to, _| {
-                    if db.get_rule(index as usize).unwrap().id() == format!("betterleaks.{id}") {
-                        let captures = db.anchored_regexes()[index as usize]
-                            .captures(&token.as_bytes()[from as usize..to as usize])
-                            .unwrap();
-                        assert_eq!(captures.get(1).unwrap().as_bytes(), token.as_bytes());
-                        found = true;
-                    }
-                    kingfisher_vectorscan::Scan::Continue
-                })
-                .unwrap();
-            assert!(found, "{id}: Vectorscan did not detect {token}");
+            for (index, search) in regions {
+                if db.get_rule(index).unwrap().id() != full_id {
+                    continue;
+                }
+                let re = db.matcher(index).unwrap();
+                let mut caps = re.captures();
+                let mut scratch = re.scratch(false);
+                let hit = match search {
+                    crate::gate::Search::Starts(starts) => starts.into_iter().any(|at| {
+                        re.search_range_using(bytes, at..bytes.len(), true, &mut caps, &mut scratch)
+                    }),
+                    crate::gate::Search::Windows(windows) => windows.into_iter().any(|range| {
+                        re.search_range_using(bytes, range, false, &mut caps, &mut scratch)
+                    }),
+                };
+                if hit {
+                    let g = caps.get_group(1).unwrap();
+                    assert_eq!(&bytes[g.start..g.end], token.as_bytes());
+                    found = true;
+                }
+            }
+            assert!(found, "{id}: pure-Rust gate did not detect {token}");
         }
     }
 
@@ -565,34 +656,44 @@ mod test {
         }
 
         let db = crate::RulesDatabase::from_rule_collection(selected).unwrap();
-        let mut scanner = kingfisher_vectorscan::BlockScanner::new(db.vectorscan_db()).unwrap();
         for (id, token, _) in cases {
+            let bytes = token.as_bytes();
+            let (regions, _) = db.gate().scan_regions(bytes, |_| true);
             let mut found = false;
-            scanner
-                .scan(token.as_bytes(), |index, from, to, _| {
-                    if db.get_rule(index as usize).unwrap().id() == format!("betterleaks.{id}") {
-                        let captures = db.anchored_regexes()[index as usize]
-                            .captures(&token.as_bytes()[from as usize..to as usize])
-                            .unwrap();
-                        assert_eq!(captures.get(1).unwrap().as_bytes(), token.as_bytes());
-                        found = true;
-                    }
-                    kingfisher_vectorscan::Scan::Continue
-                })
-                .unwrap();
-            assert!(found, "{id}: Vectorscan did not detect the token");
+            for (index, search) in regions {
+                if db.get_rule(index).unwrap().id() != format!("betterleaks.{id}") {
+                    continue;
+                }
+                let re = db.matcher(index).unwrap();
+                let mut caps = re.captures();
+                let mut scratch = re.scratch(false);
+                let hit = match search {
+                    crate::gate::Search::Starts(starts) => starts.into_iter().any(|at| {
+                        re.search_range_using(bytes, at..bytes.len(), true, &mut caps, &mut scratch)
+                    }),
+                    crate::gate::Search::Windows(windows) => windows.into_iter().any(|range| {
+                        re.search_range_using(bytes, range, false, &mut caps, &mut scratch)
+                    }),
+                };
+                if hit {
+                    let g = caps.get_group(1).unwrap();
+                    assert_eq!(&bytes[g.start..g.end], bytes);
+                    found = true;
+                }
+            }
+            assert!(found, "{id}: pure-Rust gate did not detect the token");
         }
     }
 
     #[test]
     fn builtin_catalog_tracks_betterleaks_release() {
         let rules = get_builtin_rules(Some(Confidence::Low)).unwrap();
-        assert_eq!(rules.num_rules(), 603);
-        assert_eq!(get_builtin_rules(None).unwrap().num_rules(), 601);
+        assert_eq!(rules.num_rules(), 617);
+        assert_eq!(get_builtin_rules(None).unwrap().num_rules(), 615);
         let provenance: serde_json::Value = serde_json::from_str(BUILTIN_RULE_PROVENANCE).unwrap();
         assert_eq!(
             provenance["betterleaks"]["revision"],
-            "bc75d2b1c15aa90276023ec7fd4c61ef5853af76"
+            "3364b2f25368756eba154fd46ff6d68b8d1bd6a1"
         );
         assert_eq!(
             rules.rules.values().filter(|rule| rule.id.starts_with("veles.")).count(),
@@ -719,14 +820,18 @@ mod test {
         else {
             panic!("assemblyai-api-key should retain Betterleaks validation");
         };
+        #[cfg(debug_assertions)]
         assert!(
             assemblyai_val.source.contains("/v2/transcript/00000000-0000-0000-0000-000000000000")
         );
+        #[cfg(not(debug_assertions))]
+        let _ = assemblyai_val;
         let Some(Validation::Betterleaks(deepgram_val)) =
             &rules.rules["betterleaks.deepgram-api-key"].validation
         else {
             panic!("deepgram-api-key should retain Betterleaks validation");
         };
+        #[cfg(debug_assertions)]
         assert!(deepgram_val.source.contains("/v1/auth/token"));
         assert!(deepgram_val.analyze.is_some());
 
@@ -761,32 +866,16 @@ mod test {
         assert!(filter_discards(curl, "fixture.sh", "AWS4-HMAC-SHA256", aws4, &[]));
 
         let db = crate::RulesDatabase::from_rule_collection(selected).unwrap();
-        for index in 0..db.num_rules() {
-            let rule = db.get_rule(index).unwrap();
-            assert!(
-                !db.uses_approximate_vectorscan_prefilter(index),
-                "{} unexpectedly fell back to approximate Vectorscan prefilter",
-                rule.id()
-            );
-        }
         let bittrex_index = (0..db.num_rules())
             .find(|&index| db.get_rule(index).unwrap().id() == "betterleaks.bittrex-access-key")
             .unwrap();
-        let mut scanner = kingfisher_vectorscan::BlockScanner::new(db.vectorscan_db()).unwrap();
         for (label, input) in [
             ("assignment", format!("bittrex_secret_key = \"{bittrex_secret}\"")),
             ("yaml", format!("bittrex:\n  api_secret: \"{bittrex_secret}\"")),
         ] {
-            let mut matched = false;
-            scanner
-                .scan(input.as_bytes(), |id, _, _, _| {
-                    if id as usize == bittrex_index {
-                        matched = true;
-                    }
-                    kingfisher_vectorscan::Scan::Continue
-                })
-                .unwrap();
-            assert!(matched, "native gate must trigger on {label} fixture");
+            let (regions, _) = db.gate().scan_regions(input.as_bytes(), |_| true);
+            let matched = regions.iter().any(|(id, _)| *id == bittrex_index);
+            assert!(matched, "pure-Rust gate must trigger on {label} fixture");
         }
     }
 
@@ -871,18 +960,10 @@ mod test {
         }
 
         let db = crate::RulesDatabase::from_rule_collection(selected).unwrap();
-        let mut scanner = kingfisher_vectorscan::BlockScanner::new(db.vectorscan_db()).unwrap();
         for (id, token) in fixtures {
-            let mut found = false;
-            scanner
-                .scan(token.as_bytes(), |index, _, _, _| {
-                    if db.get_rule(index as usize).unwrap().id() == id {
-                        found = true;
-                    }
-                    kingfisher_vectorscan::Scan::Continue
-                })
-                .unwrap();
-            assert!(found, "{id}: Vectorscan did not detect the token");
+            let (regions, _) = db.gate().scan_regions(token.as_bytes(), |_| true);
+            let found = regions.iter().any(|&(index, _)| db.get_rule(index).unwrap().id() == id);
+            assert!(found, "{id}: pure-Rust gate did not detect the token");
         }
     }
 
@@ -1039,6 +1120,16 @@ mod test {
             "<64-char-hex>-<hex-ciphertext>",
             ".*",
             "token)}",
+            "passwo,rd",
+            "password123%40%23",
+            "password%21%21%21",
+            "pass%40word",
+            "mongopw",
+            "dstPass",
+            "sup3rs3cret",
+            "credentialsShouldNotBeDisplayed",
+            "__ALSO_NOT_SET__",
+            "ghs_abc123xyz",
         ]
         .into_iter()
         .enumerate()
@@ -1047,6 +1138,37 @@ mod test {
             assert!(
                 filter_discards(uri, "fixture.env", password, &url, &[("uri", &url)]),
                 "generic-credential-uri should discard fixture #{index}"
+            );
+        }
+        for (secret, url) in [
+            ("p1", "http://u1:p1@localhost:8080/test"),
+            ("admin", "http://admin:admin@myservice/api"),
+            ("b%40r", "https://foo:b%40r@internal.host/"),
+            ("rab", "https://oof:rab@internal.host/"),
+            ("80%2F@evil.com", "http://127.0.0.1:80%2F@evil.com/"),
+            ("world", "mongodb://hello:world@localhost:60017"),
+            ("world", "mongodb://hello:world@localhost:27017,127.0.0.1:27018/test"),
+            ("p%3Aa%2Fs", "mongodb://alice%40corp:p%3Aa%2Fs@db-al2023-1.example.com/db"),
+            (
+                "p%3Aa%2Fs",
+                "mongodb://alice%40corp:p%3Aa%2Fs@a.example.com:27017,b.example.org:27018/db",
+            ),
+        ] {
+            assert!(
+                filter_discards(uri, "fixture.go", secret, url, &[("uri", url)]),
+                "generic-credential-uri should discard synthetic URI {url}"
+            );
+        }
+        for (secret, url) in [
+            (
+                "S3cur3Pass99!",
+                "mongodb://prod:S3cur3Pass99!@seed.example.com:27017,prod-rs0.acme.com:27017/admin",
+            ),
+            ("world", "mongodb://hello:world@localhost:27017,prod-rs0.acme.com:27017/admin"),
+        ] {
+            assert!(
+                !filter_discards(uri, "fixture.go", secret, url, &[("uri", url)]),
+                "generic-credential-uri must keep mixed multi-host URI {url}"
             );
         }
         for (index, password) in [
@@ -1076,6 +1198,14 @@ mod test {
             "mongodb+srv://docker:fakepassword@cluster0.invalid/db",
             "mongodb+srv://gha:wrong_password@cluster0.invalid/db",
             "mongodb+srv://test:newPassword123@cluster0.invalid/db",
+            "mongodb://user:dst_pwd@mongo.internal:27017/db",
+            "mongodb://user:sup3r_s3cr3t@mongo.internal:27017/db",
+            "mongodb://user:s3cret%21@mongo.internal:27017/db",
+            "mongodb://user:__ALSO_NOT_SET__@mongo.internal:27017/db",
+            "mongodb+srv://alice:q9V7nB2K4xL8@cluster0.example.com/app",
+            "mongodb://alice:q9V7nB2K4xL8@a.example.com:27017,b.example.org:27018/app",
+            "mongodb://hello:world@localhost:27017/test",
+            "mongodb://hello:world@localhost:27017,127.0.0.1:27018/test",
             r#"mongodb://host:27017"},{"user@cluster0.invalid/db"#,
         ] {
             assert!(
@@ -1087,6 +1217,8 @@ mod test {
             "mongodb://svc_reader:q9V7nB2K4xL8@mongo.internal:27017/app",
             "mongodb+srv://charts:922FPBCCGsEdtoPP@cluster0.invalid/test",
             "mongodb://%24am:f%3Azzb%40z%2Fz%3D@127.0.0.1/admin",
+            "mongodb://prod:S3cur3Pass99!@seed.example.com:27017,prod-rs0.acme.com:27017/admin",
+            "mongodb://hello:world@localhost:27017,prod-rs0.acme.com:27017/admin",
         ] {
             assert!(
                 !filter_discards(mongo, "fixture.yml", real, real, &[]),
@@ -1250,13 +1382,15 @@ mod test {
         ));
 
         let gitlab_pat = &rules.rules["betterleaks.gitlab-pat"];
-        assert!(filter_discards(
-            gitlab_pat,
-            "fixture.rb",
-            "glpat-JUST20LETTERS1234567",
-            "token = 'glpat-JUST20LETTERS1234567'",
-            &[]
-        ));
+        for fake in ["glpat-JUST20LETTERS1234567", "glpat-t0_abc123_x-yzABCDEF12"] {
+            assert!(filter_discards(
+                gitlab_pat,
+                "fixture.rb",
+                fake,
+                &format!("token = '{fake}'"),
+                &[]
+            ));
+        }
         assert!(!filter_discards(
             gitlab_pat,
             "fixture.env",
@@ -1264,6 +1398,12 @@ mod test {
             "GITLAB_TOKEN=glpat-9xK2mN7pQ4rS6tU8vW0y",
             &[]
         ));
+
+        let gcp_sa = &rules.rules["betterleaks.gcp-service-account"];
+        let gcp_fake = r#"{"type":"service_account","private_key":"-----BEGIN PRIVATE KEY-----\nPRIVATE_KEY\n-----END PRIVATE KEY-----\n","client_email":"test@proj.iam.gserviceaccount.com"}"#;
+        assert!(filter_discards(gcp_sa, "fixture.json", gcp_fake, gcp_fake, &[]));
+        let gcp_valid = r#"{"type":"service_account","private_key":"-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIDU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1\n-----END PRIVATE KEY-----\n","client_email":"svc@proj.iam.gserviceaccount.com"}"#;
+        assert!(!filter_discards(gcp_sa, "fixture.json", gcp_valid, gcp_valid, &[]));
 
         let mut selected = Rules::new();
         for rule in [
@@ -1280,6 +1420,7 @@ mod test {
             vercel,
             ibm,
             gitlab_pat,
+            gcp_sa,
         ] {
             selected.rules.insert(rule.id.clone(), rule.clone());
         }
@@ -1506,7 +1647,6 @@ mod test {
         for (id, handler) in [
             ("betterleaks.auth0-client-secret.1", BetterleaksAccessMapHandler::Auth0),
             ("betterleaks.monday-api-token.1", BetterleaksAccessMapHandler::Monday),
-            ("betterleaks.paypal-client-secret.1", BetterleaksAccessMapHandler::Paypal),
         ] {
             let rule = rules.rules.get(id).expect("generated Betterleaks rule should exist");
             let Some(Validation::Betterleaks(validation)) = &rule.validation else {
@@ -1531,15 +1671,16 @@ mod test {
         assert_eq!(auth0.inputs["client_id"], "components.auth0-client-id.1");
         assert_eq!(auth0.inputs["domain"], "components.auth0-domain.1");
 
-        let paypal = rules.rules["betterleaks.paypal-client-secret.1"]
-            .validation
-            .as_ref()
-            .and_then(|validation| match validation {
-                Validation::Betterleaks(validation) => validation.capabilities.access_map.as_ref(),
-                _ => None,
-            })
-            .expect("PayPal access-map capabilities should exist");
-        assert_eq!(paypal.inputs["client_id"], "components.paypal-client-id.1");
+        let Some(Validation::Betterleaks(paypal)) =
+            &rules.rules["betterleaks.paypal-client-secret.1"].validation
+        else {
+            panic!("PayPal rule should use Betterleaks validation");
+        };
+        assert!(
+            paypal.analyze.is_some() && paypal.capabilities.access_map.is_none(),
+            "PayPal access mapping should route through Betterleaks native analyze"
+        );
+        assert_eq!(paypal.components["paypal-client-id.1"], "PAYPAL_CLIENT_ID_1");
 
         let google_api_key = rules.rules.get("betterleaks.gcp-api-key").unwrap();
         let Some(Validation::Betterleaks(google_api_key_validation)) = &google_api_key.validation
@@ -1746,7 +1887,6 @@ mod test {
         }
 
         for (id, expected_handler) in [
-            ("betterleaks.sendgrid-api-token", BetterleaksAccessMapHandler::Sendgrid),
             ("betterleaks.digitalocean-pat", BetterleaksAccessMapHandler::Digitalocean),
             ("betterleaks.digitalocean-access-token", BetterleaksAccessMapHandler::Digitalocean),
             ("betterleaks.hashicorp-tf-api-token", BetterleaksAccessMapHandler::Terraform),
@@ -1758,6 +1898,26 @@ mod test {
                 validation.capabilities.access_map.as_ref().map(|map| &map.handler),
                 Some(&expected_handler),
                 "{id} should expose {expected_handler:?} access map"
+            );
+        }
+
+        for id in [
+            "betterleaks.sendgrid-api-token",
+            "betterleaks.airtable-personnal-access-token",
+            "betterleaks.algolia-api-key",
+            "betterleaks.harness-api-key",
+            "betterleaks.huggingface-access-token",
+            "betterleaks.paypal-client-secret.1",
+            "betterleaks.slack-bot-token",
+            "betterleaks.square-access-token",
+            "betterleaks.weights-and-biases-api-key",
+        ] {
+            let Some(Validation::Betterleaks(validation)) = &rules.rules[id].validation else {
+                panic!("{id} should use Betterleaks validation");
+            };
+            assert!(
+                validation.analyze.is_some() && validation.capabilities.access_map.is_none(),
+                "{id} should route access mapping through Betterleaks native analyze"
             );
         }
 

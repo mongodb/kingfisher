@@ -1,77 +1,50 @@
 //! Slack incoming-webhook payload (Block Kit).
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::alerts::{AlertDetail, AlertSummary};
+use crate::alerts::{
+    AlertDetail, AlertSummary, format_header, format_summary_suppressed, format_top_rules_bullets,
+    format_version_label, json_obj, truncate_chars,
+};
 use crate::reporter::FindingReporterRecord;
 
 const PER_FINDING_LIMIT: usize = 10;
 
+#[inline(never)]
 pub fn build_payload(
     summary: &AlertSummary,
     findings: &[&FindingReporterRecord],
     include_secret: bool,
 ) -> Value {
-    let header_text = if summary.total == 0 {
-        if summary.unfiltered_total > 0 {
-            format!(
-                "Kingfisher: scan complete — 0 of {} finding{} matched this alert's filters",
-                summary.unfiltered_total,
-                if summary.unfiltered_total == 1 { "" } else { "s" }
-            )
-        } else {
-            "Kingfisher: scan complete — no findings".to_string()
-        }
-    } else if summary.impacted_resources > 0 {
-        format!(
-            "Kingfisher: {} finding{} ({} active, {} inactive, {} unknown, {} impacted resource{})",
-            summary.total,
-            if summary.total == 1 { "" } else { "s" },
-            summary.active,
-            summary.inactive,
-            summary.unknown,
-            summary.impacted_resources,
-            if summary.impacted_resources == 1 { "" } else { "s" }
-        )
-    } else {
-        format!(
-            "Kingfisher: {} finding{} ({} active, {} inactive, {} unknown)",
-            summary.total,
-            if summary.total == 1 { "" } else { "s" },
-            summary.active,
-            summary.inactive,
-            summary.unknown
-        )
+    let header_text = format_header(summary, false, true);
+
+    let mut blocks: Vec<Value> = vec![json_obj(&mut [
+        ("type", Value::from("header")),
+        (
+            "text",
+            json_obj(&mut [
+                ("type", Value::from("plain_text")),
+                ("text", Value::from(header_text.as_str())),
+            ]),
+        ),
+    ])];
+
+    let mrkdwn_section = |text: String| -> Value {
+        json_obj(&mut [
+            ("type", Value::from("section")),
+            ("text", json_obj(&mut [("type", Value::from("mrkdwn")), ("text", Value::from(text))])),
+        ])
     };
 
-    let mut blocks: Vec<Value> = vec![json!({
-        "type": "header",
-        "text": { "type": "plain_text", "text": header_text }
-    })];
-
     if let Some(target) = &summary.target {
-        blocks.push(json!({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": format!("*Target:* `{}`", escape_for_code_span(target))
-            }
-        }));
+        blocks.push(mrkdwn_section(format!("*Target:* `{}`", escape_for_code_span(target))));
     }
 
     if !summary.by_rule.is_empty() {
-        let lines: Vec<String> = summary
-            .by_rule
-            .iter()
-            .map(|(rule_id, count)| format!("• `{}` — {}", escape_for_code_span(rule_id), count))
-            .collect();
-        blocks.push(json!({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": format!("*Top rules*\n{}", lines.join("\n"))
-            }
-        }));
+        blocks.push(mrkdwn_section(format!(
+            "*Top rules*\n{}",
+            format_top_rules_bullets(&summary.by_rule, escape_for_code_span)
+        )));
     }
 
     if !findings.is_empty() && summary.detail == AlertDetail::Detail {
@@ -79,7 +52,7 @@ pub fn build_payload(
         let mut detail_lines: Vec<String> = Vec::with_capacity(take);
         for f in findings.iter().take(take) {
             let snippet = if include_secret {
-                escape_for_code_span(&truncate(&f.finding.snippet, 32))
+                escape_for_code_span(&truncate_chars(&f.finding.snippet, 32))
             } else {
                 "redacted".to_string()
             };
@@ -96,24 +69,12 @@ pub fn build_payload(
         if findings.len() > take {
             detail_lines.push(format!("_…{} more findings omitted_", findings.len() - take));
         }
-        blocks.push(json!({
-            "type": "section",
-            "text": { "type": "mrkdwn", "text": detail_lines.join("\n") }
-        }));
+        blocks.push(mrkdwn_section(detail_lines.join("\n")));
     } else if summary.detail == AlertDetail::Summary && summary.total > 0 {
         // Summary-mode: explicitly tell the operator the per-finding block was
         // dropped on purpose, so they pivot to the report instead of assuming
         // the alert is incomplete.
-        blocks.push(json!({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": format!(
-                    "_{} findings — per-finding detail suppressed (summary mode). See full report for specifics._",
-                    summary.total
-                )
-            }
-        }));
+        blocks.push(mrkdwn_section(format_summary_suppressed(summary.total, "_", "_")));
     }
 
     if let Some(url) = &summary.report_url {
@@ -122,33 +83,37 @@ pub fn build_payload(
         // mrkdwn `<url|text>` link syntax entirely — a URL containing `|` or
         // `>` cannot inject markup or break the link the way it could in
         // `<{}|Full report →>`.
-        blocks.push(json!({
-            "type": "actions",
-            "elements": [{
-                "type": "button",
-                "text": { "type": "plain_text", "text": "Full report" },
-                "url": url,
-            }]
-        }));
+        blocks.push(json_obj(&mut [
+            ("type", Value::from("actions")),
+            (
+                "elements",
+                Value::Array(vec![json_obj(&mut [
+                    ("type", Value::from("button")),
+                    (
+                        "text",
+                        json_obj(&mut [
+                            ("type", Value::from("plain_text")),
+                            ("text", Value::from("Full report")),
+                        ]),
+                    ),
+                    ("url", Value::from(url.as_str())),
+                ])]),
+            ),
+        ]));
     }
 
-    blocks.push(json!({
-        "type": "context",
-        "elements": [{
-            "type": "mrkdwn",
-            "text": format!("kingfisher v{}", summary.kingfisher_version)
-        }]
-    }));
+    blocks.push(json_obj(&mut [
+        ("type", Value::from("context")),
+        (
+            "elements",
+            Value::Array(vec![json_obj(&mut [
+                ("type", Value::from("mrkdwn")),
+                ("text", Value::from(format_version_label(&summary.kingfisher_version))),
+            ])]),
+        ),
+    ]));
 
-    json!({ "text": header_text, "blocks": blocks })
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        return s.to_string();
-    }
-    let prefix: String = s.chars().take(n).collect();
-    format!("{prefix}…")
+    json_obj(&mut [("text", Value::from(header_text)), ("blocks", Value::Array(blocks))])
 }
 
 /// Escape `<>&` for Slack mrkdwn; code-span delimiters are handled separately.

@@ -1,27 +1,21 @@
 //! Native, non-interactive provider credentials for Git HTTP transports.
 //!
-//! Always install [`GitAuth::credentials`] on **every** clone/fetch connection, including when no
-//! provider token is configured. Falling back to gix's configured credentials can execute local
-//! `credential.helper` programs (including `git credential`) or an askpass program. Store/erase
-//! notifications are deliberately ignored, and credentials must never be embedded in remote URLs.
+//! Always resolve credentials strictly through [`GitAuth::credentials_for_url`] on **every**
+//! clone/fetch connection, including when no provider token is configured. Never execute local
+//! `credential.helper` programs (including `git credential`) or an askpass program, and never
+//! persist or embed credentials in remote URLs.
 //!
 //! Repository opening must separately disable system, user/global, and Git-installation config.
 //! `gix::open::Options::isolated()` additionally disables environment configuration and includes;
-//! retaining those for compatibility requires explicit `open::Permissions` instead. Likewise, do
-//! not retain the default `proxy_authenticate` callback from `Repository::transport_options`: it
-//! can invoke configured helpers independently of this connection's credentials callback.
+//! retaining those for compatibility requires explicit `open::Permissions` instead.
 //!
-//! This is intentionally HTTPS-only. SSH authentication would require a separate SSH transport
-//! (gix normally executes an external SSH client), not conversion of KF tokens into SSH secrets.
-//! External credential helpers and interactive prompting are intentionally not fallback mechanisms.
+//! This is intentionally HTTPS-only. SSH authentication uses the separate SSH transport rather
+//! than converting KF tokens into SSH secrets. External credential helpers and interactive
+//! prompting are intentionally not fallback mechanisms.
 
 use std::fmt;
 
-use gix::credentials::{
-    helper::Action,
-    protocol::{Context, Outcome},
-};
-use url::Url;
+use kingfisher_core::url::Url;
 
 use crate::{bitbucket::is_bitbucket_access_token, git_binary::ProviderHosts};
 
@@ -81,37 +75,6 @@ impl Authority {
             return None;
         }
         Self::from_url(&format!("https://{host}/"))
-    }
-
-    fn from_context(context: &Context) -> Option<Self> {
-        let from_components = || {
-            context.protocol.as_deref()?.eq_ignore_ascii_case("https").then_some(())?;
-            Self::from_host(context.host.as_deref()?)
-        };
-        match &context.url {
-            Some(raw) => {
-                let authority = Self::from_url(std::str::from_utf8(raw.as_ref()).ok()?)?;
-                // The transport normally supplies only `url`. If supplied independently, protocol
-                // and host must agree with it; neither field may bless an untrusted other field.
-                if context
-                    .protocol
-                    .as_deref()
-                    .is_some_and(|protocol| !protocol.eq_ignore_ascii_case("https"))
-                    || context
-                        .host
-                        .as_deref()
-                        .is_some_and(|host| Self::from_host(host).as_ref() != Some(&authority))
-                {
-                    return None;
-                }
-                Some(authority)
-            }
-            None => from_components(),
-        }
-    }
-
-    fn host_with_port(&self) -> String {
-        if self.port == 443 { self.host.clone() } else { format!("{}:{}", self.host, self.port) }
     }
 }
 
@@ -202,36 +165,14 @@ impl GitAuth {
         }
     }
 
-    /// Native gix callback. Return no identity for plaintext, wrong-host/port, or unsupported
-    /// contexts; never consult a credential helper or terminal, even when no KF token is present.
-    pub(crate) fn credentials(&self, action: Action) -> gix::Result<Option<Outcome>> {
-        let Action::Get(context) = action else {
-            // Approval and rejection are advisory, never persistence requests for KF tokens.
-            return Ok(None);
-        };
-        let Some(authority) = Authority::from_context(&context) else { return Ok(None) };
-        let Some(credential) =
-            self.credentials.iter().find(|credential| credential.authority == authority)
-        else {
-            return Ok(None);
-        };
-        // Do not serialize input URL/path/userinfo or either identity secret into NextAction.
-        // Store/Erase are ignored anyway, but a redacted handle also avoids secret-bearing payloads
-        // escaping to callers or future persistence implementations.
-        let next = Context {
-            protocol: Some("https".to_owned()),
-            host: Some(authority.host_with_port()),
-            ..Context::default()
-        }
-        .into();
-        Ok(Some(Outcome {
-            credentials: gix::sec::identity::Credentials::UsernamePassword {
-                username: credential.username.clone(),
-                password: credential.password.clone(),
-                oauth_refresh_token: None,
-            },
-            next,
-        }))
+    /// Look up HTTPS credentials for an exact trusted authority. Return no identity for
+    /// plaintext, wrong-host/port, embedded-userinfo, or malformed URLs; never consult a
+    /// credential helper or terminal, even when no KF token is present.
+    pub(crate) fn credentials_for_url(&self, url: &str) -> Option<(&str, &str)> {
+        let authority = Authority::from_url(url)?;
+        let credential =
+            self.credentials.iter().find(|credential| credential.authority == authority)?;
+        Some((credential.username.as_str(), credential.password.as_str()))
     }
 }
 
@@ -252,14 +193,8 @@ mod tests {
     }
 
     fn identity(auth: &GitAuth, url: &str) -> Option<(String, String)> {
-        auth.credentials(Action::get_for_url(url))
-            .expect("the native callback does not invoke fallible helpers")
-            .map(|outcome| match outcome.credentials {
-                gix::sec::identity::Credentials::UsernamePassword {
-                    username, password, ..
-                } => (username, password),
-                other => panic!("expected username/password credentials, got {other:?}"),
-            })
+        auth.credentials_for_url(url)
+            .map(|(username, password)| (username.to_owned(), password.to_owned()))
     }
 
     #[test]
@@ -785,76 +720,19 @@ mod tests {
     }
 
     #[test]
-    fn callback_accepts_consistent_components_but_rejects_conflicting_destinations() {
-        let auth = auth(&ProviderHosts::saas_defaults(), &[("KF_GITHUB_TOKEN", "secret")]);
-        for url in [None, Some("https://github.com/repo")] {
-            let context = Context {
-                protocol: Some("https".to_owned()),
-                host: Some("GITHUB.COM:443".to_owned()),
-                username: Some("untrusted-caller".to_owned()),
-                url: url.map(Into::into),
-                ..Context::default()
-            };
-            let outcome = auth.credentials(Action::Get(context)).unwrap().unwrap();
-            assert_eq!(
-                outcome.credentials,
-                gix::sec::identity::Credentials::UsernamePassword {
-                    username: "x-access-token".to_owned(),
-                    password: "secret".to_owned(),
-                    oauth_refresh_token: None,
-                }
-            );
-        }
-        for (url, protocol, host) in [
-            (Some("https://evil/repo"), Some("https"), Some("github.com")),
-            (Some("https://github.com/repo"), Some("http"), Some("github.com")),
-            (Some("https://github.com/repo"), Some("https"), Some("evil")),
-            (Some("https://github.com/repo"), Some("https"), Some("github.com:8443")),
-            (None, Some("https"), Some("github.com@evil")),
-            (None, Some("https"), Some("github.com/repo")),
-            (None, Some("https"), Some("github.com:8443")),
-            (None, Some("http"), Some("github.com")),
-            (None, None, Some("github.com")),
-            (None, Some("https"), None),
-        ] {
-            let context = Context {
-                url: url.map(Into::into),
-                protocol: protocol.map(str::to_owned),
-                host: host.map(str::to_owned),
-                ..Context::default()
-            };
-            assert!(auth.credentials(Action::Get(context)).unwrap().is_none());
-        }
-        let mut invalid = Action::get_for_url("https://github.com/repo");
-        invalid.context_mut().unwrap().url = Some(vec![0xff].into());
-        assert!(auth.credentials(invalid).unwrap().is_none());
-    }
-
-    #[test]
-    fn callback_never_persists_or_echoes_secrets_into_followup_payloads() {
+    fn credentials_lookup_is_pure_and_never_matches_userinfo_or_non_https() {
         let auth = auth(&ProviderHosts::saas_defaults(), &[("KF_GITHUB_TOKEN", "provider-secret")]);
-        let mut context = Context::from_url(
-            "https://github.com/private-input-path?query=input-secret",
-            Default::default(),
+        assert_eq!(
+            auth.credentials_for_url("https://GITHUB.COM:443/org/repo"),
+            Some(("x-access-token", "provider-secret"))
         );
-        context.username = Some("caller-secret-user".to_owned());
-        context.password = Some("caller-secret-password".to_owned());
-        context.oauth_refresh_token = Some("caller-secret-refresh".to_owned());
-        context.www_authenticate = vec!["Basic realm=challenge-secret".into()];
-        let outcome = auth.credentials(Action::Get(context)).unwrap().unwrap();
-        let store = outcome.next.clone().store();
-        let erase = outcome.next.erase();
-        for action in [store, erase] {
-            let payload = std::str::from_utf8(action.payload().unwrap().as_ref()).unwrap();
-            assert_eq!(payload, "protocol=https\nhost=github.com\n");
-            assert!(auth.credentials(action).unwrap().is_none());
-        }
-        // Advisory actions from other callers are ignored without even parsing their payloads.
-        for action in [
-            Action::Store("password=provider-secret\nmalformed".into()),
-            Action::Erase(vec![0xff, 0].into()),
+        for url in [
+            "http://github.com/org/repo",
+            "https://caller:pass@github.com/org/repo",
+            "https://github.com:8443/org/repo",
+            "https://evil/org/repo",
         ] {
-            assert!(auth.credentials(action).unwrap().is_none());
+            assert_eq!(auth.credentials_for_url(url), None, "{url}");
         }
         assert_eq!(identity(&auth, "https://github.com/repo").unwrap().1, "provider-secret");
     }
@@ -872,11 +750,6 @@ mod tests {
             identity(&clone, "https://github.com/repo"),
             identity(&auth, "https://github.com/repo")
         );
-        assert!(
-            GitAuth::default()
-                .credentials(Action::get_for_url("https://github.com/repo"))
-                .unwrap()
-                .is_none()
-        );
+        assert!(GitAuth::default().credentials_for_url("https://github.com/repo").is_none());
     }
 }

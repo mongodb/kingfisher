@@ -14,43 +14,56 @@ input reports from a local HTTP server.
 | --- | --- |
 | Kingfisher JSON or JSONL | Findings, validation outcomes, and available `access_map` evidence. |
 | Kingfisher `diff` JSON | Changes between saved scans, including new and reintroduced findings. |
+| Kingfisher Blast Radius JSON | Mapped identities, permissions and recorded resources. |
 | SARIF 2.1.0 | Normalized locations and rules. Kingfisher SARIF can also preserve validation, commands, fingerprints, and blast-radius data. |
 | Gitleaks JSON | Imported matches and locations. |
 | TruffleHog JSON or JSONL | Imported findings, with verified matches marked active. |
 
-## Triage a report
-
-- In **Findings**, filter by rule, repository, file, or validation state. Imported
-  unverified matches have no confirmed validation result.
-- By default, repeated fingerprints collapse within each source tool. Disable
-  deduplication to inspect each occurrence in the input. Distinct
-  [comparison IDs](../usage/basic-scanning.md#compare-reports) keep separate rows.
-- In **Blast Radius**, inspect available identity and policy evidence, then
-  switch to the map to trace recorded resources. This requires a report with
-  mapping data.
-- Export filtered findings for review. JSON includes linked evidence in a
-  `blast_radius` array, and CSV uses a quoted `blast_radius` column. Check
-  exports for sensitive values and metadata before sharing them.
-
 ## Synthetic investigation walkthrough
 
-Inspect permission evidence and trace an identity to recorded resources. These are actual viewer
-screens populated by the bundled synthetic report; the animation is a sequence of screens,
-not a live scan or proof of access to real accounts.
-
-![Kingfisher viewer walkthrough: inspect authorization evidence and trace identities to resources](../assets/screenshots/investigation-walkthrough.gif)
-
-For still images, see the [AWS capability assessment](../assets/screenshots/blast-radius-investigation.jpg)
-and [resource map](../assets/screenshots/blast-radius-map.jpg).
-
-From the repository root, open the same data locally.
+Download the [synthetic report](../viewer/investigation-demo.json) and choose
+**Open Report Files** in the [hosted viewer](../viewer/index.html). The report
+contains no usable credentials. From a repository checkout, you can open it locally.
 
 ```bash
 kingfisher view docs/viewer/investigation-demo.json
 ```
 
-Or [open the hosted viewer](../viewer/index.html) and load the
-[synthetic report](../viewer/investigation-demo.json). It contains no usable credentials.
+**Overview** shows nine findings, five credentials marked active and five mapped identities.
+Choose **Active Credentials** to open the filtered list in **Findings**.
+
+![Overview of the synthetic report with nine findings, five active credentials and five mapped identities](../assets/screenshots/triager-overview.jpg)
+
+1. Open **AWS build credential**. Review **Location & Git Context** and **Validation Evidence**.
+2. Under **Linked Blast Radius**, choose **Open in Blast Radius**. Select **AWS** in **Cards**.
+3. Expand **Authorization evidence & probes**. The report records an accepted `ListBuckets`
+   request and a conditional path to the `example-demo-release` role.
+4. Choose **Flow Map** to see the AWS identity linked to four resources. Return to **Cards**
+   and choose **View Finding** to revisit the source location.
+
+![Walkthrough of the AWS identity card, authorization evidence and Flow Map](../assets/screenshots/investigation-walkthrough.gif)
+
+For still images, see the [AWS card and evidence](../assets/screenshots/blast-radius-investigation.jpg)
+and [Flow Map](../assets/screenshots/blast-radius-map.jpg).
+
+## Triage a report
+
+- In **Findings**, press `/` to search rules, paths, repositories, authors or commits.
+  Use **More Filters & Query Builder** to combine conditions. **Save View** stores
+  the current filters in your browser.
+- Use **Group by** to organize findings by secret, rule, repository or author.
+  **Table** shows individual rows. The viewer collapses duplicate records while
+  keeping distinct locations and [comparison IDs](../usage/basic-scanning.md#compare-reports).
+- Open a finding and set a **Triage Decision** for its secret group. You can also
+  select rows and mark them **Triaged**, **Resolved** or **False Positive**.
+  Decisions and notes are stored in your browser.
+- Check **Coverage** for repository fetch or scan failures when the report includes
+  audit data.
+
+In **Export**, choose **Scope: Filtered findings** to limit the findings in a CSV
+or JSON download. CSV includes triage status, notes and fingerprints. JSON can still
+include the full `access_map`, audit data and original secret values. Review exports
+before sharing them.
 
 ## Using the local viewer via the `kingfisher` CLI
 
@@ -65,7 +78,7 @@ kingfisher view kingfisher.json
 # Merge compatible files from multiple tools
 kingfisher view kingfisher.json kingfisher.sarif gitleaks.json trufflehog.jsonl
 
-# Load .json, .jsonl and .sarif files in a directory, without recursion
+# Load .json, .jsonl, .ndjson and .sarif files in a directory, without recursion
 kingfisher view ./reports/ --port 7891
 
 # Scan local content and view the results without live credential checks
@@ -91,16 +104,18 @@ kingfisher blast-radius github ./github.token --view-report
 
 ## Using the hosted viewer
 
-Drag reports into the [hosted viewer](../viewer/index.html) or use the file
-picker. You can add reports to an existing session. Try the
+Drag reports into the [hosted viewer](../viewer/index.html) or choose **Open Report Files**.
+Use **+ Add** in the **Reports** sidebar to combine more files. **Clear** removes the
+loaded reports. Try the
 [sample scan](../viewer/sample-report.json) or
 [synthetic investigation](../viewer/investigation-demo.json) first.
 
 ## Caveats for imported SARIF / Gitleaks / TruffleHog reports
 
-Generic imports lack the native evidence needed for command shortcuts and
-blast-radius links. The viewer uses native fingerprints when present and
-otherwise derives them from available rule, location, and snippet data.
+Generic imports lack native Kingfisher commands and blast-radius evidence.
+When you load a matching Kingfisher report, the viewer can enrich imported
+findings. Use **More Filters & Query Builder** → **Enriched imports** to review
+those matches. Check the source location before acting on a match.
 To collect additional evidence, scan the original source with Kingfisher and
 enable `--blast-radius` only if authorized.
 

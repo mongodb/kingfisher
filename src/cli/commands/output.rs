@@ -1,25 +1,20 @@
 use std::path::PathBuf;
 
-use clap::{Args, ValueEnum, ValueHint};
-
 use crate::util::get_writer_for_file_or_stdout;
 
 // -----------------------------------------------------------------------------
 // Output Options
 // -----------------------------------------------------------------------------
-#[derive(Args, Debug, Clone)]
-#[command(next_help_heading = "Output Options")]
-pub struct OutputArgs<Format: ValueEnum + Send + Sync + 'static> {
+#[derive(Debug, Clone)]
+pub struct OutputArgs<Format: Send + Sync + 'static> {
     /// Write output to the specified path (stdout if not given)
-    #[arg(global = true, long, short, value_hint = ValueHint::FilePath)]
     pub output: Option<PathBuf>,
 
     /// Output format (defaults to `pretty`; use `toon` for LLM/agent integrations)
-    #[arg(global = true, long, short, default_value = "pretty")]
     pub format: Format,
 }
 
-impl<Format: ValueEnum + Send + Sync> OutputArgs<Format> {
+impl<Format: Send + Sync + 'static> OutputArgs<Format> {
     /// Return a writer for the specified output destination
     pub fn get_writer(&self) -> std::io::Result<Box<dyn std::io::Write>> {
         get_writer_for_file_or_stdout(self.output.as_ref())
@@ -34,7 +29,7 @@ impl<Format: ValueEnum + Send + Sync> OutputArgs<Format> {
 // -----------------------------------------------------------------------------
 // Report Output Format
 // -----------------------------------------------------------------------------
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReportOutputFormat {
     /// A human-friendly text-based format
     Pretty,
@@ -61,7 +56,7 @@ pub enum ReportOutputFormat {
 // -----------------------------------------------------------------------------
 // GitHub Output Format
 // -----------------------------------------------------------------------------
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GitHubOutputFormat {
     /// A human-friendly text-based format
     Pretty,
@@ -78,4 +73,20 @@ pub enum GitHubOutputFormat {
     Sarif,
 }
 
-crate::cli::impl_value_enum_display!(ReportOutputFormat, GitHubOutputFormat);
+crate::cli::impl_cli_enum!(ReportOutputFormat {
+    Pretty => "pretty",
+    Json => "json",
+    Jsonl => "jsonl",
+    Bson => "bson",
+    Toon => "toon",
+    Sarif => "sarif",
+    Html => "html",
+});
+
+crate::cli::impl_cli_enum!(GitHubOutputFormat {
+    Pretty => "pretty",
+    Json => "json",
+    Jsonl => "jsonl",
+    Bson => "bson",
+    Sarif => "sarif",
+});

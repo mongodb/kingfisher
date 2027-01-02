@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::Result;
+use kingfisher::kingfisher_core::url::Url;
 use kingfisher::{
     cli::{
         GlobalArgs,
@@ -30,7 +31,6 @@ use kingfisher::{
     update::UpdateStatus,
 };
 use tempfile::TempDir;
-use url::Url;
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
     matchers::{method, path},
@@ -272,6 +272,7 @@ async fn check_validation_cache_and_depvars(
             no_extract_archives: false,
             exclude: Vec::new(), // Exclude patterns
             exclude_vendor: false,
+            exclude_tests: false,
             modified_after: None,
         },
         confidence: ConfidenceLevel::Low,
@@ -303,6 +304,7 @@ async fn check_validation_cache_and_depvars(
         no_inline_ignore: false,
         no_ignore_if_contains: false,
         no_safe_list: false,
+        ignore_expired_certs: false,
         view_report_port: 7890,
         view_report_address: "127.0.0.1".to_string(),
         validation_retries: 1,
@@ -367,8 +369,7 @@ async fn check_validation_cache_and_depvars(
         &rules_db,
         &update_status,
         false,
-    )
-    .await?;
+    )?;
 
     /* --------------------------------------------------------- *
      * 6. Assertions                                             *
@@ -625,6 +626,7 @@ rules:
             no_extract_archives: false,
             exclude: Vec::new(),
             exclude_vendor: false,
+            exclude_tests: false,
             modified_after: None,
         },
         confidence: ConfidenceLevel::Low,
@@ -656,6 +658,7 @@ rules:
         no_inline_ignore: false,
         no_ignore_if_contains: false,
         no_safe_list: false,
+        ignore_expired_certs: false,
         view_report_port: 7890,
         view_report_address: "127.0.0.1".to_string(),
         validation_retries: 0,
@@ -702,8 +705,7 @@ rules:
         &rules_db,
         &UpdateStatus::default(),
         false,
-    )
-    .await?;
+    )?;
     let elapsed = started.elapsed();
 
     assert_eq!(
@@ -902,6 +904,7 @@ rules:
                 no_extract_archives: false,
                 exclude: Vec::new(),
                 exclude_vendor: false,
+                exclude_tests: false,
                 modified_after: None,
             },
             confidence: ConfidenceLevel::Low,
@@ -933,6 +936,7 @@ rules:
             no_inline_ignore: false,
             no_ignore_if_contains: false,
             no_safe_list: false,
+            ignore_expired_certs: false,
             view_report_port: 7890,
             view_report_address: "127.0.0.1".to_string(),
             validation_retries: 0,
@@ -980,8 +984,7 @@ rules:
         &rules_db,
         &UpdateStatus::default(),
         false,
-    )
-    .await?;
+    )?;
     assert_eq!(hits.load(Ordering::SeqCst), 0, "--no-validate must issue zero HTTP requests");
 
     // 2. Create baseline with manage_baseline=true and verify filtering hides baselined matches.
@@ -995,8 +998,7 @@ rules:
         &rules_db,
         &UpdateStatus::default(),
         false,
-    )
-    .await?;
+    )?;
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert!(baseline_file.exists());
 
@@ -1010,8 +1012,7 @@ rules:
         &rules_db,
         &UpdateStatus::default(),
         false,
-    )
-    .await?;
+    )?;
     assert_eq!(
         ds_baseline.lock().unwrap().get_matches().iter().filter(|m| m.2.visible).count(),
         0,
@@ -1036,8 +1037,7 @@ rules:
         &rules_db,
         &UpdateStatus::default(),
         false,
-    )
-    .await?;
+    )?;
     assert_eq!(
         hits.load(Ordering::SeqCst),
         2,
@@ -1063,8 +1063,7 @@ rules:
         &rules_db,
         &UpdateStatus::default(),
         false,
-    )
-    .await?;
+    )?;
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert!(ds_serial.lock().unwrap().get_matches()[0].2.validation_success);
 

@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use jiff::Timestamp;
-use reqwest::{Client, Url, header};
-use tracing::{debug, warn};
+use kingfisher_scanner::validation::http_client::{Client, Url, header};
+use log::{debug, warn};
 
 use crate::cli::commands::access_map::AccessMapArgs;
 
@@ -54,7 +54,7 @@ const MAX_PROJECT_PAGES: usize = 50;
 // ─── Public entry points ────────────────────────────────────────────────────
 
 /// Entry point when invoked via `kingfisher access-map jira <CREDENTIAL>`.
-pub(super) async fn map_access_with_policy(
+pub(super) fn map_access_with_policy(
     args: &AccessMapArgs,
     allow_internal_ips: bool,
 ) -> Result<AccessMapResult> {
@@ -66,8 +66,7 @@ pub(super) async fn map_access_with_policy(
 
     let credential = parse_jira_credentials(&raw)?;
     let validated_url =
-        super::validate_https_instance_url("Jira", &credential.base_url, allow_internal_ips)
-            .await?;
+        super::validate_https_instance_url("Jira", &credential.base_url, allow_internal_ips)?;
     let client = super::build_ssrf_http_client(
         "Jira",
         Some(20),
@@ -76,44 +75,43 @@ pub(super) async fn map_access_with_policy(
     )?;
     let activity = match credential.activity.as_ref() {
         Some(config) => {
-            lookup_atlassian_activity(config).await.map(|date| (config.account_id.as_str(), date))
+            lookup_atlassian_activity(config).map(|date| (config.account_id.as_str(), date))
         }
         None => None,
     };
-    map_access_with_client(&client, &credential.token, validated_url.as_str(), activity).await
+    map_access_with_client(&client, &credential.token, validated_url.as_str(), activity)
 }
 
 /// Map access for a Jira token + base URL discovered during scanning.
-pub(super) async fn map_access_from_token_and_url_with_policy(
+pub(super) fn map_access_from_token_and_url_with_policy(
     token: &str,
     base_url: &str,
     allow_internal_ips: bool,
 ) -> Result<AccessMapResult> {
-    let validated_url =
-        super::validate_https_instance_url("Jira", base_url, allow_internal_ips).await?;
+    let validated_url = super::validate_https_instance_url("Jira", base_url, allow_internal_ips)?;
     let client = super::build_ssrf_http_client(
         "Jira",
         Some(20),
         allow_internal_ips,
         super::is_loopback_http(&validated_url),
     )?;
-    map_access_with_client(&client, token, validated_url.as_str(), None).await
+    map_access_with_client(&client, token, validated_url.as_str(), None)
 }
 
 fn jira_client() -> Result<Client> {
     super::build_http_client("Jira", Some(20))
 }
 
-async fn map_access_with_client(
+fn map_access_with_client(
     client: &Client,
     token: &str,
     base_url: &str,
     activity: Option<(&str, Timestamp)>,
 ) -> Result<AccessMapResult> {
-    map_access_with_client_and_limit(client, token, base_url, activity, MAX_PROJECT_PAGES).await
+    map_access_with_client_and_limit(client, token, base_url, activity, MAX_PROJECT_PAGES)
 }
 
-async fn map_access_with_client_and_limit(
+fn map_access_with_client_and_limit(
     client: &Client,
     token: &str,
     base_url: &str,
@@ -126,7 +124,7 @@ async fn map_access_with_client_and_limit(
     let mut permissions = PermissionSummary::default();
 
     // ── 1. Identity ─────────────────────────────────────────────────────────
-    let user = fetch_myself(client, token, base_url).await?;
+    let user = fetch_myself(client, token, base_url)?;
     let last_used_at = activity
         .filter(|(account_id, _)| Some(*account_id) == user.account_id.as_deref())
         .map(|(_, date)| crate::util::format_rfc3339_auto_si(date));
@@ -146,7 +144,7 @@ async fn map_access_with_client_and_limit(
     }
 
     // ── 2. Permissions ──────────────────────────────────────────────────────
-    let granted_perms = fetch_permissions(client, token, base_url).await.unwrap_or_else(|err| {
+    let granted_perms = fetch_permissions(client, token, base_url).unwrap_or_else(|err| {
         warn!("Jira access-map: permission check failed: {err}");
         risk_notes.push(format!("Permission enumeration failed: {err}"));
         Vec::new()
@@ -163,7 +161,7 @@ async fn map_access_with_client_and_limit(
     }
 
     // ── 3. Projects (resources) ─────────────────────────────────────────────
-    let (projects, project_note) = fetch_projects(client, token, base_url, max_project_pages).await;
+    let (projects, project_note) = fetch_projects(client, token, base_url, max_project_pages);
     if let Some(note) = project_note {
         risk_notes.push(note);
     }
@@ -243,13 +241,13 @@ async fn map_access_with_client_and_limit(
 
 // ─── API helpers ────────────────────────────────────────────────────────────
 
-async fn lookup_atlassian_activity(config: &JiraActivityCredentials) -> Option<Timestamp> {
+fn lookup_atlassian_activity(config: &JiraActivityCredentials) -> Option<Timestamp> {
     let observer = jira_client().ok()?;
     let base = Url::parse("https://api.atlassian.com").expect("valid Atlassian Cloud API URL");
-    fetch_last_use(&observer, base, config).await
+    fetch_last_use(&observer, base, config)
 }
 
-async fn fetch_last_use(
+fn fetch_last_use(
     client: &Client,
     mut base: Url,
     activity: &JiraActivityCredentials,
@@ -262,11 +260,10 @@ async fn fetch_last_use(
         .header(header::ACCEPT, "application/json")
         .timeout(Duration::from_secs(5));
     let (status, _, body) = super::send_for_bytes(req, "Atlassian Cloud token activity")
-        .await
         .inspect_err(|_| debug!("Atlassian Cloud token activity lookup failed"))
         .ok()?;
     if !status.is_success() {
-        debug!(status = %status, "Atlassian Cloud token activity lookup failed");
+        debug!("Atlassian Cloud token activity lookup failed status={}", status);
         return None;
     }
     let val: serde_json::Value = serde_json::from_slice(&body).ok()?;
@@ -277,7 +274,7 @@ async fn fetch_last_use(
         .and_then(crate::util::parse_rfc3339_timestamp)
 }
 
-async fn fetch_myself(client: &Client, token: &str, base_url: &str) -> Result<JiraUser> {
+fn fetch_myself(client: &Client, token: &str, base_url: &str) -> Result<JiraUser> {
     let v = super::bearer_get_json(
         client,
         &format!("{base_url}/rest/api/3/myself"),
@@ -285,8 +282,7 @@ async fn fetch_myself(client: &Client, token: &str, base_url: &str) -> Result<Ji
         "Jira access-map: failed to query myself endpoint",
         "Jira access-map: myself endpoint returned",
         "Jira access-map: invalid myself JSON response",
-    )
-    .await?;
+    )?;
     Ok(JiraUser {
         account_id: super::json_string(&v, "accountId"),
         email_address: super::json_string(&v, "emailAddress"),
@@ -296,7 +292,7 @@ async fn fetch_myself(client: &Client, token: &str, base_url: &str) -> Result<Ji
     })
 }
 
-async fn fetch_permissions(client: &Client, token: &str, base_url: &str) -> Result<Vec<String>> {
+fn fetch_permissions(client: &Client, token: &str, base_url: &str) -> Result<Vec<String>> {
     let url = format!("{base_url}/rest/api/3/mypermissions?permissions={CHECKED_PERMISSIONS}");
     let v = super::bearer_get_json(
         client,
@@ -305,8 +301,7 @@ async fn fetch_permissions(client: &Client, token: &str, base_url: &str) -> Resu
         "Jira access-map: failed to query mypermissions endpoint",
         "Jira access-map: mypermissions endpoint returned",
         "Jira access-map: invalid mypermissions JSON response",
-    )
-    .await?;
+    )?;
     let perms = v
         .get("permissions")
         .and_then(serde_json::Value::as_object)
@@ -319,7 +314,7 @@ async fn fetch_permissions(client: &Client, token: &str, base_url: &str) -> Resu
     Ok(granted)
 }
 
-async fn fetch_projects(
+fn fetch_projects(
     client: &Client,
     token: &str,
     base_url: &str,
@@ -349,9 +344,7 @@ async fn fetch_projects(
             "Jira access-map: failed to query project search endpoint",
             "Jira access-map: project search endpoint returned",
             "Jira access-map: invalid project search JSON response",
-        )
-        .await
-        {
+        ) {
             Ok(v) => v,
             Err(err) => {
                 let note = if page == 1 {
@@ -577,13 +570,12 @@ mod tests {
         }
         let client = jira_client().unwrap();
         let base = server.uri();
-        let date = fetch_last_use(&client, base.parse().unwrap(), &activity).await.unwrap();
+        let date = fetch_last_use(&client, base.parse().unwrap(), &activity).unwrap();
         for (account, expected) in
             [("account-1", Some("2026-01-02T01:02:03Z")), ("different-account", None)]
         {
             let mapped =
                 map_access_with_client(&client, &credential.token, &base, Some((account, date)))
-                    .await
                     .unwrap();
             assert_eq!(mapped.token_details.unwrap().last_used_at.as_deref(), expected);
         }
@@ -643,7 +635,6 @@ mod tests {
         let client = jira_client().unwrap();
         let result =
             map_access_with_client_and_limit(&client, "jira-token", &server.uri(), None, 10)
-                .await
                 .unwrap();
         let project_names: Vec<&str> = result
             .resources
@@ -696,7 +687,6 @@ mod tests {
 
         let capped =
             map_access_with_client_and_limit(&client, "jira-token", &server.uri(), None, 2)
-                .await
                 .unwrap();
         assert_eq!(capped.resources.len(), 2);
         assert!(capped.risk_notes.iter().any(|n| n.contains("stopped after 2 pages")));
@@ -736,18 +726,16 @@ mod tests {
 
         let partial =
             map_access_with_client_and_limit(&client, "jira-token", &server.uri(), None, 5)
-                .await
                 .unwrap();
         assert!(partial.resources.iter().any(|r| r.name == "Kept Project (KEPT)"));
         assert!(partial.risk_notes.iter().any(|n| n.contains("stopped on page 2")));
         assert_eq!(super::super::assessment::assess_for_test(&partial).coverage, "partial");
     }
 
-    #[tokio::test]
-    async fn jira_rejects_non_https_and_private_ip_base_urls_by_default() {
+    #[test]
+    fn jira_rejects_non_https_and_private_ip_base_urls_by_default() {
         let http_err =
             map_access_from_token_and_url_with_policy("jira-token", "http://example.com", false)
-                .await
                 .unwrap_err();
         assert!(http_err.to_string().contains("https://"), "{http_err}");
 
@@ -756,7 +744,6 @@ mod tests {
             "https://169.254.169.254",
             false,
         )
-        .await
         .unwrap_err();
         assert!(
             ssrf_err.to_string().contains("blocked") || ssrf_err.to_string().contains("internal"),

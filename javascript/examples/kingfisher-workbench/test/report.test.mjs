@@ -688,8 +688,9 @@ test('audit and HTML output aliases are rejected before listening', async (t) =>
     await assert.rejects(async () => {
       server = await startReportServer({ entries: [], meta: fakeMeta(),
         outPath: path.join(alias, 'report.html'), auditPath: path.join(actual, 'report.html') });
-    }, /different files/);
+    }, { code: 'ERR_WORKBENCH_OUTPUT_COLLISION' });
   } finally { await server?.close(); }
+  await assert.rejects(stat(path.join(actual, 'report.html')), { code: 'ENOENT' });
 });
 
 test('default audit paths are exclusive per-session files, created privately before listening', async (t) => {

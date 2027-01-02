@@ -58,7 +58,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
-  RUST_TOOLCHAIN: "1.99.0"
+  RUST_TOOLCHAIN: "1.101.0"
 
 jobs:
   validate-release:
@@ -179,11 +179,7 @@ jobs:
           cargo install --locked --version 3.8.0 cargo-deb
           cargo install --locked --version 0.21.1 cargo-generate-rpm
 
-      # Alpine supplies the GCC musl runtime required by Vectorscan 0.1.4 archives.
       # The reusable CI workflow runs tests separately.
-      - uses: ./.github/actions/vectorscan-prebuilt
-        with:
-          target: x86_64-unknown-linux-musl
       - name: Build (Makefile linux-x64)
         run: make linux-x64 SKIP_TESTS=1
 
@@ -276,11 +272,7 @@ jobs:
           cargo install --locked --version 3.8.0 cargo-deb
           cargo install --locked --version 0.21.1 cargo-generate-rpm
 
-      # Alpine supplies the GCC musl runtime required by Vectorscan 0.1.4 archives.
       # The reusable CI workflow runs tests separately.
-      - uses: ./.github/actions/vectorscan-prebuilt
-        with:
-          target: aarch64-unknown-linux-musl
       - name: Build (Makefile linux-arm64)
         run: make linux-arm64 SKIP_TESTS=1
 
@@ -351,13 +343,11 @@ jobs:
           shared-key: kingfisher-release-v2-${{ runner.os }}-${{ runner.arch }}
           cache-on-failure: true
 
-      # Retain CMake for AWS-LC; Vectorscan uses a prebuilt archive.
       - name: Install macOS build dependencies
         run: |
           brew list cmake >/dev/null 2>&1 || brew install cmake
           brew list pkg-config >/dev/null 2>&1 || brew install pkg-config
 
-      - uses: ./.github/actions/vectorscan-prebuilt
       - name: Build Darwin x64
         run: make darwin-x64
 
@@ -389,13 +379,11 @@ jobs:
           shared-key: kingfisher-release-v2-${{ runner.os }}-${{ runner.arch }}
           cache-on-failure: true
 
-      # Retain CMake for AWS-LC; Vectorscan uses a prebuilt archive.
       - name: Install macOS build dependencies
         run: |
           brew list cmake >/dev/null 2>&1 || brew install cmake
           brew list pkg-config >/dev/null 2>&1 || brew install pkg-config
 
-      - uses: ./.github/actions/vectorscan-prebuilt
       - name: Build Darwin arm64
         run: make darwin-arm64
 
@@ -450,9 +438,6 @@ jobs:
           shared-key: kingfisher-release-v2-${{ runner.os }}-${{ runner.arch }}
           cache-on-failure: true
 
-      - uses: ./.github/actions/vectorscan-prebuilt
-        with:
-          target: ${{ matrix.arch == 'x64' && 'x86_64-pc-windows-gnu' || 'aarch64-pc-windows-gnullvm' }}
       - name: Build
         shell: msys2 {0}
         run: make windows-${{ matrix.arch }}

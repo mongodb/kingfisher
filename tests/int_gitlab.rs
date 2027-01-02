@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use kingfisher::kingfisher_core::url::Url;
 use kingfisher::{
     cli::{
         GlobalArgs,
@@ -26,8 +27,6 @@ use kingfisher::{
     update::UpdateStatus,
 };
 use tempfile::TempDir;
-use tokio::runtime::Runtime;
-use url::Url;
 
 /// Derive process exit-codes from findings
 fn determine_exit_code(total: usize, validated: usize) -> i32 {
@@ -171,6 +170,7 @@ fn test_gitlab_remote_scan() -> Result<()> {
             no_binary: true,
             exclude: Vec::new(), // Exclude patterns
             exclude_vendor: false,
+            exclude_tests: false,
             modified_after: None,
         },
         confidence: ConfidenceLevel::Medium,
@@ -201,6 +201,7 @@ fn test_gitlab_remote_scan() -> Result<()> {
         no_inline_ignore: false,
         no_ignore_if_contains: false,
         no_safe_list: false,
+        ignore_expired_certs: false,
         view_report_port: 7890,
         view_report_address: "127.0.0.1".to_string(),
         validation_retries: 1,
@@ -241,16 +242,12 @@ fn test_gitlab_remote_scan() -> Result<()> {
     };
 
     let datastore = Arc::new(Mutex::new(FindingsStore::new(clone_dir)));
-    let rt = Runtime::new()?;
 
     let rules_db =
         Arc::new(load_and_record_rules(&scan_args, &datastore, global_args.use_progress())?);
     let update_status = UpdateStatus::default();
 
-    rt.block_on(async {
-        run_scan(&global_args, &scan_args, &rules_db, Arc::clone(&datastore), &update_status, false)
-            .await
-    })?;
+    run_scan(&global_args, &scan_args, &rules_db, Arc::clone(&datastore), &update_status, false)?;
 
     let ds = datastore.lock().unwrap();
     let findings = ds.get_matches();
@@ -265,7 +262,6 @@ fn test_gitlab_remote_scan() -> Result<()> {
         "expected kingfisher to report findings (exit_code >= 200), got {exit_code}"
     );
 
-    drop(rt);
     Ok(())
 }
 
@@ -398,6 +394,7 @@ fn test_gitlab_remote_scan_no_history() -> Result<()> {
             no_binary: true,
             exclude: Vec::new(),
             exclude_vendor: false,
+            exclude_tests: false,
             modified_after: None,
         },
         confidence: ConfidenceLevel::Medium,
@@ -428,6 +425,7 @@ fn test_gitlab_remote_scan_no_history() -> Result<()> {
         no_inline_ignore: false,
         no_ignore_if_contains: false,
         no_safe_list: false,
+        ignore_expired_certs: false,
         view_report: false,
         view_report_port: 7890,
         view_report_address: "127.0.0.1".to_string(),
@@ -469,16 +467,12 @@ fn test_gitlab_remote_scan_no_history() -> Result<()> {
     };
 
     let datastore = Arc::new(Mutex::new(FindingsStore::new(clone_dir)));
-    let rt = Runtime::new()?;
 
     let rules_db =
         Arc::new(load_and_record_rules(&scan_args, &datastore, global_args.use_progress())?);
     let update_status = UpdateStatus::default();
 
-    rt.block_on(async {
-        run_scan(&global_args, &scan_args, &rules_db, Arc::clone(&datastore), &update_status, false)
-            .await
-    })?;
+    run_scan(&global_args, &scan_args, &rules_db, Arc::clone(&datastore), &update_status, false)?;
 
     let ds = datastore.lock().unwrap();
     let findings = ds.get_matches();
@@ -493,6 +487,5 @@ fn test_gitlab_remote_scan_no_history() -> Result<()> {
         "expected kingfisher to report findings (exit_code >= 200), got {exit_code}"
     );
 
-    drop(rt);
     Ok(())
 }

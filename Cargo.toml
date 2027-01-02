@@ -12,57 +12,49 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.101"
 license = "Apache-2.0"
 authors = ["Mick Grove <mick.grove@mongodb.com>"]
-homepage = "https://github.com/mongodb/kingfisher"
 repository = "https://github.com/mongodb/kingfisher"
 publish = ["crates-io"]
 
 [workspace.dependencies]
-anyhow = "1.0"
+anyhow = { version = "1.0", default-features = false }
 thiserror = "2.0.21"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 yaml_serde = "0.10.7"
 schemars = "1.2"
-regex = "1.13"
-regex-automata = { version = "0.4.19", default-features = false, features = ["std", "meta", "hybrid"] }
-regex-syntax = "0.8"
-bstr = { version = "1.14", features = ["serde"] }
+regex = { version = "1.13.2", default-features = false, features = ["std", "perf-dfa", "perf-literal", "perf-inline", "unicode-perl"] }
+regex-automata = { version = "0.4.19", default-features = false, features = ["std", "meta", "hybrid", "syntax", "perf-literal"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode-perl"] }
+bstr = { version = "1.14", default-features = false, features = ["std", "serde"] }
 smallvec = { version = "1.16.6", features = ["const_generics", "const_new", "serde", "union"] }
 parking_lot = "0.13"
-tracing = { version = "0.1", default-features = false, features = ["std"] }
-# Cache compatibility includes the exact binding/native crate build identity.
-kingfisher-vectorscan = "=0.1.4"
+log = "0.4"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 ignore = "0.4"
 walkdir = "2.5"
 sha1 = "0.11"
 sha2 = "0.11"
-sha3 = { version = "0.12", default-features = false }
-hmac = "0.13"
 base64 = "0.23"
 percent-encoding = "2.3"
-uuid = "1.29.3"
 rand = "0.10"
-hex = "0.4"
-rustc-hash = "2.1"
 http = "1.6"
-zeroize = "1.9"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+webpki-roots = "1.0"
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 tiktoken-rs = "0.12"
-thread_local = "1.1.10"
 
 
 [package]
 name = "kingfisher-bin"
-version = "2.25.1"
+version = "2.26.0"
 description = "MongoDB's blazingly fast and accurate secret scanning, validation, blast radius mapping, and secret revocation tool"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
 publish.workspace = true
 # Anchor root documents: basename patterns also match the SDK's nested copies.
@@ -86,8 +78,7 @@ assets = [
     ["target/release/kingfisher", "/usr/bin/kingfisher", "755"],
     ["LICENSE", "/usr/share/doc/kingfisher/LICENSE", "644"],
     ["NOTICE", "/usr/share/doc/kingfisher/NOTICE", "644"],
-    ["third-party/cli/THIRD_PARTY_NOTICES", "/usr/share/doc/kingfisher/THIRD_PARTY_NOTICES", "644"],
-    ["third-party/kingfisher-vectorscan/NOTICE", "/usr/share/doc/kingfisher/kingfisher-vectorscan-NOTICE", "644"]
+    ["third-party/cli/THIRD_PARTY_NOTICES", "/usr/share/doc/kingfisher/THIRD_PARTY_NOTICES", "644"]
 ]
 
 [package.metadata.generate-rpm]
@@ -101,8 +92,7 @@ assets = [
     { source = "target/release/kingfisher", dest = "/usr/bin/kingfisher", mode = "755" },
     { source = "LICENSE", dest = "/usr/share/doc/kingfisher/LICENSE", mode = "644" },
     { source = "NOTICE", dest = "/usr/share/doc/kingfisher/NOTICE", mode = "644", doc = true },
-    { source = "third-party/cli/THIRD_PARTY_NOTICES", dest = "/usr/share/doc/kingfisher/THIRD_PARTY_NOTICES", mode = "644", doc = true },
-    { source = "third-party/kingfisher-vectorscan/NOTICE", dest = "/usr/share/doc/kingfisher/kingfisher-vectorscan-NOTICE", mode = "644", doc = true }
+    { source = "third-party/cli/THIRD_PARTY_NOTICES", dest = "/usr/share/doc/kingfisher/THIRD_PARTY_NOTICES", mode = "644", doc = true }
 ]
 
 # Migrate RPMs accidentally published under the Cargo package name through v2.11.0.
@@ -115,28 +105,17 @@ kingfisher-bin = "= 2.11.0-1"
 
 [dependencies]
 # Library crates
-kingfisher-core = { version = "3.0.1", path = "crates/kingfisher-core" }
-kingfisher-rules = { version = "5.0.1", path = "crates/kingfisher-rules" }
-kingfisher-scanner = { version = "6.0.1", path = "crates/kingfisher-scanner", features = ["validation", "archives", "context", "extraction", "git", "__cli-internals"] }
+kingfisher-core = { version = "4.0.0", path = "crates/kingfisher-core", default-features = false }
+kingfisher-rules = { version = "6.0.0", path = "crates/kingfisher-rules", default-features = false }
+kingfisher-scanner = { version = "7.0.0", path = "crates/kingfisher-scanner", default-features = false, features = ["validation", "archives", "context", "extraction", "__cli-internals"] }
 
-clap = { version = "4.6", default-features = false, features = [
-    "derive",
-    "env",
-    "error-context",
-    "help",
-    "std",
-    "usage",
-] }
-
-anyhow = "1.0"
-bstr = { version = "1.14", features = ["serde"] }
-fixedbitset = "0.5.9"
+anyhow.workspace = true
+bstr = { version = "1.14", default-features = false, features = ["std", "serde"] }
 # Native repository access, clone/fetch, authentication, and checkout (no Git executable).
-gix = { version = "0.91", default-features = false, features = ["max-performance", "sha1", "sha256", "revision", "blocking-http-transport-reqwest-rust-tls", "worktree-mutation"] }
-ignore = "0.4"
-roaring = "0.12"
+gix = { version = "0.91", default-features = false, features = ["parallel", "sha1", "sha256", "pack-cache-lru-dynamic", "zlib-sirocco"] }
+gix-pack = { version = "0.78.0", default-features = false, features = ["streaming-input"] }
 same-file = "1.0"
-schemars = "1.2"
+schemars = { version = "1.2", optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 smallvec = { version = "1.16.6", features = [
     "const_generics",
@@ -144,132 +123,98 @@ smallvec = { version = "1.16.6", features = [
     "serde",
     "union",
 ] }
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-indicatif = { version = "0.18", default-features = false, features = ["improved_unicode"] }
-rayon = "1.12"
-hex = "0.4.3"
-kingfisher-vectorscan.workspace = true
-regex = "1.13.2"
+log.workspace = true
+regex.workspace = true
+regex-automata.workspace = true
 serde_json = "1.0.154"
-# Preserve the CLI 2.x TOON wire format; 0.7 changes folding and array layouts.
-toon-format = { version = "=0.5.0", default-features = false }
-url = "2.5.9"
-reqwest = { version = "0.13.5", default-features = false, features = [
-    "json",
-    "gzip",
-    "deflate",
-    "form",
-    "query",
-    "stream",
-    "http2",
-    "rustls",
-    "blocking",
-] }
-jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
-http-body-util = "0.1.5"
-hyper = { version = "1.13", features = ["client", "http1", "server"] }
-hyper-util = { version = "0.1.21", features = ["tokio"] }
+httparse = "1"
 
 
-jiff = "1.1.0"
+jiff = { version = "1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = [
-    "fs",
-    "io-util",
-    "macros",
-    "net",
-    "rt",
-    "rt-multi-thread",
-    "sync",
-    "time",
-] }
 base64 = "0.23.1"
 crossbeam-channel = "0.5.17"
-console = "0.16.7"
 tempfile = "3.27.0"
 http = "1.6.0"
-liquid = "0.26.11"
-flate2 = "1.1.11"
-aws-credential-types = "1.3.1"
-aws-types = "1.7.0"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 parking_lot = "0.13"
-tracing-subscriber = "0.3.23"
-aws-smithy-runtime-api = "1.22.1"
-aws-smithy-types = "1.9.5"
-tl = "0.7.8"
-rustc-hash = "2.1.4"
-zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64"] }
+zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tar = { version = "0.4.46", default-features = false }
-blake3 = "1.8.9"
+blake3 = { version = "1.8.9", features = ["pure"] }
 memchr = "2.8"
-futures = "0.3.34"
-dashmap = "6.2.1"
 xxhash-rust = { version = "0.8.21", features = ["xxh3", "const_xxh3"] }
 yaml_serde.workspace = true
-hmac = { workspace = true }
-sha1 = { workspace = true }
-sha2 = { workspace = true }
-quick-xml = "0.42.0"
-rustls = "0.23.48"
 
-thread_local = "1.1.10"
-uuid = "1.29.3"
-rand = "0.10.4"
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+
 percent-encoding = "2.3.2"
 # Keep the platform-specific, atomic running-executable replacement primitive.
 self-replace = "1.5.1"
-semver = "1.0.28"
-globset = "0.4.22"
+globset = { version = "0.4.22", default-features = false }
 walkdir = "2.5.1"
-bytes = "1.12.2"
-# Parse configured SSH executable/arguments without invoking a local shell.
-shlex = "2.0"
+# Embedded viewer / report asset decoding
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 
 
 [dependencies.tikv-jemallocator]
 version = "0.7"
 optional = true
 
-# Keep native libraries on their allocator: interposing malloc/free can run mimalloc
-# before initialization (for example, glibc's free(NULL) during C++ startup).
-[target.'cfg(not(any(target_os = "linux", target_os = "windows")))'.dependencies.mimalloc]
-version = "0.1.52"
+# Keep native libraries on their allocator: interposing malloc/free (`override`)
+# stays disabled so glibc cannot invoke mimalloc before initialization (#549).
+[dependencies.mimalloc]
+version = "=3.7.3"
 optional = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-webbrowser = "1.2.8"
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [build-dependencies]
-cc = "1.4"
-flate2 = "1.1.11"
-# Exact mimalloc 3.7.2 sources; build.rs compiles them only on Linux and Windows.
-# A second mimalloc sys crate would conflict with the existing Cargo `links` name.
-mimalloc-rich-src-v3 = "=1.7.200"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 
 [features]
 default = ["use-mimalloc"]
 use-mimalloc = ["dep:mimalloc"]
 use-jemalloc = ["tikv-jemallocator"]
 system-alloc = [] # Darwin-only: force the system allocator
+schemars = ["dep:schemars", "kingfisher-core/schemars", "kingfisher-rules/schemars", "kingfisher-scanner/schemars"]
 
 [dev-dependencies]
+# Verify built-in TOON encoder stays wire-compatible with 2.x toon-format 0.5.0.
+toon-format = { version = "=0.5.0", default-features = false }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+# Test-only HTTP fixture server (`src/http_test_fixture.rs`).
+bytes = "1.12.2"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "std"] }
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+url = "2.5.9"
 # Archive/SQLite/TLS/Docker-test-fixture implementations.
 bollard = { version = "0.22.0", default-features = false, features = ["http", "pipe", "aws-lc-rs"] }
-lzma-rs = "0.3.0"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "ffi-sqlite-wasm-rs"] }
-tokio = { version = "1.54.1", features = ["process"] }
+tokio = { version = "1.54.1", features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
 tokio-rustls = "0.26.6"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 wiremock = "0.6.5"
 # Generate TLS fixtures with the same crypto backend as production clients.
 rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
-# Enable fixture pack writing in the Git implementation already used at runtime.
+# Enable fixture pack and index writing in the Git implementation already used at runtime.
+gix = { version = "0.91", default-features = false, features = ["index"] }
 gix-pack = { version = "0.78.0", default-features = false, features = ["generate", "streaming-input"] }
 # Preserve Docker Hub credential-helper support in the lightweight live-test fixture.
 docker_credential = "1.4.0"
@@ -281,6 +226,10 @@ proptest = { version = "1.12.0", default-features = false, features = ["std", "f
 # sub-1024-bit keys via the explicit hazmat constructor (never for production signing).
 # PSS support is unconditional in RSA 0.10; PKCS#1 v1.5 is opt-in.
 rsa = { version = "0.10", features = ["getrandom", "pkcs1v15", "hazmat"] }
+rand = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+shlex = "2.0"
 
 [profile.release]
 debug = false
@@ -292,179 +241,48 @@ panic = "abort"          # Remove Rust panic unwinding; native unwind metadata m
 rpath = false            # Don't embed path dependencies
 incremental = false
 
-# Default all third-party crates to size optimization, then explicitly keep the
-# throughput-sensitive scanning, matching, Git object/pack, extraction, hashing,
-# compression, crypto, and allocator crates at `opt-level = 3`.
+# Default all third-party crates to size optimization, then explicitly keep only
+# proven inner-loop scanning, hashing, decompression, Git pack, and allocator
+# crates at `opt-level = 3`.
 [profile.release.package."*"]
 opt-level = "z"
 
-[profile.release.package.kingfisher-core]
-opt-level = 3
-
-# ── Pattern matching & regex engine ──────────────────────────────────
-[profile.release.package.kingfisher-vectorscan]
-opt-level = 3
-
-[profile.release.package.kingfisher-vectorscan-sys]
-opt-level = 3
-
-[profile.release.package.regex]
-opt-level = 3
-
-[profile.release.package.regex-automata]
-opt-level = 3
-
-[profile.release.package.aho-corasick]
-opt-level = 3
-
-[profile.release.package.memchr]
-opt-level = 3
-
-[profile.release.package.bstr]
-opt-level = 3
-
-# ── Allocator, hashing & fast decoding ───────────────────────────────
-# Note: `aws-lc-sys` stays on the default `opt-level = "z"` so its build script
-# automatically enables `OPENSSL_SMALL=1` and drops AVX-512 codegen for TLS.
+# ── Allocator ────────────────────────────────────────────────────────
 [profile.release.package.mimalloc]
 opt-level = 3
 
 [profile.release.package.libmimalloc-sys]
 opt-level = 3
 
-[profile.release.package.blake3]
+# ── Pattern matching & SIMD inner loops ──────────────────────────────
+[profile.release.package.kingfisher-core]
+opt-level = 2
+
+[profile.release.package.regex-automata]
 opt-level = 3
 
+[profile.release.package.aho-corasick]
+opt-level = 2
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.wide]
+opt-level = 3
+
+# ── Fast hashing, decompression & Git pack decoding ──────────────────
+# Note: `aws-lc-sys` stays on the default `opt-level = "z"` so its build script
+# automatically enables `OPENSSL_SMALL=1` and drops AVX-512 codegen for TLS.
 [profile.release.package.xxhash-rust]
-opt-level = 3
-
-[profile.release.package.rustc-hash]
-opt-level = 3
-
-[profile.release.package.foldhash]
-opt-level = 3
-
-[profile.release.package.hashbrown]
-opt-level = 3
-
-[profile.release.package.sha1dc]
-opt-level = 3
-
-[profile.release.package.sha1]
 opt-level = 3
 
 [profile.release.package.crc32fast]
 opt-level = 3
 
-[profile.release.package.simd-adler32]
-opt-level = 3
-
-[profile.release.package.adler2]
-opt-level = 3
-
 [profile.release.package.zlib-rs]
 opt-level = 3
 
-[profile.release.package.flate2]
-opt-level = 3
-
-[profile.release.package.simdutf8]
-opt-level = 3
-
-[profile.release.package.base64]
-opt-level = 3
-
-[profile.release.package.faster-hex]
-opt-level = 3
-
-# ── Parallelism, lock-free queues, filesystem traversal & data structs ─
-[profile.release.package.rayon]
-opt-level = 3
-
-[profile.release.package.rayon-core]
-opt-level = 3
-
-[profile.release.package.crossbeam]
-opt-level = 3
-
-[profile.release.package.crossbeam-channel]
-opt-level = 3
-
-[profile.release.package.crossbeam-deque]
-opt-level = 3
-
-[profile.release.package.crossbeam-epoch]
-opt-level = 3
-
-[profile.release.package.crossbeam-queue]
-opt-level = 3
-
-[profile.release.package.crossbeam-utils]
-opt-level = 3
-
-[profile.release.package.parking_lot]
-opt-level = 3
-
-[profile.release.package.parking_lot_core]
-opt-level = 3
-
-[profile.release.package.dashmap]
-opt-level = 3
-
-[profile.release.package.smallvec]
-opt-level = 3
-
-[profile.release.package.memmap2]
-opt-level = 3
-
-[profile.release.package.roaring]
-opt-level = 3
-
-[profile.release.package.fixedbitset]
-opt-level = 3
-
-# ── Git history object/pack/diff hot path ────────────────────────────
-# Keep cold gix protocol/transport/config/ref/worktree crates at `z`.
-[profile.release.package.gix-pack]
-opt-level = 3
-
-[profile.release.package.gix-odb]
-opt-level = 3
-
-[profile.release.package.gix-object]
-opt-level = 3
-
-[profile.release.package.gix-traverse]
-opt-level = 3
-
-[profile.release.package.gix-revwalk]
-opt-level = 3
-
-[profile.release.package.gix-zlib]
-opt-level = 3
-
-[profile.release.package.gix-hash]
-opt-level = 3
-
-[profile.release.package.gix-hashtable]
-opt-level = 3
-
-[profile.release.package.gix-imara-diff]
-opt-level = 3
-
-[profile.release.package.gix-diff]
-opt-level = 3
-
-[profile.release.package.gix-commitgraph]
-opt-level = 3
-
-[profile.release.package.gix-bitmap]
-opt-level = 3
-
-[profile.release.package.gix-chunk]
-opt-level = 3
-
-[profile.release.package.gix-parallel]
+[profile.release.package.sirocco]
 opt-level = 3
 
 [profile.dev]
@@ -473,8 +291,8 @@ debug = true
 incremental = true
 codegen-units = 256
 
-# Fast Windows tests: production optimization is covered by release builds.
-# Native Vectorscan stays optimized; avoid optimizing the large Rust SDK graph.
+# Fast Windows tests: production optimization is covered by release builds;
+# avoid optimizing the large Rust SDK graph during CI test compilation.
 [profile.ci-test]
 inherits = "dev"
 opt-level = 0

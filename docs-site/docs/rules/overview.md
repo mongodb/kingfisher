@@ -351,7 +351,10 @@ rules:
   before using them in a comparison chain or an omitted-true-branch ternary
   such as `condition ?: fallback`, which can evaluate an operand twice. The example
   uses optional field access, type guards, and `all` with `#` as the current array element.
-  HTTP helpers expose `status`, `json`, `body`, and lowercase response `headers`.
+  HTTP helpers expose `status`, `json`, `body`, `body_bytes`, and lowercase response
+  `headers`. `body` is the response decoded as UTF-8 with invalid bytes replaced;
+  `body_bytes` holds the original response bytes, for signed or encrypted payloads.
+  A byte-buffer request body (for example from `hex.decode`) is sent unchanged.
   Use `http.get(url, headers)` for read-only probes and `http.post(url, headers, body)`
   when the provider uses a read-only POST. Keep the destination fixed or explicitly allowlisted.
 
@@ -1426,10 +1429,12 @@ HTTP validation honors `--tls-mode off`; scan-time `lax` requires the rule's
 
 ## Regex Authoring
 
-Vectorscan finds candidates; Rust's byte regex confirms them and extracts
-captures. Patterns must work in both engines. Start with the documented token
+Kingfisher's pure-Rust SIMD gate extracts literal anchors, prefixes, and character-run
+bounds from each rule's HIR to find candidates, and `regex-automata` lazily compiles
+Rust byte regexes to confirm captures. Start with the documented token
 alphabet, prefix, and length. If a format is shared or generic, require enough
-context to identify the credential before sending it to a verifier.
+context to identify the credential before sending it to a verifier. See
+[Why Kingfisher Is Fast Without Vectorscan](../reference/performance.md) for how anchors affect scan speed.
 
 - Start multi-line patterns with `(?x)` for free-spacing mode. Use `(?xi)` only when the entire
   expression is intentionally case-insensitive; otherwise scope it to contextual text, for example
@@ -1454,7 +1459,7 @@ context to identify the credential before sending it to a verifier.
 
 ### POSIX Character Classes
 
-Hyperscan/Vectorscan supports POSIX character classes inside bracket expressions, written as
+Kingfisher's Rust regex engine supports POSIX character classes inside bracket expressions, written as
 `[[:name:]]`. These are the classes relevant to rule authoring:
 
 | Class        | Matches                         | ASCII equivalent          |

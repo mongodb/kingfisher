@@ -5,7 +5,7 @@ description: "Use kingfisher.yaml as project-default policy: confidence, filters
 
 # Project Configuration (`kingfisher.yaml`)
 
-Use `kingfisher.yaml` to share scan defaults across developer machines and CI.
+Use `kingfisher.yaml` to share scan and offline redaction defaults across developer machines and CI.
 Set targets and credentials at run time. The [schema](#schema) lists the settings
 the CLI can load.
 
@@ -21,7 +21,7 @@ kingfisher scan . --config ./kingfisher.yaml
 Add [`--preview`](../usage/basic-scanning.md#preview-a-scan) to inspect the inputs, filters, rule selection,
 and internal-IP grants after config and CLI options are merged.
 
-A missing or malformed file passed to `--config` stops the scan. Without
+A missing or malformed file passed to `--config` stops the command. Without
 `--config`, the CLI ignores any `kingfisher.yaml` in the current directory.
 
 ## Precedence
@@ -57,6 +57,41 @@ supported.
 The CLI equivalents are repeated `--rule` and `--exclude-rule` flags, for
 example `kingfisher scan ./repo --rule betterleaks.github-pat --rule
 betterleaks.github-fine-grained-pat --exclude-rule betterleaks.openai-api-key`.
+
+## Offline redaction
+
+To share replacement, stats, or rule settings across saved logs and live pipes, save this
+as `logs.yaml`. Omit the `rules` section for the same broad default coverage.
+
+```yaml
+rules:
+  enabled: [all]
+redact:
+  mode: stream
+  jobs: 0
+  replacement: '[SECRET:{n}]'
+  stats: true
+```
+
+```bash
+kingfisher redact --config logs.yaml app.log --output app.redacted.log
+./my-app 2>&1 | kingfisher redact --config logs.yaml --resilient
+# Override mode for a multiline config file (up to 32 MiB)
+kingfisher redact --config logs.yaml --whole secret-config.yaml --output secret-config.redacted.yaml
+```
+
+`redact` reads `rules.enabled`, `rules.disabled`, `rules.paths`, and `rules.load_builtins`
+with the [same precedence as scan](#precedence). Relative rule paths start at the working
+directory. A shared config can narrow coverage for both commands. Check
+[which secrets stay protected](../usage/basic-scanning.md#select-redaction-rules) before reusing a scan config.
+
+The CLI validates the whole file, then applies only rule selection and the `redact`
+section. Scan confidence, filters, validation, alerts and report destinations have no
+effect on redaction. Specify the input and `--output` at run time. Use `--stream` or
+`--whole` to override `redact.mode`. Without a mode, both stdin and files stream line by
+line; set `mode: whole` (or pass `--whole`) when you want multiline detection across an
+entire file up to the 32 MiB record limit. Use `--no-base64` to override the configured
+decode depth with zero.
 
 ## Path-selection policy
 
@@ -165,15 +200,10 @@ into permitting `http://` for a remote host.
 
 ## Caveats
 
-- **`scan.jobs` and the Tokio runtime.** The Tokio runtime is sized from the
-  CLI value of `--jobs` *before* `kingfisher.yaml` is loaded, so config-only
-  `scan.jobs` will resize the scanner's job pool but not the underlying async
-  worker pool. To size both pools explicitly, pass `--jobs N` on the CLI;
-  a CLI value takes precedence over `scan.jobs`. This only affects
-  parallelism, never correctness.
-- **Subcommand scope.** Project config only applies to `kingfisher scan`.
-  `validate`, `revoke`, `blast-radius`, `access-map`, `view`, and `rules` commands ignore
-  `kingfisher.yaml`; pass their flags on the CLI directly.
+- **Subcommand scope.** Project config applies to `kingfisher scan` and `kingfisher redact`.
+  Pass flags directly to `validate`, `revoke`, `blast-radius`, `access-map`, `view` and `rules`.
+- **CLI precedence.** Explicit CLI flags (such as `--jobs N`) always override
+  `kingfisher.yaml` values (`scan.jobs`).
 
 ## What is *not* config-overridable
 
@@ -206,6 +236,18 @@ scan:
   jobs: 8                       # int                            (--jobs)
   git_repo_timeout: 1800        # seconds                        (--git-repo-timeout)
 
+redact:
+  mode: stream                  # stream (default) | whole       (--stream, --whole)
+  replacement: '[REDACTED]'     # {n} numbers distinct secrets   (--replacement)
+  resilient: false              # tolerate malformed records     (--resilient)
+  confidence: low               # low | medium | high            (--confidence)
+  stats: false                  # print counters to stderr       (--stats)
+  jobs: 0                       # 0 = auto (up to 16), 1 = serial (--jobs, -j)
+  max_record_bytes: 33554432    # 1..33554432, includes LF       (--max-record-bytes)
+  max_numbered_secrets: 65536   # numbering table limit          (--max-numbered-secrets)
+  max_pem_lines: 0              # 0 disables reset, omit for 256 in resilient mode
+  max_decode_depth: 2           # 0..5, 0 disables Base64        (--max-decode-depth)
+
 rules:
   enabled: ["all"]              # list, additive                 (--rule)
   disabled:                     # list, additive                 (--exclude-rule)
@@ -213,8 +255,8 @@ rules:
   paths:                        # list, additive                 (--rules-path)
     - ./custom-rules/
   load_builtins: true           # bool                           (--load-builtins)
-  cache: true                   # bool, default true             (--no-rule-cache disables)
-  cache_dir: ./.kingfisher-cache # optional path                 (--rule-cache-dir, KF_RULE_CACHE_DIR)
+  cache: true                   # legacy no-op bool              (--no-rule-cache)
+  cache_dir: ./.kingfisher-cache # legacy optional path          (--rule-cache-dir, KF_RULE_CACHE_DIR)
 
 validation:
   timeout: 10                   # seconds, 0 = unlimited                (--validation-timeout)
@@ -239,6 +281,7 @@ filters:
     - vendor/
     - "**/node_modules/**"
   exclude_vendor: false         # bool                           (--exclude-vendor)
+  exclude_tests: false          # bool                           (--exclude-tests)
   max_file_size_mb: 256.0       # float                          (--max-file-size)
   no_binary: false              # bool                           (--no-binary)
   no_extract_archives: false    # bool                           (--no-extract-archives)
@@ -246,6 +289,7 @@ filters:
   no_inline_ignore: false       # bool                           (--no-ignore)
   no_ignore_if_contains: false  # bool                           (--no-ignore-if-contains)
   no_safe_list: false           # bool, default false            (--no-safe-list)
+  ignore_expired_certs: false   # bool, default false            (--ignore-expired-certs)
   extra_ignore_comments: []     # list, additive                 (--ignore-comment)
   skip_aws_accounts: []         # list, additive                 (--skip-aws-account)
   skip_aws_account_file: null   # path                           (--skip-aws-account-file)

@@ -26,7 +26,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  RUST_TOOLCHAIN: "1.99.0"
+  RUST_TOOLCHAIN: "1.101.0"
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_RELEASE_LTO: 'false'
@@ -149,22 +149,14 @@ jobs:
           maturin-version: 'v1.16.0'
           rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
           args: --profile python-release --locked --out dist-python --find-interpreter
-          # Published Vectorscan archives require glibc 2.35. Build from the
-          # vendored source inside manylinux to keep the advertised 2.28 floor.
-          before-script-linux: yum install -y boost-devel ragel perl-core
+          before-script-linux: yum install -y perl-core
           # The action downloads Maturin before before-script-linux runs. Its
           # curl | tar installer needs HTTP-error handling and bounded retries;
           # the checkout is already mounted at github.workspace in the container.
           docker-options: >-
-            -e VECTORSCAN_BUILD_FROM_SOURCE=1
             -e CARGO_PROFILE_RELEASE_PANIC=unwind
             -e CARGO_PROFILE_RELEASE_LTO=false
             -e "CURL_HOME=${{ github.workspace }}/.github/maturin-curl"
-      # manylinux builds Vectorscan from source to preserve the glibc 2.28 floor.
-      - uses: ./.github/actions/vectorscan-prebuilt
-        if: runner.os != 'Linux'
-        with:
-          target: ${{ matrix.target }}
       - name: Build macOS wheel
         if: runner.os == 'macOS'
         run: uv run --no-project --with maturin==1.16.0 maturin build --profile python-release --locked --target ${{ matrix.target }} --out dist-python
@@ -196,8 +188,7 @@ jobs:
           # Host build dependencies use Rust's MSVC host toolchain.
           native_target="${SDK_TARGET//-/_}"
           export "CC_$native_target=$SDK_CC" "CXX_$native_target=$SDK_CXX"
-          # Vectorscan adds the MSYS2 runtime library directory to rustc's
-          # search path. Its Python import libraries shadow PyO3's generated
+          # MSYS2 Python import libraries can shadow PyO3's generated
           # python3.dll import library and link the wheel to libpython3.dll.
           # These runners build for standard CPython, not MSYS2 Python.
           rm -f "$MINGW_PREFIX"/lib/libpython*.dll.a
@@ -228,17 +219,14 @@ jobs:
       - name: Test installed wheel (no editable source imports)
         shell: bash
         run: uv run --no-project --python .venv-wheel python -m pytest python/tests -q
-      - name: Seed compiled cache fixtures for other hosts
+      - name: Seed rule metadata and legacy cache fixtures for other hosts
         shell: bash
         id: cache-fixtures
         run: |
-          # Use the same private temporary area as the SDK tests. Windows
-          # checkout directories can inherit ACLs that permit other users to
-          # replace cache ancestors, so native bytecode correctly bypasses them.
           SDK_CACHE_FIXTURES=$(uv run --no-project --python .venv-wheel python -c 'import tempfile; from pathlib import Path; print(Path(tempfile.mkdtemp(prefix="kingfisher-rule-cache-")).as_posix())')
           echo "path=$SDK_CACHE_FIXTURES" >> "$GITHUB_OUTPUT"
           uv run --no-project --python .venv-wheel python python/tests/cache_portability.py seed "$SDK_CACHE_FIXTURES"
-          uv run --no-project --python .venv-wheel python python/tests/cache_portability.py check "$SDK_CACHE_FIXTURES" --require-hit
+          uv run --no-project --python .venv-wheel python python/tests/cache_portability.py check "$SDK_CACHE_FIXTURES"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: rule-cache-${{ matrix.target }}
@@ -282,7 +270,7 @@ jobs:
         with:
           name: python-${{ matrix.target }}
           path: dist-python
-      - name: Select private directory for transferred caches
+      - name: Select private directory for transferred fixtures
         id: cache-fixtures
         shell: bash
         run: |
@@ -292,38 +280,19 @@ jobs:
         with:
           pattern: rule-cache-*
           path: ${{ steps.cache-fixtures.outputs.path }}
-      - name: Assign downloaded caches to the Windows runtime account
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          SDK_CACHE_FIXTURES: ${{ steps.cache-fixtures.outputs.path }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # Artifact extraction can assign Administrators as owner under an
-          # elevated token. Normalize only these freshly downloaded fixtures;
-          # native bytecode still must pass the existing DACL and path checks.
-          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-          $fixtures = (Resolve-Path -LiteralPath $env:SDK_CACHE_FIXTURES).Path
-          & "$env:SystemRoot\System32\icacls.exe" $fixtures /setowner "*$sid" /T /Q
-          if ($LASTEXITCODE -ne 0) {
-            throw "Cannot assign cache fixtures to the runtime account"
-          }
-      - name: Load foreign caches and verify local reuse after fallback
+      - name: Compare scans across wheels and verify legacy caches stay untouched
         shell: bash
         env:
-          SDK_TARGET: ${{ matrix.target }}
           SDK_CACHE_FIXTURES: ${{ steps.cache-fixtures.outputs.path }}
+          EXPECTED_FIXTURES: ${{ strategy.job-total }}
         run: |
           uv venv .venv-wheel --python 3.13
           uv pip install --python .venv-wheel dist-python/*.whl
-          for cache in "$SDK_CACHE_FIXTURES"/rule-cache-*; do
-            # Require reuse from this exact wheel build. Foreign builds may differ
-            # in native engine identity even when their CPU baseline is compatible.
-            require_hit=()
-            if [[ "$cache" == */rule-cache-"$SDK_TARGET" ]]; then
-              require_hit=(--require-hit)
-            fi
-            uv run --no-project --python .venv-wheel python python/tests/cache_portability.py check "$cache" "${require_hit[@]}"
+          shopt -s nullglob
+          fixtures=("$SDK_CACHE_FIXTURES"/rule-cache-*)
+          test "${#fixtures[@]}" -eq "$EXPECTED_FIXTURES"
+          for fixture in "${fixtures[@]}"; do
+            uv run --no-project --python .venv-wheel python python/tests/cache_portability.py check "$fixture"
           done
 
   source:
@@ -339,7 +308,6 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
-      - uses: ./.github/actions/vectorscan-prebuilt
       - name: Format, lint, and shared scanner tests
         run: |
           cargo fmt --all --check

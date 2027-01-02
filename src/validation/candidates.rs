@@ -1,6 +1,6 @@
 //! Bounded, opt-in credential combination verification. Context only orders
 //! attempts; only an authoritative successful validator selects a combination.
-use std::{future::Future, time::Duration};
+use std::time::Duration;
 
 pub(crate) use candidate_verification::{MAX_COMBINATIONS, eligible_dependency, supported};
 use http::StatusCode;
@@ -9,11 +9,41 @@ use kingfisher_scanner::__cli_internals::candidate_verification::{self, Candidat
 
 use crate::{matcher::OwnedBlobMatch, validation_body};
 
-#[derive(serde::Deserialize)]
 struct BetterleaksComponentCandidate {
     rule_id: String,
     secret: String,
-    captures: std::collections::BTreeMap<String, String>,
+    captures: serde_json::Map<String, serde_json::Value>,
+}
+
+fn parse_structured_candidates(
+    json: &str,
+) -> Option<
+    std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, BetterleaksComponentCandidate>,
+    >,
+> {
+    let root: serde_json::Value = serde_json::from_slice(json.as_bytes()).ok()?;
+    let outer = root.as_object()?;
+    let mut parsed = std::collections::HashMap::with_capacity(outer.len());
+    for (variable, inner_val) in outer {
+        let inner_obj = inner_val.as_object()?;
+        let mut inner = std::collections::HashMap::with_capacity(inner_obj.len());
+        for (id, cand_val) in inner_obj {
+            let cand_obj = cand_val.as_object()?;
+            let rule_id = cand_obj.get("rule_id")?.as_str()?.to_owned();
+            let secret = cand_obj.get("secret")?.as_str()?.to_owned();
+            let captures_obj = cand_obj.get("captures")?.as_object()?;
+            let mut captures = serde_json::Map::with_capacity(captures_obj.len());
+            for (k, v) in captures_obj {
+                let s = v.as_str()?;
+                captures.insert(k.clone(), serde_json::Value::String(s.to_owned()));
+            }
+            inner.insert(id.clone(), BetterleaksComponentCandidate { rule_id, secret, captures });
+        }
+        parsed.insert(variable.clone(), inner);
+    }
+    Some(parsed)
 }
 
 #[cfg(test)]
@@ -51,28 +81,21 @@ fn unresolved(m: &mut OwnedBlobMatch, attempted: usize, reason: &str, unavailabl
 /// The callback must honor its timeout and clean up any in-flight cache entries
 /// before returning. The production callback is validate_resolved_match, which
 /// owns that cancellation boundary. Never wrap it in a second competing timeout.
-pub(super) async fn run<F, Fut>(m: &mut OwnedBlobMatch, timeout: Duration, mut validate: F)
+pub(super) fn run<F>(m: &mut OwnedBlobMatch, timeout: Duration, mut validate: F)
 where
-    F: FnMut(OwnedBlobMatch, Duration) -> Fut,
-    Fut: Future<Output = OwnedBlobMatch>,
+    F: FnMut(OwnedBlobMatch, Duration) -> OwnedBlobMatch,
 {
     let variables: Vec<_> = m.dependency_candidates.keys().cloned().collect();
     let values: Vec<_> = variables.iter().map(|key| m.dependency_candidates[key].clone()).collect();
-    let structured_candidates =
-        m.dependent_captures.get("__BETTERLEAKS_COMPONENT_CANDIDATES").map(|json| {
-            serde_json::from_slice::<
-                std::collections::BTreeMap<
-                    String,
-                    std::collections::BTreeMap<String, BetterleaksComponentCandidate>,
-                >,
-            >(json.as_bytes())
-        });
-    let structured_candidates = match structured_candidates {
-        Some(Ok(candidates)) => candidates,
-        Some(Err(_)) => {
-            unresolved(m, 0, "invalid component candidate context", false);
-            return;
-        }
+    let structured_candidates = match m.dependent_captures.get("__BETTERLEAKS_COMPONENT_CANDIDATES")
+    {
+        Some(json) => match parse_structured_candidates(json) {
+            Some(candidates) => candidates,
+            None => {
+                unresolved(m, 0, "invalid component candidate context", false);
+                return;
+            }
+        },
         None => Default::default(),
     };
     if variables.iter().zip(&values).any(|(variable, values)| {
@@ -87,7 +110,7 @@ where
     let truncated = variables.iter().zip(&lengths).any(|(variable, length)| {
         m.ambiguous_dependencies.get(variable).is_some_and(|count| count > length)
     });
-    let result = candidate_verification::search(&lengths, timeout, |indices, remaining| {
+    let result = candidate_verification::search_sync(&lengths, timeout, |indices, remaining| {
         let mut attempt = m.clone();
         attempt.dependency_candidates.clear();
         attempt.dependent_captures.remove("__BETTERLEAKS_COMPONENT_CANDIDATES");
@@ -95,10 +118,12 @@ where
             .dependent_captures
             .get("__BETTERLEAKS_COMPONENTS")
             .and_then(|json| {
-                serde_json::from_slice::<std::collections::BTreeMap<String, serde_json::Value>>(
-                    json.as_bytes(),
-                )
-                .ok()
+                serde_json::from_slice::<serde_json::Value>(json.as_bytes()).ok().and_then(|v| {
+                    match v {
+                        serde_json::Value::Object(map) => Some(map),
+                        _ => None,
+                    }
+                })
             })
             .unwrap_or_default();
         for (dimension, variable) in variables.iter().enumerate() {
@@ -108,12 +133,13 @@ where
                 .get(variable)
                 .and_then(|candidates| candidates.get(identifier))
             {
-                components.insert(
-                    candidate.rule_id.clone(),
-                    serde_json::json!({
-                        "secret":candidate.secret,"captures":candidate.captures,
-                    }),
+                let mut entry = serde_json::Map::with_capacity(2);
+                entry.insert("secret".into(), serde_json::Value::String(candidate.secret.clone()));
+                entry.insert(
+                    "captures".into(),
+                    serde_json::Value::Object(candidate.captures.clone()),
                 );
+                components.insert(candidate.rule_id.clone(), serde_json::Value::Object(entry));
                 candidate.secret.clone()
             } else {
                 identifier.clone()
@@ -132,38 +158,34 @@ where
                 selected_captures.entry(name).or_insert(value);
             }
         }
-        let future = validate(attempt, remaining);
-        async move {
-            let mut result = future.await;
-            if result.validation_response_status.is_redirection() {
-                return CandidateCheck::Unresolved {
-                    reason: "verification returned a redirect",
-                    unavailable: true,
-                };
-            }
-            if result.validation_outcome.is_verified_active() {
-                result.dependent_captures.extend(selected_captures);
-                return CandidateCheck::Accepted(result);
-            }
-            if result.validation_outcome == ValidationOutcome::VerifiedInactive {
-                CandidateCheck::Rejected
-            } else {
-                let skipped = matches!(
-                    result.validation_outcome,
-                    ValidationOutcome::Skipped | ValidationOutcome::NotAttempted
-                );
-                CandidateCheck::Unresolved {
-                    reason: if skipped {
-                        "verification was skipped"
-                    } else {
-                        "verification was unavailable or timed out"
-                    },
-                    unavailable: !skipped,
-                }
+        let mut result = validate(attempt, remaining);
+        if result.validation_response_status.is_redirection() {
+            return CandidateCheck::Unresolved {
+                reason: "verification returned a redirect",
+                unavailable: true,
+            };
+        }
+        if result.validation_outcome.is_verified_active() {
+            result.dependent_captures.extend(selected_captures);
+            return CandidateCheck::Accepted(result);
+        }
+        if result.validation_outcome == ValidationOutcome::VerifiedInactive {
+            CandidateCheck::Rejected
+        } else {
+            let skipped = matches!(
+                result.validation_outcome,
+                ValidationOutcome::Skipped | ValidationOutcome::NotAttempted
+            );
+            CandidateCheck::Unresolved {
+                reason: if skipped {
+                    "verification was skipped"
+                } else {
+                    "verification was unavailable or timed out"
+                },
+                unavailable: !skipped,
             }
         }
-    })
-    .await;
+    });
     match result {
         Ok(result) => *m = result,
         Err(failure) => {
@@ -220,19 +242,16 @@ mod tests {
             let components: serde_json::Value =
                 serde_json::from_str(&attempt.dependent_captures["__BETTERLEAKS_COMPONENTS"])
                     .unwrap();
-            async move {
-                let accepted = components["custom.helper"]["captures"]["MixedCase"] == "accepted";
-                attempt.validation_outcome = if accepted {
-                    ValidationOutcome::VerifiedActive
-                } else {
-                    ValidationOutcome::VerifiedInactive
-                };
-                attempt.validation_response_status =
-                    if accepted { StatusCode::OK } else { StatusCode::UNAUTHORIZED };
-                attempt
-            }
-        })
-        .await;
+            let accepted = components["custom.helper"]["captures"]["MixedCase"] == "accepted";
+            attempt.validation_outcome = if accepted {
+                ValidationOutcome::VerifiedActive
+            } else {
+                ValidationOutcome::VerifiedInactive
+            };
+            attempt.validation_response_status =
+                if accepted { StatusCode::OK } else { StatusCode::UNAUTHORIZED };
+            attempt
+        });
         assert_eq!(keys.len(), 2);
         assert_ne!(keys[0], keys[1]);
         assert_eq!(finding.validation_outcome, ValidationOutcome::VerifiedActive);
@@ -369,8 +388,8 @@ depends_on_rule:
         }
     }
 
-    #[tokio::test]
-    async fn candidate_budget_is_independent_of_response_body_limit() {
+    #[test]
+    fn candidate_budget_is_independent_of_response_body_limit() {
         use kingfisher_scanner::validation::limits::NetworkLimits;
 
         for unlimited_results in [false, true] {
@@ -396,20 +415,19 @@ depends_on_rule:
                 unlimited_results: clients.unlimited_results,
                 ..Default::default()
             }
-            .scope(run(&mut m, Duration::ZERO, |mut attempt, _| {
-                attempts += 1;
-                async move {
+            .sync_scope(|| {
+                run(&mut m, Duration::ZERO, |mut attempt, _| {
+                    attempts += 1;
                     attempt.validation_outcome = ValidationOutcome::VerifiedInactive;
                     attempt
-                }
-            }))
-            .await;
+                });
+            });
             assert_eq!(attempts, if unlimited_results { count } else { MAX_COMBINATIONS });
         }
     }
 
-    #[tokio::test]
-    async fn rejected_retained_candidates_preserve_the_original_budget_status() {
+    #[test]
+    fn rejected_retained_candidates_preserve_the_original_budget_status() {
         for (original, expected) in [
             (MAX_COMBINATIONS, "no candidate combination verified"),
             (MAX_COMBINATIONS + 4, "combination budget exhausted"),
@@ -423,12 +441,9 @@ depends_on_rule:
             let mut attempts = 0;
             run(&mut m, Duration::ZERO, |mut attempt, _| {
                 attempts += 1;
-                async move {
-                    attempt.validation_outcome = ValidationOutcome::VerifiedInactive;
-                    attempt
-                }
-            })
-            .await;
+                attempt.validation_outcome = ValidationOutcome::VerifiedInactive;
+                attempt
+            });
             assert_eq!(attempts, MAX_COMBINATIONS);
             assert_eq!(m.validation_outcome, ValidationOutcome::Skipped);
             assert!(validation_body::as_str(&m.validation_response_body).contains(expected));
@@ -437,19 +452,16 @@ depends_on_rule:
         }
     }
 
-    #[tokio::test]
-    async fn truncated_candidates_do_not_override_provider_unavailability() {
+    #[test]
+    fn truncated_candidates_do_not_override_provider_unavailability() {
         let mut m = finding();
         m.ambiguous_dependencies.insert("SECRET".into(), MAX_COMBINATIONS + 4);
         let mut attempts = 0;
         run(&mut m, Duration::ZERO, |mut attempt, _| {
             attempts += 1;
-            async move {
-                attempt.validation_outcome = ValidationOutcome::Unavailable;
-                attempt
-            }
-        })
-        .await;
+            attempt.validation_outcome = ValidationOutcome::Unavailable;
+            attempt
+        });
         assert_eq!(attempts, 1);
         assert_eq!(m.validation_outcome, ValidationOutcome::Unavailable);
         let response = validation_body::as_str(&m.validation_response_body);
@@ -457,8 +469,8 @@ depends_on_rule:
         assert!(!response.contains("combination budget exhausted"));
     }
 
-    #[tokio::test]
-    async fn session_token_search_requires_a_verified_three_part_tuple() {
+    #[test]
+    fn session_token_search_requires_a_verified_three_part_tuple() {
         let rules = kingfisher_rules::defaults::get_builtin_rules(None).unwrap();
         let mut m = finding();
         m.rule = Arc::new(crate::rules::rule::Rule::new(
@@ -474,19 +486,16 @@ depends_on_rule:
         let mut attempts = 0;
         run(&mut m, Duration::from_secs(5), |mut attempt, _| {
             attempts += 1;
-            async move {
-                let valid = attempt.dependent_captures["AKID"] == "right-id"
-                    && attempt.dependent_captures["AWS_SECRET_ACCESS_KEY"] == "right-secret";
-                attempt.validation_success = valid;
-                attempt.validation_outcome = if valid {
-                    ValidationOutcome::VerifiedActive
-                } else {
-                    ValidationOutcome::VerifiedInactive
-                };
-                attempt
-            }
-        })
-        .await;
+            let valid = attempt.dependent_captures["AKID"] == "right-id"
+                && attempt.dependent_captures["AWS_SECRET_ACCESS_KEY"] == "right-secret";
+            attempt.validation_success = valid;
+            attempt.validation_outcome = if valid {
+                ValidationOutcome::VerifiedActive
+            } else {
+                ValidationOutcome::VerifiedInactive
+            };
+            attempt
+        });
         assert_eq!(attempts, 4);
         assert!(m.validation_outcome.is_verified_active());
         assert!(m.ambiguous_dependencies.is_empty());
@@ -500,33 +509,29 @@ depends_on_rule:
         assert!(!ready(&m));
     }
 
-    #[tokio::test]
-    async fn concurrent_searches_are_globally_bounded() {
+    #[test]
+    fn concurrent_searches_are_globally_bounded() {
         let active = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::new(AtomicUsize::new(0));
-        let searches = (0..8).map(|_| {
-            let active = active.clone();
-            let maximum = maximum.clone();
-            async move {
-                let mut m = finding();
-                run(&mut m, Duration::from_secs(5), |mut attempt, _| {
-                    let active = active.clone();
-                    let maximum = maximum.clone();
-                    async move {
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let active = active.clone();
+                let maximum = maximum.clone();
+                s.spawn(move || {
+                    let mut m = finding();
+                    run(&mut m, Duration::from_secs(5), |mut attempt, _| {
                         maximum
                             .fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        std::thread::sleep(Duration::from_millis(20));
                         active.fetch_sub(1, Ordering::SeqCst);
                         attempt.validation_success = true;
                         attempt.validation_outcome = ValidationOutcome::VerifiedActive;
                         attempt
-                    }
-                })
-                .await;
-                assert!(m.validation_outcome.is_verified_active());
+                    });
+                    assert!(m.validation_outcome.is_verified_active());
+                });
             }
         });
-        futures::future::join_all(searches).await;
         assert!(maximum.load(Ordering::SeqCst) <= 4);
         assert_eq!(active.load(Ordering::SeqCst), 0);
     }
@@ -593,23 +598,22 @@ depends_on_rule:
         }
     }
 
-    #[tokio::test]
-    async fn successful_pair_preserves_validator_metadata() {
+    #[test]
+    fn successful_pair_preserves_validator_metadata() {
         let mut m = finding();
-        run(&mut m, Duration::from_secs(5), |mut attempt, _| async move {
+        run(&mut m, Duration::from_secs(5), |mut attempt, _| {
             attempt
                 .dependent_captures
                 .insert("GITHUB_API_BASE_URL".into(), "https://api.github.com".into());
             attempt.validation_outcome = ValidationOutcome::VerifiedActive;
             attempt
-        })
-        .await;
+        });
         assert_eq!(m.dependent_captures["SECRET"], "first");
         assert_eq!(m.dependent_captures["GITHUB_API_BASE_URL"], "https://api.github.com");
     }
 
-    #[tokio::test]
-    async fn redirects_stop_search_even_if_a_matcher_accepts_them() {
+    #[test]
+    fn redirects_stop_search_even_if_a_matcher_accepts_them() {
         for status in [301, 302, 303, 307, 308] {
             for outcome in [ValidationOutcome::VerifiedInactive, ValidationOutcome::VerifiedActive]
             {
@@ -617,13 +621,10 @@ depends_on_rule:
                 let mut calls = 0;
                 run(&mut m, Duration::from_secs(5), |mut attempt, _| {
                     calls += 1;
-                    async move {
-                        attempt.validation_response_status = StatusCode::from_u16(status).unwrap();
-                        attempt.validation_outcome = outcome;
-                        attempt
-                    }
-                })
-                .await;
+                    attempt.validation_response_status = StatusCode::from_u16(status).unwrap();
+                    attempt.validation_outcome = outcome;
+                    attempt
+                });
                 assert_eq!(calls, 1);
                 assert_eq!(m.validation_outcome, ValidationOutcome::Unavailable);
                 assert!(m.dependent_captures.is_empty());
@@ -632,37 +633,31 @@ depends_on_rule:
         }
     }
 
-    #[tokio::test]
-    async fn intentional_skip_stops_without_selecting_a_candidate() {
+    #[test]
+    fn intentional_skip_stops_without_selecting_a_candidate() {
         let mut m = finding();
         let mut calls = 0;
         run(&mut m, Duration::from_secs(5), |mut attempt, _| {
             calls += 1;
-            async move {
-                attempt.validation_outcome = ValidationOutcome::Skipped;
-                attempt
-            }
-        })
-        .await;
+            attempt.validation_outcome = ValidationOutcome::Skipped;
+            attempt
+        });
         assert_eq!(calls, 1);
         assert_eq!(m.validation_outcome, ValidationOutcome::Skipped);
         assert!(m.dependent_captures.is_empty());
         assert_eq!(m.ambiguous_dependencies["SECRET"], 2);
     }
 
-    #[tokio::test]
-    async fn elapsed_budget_prevents_starting_more_attempts() {
+    #[test]
+    fn elapsed_budget_prevents_starting_more_attempts() {
         let mut m = finding();
         let mut calls = 0;
         run(&mut m, Duration::from_millis(5), |mut attempt, remaining| {
             calls += 1;
-            async move {
-                tokio::time::sleep(remaining).await;
-                attempt.validation_outcome = ValidationOutcome::VerifiedInactive;
-                attempt
-            }
-        })
-        .await;
+            std::thread::sleep(remaining);
+            attempt.validation_outcome = ValidationOutcome::VerifiedInactive;
+            attempt
+        });
         // Parallel library tests can consume the shared slots before this
         // short budget expires; queue time is deliberately part of the budget.
         assert!(calls <= 1);

@@ -6,7 +6,7 @@
 //! left behind by an interrupted operation are harmless and are traversed again on the next fetch.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::Write as _,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -85,7 +85,7 @@ pub(super) fn fetch(
     ensure!(fixes.is_empty(), "Local Git refspec has a partial destination");
 
     let mut roots = HashSet::new();
-    let mut updates = BTreeMap::<BString, (ObjectId, bool)>::new();
+    let mut updates = HashMap::<BString, (ObjectId, bool)>::new();
     for mapping in mappings.mappings {
         check_interrupt(interrupt)?;
         let id = match mapping.lhs {
@@ -132,6 +132,8 @@ pub(super) fn fetch(
             .filter(|id| reachable.contains(id) && !complete.contains(id)),
     );
 
+    let mut updates: Vec<_> = updates.into_iter().collect();
+    crate::util::sort_stable_by(&mut updates, |a, b| a.0.cmp(&b.0));
     let mut edits = Vec::new();
     for (name, (id, force)) in updates {
         check_interrupt(interrupt)?;
@@ -293,7 +295,7 @@ fn advertised_refs(source: &gix::Repository, interrupt: &AtomicBool) -> Result<V
     Ok(advertised)
 }
 
-fn reference_targets(repository: &gix::Repository) -> Result<BTreeMap<BString, Target>> {
+pub(super) fn reference_targets(repository: &gix::Repository) -> Result<HashMap<BString, Target>> {
     repository
         .references()?
         .all()?
@@ -308,7 +310,7 @@ fn prune_edits(
     destination: &gix::Repository,
     specs: &[RefSpec],
     advertised_names: &[BString],
-    existing: &BTreeMap<BString, Target>,
+    existing: &HashMap<BString, Target>,
 ) -> Result<Vec<RefEdit>> {
     let null = destination.object_hash().null();
     let (forward, fixes) = MatchGroup::from_fetch_specs(specs.iter().map(RefSpec::to_ref))
@@ -320,7 +322,7 @@ fn prune_edits(
         .validated()
         .context("Invalid Git pruning refspec mappings")?;
     ensure!(fixes.is_empty(), "Git pruning refspec has a partial destination");
-    let retained: BTreeSet<_> = forward
+    let retained: HashSet<_> = forward
         .mappings
         .into_iter()
         .filter_map(|mapping| mapping.rhs.map(|name| name.into_owned()))
@@ -334,13 +336,15 @@ fn prune_edits(
         .collect();
     let reverse = MatchGroup::from_fetch_specs(specs.iter().map(RefSpec::to_ref))
         .match_rhs(direct.iter().map(AdvertisedRef::item));
-    let mut stale = BTreeSet::new();
+    let mut stale = HashSet::new();
     for mapping in reverse.mappings {
         let name = mapping.rhs.context("Missing reverse-mapped Git ref name")?.into_owned();
         if name.starts_with(b"refs/") && !retained.contains(&name) {
             stale.insert(name);
         }
     }
+    let mut stale: Vec<_> = stale.into_iter().collect();
+    crate::util::sort_stable_by(&mut stale, |a, b| a.cmp(b));
     stale
         .into_iter()
         .map(|name| {
@@ -354,7 +358,7 @@ fn copy_reachable(
     source: &gix::Repository,
     destination: &gix::Repository,
     roots: impl IntoIterator<Item = ObjectId>,
-    shallow: &BTreeSet<ObjectId>,
+    shallow: &HashSet<ObjectId>,
     interrupt: &AtomicBool,
 ) -> Result<HashSet<ObjectId>> {
     let mut missing = Vec::new();
@@ -465,7 +469,7 @@ impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
 fn visit_reachable(
     source: &gix::Repository,
     roots: impl IntoIterator<Item = ObjectId>,
-    shallow: &BTreeSet<ObjectId>,
+    shallow: &HashSet<ObjectId>,
     interrupt: &AtomicBool,
     mut visit: impl FnMut(&gix::Object<'_>) -> Result<()>,
 ) -> Result<HashSet<ObjectId>> {
@@ -489,7 +493,7 @@ fn visit_reachable(
 
 fn enqueue_children(
     object: &gix::Object<'_>,
-    shallow: &BTreeSet<ObjectId>,
+    shallow: &HashSet<ObjectId>,
     pending: &mut VecDeque<ObjectId>,
     interrupt: &AtomicBool,
 ) -> Result<()> {
@@ -521,7 +525,7 @@ fn enqueue_children(
 fn has_complete_graph(
     repository: &gix::Repository,
     root: ObjectId,
-    shallow: &BTreeSet<ObjectId>,
+    shallow: &HashSet<ObjectId>,
     complete: &mut HashSet<ObjectId>,
     interrupt: &AtomicBool,
 ) -> Result<bool> {
@@ -541,14 +545,14 @@ fn has_complete_graph(
     Ok(true)
 }
 
-fn shallow_commits(repository: &gix::Repository) -> Result<BTreeSet<ObjectId>> {
+pub(super) fn shallow_commits(repository: &gix::Repository) -> Result<HashSet<ObjectId>> {
     Ok(repository.shallow_commits()?.map(|ids| ids.iter().copied().collect()).unwrap_or_default())
 }
 
-fn update_shallow(
+pub(super) fn update_shallow(
     repository: &gix::Repository,
-    previous: &BTreeSet<ObjectId>,
-    shallow: &BTreeSet<ObjectId>,
+    previous: &HashSet<ObjectId>,
+    shallow: &HashSet<ObjectId>,
 ) -> Result<()> {
     if shallow == previous {
         return Ok(());
@@ -564,7 +568,9 @@ fn update_shallow(
         shallow_commits(repository)? == *previous,
         "Local Git shallow boundary changed during fetch"
     );
-    for id in shallow {
+    let mut ids: Vec<ObjectId> = shallow.iter().copied().collect();
+    crate::util::sort_stable_by(&mut ids, |a, b| a.cmp(b));
+    for id in ids {
         writeln!(lock, "{id}")?;
     }
     lock.flush()?;
@@ -574,11 +580,11 @@ fn update_shallow(
     Ok(())
 }
 
-fn is_ancestor(
+pub(super) fn is_ancestor(
     repository: &gix::Repository,
     old: ObjectId,
     new: ObjectId,
-    shallow: &BTreeSet<ObjectId>,
+    shallow: &HashSet<ObjectId>,
     interrupt: &AtomicBool,
 ) -> Result<bool> {
     let mut pending = vec![new];
@@ -598,7 +604,7 @@ fn is_ancestor(
     Ok(false)
 }
 
-fn apply_edits(repository: &gix::Repository, edits: Vec<RefEdit>) -> Result<()> {
+pub(super) fn apply_edits(repository: &gix::Repository, edits: Vec<RefEdit>) -> Result<()> {
     if !edits.is_empty() {
         // Fetching must not require a configured author/committer or consult ambient identity
         // environment variables. Use an explicit, non-secret reflog identity instead.
@@ -623,6 +629,7 @@ fn check_interrupt(interrupt: &AtomicBool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     use crate::git_test_fixture as fixture;
     use gix::objs::Write as _;

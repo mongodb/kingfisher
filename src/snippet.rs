@@ -5,8 +5,10 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose};
 use bstr::{BString, ByteSlice};
+#[cfg(feature = "schemars")]
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "schemars")]
 use std::borrow::Cow;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Base64BString(#[serde(with = "Base64BString")] pub BString);
@@ -15,6 +17,7 @@ impl fmt::Display for Base64BString {
         write!(f, "{}", self.0)
     }
 }
+#[cfg(feature = "schemars")]
 impl JsonSchema for Base64BString {
     fn schema_name() -> Cow<'static, str> {
         "Base64String".into()
@@ -42,7 +45,8 @@ impl Base64BString {
         Ok(BString::from(bytes))
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct Snippet {
     /// A snippet of the input immediately prior to `content`
     pub before: Base64BString,

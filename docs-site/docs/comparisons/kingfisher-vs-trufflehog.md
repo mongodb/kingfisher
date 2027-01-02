@@ -1,11 +1,11 @@
 ---
 title: "Kingfisher vs TruffleHog OSS"
-description: "Kingfisher used 88% less detection time than TruffleHog OSS in the published benchmark. Compare access maps, visual triage, revocation, native SDKs, and licensing."
+description: "Kingfisher used 94.0% less detection time than TruffleHog OSS in the published benchmark. Compare access maps, visual triage, revocation, native SDKs, and licensing."
 ---
 
 # Kingfisher vs TruffleHog OSS
 
-Kingfisher 2.20.0 used **88% less scan time** than TruffleHog OSS 3.100.0 in the
+Kingfisher 2.26.0 used **94.0% less scan time** than TruffleHog OSS 3.100.0 in the
 [nine-repository detection benchmark](../reference/comparison.md#runtime-comparison-seconds).
 
 | Built-in capability | Kingfisher | TruffleHog OSS |
@@ -15,25 +15,26 @@ Kingfisher 2.20.0 used **88% less scan time** than TruffleHog OSS 3.100.0 in the
 | Browser-based triage | ✅ | ❌ |
 | Credential revocation | ✅ | ❌ |
 
-Reviewed on November 23, 2026 against Kingfisher 2.20.0 and
+Feature comparison reviewed on November 23, 2026 against Kingfisher 2.20.0 and
 [TruffleHog v3.100.0](https://github.com/trufflesecurity/trufflehog/blob/v3.100.0/README.md).
 This page compares the open-source tools. TruffleHog Enterprise has a separate
 product scope.
 
 ## Scan time on nine repositories
 
-The sum of nine per-repository medians was **246.62 seconds for Kingfisher** and
-**2,042.32 seconds for TruffleHog**. TruffleHog took **8.3 times as long**.
-Each row shows the median of five detection-only trials on the same machine.
+The nine per-repository medians sum to **122 seconds (2m 2s)** for Kingfisher
+and **2,042 seconds (34m 2s)** for TruffleHog. TruffleHog took **16.7 times as long**.
+Each row shows the median of five detection-only trials on the same machine and
+Git revisions. Kingfisher ran on December 31, 2026 and TruffleHog on November 20.
 
 ![Paired bars for Kingfisher and TruffleHog OSS on all nine benchmark repositories, with median scan times and percentage savings for Kingfisher](../assets/images/runtime-kingfisher-vs-trufflehog.png)
 
 [Full timings and methodology](../reference/comparison.md#runtime-comparison-seconds)
 
-Kingfisher 2.24.0 also ships **83–91% smaller uncompressed executables** across Linux,
-macOS, and Windows (`15.8–22.9 MB` vs. `119.3–189.3 MB` for TruffleHog v3.100.2)
-without relying on UPX packing.
-[Binary size comparison and UPX trade-offs](../reference/comparison.md#binary-size-comparison)
+On Linux, Kingfisher 2.26.0 is **73% smaller on x64** and **74% smaller on arm64**
+than TruffleHog 3.100.2’s UPX-packed binaries. On x64 the executables measure
+10.2 MB and 38.1 MB respectively.
+[Compare executable sizes on all six platforms](../reference/comparison.md#binary-size-comparison)
 
 ## Build your own scanner
 
@@ -66,10 +67,10 @@ This makes authenticated provider requests. Use it only for accounts you are
 authorized to inspect. [Mapping coverage](../features/blast-radius.md) depends
 on the credential type, its permissions, and the provider responses.
 
-![Kingfisher resource map and inspector with synthetic AWS data](../assets/screenshots/blast-radius-map.jpg)
+![The Flow Map connects a synthetic AWS identity to four resources](../assets/screenshots/blast-radius-map.jpg)
 
-The screenshot traces recorded permissions and resources for a synthetic AWS
-identity. [Open the synthetic report](../viewer/investigation-demo.json)
+To inspect the underlying permissions, [open the synthetic report](../viewer/investigation-demo.json),
+select **Blast Radius → AWS** and expand **Authorization evidence & probes** in **Cards**.
 
 ## Hand off evidence the owner can act on
 

@@ -1,17 +1,19 @@
 //! Shared eligibility and bounded scheduling for explicit credential-component verification.
+use super::http_client::Url;
+use super::limits::SyncSemaphore;
 use kingfisher_rules::{DependsOnRule, RuleSyntax, Validation};
+#[cfg(test)]
+use std::future::Future;
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, BinaryHeap},
-    future::Future,
+    collections::{BinaryHeap, HashSet},
     sync::LazyLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::{sync::Semaphore, time::Instant};
 
 pub const MAX_COMBINATIONS: usize = 16;
 const MAX_SEARCH_TIME: Duration = Duration::from_secs(30);
-static SEARCHES: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(4));
+static SEARCHES: LazyLock<SyncSemaphore> = LazyLock::new(|| SyncSemaphore::new(4));
 
 /// Only fixed-destination validators may opt into candidate verification.
 /// Betterleaks HTTP calls must have a provably fixed origin and literal header names.
@@ -32,7 +34,7 @@ pub fn supported_with_fallbacks(rule: &RuleSyntax, enabled: bool) -> bool {
             configurations.iter().all(|(_, http)| {
                 let url = &http.request.url;
                 !url.contains(['{', '}'])
-                    && reqwest::Url::parse(url).is_ok_and(|url| {
+                    && Url::parse(url).is_ok_and(|url| {
                         matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
                     })
                     && http.multipart.is_none()
@@ -68,7 +70,7 @@ pub fn supported_with_fallbacks(rule: &RuleSyntax, enabled: bool) -> bool {
                 if raw.chars().any(|c| c.is_control() || c == '\\') {
                     return false;
                 }
-                let Ok(url) = reqwest::Url::parse(raw) else { return false };
+                let Ok(url) = Url::parse(raw) else { return false };
                 if !matches!(url.scheme(), "http" | "https")
                     || url.host_str().is_none()
                     || !url.username().is_empty()
@@ -113,7 +115,8 @@ pub fn supported_with_fallbacks(rule: &RuleSyntax, enabled: bool) -> bool {
                                     "validate.unknown"
                                     | "bytes"
                                     | "base64.encode"
-                                    | "strings.urlQueryEscape",
+                                    | "strings.urlQueryEscape"
+                                    | "type",
                                 ) => {}
                                 _ => return false,
                             }
@@ -176,7 +179,81 @@ pub struct SearchFailure {
 }
 
 /// Try ranked combinations without materializing their Cartesian product.
+/// Synchronous counterpart to [`search`].
+#[doc(hidden)]
+pub fn search_sync<T, F>(
+    lengths: &[usize],
+    timeout: Duration,
+    mut validate: F,
+) -> Result<T, SearchFailure>
+where
+    F: FnMut(Vec<usize>, Duration) -> CandidateCheck<T>,
+{
+    let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout.min(MAX_SEARCH_TIME));
+    let _permit = match deadline {
+        Some(deadline) => match SEARCHES.acquire_static_until(deadline) {
+            Some(permit) => permit,
+            None => {
+                return Err(SearchFailure {
+                    attempted: 0,
+                    reason: "time budget exhausted while waiting for a verification slot",
+                    unavailable: true,
+                });
+            }
+        },
+        None => SEARCHES.acquire(),
+    };
+    let initial = vec![0usize; lengths.len()];
+    let mut seen = HashSet::new();
+    seen.insert(initial.clone());
+    let mut queue = BinaryHeap::from([Reverse((0usize, initial))]);
+    let mut attempted = 0;
+    while let Some(Reverse((score, indices))) = queue.pop() {
+        let remaining =
+            deadline.map(|d| d.saturating_duration_since(Instant::now())).unwrap_or_default();
+        if deadline.is_some() && remaining.is_zero() {
+            return Err(SearchFailure {
+                attempted,
+                reason: "time budget exhausted",
+                unavailable: true,
+            });
+        }
+        attempted += 1;
+        match validate(indices.clone(), remaining) {
+            CandidateCheck::Accepted(value) => return Ok(value),
+            CandidateCheck::Rejected => {}
+            CandidateCheck::Unresolved { reason, unavailable } => {
+                return Err(SearchFailure { attempted, reason, unavailable });
+            }
+        }
+        if !super::limits::NetworkLimits::current().unlimited_results
+            && attempted == MAX_COMBINATIONS
+        {
+            break;
+        }
+        for dimension in 0..lengths.len() {
+            let mut next = indices.clone();
+            next[dimension] += 1;
+            if next[dimension] < lengths[dimension] && seen.insert(next.clone()) {
+                queue.push(Reverse((score + 1, next)));
+            }
+        }
+    }
+    let total = lengths.iter().fold(1usize, |n, &len| n.saturating_mul(len));
+    Err(SearchFailure {
+        attempted,
+        reason: if attempted < total {
+            "combination budget exhausted"
+        } else {
+            "no candidate combination verified"
+        },
+        unavailable: false,
+    })
+}
+
+/// Try ranked combinations without materializing their Cartesian product.
 /// The callback must honor its remaining total deadline and clean up cancelled work.
+#[cfg(test)]
 pub async fn search<T, F, Fut>(
     lengths: &[usize],
     timeout: Duration,
@@ -187,19 +264,22 @@ where
     Fut: Future<Output = CandidateCheck<T>>,
 {
     let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout.min(MAX_SEARCH_TIME));
-    let permit = match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, SEARCHES.acquire()).await,
-        None => Ok(SEARCHES.acquire().await),
-    };
-    let Ok(Ok(_permit)) = permit else {
-        return Err(SearchFailure {
-            attempted: 0,
-            reason: "time budget exhausted while waiting for a verification slot",
-            unavailable: true,
-        });
+    let _permit = match deadline {
+        Some(deadline) => match SEARCHES.acquire_static_until_async(deadline).await {
+            Some(permit) => permit,
+            None => {
+                return Err(SearchFailure {
+                    attempted: 0,
+                    reason: "time budget exhausted while waiting for a verification slot",
+                    unavailable: true,
+                });
+            }
+        },
+        None => SEARCHES.acquire_static_async().await,
     };
     let initial = vec![0usize; lengths.len()];
-    let mut seen = BTreeSet::from([initial.clone()]);
+    let mut seen = HashSet::new();
+    seen.insert(initial.clone());
     let mut queue = BinaryHeap::from([Reverse((0usize, initial))]);
     let mut attempted = 0;
     while let Some(Reverse((score, indices))) = queue.pop() {

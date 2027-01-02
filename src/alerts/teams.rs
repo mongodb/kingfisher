@@ -4,146 +4,91 @@
 //! webhook must support this schema; Power Automate workflows can require
 //! a different payload format.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::alerts::{AlertDetail, AlertSummary};
+use crate::alerts::{
+    AlertDetail, AlertSummary, escape_code_span, format_header, format_markdown_findings,
+    format_summary_suppressed, format_version_label, json_obj, severity_index,
+};
 use crate::reporter::FindingReporterRecord;
 
 const PER_FINDING_LIMIT: usize = 10;
+const THEME_COLORS: [&str; 3] = ["27AE60", "F39C12", "C0392B"];
 
+#[inline(never)]
 pub fn build_payload(
     summary: &AlertSummary,
     findings: &[&FindingReporterRecord],
     include_secret: bool,
 ) -> Value {
-    let title = if summary.total == 0 {
-        if summary.unfiltered_total > 0 {
-            format!(
-                "Kingfisher: scan complete — 0 of {} finding{} matched this alert's filters",
-                summary.unfiltered_total,
-                plural(summary.unfiltered_total)
-            )
-        } else {
-            "Kingfisher: scan complete — no findings".to_string()
-        }
-    } else {
-        format!("Kingfisher: {} finding{}", summary.total, plural(summary.total))
-    };
+    let title = format_header(summary, false, false);
+    let theme_color = THEME_COLORS[severity_index(summary)];
 
-    let theme_color = if summary.active > 0 {
-        "C0392B" // red — active live secrets
-    } else if summary.total > 0 || summary.unfiltered_total > 0 {
-        "F39C12" // amber — findings existed, but none included here are active
-    } else {
-        "27AE60" // green — clean
+    let fact = |name: &str, value: String| -> Value {
+        json_obj(&mut [("name", Value::from(name)), ("value", Value::from(value))])
     };
-
     let mut facts: Vec<Value> = vec![
-        json!({ "name": "Active",   "value": summary.active.to_string() }),
-        json!({ "name": "Inactive", "value": summary.inactive.to_string() }),
-        json!({ "name": "Unknown",  "value": summary.unknown.to_string() }),
+        fact("Active", summary.active.to_string()),
+        fact("Inactive", summary.inactive.to_string()),
+        fact("Unknown", summary.unknown.to_string()),
     ];
     if summary.impacted_resources > 0 {
-        facts.push(json!({ "name": "Impacted resources", "value": summary.impacted_resources.to_string() }));
+        facts.push(fact("Impacted resources", summary.impacted_resources.to_string()));
     }
     if let Some(t) = &summary.target {
-        facts.push(json!({ "name": "Target", "value": format!("`{}`", escape_for_code_span(t)) }));
+        facts.push(fact("Target", format!("`{}`", escape_code_span(t))));
     }
     for (rule, count) in &summary.by_rule {
-        facts.push(json!({ "name": rule, "value": count.to_string() }));
+        facts.push(fact(rule, count.to_string()));
     }
 
-    let mut sections: Vec<Value> = vec![json!({
-        "activityTitle": title,
-        "activitySubtitle": format!("kingfisher v{}", summary.kingfisher_version),
-        "facts": facts,
-        "markdown": true,
-    })];
+    let mut sections: Vec<Value> = vec![json_obj(&mut [
+        ("activityTitle", Value::from(title.as_str())),
+        ("activitySubtitle", Value::from(format_version_label(&summary.kingfisher_version))),
+        ("facts", Value::Array(facts)),
+        ("markdown", Value::Bool(true)),
+    ])];
 
     if !findings.is_empty() && summary.detail == AlertDetail::Detail {
-        let take = findings.len().min(PER_FINDING_LIMIT);
-        let mut details = String::new();
-        for f in findings.iter().take(take) {
-            let snippet = if include_secret {
-                escape_for_code_span(&truncate(&f.finding.snippet, 32))
-            } else {
-                "redacted".to_string()
-            };
-            details.push_str(&format!(
-                "- **{}** at `{}:{}` — `{}` (validation: {}) — fp:`{}`\n",
-                escape_bold(&f.rule.id),
-                escape_for_code_span(&f.finding.path),
-                f.finding.line,
-                snippet,
-                escape_bold(&f.finding.validation.status),
-                escape_for_code_span(&f.finding.fingerprint),
-            ));
-        }
-        if findings.len() > take {
-            details.push_str(&format!("_…{} more findings omitted_\n", findings.len() - take));
-        }
-        sections.push(json!({
-            "title": "Findings",
-            "text": details,
-        }));
-    } else if summary.detail == AlertDetail::Summary && summary.total > 0 {
-        sections.push(json!({
-            "title": "Findings",
-            "text": format!(
-                "_{} findings — per-finding detail suppressed (summary mode). See full report for specifics._",
-                summary.total
+        sections.push(json_obj(&mut [
+            ("title", Value::from("Findings")),
+            (
+                "text",
+                Value::from(format_markdown_findings(findings, PER_FINDING_LIMIT, include_secret)),
             ),
-        }));
+        ]));
+    } else if summary.detail == AlertDetail::Summary && summary.total > 0 {
+        sections.push(json_obj(&mut [
+            ("title", Value::from("Findings")),
+            ("text", Value::from(format_summary_suppressed(summary.total, "_", "_"))),
+        ]));
     }
 
-    let mut card = json!({
-        "@type": "MessageCard",
-        "@context": "https://schema.org/extensions",
-        "summary": title,
-        "themeColor": theme_color,
-        "title": title,
-        "sections": sections,
-    });
+    let mut card = json_obj(&mut [
+        ("@type", Value::from("MessageCard")),
+        ("@context", Value::from("https://schema.org/extensions")),
+        ("summary", Value::from(title.as_str())),
+        ("themeColor", Value::from(theme_color)),
+        ("title", Value::from(title)),
+        ("sections", Value::Array(sections)),
+    ]);
 
     if let Some(url) = &summary.report_url {
         // Teams renders an `OpenUri` action as a button on the card.
-        card["potentialAction"] = json!([{
-            "@type": "OpenUri",
-            "name": "Full report",
-            "targets": [{ "os": "default", "uri": url }],
-        }]);
+        card["potentialAction"] = Value::Array(vec![json_obj(&mut [
+            ("@type", Value::from("OpenUri")),
+            ("name", Value::from("Full report")),
+            (
+                "targets",
+                Value::Array(vec![json_obj(&mut [
+                    ("os", Value::from("default")),
+                    ("uri", Value::from(url.as_str())),
+                ])]),
+            ),
+        ])]);
     }
 
     card
-}
-
-fn plural(n: usize) -> &'static str {
-    if n == 1 { "" } else { "s" }
-}
-
-/// Escape a value before embedding it in a backtick code span. Replace
-/// backticks with U+02CB so a user-controlled value cannot terminate the
-/// span and inject Teams markdown, and collapse newlines so a single
-/// finding does not fragment the bullet list.
-fn escape_for_code_span(s: &str) -> String {
-    s.replace('`', "\u{02CB}").replace(['\n', '\r'], " ")
-}
-
-/// Replace bold delimiters, escape underscores/pipes, and normalize newlines
-/// in values rendered inside a `**bold**` span.
-fn escape_bold(s: &str) -> String {
-    s.replace("**", "\u{02CB}\u{02CB}")
-        .replace('_', "\\_")
-        .replace('|', "\\|")
-        .replace(['\n', '\r'], " ")
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        return s.to_string();
-    }
-    let prefix: String = s.chars().take(n).collect();
-    format!("{prefix}…")
 }
 
 #[cfg(test)]

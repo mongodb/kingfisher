@@ -8,7 +8,7 @@ struct RuleDirectory(PathBuf);
 impl RuleDirectory {
     fn new() -> Self {
         let path = std::env::temp_dir()
-            .join(format!("kingfisher-removal-rule-contract-{}", uuid::Uuid::new_v4(),));
+            .join(format!("kingfisher-removal-rule-contract-{}", crate::crypto::uuid_v4(),));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }

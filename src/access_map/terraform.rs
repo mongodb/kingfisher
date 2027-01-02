@@ -1,11 +1,9 @@
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use reqwest::{Client, header};
+use kingfisher_scanner::validation::http_client::{Client, RequestBuilder, header};
+use log::{debug, warn};
 use serde_json::Value;
-use tracing::{debug, warn};
-
-use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -17,32 +15,18 @@ const TERRAFORM_API: &str = "https://app.terraform.io";
 const AUTH_TOKEN_PATH: &str = "/api/v2/authentication-tokens/";
 const LAST_USED_SOURCE: &str = "HCP Terraform token activity";
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = super::read_credential_file(
-        args,
-        "Terraform token",
-        "Terraform access-map requires a validated token from scan results",
-    )?;
-
-    map_access_from_token(&token).await
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+    map_access_from_token_at(token, TERRAFORM_API)
 }
 
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_at(token, TERRAFORM_API).await
-}
-
-async fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessMapResult> {
+fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessMapResult> {
     let client = super::build_http_client("Terraform", None)?;
 
-    map_access_with_client(&client, token, api_base).await
+    map_access_with_client(&client, token, api_base)
 }
 
-async fn map_access_with_client(
-    client: &Client,
-    token: &str,
-    api_base: &str,
-) -> Result<AccessMapResult> {
-    let account = fetch_account(client, token, api_base).await?;
+fn map_access_with_client(client: &Client, token: &str, api_base: &str) -> Result<AccessMapResult> {
+    let account = fetch_account(client, token, api_base)?;
 
     let account_data = account.get("data");
     let attrs = account_data.and_then(|d| d.get("attributes"));
@@ -51,7 +35,7 @@ async fn map_access_with_client(
         .and_then(|links| json_str(links, "auth-token"))
         .and_then(auth_token_id_from_link);
     let last_used_at = if let Some(id) = auth_token_id {
-        fetch_token_last_used(client, token, api_base, id).await.unwrap_or_else(|err| {
+        fetch_token_last_used(client, token, api_base, id).unwrap_or_else(|err| {
             debug!("Terraform access-map: token activity unavailable: {err}");
             None
         })
@@ -87,7 +71,7 @@ async fn map_access_with_client(
     let mut roles = Vec::new();
     let mut all_scopes: Vec<String> = Vec::new();
 
-    let orgs = list_organizations(client, token, api_base).await.unwrap_or_else(|err| {
+    let orgs = list_organizations(client, token, api_base).unwrap_or_else(|err| {
         warn!("Terraform access-map: organization enumeration failed: {err}");
         Vec::new()
     });
@@ -164,7 +148,7 @@ async fn map_access_with_client(
         has_workspace_write |= org_workspace_write;
 
         let workspaces =
-            list_workspaces(client, token, &org_name, api_base).await.unwrap_or_else(|err| {
+            list_workspaces(client, token, &org_name, api_base).unwrap_or_else(|err| {
                 warn!("Terraform access-map: workspace enumeration for {org_name} failed: {err}");
                 Vec::new()
             });
@@ -258,21 +242,20 @@ async fn map_access_with_client(
     })
 }
 
-fn terraform_get(client: &Client, url: String, token: &str) -> reqwest::RequestBuilder {
+fn terraform_get(client: &Client, url: String, token: &str) -> RequestBuilder {
     client
         .get(url)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/vnd.api+json")
 }
 
-async fn fetch_account(client: &Client, token: &str, api_base: &str) -> Result<Value> {
+fn fetch_account(client: &Client, token: &str, api_base: &str) -> Result<Value> {
     super::send_for_json(
         terraform_get(client, format!("{api_base}/api/v2/account/details"), token),
         "Terraform access-map: failed to fetch account details",
         "Terraform access-map: account lookup failed with",
         "Terraform access-map: invalid account JSON",
     )
-    .await
 }
 
 fn auth_token_id_from_link(link: &str) -> Option<&str> {
@@ -285,7 +268,7 @@ fn auth_token_id_from_link(link: &str) -> Option<&str> {
     .then_some(id)
 }
 
-async fn fetch_token_last_used(
+fn fetch_token_last_used(
     client: &Client,
     token: &str,
     api_base: &str,
@@ -301,8 +284,7 @@ async fn fetch_token_last_used(
         "Terraform token activity request failed",
         "Terraform token activity lookup returned",
         "Invalid Terraform token activity JSON",
-    )
-    .await?;
+    )?;
     let data = body
         .get("data")
         .filter(|v| v.is_object())
@@ -319,12 +301,11 @@ async fn fetch_token_last_used(
         .map(crate::util::format_rfc3339_auto_si))
 }
 
-async fn list_organizations(client: &Client, token: &str, api_base: &str) -> Result<Vec<Value>> {
+fn list_organizations(client: &Client, token: &str, api_base: &str) -> Result<Vec<Value>> {
     let (status, _, bytes) = super::send_for_bytes(
         terraform_get(client, format!("{api_base}/api/v2/organizations"), token),
         "Terraform access-map: failed to list organizations",
-    )
-    .await?;
+    )?;
     if !status.is_success() {
         warn!("Terraform access-map: organization enumeration failed with HTTP {status}");
         return Ok(Vec::new());
@@ -333,7 +314,7 @@ async fn list_organizations(client: &Client, token: &str, api_base: &str) -> Res
     Ok(json_array(&body, "data").to_vec())
 }
 
-async fn list_workspaces(
+fn list_workspaces(
     client: &Client,
     token: &str,
     org_name: &str,
@@ -349,8 +330,7 @@ async fn list_workspaces(
         let (status, _, bytes) = super::send_for_bytes(
             terraform_get(client, url, token),
             "Terraform access-map: failed to list workspaces",
-        )
-        .await?;
+        )?;
         if !status.is_success() {
             warn!("Terraform access-map: workspace enumeration failed with HTTP {status}");
             break;
@@ -403,7 +383,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        assert!(super::map_access_from_token_at("test-token", &server.uri()).await.is_err());
+        assert!(super::map_access_from_token_at("test-token", &server.uri()).is_err());
         assert!(destination.received_requests().await.unwrap().is_empty());
     }
 
@@ -464,7 +444,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let result = map_access_from_token_at("test-token", &server.uri()).await.unwrap();
+            let result = map_access_from_token_at("test-token", &server.uri()).unwrap();
             assert_eq!(result.identity.id, "example");
             assert_eq!(result.token_details.unwrap().last_used_at.as_deref(), expected);
             assert_eq!(
@@ -504,7 +484,7 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let result = map_access_with_client(&Client::new(), "token", &server.uri()).await.unwrap();
+        let result = map_access_with_client(&Client::new(), "token", &server.uri()).unwrap();
         let risk_for = |name: &str| {
             result.resources.iter().find(|resource| resource.name == name).unwrap().risk.as_str()
         };

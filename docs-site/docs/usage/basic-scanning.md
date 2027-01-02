@@ -24,6 +24,7 @@ new detector in isolation, see [Custom Rules](../rules/overview.md).
   - [Compare reports](#compare-reports)
   - [Validate a known credential](#direct-secret-validation-with-kingfisher-validate)
   - [Revoke a known credential](#direct-secret-revocation-with-kingfisher-revoke)
+  - [Redact text or log streams offline](#offline-text-and-log-stream-redaction-with-kingfisher-redact)
   - [Scan changes in CI](#scan-changes-in-ci-pipelines)
 - [Scanning Platform-Specific Targets](#scanning-platform-specific-targets)
   - [AWS S3](#aws-s3)
@@ -305,53 +306,31 @@ Use `--format html` when you want a standalone static HTML document instead of t
 kingfisher view kingfisher.json
 ```
 
-The `view` subcommand starts a server (default port `7890`, bind address `127.0.0.1`) that bundles the HTML, CSS, and JavaScript for the blast-radius viewer directly into the Kingfisher binary. Provide a JSON, JSONL, or SARIF report to load it automatically and Kingfisher will open your browser, or open the page and upload a report in the browser. Native reports expose repository audit data in the dedicated Coverage workspace. If port 7890 is already in use, re-run with `--port <PORT>`. To allow access from Docker or other hosts, use `--address 0.0.0.0`.
+The `view` subcommand serves the bundled viewer at `127.0.0.1:7890`. Pass a report path
+to open it in your browser automatically. With no path, open the printed URL and choose
+**Open Report Files**. If port 7890 is in use, pass `--port <PORT>`. Keep the default
+loopback address for private reports. Using `--address 0.0.0.0` exposes the server to
+other hosts that can reach it.
 
 You can pass multiple files or a directory to combine reports. The viewer reads only
-the top level of a directory and skips unsupported files. For ordinary scan reports,
-it deduplicates findings by fingerprint within each source tool. For `kingfisher diff`
-reports, it keeps separate rows for distinct comparison IDs.
+the top level of a directory and skips unsupported files. It collapses duplicate records
+from the same tool while retaining separate locations and distinct `kingfisher diff`
+comparison IDs.
 
 ```bash
 # Combine multiple report files
 kingfisher view report1.json report2.jsonl
 
-# Load all JSON/JSONL/SARIF reports from a directory
+# Load .json, .jsonl, .ndjson and .sarif reports from a directory
 kingfisher view ./reports/
 ```
 
-The browser-based viewer applies the same deduplication when loading multiple files via drag-and-drop or the file picker.
-
 #### Report viewer (local and hosted)
 
-The overview shows up to five credentials, putting active credentials first and then
-ranking by access risk. A CLI report without blast-radius data opens directly in **Findings**.
-Use **Merge reports** or drop files on the import bar to add them to the current snapshot.
-**Replace report** starts over with the selected files.
-
-In **Findings**, select a validation state to narrow the list. The counts reflect your
-other filters. Press `/` to focus search. On a phone, tap **Search and filter**.
-Open a finding and use `←` or `→` to review the filtered results in table order,
-including repeated occurrences and subsequent pages. Press `Esc` to return to the
-current row. Expanding a group shows ten occurrences at a time.
-
-![HTML triager resource map with a synthetic AWS identity and recorded resources](../assets/screenshots/blast-radius-map.jpg)
-
-In **Blast Radius**, filter by provider or evidence type and expand an identity to inspect its
-policy provenance, candidate role paths, accepted API methods, and recorded resources. Conditions,
-exclusions, and unknown coverage remain visible. The **Resource map** provides a separate visual
-view. New blast-radius results automatically include permission categories, evidence explanations,
-and coverage gaps using the same provider results, without extra API calls. The viewer uses these
-for priorities, labels, filters, and counts while the report's original severity and scan alert
-behavior stay unchanged. Older reports remain supported.
-
-![AWS capability assessment showing observed access and a conditional role path](../assets/screenshots/blast-radius-investigation.jpg)
-
-These screenshots use the [synthetic investigation report](../viewer/investigation-demo.json), which
-contains no usable credentials. See [risk explanations and collection limits](../features/blast-radius.md#risk-and-coverage).
-
 The [hosted viewer](https://mongodb.github.io/kingfisher/viewer/) runs in your
-browser and processes selected files locally. Both the CLI and hosted viewer
+browser and processes selected files locally. Drop files onto the page or choose
+**Open Report Files**. In the **Reports** sidebar, use **+ Add** to combine more
+files or **Clear** to remove the loaded reports. Both the CLI and hosted viewer
 accept Kingfisher JSON and JSONL, SARIF 2.1.0, Gitleaks JSON and TruffleHog
 JSON or JSONL.
 
@@ -359,20 +338,48 @@ JSON or JSONL.
 kingfisher view kingfisher.json kingfisher.sarif gitleaks.json trufflehog.jsonl
 ```
 
-In the findings table, select one finding, several findings, or a secret group and choose
-**Copy revalidation commands** or **Copy revocation commands**. The viewer copies commands already supplied by supported reports,
-deduplicates identical commands, and reports selections without a usable command. Group selection
-includes its occurrences; the header checkbox selects all filtered findings across pages. Selection
-persists across filters until cleared or another report is loaded. Run the commands in a terminal
-and load fresh results afterward; this offline viewer does not execute provider actions.
+Reports with findings open in **Overview**. Choose **Active Credentials** to review
+verified credentials or **Total Findings** to see the full list. **Coverage**
+shows repository fetch and scan outcomes when the report includes audit data.
 
-Search also matches rule IDs and recorded commit authors. Finding details show commit dates and
-authors, keep technical identifiers expandable, and explain the revoke-then-verify workflow.
-Commit dates are source evidence, not proof of when a repository became public.
+In **Findings**, press `/` to search rules, paths, repositories, authors or commits.
+Use **Group by** to organize results by secret, rule, repository or author. Choose
+**Table** for individual rows. Press `j` or `k` to move through filtered findings,
+`o` to open one and `Esc` to close it.
+
+Review **Location & Git Context** and **Validation Evidence**. Under **Triage Decision**,
+record a status and note for the secret group. To update several groups, check rows
+and choose a status under **Mark as**. The viewer saves these decisions in browser storage.
+When a report supplies **CLI Remediation Commands**, use **Copy** beside a command,
+review it before running it in a terminal and load fresh results afterward.
+
+In **Blast Radius**, choose **Cards** and filter by provider. Expand **Authorization
+evidence & probes** to inspect the recorded policies, role paths and API results.
+**View Finding** opens the linked finding when available.
+
+![AWS card with observed ListBuckets access and conditional sts:AssumeRole evidence](../assets/screenshots/blast-radius-investigation.jpg)
+
+Switch to **Flow Map** to trace connections from providers through identities to
+recorded resources. The map keeps your provider filter. The totals above it cover
+all loaded mappings.
+
+![Flow Map filtered to AWS, showing one synthetic identity linked to four resources](../assets/screenshots/blast-radius-map.jpg)
+
+These screenshots use the [synthetic investigation report](../viewer/investigation-demo.json),
+which contains no usable credentials. See [risk explanations and collection limits](../features/blast-radius.md#risk-and-coverage).
 
 #### Caveats for imported reports
 
-Imported Gitleaks, TruffleHog, and generic SARIF reports are display-oriented. Kingfisher-produced SARIF can restore compatible validation status, command, fingerprint, and `access_map` properties when present, but generic SARIF does not carry Kingfisher-native `access_map` data and cannot be driven by `kingfisher validate` / `revoke`. Imported fingerprints use the report's native fingerprint when available, otherwise the viewer synthesizes one from rule, location, and snippet data. TruffleHog findings marked as verified are shown as verified-active credentials; all other imported findings are treated as not attempted rather than inactive. For full validation context and blast-radius mapping, re-scan with Kingfisher and add `--blast-radius` when appropriate.
+Kingfisher SARIF can preserve validation status, commands, fingerprints and `access_map`
+data. Gitleaks, TruffleHog and generic SARIF reports lack native Kingfisher commands
+and access maps. Verified TruffleHog findings appear as **Active**. An unverified
+match alone cannot establish whether a credential still works.
+
+When combining reports, the viewer can link an import to a Kingfisher finding by
+fingerprint, snippet or source location. Choose **More Filters & Query Builder** →
+**Enriched imports** in **Findings** to review these matches. Confirm the location
+and credential before using a suggested command. For fresh evidence, scan the
+original source with Kingfisher and use `--blast-radius` only when authorized.
 
 ### Compare reports
 
@@ -664,6 +671,148 @@ for responder credentials, regions, and AWS action selection.
 
 **Passing additional values (`--arg` and `--var`):** Works the same as `kingfisher validate` when a revocation request requires extra variables.
 
+### Offline text and log-stream redaction with `kingfisher redact`
+
+Use `kingfisher redact` to replace detected secrets in UTF-8 files or live log streams
+while keeping the rest of each line. It works offline, streams line by line by default
+for both standard input and files, defaults to `--confidence low` and writes to stdout
+unless you specify `--output`. The separate `kingfisher scan --redact` option hides
+values in a scan report and leaves the input untouched.
+
+#### Stream live application logs
+
+Pipe an application's output through Kingfisher before forwarding it to a log collector.
+In Bash, `2>&1` includes the application's stderr in the stream. Without it, error messages
+bypass redaction. Replace `./my-app` with your command.
+
+```bash
+set -o pipefail
+./my-app 2>&1 | kingfisher redact --resilient
+```
+
+`kingfisher redact` defaults to `--stream` for both standard input and files. Kingfisher
+batches complete lines during bursts and flushes them before waiting for more input, even
+if the next line is incomplete. It tracks PEM private keys across lines. Use a log
+follower to keep reading new entries after a log rotates. These examples leave the source
+logs unchanged.
+
+```bash
+# Start with the next line appended to the file (macOS and Linux)
+tail -n 0 -F ./app.log | kingfisher redact --resilient
+
+# Follow a Kubernetes deployment
+kubectl logs deploy/api -f | kingfisher redact --resilient
+```
+
+`--resilient` tolerates malformed input and splits oversized lines into overlapping
+windows. This can miss matches at window boundaries. For a pipeline that should stop on
+bad input, omit `--resilient`. Lines already written to stdout cannot be recalled.
+
+#### Redact a saved log
+
+Files stream line by line by default across bounded parallel worker threads, so logs
+of any size work directly without extra flags while preserving exact input order. Add
+`{n}` to the replacement to recognize repeated values without printing them. The first
+distinct value becomes `[SECRET:1]`, the next becomes `[SECRET:2]`, and so on.
+
+```bash
+kingfisher redact app.log --replacement '[SECRET:{n}]' \
+  --output app.redacted.log --stats
+
+# Pin concurrency explicitly (0 = auto up to 16 workers, 1 = single-threaded)
+kingfisher redact app.log --jobs 4 --output app.redacted.log --stats
+```
+
+`--output` creates a new file and refuses to overwrite an existing path. `--stats` writes
+counts to stderr when redaction finishes. Review the result before sharing it.
+
+`redact` checks files even in directories such as `node_modules` that a repository
+scan may skip. Each enabled rule's path restrictions and finding filters still apply.
+Standard input has no filename for path-specific rules.
+
+#### Match secrets across lines with `--whole`
+
+Multiline PEM private keys are protected automatically in the default streaming mode.
+When you need other patterns to match across lines—such as a Kubernetes Secret manifest
+or pretty-printed YAML/JSON where keys and values sit on separate lines—pass `--whole`
+explicitly (subject to the 32 MiB record limit):
+
+```bash
+kingfisher redact --whole k8s-secret.yaml --output k8s-secret.redacted.yaml --stats
+```
+
+#### Select redaction rules
+
+Keep all rules enabled for general logs. If a rule causes false positives, exclude its ID
+with `--exclude-rule`. To protect only selected formats, repeat `--rule`. Both flags accept
+IDs and families. A family matches at a dot or hyphen boundary, so `betterleaks.github`
+includes `betterleaks.github-pat`. Wildcards are unsupported.
+
+```bash
+kingfisher rules list --format json --no-update-check
+
+# Omit one detector from the default selection
+kingfisher redact app.log --exclude-rule betterleaks.generic-api-key
+
+# Restrict detection to GitHub credentials and PEM private keys
+kingfisher redact app.log --rule betterleaks.github --rule betterleaks.private-key
+```
+
+Exclusions take precedence. Other rules and their required helpers can still match the
+same value. **Narrowing coverage can leave secrets in the output.** In particular, keep
+`betterleaks.private-key` enabled to protect multiline PEM blocks. Check your selection
+on synthetic examples before using it in a pipeline. Unknown selectors and selections
+without a content rule stop the command.
+
+To reuse a rule selection or redaction defaults across runs, pass
+`kingfisher redact --config logs.yaml app.log`. See the
+[redaction configuration example](../usage/configuration.md#offline-redaction).
+
+#### Replace a rotated log in place
+
+Kingfisher has no `--in-place` flag. On macOS or Linux, use a same-directory rename after
+a successful run. Choose a closed, uncompressed regular file in a directory you control.
+Make sure the application has switched to its new log first. An open writer can keep
+writing to the old file even after the rename.
+
+```bash
+log=./app.log.1
+kingfisher redact "$log" --output "$log.redacted" --stats &&
+  mv -f "$log.redacted" "$log"
+```
+
+The `&&` keeps the original in place if redaction fails or the output already exists.
+**Never use `kingfisher redact "$log" > "$log"`.** The shell truncates the file before
+Kingfisher reads it.
+
+The replacement is a new file owned by the user running the command, created with mode
+`0600` on Unix. It does not inherit the original file's permissions or ACLs. If a collector
+needs different access, set it on the new file before renaming it. Other hard links,
+backups and previously shipped copies still contain the original data.
+
+#### Choose record and error handling
+
+Kingfisher limits how much input it buffers for matching. By default, it stops if
+a record exceeds **32 MiB**, contains invalid UTF-8 or includes a NUL byte.
+Use `--max-record-bytes` to lower the limit.
+
+- **`--stream` (default for both stdin and files)** treats each line as one record,
+  including its line ending, while still tracking multiline PEM private keys across
+  lines. The input can be any length; only individual lines are subject to the 32 MiB
+  limit. Pass `--stream` explicitly to override `redact.mode: whole` from `--config`.
+- **`--whole`** buffers the entire input as one record (up to the 32 MiB limit) so
+  multiline patterns beyond PEM keys can span lines. Kingfisher never silently falls
+  back to line matching when a `--whole` input exceeds the record limit.
+- **`--resilient`** processes oversized records in overlapping windows. Matches that
+  span windows can be missed.
+  Windows overlap by up to 4 KiB or the record limit, whichever is smaller. An unclosed
+  PEM block resets after `--max-pem-lines` (default 256 in this mode).
+- **`-j` / `--jobs`** sets the worker thread count for `--stream` (`0` = auto, up to 16
+  workers; `1` = single-threaded). Parallel streaming preserves exact input order,
+  numbered `{n}` assignments, PEM state, and immediate live-pipe flushing.
+- Numbering is local to one run. In resilient mode, reaching `--max-numbered-secrets`
+  evicts the oldest entry. A later occurrence can then receive a different number.
+
 ### Limit maximum file size scanned (`--max-file-size`)
 
 By default, Kingfisher skips files and Git history blobs larger than **256 MB**. You can raise or lower this cap per run with `--max-file-size`, which takes a value in **megabytes**. Use `--max-file-size 0` for unlimited file size, or `--no-limits` to lift content-size, depth, and count limits while retaining timeouts.
@@ -734,10 +883,15 @@ kingfisher scan /path/to/repo --rule-stats
 
 `--exclude` skips any file or directory whose path matches this glob pattern (repeatable, uses gitignore-style syntax, case sensitive). In full-history Git scans, blobs that appear only under excluded paths are pruned before pack decompression so exclusions also speed up large repositories.
 
-Pass `--exclude-vendor` to add the built-in preset covering common dependency directories (`node_modules/`, `vendor/`, `third_party/`, `Pods/`, virtualenvs), package lockfiles (`package-lock.json`, `yarn.lock`, `Cargo.lock`, `go.sum`, etc.), and static images/fonts. Default scans remain exhaustive when neither flag is set.
+Pass `--exclude-tests` to add the built-in preset covering common test, specification, and fixture directories (`test/`, `tests/`, `__tests__/`, `spec/`, `specs/`, `jstests/`, `testdata/`, `fixtures/`, `src/unit/`) and language-conventional test source files (`*_test.go`, `*_spec.rb`, `**/test_*.py`, `*_test.py`, `*.test.{js,ts,jsx,tsx}`, `*.spec.{js,ts,jsx,tsx}`, `*Test.java`, `*Tests.java`, `*UnitTests.java`, `*IntTests.java`).
+
+Pass `--exclude-vendor` to add the built-in preset covering common dependency directories (`node_modules/`, `vendor/`, `third_party/`, `Pods/`, virtualenvs), package lockfiles (`package-lock.json`, `yarn.lock`, `Cargo.lock`, `go.sum`, etc.), and static images/fonts. Pass `--ignore-expired-certs` to ignore private-key findings whose paired inline X.509 certificate in the same blob is already expired. Default scans remain exhaustive when none of these flags are set.
 
 ```bash
-# Scan source but skip likely unit / integration tests
+# Scan source while skipping common test/fixture paths and expired cert bundles
+kingfisher scan ./my-project --exclude-tests --ignore-expired-certs
+
+# Or pass custom --exclude patterns directly
 kingfisher scan ./my-project \
   --exclude='[Tt]est' \
   --exclude='spec' \

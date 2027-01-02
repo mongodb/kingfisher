@@ -1,13 +1,10 @@
 use std::{collections::HashSet, time::Duration};
 
 use anyhow::Result;
-use futures::future::join_all;
 use jiff::Timestamp;
-use reqwest::Client;
+use kingfisher_scanner::validation::{http_client::Client, limits::map_bounded_sync};
+use log::warn;
 use serde_json::{Value, json};
-use tracing::warn;
-
-use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -52,29 +49,19 @@ struct BuildkitePipeline {
     visibility: Option<String>,
 }
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = super::read_credential_file(
-        args,
-        "Buildkite token",
-        "Buildkite access-map requires a validated token from scan results",
-    )?;
-
-    map_access_from_token(&token).await
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+    map_access_from_token_before(token, Timestamp::now())
 }
 
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_before(token, Timestamp::now()).await
-}
-
-pub(crate) async fn map_access_from_token_before(
+pub(crate) fn map_access_from_token_before(
     token: &str,
     activity_before: Timestamp,
 ) -> Result<AccessMapResult> {
     let client = super::build_http_client("Buildkite", None)?;
 
-    let token_info = fetch_access_token(&client, token).await?;
+    let token_info = fetch_access_token(&client, token)?;
 
-    let user = fetch_user(&client, token).await.unwrap_or_else(|err| {
+    let user = fetch_user(&client, token).unwrap_or_else(|err| {
         warn!("Buildkite access-map: user lookup failed: {err}");
         BuildkiteUser { id: None, name: None, email: None, created_at: None }
     });
@@ -113,13 +100,12 @@ pub(crate) async fn map_access_from_token_before(
         }
     }
 
-    let orgs = list_organizations(&client, token).await.unwrap_or_else(|err| {
+    let orgs = list_organizations(&client, token).unwrap_or_else(|err| {
         warn!("Buildkite access-map: organization enumeration failed: {err}");
         Vec::new()
     });
     let last_used_at =
         find_token_activity(&client, BUILDKITE_GRAPHQL, token, &token_info, &orgs, activity_before)
-            .await
             .map(crate::util::format_rfc3339_auto_si);
     let provider_metadata = last_used_at.as_ref().map(|_| ProviderMetadata {
         credential_last_used_source: Some("Buildkite organization token activity".into()),
@@ -146,7 +132,7 @@ pub(crate) async fn map_access_from_token_before(
             reason: "Organization accessible with this token".to_string(),
         });
 
-        let pipelines = list_pipelines(&client, token, &org_name).await.unwrap_or_else(|err| {
+        let pipelines = list_pipelines(&client, token, &org_name).unwrap_or_else(|err| {
             warn!("Buildkite access-map: pipeline enumeration for {org_name} failed: {err}");
             Vec::new()
         });
@@ -224,7 +210,7 @@ pub(crate) async fn map_access_from_token_before(
     })
 }
 
-async fn find_token_activity(
+fn find_token_activity(
     client: &Client,
     graphql_endpoint: &str,
     token: &str,
@@ -232,7 +218,7 @@ async fn find_token_activity(
     orgs: &[BuildkiteOrganization],
     activity_before: Timestamp,
 ) -> Option<Timestamp> {
-    let token_id = uuid::Uuid::parse_str(token_info.uuid.as_deref()?).ok()?;
+    let token_id = crate::util::Uuid::parse_str(token_info.uuid.as_deref()?).ok()?;
     if !token_info.scopes.iter().any(|scope| scope.eq_ignore_ascii_case("graphql")) {
         return None;
     }
@@ -240,25 +226,31 @@ async fn find_token_activity(
     let mut seen = HashSet::new();
     // The REST list is limited to organizations available to this credential. GraphQL applies
     // its own authorization for the audit inventory within each organization.
-    let requests = orgs
+    let slugs: Vec<&str> = orgs
         .iter()
         .filter_map(|org| org.slug.as_deref().filter(|slug| !slug.is_empty()))
         .filter(|slug| seen.insert(*slug))
         .take(MAX_TOKEN_AUDIT_ORGANIZATIONS)
-        .map(|slug| query_org_token_activity(client, graphql_endpoint, token, slug, token_id));
-    join_all(requests).await.into_iter().flatten().max().filter(|timestamp| {
+        .collect();
+    map_bounded_sync(slugs, MAX_TOKEN_AUDIT_ORGANIZATIONS, |slug| {
+        query_org_token_activity(client, graphql_endpoint, token, slug, token_id)
+    })
+    .into_iter()
+    .flatten()
+    .max()
+    .filter(|timestamp| {
         // This API only gives the current last-use time. When our own requests may have replaced
         // it, the pre-scan value is unavailable.
         timestamp.as_second() < activity_before.as_second()
     })
 }
 
-async fn query_org_token_activity(
+fn query_org_token_activity(
     client: &Client,
     graphql_endpoint: &str,
     token: &str,
     slug: &str,
-    token_id: uuid::Uuid,
+    token_id: crate::util::Uuid,
 ) -> Option<Timestamp> {
     let mut after: Option<String> = None;
     let mut seen = HashSet::new();
@@ -268,22 +260,16 @@ async fn query_org_token_activity(
             .bearer_auth(token)
             .timeout(TOKEN_AUDIT_REQUEST_TIMEOUT)
             .json(&json!({ "query": TOKEN_AUDIT_QUERY, "variables": { "slug": slug, "after": after }}));
-        let mut response = request.send().await.ok()?;
+        let response = request.send().ok()?;
         if !response.status().is_success() {
             return None;
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if chunk.len() > MAX_TOKEN_AUDIT_RESPONSE_BYTES.saturating_sub(body.len()) {
-                return None;
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = response.read_limited(MAX_TOKEN_AUDIT_RESPONSE_BYTES).ok()?;
 
         let payload: Value = serde_json::from_slice(&body).ok()?;
         let connection = &payload["data"]["organization"]["apiAccessTokens"];
         for node in connection["nodes"].as_array()? {
-            if node["uuid"].as_str().and_then(|value| uuid::Uuid::parse_str(value).ok())
+            if node["uuid"].as_str().and_then(|value| crate::util::Uuid::parse_str(value).ok())
                 == Some(token_id)
             {
                 return crate::util::parse_rfc3339_timestamp(node["lastAccessedAt"].as_str()?);
@@ -302,7 +288,7 @@ async fn query_org_token_activity(
     None
 }
 
-async fn fetch_access_token(client: &Client, token: &str) -> Result<BuildkiteAccessToken> {
+fn fetch_access_token(client: &Client, token: &str) -> Result<BuildkiteAccessToken> {
     let v = super::bearer_get_json(
         client,
         &format!("{BUILDKITE_API}/access-token"),
@@ -310,15 +296,14 @@ async fn fetch_access_token(client: &Client, token: &str) -> Result<BuildkiteAcc
         "Buildkite access-map: failed to fetch access-token info",
         "Buildkite access-map: access-token lookup failed with",
         "Buildkite access-map: invalid access-token JSON",
-    )
-    .await?;
+    )?;
     Ok(BuildkiteAccessToken {
         uuid: super::json_string(&v, "uuid"),
         scopes: super::json_string_vec(&v, "scopes"),
     })
 }
 
-async fn fetch_user(client: &Client, token: &str) -> Result<BuildkiteUser> {
+fn fetch_user(client: &Client, token: &str) -> Result<BuildkiteUser> {
     let v = super::bearer_get_json(
         client,
         &format!("{BUILDKITE_API}/user"),
@@ -326,8 +311,7 @@ async fn fetch_user(client: &Client, token: &str) -> Result<BuildkiteUser> {
         "Buildkite access-map: failed to fetch user info",
         "Buildkite access-map: user lookup failed with",
         "Buildkite access-map: invalid user JSON",
-    )
-    .await?;
+    )?;
     Ok(BuildkiteUser {
         id: super::json_string(&v, "id"),
         name: super::json_string(&v, "name"),
@@ -336,7 +320,7 @@ async fn fetch_user(client: &Client, token: &str) -> Result<BuildkiteUser> {
     })
 }
 
-async fn list_organizations(client: &Client, token: &str) -> Result<Vec<BuildkiteOrganization>> {
+fn list_organizations(client: &Client, token: &str) -> Result<Vec<BuildkiteOrganization>> {
     let Some(v) = super::bearer_get_optional_json(
         client,
         &format!("{BUILDKITE_API}/organizations"),
@@ -344,8 +328,7 @@ async fn list_organizations(client: &Client, token: &str) -> Result<Vec<Buildkit
         "Buildkite access-map: failed to list organizations",
         "Buildkite access-map: organization enumeration failed with",
         "Buildkite access-map: invalid organizations JSON",
-    )
-    .await?
+    )?
     else {
         return Ok(Vec::new());
     };
@@ -364,11 +347,7 @@ async fn list_organizations(client: &Client, token: &str) -> Result<Vec<Buildkit
 const MAX_PIPELINE_PAGES: usize = 100;
 const MAX_PIPELINES: usize = 10_000;
 
-async fn list_pipelines(
-    client: &Client,
-    token: &str,
-    org_slug: &str,
-) -> Result<Vec<BuildkitePipeline>> {
+fn list_pipelines(client: &Client, token: &str, org_slug: &str) -> Result<Vec<BuildkitePipeline>> {
     let mut pipelines = Vec::new();
 
     for page in 1..=MAX_PIPELINE_PAGES {
@@ -379,8 +358,7 @@ async fn list_pipelines(
             "Buildkite access-map: failed to list pipelines",
             "Buildkite access-map: pipeline enumeration failed with",
             "Buildkite access-map: invalid pipelines JSON",
-        )
-        .await?
+        )?
         else {
             break;
         };
@@ -515,8 +493,7 @@ mod tests {
                 &token,
                 &orgs,
                 cutoff.parse().unwrap(),
-            )
-            .await;
+            );
             assert_eq!(latest, result);
         }
     }
@@ -540,8 +517,7 @@ mod tests {
                     &token,
                     &orgs,
                     Timestamp::now(),
-                )
-                .await,
+                ),
                 None,
             );
         }

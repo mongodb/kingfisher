@@ -2,7 +2,8 @@
 
 use crate::cli::{self, GlobalArgs};
 use anyhow::{Context, Result};
-use tracing::info;
+use kingfisher_scanner::redact::Mode;
+use log::info;
 
 /// Resolve and read a `kingfisher.yaml` project config.
 ///
@@ -25,31 +26,82 @@ pub(crate) fn load_project_config(
     Ok(Some(cfg))
 }
 
-/// Merge config-file values into clap-parsed args.
+/// A CLI flag or environment variable takes precedence over a config default.
+fn config_wins(sources: Option<&cli::ArgSources>, id: &str) -> bool {
+    !sources.is_some_and(|s| s.is_user_set(id))
+}
+
+fn apply_rule_config(
+    args: &mut cli::commands::rules::RuleSpecifierArgs,
+    cfg: &cli::config::RulesConfig,
+    sources: Option<&cli::ArgSources>,
+) {
+    // Drop only the implicit `all`. Explicit selectors from both sources are additive.
+    if !cfg.enabled.is_empty() {
+        if config_wins(sources, "rule") {
+            args.rule.clear();
+        }
+        args.rule.extend(cfg.enabled.iter().cloned());
+    }
+    args.rules_path.extend(cfg.paths.iter().cloned());
+    args.exclude_rule.extend(cfg.disabled.iter().cloned());
+    if let Some(value) = cfg.load_builtins
+        && config_wins(sources, "load_builtins")
+    {
+        args.load_builtins = value;
+    }
+}
+
+/// Apply only shared rule selection and offline redaction defaults. Scan filters,
+/// output destinations and live operations must never affect log redaction.
+pub(crate) fn apply_redact_config(
+    args: &mut cli::commands::redact::RedactArgs,
+    cfg: &cli::config::KingfisherConfig,
+    sources: &cli::ArgSources,
+) {
+    apply_rule_config(&mut args.rule_specifier_args, &cfg.rules, Some(sources));
+    let defaults = &cfg.redact;
+    if !args.stream && !args.whole {
+        args.stream = defaults.mode == Some(Mode::Stream);
+        args.whole = defaults.mode == Some(Mode::Whole);
+    }
+    if let Some(value) = &defaults.replacement
+        && !sources.is_user_set("replacement")
+    {
+        args.replacement.clone_from(value);
+    }
+    if let Some(value) = defaults.confidence
+        && !sources.is_user_set("confidence")
+    {
+        args.confidence = value.into();
+    }
+    args.resilient |= defaults.resilient.unwrap_or(false);
+    args.stats |= defaults.stats.unwrap_or(false);
+    args.max_record_bytes = args.max_record_bytes.or(defaults.max_record_bytes);
+    args.max_numbered_secrets = args.max_numbered_secrets.or(defaults.max_numbered_secrets);
+    args.max_pem_lines = args.max_pem_lines.or(defaults.max_pem_lines);
+    if !args.no_base64 {
+        args.max_decode_depth = args.max_decode_depth.or(defaults.max_decode_depth);
+    }
+    args.jobs = args.jobs.or(defaults.jobs);
+}
+
+/// Merge config-file values into parsed CLI args.
 ///
-/// **Lists/maps**: additive with CLI values. Configured rules replace Clap's
+/// **Lists/maps**: additive with CLI values. Configured rules replace the
 /// synthetic `all` selection when `--rule` was not explicitly supplied.
 ///
 /// **Scalars**: applied only when the user did not pass the matching CLI
-/// flag, detected via [`clap::ArgMatches::value_source`]. A `Some(_)` config
-/// value still loses to a CLI-supplied flag or an explicit env-var, but wins
-/// over a clap `default_value_t`. This preserves precedence
+/// flag, detected via [`cli::ArgSources`]. A `Some(_)` config value still
+/// loses to a CLI-supplied flag or an explicit env-var, but wins over a
+/// built-in default. This preserves precedence
 /// **CLI > env > config > built-in default**.
 pub(crate) fn apply_config(
     scan_args: &mut cli::commands::scan::ScanArgs,
     global_args: &mut GlobalArgs,
     cfg: &crate::cli::config::KingfisherConfig,
-    scan_matches: Option<&clap::ArgMatches>,
+    scan_matches: Option<&cli::ArgSources>,
 ) {
-    use clap::parser::ValueSource;
-
-    /// True when the named arg was either absent or filled in with its clap
-    /// default — i.e. the user did not pass `--<flag>` on the CLI and did
-    /// not set its `env = ...`. In those cases the config value should win.
-    fn config_wins(matches: Option<&clap::ArgMatches>, id: &str) -> bool {
-        matches!(matches.and_then(|m| m.value_source(id)), None | Some(ValueSource::DefaultValue))
-    }
-
     /// Like `config_wins`, but also inspects a nested provider subcommand's
     /// `--api-url` flag. The github/gitlab provider subcommands carry their
     /// own `api_url` arg (id `api_url`) that gets propagated to
@@ -57,15 +109,14 @@ pub(crate) fn apply_config(
     /// `into_operation()`. If that nested flag was user-supplied, the config
     /// must NOT clobber it.
     fn api_url_config_wins(
-        matches: Option<&clap::ArgMatches>,
+        sources: Option<&cli::ArgSources>,
         outer_id: &str,
         subcommand: &str,
     ) -> bool {
-        if !config_wins(matches, outer_id) {
+        if !config_wins(sources, outer_id) {
             return false;
         }
-        let sub = matches.and_then(|m| m.subcommand_matches(subcommand));
-        config_wins(sub, "api_url")
+        !sources.is_some_and(|s| s.nested_is_user_set(subcommand, "api_url"))
     }
 
     // ---------- Filters: existing v1 list-typed merges ----------------------
@@ -158,23 +209,7 @@ pub(crate) fn apply_config(
     }
 
     // ---------- rules ------------------------------------------------------
-    // Explicit CLI rule selections and config selections are additive. Replace
-    // Clap's synthetic `all` default so the config can narrow the selected rules.
-    if !cfg.rules.enabled.is_empty() {
-        if config_wins(scan_matches, "rule") {
-            // Replace the synthetic clap default with the config selection.
-            scan_args.rules.rule = cfg.rules.enabled.clone();
-        } else {
-            scan_args.rules.rule.extend(cfg.rules.enabled.iter().cloned());
-        }
-    }
-    scan_args.rules.rules_path.extend(cfg.rules.paths.iter().cloned());
-    scan_args.rules.exclude_rule.extend(cfg.rules.disabled.iter().cloned());
-    if let Some(v) = cfg.rules.load_builtins
-        && config_wins(scan_matches, "load_builtins")
-    {
-        scan_args.rules.load_builtins = v;
-    }
+    apply_rule_config(&mut scan_args.rules, &cfg.rules, scan_matches);
     if let Some(v) = cfg.rules.cache
         && config_wins(scan_matches, "rule_cache")
         && config_wins(scan_matches, "no_rule_cache")
@@ -224,6 +259,11 @@ pub(crate) fn apply_config(
     {
         scan_args.content_filtering_args.exclude_vendor = v;
     }
+    if let Some(v) = cfg.filters.exclude_tests
+        && config_wins(scan_matches, "exclude_tests")
+    {
+        scan_args.content_filtering_args.exclude_tests = v;
+    }
     if let Some(mb) = cfg.filters.max_file_size_mb
         && config_wins(scan_matches, "max_file_size_mb")
     {
@@ -258,6 +298,11 @@ pub(crate) fn apply_config(
         && config_wins(scan_matches, "no_safe_list")
     {
         scan_args.no_safe_list = v;
+    }
+    if let Some(v) = cfg.filters.ignore_expired_certs
+        && config_wins(scan_matches, "ignore_expired_certs")
+    {
+        scan_args.ignore_expired_certs = v;
     }
     scan_args.extra_ignore_comments.extend(cfg.filters.extra_ignore_comments.iter().cloned());
     scan_args.skip_aws_account.extend(cfg.filters.skip_aws_accounts.iter().cloned());
@@ -353,6 +398,7 @@ pub(crate) fn apply_config(
     // ---------- global -----------------------------------------------------
     if let Some(m) = cfg.global.tls_mode
         && config_wins(scan_matches, "tls_mode")
+        && config_wins(scan_matches, "ignore_certs")
     {
         global_args.tls_mode = m.into();
     }
@@ -425,12 +471,12 @@ pub(crate) fn apply_config(
         && api_url_config_wins(scan_matches, "github_api_url", "github")
     {
         scan_args.input_specifier_args.github_api_url =
-            url::Url::parse(u).expect("git.github_api_url validated in parse_str");
+            kingfisher_core::url::Url::parse(u).expect("git.github_api_url validated in parse_str");
     }
     if let Some(u) = &cfg.git.gitlab_api_url
         && api_url_config_wins(scan_matches, "gitlab_api_url", "gitlab")
     {
         scan_args.input_specifier_args.gitlab_api_url =
-            url::Url::parse(u).expect("git.gitlab_api_url validated in parse_str");
+            kingfisher_core::url::Url::parse(u).expect("git.gitlab_api_url validated in parse_str");
     }
 }

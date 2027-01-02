@@ -4,7 +4,10 @@ pub(crate) use kingfisher_scanner::primitives::compute_match_key;
 /// Keep CLI matching on the ordered containment tracker; the SDK's public
 /// `record_match` helper accepts the legacy vector representation.
 pub(crate) fn record_match(
-    map: &mut rustc_hash::FxHashMap<usize, kingfisher_scanner::primitives::MatchSpans>,
+    map: &mut kingfisher_core::fx_hash::FxHashMap<
+        usize,
+        kingfisher_scanner::primitives::MatchSpans,
+    >,
     rule_id: usize,
     span: crate::location::OffsetSpan,
 ) -> bool {

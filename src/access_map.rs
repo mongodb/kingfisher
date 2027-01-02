@@ -2,10 +2,13 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use anyhow::{Context, Result};
-use jiff::{SignedDuration, Timestamp, tz::TimeZone};
+use jiff::Timestamp;
+use kingfisher_core::json_de::{self, JsonObj};
 use kingfisher_scanner::validation::betterleaks::BetterleaksAnalysisEvidence;
+#[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::cli::commands::access_map::{
     AccessMapArgs, AccessMapOutputFormat, AccessMapProvider, BlastRadiusOptions,
@@ -13,8 +16,6 @@ use crate::cli::commands::access_map::{
 
 mod assessment;
 pub use assessment::AccessAssessment;
-mod airtable;
-mod algolia;
 mod alibaba;
 mod anthropic;
 mod artifactory;
@@ -34,9 +35,7 @@ mod gcp;
 mod gitea;
 mod github;
 mod gitlab;
-mod harness;
 mod hubspot;
-mod huggingface;
 mod ibm_cloud;
 mod jfrog;
 mod jira;
@@ -45,20 +44,15 @@ mod monday;
 pub(crate) mod mongodb;
 pub(crate) mod mysql;
 mod openai;
-mod paypal;
 mod pinecone;
 mod plaid;
 pub(crate) mod postgres;
 pub(crate) mod report;
 mod salesforce;
-mod sendgrid;
 mod sendinblue;
 mod shopify;
-mod slack;
-mod square;
 mod stripe;
 mod terraform;
-mod weightsandbiases;
 mod xray;
 mod zendesk;
 
@@ -72,29 +66,26 @@ pub trait TokenAccessMapper: Send + Sync {
     fn cloud_name(&self) -> &'static str;
 
     /// Maps a single token to an access map result.
-    fn map_access_from_token(
-        &self,
-        token: &str,
-    ) -> impl std::future::Future<Output = Result<AccessMapResult>> + Send;
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult>;
 }
 
 /// Run the identity mapping workflow for the selected cloud provider.
-pub async fn run(args: AccessMapArgs) -> Result<()> {
-    run_with_policy(args, crate::cli::global::TlsMode::Strict, false).await
+pub fn run(args: AccessMapArgs) -> Result<()> {
+    run_with_policy(args, crate::cli::global::TlsMode::Strict, false)
 }
 
 /// Run the identity mapping workflow with explicit CLI TLS and SSRF policy.
-pub async fn run_with_policy(
+pub fn run_with_policy(
     args: AccessMapArgs,
     tls_mode: crate::cli::global::TlsMode,
     allow_internal_ips: bool,
 ) -> Result<()> {
-    let result = map_credential_with_policy(&args, tls_mode, allow_internal_ips).await?;
+    let result = map_credential_with_policy(&args, tls_mode, allow_internal_ips)?;
 
     let mut writer = args.output_args.get_writer()?;
     match args.output_args.format {
         AccessMapOutputFormat::Json => {
-            serde_json::to_writer_pretty(&mut *writer, &serde_json::to_value(&result)?)?;
+            json_de::write_json(&mut *writer, &result.to_json(), true)?;
             writeln!(writer)?;
         }
         AccessMapOutputFormat::Html => {
@@ -106,67 +97,317 @@ pub async fn run_with_policy(
     Ok(())
 }
 
-async fn dispatch_cli_request(
+#[inline(never)]
+fn read_provider_credential(
+    args: &AccessMapArgs,
+    provider: &str,
+    credential_label: &str,
+    custom_missing: Option<&str>,
+) -> Result<String> {
+    if let Some(missing) = custom_missing {
+        read_credential_file(args, credential_label, missing)
+    } else {
+        read_credential_file(
+            args,
+            credential_label,
+            &format!("{provider} access-map requires a validated token from scan results"),
+        )
+    }
+}
+
+struct CliCredentialEntry {
+    provider: AccessMapProvider,
+    provider_name: &'static str,
+    label: &'static str,
+    custom_missing: Option<&'static str>,
+    mapper: fn(&str) -> Result<AccessMapResult>,
+}
+
+const CLI_CREDENTIAL_PROVIDERS: &[CliCredentialEntry] = &[
+    CliCredentialEntry {
+        provider: AccessMapProvider::Github,
+        provider_name: "GitHub",
+        label: "GitHub token",
+        custom_missing: None,
+        mapper: github::map_access_from_credential_str,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Gitlab,
+        provider_name: "GitLab",
+        label: "GitLab token",
+        custom_missing: None,
+        mapper: gitlab::map_access_from_credential_str,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Gitea,
+        provider_name: "Gitea",
+        label: "Gitea token",
+        custom_missing: None,
+        mapper: gitea::map_access_from_credential_str,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Bitbucket,
+        provider_name: "Bitbucket",
+        label: "Bitbucket token",
+        custom_missing: None,
+        mapper: bitbucket::map_access_from_token,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Buildkite,
+        provider_name: "Buildkite",
+        label: "Buildkite token",
+        custom_missing: None,
+        mapper: buildkite::map_access_from_token,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Openai,
+        provider_name: "OpenAI",
+        label: "OpenAI credential",
+        custom_missing: Some(
+            "OpenAI access-map requires a credential file or a validated token from scan results",
+        ),
+        mapper: openai::map_access_from_credential_str,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Anthropic,
+        provider_name: "Anthropic",
+        label: "Anthropic token",
+        custom_missing: Some(
+            "Anthropic access-map requires a credential file or a validated token from scan results",
+        ),
+        mapper: anthropic::map_access_from_credential_str,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Salesforce,
+        provider_name: "Salesforce",
+        label: "Salesforce credential file",
+        custom_missing: Some(
+            "Salesforce access-map requires a credential file with token and instance",
+        ),
+        mapper: salesforce::map_access_from_credential_str,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Microsoftteams,
+        provider_name: "Microsoft Teams",
+        label: "Microsoft Teams webhook URL",
+        custom_missing: Some(
+            "Microsoft Teams access-map requires a file containing the webhook URL",
+        ),
+        mapper: microsoft_teams::map_access_from_webhook_url,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Alibaba,
+        provider_name: "Alibaba",
+        label: "Alibaba credential file",
+        custom_missing: Some(
+            "Alibaba access-map requires a credential file with an access key pair",
+        ),
+        mapper: alibaba::map_access_from_credential_str,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Circleci,
+        provider_name: "CircleCI",
+        label: "CircleCI token",
+        custom_missing: None,
+        mapper: circleci::map_access_from_token,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Digitalocean,
+        provider_name: "DigitalOcean",
+        label: "DigitalOcean token",
+        custom_missing: None,
+        mapper: digitalocean::map_access_from_token,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Fastly,
+        provider_name: "Fastly",
+        label: "Fastly token",
+        custom_missing: None,
+        mapper: fastly::map_access_from_token,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Hubspot,
+        provider_name: "HubSpot",
+        label: "HubSpot token",
+        custom_missing: None,
+        mapper: hubspot::map_access_from_token,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Ibmcloud,
+        provider_name: "IBM Cloud",
+        label: "IBM Cloud API key",
+        custom_missing: None,
+        mapper: ibm_cloud::map_access_from_token,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Sendinblue,
+        provider_name: "Brevo (Sendinblue)",
+        label: "Brevo (Sendinblue) token",
+        custom_missing: None,
+        mapper: sendinblue::map_access_from_token,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Stripe,
+        provider_name: "Stripe",
+        label: "Stripe token",
+        custom_missing: None,
+        mapper: stripe::map_access_from_token,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Terraform,
+        provider_name: "Terraform",
+        label: "Terraform token",
+        custom_missing: None,
+        mapper: terraform::map_access_from_token,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Auth0,
+        provider_name: "Auth0",
+        label: "Auth0 credential file",
+        custom_missing: Some(
+            "Auth0 access-map requires a credential file with client_id, client_secret, and domain",
+        ),
+        mapper: auth0::map_access_from_credential_str,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Plaid,
+        provider_name: "Plaid",
+        label: "Plaid credential file",
+        custom_missing: Some(
+            "Plaid access-map requires a credential file with client_id and secret",
+        ),
+        mapper: plaid::map_access_from_credential_str,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Shopify,
+        provider_name: "Shopify",
+        label: "Shopify credential file",
+        custom_missing: Some(
+            "Shopify access-map requires a credential file with token and subdomain",
+        ),
+        mapper: shopify::map_access_from_credential_str,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Zendesk,
+        provider_name: "Zendesk",
+        label: "Zendesk credential file",
+        custom_missing: Some(
+            "Zendesk access-map requires a credential file with token and subdomain",
+        ),
+        mapper: zendesk::map_access_from_credential_str,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Monday,
+        provider_name: "monday.com",
+        label: "monday.com token",
+        custom_missing: None,
+        mapper: monday::map_access_from_token,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Asana,
+        provider_name: "Asana",
+        label: "Asana token",
+        custom_missing: None,
+        mapper: asana::map_access_from_token,
+    },
+    CliCredentialEntry {
+        provider: AccessMapProvider::Pinecone,
+        provider_name: "Pinecone",
+        label: "Pinecone token",
+        custom_missing: Some("Pinecone access-map requires a validated API key from scan results"),
+        mapper: pinecone::map_access_from_token,
+    },
+];
+
+struct CliBetterleaksEntry {
+    provider: AccessMapProvider,
+    label: &'static str,
+    missing: &'static str,
+    rule_id: &'static str,
+}
+
+const CLI_BETTERLEAKS_PROVIDERS: &[CliBetterleaksEntry] = &[
+    CliBetterleaksEntry {
+        provider: AccessMapProvider::Huggingface,
+        label: "Hugging Face token",
+        missing: "Hugging Face access-map requires a file path containing the token",
+        rule_id: "betterleaks.huggingface-access-token",
+    },
+    CliBetterleaksEntry {
+        provider: AccessMapProvider::Harness,
+        label: "Harness API token",
+        missing: "Harness access-map requires a file path containing the API token",
+        rule_id: "betterleaks.harness-api-key",
+    },
+    CliBetterleaksEntry {
+        provider: AccessMapProvider::Airtable,
+        label: "Airtable token",
+        missing: "Airtable access-map requires a file path containing the token",
+        rule_id: "betterleaks.airtable-personnal-access-token",
+    },
+    CliBetterleaksEntry {
+        provider: AccessMapProvider::Sendgrid,
+        label: "SendGrid token",
+        missing: "SendGrid access-map requires a file path containing the API key",
+        rule_id: "betterleaks.sendgrid-api-token",
+    },
+    CliBetterleaksEntry {
+        provider: AccessMapProvider::Square,
+        label: "Square token",
+        missing: "Square access-map requires a file path containing the access token",
+        rule_id: "betterleaks.square-access-token",
+    },
+];
+
+#[inline(never)]
+fn dispatch_cli_request(
     args: &AccessMapArgs,
     activity_before: Timestamp,
     tls_mode: crate::cli::global::TlsMode,
     allow_internal_ips: bool,
 ) -> Result<AccessMapResult> {
+    if let Some(entry) = CLI_CREDENTIAL_PROVIDERS.iter().find(|e| e.provider == args.provider) {
+        let raw =
+            read_provider_credential(args, entry.provider_name, entry.label, entry.custom_missing)?;
+        return (entry.mapper)(&raw);
+    }
+    if let Some(entry) = CLI_BETTERLEAKS_PROVIDERS.iter().find(|e| e.provider == args.provider) {
+        return map_cli_token_via_betterleaks(
+            args,
+            entry.label,
+            entry.missing,
+            entry.rule_id,
+            allow_internal_ips,
+        );
+    }
     let lax_tls = matches!(tls_mode, crate::cli::global::TlsMode::Off);
     match &args.provider {
         AccessMapProvider::Gcp => {
-            gcp::map_access_with_options(args.credential_path.as_deref(), &args.analysis).await
+            gcp::map_access_with_options(args.credential_path.as_deref(), &args.analysis)
         }
-        AccessMapProvider::Aws => aws::map_access(args).await,
-        AccessMapProvider::Azure => azure::map_access(args, activity_before).await,
-        AccessMapProvider::Github => github::map_access(args).await,
-        AccessMapProvider::Gitlab => gitlab::map_access(args).await,
-        AccessMapProvider::Slack => slack::map_access(args).await,
+        AccessMapProvider::Aws => aws::map_access(args),
+        AccessMapProvider::Azure => azure::map_access(args, activity_before),
+        AccessMapProvider::Slack => map_cli_slack_via_betterleaks(args, allow_internal_ips),
         AccessMapProvider::Postgres => {
-            postgres::map_access_with_policy(args, lax_tls, allow_internal_ips).await
+            postgres::map_access_with_policy(args, lax_tls, allow_internal_ips)
         }
         AccessMapProvider::Mongodb => {
-            mongodb::map_access_with_policy(args, lax_tls, allow_internal_ips).await
+            mongodb::map_access_with_policy(args, lax_tls, allow_internal_ips)
         }
-        AccessMapProvider::Huggingface => huggingface::map_access(args).await,
-        AccessMapProvider::Gitea => gitea::map_access(args).await,
-        AccessMapProvider::Bitbucket => bitbucket::map_access(args).await,
-        AccessMapProvider::Buildkite => buildkite::map_access(args).await,
-        AccessMapProvider::Harness => harness::map_access(args).await,
-        AccessMapProvider::Openai => openai::map_access(args).await,
-        AccessMapProvider::Anthropic => anthropic::map_access(args).await,
-        AccessMapProvider::Salesforce => salesforce::map_access(args).await,
-        AccessMapProvider::Weightsandbiases => weightsandbiases::map_access(args).await,
-        AccessMapProvider::Microsoftteams => microsoft_teams::map_access(args).await,
-        AccessMapProvider::Airtable => airtable::map_access(args).await,
-        AccessMapProvider::Alibaba => alibaba::map_access(args).await,
-        AccessMapProvider::Circleci => circleci::map_access(args).await,
-        AccessMapProvider::Digitalocean => digitalocean::map_access(args).await,
-        AccessMapProvider::Fastly => fastly::map_access(args).await,
-        AccessMapProvider::Hubspot => hubspot::map_access(args).await,
-        AccessMapProvider::Ibmcloud => ibm_cloud::map_access(args).await,
-        AccessMapProvider::Sendgrid => sendgrid::map_access(args).await,
-        AccessMapProvider::Sendinblue => sendinblue::map_access(args).await,
-        AccessMapProvider::Stripe => stripe::map_access(args).await,
-        AccessMapProvider::Terraform => terraform::map_access(args).await,
-        AccessMapProvider::Square => square::map_access(args).await,
-        AccessMapProvider::Jira => jira::map_access_with_policy(args, allow_internal_ips).await,
+        AccessMapProvider::Weightsandbiases => {
+            map_cli_wandb_via_betterleaks(args, allow_internal_ips)
+        }
+        AccessMapProvider::Jira => jira::map_access_with_policy(args, allow_internal_ips),
         AccessMapProvider::Mysql => {
-            mysql::map_access_with_policy(args, lax_tls, allow_internal_ips).await
+            mysql::map_access_with_policy(args, lax_tls, allow_internal_ips)
         }
-        AccessMapProvider::Algolia => algolia::map_access(args).await,
-        AccessMapProvider::Auth0 => auth0::map_access(args).await,
-        AccessMapProvider::Paypal => paypal::map_access(args).await,
-        AccessMapProvider::Plaid => plaid::map_access(args).await,
-        AccessMapProvider::Shopify => shopify::map_access(args).await,
-        AccessMapProvider::Zendesk => zendesk::map_access(args).await,
+        AccessMapProvider::Algolia => map_cli_algolia_via_betterleaks(args, allow_internal_ips),
+        AccessMapProvider::Paypal => map_cli_paypal_via_betterleaks(args, allow_internal_ips),
         AccessMapProvider::Artifactory => {
-            artifactory::map_access_with_policy(args, allow_internal_ips).await
+            artifactory::map_access_with_policy(args, allow_internal_ips)
         }
-        AccessMapProvider::Xray => xray::map_access_with_policy(args, allow_internal_ips).await,
-        AccessMapProvider::Monday => monday::map_access(args).await,
-        AccessMapProvider::Asana => asana::map_access(args).await,
-        AccessMapProvider::Pinecone => pinecone::map_access(args).await,
+        AccessMapProvider::Xray => xray::map_access_with_policy(args, allow_internal_ips),
+        _ => unreachable!("all CLI access-map providers are handled above"),
     }
 }
 
@@ -262,7 +503,13 @@ pub enum AccessMapRequest {
     /// An Algolia app_id + api_key pair.
     Algolia { app_id: String, api_key: String, fingerprint: String },
     /// Auth0 client credentials (client_id + client_secret + domain).
-    Auth0 { client_id: String, client_secret: String, domain: String, fingerprint: String },
+    Auth0 {
+        client_id: String,
+        client_secret: String,
+        domain: String,
+        allow_internal_ips: bool,
+        fingerprint: String,
+    },
     /// PayPal client credentials (client_id + client_secret).
     PayPal { client_id: String, client_secret: String, fingerprint: String },
     /// Plaid API credentials (client_id + secret).
@@ -355,7 +602,7 @@ pub(crate) struct CollectedAccessMapRequest {
 }
 
 /// Structured output describing the resolved identity and its risk profile.
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct AccessMapResult {
     /// Cloud name such as "gcp", "aws", or "azure".
     pub cloud: String,
@@ -382,11 +629,37 @@ pub struct AccessMapResult {
     pub risk_notes: Vec<String>,
 
     /// Optional credential metadata.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub token_details: Option<AccessTokenDetails>,
     /// Optional provider metadata (for GitLab instance details, etc.).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_metadata: Option<ProviderMetadata>,
+}
+
+impl AccessMapResult {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("cloud", &self.cloud);
+        o.opt_str_null("fingerprint", self.fingerprint.as_deref());
+        o.val("identity", self.identity.to_json());
+        o.vals("roles", self.roles.iter().map(RoleBinding::to_json).collect());
+        o.val("permissions", self.permissions.to_json());
+        o.vals("resources", self.resources.iter().map(ResourceExposure::to_json).collect());
+        o.str("severity", self.severity.as_json_str());
+        o.strs("recommendations", &self.recommendations);
+        o.strs("risk_notes", &self.risk_notes);
+        o.opt_val("token_details", self.token_details.as_ref().map(AccessTokenDetails::to_json));
+        o.opt_val(
+            "provider_metadata",
+            self.provider_metadata.as_ref().map(ProviderMetadata::to_json),
+        );
+        o.into_value()
+    }
+}
+
+impl Serialize for AccessMapResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
 }
 
 #[derive(Debug)]
@@ -404,7 +677,7 @@ pub(crate) struct ScanAccessMapResult {
 }
 
 /// Identity details such as email or ARN.
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct AccessSummary {
     /// A stable identifier for the identity (email, ARN, or SPN).
     pub id: String,
@@ -418,8 +691,28 @@ pub struct AccessSummary {
     pub account_id: Option<String>,
 }
 
+impl AccessSummary {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("id", &self.id);
+        o.str("access_type", &self.access_type);
+        o.opt_str_null("project", self.project.as_deref());
+        o.opt_str_null("tenant", self.tenant.as_deref());
+        o.opt_str_null("account_id", self.account_id.as_deref());
+        o.into_value()
+    }
+}
+
+impl Serialize for AccessSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// A single role or binding and its permissions.
-#[derive(Debug, Serialize, Clone, JsonSchema)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct RoleBinding {
     /// Name of the role (for example, `roles/editor`).
     pub name: String,
@@ -429,8 +722,26 @@ pub struct RoleBinding {
     pub permissions: Vec<String>,
 }
 
+impl RoleBinding {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("name", &self.name);
+        o.str("source", &self.source);
+        o.strs("permissions", &self.permissions);
+        o.into_value()
+    }
+}
+
+impl Serialize for RoleBinding {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// Summarized permissions grouped by risk profile.
-#[derive(Debug, Serialize, Default, Clone, JsonSchema)]
+#[derive(Debug, Default, Clone)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct PermissionSummary {
     /// Administrator or owner-level permissions.
     pub admin: Vec<String>,
@@ -443,6 +754,16 @@ pub struct PermissionSummary {
 }
 
 impl PermissionSummary {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.strs("admin", &self.admin);
+        o.strs("privilege_escalation", &self.privilege_escalation);
+        o.strs("risky", &self.risky);
+        o.strs("read_only", &self.read_only);
+        o.into_value()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.admin.is_empty()
             && self.privilege_escalation.is_empty()
@@ -460,14 +781,19 @@ impl PermissionSummary {
         for bucket in
             [&mut self.admin, &mut self.privilege_escalation, &mut self.risky, &mut self.read_only]
         {
-            bucket.sort();
-            bucket.dedup();
+            kingfisher_core::sort_dedup(bucket);
         }
     }
 }
 
+impl Serialize for PermissionSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// Exposed resources and their assessed risk.
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct ResourceExposure {
     /// Resource type such as project or bucket.
     pub resource_type: String,
@@ -481,8 +807,27 @@ pub struct ResourceExposure {
     pub reason: String,
 }
 
+impl ResourceExposure {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("resource_type", &self.resource_type);
+        o.str("name", &self.name);
+        o.strs("permissions", &self.permissions);
+        o.str("risk", &self.risk);
+        o.str("reason", &self.reason);
+        o.into_value()
+    }
+}
+
+impl Serialize for ResourceExposure {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// Severity classification for the credential.
-#[derive(Debug, Serialize, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum Severity {
     /// No positive capability evidence established the credential risk.
     Unknown,
@@ -496,8 +841,27 @@ pub enum Severity {
     Critical,
 }
 
+impl Severity {
+    const fn as_json_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Critical => "Critical",
+        }
+    }
+}
+
+impl Serialize for Severity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_json_str())
+    }
+}
+
 /// Optional metadata for access tokens.
-#[derive(Debug, Serialize, Clone, Default, JsonSchema)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct AccessTokenDetails {
     pub name: Option<String>,
     pub username: Option<String>,
@@ -512,52 +876,129 @@ pub struct AccessTokenDetails {
     pub last_used_at: Option<String>,
     pub expires_at: Option<String>,
     pub user_id: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Vec::is_empty", default))]
     pub scopes: Vec<String>,
 }
 
+impl AccessTokenDetails {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.opt_str_null("name", self.name.as_deref());
+        o.opt_str_null("username", self.username.as_deref());
+        o.opt_str_null("account_type", self.account_type.as_deref());
+        o.opt_str_null("company", self.company.as_deref());
+        o.opt_str_null("location", self.location.as_deref());
+        o.opt_str_null("email", self.email.as_deref());
+        o.opt_str_null("url", self.url.as_deref());
+        o.opt_str_null("token_type", self.token_type.as_deref());
+        o.opt_str_null("created_at", self.created_at.as_deref());
+        o.opt_str_null("last_used_at", self.last_used_at.as_deref());
+        o.opt_str_null("expires_at", self.expires_at.as_deref());
+        o.opt_str_null("user_id", self.user_id.as_deref());
+        o.nonempty_strs("scopes", &self.scopes);
+        o.into_value()
+    }
+}
+
+impl Serialize for AccessTokenDetails {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// Optional metadata about the provider instance.
-#[derive(Debug, Serialize, Clone, Default, JsonSchema)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct ProviderMetadata {
     /// Public Expr analysis output. Private validation handoff data is never included.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub betterleaks_analysis: Option<serde_json::Value>,
     pub version: Option<String>,
     pub enterprise: Option<bool>,
     /// Provider source of the credential-specific last-use timestamp, when available.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub credential_last_used_source: Option<String>,
     /// Read-only evidence explaining how permissions and identity paths were derived.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub authorization_evidence: Option<AuthorizationEvidence>,
 }
 
+impl ProviderMetadata {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.opt_val("betterleaks_analysis", self.betterleaks_analysis.clone());
+        o.opt_str_null("version", self.version.as_deref());
+        o.opt_bool_null("enterprise", self.enterprise);
+        o.opt_str("credential_last_used_source", self.credential_last_used_source.as_deref());
+        o.opt_val(
+            "authorization_evidence",
+            self.authorization_evidence.as_ref().map(AuthorizationEvidence::to_json),
+        );
+        o.into_value()
+    }
+}
+
+impl Serialize for ProviderMetadata {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// Provider-neutral evidence retained alongside a blast-radius result.
-#[derive(Debug, Serialize, Clone, Default, JsonSchema)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct AuthorizationEvidence {
     /// Automatically attached to new mapping results; absent from older reports.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub assessment: Option<AccessAssessment>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub principal: Option<PrincipalEvidence>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub policies: Vec<PolicyEvidence>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub paths: Vec<AuthorizationPath>,
     /// Roles reachable through the recorded identity paths and the policy grants they add.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub role_impacts: Vec<RoleImpact>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub hierarchy: Vec<HierarchyScope>,
     /// Bounded, read-only API probes used to establish observed access.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub probes: Vec<AccessProbeEvidence>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub limitations: Vec<String>,
 }
 
+impl AuthorizationEvidence {
+    #[inline(never)]
+    pub(crate) fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.opt_val("assessment", self.assessment.as_ref().map(AccessAssessment::to_json));
+        o.opt_val("principal", self.principal.as_ref().map(PrincipalEvidence::to_json));
+        o.nonempty_vals("policies", self.policies.iter().map(PolicyEvidence::to_json).collect());
+        o.nonempty_vals("paths", self.paths.iter().map(AuthorizationPath::to_json).collect());
+        o.nonempty_vals(
+            "role_impacts",
+            self.role_impacts.iter().map(RoleImpact::to_json).collect(),
+        );
+        o.nonempty_vals("hierarchy", self.hierarchy.iter().map(HierarchyScope::to_json).collect());
+        o.nonempty_vals("probes", self.probes.iter().map(AccessProbeEvidence::to_json).collect());
+        o.nonempty_strs("limitations", &self.limitations);
+        o.into_value()
+    }
+}
+
+impl Serialize for AuthorizationEvidence {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// One non-mutating API probe and its credential-specific outcome.
-#[derive(Debug, Serialize, Clone, Default, JsonSchema)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct AccessProbeEvidence {
     /// Provider API service name, such as `translate.googleapis.com`.
     pub service: String,
@@ -566,162 +1007,354 @@ pub struct AccessProbeEvidence {
     /// `accepted`, `restricted`, `invalid`, or `inconclusive`.
     pub status: String,
     /// HTTP status returned by the provider, if a response was received.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub http_status: Option<u16>,
     /// Stable provider reason code or a redacted transport classification.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub reason: Option<String>,
     /// Region in which the method was exercised, when the API is regional.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub region: Option<String>,
     /// Resource ARN or identifier targeted by this method, when applicable.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub resource: Option<String>,
     /// Allowlisted provider status fields; never response bodies or error messages.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "BTreeMap::is_empty"))]
     pub attributes: BTreeMap<String, String>,
 }
 
+impl AccessProbeEvidence {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("service", &self.service);
+        o.str("method", &self.method);
+        o.str("status", &self.status);
+        o.opt_u64("http_status", self.http_status.map(u64::from));
+        o.opt_str("reason", self.reason.as_deref());
+        o.opt_str("region", self.region.as_deref());
+        o.opt_str("resource", self.resource.as_deref());
+        o.nonempty_str_map("attributes", &self.attributes);
+        o.into_value()
+    }
+}
+
+impl Serialize for AccessProbeEvidence {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// Permissions and resource scopes added by a role reachable through an identity transition.
-#[derive(Debug, Serialize, Clone, Default, JsonSchema)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct RoleImpact {
     /// Optional identity reached before this role applies, such as an impersonated service account.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub target: Option<String>,
     /// Stable provider identifier for the role, such as an AWS role ARN.
     pub role: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub name: Option<String>,
     /// Strongest observed path status: `potential`, `conditional`, or `trust_only`.
     pub status: String,
     /// Hop count for the summarized strongest path status.
     pub hop_count: usize,
     /// Effective role permissions summarized from the visible identity policies.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub permissions: Vec<String>,
     /// Statement-level permission/resource pairs retained without flattening their scope.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub grants: Vec<AuthorizationGrant>,
 }
 
+impl RoleImpact {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.opt_str("target", self.target.as_deref());
+        o.str("role", &self.role);
+        o.opt_str("name", self.name.as_deref());
+        o.str("status", &self.status);
+        o.usize("hop_count", self.hop_count);
+        o.nonempty_strs("permissions", &self.permissions);
+        o.nonempty_vals("grants", self.grants.iter().map(AuthorizationGrant::to_json).collect());
+        o.into_value()
+    }
+}
+
+impl Serialize for RoleImpact {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// One policy grant that contributes to a reachable role's blast radius.
-#[derive(Debug, Serialize, Clone, Default, JsonSchema)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct AuthorizationGrant {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub permissions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub excluded_permissions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub resources: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub excluded_resources: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub condition_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub evidence: Vec<String>,
+}
+
+impl AuthorizationGrant {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.nonempty_strs("permissions", &self.permissions);
+        o.nonempty_strs("excluded_permissions", &self.excluded_permissions);
+        o.nonempty_strs("resources", &self.resources);
+        o.nonempty_strs("excluded_resources", &self.excluded_resources);
+        o.nonempty_strs("condition_keys", &self.condition_keys);
+        o.nonempty_strs("evidence", &self.evidence);
+        o.into_value()
+    }
+}
+
+impl Serialize for AuthorizationGrant {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
 }
 
 /// Metadata resolved for the credential's effective principal.
-#[derive(Debug, Serialize, Clone, Default, JsonSchema)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct PrincipalEvidence {
     pub id: String,
     pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub canonical_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub groups: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "BTreeMap::is_empty"))]
     pub tags: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "BTreeMap::is_empty"))]
     pub attributes: BTreeMap<String, String>,
 }
 
+impl PrincipalEvidence {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("id", &self.id);
+        o.str("kind", &self.kind);
+        o.opt_str("canonical_id", self.canonical_id.as_deref());
+        o.opt_str("name", self.name.as_deref());
+        o.nonempty_strs("groups", &self.groups);
+        o.nonempty_str_map("tags", &self.tags);
+        o.nonempty_str_map("attributes", &self.attributes);
+        o.into_value()
+    }
+}
+
+impl Serialize for PrincipalEvidence {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// One policy document or binding and the entity through which it applies.
-#[derive(Debug, Serialize, Clone, Default, JsonSchema)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct PolicyEvidence {
     pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub name: Option<String>,
     pub kind: String,
     pub attached_to: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub attached_via: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub scope: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub version: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub statements: Vec<AuthorizationStatement>,
 }
 
+impl PolicyEvidence {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("id", &self.id);
+        o.opt_str("name", self.name.as_deref());
+        o.str("kind", &self.kind);
+        o.str("attached_to", &self.attached_to);
+        o.opt_str("attached_via", self.attached_via.as_deref());
+        o.opt_str("scope", self.scope.as_deref());
+        o.opt_str("version", self.version.as_deref());
+        o.nonempty_vals(
+            "statements",
+            self.statements.iter().map(AuthorizationStatement::to_json).collect(),
+        );
+        o.into_value()
+    }
+}
+
+impl Serialize for PolicyEvidence {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// A normalized, redacted authorization-policy statement.
-#[derive(Debug, Serialize, Clone, Default, JsonSchema)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct AuthorizationStatement {
     pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub sid: Option<String>,
     pub effect: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub actions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub not_actions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub resources: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub not_resources: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub principals: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub not_principals: Vec<String>,
     /// Condition operator and key names. Values are intentionally not retained in reports.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub condition_keys: Vec<String>,
 }
 
+impl AuthorizationStatement {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("id", &self.id);
+        o.opt_str("sid", self.sid.as_deref());
+        o.str("effect", &self.effect);
+        o.nonempty_strs("actions", &self.actions);
+        o.nonempty_strs("not_actions", &self.not_actions);
+        o.nonempty_strs("resources", &self.resources);
+        o.nonempty_strs("not_resources", &self.not_resources);
+        o.nonempty_strs("principals", &self.principals);
+        o.nonempty_strs("not_principals", &self.not_principals);
+        o.nonempty_strs("condition_keys", &self.condition_keys);
+        o.into_value()
+    }
+}
+
+impl Serialize for AuthorizationStatement {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// An inbound or outbound authorization-capability path involving the credential identity.
-#[derive(Debug, Serialize, Clone, Default, JsonSchema)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct AuthorizationPath {
     /// Direction relative to the credential identity: `outbound` or `inbound`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", serde(skip_serializing_if = "Option::is_none"))]
     pub direction: Option<String>,
     pub status: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub hops: Vec<AuthorizationHop>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub evidence: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schemars", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub conditions: Vec<String>,
 }
 
+impl AuthorizationPath {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.opt_str("direction", self.direction.as_deref());
+        o.str("status", &self.status);
+        o.nonempty_vals("hops", self.hops.iter().map(AuthorizationHop::to_json).collect());
+        o.nonempty_strs("evidence", &self.evidence);
+        o.nonempty_strs("conditions", &self.conditions);
+        o.into_value()
+    }
+}
+
+impl Serialize for AuthorizationPath {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// One relationship in an authorization path.
-#[derive(Debug, Serialize, Clone, Default, JsonSchema)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct AuthorizationHop {
     pub from: String,
     pub to: String,
     pub relationship: String,
 }
 
+impl AuthorizationHop {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("from", &self.from);
+        o.str("to", &self.to);
+        o.str("relationship", &self.relationship);
+        o.into_value()
+    }
+}
+
+impl Serialize for AuthorizationHop {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// One visible scope in a provider's resource hierarchy.
-#[derive(Debug, Serialize, Clone, Default, JsonSchema)]
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
 pub struct HierarchyScope {
     pub kind: String,
     pub id: String,
 }
 
+impl HierarchyScope {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("kind", &self.kind);
+        o.str("id", &self.id);
+        o.into_value()
+    }
+}
+
+impl Serialize for HierarchyScope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
 /// Map a batch of credentials to their effective identities, including risk and coverage assessments.
-pub async fn map_requests(requests: Vec<AccessMapRequest>) -> Vec<AccessMapResult> {
-    map_request_attempts(requests).await.into_iter().map(|attempt| attempt.result).collect()
+pub fn map_requests(requests: Vec<AccessMapRequest>) -> Vec<AccessMapResult> {
+    map_request_attempts(requests).into_iter().map(|attempt| attempt.result).collect()
 }
 
 /// Map a batch of credentials while preserving whether each provider request succeeded.
-pub(crate) async fn map_request_attempts(requests: Vec<AccessMapRequest>) -> Vec<AccessMapAttempt> {
+pub(crate) fn map_request_attempts(requests: Vec<AccessMapRequest>) -> Vec<AccessMapAttempt> {
     map_request_attempts_with_options(requests, &BlastRadiusOptions::default(), Timestamp::now())
-        .await
 }
 
-pub(crate) async fn map_request_attempts_with_options(
+pub(crate) fn map_request_attempts_with_options(
     requests: Vec<AccessMapRequest>,
     options: &BlastRadiusOptions,
     activity_before: Timestamp,
@@ -730,8 +1363,7 @@ pub(crate) async fn map_request_attempts_with_options(
 
     for request in requests {
         let (mut attempt, fp) =
-            dispatch_access_map_request(request, options.clone(), activity_before, None, None)
-                .await;
+            dispatch_access_map_request(request, options.clone(), activity_before, None, None);
 
         attempt.result.fingerprint = Some(fp);
         retain_prior_credential_activity(&mut attempt.result, activity_before);
@@ -745,7 +1377,7 @@ pub(crate) async fn map_request_attempts_with_options(
 /// Map deduplicated scan credentials while preserving every finding occurrence and whether
 /// identity mapping actually succeeded. Scan alerting uses this correlation metadata independently
 /// of the result's risk and coverage assessment.
-pub(crate) async fn map_collected_requests_with_options(
+pub(crate) fn map_collected_requests_with_options(
     requests: Vec<CollectedAccessMapRequest>,
     options: &BlastRadiusOptions,
     activity_before: Timestamp,
@@ -759,12 +1391,10 @@ pub(crate) async fn map_collected_requests_with_options(
             activity_before,
             collected.fastly_activity,
             collected.betterleaks_evidence,
-        )
-        .await;
+        );
         let mut finding_fingerprints = collected.finding_fingerprints;
         finding_fingerprints.push(primary_fingerprint);
-        finding_fingerprints.sort_unstable();
-        finding_fingerprints.dedup();
+        kingfisher_core::sort_dedup(&mut finding_fingerprints);
         attempt.result.fingerprint = finding_fingerprints.first().cloned();
         retain_prior_credential_activity(&mut attempt.result, activity_before);
         assessment::attach(&mut attempt.result);
@@ -789,13 +1419,11 @@ fn retain_prior_credential_activity(result: &mut AccessMapResult, cutoff: Timest
     // open at scan start, like a timestamp in the same second, can include this scan.
     let predates_scan = crate::util::parse_rfc3339_timestamp(last_used)
         .is_some_and(|date| date.as_second() < cutoff.as_second())
-        || jiff::fmt::strtime::parse("%Y-%m-%d", last_used).and_then(|tm| tm.to_date()).is_ok_and(
-            |date| {
-                date < (cutoff - SignedDuration::from_hours(7))
-                    .to_zoned_datetime(TimeZone::UTC)
-                    .date()
-            },
-        );
+        || kingfisher_core::time_fmt::parse_yyyy_mm_dd(last_used).is_some_and(|(y, m, d)| {
+            let (cy, cm, cd, _, _, _, _) =
+                kingfisher_core::time_fmt::civil_from_unix_secs(cutoff.as_second() - 7 * 3_600);
+            (y, m, d) < (cy, cm, cd)
+        });
     if !predates_scan {
         details.last_used_at = None;
         if let Some(metadata) = result.provider_metadata.as_mut() {
@@ -818,175 +1446,90 @@ fn finish_mapping(
     }
 }
 
-async fn dispatch_access_map_request(
+#[inline(never)]
+fn dispatch_access_map_request(
     request: AccessMapRequest,
     options: BlastRadiusOptions,
     activity_before: Timestamp,
     fastly_activity: Option<FastlyValidationActivity>,
     betterleaks_evidence: Option<BetterleaksAnalysisEvidence>,
 ) -> (AccessMapAttempt, String) {
-    let (cloud, identity_label, fingerprint) = request_metadata(&request);
-    let result = Box::pin(run_access_map_request(
+    let fingerprint = request.finding_fingerprint().to_owned();
+    let (cloud, identity_label) = request_metadata(&request);
+    let identity_label = identity_label.unwrap_or("token").to_owned();
+    let result = run_access_map_request(
         request,
         options,
         activity_before,
         fastly_activity,
         betterleaks_evidence,
-    ))
-    .await;
+    );
     let mapped = finish_mapping(result, cloud, &identity_label);
     (mapped, fingerprint)
 }
 
-fn request_metadata(request: &AccessMapRequest) -> (&'static str, String, String) {
+#[inline(never)]
+fn request_metadata(request: &AccessMapRequest) -> (&'static str, Option<&str>) {
     match request {
-        AccessMapRequest::Betterleaks(req) => {
-            ("betterleaks", "credential".into(), req.fingerprint.clone())
-        }
-        AccessMapRequest::Aws { access_key, fingerprint, .. } => {
-            ("aws", access_key.clone(), fingerprint.clone())
-        }
-        AccessMapRequest::Gcp { fingerprint, .. } => {
-            ("gcp", "service_account".into(), fingerprint.clone())
-        }
-        AccessMapRequest::GcpApiKey { fingerprint, .. } => {
-            ("gcp", "api_key".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Azure { fingerprint, .. } => {
-            ("azure", "credential".into(), fingerprint.clone())
-        }
-        AccessMapRequest::AzureDevops { fingerprint, .. } => {
-            ("azure_devops", "pat".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Github { fingerprint, .. } => {
-            ("github", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::GithubAt { fingerprint, .. } => {
-            ("github", "credential".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Gitlab { fingerprint, .. } => {
-            ("gitlab", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::GitlabAt { fingerprint, .. } => {
-            ("gitlab", "credential".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Slack { fingerprint, .. } => {
-            ("slack", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Postgres { fingerprint, .. } => {
-            ("postgres", "uri".into(), fingerprint.clone())
-        }
-        AccessMapRequest::MongoDB { fingerprint, .. } => {
-            ("mongodb", "uri".into(), fingerprint.clone())
-        }
-        AccessMapRequest::HuggingFace { fingerprint, .. } => {
-            ("huggingface", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Gitea { fingerprint, .. } => {
-            ("gitea", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::GiteaAt { fingerprint, .. } => {
-            ("gitea", "credential".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Bitbucket { fingerprint, .. } => {
-            ("bitbucket", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Buildkite { fingerprint, .. } => {
-            ("buildkite", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Harness { fingerprint, .. } => {
-            ("harness", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::OpenAI { fingerprint, .. } => {
-            ("openai", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Anthropic { fingerprint, .. } => {
-            ("anthropic", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Salesforce { fingerprint, .. } => {
-            ("salesforce", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::WeightsAndBiases { fingerprint, .. } => {
-            ("weightsandbiases", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::MicrosoftTeams { fingerprint, .. } => {
-            ("microsoft_teams", "webhook".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Airtable { fingerprint, .. } => {
-            ("airtable", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Alibaba { access_key, fingerprint, .. } => {
-            ("alibaba", access_key.clone(), fingerprint.clone())
-        }
-        AccessMapRequest::CircleCI { fingerprint, .. } => {
-            ("circleci", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::DigitalOcean { fingerprint, .. } => {
-            ("digitalocean", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Fastly { fingerprint, .. } => {
-            ("fastly", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::HubSpot { fingerprint, .. } => {
-            ("hubspot", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::IbmCloud { fingerprint, .. } => {
-            ("ibm_cloud", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::SendGrid { fingerprint, .. } => {
-            ("sendgrid", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Sendinblue { fingerprint, .. } => {
-            ("sendinblue", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Stripe { fingerprint, .. } => {
-            ("stripe", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Terraform { fingerprint, .. } => {
-            ("terraform", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Square { fingerprint, .. } => {
-            ("square", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Jira { fingerprint, .. } => ("jira", "token".into(), fingerprint.clone()),
-        AccessMapRequest::MySQL { fingerprint, .. } => ("mysql", "uri".into(), fingerprint.clone()),
-        AccessMapRequest::Algolia { app_id, fingerprint, .. } => {
-            ("algolia", app_id.clone(), fingerprint.clone())
-        }
-        AccessMapRequest::Auth0 { client_id, fingerprint, .. } => {
-            ("auth0", client_id.clone(), fingerprint.clone())
-        }
-        AccessMapRequest::PayPal { client_id, fingerprint, .. } => {
-            ("paypal", client_id.clone(), fingerprint.clone())
-        }
-        AccessMapRequest::Plaid { client_id, fingerprint, .. } => {
-            ("plaid", client_id.clone(), fingerprint.clone())
-        }
-        AccessMapRequest::Shopify { subdomain, fingerprint, .. } => {
-            ("shopify", subdomain.clone(), fingerprint.clone())
-        }
-        AccessMapRequest::Zendesk { subdomain, fingerprint, .. } => {
-            ("zendesk", subdomain.clone(), fingerprint.clone())
-        }
-        AccessMapRequest::Artifactory { fingerprint, .. } => {
-            ("artifactory", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Xray { fingerprint, .. } => {
-            ("jfrog_xray", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Monday { fingerprint, .. } => {
-            ("monday", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Asana { fingerprint, .. } => {
-            ("asana", "token".into(), fingerprint.clone())
-        }
-        AccessMapRequest::Pinecone { fingerprint, .. } => {
-            ("pinecone", "token".into(), fingerprint.clone())
-        }
+        AccessMapRequest::Betterleaks(_) => ("betterleaks", Some("credential")),
+        AccessMapRequest::Aws { access_key, .. } => ("aws", Some(access_key.as_str())),
+        AccessMapRequest::Gcp { .. } => ("gcp", Some("service_account")),
+        AccessMapRequest::GcpApiKey { .. } => ("gcp", Some("api_key")),
+        AccessMapRequest::Azure { .. } => ("azure", Some("credential")),
+        AccessMapRequest::AzureDevops { .. } => ("azure_devops", Some("pat")),
+        AccessMapRequest::Github { .. } => ("github", None),
+        AccessMapRequest::GithubAt { .. } => ("github", Some("credential")),
+        AccessMapRequest::Gitlab { .. } => ("gitlab", None),
+        AccessMapRequest::GitlabAt { .. } => ("gitlab", Some("credential")),
+        AccessMapRequest::Slack { .. } => ("slack", None),
+        AccessMapRequest::Postgres { .. } => ("postgres", Some("uri")),
+        AccessMapRequest::MongoDB { .. } => ("mongodb", Some("uri")),
+        AccessMapRequest::HuggingFace { .. } => ("huggingface", None),
+        AccessMapRequest::Gitea { .. } => ("gitea", None),
+        AccessMapRequest::GiteaAt { .. } => ("gitea", Some("credential")),
+        AccessMapRequest::Bitbucket { .. } => ("bitbucket", None),
+        AccessMapRequest::Buildkite { .. } => ("buildkite", None),
+        AccessMapRequest::Harness { .. } => ("harness", None),
+        AccessMapRequest::OpenAI { .. } => ("openai", None),
+        AccessMapRequest::Anthropic { .. } => ("anthropic", None),
+        AccessMapRequest::Salesforce { .. } => ("salesforce", None),
+        AccessMapRequest::WeightsAndBiases { .. } => ("weightsandbiases", None),
+        AccessMapRequest::MicrosoftTeams { .. } => ("microsoft_teams", Some("webhook")),
+        AccessMapRequest::Airtable { .. } => ("airtable", None),
+        AccessMapRequest::Alibaba { access_key, .. } => ("alibaba", Some(access_key.as_str())),
+        AccessMapRequest::CircleCI { .. } => ("circleci", None),
+        AccessMapRequest::DigitalOcean { .. } => ("digitalocean", None),
+        AccessMapRequest::Fastly { .. } => ("fastly", None),
+        AccessMapRequest::HubSpot { .. } => ("hubspot", None),
+        AccessMapRequest::IbmCloud { .. } => ("ibm_cloud", None),
+        AccessMapRequest::SendGrid { .. } => ("sendgrid", None),
+        AccessMapRequest::Sendinblue { .. } => ("sendinblue", None),
+        AccessMapRequest::Stripe { .. } => ("stripe", None),
+        AccessMapRequest::Terraform { .. } => ("terraform", None),
+        AccessMapRequest::Square { .. } => ("square", None),
+        AccessMapRequest::Jira { .. } => ("jira", None),
+        AccessMapRequest::MySQL { .. } => ("mysql", Some("uri")),
+        AccessMapRequest::Algolia { app_id, .. } => ("algolia", Some(app_id.as_str())),
+        AccessMapRequest::Auth0 { client_id, .. } => ("auth0", Some(client_id.as_str())),
+        AccessMapRequest::PayPal { client_id, .. } => ("paypal", Some(client_id.as_str())),
+        AccessMapRequest::Plaid { client_id, .. } => ("plaid", Some(client_id.as_str())),
+        AccessMapRequest::Shopify { subdomain, .. } => ("shopify", Some(subdomain.as_str())),
+        AccessMapRequest::Zendesk { subdomain, .. } => ("zendesk", Some(subdomain.as_str())),
+        AccessMapRequest::Artifactory { .. } => ("artifactory", None),
+        AccessMapRequest::Xray { .. } => ("jfrog_xray", None),
+        AccessMapRequest::Monday { .. } => ("monday", None),
+        AccessMapRequest::Asana { .. } => ("asana", None),
+        AccessMapRequest::Pinecone { .. } => ("pinecone", None),
     }
 }
 
-async fn run_access_map_request(
+#[inline(never)]
+fn map_betterleaks_token(rule_id: &str, token: &str) -> Result<AccessMapResult> {
+    betterleaks::map_builtin_rule(rule_id, token, &[], false)
+}
+
+#[inline(never)]
+fn run_access_map_request(
     request: AccessMapRequest,
     options: BlastRadiusOptions,
     activity_before: Timestamp,
@@ -994,8 +1537,8 @@ async fn run_access_map_request(
     betterleaks_evidence: Option<BetterleaksAnalysisEvidence>,
 ) -> Result<AccessMapResult> {
     match request {
-        AccessMapRequest::Betterleaks(request) => {
-            betterleaks::map_access_with_evidence(*request, betterleaks_evidence).await
+        AccessMapRequest::Betterleaks(req) => {
+            betterleaks::map_access_with_evidence(*req, betterleaks_evidence)
         }
         AccessMapRequest::Aws { access_key, secret_key, session_token, .. } => {
             aws::map_access_with_credentials_and_options(
@@ -1004,133 +1547,136 @@ async fn run_access_map_request(
                 session_token.as_deref(),
                 &options,
             )
-            .await
         }
         AccessMapRequest::Gcp { credential_json, .. } => {
-            gcp::map_access_from_json_with_options(&credential_json, &options).await
+            gcp::map_access_from_json_with_options(&credential_json, &options)
         }
-        AccessMapRequest::GcpApiKey { api_key, .. } => gcp::map_access_from_api_key(&api_key).await,
+        AccessMapRequest::GcpApiKey { api_key, .. } => gcp::map_access_from_api_key(&api_key),
         AccessMapRequest::Azure { credential_json, containers, .. } => {
             azure::map_access_from_json_before(
                 &credential_json,
                 containers.as_deref(),
                 activity_before,
             )
-            .await
         }
         AccessMapRequest::AzureDevops { token, organization, .. } => {
-            azure_devops::map_access_from_token(&token, &organization).await
+            azure_devops::map_access_from_token(&token, &organization)
         }
         AccessMapRequest::Github { token, .. } => {
-            github::map_access_from_token_before(&token, activity_before).await
+            github::map_access_from_token_before(&token, activity_before)
         }
         AccessMapRequest::GithubAt { token, api_endpoint, .. } => {
-            github::map_access_from_token_at_before(&token, &api_endpoint, activity_before).await
+            github::map_access_from_token_at_before(&token, &api_endpoint, activity_before)
         }
         AccessMapRequest::Gitlab { token, .. } => {
-            gitlab::map_access_from_token_before(&token, activity_before).await
+            gitlab::map_access_from_token_before(&token, activity_before)
         }
         AccessMapRequest::GitlabAt { token, api_endpoint, .. } => {
-            gitlab::map_access_from_token_at_before(&token, &api_endpoint, activity_before).await
+            gitlab::map_access_from_token_at_before(&token, &api_endpoint, activity_before)
         }
-        AccessMapRequest::Slack { token, .. } => slack::map_access_from_token(&token).await,
+        AccessMapRequest::Slack { token, .. } => {
+            map_betterleaks_token(slack_builtin_rule_id(&token), &token)
+        }
         AccessMapRequest::Postgres { uri, lax_tls, allow_internal_ips, .. } => {
-            postgres::map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips).await
+            postgres::map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips)
         }
         AccessMapRequest::MongoDB { uri, lax_tls, allow_internal_ips, .. } => {
-            mongodb::map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips).await
+            mongodb::map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips)
         }
         AccessMapRequest::HuggingFace { token, .. } => {
-            huggingface::map_access_from_token(&token).await
+            map_betterleaks_token("betterleaks.huggingface-access-token", &token)
         }
-        AccessMapRequest::Gitea { token, .. } => gitea::map_access_from_token(&token).await,
+        AccessMapRequest::Gitea { token, .. } => gitea::map_access_from_token(&token),
         AccessMapRequest::GiteaAt { token, api_endpoint, .. } => {
-            gitea::map_access_from_token_at(&token, &api_endpoint).await
+            gitea::map_access_from_token_at(&token, &api_endpoint)
         }
-        AccessMapRequest::Bitbucket { token, .. } => bitbucket::map_access_from_token(&token).await,
+        AccessMapRequest::Bitbucket { token, .. } => bitbucket::map_access_from_token(&token),
         AccessMapRequest::Buildkite { token, .. } => {
-            buildkite::map_access_from_token_before(&token, activity_before).await
+            buildkite::map_access_from_token_before(&token, activity_before)
         }
-        AccessMapRequest::Harness { token, .. } => harness::map_access_from_token(&token).await,
-        AccessMapRequest::OpenAI { token, .. } => openai::map_access_from_token(&token).await,
-        AccessMapRequest::Anthropic { token, .. } => anthropic::map_access_from_token(&token).await,
+        AccessMapRequest::Harness { token, .. } => {
+            map_betterleaks_token("betterleaks.harness-api-key", &token)
+        }
+        AccessMapRequest::OpenAI { token, .. } => openai::map_access_from_token(&token),
+        AccessMapRequest::Anthropic { token, .. } => anthropic::map_access_from_token(&token),
         AccessMapRequest::Salesforce { token, instance, .. } => {
-            salesforce::map_access_from_token_and_instance(&token, &instance).await
+            salesforce::map_access_from_token_and_instance(&token, &instance)
         }
         AccessMapRequest::WeightsAndBiases { token, .. } => {
-            weightsandbiases::map_access_from_token(&token).await
+            map_betterleaks_token(wandb_builtin_rule_id(&token), &token)
         }
         AccessMapRequest::MicrosoftTeams { webhook_url, .. } => {
-            microsoft_teams::map_access_from_webhook_url(&webhook_url).await
+            microsoft_teams::map_access_from_webhook_url(&webhook_url)
         }
-        AccessMapRequest::Airtable { token, .. } => airtable::map_access_from_token(&token).await,
+        AccessMapRequest::Airtable { token, .. } => {
+            map_betterleaks_token("betterleaks.airtable-personnal-access-token", &token)
+        }
         AccessMapRequest::Alibaba { access_key, secret_key, session_token, .. } => {
             alibaba::map_access_with_credentials(&access_key, &secret_key, session_token.as_deref())
-                .await
         }
-        AccessMapRequest::CircleCI { token, .. } => circleci::map_access_from_token(&token).await,
-        AccessMapRequest::DigitalOcean { token, .. } => {
-            digitalocean::map_access_from_token(&token).await
-        }
+        AccessMapRequest::CircleCI { token, .. } => circleci::map_access_from_token(&token),
+        AccessMapRequest::DigitalOcean { token, .. } => digitalocean::map_access_from_token(&token),
         AccessMapRequest::Fastly { token, .. } => {
-            fastly::map_access_from_token_with_activity(&token, fastly_activity).await
+            fastly::map_access_from_token_with_activity(&token, fastly_activity)
         }
-        AccessMapRequest::HubSpot { token, .. } => hubspot::map_access_from_token(&token).await,
-        AccessMapRequest::IbmCloud { token, .. } => ibm_cloud::map_access_from_token(&token).await,
-        AccessMapRequest::SendGrid { token, .. } => sendgrid::map_access_from_token(&token).await,
-        AccessMapRequest::Sendinblue { token, .. } => {
-            sendinblue::map_access_from_token(&token).await
+        AccessMapRequest::HubSpot { token, .. } => hubspot::map_access_from_token(&token),
+        AccessMapRequest::IbmCloud { token, .. } => ibm_cloud::map_access_from_token(&token),
+        AccessMapRequest::SendGrid { token, .. } => {
+            map_betterleaks_token("betterleaks.sendgrid-api-token", &token)
         }
-        AccessMapRequest::Stripe { token, .. } => stripe::map_access_from_token(&token).await,
-        AccessMapRequest::Terraform { token, .. } => terraform::map_access_from_token(&token).await,
-        AccessMapRequest::Square { token, .. } => square::map_access_from_token(&token).await,
+        AccessMapRequest::Sendinblue { token, .. } => sendinblue::map_access_from_token(&token),
+        AccessMapRequest::Stripe { token, .. } => stripe::map_access_from_token(&token),
+        AccessMapRequest::Terraform { token, .. } => terraform::map_access_from_token(&token),
+        AccessMapRequest::Square { token, .. } => {
+            map_betterleaks_token("betterleaks.square-access-token", &token)
+        }
         AccessMapRequest::Jira { token, base_url, allow_internal_ips, .. } => {
             jira::map_access_from_token_and_url_with_policy(&token, &base_url, allow_internal_ips)
-                .await
         }
         AccessMapRequest::MySQL { uri, lax_tls, allow_internal_ips, .. } => {
-            mysql::map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips).await
+            mysql::map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips)
         }
         AccessMapRequest::Algolia { app_id, api_key, .. } => {
-            algolia::map_access_from_credentials(&app_id, &api_key).await
+            map_algolia_credentials_via_betterleaks(&app_id, &api_key, false)
         }
-        AccessMapRequest::Auth0 { client_id, client_secret, domain, .. } => {
-            auth0::map_access_from_credentials(&client_id, &client_secret, &domain).await
-        }
+        AccessMapRequest::Auth0 {
+            client_id, client_secret, domain, allow_internal_ips, ..
+        } => auth0::map_access_from_credentials_with_policy(
+            &client_id,
+            &client_secret,
+            &domain,
+            allow_internal_ips,
+        ),
         AccessMapRequest::PayPal { client_id, client_secret, .. } => {
-            paypal::map_access_from_credentials(&client_id, &client_secret).await
+            map_paypal_credentials_via_betterleaks(&client_id, &client_secret, false)
         }
         AccessMapRequest::Plaid { client_id, secret, .. } => {
-            plaid::map_access_from_credentials(&client_id, &secret).await
+            plaid::map_access_from_credentials(&client_id, &secret)
         }
         AccessMapRequest::Shopify { token, subdomain, .. } => {
-            shopify::map_access_from_token_and_subdomain(&token, &subdomain).await
+            shopify::map_access_from_token_and_subdomain(&token, &subdomain)
         }
         AccessMapRequest::Zendesk { token, subdomain, .. } => {
-            zendesk::map_access_from_token_and_subdomain(&token, &subdomain).await
+            zendesk::map_access_from_token_and_subdomain(&token, &subdomain)
         }
         AccessMapRequest::Artifactory { token, base_url, allow_internal_ips, .. } => match base_url
         {
-            Some(url) => {
-                artifactory::map_access_from_token_and_url_with_policy(
-                    &token,
-                    &url,
-                    allow_internal_ips,
-                )
-                .await
-            }
-            None => artifactory::map_access_from_token(&token).await,
+            Some(url) => artifactory::map_access_from_token_and_url_with_policy(
+                &token,
+                &url,
+                allow_internal_ips,
+            ),
+            None => artifactory::map_access_from_token(&token),
         },
         AccessMapRequest::Xray { token, base_url, allow_internal_ips, .. } => match base_url {
             Some(url) => {
                 xray::map_access_from_token_and_url_with_policy(&token, &url, allow_internal_ips)
-                    .await
             }
-            None => xray::map_access_from_token(&token).await,
+            None => xray::map_access_from_token(&token),
         },
-        AccessMapRequest::Monday { token, .. } => monday::map_access_from_token(&token).await,
-        AccessMapRequest::Asana { token, .. } => asana::map_access_from_token(&token).await,
-        AccessMapRequest::Pinecone { token, .. } => pinecone::map_access_from_token(&token).await,
+        AccessMapRequest::Monday { token, .. } => monday::map_access_from_token(&token),
+        AccessMapRequest::Asana { token, .. } => asana::map_access_from_token(&token),
+        AccessMapRequest::Pinecone { token, .. } => pinecone::map_access_from_token(&token),
     }
 }
 
@@ -1141,12 +1687,12 @@ pub fn write_reports(results: &[AccessMapResult], html_out: &std::path::Path) ->
 }
 
 /// Map a provider credential without writing its result to an output stream.
-pub async fn map_credential(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    map_credential_with_policy(args, crate::cli::global::TlsMode::Strict, false).await
+pub fn map_credential(args: &AccessMapArgs) -> Result<AccessMapResult> {
+    map_credential_with_policy(args, crate::cli::global::TlsMode::Strict, false)
 }
 
 /// Map a provider credential with explicit TLS and SSRF policy.
-pub async fn map_credential_with_policy(
+pub fn map_credential_with_policy(
     args: &AccessMapArgs,
     tls_mode: crate::cli::global::TlsMode,
     allow_internal_ips: bool,
@@ -1159,8 +1705,7 @@ pub async fn map_credential_with_policy(
     if args.provider != AccessMapProvider::Gcp && !args.analysis.gcp_projects.is_empty() {
         anyhow::bail!("--gcp-project requires the gcp provider in standalone mapping");
     }
-    let mut result =
-        Box::pin(dispatch_cli_request(args, activity_before, tls_mode, allow_internal_ips)).await?;
+    let mut result = dispatch_cli_request(args, activity_before, tls_mode, allow_internal_ips)?;
     retain_prior_credential_activity(&mut result, activity_before);
     assessment::attach(&mut result);
     Ok(result)
@@ -1178,8 +1723,8 @@ impl TokenAccessMapper for GithubMapper {
         "github"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        github::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        github::map_access_from_token(token)
     }
 }
 
@@ -1191,8 +1736,8 @@ impl TokenAccessMapper for GitlabMapper {
         "gitlab"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        gitlab::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        gitlab::map_access_from_token(token)
     }
 }
 
@@ -1204,8 +1749,8 @@ impl TokenAccessMapper for SlackMapper {
         "slack"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        slack::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        betterleaks::map_builtin_rule(slack_builtin_rule_id(token), token, &[], false)
     }
 }
 
@@ -1217,8 +1762,8 @@ impl TokenAccessMapper for HuggingFaceMapper {
         "huggingface"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        huggingface::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        betterleaks::map_builtin_rule("betterleaks.huggingface-access-token", token, &[], false)
     }
 }
 
@@ -1230,8 +1775,8 @@ impl TokenAccessMapper for GiteaMapper {
         "gitea"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        gitea::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        gitea::map_access_from_token(token)
     }
 }
 
@@ -1243,8 +1788,8 @@ impl TokenAccessMapper for BitbucketMapper {
         "bitbucket"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        bitbucket::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        bitbucket::map_access_from_token(token)
     }
 }
 
@@ -1256,8 +1801,8 @@ impl TokenAccessMapper for BuildkiteMapper {
         "buildkite"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        buildkite::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        buildkite::map_access_from_token(token)
     }
 }
 
@@ -1269,8 +1814,8 @@ impl TokenAccessMapper for HarnessMapper {
         "harness"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        harness::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        betterleaks::map_builtin_rule("betterleaks.harness-api-key", token, &[], false)
     }
 }
 
@@ -1282,8 +1827,8 @@ impl TokenAccessMapper for OpenAiMapper {
         "openai"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        openai::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        openai::map_access_from_token(token)
     }
 }
 
@@ -1295,8 +1840,8 @@ impl TokenAccessMapper for AnthropicMapper {
         "anthropic"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        anthropic::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        anthropic::map_access_from_token(token)
     }
 }
 
@@ -1308,8 +1853,8 @@ impl TokenAccessMapper for WeightsAndBiasesMapper {
         "weightsandbiases"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        weightsandbiases::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        betterleaks::map_builtin_rule(wandb_builtin_rule_id(token), token, &[], false)
     }
 }
 
@@ -1321,8 +1866,13 @@ impl TokenAccessMapper for AirtableMapper {
         "airtable"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        airtable::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        betterleaks::map_builtin_rule(
+            "betterleaks.airtable-personnal-access-token",
+            token,
+            &[],
+            false,
+        )
     }
 }
 
@@ -1334,8 +1884,8 @@ impl TokenAccessMapper for CircleCiMapper {
         "circleci"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        circleci::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        circleci::map_access_from_token(token)
     }
 }
 
@@ -1347,8 +1897,8 @@ impl TokenAccessMapper for DigitalOceanMapper {
         "digitalocean"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        digitalocean::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        digitalocean::map_access_from_token(token)
     }
 }
 
@@ -1360,8 +1910,8 @@ impl TokenAccessMapper for FastlyMapper {
         "fastly"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        fastly::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        fastly::map_access_from_token(token)
     }
 }
 
@@ -1373,8 +1923,8 @@ impl TokenAccessMapper for HubSpotMapper {
         "hubspot"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        hubspot::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        hubspot::map_access_from_token(token)
     }
 }
 
@@ -1386,8 +1936,8 @@ impl TokenAccessMapper for IbmCloudMapper {
         "ibm_cloud"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        ibm_cloud::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        ibm_cloud::map_access_from_token(token)
     }
 }
 
@@ -1399,8 +1949,8 @@ impl TokenAccessMapper for SendGridMapper {
         "sendgrid"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        sendgrid::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        betterleaks::map_builtin_rule("betterleaks.sendgrid-api-token", token, &[], false)
     }
 }
 
@@ -1412,8 +1962,8 @@ impl TokenAccessMapper for SendinblueMapper {
         "sendinblue"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        sendinblue::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        sendinblue::map_access_from_token(token)
     }
 }
 
@@ -1425,8 +1975,8 @@ impl TokenAccessMapper for StripeMapper {
         "stripe"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        stripe::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        stripe::map_access_from_token(token)
     }
 }
 
@@ -1438,8 +1988,8 @@ impl TokenAccessMapper for TerraformMapper {
         "terraform"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        terraform::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        terraform::map_access_from_token(token)
     }
 }
 
@@ -1451,8 +2001,8 @@ impl TokenAccessMapper for SquareMapper {
         "square"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        square::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        betterleaks::map_builtin_rule("betterleaks.square-access-token", token, &[], false)
     }
 }
 
@@ -1464,8 +2014,8 @@ impl TokenAccessMapper for MondayMapper {
         "monday"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        monday::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        monday::map_access_from_token(token)
     }
 }
 
@@ -1477,8 +2027,8 @@ impl TokenAccessMapper for AsanaMapper {
         "asana"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        asana::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        asana::map_access_from_token(token)
     }
 }
 
@@ -1490,14 +2040,139 @@ impl TokenAccessMapper for PineconeMapper {
         "pinecone"
     }
 
-    async fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
-        pinecone::map_access_from_token(token).await
+    fn map_access_from_token(&self, token: &str) -> Result<AccessMapResult> {
+        pinecone::map_access_from_token(token)
     }
 }
 
 // -------------------------------------------------------------------------------------------------
 // Helper functions
 // -------------------------------------------------------------------------------------------------
+
+fn slack_builtin_rule_id(token: &str) -> &'static str {
+    if token.starts_with("xoxp-") {
+        "betterleaks.slack-user-token"
+    } else {
+        "betterleaks.slack-bot-token"
+    }
+}
+
+fn wandb_builtin_rule_id(token: &str) -> &'static str {
+    if token.starts_with("wandb_v1_") {
+        "betterleaks.weights-and-biases-api-key-v1"
+    } else {
+        "betterleaks.weights-and-biases-api-key"
+    }
+}
+
+fn map_cli_token_via_betterleaks(
+    args: &AccessMapArgs,
+    credential_label: &str,
+    missing_message: &str,
+    rule_id: &str,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let token = read_credential_file(args, credential_label, missing_message)?;
+    betterleaks::map_builtin_rule(rule_id, &token, &[], allow_internal_ips)
+}
+
+fn map_cli_slack_via_betterleaks(
+    args: &AccessMapArgs,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let token = read_credential_file(
+        args,
+        "Slack token",
+        "Slack access-map requires a file path containing the token",
+    )?;
+    betterleaks::map_builtin_rule(slack_builtin_rule_id(&token), &token, &[], allow_internal_ips)
+}
+
+fn map_cli_wandb_via_betterleaks(
+    args: &AccessMapArgs,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let token = read_credential_file(
+        args,
+        "Weights & Biases API key",
+        "Weights & Biases access-map requires a file path containing the API key",
+    )?;
+    betterleaks::map_builtin_rule(wandb_builtin_rule_id(&token), &token, &[], allow_internal_ips)
+}
+
+fn map_algolia_credentials_via_betterleaks(
+    app_id: &str,
+    api_key: &str,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let app_id = betterleaks::validate_algolia_app_id(app_id)?;
+    betterleaks::map_builtin_rule(
+        "betterleaks.algolia-api-key",
+        api_key,
+        &[("algolia-application-id", app_id.as_str())],
+        allow_internal_ips,
+    )
+}
+
+#[inline(never)]
+pub(crate) fn require_json_str<'a>(
+    json: &'a serde_json::Value,
+    provider: &str,
+    field: &str,
+) -> Result<&'a str> {
+    json.get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("{provider} credential JSON missing '{field}'"))
+}
+
+fn map_cli_algolia_via_betterleaks(
+    args: &AccessMapArgs,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let raw = read_credential_file(
+        args,
+        "Algolia credential file",
+        "Algolia access-map requires a credential file with app_id and api_key",
+    )?;
+    let json = parse_json_value(
+        raw.as_bytes(),
+        "Algolia credential file must be valid JSON with app_id and api_key",
+    )?;
+    let app_id = require_json_str(&json, "Algolia", "app_id")?;
+    let api_key = require_json_str(&json, "Algolia", "api_key")?;
+    map_algolia_credentials_via_betterleaks(app_id, api_key, allow_internal_ips)
+}
+
+fn map_paypal_credentials_via_betterleaks(
+    client_id: &str,
+    client_secret: &str,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    betterleaks::map_builtin_rule(
+        "betterleaks.paypal-client-secret.1",
+        client_secret,
+        &[("paypal-client-id.1", client_id)],
+        allow_internal_ips,
+    )
+}
+
+fn map_cli_paypal_via_betterleaks(
+    args: &AccessMapArgs,
+    allow_internal_ips: bool,
+) -> Result<AccessMapResult> {
+    let raw = read_credential_file(
+        args,
+        "PayPal credential file",
+        "PayPal access-map requires a credential file with client_id and client_secret",
+    )?;
+    let json = parse_json_value(
+        raw.as_bytes(),
+        "PayPal credential file must be valid JSON with client_id and client_secret",
+    )?;
+    let client_id = require_json_str(&json, "PayPal", "client_id")?;
+    let client_secret = require_json_str(&json, "PayPal", "client_secret")?;
+    map_paypal_credentials_via_betterleaks(client_id, client_secret, allow_internal_ips)
+}
 
 pub(crate) fn severity_to_str(severity: Severity) -> &'static str {
     match severity {
@@ -1532,17 +2207,17 @@ pub(crate) const MAX_ACCESS_MAP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) fn build_http_client(
     provider: &str,
     timeout_secs: Option<u64>,
-) -> Result<reqwest::Client> {
+) -> Result<kingfisher_scanner::validation::http_client::Client> {
     let secs = timeout_secs.unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS);
-    reqwest::Client::builder()
+    kingfisher_scanner::validation::http_client::Client::builder()
         .user_agent(crate::validation::GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(kingfisher_scanner::validation::http_client::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(secs))
         .build()
         .with_context(|| format!("Failed to build {provider} HTTP client"))
 }
 
-pub(crate) fn is_loopback_http(url: &reqwest::Url) -> bool {
+pub(crate) fn is_loopback_http(url: &kingfisher_scanner::validation::http_client::Url) -> bool {
     if url.scheme() != "http" {
         return false;
     }
@@ -1563,15 +2238,15 @@ pub(crate) fn is_loopback_http(url: &reqwest::Url) -> bool {
 /// the SSRF IP policy. Plain `http://` is permitted only for loopback addresses
 /// when `allow_internal_ips` is explicitly enabled.
 #[inline(never)]
-pub(crate) async fn validate_https_instance_url(
+pub(crate) fn validate_https_instance_url(
     provider: &str,
     base_url: &str,
     allow_internal_ips: bool,
-) -> Result<reqwest::Url> {
+) -> Result<kingfisher_scanner::validation::http_client::Url> {
     let trimmed = base_url.trim();
     anyhow::ensure!(!trimmed.is_empty(), "{provider} instance URL must not be empty");
-    let url =
-        reqwest::Url::parse(trimmed).with_context(|| format!("Invalid {provider} instance URL"))?;
+    let url = kingfisher_scanner::validation::http_client::Url::parse(trimmed)
+        .with_context(|| format!("Invalid {provider} instance URL"))?;
     anyhow::ensure!(
         url.has_host()
             && url.username().is_empty()
@@ -1582,8 +2257,7 @@ pub(crate) async fn validate_https_instance_url(
     );
     let scheme_allowed = url.scheme() == "https" || (allow_internal_ips && is_loopback_http(&url));
     anyhow::ensure!(scheme_allowed, "{provider} instance URL must use https://");
-    kingfisher_scanner::validation::check_url_resolvable(&url, allow_internal_ips)
-        .await
+    kingfisher_scanner::validation::check_url_resolvable_sync(&url, allow_internal_ips)
         .map_err(|err| anyhow::anyhow!("Blocked {provider} instance URL: {err}"))?;
     Ok(url)
 }
@@ -1595,11 +2269,11 @@ pub(crate) fn build_ssrf_http_client(
     timeout_secs: Option<u64>,
     allow_internal_ips: bool,
     loopback_http: bool,
-) -> Result<reqwest::Client> {
+) -> Result<kingfisher_scanner::validation::http_client::Client> {
     let secs = timeout_secs.unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS);
-    let mut builder = reqwest::Client::builder()
+    let mut builder = kingfisher_scanner::validation::http_client::Client::builder()
         .user_agent(crate::validation::GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(kingfisher_scanner::validation::http_client::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(secs));
     if !allow_internal_ips {
         builder = builder.dns_resolver(std::sync::Arc::new(
@@ -1614,11 +2288,11 @@ pub(crate) fn build_ssrf_http_client(
 
 /// Stream a response body up to `max_bytes`, failing cleanly if exceeded.
 #[inline(never)]
-pub(crate) async fn read_bounded_response_bytes(
-    mut resp: reqwest::Response,
+pub(crate) fn read_bounded_response_bytes(
+    mut resp: kingfisher_scanner::validation::http_client::Response,
     max_bytes: usize,
     err_context: &str,
-) -> Result<bytes::Bytes> {
+) -> Result<Vec<u8>> {
     if let Some(len) = resp.content_length()
         && len > max_bytes as u64
     {
@@ -1626,41 +2300,47 @@ pub(crate) async fn read_bounded_response_bytes(
     }
     let cap = resp.content_length().map(|l| (l as usize).min(max_bytes)).unwrap_or(0);
     let mut buf = Vec::with_capacity(cap);
-    while let Some(chunk) = resp.chunk().await.with_context(|| err_context.to_string())? {
+    while let Some(chunk) = resp.chunk().with_context(|| err_context.to_string())? {
         if chunk.len() > max_bytes.saturating_sub(buf.len()) {
             anyhow::bail!("{err_context}: response body exceeds {max_bytes}-byte limit");
         }
         buf.extend_from_slice(&chunk);
     }
-    Ok(bytes::Bytes::from(buf))
+    Ok(buf)
 }
 
 #[inline(never)]
-pub(crate) async fn send_for_bytes(
-    req: reqwest::RequestBuilder,
+pub(crate) fn send_for_bytes(
+    req: kingfisher_scanner::validation::http_client::RequestBuilder,
     err_context: &str,
-) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, bytes::Bytes)> {
-    let resp = req.send().await.with_context(|| err_context.to_string())?;
+) -> Result<(
+    kingfisher_scanner::validation::http_client::StatusCode,
+    kingfisher_scanner::validation::http_client::HeaderMap,
+    Vec<u8>,
+)> {
+    let resp = req.send().with_context(|| err_context.to_string())?;
     let status = resp.status();
     let headers = resp.headers().clone();
-    let body =
-        read_bounded_response_bytes(resp, MAX_ACCESS_MAP_RESPONSE_BYTES, err_context).await?;
+    let body = read_bounded_response_bytes(resp, MAX_ACCESS_MAP_RESPONSE_BYTES, err_context)?;
     Ok((status, headers, body))
 }
 
 #[inline(never)]
-pub(crate) async fn bearer_get_bytes(
-    client: &reqwest::Client,
+pub(crate) fn bearer_get_bytes(
+    client: &kingfisher_scanner::validation::http_client::Client,
     url: &str,
     token: &str,
     fetch_err: &str,
     status_err: &str,
-) -> Result<bytes::Bytes> {
+) -> Result<Vec<u8>> {
     let req = client
         .get(url)
-        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(reqwest::header::ACCEPT, "application/json");
-    let (status, _, body) = send_for_bytes(req, fetch_err).await?;
+        .header(
+            kingfisher_scanner::validation::http_client::header::AUTHORIZATION,
+            format!("Bearer {token}"),
+        )
+        .header(kingfisher_scanner::validation::http_client::header::ACCEPT, "application/json");
+    let (status, _, body) = send_for_bytes(req, fetch_err)?;
     if !status.is_success() {
         return Err(anyhow::anyhow!("{status_err} HTTP {status}"));
     }
@@ -1668,20 +2348,23 @@ pub(crate) async fn bearer_get_bytes(
 }
 
 #[inline(never)]
-pub(crate) async fn bearer_get_optional_bytes(
-    client: &reqwest::Client,
+pub(crate) fn bearer_get_optional_bytes(
+    client: &kingfisher_scanner::validation::http_client::Client,
     url: &str,
     token: &str,
     fetch_err: &str,
     warn_prefix: &str,
-) -> Result<Option<bytes::Bytes>> {
+) -> Result<Option<Vec<u8>>> {
     let req = client
         .get(url)
-        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(reqwest::header::ACCEPT, "application/json");
-    let (status, _, body) = send_for_bytes(req, fetch_err).await?;
+        .header(
+            kingfisher_scanner::validation::http_client::header::AUTHORIZATION,
+            format!("Bearer {token}"),
+        )
+        .header(kingfisher_scanner::validation::http_client::header::ACCEPT, "application/json");
+    let (status, _, body) = send_for_bytes(req, fetch_err)?;
     if !status.is_success() {
-        tracing::warn!("{warn_prefix} HTTP {status}");
+        log::warn!("{warn_prefix} HTTP {status}");
         return Ok(None);
     }
     Ok(Some(body))
@@ -1693,13 +2376,13 @@ pub(crate) fn parse_json_value(bytes: &[u8], err_context: &str) -> Result<serde_
 }
 
 #[inline(never)]
-pub(crate) async fn send_for_json(
-    req: reqwest::RequestBuilder,
+pub(crate) fn send_for_json(
+    req: kingfisher_scanner::validation::http_client::RequestBuilder,
     fetch_err: &str,
     status_err: &str,
     parse_err: &str,
 ) -> Result<serde_json::Value> {
-    let (status, _, body) = send_for_bytes(req, fetch_err).await?;
+    let (status, _, body) = send_for_bytes(req, fetch_err)?;
     if !status.is_success() {
         return Err(anyhow::anyhow!("{status_err} HTTP {status}"));
     }
@@ -1707,29 +2390,28 @@ pub(crate) async fn send_for_json(
 }
 
 #[inline(never)]
-pub(crate) async fn bearer_get_json(
-    client: &reqwest::Client,
+pub(crate) fn bearer_get_json(
+    client: &kingfisher_scanner::validation::http_client::Client,
     url: &str,
     token: &str,
     fetch_err: &str,
     status_err: &str,
     parse_err: &str,
 ) -> Result<serde_json::Value> {
-    let body = bearer_get_bytes(client, url, token, fetch_err, status_err).await?;
+    let body = bearer_get_bytes(client, url, token, fetch_err, status_err)?;
     parse_json_value(&body, parse_err)
 }
 
 #[inline(never)]
-pub(crate) async fn bearer_get_optional_json(
-    client: &reqwest::Client,
+pub(crate) fn bearer_get_optional_json(
+    client: &kingfisher_scanner::validation::http_client::Client,
     url: &str,
     token: &str,
     fetch_err: &str,
     warn_prefix: &str,
     parse_err: &str,
 ) -> Result<Option<serde_json::Value>> {
-    let Some(body) = bearer_get_optional_bytes(client, url, token, fetch_err, warn_prefix).await?
-    else {
+    let Some(body) = bearer_get_optional_bytes(client, url, token, fetch_err, warn_prefix)? else {
         return Ok(None);
     };
     parse_json_value(&body, parse_err).map(Some)
@@ -1869,14 +2551,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn batch_mapping_automatically_assesses_without_changing_provider_fields() {
-        let original = microsoft_teams::map_access_from_webhook_url(TEAMS_WEBHOOK).await.unwrap();
+    #[test]
+    fn batch_mapping_automatically_assesses_without_changing_provider_fields() {
+        let original = microsoft_teams::map_access_from_webhook_url(TEAMS_WEBHOOK).unwrap();
         let results = map_requests(vec![AccessMapRequest::MicrosoftTeams {
             webhook_url: TEAMS_WEBHOOK.into(),
             fingerprint: "finding".into(),
-        }])
-        .await;
+        }]);
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].fingerprint.as_deref(), Some("finding"));
@@ -1901,8 +2582,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn scan_assessments_preserve_mapping_outcomes_and_finding_links() {
+    #[test]
+    fn scan_assessments_preserve_mapping_outcomes_and_finding_links() {
         let requests = [TEAMS_WEBHOOK, "invalid-webhook"]
             .into_iter()
             .map(|webhook_url| CollectedAccessMapRequest {
@@ -1919,8 +2600,7 @@ mod tests {
             requests,
             &BlastRadiusOptions::default(),
             Timestamp::now(),
-        )
-        .await;
+        );
 
         assert_eq!(results.len(), 2);
         for (index, mapped) in results.iter().enumerate() {
@@ -1942,8 +2622,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn standalone_mapping_automatically_includes_assessment() {
+    #[test]
+    fn standalone_mapping_automatically_includes_assessment() {
         let directory = tempfile::tempdir().unwrap();
         let credential_path = directory.path().join("webhook.txt");
         std::fs::write(&credential_path, TEAMS_WEBHOOK).unwrap();
@@ -1957,7 +2637,7 @@ mod tests {
             },
         };
 
-        let result = map_credential(&args).await.unwrap();
+        let result = map_credential(&args).unwrap();
         let assessment = result
             .provider_metadata
             .as_ref()
@@ -2094,9 +2774,11 @@ mod tests {
                 .get(format!("{}{}", origin.uri(), route))
                 .header(header_name, "super-secret-token")
                 .send()
-                .await
                 .unwrap();
-            assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+            assert_eq!(
+                resp.status(),
+                kingfisher_scanner::validation::http_client::StatusCode::FOUND
+            );
         }
 
         assert!(destination.received_requests().await.unwrap().is_empty());

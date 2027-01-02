@@ -1,6 +1,6 @@
 //! Explicit validation states and credential-safe diagnostics.
+use super::http_client::{StatusCode, Url};
 use crate::ValidationOutcome;
-use reqwest::StatusCode;
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt};
 
@@ -37,7 +37,7 @@ pub struct ValidationResult {
     /// Structured Betterleaks analysis. May contain secrets; omitted from Debug and serialization.
     pub analysis_data: Option<serde_json::Value>,
     pub(crate) betterleaks_evidence: Option<super::betterleaks::BetterleaksAnalysisEvidence>,
-    pub(crate) accepted_http_endpoint: Option<(usize, usize, reqwest::Url)>,
+    pub(crate) accepted_http_endpoint: Option<(usize, usize, Url)>,
     pub(crate) accepted_http_fallback: Option<String>,
     pub(crate) input_diagnostics: Vec<super::preparation::CredentialInputDiagnostic>,
 }
@@ -103,12 +103,11 @@ impl ValidationResult {
         let Some((index, count, url)) = &self.accepted_http_endpoint else {
             return BTreeMap::new();
         };
-        let mut variables = BTreeMap::from([
-            ("VALIDATION_ENDPOINT_INDEX".into(), index.to_string()),
-            ("VALIDATION_ENDPOINT_COUNT".into(), count.to_string()),
-            ("VALIDATION_URL".into(), url.as_str().into()),
-            ("VALIDATION_ORIGIN".into(), url.origin().ascii_serialization()),
-        ]);
+        let mut variables = BTreeMap::new();
+        variables.insert("VALIDATION_ENDPOINT_INDEX".into(), index.to_string());
+        variables.insert("VALIDATION_ENDPOINT_COUNT".into(), count.to_string());
+        variables.insert("VALIDATION_URL".into(), url.as_str().into());
+        variables.insert("VALIDATION_ORIGIN".into(), url.origin().ascii_serialization());
         if let Some(id) = &self.accepted_http_fallback {
             variables.insert("VALIDATION_FALLBACK_ID".into(), id.clone());
         }

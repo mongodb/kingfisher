@@ -1,11 +1,9 @@
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use reqwest::{Client, header};
+use kingfisher_scanner::validation::http_client::{Client, header};
+use log::{debug, warn};
 use serde_json::Value;
-use tracing::{debug, warn};
-
-use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -24,18 +22,14 @@ struct ZendeskUser {
 }
 
 /// Entry point when invoked via the CLI `access-map zendesk` subcommand.
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let raw = super::read_credential_file(
-        args,
-        "Zendesk credential file",
-        "Zendesk access-map requires a credential file with token and subdomain",
-    )?;
-    let (token, subdomain) = parse_zendesk_credentials(&raw)?;
-    map_access_from_token_and_subdomain(&token, &subdomain).await
+#[inline(never)]
+pub(super) fn map_access_from_credential_str(raw: &str) -> Result<AccessMapResult> {
+    let (token, subdomain) = parse_zendesk_credentials(raw)?;
+    map_access_from_token_and_subdomain(&token, &subdomain)
 }
 
 /// Maps a Zendesk API token and subdomain to an access profile.
-pub async fn map_access_from_token_and_subdomain(
+pub fn map_access_from_token_and_subdomain(
     token: &str,
     subdomain: &str,
 ) -> Result<AccessMapResult> {
@@ -49,10 +43,10 @@ pub async fn map_access_from_token_and_subdomain(
     }
 
     let base_url = format!("https://{subdomain}.zendesk.com");
-    map_access_from_token_at(token, &subdomain, &base_url).await
+    map_access_from_token_at(token, &subdomain, &base_url)
 }
 
-async fn map_access_from_token_at(
+fn map_access_from_token_at(
     token: &str,
     subdomain: &str,
     base_url: &str,
@@ -63,14 +57,14 @@ async fn map_access_from_token_at(
     let mut permissions = PermissionSummary::default();
 
     // Query the supplied OAuth token's own activity before the other authenticated probes.
-    let last_used_at = fetch_token_last_used(&client, token, base_url).await;
+    let last_used_at = fetch_token_last_used(&client, token, base_url);
     let provider_metadata = last_used_at.as_ref().map(|_| ProviderMetadata {
         credential_last_used_source: Some(KEY_USAGE_SOURCE.into()),
         ..ProviderMetadata::default()
     });
 
     // Fetch current user info
-    let user = fetch_current_user(&client, token, base_url).await?;
+    let user = fetch_current_user(&client, token, base_url)?;
 
     let user_id = user.id.map(|id| id.to_string()).unwrap_or_default();
     let user_email = user.email.clone();
@@ -112,7 +106,7 @@ async fn map_access_from_token_at(
     };
 
     // Probe ticket count
-    let ticket_count = fetch_ticket_count(&client, token, base_url).await;
+    let ticket_count = fetch_ticket_count(&client, token, base_url);
     match ticket_count {
         Ok(Some(count)) => {
             permissions.read_only.push("tickets:count".to_string());
@@ -125,7 +119,7 @@ async fn map_access_from_token_at(
     }
 
     // Probe groups
-    let groups = fetch_groups(&client, token, base_url).await.unwrap_or_else(|err| {
+    let groups = fetch_groups(&client, token, base_url).unwrap_or_else(|err| {
         warn!("Zendesk access-map: groups probe failed: {err}");
         Vec::new()
     });
@@ -206,13 +200,13 @@ async fn map_access_from_token_at(
     })
 }
 
-async fn fetch_token_last_used(client: &Client, token: &str, base_url: &str) -> Option<String> {
+fn fetch_token_last_used(client: &Client, token: &str, base_url: &str) -> Option<String> {
     let req = client
         .get(format!("{base_url}/api/v2/oauth/tokens/current"))
         .bearer_auth(token)
         .header(header::ACCEPT, "application/json")
         .timeout(KEY_USAGE_LOOKUP_TIMEOUT);
-    let (status, _, body) = match super::send_for_bytes(req, "Zendesk token usage").await {
+    let (status, _, body) = match super::send_for_bytes(req, "Zendesk token usage") {
         Ok(res) => res,
         Err(_) => {
             debug!("Zendesk access-map: current OAuth token usage request failed");
@@ -220,7 +214,7 @@ async fn fetch_token_last_used(client: &Client, token: &str, base_url: &str) -> 
         }
     };
     if !status.is_success() {
-        debug!(status = %status, "Zendesk access-map: current OAuth token usage unavailable");
+        debug!("Zendesk access-map: current OAuth token usage unavailable status={}", status);
         return None;
     }
     let usage: Value = serde_json::from_slice(&body)
@@ -264,7 +258,7 @@ fn parse_zendesk_credentials(raw: &str) -> Result<(String, String)> {
     ))
 }
 
-async fn fetch_current_user(client: &Client, token: &str, base_url: &str) -> Result<ZendeskUser> {
+fn fetch_current_user(client: &Client, token: &str, base_url: &str) -> Result<ZendeskUser> {
     let v = super::bearer_get_json(
         client,
         &format!("{base_url}/api/v2/users/me.json"),
@@ -272,8 +266,7 @@ async fn fetch_current_user(client: &Client, token: &str, base_url: &str) -> Res
         "Zendesk access-map: failed to query users/me endpoint",
         "Zendesk access-map: users/me endpoint returned",
         "Zendesk access-map: invalid users/me JSON",
-    )
-    .await?;
+    )?;
     let u = v.get("user").ok_or_else(|| anyhow!("Zendesk access-map: invalid users/me JSON"))?;
     Ok(ZendeskUser {
         id: super::json_u64(u, "id"),
@@ -284,14 +277,13 @@ async fn fetch_current_user(client: &Client, token: &str, base_url: &str) -> Res
     })
 }
 
-async fn fetch_ticket_count(client: &Client, token: &str, base_url: &str) -> Result<Option<u64>> {
+fn fetch_ticket_count(client: &Client, token: &str, base_url: &str) -> Result<Option<u64>> {
     let req = client
         .get(format!("{base_url}/api/v2/tickets/count.json"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::ACCEPT, "application/json");
     let (status, _, body) =
-        super::send_for_bytes(req, "Zendesk access-map: failed to query tickets/count endpoint")
-            .await?;
+        super::send_for_bytes(req, "Zendesk access-map: failed to query tickets/count endpoint")?;
     if !status.is_success() {
         return Ok(None);
     }
@@ -299,13 +291,13 @@ async fn fetch_ticket_count(client: &Client, token: &str, base_url: &str) -> Res
     Ok(v.get("count").and_then(|c| super::json_u64(c, "value")))
 }
 
-async fn fetch_groups(client: &Client, token: &str, base_url: &str) -> Result<Vec<String>> {
+fn fetch_groups(client: &Client, token: &str, base_url: &str) -> Result<Vec<String>> {
     let req = client
         .get(format!("{base_url}/api/v2/groups.json"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::ACCEPT, "application/json");
     let (status, _, body) =
-        super::send_for_bytes(req, "Zendesk access-map: failed to query groups endpoint").await?;
+        super::send_for_bytes(req, "Zendesk access-map: failed to query groups endpoint")?;
     if !status.is_success() {
         return Ok(Vec::new());
     }
@@ -368,7 +360,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let mapped = map_access_from_token_at(TOKEN, "example", &server.uri()).await.unwrap();
+            let mapped = map_access_from_token_at(TOKEN, "example", &server.uri()).unwrap();
             assert_eq!(mapped.identity.id, "Zendesk user");
             assert!(!serde_json::to_string(&mapped).unwrap().contains(UNUSED_RESPONSE_SECRET));
             assert_eq!(mapped.token_details.unwrap().last_used_at.as_deref(), expected);
@@ -380,11 +372,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn rejects_subdomains_that_could_send_tokens_to_another_host() {
+    #[test]
+    fn rejects_subdomains_that_could_send_tokens_to_another_host() {
         for subdomain in ["", "example.test/path", "example.test#", "example.test?", "user@"] {
-            let error =
-                map_access_from_token_and_subdomain("test-token", subdomain).await.unwrap_err();
+            let error = map_access_from_token_and_subdomain("test-token", subdomain).unwrap_err();
             assert!(error.to_string().contains("valid Zendesk subdomain"));
         }
     }

@@ -2,10 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::progress::ProgressBar;
 use anyhow::{Context, Result};
-use indicatif::ProgressBar;
 use kingfisher_rules::{BetterleaksExpr, Rule};
-use tracing::info;
+use log::info;
 
 use crate::{
     cli::commands::scan,
@@ -49,42 +49,31 @@ pub fn load_and_record_rules(
     let init_progress =
         if use_progress { ProgressBar::new_spinner() } else { ProgressBar::hidden() };
     let (rules, betterleaks_prefilter) = resolve_scan_rules(args)?;
-    let rules_db = {
-        if args.rule_cache.enabled() {
-            let cache = RuleCacheConfig::from_dir_or_env(args.rule_cache.rule_cache_dir.clone());
-            info!(cache_dir = %cache.cache_dir().display(), "Using Vectorscan rule cache");
-            if args.rule_cache.prune_rule_cache {
-                let protected_cache_key = compute_rule_cache_key(&rules);
-                let summary = prune_rule_cache(
-                    &cache,
-                    &RuleCachePruneConfig {
-                        max_entries: args.rule_cache.rule_cache_max_entries,
-                        max_age: args.rule_cache.rule_cache_max_age,
-                        protected_cache_key: Some(protected_cache_key),
-                        dry_run: false,
-                    },
-                );
-                info!(
-                    cache_dir = %cache.cache_dir().display(),
-                    scanned_entries = summary.scanned_entries,
-                    valid_entries = summary.valid_entries,
-                    removed_entries = summary.removed_entries,
-                    removed_bytes = summary.removed_bytes,
-                    removal_errors = summary.removal_errors,
-                    "Pruned Vectorscan rule cache"
-                );
-            }
-            RulesDatabase::from_rules_with_cache_and_betterleaks_prefilter(
-                rules,
-                &cache,
-                betterleaks_prefilter,
-            )
-            .context("Failed to compile rules with Vectorscan cache")?
-        } else {
-            RulesDatabase::from_rules_with_betterleaks_prefilter(rules, betterleaks_prefilter)
-                .context("Failed to compile rules")?
-        }
-    };
+    if args.rule_cache.enabled() && args.rule_cache.prune_rule_cache {
+        let cache = RuleCacheConfig::from_dir_or_env(args.rule_cache.rule_cache_dir.clone());
+        let protected_cache_key = compute_rule_cache_key(&rules);
+        let summary = prune_rule_cache(
+            &cache,
+            &RuleCachePruneConfig {
+                max_entries: args.rule_cache.rule_cache_max_entries,
+                max_age: args.rule_cache.rule_cache_max_age,
+                protected_cache_key: Some(protected_cache_key),
+                dry_run: false,
+            },
+        );
+        info!(
+            "Pruned rule cache cache_dir={} scanned_entries={} valid_entries={} removed_entries={} removed_bytes={} removal_errors={}",
+            cache.cache_dir().display(),
+            summary.scanned_entries,
+            summary.valid_entries,
+            summary.removed_entries,
+            summary.removed_bytes,
+            summary.removal_errors
+        );
+    }
+    let rules_db =
+        RulesDatabase::from_rules_with_betterleaks_prefilter(rules, betterleaks_prefilter)
+            .context("Failed to compile rules")?;
     init_progress.set_message("Recording rules...");
     datastore.lock().unwrap().record_rules(rules_db.rules());
     Ok(rules_db)

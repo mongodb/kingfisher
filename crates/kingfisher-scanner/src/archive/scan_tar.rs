@@ -3,19 +3,19 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
-    thread,
 };
 
 use anyhow::{Context, Result};
 use bzip2_rs::DecoderReader;
 use flate2::bufread::GzDecoder;
+use lzma_rust2::XzReader;
 use tar::Archive;
 
 use super::{
     ScanArchive, ScanArchiveBuffer, ScanArchiveData, ScanArchiveMember,
     decompress::{
-        MAX_SINGLE_STREAM_DECOMPRESSED_BYTES, MAX_TAR_ARCHIVE_ENTRIES, MAX_TAR_DECOMPRESSED_BYTES,
-        MAX_TAR_ENTRY_DECOMPRESSED_BYTES, is_safe_extract_path,
+        MAX_TAR_ARCHIVE_ENTRIES, MAX_TAR_DECOMPRESSED_BYTES, MAX_TAR_ENTRY_DECOMPRESSED_BYTES,
+        is_safe_extract_path,
     },
     limits::ResourceLimits,
     scan_zip::can_be_file_path,
@@ -23,6 +23,9 @@ use super::{
 
 const MAX_MEMBER_MEMORY: usize = 1024 * 1024;
 const MAX_RETAINED_MEMORY: usize = 16 * 1024 * 1024;
+// Compressed TAR streams hold at most MAX_TAR_DECOMPRESSED_BYTES of file
+// payloads plus headers/padding for up to MAX_TAR_ARCHIVE_ENTRIES entries.
+const MAX_COMPRESSED_TAR_STREAM_BYTES: u64 = MAX_TAR_DECOMPRESSED_BYTES + 16 * 1024 * 1024;
 
 enum TarCompression {
     Plain,
@@ -92,46 +95,21 @@ fn scan_tar_reader(
     resources: ResourceLimits,
 ) -> Result<Option<ScanArchive>> {
     match compression {
-        TarCompression::Plain => scan_members(reader, path, resources, &RefCell::new(None)),
+        TarCompression::Plain => scan_members(reader, path, resources, &RefCell::new(None))
+            .map(|res| res.map(|(archive, _)| archive)),
         TarCompression::Gzip => {
-            let mut decoder = GzDecoder::new(reader);
+            let mut decoder = GzDecoder::new(reader as &mut dyn BufRead);
             scan_wrapped(&mut decoder, path, resources)
         }
         TarCompression::Bzip2 => {
-            let mut decoder = DecoderReader::new(reader);
+            let mut decoder = DecoderReader::new(reader as &mut dyn Read);
             scan_wrapped(&mut decoder, path, resources)
         }
-        TarCompression::Xz => scan_xz(reader, path, resources),
-    }
-}
-
-fn scan_xz(
-    input: &mut (dyn BufRead + Send),
-    path: &Path,
-    resources: ResourceLimits,
-) -> Result<Option<ScanArchive>> {
-    // The XZ decoder writes to a sink. A bounded pipe connects it to the TAR
-    // reader while keeping ownership of both ends within this call.
-    let (reader, mut writer) = io::pipe()?;
-    thread::scope(|scope| {
-        let decoder =
-            thread::Builder::new().name("kingfisher-xz".into()).spawn_scoped(scope, move || {
-                let mut dyn_in: &mut dyn BufRead = input;
-                let mut dyn_out: &mut dyn Write = &mut writer;
-                lzma_rs::xz_decompress(&mut dyn_in, &mut dyn_out)
-            })?;
-        let mut buffered = BufReader::new(reader);
-        let parsed = scan_wrapped(&mut buffered, path, resources);
-        // scan_wrapped only borrows the reader. Close the pipe before joining
-        // so the decoder can exit even when we declined the stream early.
-        drop(buffered);
-        let decoded = decoder.join().map_err(|_| anyhow::anyhow!("XZ decoder worker panicked"))?;
-        let parsed = parsed?;
-        if parsed.is_some() {
-            decoded?;
+        TarCompression::Xz => {
+            let mut decoder = XzReader::new(reader as &mut dyn Read, true);
+            scan_wrapped(&mut decoder, path, resources)
         }
-        Ok(parsed)
-    })
+    }
 }
 
 fn scan_wrapped(
@@ -139,7 +117,7 @@ fn scan_wrapped(
     path: &Path,
     resources: ResourceLimits,
 ) -> Result<Option<ScanArchive>> {
-    scan_wrapped_with_cap(decoder, path, resources, MAX_SINGLE_STREAM_DECOMPRESSED_BYTES)
+    scan_wrapped_with_cap(decoder, path, resources, MAX_COMPRESSED_TAR_STREAM_BYTES)
 }
 
 fn scan_wrapped_with_cap(
@@ -159,37 +137,41 @@ fn scan_wrapped_with_cap(
     if let Some(error) = input.error.take() {
         return Err(error.into());
     }
-    if members.is_none() {
+    let Some((members, limit_exceeded)) = members else {
         return Ok(None);
-    }
+    };
     let completed = match members {
-        Some(ScanArchive::Original) => {
+        ScanArchive::Original => {
             // Retain the full capped stream when the TAR parser fails before
             // finding a complete member. A raw scan needs these exact bytes.
             io::copy(&mut input, &mut io::sink())?;
             let captured = raw.borrow_mut().take().expect("raw TAR fallback is still retained");
             Some(ScanArchive::Raw(captured.finish()?))
         }
-        outcome => outcome,
+        outcome => Some(outcome),
     };
     let bytes_read = input.bytes_read;
     drop(input);
 
-    // Drain any trailing padding/checksum bytes within the remaining
-    // decompression budget so a high-ratio compressed tail cannot burn CPU
-    // past the configured cap.
-    if let Some(cap) = resources.limit(max_stream_bytes) {
-        let remaining = cap.saturating_sub(bytes_read);
-        let mut bounded = decoder.take(remaining.saturating_add(1));
-        let drained = io::copy(&mut bounded, &mut io::sink())?;
-        if drained > remaining {
-            anyhow::bail!(
-                "compressed TAR stream {} exceeded {cap} byte decompression budget",
-                path.display()
-            );
+    // When a valid TAR member exceeded extraction limits we stopped early on
+    // purpose; do not decompress multi-GiB skipped payloads just to reach EOF.
+    if !limit_exceeded {
+        // Drain any trailing padding/checksum bytes within the remaining
+        // decompression budget so a high-ratio compressed tail cannot burn CPU
+        // past the configured cap.
+        if let Some(cap) = resources.limit(max_stream_bytes) {
+            let remaining = cap.saturating_sub(bytes_read);
+            let mut bounded = decoder.take(remaining.saturating_add(1));
+            let drained = io::copy(&mut bounded, &mut io::sink())?;
+            if drained > remaining {
+                anyhow::bail!(
+                    "compressed TAR stream {} exceeded {cap} byte decompression budget",
+                    path.display()
+                );
+            }
+        } else {
+            io::copy(decoder, &mut io::sink())?;
         }
-    } else {
-        io::copy(decoder, &mut io::sink())?;
     }
     Ok(completed)
 }
@@ -252,7 +234,7 @@ fn scan_members(
     path: &Path,
     resources: ResourceLimits,
     raw: &RefCell<Option<ScanArchiveBuffer>>,
-) -> Result<Option<ScanArchive>> {
+) -> Result<Option<(ScanArchive, bool)>> {
     let mut archive = Archive::new(reader);
     let mut members = Vec::new();
     let mut retained_memory = 0usize;
@@ -260,23 +242,26 @@ fn scan_members(
     let mut spill_len = 0u64;
     let mut total = 0u64;
     let mut truncated = false;
+    let mut limit_exceeded = false;
 
     let entries = match archive.entries() {
         Ok(entries) => entries,
         Err(error) => {
-            tracing::debug!(path = %path.display(), %error, "Failed to open TAR archive");
-            return Ok(Some(ScanArchive::Original));
+            log::debug!("Failed to open TAR archive path={} error={}", path.display(), error);
+            return Ok(Some((ScanArchive::Original, false)));
         }
     };
     for (index, entry) in entries.enumerate() {
         if resources.reached(index, MAX_TAR_ARCHIVE_ENTRIES) {
+            raw.borrow_mut().take();
             truncated = true;
+            limit_exceeded = true;
             break;
         }
         let mut entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                tracing::debug!(path = %path.display(), %error, "TAR archive ended early");
+                log::debug!("TAR archive ended early path={} error={}", path.display(), error);
                 truncated = true;
                 break;
             }
@@ -287,14 +272,18 @@ fn scan_members(
         let name = match entry.path() {
             Ok(name) => name.to_string_lossy().into_owned(),
             Err(error) => {
-                tracing::debug!(path = %path.display(), %error, "Failed to read TAR member name");
+                log::debug!(
+                    "Failed to read TAR member name path={} error={}",
+                    path.display(),
+                    error
+                );
                 truncated = true;
                 break;
             }
         };
         let member_path = Path::new(&name);
         if !is_safe_extract_path(member_path) {
-            tracing::debug!(path = %path.display(), member = %name, "Skipping unsafe TAR member path");
+            log::debug!("Skipping unsafe TAR member path path={} member={}", path.display(), name);
             continue;
         }
         if !can_be_file_path(member_path)
@@ -304,12 +293,15 @@ fn scan_members(
         }
 
         let size = entry.size();
-        if resources.exceeds(size, MAX_TAR_ENTRY_DECOMPRESSED_BYTES) {
+        if resources.exceeds(size, MAX_TAR_ENTRY_DECOMPRESSED_BYTES)
+            || resources.exceeds(size, MAX_TAR_DECOMPRESSED_BYTES.saturating_sub(total))
+        {
+            // A valid TAR member exceeds the extraction budget. Release any raw
+            // fallback buffer and stop reading immediately so oversized
+            // compressed entries are neither streamed to skip nor re-expanded.
+            raw.borrow_mut().take();
             truncated = true;
-            continue;
-        }
-        if resources.exceeds(size, MAX_TAR_DECOMPRESSED_BYTES.saturating_sub(total)) {
-            truncated = true;
+            limit_exceeded = true;
             break;
         }
 
@@ -339,7 +331,12 @@ fn scan_members(
                 return Err(error).with_context(|| format!("Failed to spill TAR member {name}"));
             }
             Err(TarMemberError::Read(error)) => {
-                tracing::debug!(path = %path.display(), member = %name, %error, "Failed to read TAR member");
+                log::debug!(
+                    "Failed to read TAR member path={} member={} error={}",
+                    path.display(),
+                    name,
+                    error
+                );
                 if released_raw {
                     return Ok(None);
                 }
@@ -355,8 +352,8 @@ fn scan_members(
         total = total.saturating_add(size);
     }
 
-    if truncated && members.is_empty() {
-        return Ok(Some(ScanArchive::Original));
+    if truncated && !limit_exceeded && members.is_empty() {
+        return Ok(Some((ScanArchive::Original, false)));
     }
     let members = members.into_iter().filter_map(move |(name, data)| {
         let data = match data {
@@ -370,10 +367,21 @@ fn scan_members(
                 match mapped {
                     Ok(mapped) => ScanArchiveData::Mapped(mapped),
                     Err(error) => {
-                        tracing::debug!(member = %name, %error, "Failed to map spilled TAR member");
+                        log::debug!(
+                            "Failed to map spilled TAR member member={} error={}",
+                            name,
+                            error
+                        );
                         let mut bytes = vec![0; len];
-                        if let Err(error) = file.seek(SeekFrom::Start(offset)).and_then(|_| file.read_exact(&mut bytes)) {
-                            tracing::debug!(member = %name, %error, "Failed to read spilled TAR member");
+                        if let Err(error) = file
+                            .seek(SeekFrom::Start(offset))
+                            .and_then(|_| file.read_exact(&mut bytes))
+                        {
+                            log::debug!(
+                                "Failed to read spilled TAR member member={} error={}",
+                                name,
+                                error
+                            );
                             return None;
                         }
                         ScanArchiveData::Bytes(bytes)
@@ -383,7 +391,7 @@ fn scan_members(
         };
         Some(ScanArchiveMember { name, data })
     });
-    Ok(Some(ScanArchive::Members(Box::new(members))))
+    Ok(Some((ScanArchive::Members(Box::new(members)), limit_exceeded)))
 }
 
 #[cfg(test)]
@@ -474,8 +482,10 @@ mod tests {
     #[test]
     fn scans_repeated_tar_members_as_distinct_occurrences() -> anyhow::Result<()> {
         let archive = archive_bytes()?;
-        let mut xz = Vec::new();
-        lzma_rs::xz_compress(&mut Cursor::new(&archive), &mut xz)?;
+        let mut xz_enc =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1))?;
+        xz_enc.write_all(&archive)?;
+        let xz = xz_enc.finish()?;
         for (label, bytes) in [
             ("input.tgz", gzip(&archive)?),
             ("input.tar.bz2", BZIP2_REPEATED_MEMBERS.to_vec()),
@@ -517,8 +527,10 @@ mod tests {
         let payload = vec![0; 2 * 1024 * 1024];
         header.set_size(payload.len() as u64);
         archive.append_data(&mut header, ".", payload.as_slice())?;
-        let mut xz = Vec::new();
-        lzma_rs::xz_compress(&mut Cursor::new(archive.into_inner()?), &mut xz)?;
+        let mut xz_enc =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1))?;
+        xz_enc.write_all(&archive.into_inner()?)?;
+        let xz = xz_enc.finish()?;
 
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -646,6 +658,37 @@ mod tests {
         let path = Path::new("input.tgz");
         assert!(scan_tar(&mut file, path, Default::default()).is_err());
         assert!(scan_tar_bytes(&compressed, path, Default::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_tar_member_stops_immediately_without_raw_fallback() -> anyhow::Result<()> {
+        // Craft a valid 512-byte USTAR header advertising a 2 GiB member
+        // (matching Helm corrupted_chart.tgz) followed by only 4 KiB of zeros.
+        // Bounded scanning must stop on the header without reading the body or
+        // returning a raw fallback stream.
+        let mut header = tar::Header::new_ustar();
+        header.set_path("test/Chart.yaml")?;
+        header.set_mode(0o644);
+        header.set_size(2 * 1024 * 1024 * 1024 - 1);
+        header.set_cksum();
+        let mut raw_tar = Vec::with_capacity(512 + 4096);
+        raw_tar.extend_from_slice(header.as_bytes());
+        raw_tar.resize(512 + 4096, 0);
+
+        let compressed = gzip(&raw_tar)?;
+        let path = Path::new("corrupted_chart.tgz");
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&compressed)?;
+        for archive in [
+            scan_tar(&mut file, path, Default::default())?,
+            scan_tar_bytes(&compressed, path, Default::default())?,
+        ] {
+            let Some(ScanArchive::Members(members)) = archive else {
+                panic!("expected bounded empty member stream, not raw fallback");
+            };
+            assert_eq!(members.count(), 0);
+        }
         Ok(())
     }
 }

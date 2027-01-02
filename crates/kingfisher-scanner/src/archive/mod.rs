@@ -2,6 +2,7 @@
 mod asar;
 pub mod decompress;
 pub mod limits;
+mod ole2;
 #[doc(hidden)]
 pub mod scan_tar;
 #[doc(hidden)]
@@ -14,6 +15,14 @@ use std::{
     fs::File,
     io::{self, Seek, SeekFrom, Write},
 };
+
+pub(super) trait ReadSeek: io::Read + Seek {}
+impl<T: io::Read + Seek + ?Sized> ReadSeek for T {}
+
+/// First bytes of a Java heap dump (HPROF). A member that starts with them is read in full
+/// instead of being cut at the aggregate archive budget, because the dump is parsed, not scanned
+/// as text, and its useful content lies anywhere in it.
+pub const HPROF_MAGIC: &[u8] = b"JAVA PROFILE 1.0.";
 
 /// Storage passed from a scan extractor to the matcher.
 #[doc(hidden)]

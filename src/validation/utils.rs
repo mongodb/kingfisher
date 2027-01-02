@@ -1,15 +1,9 @@
-use std::sync::LazyLock;
-
-use tl::{Node, ParserOptions};
-
 use crate::validation::SerializableCaptures;
 
 // Re-export from the scanner crate so the rest of this module can use it.
 pub use kingfisher_scanner::validation::{
-    check_url_resolvable, find_closest_variable, is_ssrf_safe_ip,
+    check_url_resolvable, check_url_resolvable_sync, find_closest_variable, is_ssrf_safe_ip,
 };
-
-static HTML_PARSER_OPTIONS: LazyLock<ParserOptions> = LazyLock::new(ParserOptions::default);
 
 fn collapse_whitespace(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -50,24 +44,44 @@ fn decode_common_html_entities(input: &str) -> String {
     decoded
 }
 
-const MAX_HTML_TRAVERSAL_DEPTH: usize = 128;
+fn is_skipped_html_tag(tag_name: &str) -> bool {
+    tag_name.eq_ignore_ascii_case("script")
+        || tag_name.eq_ignore_ascii_case("style")
+        || tag_name.eq_ignore_ascii_case("noscript")
+        || tag_name.eq_ignore_ascii_case("template")
+}
 
-fn extract_visible_text_from_html(input: &str) -> Option<String> {
-    let dom = tl::parse(input, *HTML_PARSER_OPTIONS).ok()?;
-    let parser = dom.parser();
+/// Find the byte index of the closing `>` of an HTML tag starting at `start` (pointing at `<`),
+/// ignoring `>` inside single- or double-quoted attribute values.
+fn find_html_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut quote: u8 = 0;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
 
-    let mut out = String::new();
-    let mut stack: Vec<(tl::NodeHandle, usize)> =
-        dom.children().iter().rev().map(|&h| (h, 0usize)).collect();
+fn strip_html_markup(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut skip_until: Option<&str> = None;
 
-    while let Some((handle, depth)) = stack.pop() {
-        let Some(node) = handle.get(parser) else {
-            continue;
-        };
-        match node {
-            Node::Raw(raw) => {
-                let chunk = raw.as_utf8_str();
-                let chunk = chunk.trim();
+    while i < bytes.len() {
+        let Some(rel_lt) = memchr::memchr(b'<', &bytes[i..]) else {
+            if skip_until.is_none() {
+                let chunk = input[i..].trim();
                 if !chunk.is_empty() {
                     if !out.is_empty() {
                         out.push(' ');
@@ -75,34 +89,63 @@ fn extract_visible_text_from_html(input: &str) -> Option<String> {
                     out.push_str(chunk);
                 }
             }
-            Node::Comment(_) => {}
-            Node::Tag(tag) => {
-                let name = tag.name().as_utf8_str();
-                if name.eq_ignore_ascii_case("script")
-                    || name.eq_ignore_ascii_case("style")
-                    || name.eq_ignore_ascii_case("noscript")
-                    || name.eq_ignore_ascii_case("template")
-                {
-                    continue;
+            break;
+        };
+
+        let lt = i + rel_lt;
+        if skip_until.is_none() && lt > i {
+            let chunk = input[i..lt].trim();
+            if !chunk.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
                 }
-                if depth >= MAX_HTML_TRAVERSAL_DEPTH {
-                    continue;
-                }
-                let start = stack.len();
-                for child in tag.children().top().iter() {
-                    stack.push((*child, depth + 1));
-                }
-                stack[start..].reverse();
+                out.push_str(chunk);
             }
         }
+
+        // HTML comment: `<!-- ... -->`
+        if bytes[lt..].starts_with(b"<!--") {
+            if let Some(end_rel) = input[lt + 4..].find("-->") {
+                i = lt + 4 + end_rel + 3;
+                continue;
+            }
+            break;
+        }
+
+        let Some(gt) = find_html_tag_end(bytes, lt) else {
+            // Unclosed `<`: emit literally when not inside a skipped element.
+            if skip_until.is_none() {
+                let chunk = input[lt..].trim();
+                if !chunk.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(chunk);
+                }
+            }
+            break;
+        };
+
+        let inside = input[lt + 1..gt].trim();
+        let is_closing = inside.starts_with('/');
+        let name_slice = inside.trim_start_matches('/');
+        let name_end = name_slice
+            .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .unwrap_or(name_slice.len());
+        let tag_name = &name_slice[..name_end];
+
+        if let Some(target) = skip_until {
+            if is_closing && tag_name.eq_ignore_ascii_case(target) {
+                skip_until = None;
+            }
+        } else if !is_closing && !inside.ends_with('/') && is_skipped_html_tag(tag_name) {
+            skip_until = Some(tag_name);
+        }
+
+        i = gt + 1;
     }
 
-    Some(collapse_whitespace(&decode_common_html_entities(&out)))
-}
-
-fn strip_html_markup(input: &str) -> String {
-    extract_visible_text_from_html(input)
-        .unwrap_or_else(|| collapse_whitespace(&decode_common_html_entities(input)))
+    collapse_whitespace(&decode_common_html_entities(&out))
 }
 
 /// Formats validation response text for report output.
@@ -166,7 +209,7 @@ pub fn process_captures(captures: &SerializableCaptures) -> Vec<(String, String,
 mod tests {
     use super::*;
     use crate::matcher::{SerializableCapture, SerializableCaptures};
-    use reqwest::Url;
+    use kingfisher_core::url::Url;
     use smallvec::smallvec;
 
     #[test]
@@ -376,18 +419,18 @@ mod tests {
         assert_eq!(rendered, "ééé");
     }
 
-    #[tokio::test]
-    async fn check_url_resolvable_blocks_localhost() {
+    #[test]
+    fn check_url_resolvable_blocks_localhost() {
         let url = Url::parse("https://localhost/path").unwrap();
-        let result = check_url_resolvable(&url, false).await;
+        let result = check_url_resolvable_sync(&url, false);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("SSRF protection"));
     }
 
-    #[tokio::test]
-    async fn check_url_resolvable_allows_localhost_when_opted_in() {
+    #[test]
+    fn check_url_resolvable_allows_localhost_when_opted_in() {
         let url = Url::parse("https://localhost/path").unwrap();
-        let result = check_url_resolvable(&url, true).await;
+        let result = check_url_resolvable_sync(&url, true);
         assert!(result.is_ok());
     }
 }

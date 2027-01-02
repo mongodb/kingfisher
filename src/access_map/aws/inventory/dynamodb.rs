@@ -2,21 +2,10 @@
 
 use std::mem;
 
-use aws_credential_types::attributes::AccountId;
-use aws_smithy_runtime_api::{
-    box_error::BoxError,
-    client::{
-        endpoint::{
-            EndpointFuture, EndpointResolverParams, ResolveEndpoint, error::ResolveEndpointError,
-        },
-        identity::Identity,
-    },
+use kingfisher_scanner::validation::aws_types::{
+    AccountId, AccountIdEndpointMode, BoxError, Document, Endpoint, EndpointAuthScheme,
+    EndpointResolverParams, Identity, ResolveEndpoint, ResolveEndpointError, SdkConfig,
 };
-use aws_smithy_types::{
-    Document,
-    endpoint::{Endpoint, EndpointAuthScheme},
-};
-use aws_types::{SdkConfig, endpoint_config::AccountIdEndpointMode};
 
 use super::endpoint::{endpoint_override, partition, valid_host_label, validated_region};
 
@@ -71,10 +60,10 @@ impl ResolveEndpoint for DynamoEndpoint {
         Ok(())
     }
 
-    fn resolve_endpoint<'a>(&'a self, params: &'a EndpointResolverParams) -> EndpointFuture<'a> {
+    fn resolve_endpoint(&self, params: &EndpointResolverParams) -> Result<Endpoint, BoxError> {
         let account =
             params.get_property::<ResolvedAccount>().and_then(|account| account.0.as_ref());
-        EndpointFuture::ready(self.resolve(account).map_err(Into::into))
+        self.resolve(account).map_err(Into::into)
     }
 }
 
@@ -150,7 +139,7 @@ fn custom_endpoint(
         && let Ok(partition) = partition(region)
         && let Ok(uri) = url.parse::<http::Uri>()
         && uri.query().is_none()
-        && let Ok(parsed) = url::Url::parse(&url)
+        && let Ok(parsed) = kingfisher_core::url::Url::parse(&url)
         && matches!(parsed.scheme(), "http" | "https")
         && uri.authority().is_some_and(|authority| {
             authority.as_str() == format!("dynamodb.{region}.{}", partition.dual_stack_dns_suffix)
@@ -185,19 +174,12 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use aws_credential_types::{
-        Credentials,
-        provider::{ProvideCredentials, SharedCredentialsProvider, future},
+    use http::StatusCode;
+    use kingfisher_scanner::validation::aws_types::{
+        ConnectorError, Credentials, CredentialsError, HttpConnector, HttpRequest, HttpResponse,
+        ProvideCredentials, Region, RetryConfig, SdkBody, SharedCredentialsProvider,
+        SharedHttpConnector, http_client_fn,
     };
-    use aws_smithy_runtime_api::{
-        client::{
-            http::{HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn},
-            orchestrator::{HttpRequest, HttpResponse},
-        },
-        http::StatusCode,
-    };
-    use aws_smithy_types::{body::SdkBody, retry::RetryConfig};
-    use aws_types::region::Region;
 
     use super::super::{super::json_inventory::LIST_TABLES, Client};
     use super::*;
@@ -211,13 +193,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn inventory_pages_route_and_sign_with_the_same_cached_identity() {
+    #[test]
+    fn inventory_pages_route_and_sign_with_the_same_cached_identity() {
         #[derive(Debug, Clone, Default)]
         struct Recorder(Arc<Mutex<Vec<HttpRequest>>>);
 
         impl HttpConnector for Recorder {
-            fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            fn call(&self, request: HttpRequest) -> Result<HttpResponse, ConnectorError> {
                 let mut requests = self.0.lock().unwrap();
                 let body = if requests.is_empty() {
                     r#"{"TableNames":["first"],"LastEvaluatedTableName":"first"}"#
@@ -225,10 +207,7 @@ mod tests {
                     r#"{"TableNames":["second"]}"#
                 };
                 requests.push(request);
-                HttpConnectorFuture::ready(Ok(HttpResponse::new(
-                    StatusCode::try_from(200).unwrap(),
-                    SdkBody::from(body),
-                )))
+                Ok(HttpResponse::new(StatusCode::try_from(200).unwrap(), SdkBody::from(body)))
             }
         }
 
@@ -236,18 +215,15 @@ mod tests {
         struct Provider(Arc<AtomicUsize>);
 
         impl ProvideCredentials for Provider {
-            fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
-            where
-                Self: 'a,
-            {
+            fn provide_credentials(&self) -> Result<Credentials, CredentialsError> {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                future::ProvideCredentials::ready(Ok(Credentials::builder()
+                Ok(Credentials::builder()
                     .access_key_id("AKIAIOSFODNN7EXAMPLE")
                     .secret_access_key("fixture-secret")
                     .session_token("fixture-session")
                     .account_id("123456789012")
                     .provider_name("test")
-                    .build()))
+                    .build())
             }
         }
 
@@ -262,9 +238,9 @@ mod tests {
             .retry_config(RetryConfig::disabled())
             .build();
         let client = Client::new(&config, LIST_TABLES);
-        let first = client.send(None).await.unwrap();
+        let first = client.send(None).unwrap();
         assert_eq!(first.items, ["first"]);
-        let second = client.send(first.next_token).await.unwrap();
+        let second = client.send(first.next_token).unwrap();
         assert_eq!(second.items, ["second"]);
         assert_eq!(second.next_token, None);
         assert_eq!(provider.0.load(Ordering::Relaxed), 1);
@@ -309,7 +285,7 @@ mod tests {
             params.set_property(identity.build().unwrap());
             endpoint.finalize_params(&mut params).unwrap();
             assert!(params.get_property::<Identity>().unwrap().data::<&str>().is_none());
-            assert_eq!(endpoint.resolve_endpoint(&params).await.unwrap().url(), url);
+            assert_eq!(endpoint.resolve_endpoint(&params).unwrap().url(), url);
         }
     }
 

@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use kingfisher::kingfisher_core::url::Url;
 use kingfisher::{
     cli::{
         GlobalArgs,
@@ -26,8 +27,6 @@ use kingfisher::{
     update::UpdateStatus,
 };
 use tempfile::TempDir;
-use tokio::runtime::Runtime;
-use url::Url;
 /// Helper function to determine exit code based on findings
 fn determine_exit_code(total_findings: usize, validated_findings: usize) -> i32 {
     if total_findings == 0 {
@@ -171,6 +170,7 @@ fn test_github_remote_scan() -> Result<()> {
             no_binary: true,
             exclude: Vec::new(), // Exclude patterns
             exclude_vendor: false,
+            exclude_tests: false,
             modified_after: None,
         },
         confidence: ConfidenceLevel::Medium,
@@ -202,6 +202,7 @@ fn test_github_remote_scan() -> Result<()> {
         no_inline_ignore: false,
         no_ignore_if_contains: false,
         no_safe_list: false,
+        ignore_expired_certs: false,
         view_report_port: 7890,
         view_report_address: "127.0.0.1".to_string(),
         validation_retries: 1,
@@ -242,17 +243,11 @@ fn test_github_remote_scan() -> Result<()> {
     };
     // Create in-memory datastore
     let datastore = Arc::new(Mutex::new(FindingsStore::new(clone_dir)));
-    // Create the runtime first
-    let runtime = Runtime::new().expect("Failed to create Tokio runtime");
     // Load rules
     let rules_db =
         Arc::new(load_and_record_rules(&scan_args, &datastore, global_args.use_progress())?);
     let update_status = UpdateStatus::default();
-    // Run the scan using runtime.block_on
-    runtime.block_on(async {
-        run_scan(&global_args, &scan_args, &rules_db, Arc::clone(&datastore), &update_status, false)
-            .await
-    })?;
+    run_scan(&global_args, &scan_args, &rules_db, Arc::clone(&datastore), &update_status, false)?;
     // Get scan results
     let ds = datastore.lock().unwrap();
     let matches = ds.get_matches();
@@ -271,7 +266,5 @@ fn test_github_remote_scan() -> Result<()> {
         "Test failed: Expected to find vulnerabilities (exit code >= 200), got exit code {}",
         exit_code
     );
-    // Drop the runtime explicitly here, outside of async context
-    drop(runtime);
     Ok(())
 }

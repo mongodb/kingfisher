@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use futures::{StreamExt, stream};
-use kingfisher_scanner::validation::limits::timeout;
-use reqwest::{Client, StatusCode, redirect::Policy};
+use kingfisher_scanner::validation::{
+    http_client::{self, Client, StatusCode, redirect::Policy},
+    limits::{run_bounded_unordered_sync, timeout_sync},
+};
 use serde_json::Value;
 
 use crate::access_map::{
@@ -92,18 +93,20 @@ struct ProbeResult {
 }
 
 /// Map a Google API key with a small, fixed set of read-only API probes.
-pub async fn map_access(api_key: &str) -> Result<AccessMapResult> {
+pub fn map_access(api_key: &str) -> Result<AccessMapResult> {
     if api_key.trim().is_empty() {
         return Err(anyhow!("Google API key cannot be empty"));
     }
 
     let client = probe_client()?;
-    let mut results = stream::iter(PROBES)
-        .map(|probe| probe_api_key(&client, api_key, probe))
-        .buffer_unordered(PROBE_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-    results.sort_unstable_by_key(|result| result.probe.service);
+    let mut results = Vec::with_capacity(PROBES.len());
+    run_bounded_unordered_sync(
+        PROBES.into_iter(),
+        PROBE_CONCURRENCY,
+        |probe| probe_api_key(&client, api_key, probe),
+        |result| results.push(result),
+    );
+    crate::util::sort_stable_by(&mut results, |a, b| a.probe.service.cmp(b.probe.service));
 
     build_access_map(results)
 }
@@ -111,7 +114,7 @@ pub async fn map_access(api_key: &str) -> Result<AccessMapResult> {
 /// Builds a redirect-free client for the API-key probes.
 ///
 /// The probes send the key in the query string or the `x-goog-api-key`
-/// header, and reqwest's cross-host redirect handling strips neither, so
+/// header, and cross-host redirect handling would not strip query parameters, so
 /// following a redirect could forward the credential to a different domain.
 /// The probes target fixed googleapis.com endpoints and gain nothing from
 /// redirects; an unexpected 3xx response classifies as inconclusive.
@@ -123,20 +126,22 @@ fn probe_client() -> Result<Client> {
         .context("Failed to build Google API-key probe client")
 }
 
-async fn probe_api_key(client: &Client, api_key: &str, probe: ApiKeyProbe) -> ProbeResult {
-    let request = async {
-        let request = client.get(probe.url);
+fn probe_api_key(client: &Client, api_key: &str, probe: ApiKeyProbe) -> ProbeResult {
+    let client = client.clone();
+    let api_key = api_key.to_owned();
+    let request = move || {
+        let request = client.get(probe.url).timeout(PROBE_TIMEOUT);
         let request = match probe.auth {
-            ApiKeyProbeAuth::QueryParameter => request.query(&[("key", api_key)]),
-            ApiKeyProbeAuth::Header => request.header("x-goog-api-key", api_key),
+            ApiKeyProbeAuth::QueryParameter => request.query(&[("key", api_key.as_str())]),
+            ApiKeyProbeAuth::Header => request.header("x-goog-api-key", api_key.as_str()),
         };
-        let response = request.send().await.map_err(|err| transport_reason(&err))?;
+        let response = request.send().map_err(|err| transport_reason(&err))?;
         let status = response.status();
-        let body = read_limited_body(response).await.map_err(|err| transport_reason(&err))?;
+        let body = read_limited_body(response).map_err(|err| transport_reason(&err))?;
         Ok::<_, &'static str>((status, body))
     };
 
-    match timeout(PROBE_TIMEOUT, request).await {
+    match timeout_sync(PROBE_TIMEOUT, request) {
         Ok(Ok((status, body))) => classify_response(probe, status, &body),
         Ok(Err(reason)) => ProbeResult {
             probe,
@@ -155,21 +160,11 @@ async fn probe_api_key(client: &Client, api_key: &str, probe: ApiKeyProbe) -> Pr
     }
 }
 
-async fn read_limited_body(response: reqwest::Response) -> reqwest::Result<Vec<u8>> {
-    let mut body = Vec::new();
-    let mut chunks = response.bytes_stream();
-    while let Some(chunk) = chunks.next().await {
-        let chunk = chunk?;
-        let remaining = MAX_RESPONSE_BODY.saturating_sub(body.len());
-        if remaining == 0 {
-            break;
-        }
-        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-    }
-    Ok(body)
+fn read_limited_body(response: http_client::Response) -> Result<Vec<u8>, http_client::Error> {
+    response.read_limited(MAX_RESPONSE_BODY)
 }
 
-fn transport_reason(error: &reqwest::Error) -> &'static str {
+fn transport_reason(error: &http_client::Error) -> &'static str {
     if error.is_timeout() {
         "timeout"
     } else if error.is_connect() {
@@ -314,13 +309,12 @@ fn build_access_map(results: Vec<ProbeResult>) -> Result<AccessMapResult> {
         })
         .collect();
 
-    let mut principal_attributes = BTreeMap::from([
-        ("accepted_probe_count".into(), accepted.len().to_string()),
-        ("inconclusive_probe_count".into(), inconclusive_count.to_string()),
-        ("invalid_probe_count".into(), invalid_count.to_string()),
-        ("probe_count".into(), results.len().to_string()),
-        ("restricted_probe_count".into(), restricted_count.to_string()),
-    ]);
+    let mut principal_attributes = BTreeMap::new();
+    principal_attributes.insert("accepted_probe_count".into(), accepted.len().to_string());
+    principal_attributes.insert("inconclusive_probe_count".into(), inconclusive_count.to_string());
+    principal_attributes.insert("invalid_probe_count".into(), invalid_count.to_string());
+    principal_attributes.insert("probe_count".into(), results.len().to_string());
+    principal_attributes.insert("restricted_probe_count".into(), restricted_count.to_string());
     if let Some(project) = project.as_ref() {
         principal_attributes.insert("project_id".into(), project.clone());
     }

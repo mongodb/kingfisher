@@ -13,7 +13,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{delete, get},
 };
-use kingfisher_rules::{Confidence, Rules};
+use kingfisher_rules::{Confidence, Rules, liquid};
 use kingfisher_scanner::{Revoker, RulesDatabase, Scanner, ValidationOutcome, Validator};
 
 #[tokio::test]
@@ -146,7 +146,7 @@ validate = '''{result: "valid", analysis: {id: "12345", username: "user", privat
     // Built-in capabilities are deliberately not imported from custom TOML.
     validation.capabilities.access_map =
         Some(serde_json::from_value(serde_json::json!({"handler":"github"})).unwrap());
-    let client = reqwest::Client::new();
+    let client = kingfisher_scanner::validation::http_client::Client::new();
     let parser = liquid::ParserBuilder::with_stdlib().build().unwrap();
     let globals =
         liquid::object!({"TOKEN": "token_abcdefgh12345678", "INDEX": "1", "REGION": "us"});
@@ -218,7 +218,10 @@ async fn explicit_analysis_obeys_transport_policy_deadline_and_snapshot_redactio
     let short = Validator::builder()
         // Isolate the total analysis deadline from reqwest's own request timer.
         .client(
-            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap(),
+            kingfisher_scanner::validation::http_client::Client::builder()
+                .redirect(kingfisher_scanner::validation::http_client::redirect::Policy::none())
+                .build()
+                .unwrap(),
         )
         .timeout(Duration::from_millis(200))
         .allow_internal_ips(true)

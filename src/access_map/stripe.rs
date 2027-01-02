@@ -1,8 +1,6 @@
 use anyhow::Result;
-use reqwest::{Client, header};
-use tracing::warn;
-
-use crate::cli::commands::access_map::AccessMapArgs;
+use kingfisher_scanner::validation::http_client::{Client, header};
+use log::warn;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
@@ -20,22 +18,12 @@ struct StripeAccount {
     payouts_enabled: Option<bool>,
 }
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = super::read_credential_file(
-        args,
-        "Stripe token",
-        "Stripe access-map requires a validated token from scan results",
-    )?;
-
-    map_access_from_token(&token).await
-}
-
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     let client = super::build_http_client("Stripe", None)?;
 
     let key_type = classify_key_prefix(token);
 
-    let account = fetch_account(&client, token).await?;
+    let account = fetch_account(&client, token)?;
 
     let account_id = account.id.clone().unwrap_or_else(|| "unknown".to_string());
     let business_name = account.business_name.clone();
@@ -83,7 +71,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
         ];
 
         for (endpoint, scope_name) in probes {
-            match probe_endpoint(&client, token, endpoint).await {
+            match probe_endpoint(&client, token, endpoint) {
                 Ok(true) => {
                     detected_scopes.push(scope_name.to_string());
                     let risk = classify_scope(scope_name);
@@ -195,7 +183,7 @@ pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     })
 }
 
-async fn fetch_account(client: &Client, token: &str) -> Result<StripeAccount> {
+fn fetch_account(client: &Client, token: &str) -> Result<StripeAccount> {
     let v = super::bearer_get_json(
         client,
         &format!("{STRIPE_API}/v1/account"),
@@ -203,8 +191,7 @@ async fn fetch_account(client: &Client, token: &str) -> Result<StripeAccount> {
         "Stripe access-map: failed to fetch account info",
         "Stripe access-map: account lookup failed with",
         "Stripe access-map: invalid account JSON",
-    )
-    .await?;
+    )?;
     Ok(StripeAccount {
         id: super::json_string(&v, "id"),
         business_name: v.get("business_profile").and_then(|bp| super::json_string(bp, "name")),
@@ -215,13 +202,12 @@ async fn fetch_account(client: &Client, token: &str) -> Result<StripeAccount> {
     })
 }
 
-async fn probe_endpoint(client: &Client, token: &str, endpoint: &str) -> Result<bool> {
+fn probe_endpoint(client: &Client, token: &str, endpoint: &str) -> Result<bool> {
     let req = client
         .get(format!("{STRIPE_API}{endpoint}"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::ACCEPT, "application/json");
-    let (status, _, _) =
-        super::send_for_bytes(req, "Stripe access-map: probe request failed").await?;
+    let (status, _, _) = super::send_for_bytes(req, "Stripe access-map: probe request failed")?;
     Ok(status.is_success())
 }
 

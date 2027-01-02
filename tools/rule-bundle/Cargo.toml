@@ -28,3 +28,6 @@ webpki-root-certs = { version = "1.0.12", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kingfisher_rules_bundled_assets)'] }

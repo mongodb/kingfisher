@@ -5,7 +5,7 @@ use kingfisher_scanner::validation::{
     bson_lite::BsonDoc,
     mongodb::{MongoClient, MongoConnectOptions},
 };
-use tracing::{debug, warn};
+use log::{debug, warn};
 
 use crate::cli::commands::access_map::AccessMapArgs;
 
@@ -18,7 +18,7 @@ const CONNECT_TIMEOUT_MS: u64 = 5_000;
 const SELECT_TIMEOUT_MS: u64 = 5_000;
 
 /// Entry point when invoked via `kingfisher access-map mongodb <CREDENTIAL>`.
-pub(super) async fn map_access_with_policy(
+pub(super) fn map_access_with_policy(
     args: &AccessMapArgs,
     lax_tls: bool,
     allow_internal_ips: bool,
@@ -29,16 +29,16 @@ pub(super) async fn map_access_with_policy(
         "MongoDB access-map requires a credential file containing the connection URI",
     )?;
     let uri = raw.trim().to_string();
-    map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips).await
+    map_access_from_uri_with_policy(&uri, lax_tls, allow_internal_ips)
 }
 
 /// Map access for a MongoDB connection URI with explicit TLS and SSRF policy.
-pub(super) async fn map_access_from_uri_with_policy(
+pub(super) fn map_access_from_uri_with_policy(
     uri: &str,
     lax_tls: bool,
     allow_internal_ips: bool,
 ) -> Result<AccessMapResult> {
-    let mut client = connect(uri, lax_tls, allow_internal_ips).await?;
+    let mut client = connect(uri, lax_tls, allow_internal_ips)?;
 
     let mut risk_notes: Vec<String> = Vec::new();
 
@@ -47,14 +47,14 @@ pub(super) async fn map_access_from_uri_with_policy(
     conn_cmd.insert("connectionStatus", 1i32);
     conn_cmd.insert("showPrivileges", true);
     let conn_status =
-        run_admin_command(&mut client, conn_cmd).await.context("Failed to get connectionStatus")?;
+        run_admin_command(&mut client, conn_cmd).context("Failed to get connectionStatus")?;
 
     let (username, auth_db, auth_roles, auth_privileges) = parse_connection_status(&conn_status);
 
     // ── 2. Server info (read-only) ───────────────────────────────────────────
     let mut build_info_cmd = BsonDoc::new();
     build_info_cmd.insert("buildInfo", 1i32);
-    let server_version = match run_admin_command(&mut client, build_info_cmd).await {
+    let server_version = match run_admin_command(&mut client, build_info_cmd) {
         Ok(doc) => doc.get_str("version").unwrap_or("unknown").to_string(),
         Err(e) => {
             debug!("MongoDB access-map: buildInfo failed: {e}");
@@ -69,7 +69,7 @@ pub(super) async fn map_access_from_uri_with_policy(
     list_dbs_cmd.insert("listDatabases", 1i32);
     list_dbs_cmd.insert("nameOnly", false);
     list_dbs_cmd.insert("$readPreference", read_pref);
-    let databases = match run_admin_command(&mut client, list_dbs_cmd).await {
+    let databases = match run_admin_command(&mut client, list_dbs_cmd) {
         Ok(doc) => parse_database_list(&doc),
         Err(e) => {
             warn!("MongoDB access-map: listDatabases failed: {e}");
@@ -81,7 +81,7 @@ pub(super) async fn map_access_from_uri_with_policy(
     // ── 4. For each database, list collections (read-only) ───────────────────
     let mut collection_resources = Vec::new();
     for db_info in &databases {
-        match list_collections(&mut client, &db_info.name).await {
+        match list_collections(&mut client, &db_info.name) {
             Ok(colls) => {
                 for coll in colls {
                     collection_resources.push(CollectionInfo {
@@ -241,8 +241,8 @@ pub(super) async fn map_access_from_uri_with_policy(
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-async fn connect(uri: &str, lax_tls: bool, allow_internal_ips: bool) -> Result<MongoClient> {
-    MongoClient::connect(
+fn connect(uri: &str, lax_tls: bool, allow_internal_ips: bool) -> Result<MongoClient> {
+    MongoClient::connect_sync(
         uri,
         MongoConnectOptions {
             force_lax_tls: lax_tls,
@@ -252,12 +252,11 @@ async fn connect(uri: &str, lax_tls: bool, allow_internal_ips: bool) -> Result<M
             allow_internal_ips,
         },
     )
-    .await
     .context("Failed to connect to MongoDB")
 }
 
-async fn run_admin_command(client: &mut MongoClient, command: BsonDoc) -> Result<BsonDoc> {
-    client.run_command("admin", command).await.context("MongoDB admin command failed")
+fn run_admin_command(client: &mut MongoClient, command: BsonDoc) -> Result<BsonDoc> {
+    client.run_command_sync("admin", command).context("MongoDB admin command failed")
 }
 
 #[derive(Debug, Default)]
@@ -372,8 +371,7 @@ fn effective_collection_actions(
         })
         .flat_map(|privilege| privilege.actions.iter().cloned())
         .collect();
-    actions.sort();
-    actions.dedup();
+    kingfisher_core::sort_dedup(&mut actions);
     actions
 }
 
@@ -396,17 +394,14 @@ fn parse_database_list(doc: &BsonDoc) -> Vec<DatabaseInfo> {
         .collect()
 }
 
-async fn list_collections(
-    client: &mut MongoClient,
-    db_name: &str,
-) -> Result<Vec<RawCollectionInfo>> {
+fn list_collections(client: &mut MongoClient, db_name: &str) -> Result<Vec<RawCollectionInfo>> {
     let mut read_pref = BsonDoc::new();
     read_pref.insert("mode", "secondaryPreferred");
     let mut cmd = BsonDoc::new();
     cmd.insert("listCollections", 1i32);
     cmd.insert("nameOnly", false);
     cmd.insert("$readPreference", read_pref);
-    let result = client.run_command(db_name, cmd).await.context("listCollections failed")?;
+    let result = client.run_command_sync(db_name, cmd).context("listCollections failed")?;
 
     let cursor = match result.get_document("cursor") {
         Ok(c) => c,

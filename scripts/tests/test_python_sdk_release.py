@@ -191,7 +191,7 @@ class MaturinDownloadTests(unittest.TestCase):
     def container_environment(self, workspace):
         workflow = (ROOT / ".github/workflows/python-sdk.yml").read_text(encoding="utf-8")
         build = workflow.split("      - name: Build portable Linux wheel\n", 1)[1]
-        build = build.split("      # manylinux builds", 1)[0]
+        build = build.split("      - name: Build macOS wheel", 1)[0]
         self.assertIn("if: runner.os == 'Linux'", build)
         self.assertIn("PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b", build)
         self.assertIn("manylinux: '2_28'", build)
@@ -201,10 +201,9 @@ class MaturinDownloadTests(unittest.TestCase):
         self.assertIsNotNone(folded)
         options = " ".join(line.strip() for line in folded.group(1).splitlines())
         options = action_string_argv(options.replace("${{ github.workspace }}", workspace.as_posix()))
-        self.assertEqual(options[::2], ["-e"] * 4)
+        self.assertEqual(options[::2], ["-e"] * 3)
         environment = dict(option.split("=", 1) for option in options[1::2])
         self.assertEqual(environment, {
-            "VECTORSCAN_BUILD_FROM_SOURCE": "1",
             "CARGO_PROFILE_RELEASE_PANIC": "unwind",
             "CARGO_PROFILE_RELEASE_LTO": "false",
             "CURL_HOME": (workspace / ".github/maturin-curl").as_posix(),

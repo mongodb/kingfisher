@@ -4,81 +4,22 @@
 //! All adapters share one cumulative work budget across a request's template renders.
 
 use std::cell::RefCell;
-use std::sync::{
-    Arc, LazyLock, RwLock,
-    atomic::{AtomicBool, Ordering},
+use std::sync::{LazyLock, RwLock};
+
+use aws_lc_rs::{
+    digest::{self, SHA384, SHA512},
+    hmac::{self, HMAC_SHA512},
 };
-
-use rustc_hash::FxHashMap;
-
 use base64::{Engine, engine::general_purpose::STANDARD};
-use hmac::{Hmac, KeyInit, Mac};
-use liquid_core::{
-    Error, Expression, Filter, FilterReflection, ParseFilter, Result, Runtime, Value, ValueView,
-    parser::ParameterReflection,
-};
-use sha2::{Digest, Sha384, Sha512};
+use kingfisher_core::fx_hash::FxHashMap;
 use zeroize::Zeroizing;
 
 use super::{eval_int_arg, eval_opt_str_arg, eval_str_arg, parse_positional_args};
 use crate::crypto;
-
-const PARAM_CURVE: ParameterReflection = ParameterReflection {
-    name: "curve",
-    description: "Curve: P-256, P-384, or X25519",
-    is_optional: false,
+use crate::liquid::{
+    self, Error, Expression, Filter, FilterArguments, ParseFilter, Result, Runtime, Value,
+    ValueView,
 };
-const PARAM_KEY: ParameterReflection =
-    ParameterReflection { name: "key", description: "Key material", is_optional: false };
-const PARAM_SIG: ParameterReflection =
-    ParameterReflection { name: "signature", description: "Base64 signature", is_optional: false };
-const PARAM_FORMAT: ParameterReflection = ParameterReflection {
-    name: "format",
-    description: "Signature format: p1363 (default) or der",
-    is_optional: true,
-};
-const PARAM_NONCE: ParameterReflection = ParameterReflection {
-    name: "nonce",
-    description: "Base64 nonce (12 bytes)",
-    is_optional: false,
-};
-const PARAM_AAD: ParameterReflection = ParameterReflection {
-    name: "aad",
-    description: "Base64 associated data (default empty)",
-    is_optional: true,
-};
-const PARAM_SALT: ParameterReflection =
-    ParameterReflection { name: "salt", description: "Base64 salt", is_optional: false };
-const PARAM_INFO: ParameterReflection =
-    ParameterReflection { name: "info", description: "Base64 info", is_optional: false };
-const PARAM_LENGTH: ParameterReflection = ParameterReflection {
-    name: "length",
-    description: "Output length in bytes",
-    is_optional: false,
-};
-const PARAM_ITERS: ParameterReflection = ParameterReflection {
-    name: "iterations",
-    description: "Iteration count (1..1000000)",
-    is_optional: false,
-};
-const PARAM_OTHER: ParameterReflection = ParameterReflection {
-    name: "other",
-    description: "Base64 value to compare",
-    is_optional: false,
-};
-
-const PARAMS_CURVE: &[ParameterReflection] = &[PARAM_CURVE];
-const PARAMS_ECDH: &[ParameterReflection] = &[PARAM_KEY, PARAM_CURVE];
-const PARAMS_ECDSA_SIGN: &[ParameterReflection] = &[PARAM_KEY, PARAM_CURVE, PARAM_FORMAT];
-const PARAMS_ECDSA_VERIFY: &[ParameterReflection] =
-    &[PARAM_KEY, PARAM_SIG, PARAM_CURVE, PARAM_FORMAT];
-const PARAMS_AES_GCM: &[ParameterReflection] = &[PARAM_KEY, PARAM_NONCE, PARAM_AAD];
-const PARAMS_HKDF: &[ParameterReflection] = &[PARAM_SALT, PARAM_INFO, PARAM_LENGTH];
-const PARAMS_PBKDF2: &[ParameterReflection] = &[PARAM_SALT, PARAM_ITERS, PARAM_LENGTH];
-const PARAMS_KEY: &[ParameterReflection] = &[PARAM_KEY];
-const PARAMS_ED25519_VERIFY: &[ParameterReflection] = &[PARAM_KEY, PARAM_SIG];
-const PARAMS_LENGTH: &[ParameterReflection] = &[PARAM_LENGTH];
-const PARAMS_OTHER: &[ParameterReflection] = &[PARAM_OTHER];
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum CryptoFilterKind {
@@ -136,55 +77,20 @@ impl CryptoFilterKind {
             Self::EcdsaVerify => (3, 4),
         }
     }
-
-    const fn params(self) -> &'static [ParameterReflection] {
-        match self {
-            Self::Ed25519PublicKey | Self::Sha384Hex | Self::Sha512Hex => &[],
-            Self::EcPublicKey => PARAMS_CURVE,
-            Self::Ecdh => PARAMS_ECDH,
-            Self::EcdsaSign => PARAMS_ECDSA_SIGN,
-            Self::EcdsaVerify => PARAMS_ECDSA_VERIFY,
-            Self::AesGcmEncrypt | Self::AesGcmDecrypt => PARAMS_AES_GCM,
-            Self::HkdfSha256 => PARAMS_HKDF,
-            Self::Pbkdf2Sha256 => PARAMS_PBKDF2,
-            Self::Ed25519Sign | Self::HmacSha512 => PARAMS_KEY,
-            Self::Ed25519Verify => PARAMS_ED25519_VERIFY,
-            Self::RandomBytes => PARAMS_LENGTH,
-            Self::ConstantTimeEq => PARAMS_OTHER,
-        }
-    }
 }
 
 #[derive(Clone)]
 pub(super) struct CryptoFilterParser(pub(super) CryptoFilterKind);
 
-impl FilterReflection for CryptoFilterParser {
+impl ParseFilter for CryptoFilterParser {
     fn name(&self) -> &str {
         self.0.name()
     }
 
-    fn description(&self) -> &str {
-        self.0.name()
-    }
-
-    fn positional_parameters(&self) -> &'static [ParameterReflection] {
-        self.0.params()
-    }
-
-    fn keyword_parameters(&self) -> &'static [ParameterReflection] {
-        &[]
-    }
-}
-
-impl ParseFilter for CryptoFilterParser {
-    fn parse(&self, args: liquid_core::parser::FilterArguments<'_>) -> Result<Box<dyn Filter>> {
+    fn parse(&self, args: FilterArguments) -> Result<Box<dyn Filter>> {
         let (min, max) = self.0.arity();
         let parsed = parse_positional_args(args, self.0.name(), min, max)?;
         Ok(Box::new(CryptoFilter { kind: self.0, args: parsed }))
-    }
-
-    fn reflection(&self) -> &dyn FilterReflection {
-        self
     }
 }
 
@@ -264,14 +170,34 @@ impl TemplateWorkBudget {
     }
 }
 
-fn charge(runtime: &dyn Runtime, filter: &str, data_len: usize, extra: u64) -> Result<()> {
+/// Ensure standalone `Template::render` calls have a fresh render-wide budget
+/// while preserving any caller-installed [`TemplateWorkBudget`].
+pub(crate) fn with_render_budget<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let already_active = REQUEST_BUDGET.with(|budget| budget.borrow().is_some());
+    if already_active {
+        return f();
+    }
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            REQUEST_BUDGET.with(|budget| {
+                budget.replace(None);
+            });
+        }
+    }
+    REQUEST_BUDGET.with(|budget| budget.replace(Some(crypto::WorkBudget::default())));
+    let _clear = Clear;
+    f()
+}
+
+fn charge(_runtime: &Runtime<'_>, filter: &str, data_len: usize, extra: u64) -> Result<()> {
     REQUEST_BUDGET
         .with(|budget| {
             if let Some(budget) = budget.borrow_mut().as_mut() {
                 budget.charge(data_len, extra)
             } else {
-                // Standalone renders still share a budget across all calls, including loops.
-                runtime.registers().get_mut::<crypto::WorkBudget>().charge(data_len, extra)
+                // Direct filter calls outside Template::render still enforce per-call bounds.
+                crypto::WorkBudget::default().charge(data_len, extra)
             }
         })
         .map_err(|_| error(filter, "cryptographic work budget exceeded"))
@@ -295,7 +221,7 @@ fn bool_result(result: anyhow::Result<bool>, filter: &str) -> Result<Value> {
 }
 
 impl Filter for CryptoFilter {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
+    fn evaluate(&self, input: &dyn ValueView, runtime: &Runtime<'_>) -> Result<Value> {
         let filter = self.kind.name();
         let arg_str = |idx: usize| -> Result<String> {
             eval_str_arg(&self.args[idx], runtime).map_err(|_| argument_error(filter))
@@ -471,21 +397,26 @@ impl Filter for CryptoFilter {
             CryptoFilterKind::Sha384Hex => {
                 let input = input.to_kstr();
                 charge(runtime, filter, input.len(), 0)?;
-                Ok(Value::scalar(hex::encode(Sha384::digest(input.as_bytes()))))
+                Ok(Value::scalar(kingfisher_core::hex::encode(digest::digest(
+                    &SHA384,
+                    input.as_bytes(),
+                ))))
             }
             CryptoFilterKind::Sha512Hex => {
                 let input = input.to_kstr();
                 charge(runtime, filter, input.len(), 0)?;
-                Ok(Value::scalar(hex::encode(Sha512::digest(input.as_bytes()))))
+                Ok(Value::scalar(kingfisher_core::hex::encode(digest::digest(
+                    &SHA512,
+                    input.as_bytes(),
+                ))))
             }
             CryptoFilterKind::HmacSha512 => {
                 let key_str = arg_str(0)?;
                 let input = input.to_kstr();
                 charge(runtime, filter, key_str.len() + input.len(), 0)?;
-                let mut mac = Hmac::<Sha512>::new_from_slice(key_str.as_bytes())
-                    .map_err(|_| argument_error(filter))?;
-                mac.update(input.as_bytes());
-                Ok(Value::scalar(STANDARD.encode(mac.finalize().into_bytes())))
+                let tag =
+                    hmac::sign(&hmac::Key::new(HMAC_SHA512, key_str.as_bytes()), input.as_bytes());
+                Ok(Value::scalar(STANDARD.encode(tag.as_ref())))
             }
         }
     }
@@ -555,100 +486,13 @@ pub fn template_uses_crypto_filters(template: &str) -> bool {
 }
 
 fn classify_crypto_filters(template: &str) -> bool {
-    let found = Arc::new(AtomicBool::new(false));
-    // Liquid's standalone lexer is private. A non-rendered custom block exposes its public
-    // TagBlock/BlockElement tokenizer, including whitespace control and multiline syntax.
-    // Neither wrapper delimiter may occur in the original source (even inside comments).
-    let mut start_tag = "__kingfisher_crypto_classifier".to_owned();
-    while template.contains(&start_tag) {
-        start_tag.push('_');
-    }
-    let end_tag = format!("end{start_tag}");
-    let source = format!("{{% {start_tag} %}}{template}{{% {end_tag} %}}");
-    let classifier = CryptoFilterClassifier { start_tag, end_tag, found: Arc::clone(&found) };
-    let parser = liquid::ParserBuilder::with_stdlib().block(classifier).build().unwrap();
-    // Parsing errors do not erase crypto applications already recognized. In particular,
-    // classification never invokes a filter parser that could reject missing arguments.
-    let _ = parser.parse(&source);
-    found.load(Ordering::Relaxed)
-}
-
-#[derive(Clone)]
-struct CryptoFilterClassifier {
-    start_tag: String,
-    end_tag: String,
-    found: Arc<AtomicBool>,
-}
-
-impl liquid_core::parser::BlockReflection for CryptoFilterClassifier {
-    fn start_tag(&self) -> &str {
-        &self.start_tag
-    }
-
-    fn end_tag(&self) -> &str {
-        &self.end_tag
-    }
-
-    fn description(&self) -> &str {
-        "Non-rendered cryptographic filter classifier"
-    }
-}
-
-impl liquid_core::parser::ParseBlock for CryptoFilterClassifier {
-    fn parse(
-        &self,
-        mut arguments: liquid_core::parser::TagTokenIter<'_>,
-        mut block: liquid_core::parser::TagBlock<'_, '_>,
-        options: &liquid_core::parser::Language,
-    ) -> Result<Box<dyn liquid_core::Renderable>> {
-        use liquid_core::parser::BlockElement;
-
-        arguments.expect_nothing()?;
-        let mut malformed = String::new();
-        while let Some(element) = block.next()? {
-            match element {
-                BlockElement::Invalid(invalid) => malformed.push_str(invalid.as_str()),
-                BlockElement::Raw(raw) => {
-                    if !malformed.is_empty() {
-                        malformed.push_str(raw.as_str());
-                    }
-                }
-                element => {
-                    if filter_application_in(&malformed) {
-                        self.found.store(true, Ordering::Relaxed);
-                    }
-                    malformed.clear();
-                    match element {
-                        BlockElement::Expression(expression) => {
-                            if filter_application_in(expression.as_str()) {
-                                self.found.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        BlockElement::Tag(tag) if matches!(tag.name(), "raw" | "comment") => {
-                            // Delegate ignored-block semantics (including nested comments and
-                            // raw blocks inside comments) to Liquid, not a parallel hand grammar.
-                            tag.parse(&mut block, options)?;
-                        }
-                        BlockElement::Tag(tag) => {
-                            if filter_application_in(tag.as_str()) {
-                                self.found.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-            }
+    let mut found = false;
+    liquid::scan_executable_elements(template, |element| {
+        if !found && filter_application_in(element) {
+            found = true;
         }
-        if filter_application_in(&malformed) {
-            self.found.store(true, Ordering::Relaxed);
-        }
-        block.assert_empty();
-        Ok(Box::new(liquid_core::runtime::Template::new(Vec::new())))
-    }
-
-    fn reflection(&self) -> &dyn liquid_core::parser::BlockReflection {
-        self
-    }
+    });
+    found
 }
 
 /// Recognize filter-name tokens only inside an output/tag element supplied by Liquid.
@@ -699,9 +543,8 @@ pub(super) fn register_all(mut builder: liquid::ParserBuilder) -> liquid::Parser
 
 #[cfg(test)]
 mod tests {
-    use liquid::object;
-
     use super::*;
+    use crate::liquid::object;
 
     fn render(source: &str, globals: &liquid::Object) -> Result<String> {
         crate::liquid_filters::register_all(liquid::ParserBuilder::with_stdlib())
@@ -713,7 +556,7 @@ mod tests {
     }
 
     fn b64hex(value: &str) -> String {
-        STANDARD.encode(hex::decode(value).unwrap())
+        STANDARD.encode(kingfisher_core::hex::decode(value).unwrap())
     }
 
     #[test]
@@ -982,7 +825,8 @@ mod tests {
                 args: vec![text(marker)],
             }),
         ];
-        let runtime = liquid_core::runtime::RuntimeBuilder::new().build();
+        let empty_globals = liquid::Object::new();
+        let runtime = Runtime::new(&empty_globals);
         for filter in cases {
             let error =
                 filter.evaluate(&Value::scalar(encoded.clone()), &runtime).unwrap_err().to_string();
@@ -1134,6 +978,7 @@ mod tests {
 
     #[test]
     fn ec_key_arguments_accept_pem_text() {
+        use crate::crypto::pem;
         use aws_lc_rs::agreement;
         use aws_lc_rs::encoding::{AsDer, EcPrivateKeyRfc5915Der, PublicKeyX509Der};
 

@@ -1,11 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, bail};
-use dashmap::DashMap;
-use tokio::{
-    sync::Mutex,
-    time::{Instant, sleep_until},
-};
+use kingfisher_core::fx_hash::FxHashMap;
+use parking_lot::{Mutex, RwLock};
 
 use crate::rules::rule::Validation;
 
@@ -15,7 +15,7 @@ const DEFAULT_BUCKET: &str = "__default__";
 pub struct ValidationRateLimiter {
     default_rps: Option<f64>,
     per_rule: Vec<(String, f64)>,
-    next_allowed: Arc<DashMap<String, Arc<Mutex<Instant>>>>,
+    next_allowed: Arc<RwLock<FxHashMap<String, Arc<Mutex<Instant>>>>>,
 }
 
 pub struct RuleRequestGate<'a> {
@@ -25,7 +25,17 @@ pub struct RuleRequestGate<'a> {
 
 impl kingfisher_scanner::validation::engine::HttpRequestGate for RuleRequestGate<'_> {
     fn wait(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(self.limiter.wait_for_rule(self.rule_id))
+        Box::pin(async move {
+            self.limiter.wait_for_rule(self.rule_id);
+        })
+    }
+
+    fn wait_sync(&self) {
+        self.limiter.wait_for_rule(self.rule_id);
+    }
+
+    fn wait_sync_until(&self, deadline: Option<Instant>) -> bool {
+        self.limiter.wait_for_rule_until(self.rule_id, deadline)
     }
 }
 
@@ -46,32 +56,50 @@ impl ValidationRateLimiter {
             return Ok(None);
         }
 
-        Ok(Some(Self { default_rps, per_rule: normalized, next_allowed: Arc::new(DashMap::new()) }))
+        Ok(Some(Self {
+            default_rps,
+            per_rule: normalized,
+            next_allowed: Arc::new(RwLock::new(FxHashMap::default())),
+        }))
     }
 
     pub fn effective_rps(&self, rule_id: &str) -> Option<f64> {
         self.effective_limit(rule_id).map(|(_, rps)| rps)
     }
 
-    pub async fn wait_for_rule(&self, rule_id: &str) {
+    pub fn wait_for_rule(&self, rule_id: &str) {
+        let _ = self.wait_for_rule_until(rule_id, None);
+    }
+
+    pub fn wait_for_rule_until(&self, rule_id: &str, deadline: Option<Instant>) -> bool {
         let Some((bucket, rps)) = self.effective_limit(rule_id) else {
-            return;
+            return deadline.is_none_or(|d| Instant::now() < d);
         };
 
         let interval = Duration::from_secs_f64(1.0 / rps);
-        let gate = self
-            .next_allowed
-            .entry(bucket)
-            .or_insert_with(|| Arc::new(Mutex::new(Instant::now())))
-            .clone();
+        let gate = if let Some(existing) = self.next_allowed.read().get(&bucket) {
+            Arc::clone(existing)
+        } else {
+            self.next_allowed
+                .write()
+                .entry(bucket)
+                .or_insert_with(|| Arc::new(Mutex::new(Instant::now())))
+                .clone()
+        };
 
-        let mut next_slot = gate.lock().await;
+        let mut next_slot = gate.lock();
         let now = Instant::now();
-        if *next_slot > now {
-            sleep_until(*next_slot).await;
+        if let Some(deadline) = deadline
+            && (*next_slot > deadline || now >= deadline)
+        {
+            return false;
+        }
+        if let Some(delay) = next_slot.checked_duration_since(now) {
+            std::thread::sleep(delay);
         }
 
         *next_slot = Instant::now() + interval;
+        true
     }
 
     fn effective_limit(&self, rule_id: &str) -> Option<(String, f64)> {
@@ -173,14 +201,14 @@ mod tests {
         assert_eq!(limiter.effective_rps("betterleaks.gitlab-pat"), Some(10.0));
     }
 
-    #[tokio::test]
-    async fn wait_for_rule_spaces_requests_for_same_bucket() {
+    #[test]
+    fn wait_for_rule_spaces_requests_for_same_bucket() {
         let limiter = ValidationRateLimiter::from_cli(Some(50.0), &[]).unwrap().unwrap();
 
-        limiter.wait_for_rule("betterleaks.github-pat").await;
+        limiter.wait_for_rule("betterleaks.github-pat");
 
         let start = std::time::Instant::now();
-        limiter.wait_for_rule("betterleaks.github-oauth").await;
+        limiter.wait_for_rule("betterleaks.github-oauth");
 
         // Allow timing jitter from runtime scheduling while still asserting spacing happened.
         assert!(start.elapsed() >= Duration::from_millis(15));

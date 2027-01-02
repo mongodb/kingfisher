@@ -3,7 +3,8 @@
 
 use super::{UpdateStatus, check_for_update_with, release::Updater};
 use crate::cli::global::GlobalArgs;
-use sha2::{Digest, Sha256};
+use kingfisher_core::hex;
+use kingfisher_scanner::__cli_internals::crypto_hash;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
@@ -139,7 +140,7 @@ async fn invalid_release_responses_fail_without_updating() {
 #[tokio::test]
 async fn self_update_failure_does_not_set_reexec_flag() {
     let not_an_archive = b"not an archive".as_slice();
-    let matching_digest = format!("sha256:{}", hex::encode(Sha256::digest(not_an_archive)));
+    let matching_digest = format!("sha256:{}", hex::encode(crypto_hash::sha256(not_an_archive)));
     for (response, digest) in [
         (ResponseTemplate::new(500), Some(matching_digest.clone())),
         (ResponseTemplate::new(200).set_body_bytes(not_an_archive), None),

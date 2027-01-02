@@ -1,8 +1,8 @@
-use clap::{CommandFactory, Parser};
-
 use kingfisher::cli::{
+    CliErrorKind,
     commands::access_map::AccessMapProvider,
     global::{Command, CommandLineArgs},
+    help::render_help,
 };
 
 #[test]
@@ -83,7 +83,7 @@ fn automatic_assessment_has_no_opt_in_flags() {
         ] {
             let error = CommandLineArgs::try_parse_from(arguments)
                 .expect_err("assessment is automatic and has no opt-in flag");
-            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+            assert_eq!(error.kind(), CliErrorKind::UnknownArgument);
             assert!(error.to_string().contains(flag));
         }
     }
@@ -91,12 +91,8 @@ fn automatic_assessment_has_no_opt_in_flags() {
 
 #[test]
 fn blast_radius_help_lists_scope_options_without_assessment_flags() {
-    let mut command = CommandLineArgs::command();
     for name in ["blast-radius", "scan"] {
-        let subcommand = command.find_subcommand_mut(name).expect("subcommand should exist");
-        for help in
-            [subcommand.render_help().to_string(), subcommand.render_long_help().to_string()]
-        {
+        for help in [render_help(&[name], false), render_help(&[name], true)] {
             for removed in ["--blast-radius-assessment", "--blast-radius-details"] {
                 assert!(!help.contains(removed), "{name} help advertises {removed}: {help}");
             }
@@ -212,11 +208,7 @@ fn access_map_provider_aliases_still_parse() -> anyhow::Result<()> {
 
 #[test]
 fn access_map_is_an_alias_in_help() -> anyhow::Result<()> {
-    let mut command = CommandLineArgs::command();
-    assert!(!command.get_subcommands().any(|subcommand| subcommand.get_name() == "access-map"));
-    let mut help = Vec::new();
-    command.write_long_help(&mut help)?;
-    let help = String::from_utf8(help)?;
+    let help = render_help(&[], true);
     assert!(help.contains("blast-radius"));
     assert!(help.split_whitespace().collect::<Vec<_>>().join(" ").contains("[alias: access-map]"));
     Ok(())
@@ -255,11 +247,7 @@ fn blast_radius_flag_accepts_access_map_alias() -> anyhow::Result<()> {
         assert!(scan.scan_args.access_map, "flag `{flag}` should enable blast-radius mapping");
     }
 
-    let mut command = CommandLineArgs::command();
-    let scan = command.find_subcommand_mut("scan").expect("scan subcommand should exist");
-    let mut help = Vec::new();
-    scan.write_long_help(&mut help)?;
-    let help = String::from_utf8(help)?;
+    let help = render_help(&["scan"], true);
     assert!(help.contains("--blast-radius"));
 
     Ok(())

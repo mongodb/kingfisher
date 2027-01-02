@@ -31,7 +31,7 @@ refuse to ship it. Get the crate on [crates.io](https://crates.io/crates/kingfis
 
 ## Fail the build when a secret is in the artifact
 
-In a project using Rust 1.99 or newer, add the scanner, `anyhow` for error
+In a project using Rust 1.101 or newer, add the scanner, `anyhow` for error
 handling, and `walkdir` to enumerate artifact files.
 
 ```sh

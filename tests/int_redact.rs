@@ -5,6 +5,7 @@ use std::{
 };
 
 use anyhow::Result;
+use kingfisher::kingfisher_core::url::Url;
 use kingfisher::{
     cli::{
         commands::{
@@ -27,7 +28,6 @@ use kingfisher::{
     update::UpdateStatus,
 };
 use tempfile::TempDir;
-use url::Url;
 
 #[tokio::test]
 async fn test_redact_hashes_finding_values() -> Result<()> {
@@ -149,6 +149,7 @@ async fn test_redact_hashes_finding_values() -> Result<()> {
             no_extract_archives: false,
             exclude: Vec::new(),
             exclude_vendor: false,
+            exclude_tests: false,
             modified_after: None,
         },
         confidence: ConfidenceLevel::Low,
@@ -180,6 +181,7 @@ async fn test_redact_hashes_finding_values() -> Result<()> {
         no_inline_ignore: false,
         no_ignore_if_contains: false,
         no_safe_list: false,
+        ignore_expired_certs: false,
         view_report_port: 7890,
         view_report_address: "127.0.0.1".to_string(),
         validation_retries: 1,
@@ -232,8 +234,7 @@ async fn test_redact_hashes_finding_values() -> Result<()> {
         &rules_db,
         &update_status,
         false,
-    )
-    .await?;
+    )?;
 
     let ds = datastore.lock().unwrap();
     let matches = ds.get_matches();

@@ -18,10 +18,6 @@ const nonCargoSources = [
   'crates/kingfisher-rules/generated/NOTICES.txt',
   'third-party/aws-inventory/NOTICE',
   'third-party/aws-inventory/LICENSE',
-  'third-party/kingfisher-vectorscan/NOTICE',
-  'third-party/kingfisher-vectorscan/LICENSE-VECTORSCAN',
-  'third-party/kingfisher-vectorscan/LICENSE-APACHE',
-  'third-party/kingfisher-vectorscan/LICENSE-MIT',
 ];
 const sdkSources = nonCargoSources.filter(source => !source.startsWith('third-party/aws-inventory/'));
 const artifacts = {
@@ -35,9 +31,6 @@ const artifacts = {
       'x86_64-apple-darwin', 'aarch64-apple-darwin',
       'x86_64-pc-windows-gnu', 'aarch64-pc-windows-gnullvm',
     ],
-    features(target) {
-      return target.endsWith('-apple-darwin') ? ['--no-default-features', '--features', 'system-alloc'] : [];
-    },
   },
   node: {
     name: 'Kingfisher Node.js native add-on',

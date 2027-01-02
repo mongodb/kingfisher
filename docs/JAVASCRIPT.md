@@ -2,7 +2,7 @@
 
 [← Back to README](../README.md)
 
-This guide covers the prepared stable release **1.1.5** of the
+This guide covers the prepared stable release **1.1.6** of the
 `kingfisher-secret-scanner` npm SDK.
 It exposes Kingfisher's Rust components in-process through napi-rs and Node-API.
 Install with npm and import/require `kingfisher-secret-scanner` in JavaScript. No
@@ -83,7 +83,7 @@ After publication, create an application directory and run:
 
 ```sh
 npm init -y
-npm install kingfisher-secret-scanner@1.1.5 --ignore-scripts
+npm install kingfisher-secret-scanner@1.1.6 --ignore-scripts
 ```
 
 Use `import { Scanner } from 'kingfisher-secret-scanner'` in a `.mjs` file,
@@ -282,10 +282,9 @@ confidence variants. Existing custom YAML/TOML rules still load without edits. L
 one-string-argument `setConfidence(...)` and `filter.setConfidence(...)` calls are inert string
 passthroughs; rejection filters and association helpers remain active.
 
-Rules use the shared compiled database cache by default. `cacheDir` overrides
-`KF_RULE_CACHE_DIR` and the platform cache directory; `cache: false` bypasses it.
-`cacheStatus` is `loaded`, `stored` or `bypassed`. Only use trusted cache directories;
-native/CPU-incompatible entries are recompiled. Keep a reusable scanner in application state.
+Kingfisher's pure-Rust SIMD engine compiles rules in memory in milliseconds without writing
+a disk cache. `cache`, `cacheDir`, `KF_RULE_CACHE_DIR`, and `cacheStatus` remain accepted
+for API compatibility (reporting `bypassed`). Keep a reusable scanner in application state.
 
 ### Importing rules and JavaScript RegExp compatibility
 
@@ -304,7 +303,7 @@ native-free JavaScript/JSON catalog export.
 
 **Rule patterns are not guaranteed to work with JavaScript `RegExp`.** The
 `pattern` and `detection_regex` fields returned by `detail()` target Kingfisher's
-native matching pipeline, including Vectorscan/Hyperscan, not JavaScript's regex
+native Rust `regex-automata` byte-matching pipeline, not JavaScript's regex
 engine. Some patterns may compile with `new RegExp(...)`, but syntax, flags and
 matching semantics are not guaranteed to be compatible across the catalog.
 Successful compilation alone does not establish equivalent detection.
@@ -518,7 +517,7 @@ provides ABI compatibility; release support still depends on actual Node/OS/CPU
 tests. Supported Node majors are **22, 24 and 26 only**, with a **tested minimum
 of 22.13.0**. The npm engines constraint is `^22.13.0 || ^24.0.0 || ^26.0.0`, not
 an open-ended range. CI tests six pinned runtimes: **22.13.0, 22.23.4, 24.0.0,
-24.22.2, 26.0.0 and 26.13.0**. Native builds also need Rust 1.99 and the
+24.22.2, 26.0.0 and 26.13.0**. Native builds also need Rust 1.101 and the
 [native build prerequisites](LIBRARY.md#build-and-deployment).
 Linux artifacts require **glibc 2.35+** and a **GCC 11-compatible libstdc++ runtime**
 (GLIBCXX 3.4.29 / CXXABI 1.3.13 or newer); CI audits symbol versions on both Linux
@@ -541,7 +540,7 @@ No extension or VSIX is published as part of this SDK preparation.
 
 ## Build and test from a checkout
 
-Use a [supported Node runtime](#nodejs-and-vs-code-support), Rust 1.99 and the
+Use a [supported Node runtime](#nodejs-and-vs-code-support), Rust 1.101 and the
 [native prerequisites](LIBRARY.md#build-and-deployment). From the repository root:
 
 ```sh
@@ -563,10 +562,9 @@ artifact to the target-specific `.node` filename. The private loader/declaration
 are checked in, not regenerated; keep them aligned when changing native bindings.
 Public declarations and integration tests cover the facade independently.
 
-The SDK pins published **Vectorscan 0.1.4**. Cargo verifies native archives using
-checksums embedded in the immutable sys crate; ordinary builds need no local
-`HYPERSCAN_ROOT` override. See the [native build guide](LIBRARY.md#build-and-deployment)
-for MSVC SDK/linker prerequisites, explicit source builds and ABI/CRT requirements.
+The native addon uses Kingfisher's pure-Rust SIMD matching engine with no external
+Vectorscan/C++ regex dependency or prebuilt native regex archives. See the
+[library build guide](LIBRARY.md#build-and-deployment) for platform build details.
 
 `npm run test:package` verifies a clean, offline installation of sealed release
 tarballs with the genuine host addon, including CJS/ESM subpaths and license files.

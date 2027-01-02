@@ -1,48 +1,34 @@
-use anyhow::{Context, Result};
-use futures::StreamExt;
-use kingfisher_scanner::validation::limits::{
-    NetworkLimits, ResourceConnectTimeout, ResourceTimeout,
+use anyhow::{Context, Result, anyhow};
+use kingfisher_core::url::Url;
+use kingfisher_scanner::validation::{
+    http_client::{self, Client},
+    limits::{NetworkLimits, ResourceConnectTimeout, ResourceTimeout},
 };
-use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, time::Duration};
-use tokio::io::AsyncWriteExt;
-use tracing::warn;
-use url::Url;
+use log::warn;
+use serde::Serialize;
+use serde_json::Value;
+use std::{io::Write, path::PathBuf, time::Duration};
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct SlackMessage {
     pub permalink: String,
     pub text: Option<String>,
     pub ts: String,
     pub channel: SlackChannel,
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct SlackChannel {
     pub id: String,
     pub name: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct SlackPagination {
     page: Option<u32>,
     page_count: Option<u32>,
 }
 
-#[derive(Debug, Deserialize)]
-struct SlackMessages {
-    matches: Vec<SlackMessage>,
-    pagination: Option<SlackPagination>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SlackSearchResponse {
-    ok: bool,
-    error: Option<String>,
-    messages: Option<SlackMessages>,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct SlackFile {
     pub id: String,
     pub name: Option<String>,
@@ -52,17 +38,62 @@ pub struct SlackFile {
     pub url_private_download: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct SlackFiles {
-    matches: Vec<SlackFile>,
-    pagination: Option<SlackPagination>,
+fn parse_slack_pagination(v: &Value) -> Option<SlackPagination> {
+    let p = v.get("pagination")?.as_object()?;
+    Some(SlackPagination {
+        page: p.get("page").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
+        page_count: p.get("page_count").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
+    })
 }
 
-#[derive(Debug, Deserialize)]
-struct SlackFileSearchResponse {
-    ok: bool,
-    error: Option<String>,
-    files: Option<SlackFiles>,
+fn parse_slack_message(v: &Value) -> Result<SlackMessage> {
+    let channel = v.get("channel").ok_or_else(|| anyhow!("missing field `channel`"))?;
+    Ok(SlackMessage {
+        permalink: crate::util::json_val::str_req(v, "permalink")?,
+        text: crate::util::json_val::str_opt(v, "text"),
+        ts: crate::util::json_val::str_req(v, "ts")?,
+        channel: SlackChannel {
+            id: crate::util::json_val::str_req(channel, "id")?,
+            name: crate::util::json_val::str_opt(channel, "name"),
+        },
+    })
+}
+
+fn parse_slack_file(v: &Value) -> Result<SlackFile> {
+    Ok(SlackFile {
+        id: crate::util::json_val::str_req(v, "id")?,
+        name: crate::util::json_val::str_opt(v, "name"),
+        title: crate::util::json_val::str_opt(v, "title"),
+        permalink: crate::util::json_val::str_opt(v, "permalink"),
+        url_private: crate::util::json_val::str_opt(v, "url_private"),
+        url_private_download: crate::util::json_val::str_opt(v, "url_private_download"),
+    })
+}
+
+type SlackFileSearchPage = (Vec<SlackFile>, Option<SlackPagination>);
+
+fn parse_slack_file_search_response(
+    bytes: &[u8],
+) -> Result<(bool, Option<String>, Option<SlackFileSearchPage>)> {
+    let body = crate::util::json_val::parse_slice(bytes)?;
+    let ok = crate::util::json_val::bool_opt(&body, "ok")
+        .ok_or_else(|| anyhow!("missing field `ok`"))?;
+    let error = crate::util::json_val::str_opt(&body, "error");
+    let files = match body.get("files").filter(|v| !v.is_null()) {
+        Some(f) => {
+            let matches_arr = f
+                .get("matches")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow!("missing field `matches`"))?;
+            let mut matches = Vec::with_capacity(matches_arr.len());
+            for item in matches_arr {
+                matches.push(parse_slack_file(item)?);
+            }
+            Some((matches, parse_slack_pagination(f)))
+        }
+        None => None,
+    };
+    Ok((ok, error, files))
 }
 
 fn next_slack_page(pagination: Option<&SlackPagination>, current_page: u32) -> Option<u32> {
@@ -83,7 +114,7 @@ fn slack_token() -> Result<String> {
 fn slack_client(ignore_certs: bool) -> Result<Client> {
     Client::builder()
         .danger_accept_invalid_certs(ignore_certs)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(http_client::redirect::Policy::none())
         .resource_connect_timeout(Duration::from_secs(30))
         .resource_timeout(Duration::from_secs(30))
         .build()
@@ -125,7 +156,7 @@ fn slack_download_client(api_url: &Url, ignore_certs: bool) -> Result<Client> {
     let mut builder = Client::builder()
         .danger_accept_invalid_certs(ignore_certs)
         .resource_connect_timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+        .redirect(http_client::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 5 {
                 return attempt.stop();
             }
@@ -157,7 +188,7 @@ fn slack_api_error(error: Option<String>) -> anyhow::Error {
     }
 }
 
-pub async fn search_messages(
+pub fn search_messages(
     api_url: Url,
     query: &str,
     max_results: usize,
@@ -182,32 +213,38 @@ pub async fn search_messages(
             .bearer_auth(&token)
             .query(&[("query", query), ("count", "100"), ("page", &page.to_string())])
             .send()
-            .await
             .context("Failed to send Slack request")?;
 
-        let body: SlackSearchResponse = serde_json::from_slice(
-            &crate::util::read_response_bytes(resp)
-                .await
-                .context("Failed to parse Slack response")?,
+        let body = crate::util::json_val::parse_slice(
+            &crate::util::read_response_bytes(resp).context("Failed to parse Slack response")?,
         )
         .context("Failed to parse Slack response")?;
 
-        if !body.ok {
-            return Err(slack_api_error(body.error));
+        let ok = crate::util::json_val::bool_opt(&body, "ok")
+            .ok_or_else(|| anyhow!("missing field `ok`"))
+            .context("Failed to parse Slack response")?;
+        if !ok {
+            return Err(slack_api_error(crate::util::json_val::str_opt(&body, "error")));
         }
 
-        let Some(msgs) = body.messages else {
+        let Some(msgs) = body.get("messages").filter(|v| !v.is_null()) else {
             break;
         };
-        for m in msgs.matches {
-            messages.push(m);
+        let matches_arr = msgs
+            .get("matches")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("missing field `matches`"))
+            .context("Failed to parse Slack response")?;
+        for item in matches_arr {
+            messages.push(parse_slack_message(item).context("Failed to parse Slack response")?);
             if !kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results
                 && messages.len() >= max_results
             {
                 return Ok(messages);
             }
         }
-        let Some(next_page) = next_slack_page(msgs.pagination.as_ref(), page) else {
+        let pagination = parse_slack_pagination(msgs);
+        let Some(next_page) = next_slack_page(pagination.as_ref(), page) else {
             break;
         };
         page = next_page;
@@ -216,7 +253,7 @@ pub async fn search_messages(
     Ok(messages)
 }
 
-pub async fn search_files(
+pub fn search_files(
     api_url: Url,
     query: &str,
     max_results: usize,
@@ -241,24 +278,22 @@ pub async fn search_files(
             .bearer_auth(&token)
             .query(&[("query", query), ("count", "100"), ("page", &page.to_string())])
             .send()
-            .await
             .context("Failed to send Slack file search request")?;
 
-        let body: SlackFileSearchResponse = serde_json::from_slice(
+        let (ok, error, file_results) = parse_slack_file_search_response(
             &crate::util::read_response_bytes(resp)
-                .await
                 .context("Failed to parse Slack file search response")?,
         )
         .context("Failed to parse Slack file search response")?;
 
-        if !body.ok {
-            return Err(slack_api_error(body.error));
+        if !ok {
+            return Err(slack_api_error(error));
         }
 
-        let Some(file_results) = body.files else {
+        let Some((matches, pagination)) = file_results else {
             break;
         };
-        for file in file_results.matches {
+        for file in matches {
             files.push(file);
             if !kingfisher_scanner::validation::limits::NetworkLimits::current().unlimited_results
                 && files.len() >= max_results
@@ -266,7 +301,7 @@ pub async fn search_files(
                 return Ok(files);
             }
         }
-        let Some(next_page) = next_slack_page(file_results.pagination.as_ref(), page) else {
+        let Some(next_page) = next_slack_page(pagination.as_ref(), page) else {
             break;
         };
         page = next_page;
@@ -289,27 +324,36 @@ fn sanitize_filename_component(value: &str) -> String {
     if trimmed.is_empty() { "file".to_string() } else { trimmed.to_string() }
 }
 
-pub async fn download_messages_to_dir(
+pub fn download_messages_to_dir(
     api_url: Url,
     query: &str,
     max_results: usize,
     ignore_certs: bool,
     output_dir: &PathBuf,
 ) -> Result<Vec<(PathBuf, String)>> {
-    tokio::fs::create_dir_all(output_dir).await?;
-    let messages = search_messages(api_url, query, max_results, ignore_certs).await?;
+    std::fs::create_dir_all(output_dir)?;
+    let messages = search_messages(api_url, query, max_results, ignore_certs)?;
     let mut paths = Vec::new();
     for msg in messages {
         let channel_id = sanitize_filename_component(&msg.channel.id);
         let ts = sanitize_filename_component(&msg.ts.replace('.', "_"));
         let file = output_dir.join(format!("{}_{}.json", channel_id, ts));
-        tokio::fs::write(&file, serde_json::to_vec(&msg)?).await?;
+        let payload = serde_json::json!({
+            "permalink": msg.permalink,
+            "text": msg.text,
+            "ts": msg.ts,
+            "channel": {
+                "id": msg.channel.id,
+                "name": msg.channel.name,
+            },
+        });
+        std::fs::write(&file, serde_json::to_vec(&payload)?)?;
         paths.push((file, msg.permalink));
     }
     Ok(paths)
 }
 
-pub async fn download_files_to_dir(
+pub fn download_files_to_dir(
     api_url: Url,
     query: &str,
     max_results: usize,
@@ -317,8 +361,8 @@ pub async fn download_files_to_dir(
     output_dir: &PathBuf,
     max_file_size: Option<u64>,
 ) -> Result<Vec<(PathBuf, String)>> {
-    tokio::fs::create_dir_all(output_dir).await?;
-    let files = search_files(api_url.clone(), query, max_results, ignore_certs).await?;
+    std::fs::create_dir_all(output_dir)?;
+    let files = search_files(api_url.clone(), query, max_results, ignore_certs)?;
     let token = slack_token()?;
     let client = slack_download_client(&api_url, ignore_certs)?;
     let mut paths = Vec::new();
@@ -343,15 +387,14 @@ pub async fn download_files_to_dir(
             continue;
         }
 
-        let response = client
+        let mut response = client
             .get(parsed_download_url)
             .bearer_auth(&token)
             .send()
-            .await
-            .map_err(reqwest::Error::without_url)
+            .map_err(http_client::Error::without_url)
             .with_context(|| format!("Failed to download Slack file {}", file.id))?
             .error_for_status()
-            .map_err(reqwest::Error::without_url)
+            .map_err(http_client::Error::without_url)
             .with_context(|| {
                 format!(
                     "Failed to download Slack file {}; ensure the token has the `files:read` scope",
@@ -387,31 +430,35 @@ pub async fn download_files_to_dir(
             sanitize_filename_component(original_name)
         );
         let path = output_dir.join(filename);
-        let mut output = tokio::fs::File::create(&path)
-            .await
-            .with_context(|| format!("Failed to create Slack file download {}", path.display()))?;
-        let mut body = response.bytes_stream();
-        let mut downloaded = 0u64;
-        let mut exceeded_limit = None;
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk
-                .with_context(|| format!("Failed while downloading Slack file {}", file.id))?;
-            let next_size = downloaded.saturating_add(chunk.len() as u64);
-            if let Some(limit) = max_file_size
-                && next_size > limit
-            {
-                exceeded_limit = Some(limit);
-                break;
-            }
-            output.write_all(&chunk).await.with_context(|| {
-                format!("Failed to write Slack file download {}", path.display())
+        let exceeded_limit = (|| -> Result<Option<u64>> {
+            let mut output = std::fs::File::create(&path).with_context(|| {
+                format!("Failed to create Slack file download {}", path.display())
             })?;
-            downloaded = next_size;
-        }
+            let mut downloaded = 0u64;
+            while let Some(chunk) = response
+                .chunk()
+                .with_context(|| format!("Failed while downloading Slack file {}", file.id))?
+            {
+                let next_size = downloaded.saturating_add(chunk.len() as u64);
+                if let Some(limit) = max_file_size
+                    && next_size > limit
+                {
+                    drop(output);
+                    let _ = std::fs::remove_file(&path);
+                    return Ok(Some(limit));
+                }
+                output.write_all(&chunk).with_context(|| {
+                    format!("Failed to write Slack file download {}", path.display())
+                })?;
+                downloaded = next_size;
+            }
+            output.flush().with_context(|| {
+                format!("Failed to flush Slack file download {}", path.display())
+            })?;
+            Ok(None)
+        })()?;
 
         if let Some(limit) = exceeded_limit {
-            drop(output);
-            let _ = tokio::fs::remove_file(&path).await;
             warn!(
                 "Skipping Slack file {} because its streamed download exceeded the max file size \
                  limit of {} bytes",
@@ -419,10 +466,6 @@ pub async fn download_files_to_dir(
             );
             continue;
         }
-        output
-            .flush()
-            .await
-            .with_context(|| format!("Failed to flush Slack file download {}", path.display()))?;
 
         if let Some(permalink) = slack_file_permalink(&file) {
             paths.push((path, permalink));
@@ -439,20 +482,20 @@ mod tests {
         sanitize_filename_component,
     };
     use bytes::Bytes;
-    use futures::{Future, stream};
+    use futures_util::stream;
     use http::{Response, StatusCode, header};
     use http_body_util::{BodyExt, Full, StreamBody};
     use hyper::body::Frame;
+    use kingfisher_core::url::Url;
+    use parking_lot::Mutex;
     use std::{convert::Infallible, ffi::OsString};
     use tempfile::TempDir;
-    use tokio::sync::Mutex;
-    use url::Url;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
     };
 
-    static SLACK_TOKEN_ENV: Mutex<()> = Mutex::const_new(());
+    static SLACK_TOKEN_ENV: Mutex<()> = Mutex::new(());
 
     struct EnvVarGuard {
         key: &'static str,
@@ -476,10 +519,10 @@ mod tests {
         }
     }
 
-    async fn with_slack_token<T>(future: impl Future<Output = T>) -> T {
-        let _lock = SLACK_TOKEN_ENV.lock().await;
+    fn with_slack_token<T>(f: impl FnOnce() -> T) -> T {
+        let _lock = SLACK_TOKEN_ENV.lock();
         let _token = EnvVarGuard::set("KF_SLACK_TOKEN", "xoxp-test");
-        future.await
+        f()
     }
 
     #[test]
@@ -570,15 +613,16 @@ mod tests {
 
         let output = TempDir::new().expect("create temp dir");
         let output_dir = output.path().to_path_buf();
-        let paths = with_slack_token(download_files_to_dir(
-            Url::parse(&format!("{}/", server.uri())).expect("server URL"),
-            "secret",
-            1,
-            false,
-            &output_dir,
-            Some(8),
-        ))
-        .await
+        let paths = with_slack_token(|| {
+            download_files_to_dir(
+                Url::parse(&format!("{}/", server.uri())).expect("server URL"),
+                "secret",
+                1,
+                false,
+                &output_dir,
+                Some(8),
+            )
+        })
         .expect("download should skip oversized file without failing");
 
         assert!(paths.is_empty());
@@ -629,15 +673,21 @@ mod tests {
 
         let output = TempDir::new().expect("create temp dir");
         let output_dir = output.path().to_path_buf();
-        let paths = with_slack_token(download_files_to_dir(
-            Url::parse(&base_url).expect("server URL"),
-            "secret",
-            1,
-            false,
-            &output_dir,
-            Some(8),
-        ))
+        let output_dir_for_call = output_dir.clone();
+        let paths = tokio::task::spawn_blocking(move || {
+            with_slack_token(|| {
+                download_files_to_dir(
+                    Url::parse(&base_url).expect("server URL"),
+                    "secret",
+                    1,
+                    false,
+                    &output_dir_for_call,
+                    Some(8),
+                )
+            })
+        })
         .await
+        .expect("spawn_blocking should succeed")
         .expect("download should skip oversized stream without failing");
         server.abort();
 
@@ -670,15 +720,16 @@ mod tests {
 
         let output = TempDir::new().expect("create temp dir");
         let output_dir = output.path().to_path_buf();
-        let paths = with_slack_token(download_files_to_dir(
-            Url::parse(&format!("{}/", api_server.uri())).unwrap(),
-            "secret",
-            1,
-            false,
-            &output_dir,
-            None,
-        ))
-        .await
+        let paths = with_slack_token(|| {
+            download_files_to_dir(
+                Url::parse(&format!("{}/", api_server.uri())).unwrap(),
+                "secret",
+                1,
+                false,
+                &output_dir,
+                None,
+            )
+        })
         .unwrap();
 
         assert!(paths.is_empty());
@@ -718,15 +769,16 @@ mod tests {
 
         let output = TempDir::new().expect("create temp dir");
         let output_dir = output.path().to_path_buf();
-        let paths = with_slack_token(download_files_to_dir(
-            Url::parse(&format!("{}/", api_server.uri())).unwrap(),
-            "secret",
-            1,
-            false,
-            &output_dir,
-            None,
-        ))
-        .await
+        let paths = with_slack_token(|| {
+            download_files_to_dir(
+                Url::parse(&format!("{}/", api_server.uri())).unwrap(),
+                "secret",
+                1,
+                false,
+                &output_dir,
+                None,
+            )
+        })
         .unwrap();
 
         assert!(paths.is_empty());
@@ -755,14 +807,15 @@ mod tests {
 
         let output = TempDir::new().unwrap();
         let output_dir = output.path().to_path_buf();
-        let paths = with_slack_token(super::download_messages_to_dir(
-            Url::parse(&format!("{}/", server.uri())).unwrap(),
-            "hello",
-            1,
-            false,
-            &output_dir,
-        ))
-        .await
+        let paths = with_slack_token(|| {
+            super::download_messages_to_dir(
+                Url::parse(&format!("{}/", server.uri())).unwrap(),
+                "hello",
+                1,
+                false,
+                &output_dir,
+            )
+        })
         .unwrap();
 
         assert_eq!(paths.len(), 1);

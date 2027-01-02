@@ -49,8 +49,7 @@ class WindowsBuildDependenciesTests(unittest.TestCase):
             "mingw-w64-x86_64-python",
         }.issubset(arguments))
         # The isolated library consumer lacks rustls's prebuilt-nasm feature.
-        # NASM must therefore be installed even with the default Vectorscan archive.
-        self.assertLess(position, recipe.index("VECTORSCAN_BUILD_FROM_SOURCE"))
+        self.assertNotIn("VECTORSCAN_BUILD_FROM_SOURCE", recipe)
         self.assertLess(position, recipe.index("WINDOWS_ONLY_DEPS"))
 
     def test_arm64_retains_clang_toolchain_without_x64_nasm(self):
@@ -136,7 +135,7 @@ class WindowsBuildDependenciesTests(unittest.TestCase):
         self.assertEqual(profile["lto"], "off")
         self.assertEqual(manifest["profile"]["release"]["opt-level"], "z")
         hot_packages = manifest["profile"]["release"]["package"]
-        for crate in ("aho-corasick", "blake3", "flate2", "memchr", "regex-automata"):
+        for crate in ("memchr", "mimalloc", "libmimalloc-sys", "zlib-rs"):
             self.assertEqual(hot_packages[crate]["opt-level"], 3)
 
     def test_windows_release_recipes_enable_icf_and_remap_without_disabling_seh(self):

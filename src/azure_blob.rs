@@ -2,22 +2,21 @@
 //! Protocol references: <https://learn.microsoft.com/rest/api/storageservices/list-blobs>
 //! and <https://learn.microsoft.com/rest/api/storageservices/authorize-with-shared-key>.
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{HashMap, HashSet},
     path::Path,
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hmac::{Hmac, KeyInit, Mac};
+use http::header::{AUTHORIZATION, HeaderMap, HeaderValue, IF_MATCH};
 use jiff::Timestamp;
-use reqwest::{
-    Client, Response, StatusCode,
-    header::{AUTHORIZATION, HeaderMap, HeaderValue, IF_MATCH},
+use kingfisher_core::url::{self, Url};
+use kingfisher_scanner::{
+    __cli_internals::crypto_hash,
+    validation::http_client::{self, Client, Response, StatusCode},
 };
-use sha2::Sha256;
-use tracing::{debug, warn};
-use url::Url;
+use log::{debug, warn};
 
 #[cfg(test)]
 use crate::object_cache::ObjectCache;
@@ -144,7 +143,7 @@ impl StorageAuth {
             Self::Anonymous => "anonymous".to_owned(),
             Self::Sas(pairs) => {
                 let mut sorted = pairs.clone();
-                sorted.sort();
+                kingfisher_core::sort_stable(&mut sorted);
                 let mut parts = Vec::with_capacity(sorted.len() * 2);
                 for (name, value) in &sorted {
                     parts.push(name.as_bytes());
@@ -175,8 +174,7 @@ impl StorageAuth {
         let etag = etag.as_deref();
         let mut headers = HeaderMap::new();
         headers.insert("x-ms-version", HeaderValue::from_static(API_VERSION));
-        let date = jiff::fmt::rfc2822::DateTimePrinter::new()
-            .timestamp_to_rfc9110_string(&Timestamp::now())?;
+        let date = kingfisher_core::time_fmt::format_http_gmt(Timestamp::now().as_second());
         headers.insert("x-ms-date", HeaderValue::from_str(&date)?);
         if let Some(etag) = etag {
             headers
@@ -191,10 +189,7 @@ impl StorageAuth {
             Self::Bearer(value) => Some(value.clone()),
             Self::SharedKey { account, key } => {
                 let to_sign = signing_string(url, account, &date, etag);
-                let mut mac = Hmac::<Sha256>::new_from_slice(key)
-                    .map_err(|_| anyhow::anyhow!("Invalid Azure Storage key"))?;
-                mac.update(to_sign.as_bytes());
-                let signature = STANDARD.encode(mac.finalize().into_bytes());
+                let signature = STANDARD.encode(crypto_hash::hmac_sha256(key, to_sign.as_bytes()));
                 Some(HeaderValue::from_str(&format!("SharedKey {account}:{signature}"))?)
             }
         };
@@ -216,12 +211,14 @@ fn signing_string(url: &Url, account: &str, date: &str, etag: Option<&str>) -> S
         fields.join("\n"),
         url.path()
     );
-    let mut query: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut query: HashMap<String, Vec<String>> = HashMap::new();
     for (name, value) in url.query_pairs() {
         query.entry(name.to_ascii_lowercase()).or_default().push(value.into_owned());
     }
+    let mut query: Vec<(String, Vec<String>)> = query.into_iter().collect();
+    crate::util::sort_stable_by(&mut query, |a, b| a.0.cmp(&b.0));
     for (name, mut values) in query {
-        values.sort();
+        kingfisher_core::sort_stable(&mut values);
         value.push_str(&format!("\n{name}:{}", values.join(",")));
     }
     value
@@ -256,29 +253,12 @@ struct BlobProperties {
     resource_type: Option<String>,
 }
 
-fn push_xml_ref(out: &mut String, e: &quick_xml::events::BytesRef<'_>) -> Result<()> {
-    if let Some(ch) = e.resolve_char_ref().map_err(|_| anyhow::anyhow!("Invalid XML char ref"))? {
-        out.push(ch);
-        return Ok(());
-    }
-    match e.xml_content(quick_xml::XmlVersion::default()).as_ref() {
-        "amp" => out.push('&'),
-        "lt" => out.push('<'),
-        "gt" => out.push('>'),
-        "quot" => out.push('"'),
-        "apos" => out.push('\''),
-        _ => anyhow::bail!("Unknown XML entity"),
-    }
-    Ok(())
-}
-
 fn parse_listing_xml(body: &[u8]) -> Result<Listing> {
-    use quick_xml::{Reader, events::Event};
+    use kingfisher_core::xml::{XmlEvent, XmlReader};
 
     let text = std::str::from_utf8(body).map_err(|_| anyhow::anyhow!("Invalid UTF-8 XML"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut reader = Reader::from_str(text);
-    reader.config_mut().check_end_names = true;
+    let mut reader = XmlReader::new(text);
 
     let mut stack: Vec<String> = Vec::new();
     let mut saw_root = false;
@@ -293,8 +273,8 @@ fn parse_listing_xml(body: &[u8]) -> Result<Listing> {
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                let local = e.local_name().as_ref().to_owned();
+            Ok(XmlEvent::Start(e)) => {
+                let local = e.local_name().to_owned();
                 if stack.is_empty() {
                     ensure!(!saw_root && local == "EnumerationResults", "Invalid root element");
                     saw_root = true;
@@ -311,16 +291,10 @@ fn parse_listing_xml(body: &[u8]) -> Result<Listing> {
                     cur_props = None;
                 } else if depth == 4 && stack[1] == "Blobs" && stack[2] == "Blob" {
                     if stack[3] == "Name" {
-                        let mut encoded = false;
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "Encoded" {
-                                encoded = matches!(
-                                    attr.normalized_value(quick_xml::XmlVersion::default())
-                                        .as_deref(),
-                                    Ok("true" | "1")
-                                );
-                            }
-                        }
+                        let encoded = matches!(
+                            e.attr("Encoded").ok().flatten().as_deref(),
+                            Some("true" | "1")
+                        );
                         cur_name = Some(BlobName { text: String::new(), encoded });
                         cur_text.clear();
                         collecting = true;
@@ -340,9 +314,8 @@ fn parse_listing_xml(body: &[u8]) -> Result<Listing> {
                     collecting = true;
                 }
             }
-            Ok(Event::Empty(e)) => {
-                let local_name = e.local_name();
-                let local = local_name.as_ref();
+            Ok(XmlEvent::Empty(e)) => {
+                let local = e.local_name();
                 if stack.is_empty() {
                     ensure!(!saw_root && local == "EnumerationResults", "Invalid root element");
                     saw_root = true;
@@ -353,15 +326,8 @@ fn parse_listing_xml(body: &[u8]) -> Result<Listing> {
                     && stack[2] == "Blob"
                     && local == "Name"
                 {
-                    let mut encoded = false;
-                    for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == "Encoded" {
-                            encoded = matches!(
-                                attr.normalized_value(quick_xml::XmlVersion::default()).as_deref(),
-                                Ok("true" | "1")
-                            );
-                        }
-                    }
+                    let encoded =
+                        matches!(e.attr("Encoded").ok().flatten().as_deref(), Some("true" | "1"));
                     cur_name = Some(BlobName { text: String::new(), encoded });
                 } else if stack.len() == 3
                     && stack[1] == "Blobs"
@@ -371,7 +337,7 @@ fn parse_listing_xml(body: &[u8]) -> Result<Listing> {
                     cur_props = Some(BlobProperties::default());
                 }
             }
-            Ok(Event::End(_)) => {
+            Ok(XmlEvent::End(_)) => {
                 let depth = stack.len();
                 if depth == 2 && stack[1] == "NextMarker" {
                     next_marker = std::mem::take(&mut cur_text);
@@ -418,31 +384,21 @@ fn parse_listing_xml(body: &[u8]) -> Result<Listing> {
                 }
                 ensure!(stack.pop().is_some(), "Unbalanced XML end tag");
             }
-            Ok(Event::Text(e)) => {
-                let s = e.xml_content(quick_xml::XmlVersion::default());
+            Ok(XmlEvent::Text(s)) => {
                 if collecting {
                     cur_text.push_str(&s);
                 } else if stack.is_empty() && !s.trim().is_empty() {
                     anyhow::bail!("Unexpected text outside root");
                 }
             }
-            Ok(Event::CData(e)) => {
-                let s = e.as_ref();
+            Ok(XmlEvent::CData(s)) => {
                 if collecting {
                     cur_text.push_str(s);
                 } else if stack.is_empty() {
                     anyhow::bail!("Unexpected CDATA outside root");
                 }
             }
-            Ok(Event::GeneralRef(e)) => {
-                if collecting {
-                    push_xml_ref(&mut cur_text, &e)?;
-                } else if stack.is_empty() {
-                    anyhow::bail!("Unexpected entity outside root");
-                }
-            }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
+            Ok(XmlEvent::Eof) => break,
             Err(_) => anyhow::bail!("Malformed XML"),
         }
     }
@@ -464,13 +420,8 @@ pub fn blob_url(container: &Url, key: &str) -> Result<Url> {
     Ok(url)
 }
 
-async fn get(
-    client: &Client,
-    auth: &StorageAuth,
-    url: Url,
-    etag: Option<&str>,
-) -> Result<Response> {
-    check_response(get_response(client, auth, url, etag).await?)
+fn get(client: &Client, auth: &StorageAuth, url: Url, etag: Option<&str>) -> Result<Response> {
+    check_response(get_response(client, auth, url, etag)?)
 }
 
 fn check_response(response: Response) -> Result<Response> {
@@ -483,7 +434,7 @@ fn check_response(response: Response) -> Result<Response> {
     Ok(response)
 }
 
-async fn get_response(
+fn get_response(
     client: &Client,
     auth: &StorageAuth,
     url: Url,
@@ -496,8 +447,7 @@ async fn get_response(
             .get(url)
             .headers(headers)
             .send()
-            .await
-            .map_err(reqwest::Error::without_url)
+            .map_err(http_client::Error::without_url)
             .context("Azure Blob request failed")?;
         let status = response.status();
         if attempt < 3
@@ -511,7 +461,7 @@ async fn get_response(
                 .map(|s| Duration::from_secs(s.min(30)))
                 .unwrap_or_else(|| Duration::from_millis(250 << attempt));
             drop(response);
-            tokio::time::sleep(delay).await;
+            std::thread::sleep(delay);
             continue;
         }
         return Ok(response);
@@ -519,15 +469,14 @@ async fn get_response(
     unreachable!()
 }
 
-async fn read_body(mut response: Response, limit: Option<u64>) -> Result<Option<Vec<u8>>> {
+fn read_body(mut response: Response, limit: Option<u64>) -> Result<Option<Vec<u8>>> {
     if limit.is_some_and(|limit| response.content_length().is_some_and(|len| len > limit)) {
         return Ok(None);
     }
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)
+        .map_err(http_client::Error::without_url)
         .context("Cannot read Azure Blob response")?
     {
         if limit.is_some_and(|limit| body.len() as u64 + chunk.len() as u64 > limit) {
@@ -538,7 +487,7 @@ async fn read_body(mut response: Response, limit: Option<u64>) -> Result<Option<
     Ok(Some(body))
 }
 
-async fn download_blob(
+fn download_blob(
     client: &Client,
     auth: &StorageAuth,
     container: &Url,
@@ -547,13 +496,13 @@ async fn download_blob(
     max_object_bytes: Option<u64>,
 ) -> Result<Option<(ObjectVersion, Vec<u8>)>> {
     let url = blob_url(container, key)?;
-    let mut response = get_response(client, auth, url.clone(), version.identity.as_deref()).await?;
+    let mut response = get_response(client, auth, url.clone(), version.identity.as_deref())?;
     if response.status() == StatusCode::PRECONDITION_FAILED {
-        debug!(blob = %key, "Azure Blob changed after listing; fetching the current version");
+        debug!("Azure Blob changed after listing; fetching the current version blob={}", key);
         drop(response);
         // An unconditional GET returns one consistent current representation. Never
         // label those bytes with the stale listing ETag, even if headers are absent.
-        response = get_response(client, auth, url, None).await?;
+        response = get_response(client, auth, url, None)?;
         version = ObjectVersion {
             identity: response
                 .headers()
@@ -569,14 +518,14 @@ async fn download_blob(
         };
     }
     if response.status() == StatusCode::NOT_FOUND {
-        warn!(blob = %key, "Azure Blob disappeared after listing; skipping it until the next scan");
+        warn!("Azure Blob disappeared after listing; skipping it until the next scan blob={}", key);
         return Ok(None);
     }
     let response = check_response(response)?;
-    Ok(read_body(response, max_object_bytes).await?.map(|data| (version, data)))
+    Ok(read_body(response, max_object_bytes)?.map(|data| (version, data)))
 }
 
-pub async fn visit_container_blobs<F>(
+pub fn visit_container_blobs<F>(
     container: &Url,
     options: AzureBlobOptions<'_>,
     visitor: F,
@@ -584,10 +533,10 @@ pub async fn visit_container_blobs<F>(
 where
     F: FnMut(String, Vec<u8>) -> Result<()>,
 {
-    visit_container_blobs_excluding(container, options, &[], visitor).await
+    visit_container_blobs_excluding(container, options, &[], visitor)
 }
 
-pub(crate) async fn visit_container_blobs_excluding<F>(
+pub(crate) fn visit_container_blobs_excluding<F>(
     container: &Url,
     options: AzureBlobOptions<'_>,
     exclusions: &[String],
@@ -600,21 +549,19 @@ where
     options.selection.check()?;
     let auth = StorageAuth::from_env(container)?;
     let mut builder = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .danger_accept_invalid_certs(options.ignore_certs)
-        .no_gzip()
-        .no_deflate()
-        .no_zstd();
+        .redirect(http_client::redirect::Policy::none())
+        .gzip(false)
+        .deflate(false)
+        .danger_accept_invalid_certs(options.ignore_certs);
     if !options.no_timeouts {
         builder =
             builder.connect_timeout(Duration::from_secs(30)).read_timeout(Duration::from_secs(30));
     }
     visit_with_client_excluding(&builder.build()?, &auth, container, &options, exclusions, visitor)
-        .await
 }
 
 #[cfg(test)]
-async fn visit_with_client<F>(
+fn visit_with_client<F>(
     client: &Client,
     auth: &StorageAuth,
     container: &Url,
@@ -624,10 +571,10 @@ async fn visit_with_client<F>(
 where
     F: FnMut(String, Vec<u8>) -> Result<()>,
 {
-    visit_with_client_excluding(client, auth, container, options, &[], visitor).await
+    visit_with_client_excluding(client, auth, container, options, &[], visitor)
 }
 
-async fn visit_with_client_excluding<F>(
+fn visit_with_client_excluding<F>(
     client: &Client,
     auth: &StorageAuth,
     container: &Url,
@@ -678,9 +625,8 @@ where
             if let Some(marker) = &marker {
                 url.query_pairs_mut().append_pair("marker", marker);
             }
-            let response = get(client, auth, url, None).await?;
-            let body = read_body(response, Some(MAX_LIST_BYTES))
-                .await?
+            let response = get(client, auth, url, None)?;
+            let body = read_body(response, Some(MAX_LIST_BYTES))?
                 .context("Azure Blob listing exceeds 32 MiB")?;
             let listing = parse_listing_xml(&body)
                 .map_err(|_| anyhow::anyhow!("Invalid Azure Blob XML listing"))?;
@@ -730,7 +676,10 @@ where
                     // Retrying cannot make a literal dot segment safe for this HTTP client.
                     // Treat unrepresentable names like other permanent selection skips so
                     // they do not prevent checkpointing otherwise completed pages.
-                    warn!(blob = %key, error = %error, "Cannot represent Azure Blob name safely; permanently skipping it");
+                    warn!(
+                        "Cannot represent Azure Blob name safely; permanently skipping it blob={} error={}",
+                        key, error
+                    );
                     continue;
                 }
                 let mut version = ObjectVersion {
@@ -750,16 +699,17 @@ where
                         &key,
                         version.clone(),
                         options.max_object_bytes,
-                    )
-                    .await
-                    {
+                    ) {
                         Ok(Some((current_version, data))) => {
                             version = current_version;
                             data
                         }
                         Ok(None) => continue,
                         Err(error) => {
-                            warn!(blob = %key, error = %error, "Cannot download Azure Blob; skipping it until the next scan");
+                            warn!(
+                                "Cannot download Azure Blob; skipping it until the next scan blob={} error={}",
+                                key, error
+                            );
                             downloads_complete = false;
                             continue;
                         }
@@ -788,9 +738,8 @@ where
             .append_pair("comp", "list")
             .append_pair("maxresults", "1")
             .append_pair("prefix", prefixes.first().map(String::as_str).unwrap_or(""));
-        let response = get(client, auth, url, None).await?;
-        let body = read_body(response, Some(MAX_LIST_BYTES))
-            .await?
+        let response = get(client, auth, url, None)?;
+        let body = read_body(response, Some(MAX_LIST_BYTES))?
             .context("Azure Blob listing exceeds 32 MiB")?;
         let _ = parse_listing_xml(&body)
             .map_err(|_| anyhow::anyhow!("Invalid Azure Blob XML listing"))?;
@@ -842,7 +791,7 @@ mod tests {
     }
 
     fn client() -> Client {
-        Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap()
+        Client::builder().redirect(http_client::redirect::Policy::none()).build().unwrap()
     }
 
     #[test]
@@ -883,10 +832,8 @@ mod tests {
             value,
             "GET\n\n\n\n\n\n\n\n\"etag\"\n\n\n\nx-ms-date:Wed, 14 Oct 2026 00:00:00 GMT\nx-ms-version:2023-11-03\n/account/container/key%20name\ncomp:list\ninclude:a,z\nprefix:a/b+"
         );
-        let mut mac = Hmac::<Sha256>::new_from_slice(b"test-signing-key").unwrap();
-        mac.update(value.as_bytes());
         assert_eq!(
-            STANDARD.encode(mac.finalize().into_bytes()),
+            STANDARD.encode(crypto_hash::hmac_sha256(b"test-signing-key", value.as_bytes())),
             "8OkXYyMIt52CAM5qWvSvmaGuv+ejYlZL5+Nvk76Xq4A="
         );
     }
@@ -905,11 +852,12 @@ mod tests {
                 headers["x-ms-date"].to_str().unwrap(),
                 Some("\"etag\""),
             );
-            let mut mac = Hmac::<Sha256>::new_from_slice(b"key").unwrap();
-            mac.update(expected.as_bytes());
             assert_eq!(
                 headers[AUTHORIZATION],
-                format!("SharedKey account:{}", STANDARD.encode(mac.finalize().into_bytes()))
+                format!(
+                    "SharedKey account:{}",
+                    STANDARD.encode(crypto_hash::hmac_sha256(b"key", expected.as_bytes()))
+                )
             );
         }
     }
@@ -1014,7 +962,6 @@ mod tests {
                 Ok(())
             },
         )
-        .await
         .unwrap();
         assert_eq!(seen, ["configs/key ?#%&.ENV", "configs/non\u{ffff}.env"]);
         assert_eq!(server.received_requests().await.unwrap().len(), 4);
@@ -1058,7 +1005,6 @@ mod tests {
                 seen.push(key);
                 Ok(())
             })
-            .await
             .is_err()
         );
         assert_eq!(seen, ["content/", "empty.env"]);
@@ -1086,7 +1032,6 @@ mod tests {
             seen.push(key);
             Ok(())
         })
-        .await
         .unwrap();
         assert_eq!(seen, ["content/", "empty.env"]);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -1119,9 +1064,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        assert!(
-            visit_with_client(&client(), &auth, &container, &opts, |_, _| Ok(())).await.is_err()
-        );
+        assert!(visit_with_client(&client(), &auth, &container, &opts, |_, _| Ok(())).is_err());
         server.verify().await;
         server.reset().await;
         Mock::given(path("/container"))
@@ -1140,7 +1083,6 @@ mod tests {
             seen.push((key, data));
             Ok(())
         })
-        .await
         .unwrap();
         assert_eq!(
             seen,
@@ -1166,7 +1108,6 @@ mod tests {
             seen.push((key, data));
             Ok(())
         })
-        .await
         .unwrap();
         assert_eq!(
             seen,
@@ -1204,7 +1145,6 @@ mod tests {
             &options(&selection, None),
             |_, _| Ok(()),
         )
-        .await
         .unwrap_err();
         assert!(error.to_string().contains("repeated"));
         server.verify().await;
@@ -1222,7 +1162,6 @@ mod tests {
             &options(&selection, None),
             |_, _| Ok(()),
         )
-        .await
         .unwrap_err();
         assert_eq!(error.to_string(), "Invalid Azure Blob XML listing");
     }
@@ -1241,7 +1180,7 @@ mod tests {
             .expect(4)
             .mount(&server)
             .await;
-        let error = get(&client(), &auth, url.clone(), None).await.unwrap_err().to_string();
+        let error = get(&client(), &auth, url.clone(), None).unwrap_err().to_string();
         assert!(error.contains("429"));
         assert!(!error.contains("secret"));
         server.verify().await;
@@ -1254,9 +1193,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        assert!(
-            get(&client(), &auth, url.clone(), None).await.unwrap_err().to_string().contains("302")
-        );
+        assert!(get(&client(), &auth, url.clone(), None).unwrap_err().to_string().contains("302"));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
         server.verify().await;
         server.reset().await;
@@ -1267,7 +1204,6 @@ mod tests {
             .await;
         assert!(
             get(&client(), &auth, url, Some("\"changed\""))
-                .await
                 .unwrap_err()
                 .to_string()
                 .contains("412")
@@ -1294,7 +1230,6 @@ mod tests {
             &options(&selection, None),
             |_, _| panic!("oversized body must not be visited"),
         )
-        .await
         .unwrap();
     }
 
@@ -1339,7 +1274,6 @@ mod tests {
             keys.push(key);
             Ok(())
         })
-        .await
         .unwrap();
         assert_eq!(keys, ["first.env", "later.env"]);
         {
@@ -1367,7 +1301,6 @@ mod tests {
             replayed.push(key);
             Ok(())
         })
-        .await
         .unwrap();
         assert_eq!(replayed, ["first.env"]);
         let cache = ObjectCache::open(
@@ -1425,17 +1358,31 @@ mod tests {
             }
         });
         let root = tempfile::tempdir().unwrap();
-        let selection = PathSelection::default();
-        let opts = options(&selection, Some(root.path()));
-        let mut keys = Vec::new();
-        visit_with_client(&client(), &StorageAuth::Anonymous, &container, &opts, |key, _| {
-            keys.push(key);
-            Ok(())
+        let root_path = root.path().to_path_buf();
+        let container_for_blocking = container.clone();
+        let keys = tokio::task::spawn_blocking(move || {
+            let selection = PathSelection::default();
+            let opts = options(&selection, Some(&root_path));
+            let mut keys = Vec::new();
+            visit_with_client(
+                &client(),
+                &StorageAuth::Anonymous,
+                &container_for_blocking,
+                &opts,
+                |key, _| {
+                    keys.push(key);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            keys
         })
         .await
         .unwrap();
         server.await.unwrap();
         assert_eq!(keys, ["stable"]);
+        let selection = PathSelection::default();
+        let opts = options(&selection, Some(root.path()));
         let cache = ObjectCache::open(
             root.path(),
             container.as_str(),
@@ -1503,7 +1450,6 @@ mod tests {
             seen.push((key, data));
             Ok(())
         })
-        .await
         .unwrap();
         assert_eq!(
             seen,
@@ -1529,7 +1475,6 @@ mod tests {
             keys.push(key);
             Ok(())
         })
-        .await
         .unwrap();
         assert_eq!(keys, ["changing.env", "stable.env"]);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -1571,9 +1516,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        assert!(
-            visit_with_client(&client(), &auth_a, &container, &opts, |_, _| Ok(())).await.is_err()
-        );
+        assert!(visit_with_client(&client(), &auth_a, &container, &opts, |_, _| Ok(())).is_err());
         server.verify().await;
         server.reset().await;
 
@@ -1589,7 +1532,6 @@ mod tests {
                 replayed.push(k);
                 Ok(())
             })
-            .await
             .is_err()
         );
         assert!(replayed.is_empty());
@@ -1607,13 +1549,11 @@ mod tests {
             seen.push(k);
             Ok(())
         })
-        .await
         .unwrap();
         visit_with_client(&client(), &StorageAuth::Anonymous, &container, &opts, |k, _| {
             seen.push(k);
             Ok(())
         })
-        .await
         .unwrap();
         assert!(seen.is_empty());
     }

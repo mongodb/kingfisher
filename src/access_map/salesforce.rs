@@ -1,11 +1,12 @@
 use anyhow::{Context, Result, anyhow};
+use kingfisher_scanner::validation::{
+    http_client::{Client, StatusCode, Url, header},
+    limits::join3_sync,
+};
+use log::warn;
 use regex::Regex;
-use reqwest::{Client, StatusCode, Url, header};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::LazyLock};
-use tracing::warn;
-
-use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -17,22 +18,23 @@ const MAX_OBJECT_RESOURCES: usize = 100;
 const MAX_ROLE_BINDINGS: usize = 100;
 
 static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?xi)\b(00[A-Z0-9]{13}![A-Z0-9._-]{80,260})\b")
+    Regex::new(r"(?xi-u)\b(00[A-Z0-9]{13}![A-Z0-9._-]{80,260})\b")
         .expect("valid salesforce token regex")
 });
 static INSTANCE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?xi)\b((?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+(?:MY\.)?SALESFORCE\.COM)\b")
+    Regex::new(r"(?xi-u)\b((?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+(?:MY\.)?SALESFORCE\.COM)\b")
         .expect("valid salesforce instance regex")
 });
 static LEGACY_INSTANCE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?xi)^[a-z]{2,8}[0-9]{1,4}\.salesforce\.com$")
+    Regex::new(r"(?xi-u)^[a-z]{2,8}[0-9]{1,4}\.salesforce\.com$")
         .expect("valid salesforce legacy instance regex")
 });
 static USER_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b005[A-Z0-9]{12}(?:[A-Z0-9]{3})?\b").expect("valid salesforce user id regex")
+    Regex::new(r"(?i-u)\b005[A-Z0-9]{12}(?:[A-Z0-9]{3})?\b")
+        .expect("valid salesforce user id regex")
 });
 static ORG_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b00D[A-Z0-9]{12}(?:[A-Z0-9]{3})?\b").expect("valid salesforce org id regex")
+    Regex::new(r"(?i-u)\b00D[A-Z0-9]{12}(?:[A-Z0-9]{3})?\b").expect("valid salesforce org id regex")
 });
 
 #[derive(Clone, Copy, Debug)]
@@ -158,37 +160,30 @@ struct SalesforceDiscovery {
     assigned_roles: Vec<AssignedRole>,
 }
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let raw = super::read_credential_file(
-        args,
-        "Salesforce credential file",
-        "Salesforce access-map requires a credential file with token and instance",
-    )?;
-    let (token, instance) = parse_salesforce_credentials(&raw)?;
-    map_access_from_token_and_instance(&token, &instance).await
+#[inline(never)]
+pub(super) fn map_access_from_credential_str(raw: &str) -> Result<AccessMapResult> {
+    let (token, instance) = parse_salesforce_credentials(raw)?;
+    map_access_from_token_and_instance(&token, &instance)
 }
 
-pub async fn map_access_from_token_and_instance(
-    token: &str,
-    instance: &str,
-) -> Result<AccessMapResult> {
+pub fn map_access_from_token_and_instance(token: &str, instance: &str) -> Result<AccessMapResult> {
     let instance_host = normalize_instance(instance)
         .ok_or_else(|| anyhow!("Salesforce access-map requires a valid instance domain"))?;
     let base_url = format!("https://{instance_host}");
 
     let client = super::build_http_client("Salesforce", None)?;
 
-    map_access_with_client(&client, token, &base_url, &instance_host).await
+    map_access_with_client(&client, token, &base_url, &instance_host)
 }
 
-async fn map_access_with_client(
+fn map_access_with_client(
     client: &Client,
     token: &str,
     base_url: &str,
     instance_host: &str,
 ) -> Result<AccessMapResult> {
     let mut risk_notes = Vec::new();
-    let api_version = fetch_api_version(client, token, base_url).await.unwrap_or_else(|err| {
+    let api_version = fetch_api_version(client, token, base_url).unwrap_or_else(|err| {
         warn!("Salesforce access-map: API version discovery failed: {err}");
         risk_notes.push(format!(
             "API version discovery failed; using {FALLBACK_SALESFORCE_API_VERSION}: {err}"
@@ -196,10 +191,10 @@ async fn map_access_with_client(
         FALLBACK_SALESFORCE_API_VERSION.to_string()
     });
 
-    let (limits_result, user_info_result, objects_result) = tokio::join!(
-        fetch_limits(client, token, base_url, &api_version),
-        fetch_user_info(client, token, base_url),
-        list_sobjects(client, token, base_url, &api_version),
+    let (limits_result, user_info_result, objects_result) = join3_sync(
+        || fetch_limits(client, token, base_url, &api_version),
+        || fetch_user_info(client, token, base_url),
+        || list_sobjects(client, token, base_url, &api_version),
     );
 
     // Limits is the baseline authentication check. Preserve the existing behavior of failing
@@ -218,10 +213,10 @@ async fn map_access_with_client(
 
     let user_id =
         salesforce_id_from_value(&user_info, &["user_id", "userId", "sub", "id"], &USER_ID_RE);
-    let (user_result, permission_result, assignment_result) = tokio::join!(
-        fetch_current_user(client, token, base_url, &api_version, user_id.as_deref()),
-        fetch_effective_system_permissions(client, token, base_url, &api_version),
-        fetch_permission_assignments(client, token, base_url, &api_version, user_id.as_deref()),
+    let (user_result, permission_result, assignment_result) = join3_sync(
+        || fetch_current_user(client, token, base_url, &api_version, user_id.as_deref()),
+        || fetch_effective_system_permissions(client, token, base_url, &api_version),
+        || fetch_permission_assignments(client, token, base_url, &api_version, user_id.as_deref()),
     );
 
     let user = user_result.unwrap_or_else(|err| {
@@ -370,8 +365,7 @@ fn build_access_map(
         });
     }
     let mut assigned_roles = assigned_roles;
-    assigned_roles.sort();
-    assigned_roles.dedup();
+    kingfisher_core::sort_dedup(&mut assigned_roles);
     for assigned in assigned_roles.iter().take(MAX_ROLE_BINDINGS) {
         roles.push(RoleBinding {
             name: assigned.name.clone(),
@@ -458,8 +452,7 @@ fn build_access_map(
         "Correlate recent Login, ApiEvent, and RestApi activity for limits, object enumeration, bulk queries, and exports"
             .to_string(),
     );
-    recommendations.sort();
-    recommendations.dedup();
+    kingfisher_core::sort_dedup(&mut recommendations);
 
     AccessMapResult {
         cloud: "salesforce".into(),
@@ -593,15 +586,14 @@ fn valid_dns_labels(value: &str) -> bool {
         })
 }
 
-async fn fetch_api_version(client: &Client, token: &str, base_url: &str) -> Result<String> {
+fn fetch_api_version(client: &Client, token: &str, base_url: &str) -> Result<String> {
     let body = send_json(
         client
             .get(format!("{base_url}/services/data/"))
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::ACCEPT, "application/json"),
         "Salesforce access-map: failed to discover API versions",
-    )
-    .await?;
+    )?;
 
     select_api_version(&body)
         .ok_or_else(|| anyhow!("Salesforce access-map: API version response contained no versions"))
@@ -619,28 +611,21 @@ fn select_api_version(body: &Value) -> Option<String> {
         .map(|(_, version)| version)
 }
 
-async fn fetch_limits(
-    client: &Client,
-    token: &str,
-    base_url: &str,
-    api_version: &str,
-) -> Result<Value> {
+fn fetch_limits(client: &Client, token: &str, base_url: &str, api_version: &str) -> Result<Value> {
     send_json(
         authorized_get(client, token, format!("{base_url}/services/data/{api_version}/limits")),
         "Salesforce access-map: failed to query limits endpoint",
     )
-    .await
 }
 
-async fn fetch_user_info(client: &Client, token: &str, base_url: &str) -> Result<Value> {
+fn fetch_user_info(client: &Client, token: &str, base_url: &str) -> Result<Value> {
     send_json(
         authorized_get(client, token, format!("{base_url}/services/oauth2/userinfo")),
         "Salesforce access-map: failed to query userinfo endpoint",
     )
-    .await
 }
 
-async fn list_sobjects(
+fn list_sobjects(
     client: &Client,
     token: &str,
     base_url: &str,
@@ -649,8 +634,7 @@ async fn list_sobjects(
     let body = send_json(
         authorized_get(client, token, format!("{base_url}/services/data/{api_version}/sobjects")),
         "Salesforce access-map: failed to query global describe endpoint",
-    )
-    .await?;
+    )?;
 
     let mut objects = Vec::new();
     if let Some(items) = body.get("sobjects").and_then(Value::as_array) {
@@ -678,7 +662,7 @@ async fn list_sobjects(
     Ok(objects)
 }
 
-async fn fetch_current_user(
+fn fetch_current_user(
     client: &Client,
     token: &str,
     base_url: &str,
@@ -691,7 +675,7 @@ async fn fetch_current_user(
     let soql = format!(
         "SELECT Id, Username, Name, Email, UserType, IsActive, Profile.Name, UserRole.Name FROM User WHERE Id = '{user_id}' LIMIT 1"
     );
-    let body = salesforce_query(client, token, base_url, api_version, &soql).await?;
+    let body = salesforce_query(client, token, base_url, api_version, &soql)?;
     let record = body
         .get("records")
         .and_then(Value::as_array)
@@ -710,7 +694,7 @@ async fn fetch_current_user(
     })
 }
 
-async fn fetch_effective_system_permissions(
+fn fetch_effective_system_permissions(
     client: &Client,
     token: &str,
     base_url: &str,
@@ -725,8 +709,7 @@ async fn fetch_effective_system_permissions(
             ),
         ),
         "Salesforce access-map: failed to describe UserPermissionAccess",
-    )
-    .await?;
+    )?;
 
     let mut available_fields = BTreeMap::new();
     if let Some(fields) = describe.get("fields").and_then(Value::as_array) {
@@ -757,7 +740,7 @@ async fn fetch_effective_system_permissions(
     let field_list =
         selected.iter().map(|(_, name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
     let soql = format!("SELECT Id, {field_list} FROM UserPermissionAccess LIMIT 1");
-    let body = salesforce_query(client, token, base_url, api_version, &soql).await?;
+    let body = salesforce_query(client, token, base_url, api_version, &soql)?;
     let Some(record) =
         body.get("records").and_then(Value::as_array).and_then(|records| records.first())
     else {
@@ -777,7 +760,7 @@ async fn fetch_effective_system_permissions(
     Ok(permissions)
 }
 
-async fn fetch_permission_assignments(
+fn fetch_permission_assignments(
     client: &Client,
     token: &str,
     base_url: &str,
@@ -790,7 +773,7 @@ async fn fetch_permission_assignments(
     let soql = format!(
         "SELECT PermissionSet.Name, PermissionSet.Label, PermissionSetGroup.DeveloperName, PermissionSetGroup.MasterLabel FROM PermissionSetAssignment WHERE AssigneeId = '{user_id}'"
     );
-    let body = salesforce_query(client, token, base_url, api_version, &soql).await?;
+    let body = salesforce_query(client, token, base_url, api_version, &soql)?;
     let mut roles = Vec::new();
     if let Some(records) = body.get("records").and_then(Value::as_array) {
         for record in records {
@@ -806,12 +789,11 @@ async fn fetch_permission_assignments(
             }
         }
     }
-    roles.sort();
-    roles.dedup();
+    kingfisher_core::sort_dedup(&mut roles);
     Ok(roles)
 }
 
-async fn salesforce_query(
+fn salesforce_query(
     client: &Client,
     token: &str,
     base_url: &str,
@@ -823,10 +805,13 @@ async fn salesforce_query(
             .query(&[("q", soql)]),
         "Salesforce access-map: SOQL query failed",
     )
-    .await
 }
 
-fn authorized_get(client: &Client, token: &str, url: String) -> reqwest::RequestBuilder {
+fn authorized_get(
+    client: &Client,
+    token: &str,
+    url: String,
+) -> kingfisher_scanner::validation::http_client::RequestBuilder {
     client
         .get(url)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -834,8 +819,11 @@ fn authorized_get(client: &Client, token: &str, url: String) -> reqwest::Request
 }
 
 #[inline(never)]
-async fn send_json(request: reqwest::RequestBuilder, context: &'static str) -> Result<Value> {
-    let (status, _, bytes) = super::send_for_bytes(request, context).await?;
+fn send_json(
+    request: kingfisher_scanner::validation::http_client::RequestBuilder,
+    context: &'static str,
+) -> Result<Value> {
+    let (status, _, bytes) = super::send_for_bytes(request, context)?;
     if status != StatusCode::OK {
         return Err(anyhow!("{context} with HTTP {status}"));
     }
@@ -982,8 +970,7 @@ fn sort_permission_summary(summary: &mut PermissionSummary) {
         &mut summary.risky,
         &mut summary.read_only,
     ] {
-        values.sort();
-        values.dedup();
+        kingfisher_core::sort_dedup(values);
     }
 }
 
@@ -1177,7 +1164,6 @@ mod tests {
             &server.uri(),
             "acme.my.salesforce.com",
         )
-        .await
         .unwrap();
 
         assert!(matches!(result.severity, Severity::Medium));

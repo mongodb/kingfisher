@@ -2,18 +2,20 @@
 //! retaining snippets, response bodies, commands, or access-map data.
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::HashMap,
     fs::File,
-    io::{BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     path::Path,
 };
 
 use crate::cli::commands::diff::{DiffArgs, DiffFormat};
 use anyhow::{Context, Result, bail, ensure};
-use kingfisher_core::ValidationOutcome;
-use serde::Serialize;
+use kingfisher_core::{
+    ValidationOutcome, hex,
+    json_de::{self, JsonObj},
+};
+use kingfisher_scanner::__cli_internals::crypto_hash;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 const SCHEMA: &str = "kingfisher.diff.v1";
 
@@ -74,7 +76,7 @@ fn parse_outcome(value: &Value) -> Result<ValidationOutcome> {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default)]
 struct Coverage {
     discovered: usize,
     scan_succeeded: usize,
@@ -85,6 +87,18 @@ struct Coverage {
 }
 
 impl Coverage {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.usize("discovered", self.discovered);
+        o.usize("scan_succeeded", self.scan_succeeded);
+        o.usize("fetch_failed", self.fetch_failed);
+        o.usize("scan_failed", self.scan_failed);
+        o.usize("scan_partial", self.scan_partial);
+        o.usize("pending", self.pending);
+        o.into_value()
+    }
+
     fn from_json(value: &Value) -> Result<Self> {
         let obj = value.as_object().context("expected object")?;
         Ok(Self {
@@ -106,21 +120,94 @@ impl Coverage {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default)]
 struct Snapshot {
     scan_timestamp: Option<String>,
-    rule_ids: Option<BTreeSet<String>>,
+    rule_ids: Option<Vec<String>>,
     scan_scope: Option<String>,
     coverage: Option<Coverage>,
     filtered_results: bool,
     complete_audit: bool,
     // Hashed repository + Git scope. No fetch errors or source credentials.
-    repositories: BTreeMap<String, bool>,
+    repositories: HashMap<String, bool>,
 }
 
-fn parse_string_set(value: &Value) -> Result<BTreeSet<String>> {
+impl Snapshot {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.opt_str_null("scan_timestamp", self.scan_timestamp.as_deref());
+        o.opt_strs_null("rule_ids", self.rule_ids.as_deref());
+        o.opt_str_null("scan_scope", self.scan_scope.as_deref());
+        o.opt_val_null("coverage", self.coverage.as_ref().map(Coverage::to_json));
+        o.bool("filtered_results", self.filtered_results);
+        o.bool("complete_audit", self.complete_audit);
+        let mut repos = Map::new();
+        for (k, &v) in &self.repositories {
+            repos.insert(k.clone(), Value::Bool(v));
+        }
+        o.val("repositories", Value::Object(repos));
+        o.into_value()
+    }
+}
+
+fn next_json_chunk(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> Result<bool> {
+    buf.clear();
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut saw_non_ws = false;
+    loop {
+        let start = buf.len();
+        let n = reader.read_until(b'\n', buf)?;
+        if n == 0 {
+            return Ok(saw_non_ws);
+        }
+        for &b in &buf[start..] {
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => {
+                        in_string = true;
+                        saw_non_ws = true;
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        saw_non_ws = true;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        saw_non_ws = true;
+                    }
+                    b' ' | b'\t' | b'\r' | b'\n' => {}
+                    _ => {
+                        saw_non_ws = true;
+                    }
+                }
+            }
+        }
+        if saw_non_ws && !in_string && depth == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn parse_string_set(value: &Value) -> Result<Vec<String>> {
     let arr = value.as_array().context("expected array of strings")?;
-    arr.iter().map(|item| item.as_str().map(str::to_owned).context("expected string")).collect()
+    let mut items: Vec<String> = arr
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned).context("expected string"))
+        .collect::<Result<_>>()?;
+    crate::util::sort_stable_by(&mut items, |a, b| a.cmp(b));
+    items.dedup();
+    Ok(items)
 }
 
 impl Snapshot {
@@ -134,7 +221,7 @@ impl Snapshot {
             None | Some(Value::Null) => None,
             Some(v) => Some(Coverage::from_json(v)?),
         };
-        let mut repositories = BTreeMap::new();
+        let mut repositories = HashMap::new();
         if let Some(repos) = obj.get("repositories") {
             let map = repos.as_object().context("expected repositories object")?;
             for (k, v) in map {
@@ -168,16 +255,16 @@ fn repository_scope(record: &Value) -> String {
         &git["until_timestamp"],
         &git["shallow"],
     ];
-    let mut hash = Sha256::new();
-    hash.update(repo_name(record["repository"].as_str().unwrap_or_default()));
-    hash.update([0]);
-    hash.update(serde_json::to_vec(&scope).expect("JSON values serialize"));
+    let mut hash = crypto_hash::Sha256Hasher::new();
+    hash.update(repo_name(record["repository"].as_str().unwrap_or_default()).as_bytes());
+    hash.update(&[0]);
+    hash.update(&serde_json::to_vec(&scope).expect("JSON values serialize"));
     hex::encode(hash.finalize())
 }
 
 impl Snapshot {
-    fn read_audit(&mut self, audit: &Value) -> Result<BTreeMap<String, String>> {
-        let mut repo_keys = BTreeMap::new();
+    fn read_audit(&mut self, audit: &Value) -> Result<HashMap<String, String>> {
+        let mut repo_keys = HashMap::new();
         let mut coverage =
             Coverage::from_json(&audit["summary"]).context("invalid report audit summary")?;
         if let Some(timestamp) = audit["started_at"].as_str() {
@@ -210,7 +297,10 @@ impl Snapshot {
         let previous = &row.comparison;
         if !self.complete_audit
             || self.filtered_results
-            || self.rule_ids.as_ref().is_some_and(|rules| !rules.contains(&row.rule.id))
+            || self
+                .rule_ids
+                .as_ref()
+                .is_some_and(|rules| rules.binary_search(&row.rule.id).is_err())
             || previous
                 .scan_scope
                 .as_ref()
@@ -229,17 +319,18 @@ impl Snapshot {
         if count == 0 {
             return None;
         }
-        let mut digest = Sha256::new();
-        digest.update((count as u64).to_le_bytes());
-        for scope in self.repositories.keys() {
-            digest.update(scope);
+        let mut keys: Vec<&String> = self.repositories.keys().collect();
+        crate::util::sort_stable_by(&mut keys, |a, b| a.cmp(b));
+        let mut digest = crypto_hash::Sha256Hasher::new();
+        digest.update(&(count as u64).to_le_bytes());
+        for scope in keys {
+            digest.update(scope.as_bytes());
         }
         Some(hex::encode(digest.finalize()))
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Change {
     #[default]
     New,
@@ -272,7 +363,7 @@ impl Change {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default)]
 struct History {
     id: String,
     change: Change,
@@ -288,6 +379,23 @@ struct History {
 }
 
 impl History {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("id", &self.id);
+        o.str("change", self.change.label());
+        o.opt_str_null("first_seen_at", self.first_seen_at.as_deref());
+        o.opt_str_null("last_seen_at", self.last_seen_at.as_deref());
+        o.opt_str_null("resolved_at", self.resolved_at.as_deref());
+        o.str("last_outcome", self.last_outcome.as_str());
+        o.bool("new_rule", self.new_rule);
+        o.bool("newly_active", self.newly_active);
+        o.opt_str_null("scan_scope", self.scan_scope.as_deref());
+        o.opt_str_null("repository_scope", self.repository_scope.as_deref());
+        o.opt_str_null("portfolio_scope", self.portfolio_scope.as_deref());
+        o.into_value()
+    }
+
     fn from_json(value: &Value) -> Result<Self> {
         let obj = value.as_object().context("expected comparison object")?;
         Ok(Self {
@@ -306,16 +414,32 @@ impl History {
     }
 }
 
-#[derive(Serialize)]
 struct Rule {
     id: String,
     name: String,
 }
 
-#[derive(Serialize)]
+impl Rule {
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("id", &self.id);
+        o.str("name", &self.name);
+        o.into_value()
+    }
+}
+
 struct Validation {
     outcome: ValidationOutcome,
     status: String,
+}
+
+impl Validation {
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("outcome", self.outcome.as_str());
+        o.str("status", &self.status);
+        o.into_value()
+    }
 }
 
 impl Default for Validation {
@@ -325,30 +449,48 @@ impl Default for Validation {
     }
 }
 
-#[derive(Serialize)]
 struct Finding {
     fingerprint: String,
     path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     source_file: Option<String>,
     line: u32,
     column_start: u32,
     confidence: String,
     validation: Validation,
-    #[serde(skip_serializing_if = "Option::is_none")]
     git_metadata: Option<Repository>,
 }
 
-#[derive(Serialize)]
+impl Finding {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("fingerprint", &self.fingerprint);
+        o.str("path", &self.path);
+        o.opt_str("source_file", self.source_file.as_deref());
+        o.u64("line", u64::from(self.line));
+        o.u64("column_start", u64::from(self.column_start));
+        o.str("confidence", &self.confidence);
+        o.val("validation", self.validation.to_json());
+        o.opt_val("git_metadata", self.git_metadata.as_ref().map(Repository::to_json));
+        o.into_value()
+    }
+}
+
 struct Repository {
     repository_url: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
     repository_id: String,
 }
 
 impl Repository {
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("repository_url", &self.repository_url);
+        o.nonempty_str("repository_id", &self.repository_id);
+        o.into_value()
+    }
+
     fn for_display(raw: &str, id: String) -> Option<Self> {
-        let mut url = url::Url::parse(raw).ok()?;
+        let mut url = kingfisher_core::url::Url::parse(raw).ok()?;
         if !matches!(url.scheme(), "http" | "https") {
             return None;
         }
@@ -360,11 +502,21 @@ impl Repository {
     }
 }
 
-#[derive(Serialize)]
 struct Row {
     rule: Rule,
     finding: Finding,
     comparison: History,
+}
+
+impl Row {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.val("rule", self.rule.to_json());
+        o.val("finding", self.finding.to_json());
+        o.val("comparison", self.comparison.to_json());
+        o.into_value()
+    }
 }
 
 fn string_id(value: &Value) -> String {
@@ -494,7 +646,7 @@ impl Row {
                 identity.push(source_file);
             }
             row.comparison = History {
-                id: hex::encode(Sha256::digest(serde_json::to_vec(&identity)?)),
+                id: hex::encode(crypto_hash::sha256(&serde_json::to_vec(&identity)?)),
                 last_outcome: validation.outcome,
                 ..History::default()
             };
@@ -521,7 +673,7 @@ fn stable_source_file(source_file: &str) -> Cow<'_, str> {
 
 #[derive(Default)]
 struct Report {
-    rows: BTreeMap<String, Row>,
+    rows: HashMap<String, Row>,
     snapshot: Snapshot,
     history: bool,
 }
@@ -534,78 +686,84 @@ impl Report {
         .with_context(|| format!("reading {}", path.display()))
     }
 
-    fn parse(reader: impl Read) -> Result<Self> {
+    fn parse(mut reader: impl BufRead) -> Result<Self> {
         let mut report = Report::default();
         let mut seen = false;
         let mut run_id = None;
-        let mut repo_keys = BTreeMap::new();
+        let mut repo_keys = HashMap::new();
         // JSONL also accepts the per-repository envelopes and terminal audit
         // written to stdout by older parallel scans. Never skip malformed lines.
         // Drop each JSONL record's snippets and responses before reading the next.
-        for document in serde_json::Deserializer::from_reader(reader).into_iter::<Value>() {
-            let mut doc = document?;
-            ensure!(!report.history, "expected a single comparison document");
-            if doc["findings"].is_number()
-                && doc["kingfisher"].is_object()
-                && !doc["audit"].is_object()
-            {
-                // The separate, trailing summary emitted by JSONL and older JSON scans.
-                continue;
-            }
-            ensure!(
-                doc.get("findings").is_none_or(Value::is_array),
-                "expected an array of findings"
-            );
-            if let Some(ids) = doc.get("rule_ids") {
-                report.snapshot.rule_ids = Some(parse_string_set(ids)?);
-            }
-            if let Some(scope) = doc.get("scan_scope") {
-                report.snapshot.scan_scope =
-                    Some(scope.as_str().context("invalid scan scope")?.to_owned());
-            }
-            if let Some(filtered) = doc.get("filtered_results") {
-                report.snapshot.filtered_results =
-                    filtered.as_bool().context("invalid result filter")?;
-            }
-            if let Some(comparison) = doc.get_mut("comparison") {
-                ensure!(!seen && comparison["schema"] == SCHEMA, "unsupported comparison report");
-                report.history = true;
-                report.snapshot = Snapshot::from_json(&comparison["current"])?;
-                ensure!(doc["findings"].is_array(), "missing comparison findings");
-            }
-            if doc["findings"].is_array() {
-                if !report.history
-                    && let Some(timestamp) = doc["metadata"]["scan_timestamp"].as_str()
+        let mut buf = Vec::new();
+        while next_json_chunk(&mut reader, &mut buf)? {
+            for document in serde_json::Deserializer::from_slice(&buf).into_iter::<Value>() {
+                let mut doc = document?;
+                ensure!(!report.history, "expected a single comparison document");
+                if doc["findings"].is_number()
+                    && doc["kingfisher"].is_object()
+                    && !doc["audit"].is_object()
                 {
-                    report.snapshot.scan_timestamp = Some(timestamp.to_owned());
+                    // The separate, trailing summary emitted by JSONL and older JSON scans.
+                    continue;
                 }
-                for value in doc["findings"].as_array_mut().unwrap().drain(..) {
-                    let row = Row::read(value, report.history)?;
-                    if report.history {
+                ensure!(
+                    doc.get("findings").is_none_or(Value::is_array),
+                    "expected an array of findings"
+                );
+                if let Some(ids) = doc.get("rule_ids") {
+                    report.snapshot.rule_ids = Some(parse_string_set(ids)?);
+                }
+                if let Some(scope) = doc.get("scan_scope") {
+                    report.snapshot.scan_scope =
+                        Some(scope.as_str().context("invalid scan scope")?.to_owned());
+                }
+                if let Some(filtered) = doc.get("filtered_results") {
+                    report.snapshot.filtered_results =
+                        filtered.as_bool().context("invalid result filter")?;
+                }
+                if let Some(comparison) = doc.get_mut("comparison") {
+                    ensure!(
+                        !seen && comparison["schema"] == SCHEMA,
+                        "unsupported comparison report"
+                    );
+                    report.history = true;
+                    report.snapshot = Snapshot::from_json(&comparison["current"])?;
+                    ensure!(doc["findings"].is_array(), "missing comparison findings");
+                }
+                if doc["findings"].is_array() {
+                    if !report.history
+                        && let Some(timestamp) = doc["metadata"]["scan_timestamp"].as_str()
+                    {
+                        report.snapshot.scan_timestamp = Some(timestamp.to_owned());
+                    }
+                    for value in doc["findings"].as_array_mut().unwrap().drain(..) {
+                        let row = Row::read(value, report.history)?;
+                        if report.history {
+                            ensure!(
+                                !report.rows.contains_key(&row.comparison.id),
+                                "duplicate comparison ID"
+                            );
+                        }
+                        report.insert(row);
+                    }
+                    seen = true;
+                } else if doc.get("finding").is_some() {
+                    report.insert(Row::read(doc, false)?);
+                    seen = true;
+                    continue;
+                } else if !doc["audit"].is_object() && !doc["access_map"].is_array() {
+                    bail!("expected native Kingfisher JSON or JSONL");
+                }
+                if let Some(audit) = doc.get("audit").filter(|v| !v.is_null()) {
+                    if let Some(id) = audit["run_id"].as_str() {
                         ensure!(
-                            !report.rows.contains_key(&row.comparison.id),
-                            "duplicate comparison ID"
+                            run_id.get_or_insert_with(|| id.to_string()) == id,
+                            "report mixes multiple scan runs"
                         );
                     }
-                    report.insert(row);
+                    repo_keys = report.snapshot.read_audit(audit)?;
+                    seen = true;
                 }
-                seen = true;
-            } else if doc.get("finding").is_some() {
-                report.insert(Row::read(doc, false)?);
-                seen = true;
-                continue;
-            } else if !doc["audit"].is_object() && !doc["access_map"].is_array() {
-                bail!("expected native Kingfisher JSON or JSONL");
-            }
-            if let Some(audit) = doc.get("audit").filter(|v| !v.is_null()) {
-                if let Some(id) = audit["run_id"].as_str() {
-                    ensure!(
-                        run_id.get_or_insert_with(|| id.to_string()) == id,
-                        "report mixes multiple scan runs"
-                    );
-                }
-                repo_keys = report.snapshot.read_audit(audit)?;
-                seen = true;
             }
         }
         ensure!(seen, "report contains no scan results or audit");
@@ -652,7 +810,7 @@ impl Report {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default)]
 struct Summary {
     new: usize,
     known: usize,
@@ -663,7 +821,21 @@ struct Summary {
     new_rule: usize,
 }
 
-#[derive(Serialize)]
+impl Summary {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.usize("new", self.new);
+        o.usize("known", self.known);
+        o.usize("resolved", self.resolved);
+        o.usize("reintroduced", self.reintroduced);
+        o.usize("unconfirmed", self.unconfirmed);
+        o.usize("newly_active", self.newly_active);
+        o.usize("new_rule", self.new_rule);
+        o.into_value()
+    }
+}
+
 struct Comparison {
     schema: &'static str,
     previous_at: Option<String>,
@@ -671,17 +843,54 @@ struct Comparison {
     summary: Summary,
 }
 
-#[derive(Serialize)]
+impl Comparison {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.str("schema", self.schema);
+        o.opt_str_null("previous_at", self.previous_at.as_deref());
+        o.val("current", self.current.to_json());
+        o.val("summary", self.summary.to_json());
+        o.into_value()
+    }
+}
+
 struct Diff {
     comparison: Comparison,
     findings: Vec<Row>,
+}
+
+impl Diff {
+    #[inline(never)]
+    fn to_json(&self) -> Value {
+        let mut o = JsonObj::new();
+        o.val("comparison", self.comparison.to_json());
+        o.vals("findings", self.findings.iter().map(Row::to_json).collect());
+        o.into_value()
+    }
+}
+
+#[cfg(test)]
+impl serde::Serialize for Diff {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+impl serde::Serialize for Snapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
 }
 
 fn compare(mut previous: Report, current: Report) -> Diff {
     let snapshot = current.snapshot;
     let mut findings = Vec::with_capacity(current.rows.len());
     let mut summary = Summary::default();
-    for (id, mut row) in current.rows {
+    let mut current_rows: Vec<(String, Row)> = current.rows.into_iter().collect();
+    crate::util::sort_stable_by(&mut current_rows, |a, b| a.0.cmp(&b.0));
+    for (id, mut row) in current_rows {
         let state = &mut row.comparison;
         if let Some(old) = previous.rows.remove(&id) {
             let prior = old.comparison;
@@ -699,8 +908,11 @@ fn compare(mut previous: Report, current: Report) -> Diff {
                 summary.known += 1;
             }
         } else {
-            state.new_rule =
-                previous.snapshot.rule_ids.as_ref().is_some_and(|ids| !ids.contains(&row.rule.id));
+            state.new_rule = previous
+                .snapshot
+                .rule_ids
+                .as_ref()
+                .is_some_and(|ids| ids.binary_search(&row.rule.id).is_err());
             summary.new += 1;
         }
         summary.new_rule += usize::from(state.new_rule);
@@ -712,7 +924,9 @@ fn compare(mut previous: Report, current: Report) -> Diff {
         snapshot.coverage.as_ref().is_some_and(|summary| !summary.incomplete())
             && snapshot.repositories.values().all(|&ok| ok)
     });
-    for mut row in previous.rows.into_values() {
+    let mut remaining_rows: Vec<(String, Row)> = previous.rows.into_iter().collect();
+    crate::util::sort_stable_by(&mut remaining_rows, |a, b| a.0.cmp(&b.0));
+    for (_id, mut row) in remaining_rows {
         let resolved = row.comparison.change == Change::Resolved;
         if resolved || snapshot.covers(&row, portfolio.as_deref()) {
             if !resolved {
@@ -804,10 +1018,12 @@ pub(crate) fn run(args: DiffArgs) -> Result<()> {
     match args.output.format {
         DiffFormat::Pretty => diff.pretty(&mut out)?,
         DiffFormat::Json => {
-            serde_json::to_writer(&mut *out, &diff)?;
+            json_de::write_json(&mut *out, &diff.to_json(), false)?;
             writeln!(out)?;
         }
-        DiffFormat::Toon => writeln!(out, "{}", crate::toon::encode_llm_friendly(&diff)?)?,
+        DiffFormat::Toon => {
+            writeln!(out, "{}", crate::toon::encode_llm_friendly(&diff.to_json())?)?
+        }
     }
     out.flush()?;
     Ok(())
@@ -848,7 +1064,7 @@ mod tests {
         });
         let scoped = Row::read(doc.clone(), false).unwrap();
         assert_ne!(scoped.comparison.id, row.comparison.id);
-        let saved = serde_json::to_string(&scoped).unwrap();
+        let saved = serde_json::to_string(&scoped.to_json()).unwrap();
         assert!(!saved.contains("PRIVATE"));
         assert!(saved.contains("https://example.test/org/project"));
         doc["finding"]["git_metadata"]["repository_id"] = json!(8);

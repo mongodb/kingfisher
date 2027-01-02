@@ -20,7 +20,7 @@ patterns and can miss valid assignments.
 
 ## How It’s Called
 
-After the initial Vectorscan/Hyperscan and regex checks, the CLI matcher runs
+After the initial SIMD gate and confirmation regex checks, the CLI matcher runs
 eligible rules against normalized snippets from the parser. It keeps a match
 if the same rule captures the same secret bytes in any snippet from the blob.
 This step can discard existing hits but cannot add new ones.

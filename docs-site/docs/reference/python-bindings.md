@@ -23,7 +23,7 @@ requires CPython 3.10+ with the standard GIL build. Wheels target Linux x64/ARM6
 (glibc 2.28+), macOS x64/ARM64 (11+), and native Windows x64/ARM64. PyPy,
 free-threaded Python and musl wheels are not currently part of the release matrix.
 
-The prepared SDK release is **1.7.5**, versioned independently of the CLI and Rust crates.
+The prepared SDK release is **1.7.6**, versioned independently of the CLI and Rust crates.
 
 CLI and low-level Rust validation responses can include
 [allowlisted identity metadata](../rules/overview.md#validation-response-identity-metadata)
@@ -106,109 +106,46 @@ access as carefully as other security findings.
 
 ## Reuse the compiled rule cache
 
-`Rules()` and the default `Scanner()` now read and write the same compiled
-Vectorscan cache as the CLI. Previously, every `Rules()` construction recompiled
-the content database. Explicit `cache_dir` takes precedence over
-`KF_RULE_CACHE_DIR`; otherwise the [platform cache directory](../usage/advanced.md#compiled-rule-cache)
-is used. Paths accept strings or `Path` objects. `cache=False` bypasses both reads
-and writes, even when a directory or environment variable is supplied.
+Starting with Kingfisher's pure-Rust SIMD matching engine (which retired Vectorscan),
+`Rules()` compiles the built-in catalog directly in memory in milliseconds with no
+`.vscdb` disk cache required. Reuse one `Rules` / `Scanner` instance per process to share
+the compiled SIMD gate and lazily compiled confirmation regexes. See
+[Why Kingfisher Is Fast Without Vectorscan](../reference/performance.md).
+
+The `cache`, `cache_dir`, `KF_RULE_CACHE_DIR`, and `rules.cache_status` options remain
+supported for API compatibility with existing deployments (compilation runs in memory and
+`rules.cache_status` reports `"bypassed"`):
 
 ```python
 from pathlib import Path
 from kingfisher_sdk import Rules, Scanner
 
-# Run during image construction to populate the cache; use the same rules,
-# confidence and directory at service startup, then reuse the Scanner.
-# Prewarm as the service account so the runtime user owns the cache files.
-rules = Rules(confidence="medium", cache_dir=Path("rule-cache"))
+# Create once at process startup and reuse the Scanner across requests.
+rules = Rules(confidence="medium")
 scanner = Scanner(rules)
 
-# Opt out of disk caching for an embedding that needs no persistent state.
-uncached = Scanner(Rules(cache=False))
+# Legacy cache parameters remain accepted for compatibility.
+compat_rules = Rules(confidence="medium", cache_dir=Path("rule-cache"))
 ```
 
-CLI prewarming also works: `kingfisher rules compile-cache --confidence medium
---rule-cache-dir rule-cache` prepares the same entry when the resolved rules and
-engine build match. Entries require compatible architecture, pointer width and
-endianness, the pinned binding versions and the exact native engine build identity.
-Transfer within a deployment using the same wheel/build; another operating system
-or engine build can require recompilation. Vectorscan checks native version and
-CPU-feature compatibility on load. Missing, stale, corrupt or rejected databases
-are recompiled on the receiving host; writes are best effort, so a read-only or
-unavailable cache does not prevent scanning. The new cache format causes a one-time
-recompile of older entries. Architecture changes also require recompilation.
-For containers, prewarm as the runtime account or transfer ownership before
-deployment; a root-owned cache is bypassed by an unprivileged runtime user.
-The builder's account, username and UID are not recorded in the cache key or
-serialized database. Ownership checks apply to the files on the receiving host,
-so deployment on a different host does not require the builder's account there.
-Custom external or patched engine builds that preserve their version/build string
-should use separate cache directories or `cache=False`.
+If an existing environment still has `.vscdb` files left behind by earlier Vectorscan-based
+releases, remove them with `kingfisher rules prune-cache`. See the commented
+[cache example](https://github.com/mongodb/kingfisher/blob/main/python/examples/rule_cache.py).
 
-Only the main Vectorscan content database is persisted. Rule loading, confirmation
-regexes and collection-level path/finding filters still initialize each time;
-keep one `Rules`/`Scanner` per process to reuse those resources.
-`rules.cache_status` is `loaded`, `stored` or `bypassed`, allowing applications
-to verify prewarming without logging rule contents. The cache stores
-compiled rule patterns and metadata, not findings or scanned content. No automatic
-cache pruning runs in the SDK; use the CLI's `rules prune-cache` when needed.
+<a id="prewarm-a-container-image-for-a-non-root-service"></a>
 
-Cache directories must be trusted: serialized Vectorscan databases are native
-engine input. The default never falls back to shared system temporary storage; if
-no user cache directory is available, caching is disabled. Unix cache directories
-are created privately and untrusted ownership, permissions or symlinks disable
-caching. Windows cache directories/files must belong to the current user; write
-permissions may also include Administrators/SYSTEM. New directories and entries
-explicitly receive the process user SID as owner, including for SYSTEM services;
-existing paths must meet the same ownership checks. Protected ancestors may
-additionally be owned or maintained by TrustedInstaller, without allowing other
-accounts to replace the cache. A SHA-256 payload check catches corruption before
-native deserialization; it does not authenticate data supplied by someone with
-the same account privileges.
+### Run a non-root service in a read-only container
 
-See the commented [cache example](https://github.com/mongodb/kingfisher/blob/main/python/examples/rule_cache.py).
-
-### Prewarm a container image for a non-root service
-
-The commented [Dockerfile](https://github.com/mongodb/kingfisher/blob/main/python/examples/rule_cache.Dockerfile) implements
-the image-build/deploy workflow from [issue #538](https://github.com/mongodb/kingfisher/issues/538).
-It installs one compatible SDK wheel, compiles the built-in medium-confidence
-catalog as root, then uses `COPY --chown=10001:10001` to give the runtime service
-ownership of the cache directory **and every entry**. It explicitly creates the
-destination as that UID with mode 0700; copied files retain mode 0600.
-Root-owned, non-writable parent
-directories are supported. Changing only the directory owner is insufficient.
-
-Build from the repository root, supplying a repaired Linux wheel matching the
-image architecture and Python ABI in `dist-python/`. The example's Docker ignore
-file excludes repository history and build outputs from the context.
-Deploy the resulting image unchanged so build
-and startup use the same engine:
+Build the [example image](https://github.com/mongodb/kingfisher/blob/main/python/examples/rule_cache.Dockerfile) with a compatible
+SDK wheel, then run it as a non-root account with a read-only filesystem. The SDK
+compiles rules in memory at startup, so you can remove build-time cache prewarming
+and writable cache mounts.
 
 ```bash
-# Set this to the wheel downloaded or built for your Linux image architecture.
-SDK_WHEEL=dist-python/your-compatible-wheel.whl
 docker build -f python/examples/rule_cache.Dockerfile \
-  --build-arg SDK_WHEEL="$SDK_WHEEL" \
-  -t kingfisher-cache-demo .
-docker run --rm kingfisher-cache-demo
-# On a compatible host, require reuse without recompilation or cache writes:
-docker run --rm --read-only kingfisher-cache-demo --require-hit
+  --build-arg SDK_WHEEL=dist-python/your-compatible-wheel.whl -t kingfisher-cache-demo .
+docker run --rm --read-only kingfisher-cache-demo
 ```
-
-The example uses a fixed numeric runtime UID/GID, which travels with the image;
-no matching host username is needed. For a single-stage build, prewarm after
-switching `USER`, or run `chown -R <runtime-uid>:<runtime-gid> <cache-dir>` before
-switching users. For bind mounts or arbitrary runtime UIDs, provision both the
-directory and files for the actual container UID (including user-namespace
-mapping), and prevent other accounts from modifying or replacing them.
-
-A valid entry can load from a read-only filesystem. On an incompatible CPU,
-normal startup recompiles in memory and continues scanning. Persistence requires
-a writable, trusted cache; a read-only image cannot retain the replacement for
-the next process. `--require-hit` is a deployment check for known compatible
-hosts, rather than the normal startup policy. Keep `Rules(confidence="medium")`
-and one reusable `Scanner` per process, as shown in the example.
 
 ## Inspect the bundled rules and their logic
 
@@ -278,8 +215,8 @@ predicates select from completed findings and do not save matching work.
 | --- | --- |
 | `Rules(confidence="high")` | Load only rules meeting this minimum confidence; confidence is rule metadata, not live validity |
 | `Rules(["company.yml"], builtins=False)` | Scan a focused custom catalog; `metadata()` lists its exact IDs and supported actions |
-| `Rules(cache_dir="rule-cache")` | Override the compiled rule cache directory; takes precedence over `KF_RULE_CACHE_DIR` |
-| `Rules(cache=False)` | Disable compiled rule cache reads and writes |
+| `Rules(cache_dir="rule-cache")` | Accepted for compatibility. The SDK leaves the directory untouched |
+| `Rules(cache=False)` | Accepted for compatibility. All settings compile rules in memory |
 | `Scanner(base64=False)` | Skip decoding/scanning Base64 strings |
 | `Scanner(min_entropy=4.0)` | **Override every rule's entropy threshold**; a lower value can admit extra candidates, so normally retain rule defaults |
 | `Scanner(dedup=True)` | Suppress subsequent successful scans of the same content and source path until `reset_dedup()`; this is not secret-level deduplication across files |
@@ -1371,12 +1308,11 @@ deadline still applies. Never assume cancellation cancelled provider revocation.
 
 ## Build and test locally with uv
 
-Prerequisites: Rust 1.99+, `uv`, a C/C++ toolchain, platform SDK/linker and `curl`.
-Default builds download checksum-verified Vectorscan static archives. See
-[installation](../getting-started/installation.md) for platform prerequisites. Windows uses MSYS2
-MINGW64 with `x86_64-pc-windows-gnu`, or CLANGARM64 with
-`aarch64-pc-windows-gnullvm`. MSVC builds are outside the release workflow's
-supported matrix. Do not relabel an x64 extension wheel as ARM64.
+Prerequisites: Rust 1.101+, `uv`, a C toolchain, and platform SDK/linker. Kingfisher's
+matching engine is pure Rust with no external Vectorscan or C++ regex dependency. See
+[installation](../getting-started/installation.md) for platform prerequisites. Release Windows wheels use
+MSYS2 MINGW64 (`x86_64-pc-windows-gnu`) or CLANGARM64 (`aarch64-pc-windows-gnullvm`);
+do not relabel an x64 extension wheel as ARM64.
 
 The `--locked` Maturin commands in this section assume a full source checkout.
 From that checkout's repository root:
@@ -1471,8 +1407,7 @@ For Windows wheel builds, use the same `CARGO_ENCODED_RUSTFLAGS`, target-specifi
 expand wheel paths with `Get-ChildItem` instead of a shell glob.
 Use a clean output directory per build to avoid installing multiple versions.
 Local Linux builds may need `--compatibility linux` for local-only wheels; public
-Linux wheels are built from vendored Vectorscan source inside manylinux 2.28,
-because the prebuilt Linux archives require glibc 2.35.
+Linux wheels are built inside manylinux 2.28 for broad glibc compatibility.
 
 The SDK source archive contains a normalized SDK-only Cargo workspace. Standard
 package installation refreshes its workspace lock metadata automatically. For a
@@ -1506,25 +1441,16 @@ post-gate upload jobs.
 Linux wheels use manylinux 2.28;
 Windows wheels bundle runtime DLLs using delvewheel and are tested under ordinary
 CPython outside MSYS2. A separate job builds an sdist, installs it with CPython
-3.10, and runs the same tests. Wheel jobs use CPython 3.13. Each wheel job also
-seeds demo and built-in rule caches. The cache-portability jobs exchange these
-fixtures across all six targets, verify scans after reuse or recompilation, and
-assert that the resulting local entry is reused on the next load. Publishing
-depends on all wheel, source and cache-portability tests succeeding. Each target also requires cache hits from its own exact wheel/build fixture;
-foreign targets verify safe fallback and subsequent local reuse.
-Windows artifact transfers explicitly assign the receiving account's SID as
-owner before loading; downloaded files can otherwise belong to Administrators
-under an elevated token. Every reuse assertion checks `cache_status == "loaded"`
-as well as unchanged entry timestamps, so a bypass cannot masquerade as a hit.
+3.10, and runs the same tests. Wheel jobs use CPython 3.13. Each wheel job records
+rule metadata and synthetic findings for both custom and built-in rules.
+The cache-portability jobs compare those results on all six targets and verify
+that loading and reloading the rules leaves legacy `.vscdb` fixtures untouched.
+The SDK must report `cache_status == "bypassed"` on every load.
 
 For a manual transfer check, run `python python/tests/cache_portability.py seed
-rule-cache` on the producer, copy the directory to the consumer, and run
-`python python/tests/cache_portability.py check rule-cache` there using its native
-SDK. Provision the receiving directory and entries for the consumer account,
-retaining private permissions rather than preserving the producer's ownership.
-Add `--require-hit` for the exact same wheel/engine build on hosts with
-known compatible CPU features
-to assert that no recompilation occurs.
+rule-cache` with a fresh directory on the producer. Copy the directory to the
+consumer and run `python python/tests/cache_portability.py check rule-cache`
+there using its native SDK.
 
 Merging a new SDK version to `main` automatically releases `kingfisher-secret-scanner`
 only after the coordinator's normal binary tests/builds, four verified Cargo packages,
@@ -1570,7 +1496,7 @@ in sync. The read-only preflight runs **before** wheel/source jobs:
 For a read-only local/orchestrator check (Python 3.11+), run:
 
 ```bash
-python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.5
+python3 scripts/check-sdk-release.py --require-new --expected-version 1.7.6
 ```
 
 Omit `--expected-version` to infer the prepared manifest version. The command
@@ -1585,7 +1511,7 @@ that `HEAD` is the current upstream `main` commit, and use the exact version/SHA
 gh workflow run release.yml --repo mongodb/kingfisher --ref main \
   -f publish=true \
   -f expected_sha="$(git rev-parse HEAD)" \
-  -f expected_version=1.7.5
+  -f expected_version=1.7.6
 ```
 
 `publish` defaults to `false`. Publication requires both safety inputs: the full

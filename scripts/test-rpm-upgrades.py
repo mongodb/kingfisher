@@ -71,7 +71,7 @@ assets = [
                 'test "$(rpm -qf --qf \'%{NAME}\\n\' /usr/bin/kingfisher)" = kingfisher\n'
                 'test "$(rpm -q --qf \'%{VERSION}\\n\' kingfisher)" = "$1"\n'
                 'kingfisher --version\n'
-                'for file in /usr/share/doc/kingfisher/NOTICE /usr/share/doc/kingfisher/THIRD_PARTY_NOTICES /usr/share/doc/kingfisher/kingfisher-vectorscan-NOTICE; do\n'
+                'for file in /usr/share/doc/kingfisher/NOTICE /usr/share/doc/kingfisher/THIRD_PARTY_NOTICES; do\n'
                 '  test -s "$file"\n'
                 '  test "$(rpm -qf --qf \'%{NAME}\\n\' "$file")" = kingfisher\n'
                 'done\n'

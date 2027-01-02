@@ -1,10 +1,8 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use reqwest::{Client, Url, header};
-use tracing::{debug, warn};
-
-use crate::cli::commands::access_map::AccessMapArgs;
+use kingfisher_scanner::validation::http_client::{Client, Url, header};
+use log::{debug, warn};
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -33,35 +31,25 @@ struct IbmResourceInstance {
     region_id: Option<String>,
 }
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = super::read_credential_file(
-        args,
-        "IBM Cloud API key",
-        "IBM Cloud access-map requires a validated token from scan results",
-    )?;
-
-    map_access_from_token(&token).await
-}
-
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
     let client = super::build_http_client("IBM Cloud", Some(20))?;
     let iam_api = Url::parse(IBM_IAM_API).expect("valid IBM IAM URL");
     let resource_api = Url::parse(IBM_RESOURCE_API).expect("valid IBM Resource Controller URL");
-    map_access_with_client(&client, &iam_api, &resource_api, token).await
+    map_access_with_client(&client, &iam_api, &resource_api, token)
 }
 
-async fn map_access_with_client(
+fn map_access_with_client(
     client: &Client,
     iam_api: &Url,
     resource_api: &Url,
     token: &str,
 ) -> Result<AccessMapResult> {
-    let iam_token = exchange_token(client, iam_api, token).await?;
+    let iam_token = exchange_token(client, iam_api, token)?;
     let access_token = iam_token
         .access_token
         .as_deref()
         .context("IBM Cloud access-map: IAM token exchange did not return an access token")?;
-    let api_key_details = fetch_api_key_details(client, iam_api, token, access_token).await?;
+    let api_key_details = fetch_api_key_details(client, iam_api, token, access_token)?;
 
     let key_name = api_key_details.name.clone().unwrap_or_else(|| "ibm_cloud_apikey".to_string());
 
@@ -89,7 +77,7 @@ async fn map_access_with_client(
 
     let last_used_at = match api_key_details.id.as_deref().filter(|id| !id.is_empty()) {
         Some(id) => {
-            fetch_api_key_last_used(client, iam_api, id, access_token).await.unwrap_or_else(|err| {
+            fetch_api_key_last_used(client, iam_api, id, access_token).unwrap_or_else(|err| {
                 debug!("IBM Cloud access-map: API key activity unavailable: {err}");
                 None
             })
@@ -100,8 +88,8 @@ async fn map_access_with_client(
         credential_last_used_source: Some("IBM IAM API key activity".into()),
         ..ProviderMetadata::default()
     });
-    let resource_instances =
-        fetch_resource_instances(client, resource_api, access_token).await.unwrap_or_else(|err| {
+    let resource_instances = fetch_resource_instances(client, resource_api, access_token)
+        .unwrap_or_else(|err| {
             warn!("IBM Cloud access-map: resource enumeration failed: {err}");
             Vec::new()
         });
@@ -201,7 +189,7 @@ async fn map_access_with_client(
     })
 }
 
-async fn fetch_api_key_details(
+fn fetch_api_key_details(
     client: &Client,
     iam_api: &Url,
     api_key: &str,
@@ -219,8 +207,7 @@ async fn fetch_api_key_details(
         "IBM Cloud access-map: failed to fetch API key details",
         "IBM Cloud access-map: API key details lookup failed with",
         "IBM Cloud access-map: invalid API key details JSON",
-    )
-    .await?;
+    )?;
     Ok(IbmApiKeyDetails {
         id: super::json_string(&v, "id"),
         iam_id: super::json_string(&v, "iam_id"),
@@ -232,7 +219,7 @@ async fn fetch_api_key_details(
 
 // The by-value endpoint resolves the key ID. Only the by-ID endpoint accepts include_activity.
 // https://cloud.ibm.com/docs/apis/iam-identity-token-api
-async fn fetch_api_key_last_used(
+fn fetch_api_key_last_used(
     client: &Client,
     iam_api: &Url,
     api_key_id: &str,
@@ -253,8 +240,7 @@ async fn fetch_api_key_last_used(
         "IBM Cloud access-map: failed to fetch API key activity",
         "IBM Cloud access-map: API key activity lookup failed with",
         "IBM Cloud access-map: invalid API key activity JSON",
-    )
-    .await?;
+    )?;
 
     Ok(details
         .get("activity")
@@ -264,7 +250,7 @@ async fn fetch_api_key_last_used(
         }))
 }
 
-async fn exchange_token(client: &Client, iam_api: &Url, api_key: &str) -> Result<IbmTokenResponse> {
+fn exchange_token(client: &Client, iam_api: &Url, api_key: &str) -> Result<IbmTokenResponse> {
     let v = super::send_for_json(
         client
             .post(iam_api.join("/identity/token")?)
@@ -273,15 +259,14 @@ async fn exchange_token(client: &Client, iam_api: &Url, api_key: &str) -> Result
         "IBM Cloud access-map: failed to exchange token",
         "IBM Cloud access-map: token exchange failed with",
         "IBM Cloud access-map: invalid token exchange JSON",
-    )
-    .await?;
+    )?;
     Ok(IbmTokenResponse {
         access_token: super::json_string(&v, "access_token"),
         scope: super::json_string(&v, "scope"),
     })
 }
 
-async fn fetch_resource_instances(
+fn fetch_resource_instances(
     client: &Client,
     resource_api: &Url,
     iam_token: &str,
@@ -293,8 +278,7 @@ async fn fetch_resource_instances(
         "IBM Cloud access-map: failed to list resource instances",
         "IBM Cloud access-map: resource instance enumeration failed with",
         "IBM Cloud access-map: invalid resource instances JSON",
-    )
-    .await?
+    )?
     else {
         return Ok(Vec::new());
     };
@@ -398,7 +382,7 @@ mod tests {
 
             let url = Url::parse(&server.uri()).unwrap();
             let result =
-                map_access_with_client(&Client::new(), &url, &url, "test-api-key").await.unwrap();
+                map_access_with_client(&Client::new(), &url, &url, "test-api-key").unwrap();
             assert_eq!(result.identity.id, "test-principal-id");
             assert_eq!(result.resources[1].name, "test-resource (global)");
             assert_eq!(result.token_details.unwrap().last_used_at.as_deref(), expected);

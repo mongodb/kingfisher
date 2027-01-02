@@ -129,20 +129,34 @@ betterleaks:
       - https://www.rfc-editor.org/rfc/rfc7617.html
     # Suppress complete HTTPS credential URLs matched by the selected Veles adapters
     # and narrow placeholder/template passwords while preserving real or weak literal
-    # credentials.
+    # credentials. Keep secret- and match-only checks first so they hoist into
+    # prefix plans without materializing capture maps on non-matching paths.
     filter_override: |
-      (matchesAny(attributes["path"], [`(?i)(?:\.git[/\\]config|(?:^|[/\\])\.git-credentials|_history)$`])
-        && matchesAny(finding["captures"]["uri"], [`^https://[^:\s]+:[^\s@]+@(?:bitbucket\.org/[^\s?#]+\.git\b|git\.(?:[a-zA-Z0-9-]+\.)*codecatalyst\.aws/[^\s?#]*|git-codecommit\.[a-zA-Z\-0-9]+\.amazonaws\.com/[^\s?#]+)$`]))
-      || matchesAny(finding["secret"], [
-        `(?i)^(?:(?:my|your|test|fake|dummy|sample|example|default|new|valid|wrong|src|dest|authorized|super|secret|auto|url|proxy|cache|bad|cluster\d*|redis|postgres|mysql|mongo|gitlab|github|sentry)[_-]?)?(?:p(?:a|%40)ss(?:w[o0]rd|wd)?|pwd|s[e3]cr[e3]t|token|key|api[_-]?key|api[_-]?token|personal[_-]?access[_-]?token|access[_-]?token|auth[_-]?token|mot[_-]de[_-]passe)(?:[_-]?(?:here|value|id|string|\d{1,4}|123456|%24|%40withspecialcharacters))?$`,
-        `(?i)^(?:changeme|changeit|foobar|foo|bar|baz|guest|test|test123|abc|dsn|sentry|gitlab|postgres|githubpersonalaccesstoken|validpass|wrong(?:[_-]?password)?|x-oauth-basic|mynewpassword|myredispassword|secretpassword|pass%23word|pass%21%3f%40|pass1{4,}|asdffg|asdasd12345|(?:new[_-])?(?:source|prod|test)[_-]token|test[_-]private[_-]key|unknown_ambient_token)$`,
+      matchesAny(finding["secret"], [
+        `(?i)^(?:(?:my|your|test|fake|dummy|sample|example|default|new|valid|wrong|src|dest|dst|authorized|super|sup3r|secret|auto|url|proxy|cache|bad|cluster[0-9]*|redis|postgres|mysql|mongo|gitlab|github|sentry)[_-]?)?(?:p(?:a|%40)ss(?:%40)?(?:w[o0]rd|wd)?|pwd|mongopw|s[e3]cr[e3]t|token|key|api[_-]?key|api[_-]?token|personal[_-]?access[_-]?token|access[_-]?token|auth[_-]?token|mot[_-]de[_-]passe)(?:[_-]?(?:here|value|id|string|[0-9]{1,4}|123456|(?:%21|%40|%23|%24)+|%40withspecialcharacters))?$`,
+        `(?i)^(?:changeme|changeit|foobar|foo|bar|baz|guest|test|test123|abc|dsn|sentry|gitlab|postgres|githubpersonalaccesstoken|validpass|wrong(?:[_-]?password)?|x-oauth-basic|mynewpassword|myredispassword|secretpassword|pass%23word|pass%21%3f%40|pass1{4,}|passwo,rd|pass,%2c|password[0-9]+(?:%[0-9a-f]{2})+|%31%32%33|%7bdescede%7dpass|1%2f%2f|ghs_abc123(?:xyz)?|asdffg|asdasd12345|(?:new[_-])?(?:source|prod|test)[_-]token|test[_-]private[_-]key|unknown_ambient_token|credentialsshouldnotbedisplayed)$`,
         `^[A-Z][A-Z0-9]*(?:[_-][A-Z0-9]+)*[_-](?:PASS(?:WORD)?|PWD|SECRET|TOKEN|KEY)$`,
+        `^__[A-Z0-9_]+__$`,
         `^\\?<[^>]+>\\?$`,
         `^&lt;[^&]+&gt;$`,
         `^<[^>]+>[-_:]<[^>]+>$`,
         `^\.\*$`,
         `(?:\)\}|\]\}|\}\))$`
       ])
+      || (containsAny(finding["match"], ["example."]) && matchesAny(finding["match"], [
+        `(?i)^mongodb(?:\+srv)?://[^@]+@(?:[a-z0-9-]+\.)*example\.(?:com|org|net)(?::[0-9]+)?(?:,(?:[a-z0-9-]+\.)*example\.(?:com|org|net)(?::[0-9]+)?)*(?:[/?#]|(?:[\s'"\x60#<>{}\[\],;)]|\\[nr])?$)`
+      ]))
+      || (matchesAny(finding["secret"], [
+        `(?i)^(?:[0-9]+%2f|p[0-9]$|admin$|b%(?:40|3f)r$|rab$|world$|rubble$|needs%20encoding)`
+      ]) && matchesAny(finding["match"], [
+        `^https?://(?:[0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+%2[fF]`,
+        `(?i)^https?://u[0-9]:p[0-9]@(?:127\.0\.0\.1|localhost)(?:[:/?#]|(?:[\s'"\x60#<>{}\[\],;)]|\\[nr])?$)`,
+        `(?i)^https?://admin:admin@[a-z0-9-]+(?:[:/?#]|(?:[\s'"\x60#<>{}\[\],;)]|\\[nr])?$)`,
+        `(?i)^https?://(?:foo:b(?:%40|%3f)r|oof:rab)@`,
+        `(?i)^mongodb(?:\+srv)?://(?:hello:world|barney:rubble|user:needs%20encoding[^@]*)@(?:localhost|127\.0\.0\.1)(?::[0-9]+)?(?:,(?:localhost|127\.0\.0\.1)(?::[0-9]+)?)*(?:[/?#]|(?:[\s'"\x60#<>{}\[\],;)]|\\[nr])?$)`
+      ]))
+      || (matchesAny(attributes["path"], [`(?i)(?:\.git[/\\]config|(?:^|[/\\])\.git-credentials|_history)$`])
+        && matchesAny(finding["captures"]["uri"], [`^https://[^:\s]+:[^\s@]+@(?:bitbucket\.org/[^\s?#]+\.git\b|git\.(?:[a-zA-Z0-9-]+\.)*codecatalyst\.aws/[^\s?#]*|git-codecommit\.[a-zA-Z\-0-9]+\.amazonaws\.com/[^\s?#]+)$`]))
     validation: CredentialUri
     # Database endpoints commonly use private-CA or self-signed certificates. Honored only when
     # the operator also passes `--tls-mode lax`. HTTPS Basic Auth is validated separately;
@@ -204,80 +218,19 @@ betterleaks:
     references:
       - https://www.rfc-editor.org/rfc/rfc7468.html
       - https://www.rfc-editor.org/rfc/rfc9580.html
-    # Offline structural filtering, including compact and encrypted key containers.
-    # Unknown algorithms remain candidates; this does not establish active access.
-    filter_override: 'malformedPrivateKey(finding["secret"])'
+    # Offline structural and embedded-metadata filtering, including compact and
+    # encrypted key containers, RFC 2606 OpenPGP sample keys, and keys paired
+    # with inline test/dummy X.509 certificates. Unknown algorithms remain
+    # candidates; this does not establish active access.
+    filter_override: 'malformedPrivateKey(finding["secret"]) || testPrivateKey(finding["secret"], finding["fragment_raw"])'
     validation: Assumed
-  sendgrid-api-token:
-    references:
-      - https://www.twilio.com/docs/sendgrid/api-reference/api-key-permissions/retrieve-a-list-of-scopes-for-which-this-user-has-access
-    access_map: { handler: sendgrid }
   # Betterleaks omits the `xoxe-` prefix on refresh tokens; keep Veles active for that format.
   slack-config-refresh-token:
     filter_override: 'matchesAny(finding["line"], [`xoxe-[0-9]{1,10}-[A-Za-z0-9]{147}`])'
 
-  # Retire these corrections when the pinned validators recognize the same provider responses.
-  daytona-api-key:
-    references:
-      - https://github.com/daytonaio/daytona/blob/01c502bb1f1ff8f2885d0cd490e043736083dca8/libs/api-client/src/api/api-keys-api.ts#L216-L244
-      - https://github.com/daytonaio/daytona/blob/01c502bb1f1ff8f2885d0cd490e043736083dca8/libs/api-client/src/models/api-key-list.ts#L17-L46
-      - https://github.com/daytonaio/daytona/blob/01c502bb1f1ff8f2885d0cd490e043736083dca8/libs/api-client/LICENSE
-    validation_override: |
-      let r = http.get("https://app.daytona.io/api/api-keys/current", {"Authorization": "Bearer " + finding.secret});
-      r.status == 200 && type(r.json?.name) == "string" && r.json.name != "" &&
-        type(r.json?.userId) == "string" && r.json.userId != "" && type(r.json?.permissions) == "array" ? {
-          "result": "valid", "analysis": {
-            "user_id": r.json.userId, "organization_id": string(r.json?.organizationId ?? "")
-          }
-        } : r.status == 401 && r.json?.error == "Unauthorized" && r.json?.message == "Invalid credentials"
-          ? {"result": "invalid"} : validate.unknown(r)
-
-  sentry-access-token:
-    references: &sentry_access_token_references
-      - https://docs.sentry.io/api/users/retrieve-the-current-credentials/
-      - https://github.com/getsentry/sentry-cli/blob/5e91aca685e6f680e13aa4b311007c1d94f51cef/src/api.rs#L563-L567
-      - https://github.com/getsentry/sentry-cli/blob/5e91aca685e6f680e13aa4b311007c1d94f51cef/src/api.rs#L2295-L2313
-      - https://github.com/getsentry/sentry-cli/blob/5e91aca685e6f680e13aa4b311007c1d94f51cef/LICENSE
-    validation_override: &sentry_current_credentials |
-      let configured = trim(env.getOrDefault("SENTRY_BASE_URL", "https://sentry.io"));
-      let base = configured matches "/$" ? substring(configured, 0, len(configured) - 1) : configured;
-      let r = http.get(base + "/api/0/", {"Authorization": "Bearer " + finding.secret, "Accept": "application/json"});
-      let body = type(r.json) == "map" ? r.json : {};
-      let auth = type(body?.auth) == "map" ? body.auth : {};
-      let user = type(body?.user) == "map" ? body.user : {};
-      r.status == 200 && body?.version == "0" && type(auth?.scopes) == "array" && all(auth.scopes, type(#) == "string") ? {
-        "result": "valid", "analysis": {
-          "id": type(user?.id) == "string" ? user.id : type(user?.id) == "float" ? string(int(user.id)) : "",
-          "username": type(user?.username) == "string" ? user.username : "",
-          "name": type(user?.name) == "string" ? user.name : "",
-          "email": type(user?.email) == "string" ? user.email : "",
-          "scopes": auth.scopes
-        }
-      } : r.status == 401 && body?.detail in ["Invalid token", "Invalid org token", "Token expired", "User inactive or deleted",
-        "User account is suspended", "UserApplication inactive or deleted"] ? {"result": "invalid", "reason": "Unauthorized"} : validate.unknown(r)
-  sentry-org-token:
-    references: *sentry_access_token_references
-    validation_override: *sentry_current_credentials
-  sentry-user-token:
-    references: *sentry_access_token_references
-    validation_override: *sentry_current_credentials
-
   elevenlabs-api-key:
     references:
-      - https://github.com/elevenlabs/elevenlabs-python/blob/a902350ee5da5a9dcffd03fd586766b0aef9d722/src/elevenlabs/core/client_wrapper.py#L33-L42
-      - https://github.com/elevenlabs/elevenlabs-python/blob/a902350ee5da5a9dcffd03fd586766b0aef9d722/src/elevenlabs/user/raw_client.py#L21-L49
       - https://github.com/elevenlabs/elevenlabs-python/blob/a902350ee5da5a9dcffd03fd586766b0aef9d722/src/elevenlabs/workspaces/api_keys/raw_client.py#L20-L58
-    validation_override: |
-      let r = http.get("https://api.elevenlabs.io/v1/user", {"xi-api-key": finding.secret, "Accept": "application/json"});
-      let body = type(r.json) == "map" ? r.json : {};
-      let detail = type(body?.detail) == "map" ? body.detail : {};
-      r.status == 200 && type(body?.user_id) == "string" && body.user_id != "" ? {
-        "result": "valid", "analysis": {
-          "id": body.user_id,
-          "workspace_id": type(body?.workspace_id) == "string" ? body.workspace_id : ""
-        }
-      } : r.status in [400, 401] && (detail?.status == "invalid_api_key" || detail?.code == "invalid_api_key")
-        ? {"result": "invalid", "reason": "Invalid API key"} : validate.unknown(r)
     # The literal self selector is the vendor's credential-specific confirmation.
     revocation:
       type: Betterleaks
@@ -708,6 +661,10 @@ betterleaks:
       - https://docs.cloud.google.com/iam/docs/reference/rest
       - https://docs.cloud.google.com/resource-manager/reference/rest
       - https://docs.cloud.google.com/iam/docs/keys-create-delete#deleting
+    # Exclude synthetic GCP service-account JSON fixtures whose embedded private
+    # key fails structural container validation.
+    filter_override: |
+      let pk = findMatch(finding["secret"], `-----BEGIN (?:RSA )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA )?PRIVATE KEY-----`); pk != "" && malformedPrivateKey(pk)
     validation_override: |
       let r = gcp.validate(finding["secret"]); r.status == 200 ? {
         "result": "valid",
@@ -756,15 +713,8 @@ betterleaks:
       inputs:
         account: components.azure-storage-account-name
   algolia-api-key:
-    references:
-      - https://www.algolia.com/doc/rest-api/search/get-api-key
-      - https://www.algolia.com/doc/rest-api/search/list-indices
     component_within_overrides:
       algolia-application-id: 15L
-    access_map:
-      handler: algolia
-      inputs:
-        app_id: components.algolia-application-id
   alibaba-secret-key:
     references:
       - https://www.alibabacloud.com/help/en/ram/developer-reference/api-sts-2015-04-01-getcalleridentity
@@ -820,14 +770,6 @@ betterleaks:
       inputs:
         instance: components.salesforce-instance-url.1
 
-  airtable-oauth-token:
-    references: &airtable_oauth_token_references
-      - https://airtable.com/developers/web/api/whoami
-      - https://airtable.com/developers/web/api/list-bases
-    access_map: { handler: airtable }
-  airtable-personnal-access-token:
-    references: *airtable_oauth_token_references
-    access_map: { handler: airtable }
   anthropic-admin-api-key:
     references:
       - https://platform.claude.com/docs/en/api/overview
@@ -836,18 +778,6 @@ betterleaks:
     references:
       - https://buildkite.com/docs/apis/rest-api/access-token
     access_map: { handler: buildkite }
-    revocation:
-      type: Http
-      content:
-        request:
-          method: DELETE
-          url: https://api.buildkite.com/v2/access-token
-          headers:
-            Authorization: "Bearer {{ TOKEN }}"
-          response_matcher:
-            - report_response: true
-            - type: StatusMatch
-              status: [204]
   circleci-personal-token:
     references:
       - https://circleci.com/docs/api/v2/index.html
@@ -873,32 +803,6 @@ betterleaks:
             - report_response: true
             - type: StatusMatch
               status: [204]
-  harness-api-key:
-    references:
-      - https://apidocs.harness.io/
-    access_map: { handler: harness }
-  huggingface-access-token:
-    references:
-      - https://huggingface.co/.well-known/openapi.json
-    access_map: { handler: huggingface }
-    revocation: &huggingface_revoke
-      type: Http
-      content:
-        request:
-          method: POST
-          url: https://huggingface.co/api/credentials/revoke
-          headers:
-            Content-Type: application/json
-          body: '{"credentials":["{{ TOKEN }}"]}'
-          response_matcher:
-            - report_response: true
-            - type: StatusMatch
-              status: [202]
-  huggingface-organization-api-token:
-    references:
-      - https://huggingface.co/.well-known/openapi.json
-    access_map: { handler: huggingface }
-    revocation: *huggingface_revoke
   ibm-cloud-user-api-key:
     references:
       - https://cloud.ibm.com/apidocs/iam-identity-token-api
@@ -1008,14 +912,6 @@ betterleaks:
             let r = http.delete("https://iam.twilio.com/v1/Keys/" + finding.secret, headers);
             r.status == 204 ? {"result": "revoked"} : revoke.unknown(r)
           )
-  paypal-client-secret.1:
-    references:
-      - https://developer.paypal.com/api/rest/authentication/
-      - https://developer.paypal.com/docs/api/identity/v1/
-    access_map:
-      handler: paypal
-      inputs:
-        client_id: components.paypal-client-id.1
   pinecone-api-key.1:
     references:
       - https://docs.pinecone.io/reference/api/introduction
@@ -1036,14 +932,6 @@ betterleaks:
     # Stripe test-mode keys are intentionally non-production credentials and should not be
     # reported as active credentials by Kingfisher.
     filter_override: 'finding["secret"].startsWith("sk_test_")'
-  weights-and-biases-api-key:
-    references: &weights_and_biases_api_key_references
-      - https://docs.wandb.ai/models/ref/python/public-api/api
-      - https://docs.wandb.ai/models/track/public-api-guide
-    access_map: { handler: weights_and_biases }
-  weights-and-biases-api-key-v1:
-    references: *weights_and_biases_api_key_references
-    access_map: { handler: weights_and_biases }
 
   github-app-token:
     references: &github_app_token_references
@@ -1112,8 +1000,11 @@ betterleaks:
       matchesAny(finding["secret"], [
         `(?i)^mongodb(?:\+srv)?://[^@]*:(?:\$\([A-Z_][A-Z0-9_]*\)|\$\{[A-Z_][A-Z0-9_]*\}|\$[A-Z_][A-Z0-9_]*|\{\{\s*[A-Z_][A-Z0-9_.]*\s*\}\}|\{[A-Za-z0-9_.-]+\}|&lt;[^@&]+&gt;|\*+|x{4,}|\.{3,}|(?:redacted|placeholder))@`,
         `^mongodb(?:\+srv)?://[^@]*:[A-Z][A-Z0-9]*(?:[_-][A-Z0-9]+)*[_-](?:PASS(?:WORD)?|PWD|SECRET|TOKEN|KEY)@`,
+        `^mongodb(?:\+srv)?://[^@]*:__[A-Z0-9_]+__@`,
         `(?i)^mongodb(?:\+srv)?://[^@]*:[^@]*["'{}/?][^@]*@`,
-        `(?i)^mongodb(?:\+srv)?://[^@]*:(?:(?:my|your|fake|test|dummy|example|sample|wrong|new|src|dest|authorized|secret|super|auto|cluster\d*)[_-]?)?(?:p(?:a|%40)ss(?:w[o0]rd|wd)?|pwd|s[e3]cr[e3]t|token|changeme|changeit|foo|bar|test|wrong)(?:[_-]?(?:\d{1,4}))?@`
+        `(?i)^mongodb(?:\+srv)?://[^@]*:(?:(?:my|your|fake|test|dummy|example|sample|wrong|new|src|dest|dst|authorized|secret|super|sup3r|auto|cluster[0-9]*)[_-]?)?(?:p(?:a|%40)ss(?:%40)?(?:w[o0]rd|wd)?|pwd|mongopw|s[e3]cr[e3]t|token|changeme|changeit|foo|bar|test|wrong|credentialsshouldnotbedisplayed)(?:[_-]?(?:[0-9]{1,4})|(?:%21|%40|%23|%24)+)?@`,
+        `(?i)^mongodb(?:\+srv)?://[^@]+@(?:[a-z0-9-]+\.)*example\.(?:com|org|net)(?::[0-9]+)?(?:,(?:[a-z0-9-]+\.)*example\.(?:com|org|net)(?::[0-9]+)?)*(?:[/?#]|$)`,
+        `(?i)^mongodb(?:\+srv)?://(?:hello:world|barney:rubble|user:needs%20encoding[^@]*)@(?:localhost|127\.0\.0\.1)(?::[0-9]+)?(?:,(?:localhost|127\.0\.0\.1)(?::[0-9]+)?)*(?:[/?#]|$)`
       ])
     validation: MongoDB
     # Atlas is publicly trusted, but self-managed clusters and RDS-style
@@ -1149,7 +1040,7 @@ betterleaks:
       matchesAny(finding["secret"], [
         `(?i)JUST20LETTERS`,
         `(?i)nonexistenttoken`,
-        `(?i)^gl[a-z]{2,4}-(?:00112233445566778899|abc123_x-yzABCDEF)`
+        `(?i)^gl[a-z]{2,4}-(?:t[0-9]+_)?(?:00112233445566778899|abc123_x-yzABCDEF)`
       ])
     access_map: *gitlab_access_map
     revocation: &gitlab_pat_revoke
@@ -1368,10 +1259,6 @@ betterleaks:
       - https://docs.slack.dev/reference/methods/auth.test/
     validation_override: *slack_auth_test_validation
     analyze_override: *slack_auth_test_analyze
-  slack-bot-token:
-    references:
-      - https://docs.slack.dev/reference/methods/auth.revoke/
-    revocation: *slack_revoke
   slack-legacy-bot-token:
     references:
       - https://docs.slack.dev/reference/methods/auth.revoke/
@@ -1385,10 +1272,6 @@ betterleaks:
     references: *slack_token_references
     validation_override: *slack_auth_test_validation
     analyze_override: *slack_auth_test_analyze
-    revocation: *slack_revoke
-  slack-user-token:
-    references:
-      - https://docs.slack.dev/reference/methods/auth.revoke/
     revocation: *slack_revoke
   slack-webhook-url:
     # Exclude placeholder Slack incoming webhooks with repeated single-character
@@ -1425,40 +1308,6 @@ betterleaks:
   datadog-application-key:
     # Datadog application keys are 40-character hexadecimal strings; upstream allows [A-Za-z0-9-]{40}.
     filter_override: 'matchesAny(finding["secret"], [`[^a-fA-F0-9]`])'
-  twitch-api-token:
-    references:
-      - https://dev.twitch.tv/docs/authentication/validate-tokens/
-      - https://dev.twitch.tv/docs/authentication/revoke-tokens/
-    revocation:
-      type: HttpMultiStep
-      content:
-        steps:
-          - name: lookup_client_id
-            request:
-              method: GET
-              url: https://id.twitch.tv/oauth2/validate
-              headers:
-                Authorization: "OAuth {{ TOKEN }}"
-                Accept: application/json
-              response_matcher:
-                - type: StatusMatch
-                  status: [200]
-                - type: JsonValid
-            extract:
-              CLIENT_ID:
-                type: JsonPath
-                path: $.client_id
-          - name: revoke_token
-            request:
-              method: POST
-              url: https://id.twitch.tv/oauth2/revoke
-              headers:
-                Content-Type: application/x-www-form-urlencoded
-              body: "client_id={{ CLIENT_ID | url_encode }}&token={{ TOKEN | url_encode }}"
-              response_matcher:
-                - report_response: true
-                - type: StatusMatch
-                  status: [200]
   vercel-ai-gateway-key:
     references:
       - https://vercel.com/docs/ai-gateway/authentication-and-byok/api-keys

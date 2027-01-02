@@ -35,6 +35,18 @@ class CiWorkflowTests(unittest.TestCase):
         workflows = ROOT / ".github/workflows"
         cls.ci = (workflows / "ci.yml").read_text(encoding="utf-8")
         cls.release = (workflows / "release.yml").read_text(encoding="utf-8")
+        manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        cls.rust = manifest["workspace"]["package"]["rust-version"] + ".0"
+
+    def test_pure_rust_engine_needs_no_vectorscan_archive(self):
+        workflows = ROOT / ".github/workflows"
+        jobs = ("ci.yml", "release.yml", "node-sdk.yml", "python-sdk.yml")
+        for path in [workflows / name for name in jobs] + [ROOT / "Makefile"]:
+            with self.subTest(path=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("vectorscan-prebuilt", text)
+                self.assertNotIn("VECTORSCAN_BUILD_FROM_SOURCE", text)
+                self.assertNotIn("VECTORSCAN_PREBUILT_DIR", text)
 
     def test_removed_desktop_features_and_dependencies_are_not_available(self):
         manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
@@ -67,7 +79,19 @@ class CiWorkflowTests(unittest.TestCase):
         for action in ("actions/checkout", "dtolnay/rust-toolchain", "swatinem/rust-cache"):
             with self.subTest(action=action):
                 self.assertRegex(self.ci, rf"uses: {re.escape(action)}@[0-9a-f]{{40}}\b")
-        self.assertIn('RUST_TOOLCHAIN: "1.99.0"', self.ci)
+
+    def test_builds_use_workspace_minimum_rust(self):
+        toolchain = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))
+        self.assertEqual(toolchain["toolchain"]["channel"], self.rust)
+        workflows = ROOT / ".github/workflows"
+        for name in ("ci.yml", "release.yml", "python-sdk.yml", "node-sdk.yml"):
+            with self.subTest(workflow=name):
+                workflow = (workflows / name).read_text(encoding="utf-8")
+                self.assertIn(f'RUST_TOOLCHAIN: "{self.rust}"', workflow)
+                self.assertIn("toolchain: ${{ env.RUST_TOOLCHAIN }}", workflow)
+                self.assertNotRegex(workflow, r"\btoolchain: \d+\.")
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn(f"RUST_MIN_VERSION := {self.rust}", makefile.splitlines())
 
     def test_release_calls_reusable_ci_workflow(self):
         self.assertIn("workflow_call:", section(self.ci, "on"))
@@ -86,10 +110,12 @@ class CiWorkflowTests(unittest.TestCase):
                             r"cargo install --locked --version [0-9]+\.[0-9]+\.[0-9]+ cargo-(?:deb|generate-rpm)\b",
                         )
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-        self.assertRegex(makefile, r"rust:1\.99\.0-alpine3\.23@sha256:[0-9a-f]{64}\b")
+        image = re.search(r"^RUST_ALPINE_IMAGE := (\S+)$", makefile, re.MULTILINE)
+        self.assertIsNotNone(image)
+        self.assertRegex(image[1], rf"^rust:{re.escape(self.rust)}-alpine3\.23@sha256:[0-9a-f]{{64}}$")
         self.assertNotIn("--pull=always", makefile)
         dockerfile_source = (ROOT / "docker/Dockerfile.source").read_text(encoding="utf-8")
-        self.assertRegex(dockerfile_source, r"FROM rust:1\.99\.0-alpine3\.23@sha256:[0-9a-f]{64} AS builder\b")
+        self.assertIn(f"FROM {image[1]} AS builder", dockerfile_source.splitlines())
 
 
 if __name__ == "__main__":

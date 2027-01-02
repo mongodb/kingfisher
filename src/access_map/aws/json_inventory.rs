@@ -1,6 +1,6 @@
 //! AWS JSON inventory request and response fields used by the access map.
 
-use aws_smithy_runtime_api::box_error::BoxError;
+use kingfisher_scanner::validation::aws_types::BoxError;
 
 use super::inventory::{
     EndpointRules, Operation, aws_json_request, aws_opt_object_vec, aws_opt_string,

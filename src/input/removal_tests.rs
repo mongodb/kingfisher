@@ -4,8 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
-
 use super::{FileResult, FilesystemEnumerator, FoundInput};
 use crate::cli;
 
@@ -212,24 +210,26 @@ fn arbitrary_filename_bytes_are_preserved() {
 // This test adapter invokes the original private visitor boundary. If that private
 // adapter is replaced, only this delegation changes; the assertions below remain.
 fn invoke_entry_for_contract(
-    result: Result<ignore::DirEntry, ignore::Error>,
+    result: Result<super::DirEntry, std::io::Error>,
     output: &super::Output,
-) -> ignore::WalkState {
+) -> super::WalkState {
     let mut visitor = super::Visitor {
         max_file_size: None,
+        modified_after: None,
+        defer_file_size: false,
         extract_archives: true,
         extraction_depth: Some(7),
         resources: crate::limits::ResourceLimits { unlimited: false },
         output,
     };
-    ignore::ParallelVisitor::visit(&mut visitor, result)
+    visitor.visit(result)
 }
 
 #[test]
 fn a_walker_error_continues_without_emitting_an_input() {
     let (send, receive) = crossbeam_channel::unbounded();
-    let error = ignore::Error::Io(std::io::Error::other("synthetic walker failure"));
-    assert_eq!(invoke_entry_for_contract(Err(error), &send), ignore::WalkState::Continue);
+    let error = std::io::Error::other("synthetic walker failure");
+    assert_eq!(invoke_entry_for_contract(Err(error), &send), super::WalkState::Continue);
     assert!(matches!(receive.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)));
 }
 

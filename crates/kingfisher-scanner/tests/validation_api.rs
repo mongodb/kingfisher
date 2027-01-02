@@ -309,9 +309,9 @@ fn validator(server: &Server) -> Validator {
         .allow_internal_ips(true)
         .variable("ENDPOINT", &server.url)
         .client(
-            reqwest::Client::builder()
+            kingfisher_scanner::validation::http_client::Client::builder()
                 .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
+                .redirect(kingfisher_scanner::validation::http_client::redirect::Policy::none())
                 .build()
                 .unwrap(),
         )
@@ -662,7 +662,12 @@ async fn bounded_body_and_deadline_fail_without_claiming_inactive() {
         .allow_internal_ips(true)
         .variable("ENDPOINT", &server.url)
         // A client with a longer deadline proves the outer deadline applies.
-        .client(reqwest::Client::builder().no_proxy().build().unwrap())
+        .client(
+            kingfisher_scanner::validation::http_client::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+        )
         .timeout(Duration::from_millis(30))
         .build()
         .unwrap();

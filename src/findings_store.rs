@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result};
 
 mod spill;
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use kingfisher_core::fx_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use crate::{
     access_map::ScanAccessMapResult,
@@ -53,6 +53,34 @@ fn update_dedup_field(hasher: &mut blake3::Hasher, tag: u8, bytes: &[u8]) {
     hasher.update(&[tag]);
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
+}
+
+#[inline(never)]
+pub(crate) fn update_dependency_maps_hash(
+    hasher: &mut blake3::Hasher,
+    dependent_captures: &std::collections::BTreeMap<String, String>,
+    ambiguous_dependencies: &std::collections::BTreeMap<String, usize>,
+    dependency_candidates: &std::collections::BTreeMap<String, Vec<String>>,
+) {
+    hasher.update(b"D");
+    hasher.update(&(dependent_captures.len() as u64).to_le_bytes());
+    for (k, v) in dependent_captures {
+        update_dedup_field(hasher, b'k', k.as_bytes());
+        update_dedup_field(hasher, b'v', v.as_bytes());
+    }
+    hasher.update(&(ambiguous_dependencies.len() as u64).to_le_bytes());
+    for (k, count) in ambiguous_dependencies {
+        update_dedup_field(hasher, b'a', k.as_bytes());
+        hasher.update(&(*count as u64).to_le_bytes());
+    }
+    hasher.update(&(dependency_candidates.len() as u64).to_le_bytes());
+    for (k, vals) in dependency_candidates {
+        update_dedup_field(hasher, b'c', k.as_bytes());
+        hasher.update(&(vals.len() as u64).to_le_bytes());
+        for val in vals {
+            update_dedup_field(hasher, b'i', val.as_bytes());
+        }
+    }
 }
 
 fn dedup_origin_kind(origin: &OriginSet) -> &'static str {
@@ -130,7 +158,7 @@ impl FindingsStore {
             match spill::FindingsSpill::new() {
                 Ok(file) => self.spill = Some(file),
                 Err(error) if spill::is_storage_full(&error) => {
-                    tracing::warn!(
+                    log::warn!(
                         "Temporary storage is full; --disk-offload is disabled for this scan. Continuing in memory; memory use may increase."
                     );
                 }
@@ -153,7 +181,7 @@ impl FindingsStore {
             spill.append(&self.matches).context("Failed to store accumulated findings on disk")?,
             spill::AppendOutcome::StorageFull
         ) {
-            tracing::warn!(
+            log::warn!(
                 "Temporary storage is full; restoring accumulated findings to memory and disabling --disk-offload for the remainder of this scan. Memory use may increase."
             );
             self.restore_spilled_with_cleanup(false).context(
@@ -344,13 +372,12 @@ impl FindingsStore {
                 // Association is resolved before storage: keep distinct validation contexts,
                 // including a bare occurrence followed by a fully paired occurrence.
                 if !m.rule.syntax().depends_on_rule.is_empty() {
-                    let deps = serde_json::to_vec(&(
+                    update_dependency_maps_hash(
+                        &mut hasher,
                         &m.dependent_captures,
                         &m.ambiguous_dependencies,
                         &m.dependency_candidates,
-                    ))
-                    .expect("dependency maps serialize");
-                    update_dedup_field(&mut hasher, b'd', &deps);
+                    );
                 }
                 if let Some(scope) = self.repository_dedup_scope(&origin) {
                     update_dedup_field(&mut hasher, b'p', scope.as_bytes());
@@ -558,8 +585,12 @@ impl FindingsStore {
             let Origin::GitRepo(repo) = origin else { return None };
             let link = self.repo_links.get(repo.repo_path.as_ref())?;
             let id = self.repo_id(link)?;
-            let url = url::Url::parse(link).ok()?;
-            let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
+            let url = kingfisher_core::url::Url::parse(link).ok()?;
+            let host = match (url.host_str(), url.port()) {
+                (Some(h), Some(p)) => format!("{h}:{p}"),
+                (Some(h), None) => h.to_string(),
+                (None, _) => String::new(),
+            };
             Some(serde_json::json!([host, id]).to_string())
         })
     }
@@ -1114,5 +1145,41 @@ mod tests {
 
         store.record(vec![msg_a, msg_b], true);
         assert_eq!(store.get_matches().len(), 2);
+    }
+
+    #[test]
+    fn spill_preserves_runtime_hidden_rule_visibility_for_managed_baselines() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let shared_rule = rule("custom.specificity", true, Vec::new());
+        let mut suppressed_rule = shared_rule.as_ref().clone();
+        suppressed_rule.suppress_runtime_reporting();
+        let suppressed_rule = Arc::new(suppressed_rule);
+        assert!(!suppressed_rule.visible());
+
+        let mut store = FindingsStore::new(root.path().to_path_buf());
+        store.record_rules(&[Arc::clone(&shared_rule)]);
+        store.enable_spilling()?;
+
+        let mut msg = spill_message(suppressed_rule, "suppressed-token", 0);
+        msg.0 = Arc::new(super::OriginSet::single(super::Origin::from_file(
+            root.path().join("suppressed.txt"),
+        )));
+        msg.2.visible = false;
+        store.record(vec![msg], false);
+        store.spill_pending()?;
+        store.restore_spilled()?;
+
+        assert_eq!(store.get_matches().len(), 1);
+        assert!(!store.get_matches()[0].2.rule.visible());
+        assert!(!store.get_matches()[0].2.visible);
+
+        let managed = crate::baseline::build_managed_baseline(
+            &store,
+            &crate::baseline::BaselineFile::default(),
+            &[root.path().to_path_buf()],
+        )?;
+        assert!(managed.repositories.is_empty());
+        Ok(())
     }
 }

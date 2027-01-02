@@ -1,11 +1,9 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, anyhow};
-use reqwest::{Client, Url};
+use kingfisher_scanner::validation::http_client::{Client, Url};
+use log::warn;
 use serde_json::Value;
-use tracing::warn;
-
-use crate::cli::commands::access_map::AccessMapArgs;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
@@ -16,21 +14,11 @@ use super::{
 const ASANA_API: &str = "https://app.asana.com/api/1.0";
 const MAX_PAGES: usize = 50;
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = super::read_credential_file(
-        args,
-        "Asana token",
-        "Asana access-map requires a validated token from scan results",
-    )?;
-
-    map_access_from_token(&token).await
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+    map_access_from_token_at(token, ASANA_API, MAX_PAGES)
 }
 
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_at(token, ASANA_API, MAX_PAGES).await
-}
-
-async fn map_access_from_token_at(
+fn map_access_from_token_at(
     token: &str,
     api_base: &str,
     max_pages: usize,
@@ -38,7 +26,7 @@ async fn map_access_from_token_at(
     let client = super::build_http_client("Asana", None)?;
     let api_base = api_base.trim_end_matches('/');
 
-    let user = fetch_me(&client, api_base, token).await?;
+    let user = fetch_me(&client, api_base, token)?;
 
     let user_name = json_string(&user, "name");
     let user_email = json_string(&user, "email");
@@ -94,7 +82,7 @@ async fn map_access_from_token_at(
             },
         });
 
-        let (projects, project_note) = list_projects(&list_ctx, &ws_gid, &ws_name).await;
+        let (projects, project_note) = list_projects(&list_ctx, &ws_gid, &ws_name);
         if let Some(note) = project_note {
             risk_notes.push(note);
         }
@@ -129,7 +117,7 @@ async fn map_access_from_token_at(
         }
 
         if is_org {
-            let (teams, team_note) = list_teams(&list_ctx, &ws_gid, &ws_name).await;
+            let (teams, team_note) = list_teams(&list_ctx, &ws_gid, &ws_name);
             if let Some(note) = team_note {
                 risk_notes.push(note);
             }
@@ -193,7 +181,7 @@ async fn map_access_from_token_at(
     })
 }
 
-async fn fetch_me(client: &Client, api_base: &str, token: &str) -> Result<Value> {
+fn fetch_me(client: &Client, api_base: &str, token: &str) -> Result<Value> {
     let url = format!(
         "{api_base}/users/me?opt_fields=gid,name,email,resource_type,workspaces.gid,workspaces.name,workspaces.is_organization,workspaces.resource_type"
     );
@@ -205,8 +193,7 @@ async fn fetch_me(client: &Client, api_base: &str, token: &str) -> Result<Value>
         "Asana access-map: failed to fetch /users/me",
         "Asana access-map: /users/me lookup failed with",
         "Asana access-map: invalid /users/me JSON",
-    )
-    .await?;
+    )?;
     envelope
         .get("data")
         .filter(|v| v.is_object())
@@ -221,7 +208,7 @@ struct AsanaListContext<'a> {
     max_pages: usize,
 }
 
-async fn list_paginated(
+fn list_paginated(
     ctx: &AsanaListContext<'_>,
     path: &str,
     query_params: &[(&str, &str)],
@@ -261,9 +248,7 @@ async fn list_paginated(
             &format!("Asana access-map: failed to list {kind}s"),
             &format!("Asana access-map: {kind} enumeration failed with"),
             &format!("Asana access-map: invalid {kind}s JSON"),
-        )
-        .await
-        {
+        ) {
             Ok(envelope) => envelope,
             Err(err) => {
                 let note = if page == 1 {
@@ -323,7 +308,7 @@ async fn list_paginated(
     (items, None)
 }
 
-async fn list_projects(
+fn list_projects(
     ctx: &AsanaListContext<'_>,
     workspace_gid: &str,
     workspace_label: &str,
@@ -339,10 +324,9 @@ async fn list_projects(
         "project",
         workspace_label,
     )
-    .await
 }
 
-async fn list_teams(
+fn list_teams(
     ctx: &AsanaListContext<'_>,
     workspace_gid: &str,
     workspace_label: &str,
@@ -354,7 +338,6 @@ async fn list_teams(
         "team",
         workspace_label,
     )
-    .await
 }
 
 fn classify_token(token: &str) -> &'static str {
@@ -477,7 +460,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let result = map_access_from_token_at("2/test-token", &server.uri(), 10).await.unwrap();
+        let result = map_access_from_token_at("2/test-token", &server.uri(), 10).unwrap();
         let project_names: Vec<&str> = result
             .resources
             .iter()
@@ -521,7 +504,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let capped = map_access_from_token_at("2/test-token", &server.uri(), 2).await.unwrap();
+        let capped = map_access_from_token_at("2/test-token", &server.uri(), 2).unwrap();
         let project_count =
             capped.resources.iter().filter(|r| r.resource_type == "project").count();
         assert_eq!(project_count, 2);
@@ -549,7 +532,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let partial = map_access_from_token_at("2/test-token", &server.uri(), 5).await.unwrap();
+        let partial = map_access_from_token_at("2/test-token", &server.uri(), 5).unwrap();
         assert!(partial.resources.iter().any(|r| r.name == "Acme/Kept Project"));
         assert!(partial.risk_notes.iter().any(|n| n.contains("stopped on page 2")));
 
@@ -567,7 +550,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let failed = map_access_from_token_at("2/test-token", &server.uri(), 5).await.unwrap();
+        let failed = map_access_from_token_at("2/test-token", &server.uri(), 5).unwrap();
         assert!(failed.risk_notes.iter().any(|n| n.contains("project enumeration failed")));
         assert!(failed.risk_notes.iter().any(|n| n.contains("team enumeration failed")));
         assert_eq!(super::super::assessment::assess_for_test(&failed).coverage, "partial");
@@ -596,7 +579,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let looped = map_access_from_token_at("2/test-token", &server.uri(), 10).await.unwrap();
+        let looped = map_access_from_token_at("2/test-token", &server.uri(), 10).unwrap();
         assert!(looped.risk_notes.iter().any(|n| n.contains("repeated pagination offset")));
     }
 }

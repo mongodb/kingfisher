@@ -16,32 +16,345 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use liquid::{ParserBuilder, model::Value, object};
+use log::{debug, warn};
 use regex::Regex;
+#[cfg(feature = "schemars")]
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::liquid::{self, ParserBuilder, model::Value, object};
 use crate::liquid_filters;
 
-/// Returns false as the default value.
-fn default_false() -> bool {
-    false
+/// Shared non-generic JSON `Value` decoders used by all rule schema types so
+/// serde deserializers are never monomorphized per rule struct or enum.
+pub(crate) mod jv {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use serde_json::{Map, Value};
+
+    pub(crate) type Obj = Map<String, Value>;
+
+    #[inline(never)]
+    pub(crate) fn expect_obj(value: Value, ctx: &str) -> Result<Obj, String> {
+        match value {
+            Value::Object(obj) => Ok(obj),
+            _ => Err(format!("expected mapping for {ctx}")),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn deny_unknown(obj: &Obj, ctx: &str) -> Result<(), String> {
+        if let Some((key, _)) = obj.iter().next() {
+            return Err(format!("unknown field `{key}` in {ctx}"));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(crate) fn expect_str(value: Value, field: &str) -> Result<String, String> {
+        match value {
+            Value::String(s) => Ok(s),
+            _ => Err(format!("expected string for `{field}`")),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn req_str(obj: &mut Obj, key: &str) -> Result<String, String> {
+        match obj.remove(key) {
+            Some(Value::String(s)) => Ok(s),
+            Some(_) => Err(format!("expected string for `{key}`")),
+            None => Err(format!("missing field `{key}`")),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn opt_str(obj: &mut Obj, key: &str) -> Result<Option<String>, String> {
+        match obj.remove(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s)),
+            Some(_) => Err(format!("expected string for `{key}`")),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn opt_bool(obj: &mut Obj, key: &str, default: bool) -> Result<bool, String> {
+        match obj.remove(key) {
+            None => Ok(default),
+            Some(Value::Bool(b)) => Ok(b),
+            Some(_) => Err(format!("expected boolean for `{key}`")),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn req_bool(obj: &mut Obj, key: &str) -> Result<bool, String> {
+        match obj.remove(key) {
+            Some(Value::Bool(b)) => Ok(b),
+            Some(_) => Err(format!("expected boolean for `{key}`")),
+            None => Err(format!("missing field `{key}`")),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn opt_usize(obj: &mut Obj, key: &str) -> Result<Option<usize>, String> {
+        match obj.remove(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .map(Some)
+                .ok_or_else(|| format!("invalid integer for `{key}`")),
+            Some(_) => Err(format!("expected integer for `{key}`")),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn opt_i64(obj: &mut Obj, key: &str, default: i64) -> Result<i64, String> {
+        match obj.remove(key) {
+            None => Ok(default),
+            Some(Value::Number(n)) => {
+                n.as_i64().ok_or_else(|| format!("invalid integer for `{key}`"))
+            }
+            Some(_) => Err(format!("expected integer for `{key}`")),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn opt_f32(obj: &mut Obj, key: &str, default: f32) -> Result<f32, String> {
+        match obj.remove(key) {
+            None => Ok(default),
+            Some(Value::Number(n)) => n
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f as f32)
+                .ok_or_else(|| format!("invalid number for `{key}`")),
+            Some(_) => Err(format!("expected number for `{key}`")),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn req_f32(obj: &mut Obj, key: &str) -> Result<f32, String> {
+        match obj.remove(key) {
+            Some(Value::Number(n)) => n
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f as f32)
+                .ok_or_else(|| format!("invalid number for `{key}`")),
+            Some(_) => Err(format!("expected number for `{key}`")),
+            None => Err(format!("missing field `{key}`")),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn expect_vec_str(value: Value, key: &str) -> Result<Vec<String>, String> {
+        let Value::Array(arr) = value else {
+            return Err(format!("expected array of strings for `{key}`"));
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            out.push(expect_str(item, key)?);
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    pub(crate) fn opt_vec_str(obj: &mut Obj, key: &str) -> Result<Vec<String>, String> {
+        match obj.remove(key) {
+            None => Ok(Vec::new()),
+            Some(v) => expect_vec_str(v, key),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn opt_option_vec_str(
+        obj: &mut Obj,
+        key: &str,
+    ) -> Result<Option<Vec<String>>, String> {
+        match obj.remove(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => expect_vec_str(v, key).map(Some),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn opt_set_str(obj: &mut Obj, key: &str) -> Result<BTreeSet<String>, String> {
+        let items = opt_vec_str(obj, key)?;
+        let mut out = BTreeSet::new();
+        for item in items {
+            out.insert(item);
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    pub(crate) fn opt_str_map(
+        obj: &mut Obj,
+        key: &str,
+    ) -> Result<BTreeMap<String, String>, String> {
+        match obj.remove(key) {
+            None => Ok(BTreeMap::new()),
+            Some(Value::Object(map)) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in map {
+                    out.insert(k, expect_str(v, key)?);
+                }
+                Ok(out)
+            }
+            Some(_) => Err(format!("expected mapping for `{key}`")),
+        }
+    }
+
+    pub(crate) fn opt_pairs<T>(
+        obj: &mut Obj,
+        key: &str,
+        f: fn(Value) -> Result<T, String>,
+    ) -> Result<Vec<(String, T)>, String> {
+        match obj.remove(key) {
+            None => Ok(Vec::new()),
+            Some(Value::Object(map)) => {
+                let mut out = Vec::with_capacity(map.len());
+                for (k, v) in map {
+                    out.push((k, f(v)?));
+                }
+                Ok(out)
+            }
+            Some(_) => Err(format!("expected mapping for `{key}`")),
+        }
+    }
+
+    pub(crate) fn opt_map<T>(
+        obj: &mut Obj,
+        key: &str,
+        f: fn(Value) -> Result<T, String>,
+    ) -> Result<BTreeMap<String, T>, String> {
+        match obj.remove(key) {
+            None => Ok(BTreeMap::new()),
+            Some(Value::Object(map)) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in map {
+                    out.insert(k, f(v)?);
+                }
+                Ok(out)
+            }
+            Some(_) => Err(format!("expected mapping for `{key}`")),
+        }
+    }
+
+    pub(crate) fn opt_option_map<T>(
+        obj: &mut Obj,
+        key: &str,
+        f: fn(Value) -> Result<T, String>,
+    ) -> Result<Option<BTreeMap<String, T>>, String> {
+        match obj.remove(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Object(map)) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in map {
+                    out.insert(k, f(v)?);
+                }
+                Ok(Some(out))
+            }
+            Some(_) => Err(format!("expected mapping for `{key}`")),
+        }
+    }
+
+    pub(crate) fn opt_field<T>(
+        obj: &mut Obj,
+        key: &str,
+        f: fn(Value) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        match obj.remove(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => f(v).map(Some),
+        }
+    }
+
+    pub(crate) fn req_field<T>(
+        obj: &mut Obj,
+        key: &str,
+        f: fn(Value) -> Result<T, String>,
+    ) -> Result<T, String> {
+        match obj.remove(key) {
+            Some(v) => f(v),
+            None => Err(format!("missing field `{key}`")),
+        }
+    }
+
+    pub(crate) fn req_vec<T>(
+        obj: &mut Obj,
+        key: &str,
+        f: fn(Value) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        let Some(v) = obj.remove(key) else {
+            return Err(format!("missing field `{key}`"));
+        };
+        let Value::Array(arr) = v else {
+            return Err(format!("expected array for `{key}`"));
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            out.push(f(item)?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn opt_vec<T>(
+        obj: &mut Obj,
+        key: &str,
+        f: fn(Value) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        match obj.remove(key) {
+            None => Ok(Vec::new()),
+            Some(Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(f(item)?);
+                }
+                Ok(out)
+            }
+            Some(_) => Err(format!("expected array for `{key}`")),
+        }
+    }
+
+    pub(crate) fn opt_option_vec<T>(
+        obj: &mut Obj,
+        key: &str,
+        f: fn(Value) -> Result<T, String>,
+    ) -> Result<Option<Vec<T>>, String> {
+        match obj.remove(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(f(item)?);
+                }
+                Ok(Some(out))
+            }
+            Some(_) => Err(format!("expected array for `{key}`")),
+        }
+    }
 }
 
-/// Returns true as the default value.
-fn default_true() -> bool {
-    true
+macro_rules! impl_deserialize_from_json_value {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl<'de> Deserialize<'de> for $ty {
+                fn deserialize<D: serde::Deserializer<'de>>(
+                    deserializer: D,
+                ) -> std::result::Result<Self, D::Error> {
+                    Self::from_json_value(serde_json::Value::deserialize(deserializer)?)
+                        .map_err(serde::de::Error::custom)
+                }
+            }
+        )+
+    };
 }
 
 /// TLS certificate validation mode for secret validation requests.
 ///
 /// Controls how TLS certificates are validated when connecting to endpoints
 /// during credential validation (e.g., database connections, API calls).
-#[derive(
-    Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy, Default,
-)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TlsMode {
     /// Full WebPKI certificate validation: trusted CA chain, hostname match, not expired.
@@ -56,6 +369,18 @@ pub enum TlsMode {
 
     /// Disable all TLS certificate validation. Use with extreme caution.
     Off,
+}
+
+impl TlsMode {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        match jv::expect_str(value, "tls_mode")?.as_str() {
+            "strict" => Ok(Self::Strict),
+            "lax" => Ok(Self::Lax),
+            "off" => Ok(Self::Off),
+            other => Err(format!("unknown TlsMode `{other}`")),
+        }
+    }
 }
 
 /// Represents various types of validation that a rule can perform.
@@ -89,141 +414,59 @@ pub enum Validation {
     Grpc(GrpcValidation),
 }
 
-fn deserialize_via_json<T: serde::de::DeserializeOwned, E: serde::de::Error>(
-    value: &serde_json::Value,
-) -> std::result::Result<T, E> {
-    let json = serde_json::to_vec(value).map_err(serde::de::Error::custom)?;
-    serde_json::from_slice(&json).map_err(serde::de::Error::custom)
-}
-
-impl<'de> Deserialize<'de> for Validation {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        const VARIANTS: &[&str] = &[
-            "Assumed",
-            "AWS",
-            "AzureStorage",
-            "Coinbase",
-            "GCP",
-            "MongoDB",
-            "MySQL",
-            "Postgres",
-            "Jdbc",
-            "CredentialUri",
-            "JWT",
-            "Ethereum",
-            "Raw",
-            "Betterleaks",
-            "Http",
-            "Grpc",
-        ];
-
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Validation;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("externally/adjacently tagged Validation map")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut tag: Option<String> = None;
-                let mut parsed: Option<Validation> = None;
-                let mut pending_content: Option<serde_json::Value> = None;
-                let mut seen_content = false;
-
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "type" => {
-                            if tag.is_some() {
-                                return Err(serde::de::Error::duplicate_field("type"));
-                            }
-                            tag = Some(map.next_value::<String>()?);
-                        }
-                        "content" => {
-                            if seen_content {
-                                return Err(serde::de::Error::duplicate_field("content"));
-                            }
-                            seen_content = true;
-                            if let Some(ref t) = tag {
-                                parsed = Some(match t.as_str() {
-                                    "Ethereum" => Validation::Ethereum(map.next_value()?),
-                                    "Raw" => Validation::Raw(map.next_value()?),
-                                    "Betterleaks" => Validation::Betterleaks(map.next_value()?),
-                                    "Http" => Validation::Http(map.next_value()?),
-                                    "Grpc" => Validation::Grpc(map.next_value()?),
-                                    "Assumed" | "AWS" | "AzureStorage" | "Coinbase" | "GCP"
-                                    | "MongoDB" | "MySQL" | "Postgres" | "Jdbc"
-                                    | "CredentialUri" | "JWT" => {
-                                        // Legacy adjacently tagged units also accept explicit null.
-                                        let _: () = map.next_value()?;
-                                        continue;
-                                    }
-                                    other => {
-                                        return Err(serde::de::Error::unknown_variant(
-                                            other, VARIANTS,
-                                        ));
-                                    }
-                                });
-                            } else {
-                                pending_content = Some(map.next_value::<serde_json::Value>()?);
-                            }
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-
-                if let Some(v) = parsed {
-                    return Ok(v);
-                }
-                let t = tag.ok_or_else(|| serde::de::Error::missing_field("type"))?;
-                if let Some(val) = pending_content.filter(|val| !val.is_null()) {
-                    return match t.as_str() {
-                        "Ethereum" => Ok(Validation::Ethereum(deserialize_via_json(&val)?)),
-                        "Raw" => Ok(Validation::Raw(deserialize_via_json(&val)?)),
-                        "Betterleaks" => Ok(Validation::Betterleaks(deserialize_via_json(&val)?)),
-                        "Http" => Ok(Validation::Http(deserialize_via_json(&val)?)),
-                        "Grpc" => Ok(Validation::Grpc(deserialize_via_json(&val)?)),
-                        "Assumed" | "AWS" | "AzureStorage" | "Coinbase" | "GCP" | "MongoDB"
-                        | "MySQL" | "Postgres" | "Jdbc" | "CredentialUri" | "JWT" => {
-                            Err(serde::de::Error::custom(format!(
-                                "validation variant `{t}` does not take content"
-                            )))
-                        }
-                        other => Err(serde::de::Error::unknown_variant(other, VARIANTS)),
-                    };
-                }
-                match t.as_str() {
-                    "Assumed" => Ok(Validation::Assumed),
-                    "AWS" => Ok(Validation::AWS),
-                    "AzureStorage" => Ok(Validation::AzureStorage),
-                    "Coinbase" => Ok(Validation::Coinbase),
-                    "GCP" => Ok(Validation::GCP),
-                    "MongoDB" => Ok(Validation::MongoDB),
-                    "MySQL" => Ok(Validation::MySQL),
-                    "Postgres" => Ok(Validation::Postgres),
-                    "Jdbc" => Ok(Validation::Jdbc),
-                    "CredentialUri" => Ok(Validation::CredentialUri),
-                    "JWT" => Ok(Validation::JWT),
-                    "Ethereum" | "Raw" | "Betterleaks" | "Http" | "Grpc" => {
-                        Err(serde::de::Error::missing_field("content"))
-                    }
-                    other => Err(serde::de::Error::unknown_variant(other, VARIANTS)),
-                }
-            }
-        }
-
-        deserializer.deserialize_map(Visitor)
-    }
-}
-
 impl Validation {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "Validation")?;
+        let tag = jv::req_str(&mut obj, "type")?;
+        let content = obj.remove("content");
+        match tag.as_str() {
+            "Assumed" | "AWS" | "AzureStorage" | "Coinbase" | "GCP" | "MongoDB" | "MySQL"
+            | "Postgres" | "Jdbc" | "CredentialUri" | "JWT" => {
+                if let Some(c) = content
+                    && !c.is_null()
+                {
+                    return Err(format!("validation variant `{tag}` does not take content"));
+                }
+                Ok(match tag.as_str() {
+                    "Assumed" => Self::Assumed,
+                    "AWS" => Self::AWS,
+                    "AzureStorage" => Self::AzureStorage,
+                    "Coinbase" => Self::Coinbase,
+                    "GCP" => Self::GCP,
+                    "MongoDB" => Self::MongoDB,
+                    "MySQL" => Self::MySQL,
+                    "Postgres" => Self::Postgres,
+                    "Jdbc" => Self::Jdbc,
+                    "CredentialUri" => Self::CredentialUri,
+                    "JWT" => Self::JWT,
+                    _ => unreachable!(),
+                })
+            }
+            "Ethereum" => {
+                let c = content.ok_or_else(|| "missing field `content`".to_string())?;
+                Ok(Self::Ethereum(EthereumValidation::from_json_value(c)?))
+            }
+            "Raw" => {
+                let c = content.ok_or_else(|| "missing field `content`".to_string())?;
+                Ok(Self::Raw(jv::expect_str(c, "content")?))
+            }
+            "Betterleaks" => {
+                let c = content.ok_or_else(|| "missing field `content`".to_string())?;
+                Ok(Self::Betterleaks(BetterleaksValidation::from_json_value(c)?))
+            }
+            "Http" => {
+                let c = content.ok_or_else(|| "missing field `content`".to_string())?;
+                Ok(Self::Http(HttpValidation::from_json_value(c)?))
+            }
+            "Grpc" => {
+                let c = content.ok_or_else(|| "missing field `content`".to_string())?;
+                Ok(Self::Grpc(GrpcValidation::from_json_value(c)?))
+            }
+            other => Err(format!("unknown Validation variant `{other}`")),
+        }
+    }
+
     /// Return an inspection copy with literal OAuth2 operator credentials redacted.
     ///
     /// Environment variable names, client IDs and other validation metadata are
@@ -275,7 +518,7 @@ pub struct BetterleaksValidation {
 }
 
 /// Operational metadata that is intentionally kept separate from Betterleaks detection rules.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Default)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Default)]
 pub struct BetterleaksCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_map: Option<BetterleaksAccessMap>,
@@ -283,8 +526,27 @@ pub struct BetterleaksCapabilities {
     pub revocation_bindings: Option<BetterleaksRevocationBindings>,
 }
 
+impl BetterleaksCapabilities {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "BetterleaksCapabilities")?;
+        Ok(Self {
+            access_map: jv::opt_field(
+                &mut obj,
+                "access_map",
+                BetterleaksAccessMap::from_json_value,
+            )?,
+            revocation_bindings: jv::opt_field(
+                &mut obj,
+                "revocation_bindings",
+                BetterleaksRevocationBindings::from_json_value,
+            )?,
+        })
+    }
+}
+
 /// Access-map collector selected for a Betterleaks detector.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct BetterleaksAccessMap {
     pub handler: BetterleaksAccessMapHandler,
     /// Handler input name to `finding.secret` or `components.<betterleaks-rule-id>`.
@@ -295,8 +557,24 @@ pub struct BetterleaksAccessMap {
     pub reachable_2xx: bool,
 }
 
+impl BetterleaksAccessMap {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "BetterleaksAccessMap")?;
+        Ok(Self {
+            handler: jv::req_field(
+                &mut obj,
+                "handler",
+                BetterleaksAccessMapHandler::from_json_value,
+            )?,
+            inputs: jv::opt_str_map(&mut obj, "inputs")?,
+            reachable_2xx: jv::opt_bool(&mut obj, "reachable_2xx", false)?,
+        })
+    }
+}
+
 #[non_exhaustive]
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum BetterleaksAccessMapHandler {
     Aws,
@@ -331,6 +609,45 @@ pub enum BetterleaksAccessMapHandler {
     WeightsAndBiases,
 }
 
+impl BetterleaksAccessMapHandler {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        match jv::expect_str(value, "handler")?.as_str() {
+            "aws" => Ok(Self::Aws),
+            "gcp" => Ok(Self::Gcp),
+            "gcp_api_key" => Ok(Self::GcpApiKey),
+            "azure_client_secret" => Ok(Self::AzureClientSecret),
+            "azure_storage" => Ok(Self::AzureStorage),
+            "algolia" => Ok(Self::Algolia),
+            "alibaba" => Ok(Self::Alibaba),
+            "artifactory" => Ok(Self::Artifactory),
+            "salesforce" => Ok(Self::Salesforce),
+            "airtable" => Ok(Self::Airtable),
+            "anthropic" => Ok(Self::Anthropic),
+            "auth0" => Ok(Self::Auth0),
+            "buildkite" => Ok(Self::Buildkite),
+            "circleci" => Ok(Self::Circleci),
+            "digitalocean" => Ok(Self::Digitalocean),
+            "fastly" => Ok(Self::Fastly),
+            "github" => Ok(Self::Github),
+            "gitlab" => Ok(Self::Gitlab),
+            "harness" => Ok(Self::Harness),
+            "huggingface" => Ok(Self::Huggingface),
+            "ibm_cloud" => Ok(Self::IbmCloud),
+            "monday" => Ok(Self::Monday),
+            "openai" => Ok(Self::Openai),
+            "paypal" => Ok(Self::Paypal),
+            "pinecone" => Ok(Self::Pinecone),
+            "sendgrid" => Ok(Self::Sendgrid),
+            "sendinblue" => Ok(Self::Sendinblue),
+            "stripe" => Ok(Self::Stripe),
+            "terraform" => Ok(Self::Terraform),
+            "weights_and_biases" => Ok(Self::WeightsAndBiases),
+            other => Err(format!("unknown BetterleaksAccessMapHandler `{other}`")),
+        }
+    }
+}
+
 /// Native access-map handler name for Veles rules that do not carry a
 /// `BetterleaksAccessMap` capability block.
 ///
@@ -349,7 +666,7 @@ pub fn veles_access_map_handler(rule_id: &str) -> Option<&'static str> {
 }
 
 /// Remaps a Betterleaks finding and its components into an existing revocation action.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct BetterleaksRevocationBindings {
     /// Value passed as the positional secret to `kingfisher revoke`.
     #[serde(default = "default_finding_secret_source")]
@@ -357,6 +674,18 @@ pub struct BetterleaksRevocationBindings {
     /// Revocation template variable to a Betterleaks finding/component source.
     #[serde(default)]
     pub variables: BTreeMap<String, String>,
+}
+
+impl BetterleaksRevocationBindings {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "BetterleaksRevocationBindings")?;
+        let secret = match obj.remove("secret") {
+            None => default_finding_secret_source(),
+            Some(v) => jv::expect_str(v, "secret")?,
+        };
+        Ok(Self { secret, variables: jv::opt_str_map(&mut obj, "variables")? })
+    }
 }
 
 fn default_finding_secret_source() -> String {
@@ -515,55 +844,41 @@ impl BetterleaksExpr {
         vars
     }
 
-    pub(crate) fn from_json_value(
-        value: serde_json::Value,
-    ) -> std::result::Result<Self, &'static str> {
-        let serde_json::Value::Object(mut obj) = value else {
-            return Err("expected BetterleaksExpr object");
-        };
-        let take_str = |obj: &mut serde_json::Map<String, serde_json::Value>, key: &str| match obj
-            .remove(key)
-        {
-            Some(serde_json::Value::String(s)) => Ok(s),
-            _ => Err("missing or invalid string field in BetterleaksExpr"),
-        };
-        let take_expr = |obj: &mut serde_json::Map<String, serde_json::Value>, key: &str| {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "BetterleaksExpr")?;
+        let take_expr = |obj: &mut jv::Obj, key: &str| {
             obj.remove(key)
-                .ok_or("missing child node in BetterleaksExpr")
+                .ok_or_else(|| format!("missing field `{key}` in BetterleaksExpr"))
                 .and_then(|v| Self::from_json_value(v).map(Box::new))
         };
-        let take_vec = |obj: &mut serde_json::Map<String, serde_json::Value>, key: &str| match obj
-            .remove(key)
-        {
+        let take_vec = |obj: &mut jv::Obj, key: &str| match obj.remove(key) {
             None | Some(serde_json::Value::Null) => Ok(Vec::new()),
             Some(serde_json::Value::Array(arr)) => {
                 arr.into_iter().map(Self::from_json_value).collect()
             }
-            _ => Err("invalid array field in BetterleaksExpr"),
+            _ => Err(format!("invalid array field `{key}` in BetterleaksExpr")),
         };
-        let kind = take_str(&mut obj, "kind")?;
+        let kind = jv::req_str(&mut obj, "kind")?;
         match kind.as_str() {
             "nil" => Ok(Self::Nil),
-            "identifier" => Ok(Self::Identifier { value: take_str(&mut obj, "value")? }),
+            "identifier" => Ok(Self::Identifier { value: jv::req_str(&mut obj, "value")? }),
             "integer" => match obj.remove("value") {
                 Some(serde_json::Value::Number(n)) => n
                     .as_i64()
                     .map(|value| Self::Integer { value })
-                    .ok_or("invalid integer value in BetterleaksExpr"),
-                _ => Err("missing integer value in BetterleaksExpr"),
+                    .ok_or_else(|| "invalid integer value in BetterleaksExpr".to_string()),
+                _ => Err("missing integer value in BetterleaksExpr".to_string()),
             },
-            "float" => Ok(Self::Float { value: take_str(&mut obj, "value")? }),
-            "bool" => match obj.remove("value") {
-                Some(serde_json::Value::Bool(value)) => Ok(Self::Bool { value }),
-                _ => Err("missing bool value in BetterleaksExpr"),
-            },
-            "string" => Ok(Self::String { value: take_str(&mut obj, "value")? }),
+            "float" => Ok(Self::Float { value: jv::req_str(&mut obj, "value")? }),
+            "bool" => Ok(Self::Bool { value: jv::req_bool(&mut obj, "value")? }),
+            "string" => Ok(Self::String { value: jv::req_str(&mut obj, "value")? }),
             "unary" => Ok(Self::Unary {
-                operator: take_str(&mut obj, "operator")?,
+                operator: jv::req_str(&mut obj, "operator")?,
                 node: take_expr(&mut obj, "node")?,
             }),
             "binary" => Ok(Self::Binary {
-                operator: take_str(&mut obj, "operator")?,
+                operator: jv::req_str(&mut obj, "operator")?,
                 left: take_expr(&mut obj, "left")?,
                 right: take_expr(&mut obj, "right")?,
             }),
@@ -571,8 +886,8 @@ impl BetterleaksExpr {
             "member" => Ok(Self::Member {
                 node: take_expr(&mut obj, "node")?,
                 property: take_expr(&mut obj, "property")?,
-                optional: obj.remove("optional").and_then(|v| v.as_bool()).unwrap_or(false),
-                method: obj.remove("method").and_then(|v| v.as_bool()).unwrap_or(false),
+                optional: jv::opt_bool(&mut obj, "optional", false)?,
+                method: jv::opt_bool(&mut obj, "method", false)?,
             }),
             "slice" => Ok(Self::Slice {
                 node: take_expr(&mut obj, "node")?,
@@ -584,7 +899,7 @@ impl BetterleaksExpr {
                 arguments: take_vec(&mut obj, "arguments")?,
             }),
             "builtin" => Ok(Self::Builtin {
-                name: take_str(&mut obj, "name")?,
+                name: jv::req_str(&mut obj, "name")?,
                 arguments: take_vec(&mut obj, "arguments")?,
             }),
             "conditional" => Ok(Self::Conditional {
@@ -593,7 +908,7 @@ impl BetterleaksExpr {
                 exp2: take_expr(&mut obj, "exp2")?,
             }),
             "variable_declarator" => Ok(Self::VariableDeclarator {
-                name: take_str(&mut obj, "name")?,
+                name: jv::req_str(&mut obj, "name")?,
                 value: take_expr(&mut obj, "value")?,
                 expr: take_expr(&mut obj, "expr")?,
             }),
@@ -605,233 +920,31 @@ impl BetterleaksExpr {
                 value: take_expr(&mut obj, "value")?,
             }),
             "predicate" => Ok(Self::Predicate { node: take_expr(&mut obj, "node")? }),
-            "pointer" => Ok(Self::Pointer { name: take_str(&mut obj, "name")? }),
-            _ => Err("unknown BetterleaksExpr kind"),
+            "pointer" => Ok(Self::Pointer { name: jv::req_str(&mut obj, "name")? }),
+            other => Err(format!("unknown BetterleaksExpr kind `{other}`")),
         }
-    }
-}
-
-enum ExprValueField {
-    String(String),
-    Int(i64),
-    Bool(bool),
-    Expr(Box<BetterleaksExpr>),
-}
-
-impl<'de> Deserialize<'de> for ExprValueField {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = ExprValueField;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a string, integer, boolean, or BetterleaksExpr map")
-            }
-            fn visit_str<E: serde::de::Error>(
-                self,
-                v: &str,
-            ) -> std::result::Result<Self::Value, E> {
-                Ok(ExprValueField::String(v.to_owned()))
-            }
-            fn visit_string<E: serde::de::Error>(
-                self,
-                v: String,
-            ) -> std::result::Result<Self::Value, E> {
-                Ok(ExprValueField::String(v))
-            }
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                Ok(ExprValueField::Int(v))
-            }
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                i64::try_from(v)
-                    .map(ExprValueField::Int)
-                    .map_err(|_| E::custom("integer out of i64 range"))
-            }
-            fn visit_bool<E: serde::de::Error>(
-                self,
-                v: bool,
-            ) -> std::result::Result<Self::Value, E> {
-                Ok(ExprValueField::Bool(v))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                deserialize_betterleaks_expr_map(map).map(|e| ExprValueField::Expr(Box::new(e)))
-            }
-        }
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-fn deserialize_betterleaks_expr_map<'de, A: serde::de::MapAccess<'de>>(
-    mut map: A,
-) -> std::result::Result<BetterleaksExpr, A::Error> {
-    use serde::de::Error;
-    let mut kind: Option<String> = None;
-    let mut value: Option<ExprValueField> = None;
-    let mut operator: Option<String> = None;
-    let mut node: Option<Box<BetterleaksExpr>> = None;
-    let mut left: Option<Box<BetterleaksExpr>> = None;
-    let mut right: Option<Box<BetterleaksExpr>> = None;
-    let mut property: Option<Box<BetterleaksExpr>> = None;
-    let mut optional = false;
-    let mut method = false;
-    let mut from: Option<Box<BetterleaksExpr>> = None;
-    let mut to: Option<Box<BetterleaksExpr>> = None;
-    let mut callee: Option<Box<BetterleaksExpr>> = None;
-    let mut arguments: Option<Vec<BetterleaksExpr>> = None;
-    let mut name: Option<String> = None;
-    let mut cond: Option<Box<BetterleaksExpr>> = None;
-    let mut exp1: Option<Box<BetterleaksExpr>> = None;
-    let mut exp2: Option<Box<BetterleaksExpr>> = None;
-    let mut expr: Option<Box<BetterleaksExpr>> = None;
-    let mut nodes: Option<Vec<BetterleaksExpr>> = None;
-    let mut pairs: Option<Vec<BetterleaksExpr>> = None;
-    let mut key: Option<Box<BetterleaksExpr>> = None;
-
-    while let Some(field) = map.next_key::<String>()? {
-        match field.as_str() {
-            "kind" => kind = Some(map.next_value()?),
-            "value" => value = Some(map.next_value()?),
-            "operator" => operator = Some(map.next_value()?),
-            "node" => node = Some(map.next_value()?),
-            "left" => left = Some(map.next_value()?),
-            "right" => right = Some(map.next_value()?),
-            "property" => property = Some(map.next_value()?),
-            "optional" => optional = map.next_value()?,
-            "method" => method = map.next_value()?,
-            "from" => from = Some(map.next_value()?),
-            "to" => to = Some(map.next_value()?),
-            "callee" => callee = Some(map.next_value()?),
-            "arguments" => arguments = Some(map.next_value()?),
-            "name" => name = Some(map.next_value()?),
-            "cond" => cond = Some(map.next_value()?),
-            "exp1" => exp1 = Some(map.next_value()?),
-            "exp2" => exp2 = Some(map.next_value()?),
-            "expr" => expr = Some(map.next_value()?),
-            "nodes" => nodes = Some(map.next_value()?),
-            "pairs" => pairs = Some(map.next_value()?),
-            "key" => key = Some(map.next_value()?),
-            _ => {
-                let _ = map.next_value::<serde::de::IgnoredAny>()?;
-            }
-        }
-    }
-
-    let kind = kind.ok_or_else(|| Error::missing_field("kind"))?;
-    let expect_str = |v: Option<ExprValueField>| match v {
-        Some(ExprValueField::String(s)) => Ok(s),
-        Some(_) => Err(Error::custom("expected string for `value`")),
-        None => Err(Error::missing_field("value")),
-    };
-    let expect_expr = |v: Option<ExprValueField>| match v {
-        Some(ExprValueField::Expr(e)) => Ok(e),
-        Some(_) => Err(Error::custom("expected expression map for `value`")),
-        None => Err(Error::missing_field("value")),
-    };
-    match kind.as_str() {
-        "nil" => Ok(BetterleaksExpr::Nil),
-        "identifier" => Ok(BetterleaksExpr::Identifier { value: expect_str(value)? }),
-        "integer" => match value {
-            Some(ExprValueField::Int(v)) => Ok(BetterleaksExpr::Integer { value: v }),
-            Some(_) => Err(Error::custom("expected integer for `value`")),
-            None => Err(Error::missing_field("value")),
-        },
-        "float" => Ok(BetterleaksExpr::Float { value: expect_str(value)? }),
-        "bool" => match value {
-            Some(ExprValueField::Bool(v)) => Ok(BetterleaksExpr::Bool { value: v }),
-            Some(_) => Err(Error::custom("expected boolean for `value`")),
-            None => Err(Error::missing_field("value")),
-        },
-        "string" => Ok(BetterleaksExpr::String { value: expect_str(value)? }),
-        "unary" => Ok(BetterleaksExpr::Unary {
-            operator: operator.ok_or_else(|| Error::missing_field("operator"))?,
-            node: node.ok_or_else(|| Error::missing_field("node"))?,
-        }),
-        "binary" => Ok(BetterleaksExpr::Binary {
-            operator: operator.ok_or_else(|| Error::missing_field("operator"))?,
-            left: left.ok_or_else(|| Error::missing_field("left"))?,
-            right: right.ok_or_else(|| Error::missing_field("right"))?,
-        }),
-        "chain" => {
-            Ok(BetterleaksExpr::Chain { node: node.ok_or_else(|| Error::missing_field("node"))? })
-        }
-        "member" => Ok(BetterleaksExpr::Member {
-            node: node.ok_or_else(|| Error::missing_field("node"))?,
-            property: property.ok_or_else(|| Error::missing_field("property"))?,
-            optional,
-            method,
-        }),
-        "slice" => Ok(BetterleaksExpr::Slice {
-            node: node.ok_or_else(|| Error::missing_field("node"))?,
-            from: from.ok_or_else(|| Error::missing_field("from"))?,
-            to: to.ok_or_else(|| Error::missing_field("to"))?,
-        }),
-        "call" => Ok(BetterleaksExpr::Call {
-            callee: callee.ok_or_else(|| Error::missing_field("callee"))?,
-            arguments: arguments.unwrap_or_default(),
-        }),
-        "builtin" => Ok(BetterleaksExpr::Builtin {
-            name: name.ok_or_else(|| Error::missing_field("name"))?,
-            arguments: arguments.unwrap_or_default(),
-        }),
-        "conditional" => Ok(BetterleaksExpr::Conditional {
-            cond: cond.ok_or_else(|| Error::missing_field("cond"))?,
-            exp1: exp1.ok_or_else(|| Error::missing_field("exp1"))?,
-            exp2: exp2.ok_or_else(|| Error::missing_field("exp2"))?,
-        }),
-        "variable_declarator" => Ok(BetterleaksExpr::VariableDeclarator {
-            name: name.ok_or_else(|| Error::missing_field("name"))?,
-            value: expect_expr(value)?,
-            expr: expr.ok_or_else(|| Error::missing_field("expr"))?,
-        }),
-        "sequence" => Ok(BetterleaksExpr::Sequence { nodes: nodes.unwrap_or_default() }),
-        "array" => Ok(BetterleaksExpr::Array { nodes: nodes.unwrap_or_default() }),
-        "map" => Ok(BetterleaksExpr::Map { pairs: pairs.unwrap_or_default() }),
-        "pair" => Ok(BetterleaksExpr::Pair {
-            key: key.ok_or_else(|| Error::missing_field("key"))?,
-            value: expect_expr(value)?,
-        }),
-        "predicate" => Ok(BetterleaksExpr::Predicate {
-            node: node.ok_or_else(|| Error::missing_field("node"))?,
-        }),
-        "pointer" => {
-            Ok(BetterleaksExpr::Pointer { name: name.ok_or_else(|| Error::missing_field("name"))? })
-        }
-        other => Err(Error::custom(format!("unknown BetterleaksExpr kind `{other}`"))),
-    }
-}
-
-impl<'de> Deserialize<'de> for BetterleaksExpr {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = BetterleaksExpr;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a BetterleaksExpr map")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                deserialize_betterleaks_expr_map(map)
-            }
-        }
-        deserializer.deserialize_map(Visitor)
     }
 }
 
 /// Ethereum key material that can be validated and mapped to a public address locally.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum EthereumValidation {
     PrivateKey,
     PublicKey,
     Mnemonic,
+}
+
+impl EthereumValidation {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        match jv::expect_str(value, "EthereumValidation")?.as_str() {
+            "private_key" => Ok(Self::PrivateKey),
+            "public_key" => Ok(Self::PublicKey),
+            "mnemonic" => Ok(Self::Mnemonic),
+            other => Err(format!("unknown EthereumValidation `{other}`")),
+        }
+    }
 }
 
 /// Represents revocation actions that a rule can perform.
@@ -848,138 +961,57 @@ pub enum Revocation {
     HttpMultiStep(HttpMultiStepRevocation),
 }
 
-// Ignore auth's contents rather than parse operator credentials for an
-// unsupported action. Even malformed auth must produce a credential-free error.
-#[derive(Deserialize)]
-struct HttpRevocationPayload {
-    request: HttpRequest,
-    multipart: Option<MultipartConfig>,
-    #[serde(default)]
-    auth: Option<serde::de::IgnoredAny>,
-}
-
-impl HttpRevocationPayload {
-    fn into_http_validation<E: serde::de::Error>(self) -> std::result::Result<HttpValidation, E> {
-        if self.auth.is_some() {
-            return Err(serde::de::Error::custom("OAuth2 auth is supported for validation only"));
-        }
-        Ok(HttpValidation { request: self.request, multipart: self.multipart, auth: None })
-    }
-}
-
-fn validate_betterleaks_revocation<E: serde::de::Error>(
-    content: BetterleaksValidation,
-) -> std::result::Result<BetterleaksValidation, E> {
-    if !content.expr_semantics.is_legacy() {
-        return Err(serde::de::Error::custom("expr_semantics applies to validation and analysis"));
-    }
-    Ok(content)
-}
-
-impl<'de> Deserialize<'de> for Revocation {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        const VARIANTS: &[&str] = &["AWS", "GCP", "Betterleaks", "Http", "HttpMultiStep"];
-
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Revocation;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("adjacently tagged Revocation map")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut tag: Option<String> = None;
-                let mut parsed: Option<Revocation> = None;
-                let mut pending_content: Option<serde_json::Value> = None;
-                let mut seen_content = false;
-
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "type" => {
-                            if tag.is_some() {
-                                return Err(serde::de::Error::duplicate_field("type"));
-                            }
-                            tag = Some(map.next_value::<String>()?);
-                        }
-                        "content" => {
-                            if seen_content {
-                                return Err(serde::de::Error::duplicate_field("content"));
-                            }
-                            seen_content = true;
-                            if let Some(ref t) = tag {
-                                parsed = Some(match t.as_str() {
-                                    "Betterleaks" => Revocation::Betterleaks(
-                                        validate_betterleaks_revocation(map.next_value()?)?,
-                                    ),
-                                    "Http" => {
-                                        let payload: HttpRevocationPayload = map.next_value()?;
-                                        Revocation::Http(payload.into_http_validation()?)
-                                    }
-                                    "HttpMultiStep" => Revocation::HttpMultiStep(map.next_value()?),
-                                    "AWS" | "GCP" => {
-                                        let _: () = map.next_value()?;
-                                        continue;
-                                    }
-                                    other => {
-                                        return Err(serde::de::Error::unknown_variant(
-                                            other, VARIANTS,
-                                        ));
-                                    }
-                                });
-                            } else {
-                                pending_content = Some(map.next_value::<serde_json::Value>()?);
-                            }
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-
-                if let Some(v) = parsed {
-                    return Ok(v);
-                }
-                let t = tag.ok_or_else(|| serde::de::Error::missing_field("type"))?;
-                if let Some(val) = pending_content.filter(|val| !val.is_null()) {
-                    return match t.as_str() {
-                        "Betterleaks" => Ok(Revocation::Betterleaks(
-                            validate_betterleaks_revocation(deserialize_via_json(&val)?)?,
-                        )),
-                        "Http" => {
-                            let payload: HttpRevocationPayload = deserialize_via_json(&val)?;
-                            Ok(Revocation::Http(payload.into_http_validation()?))
-                        }
-                        "HttpMultiStep" => {
-                            Ok(Revocation::HttpMultiStep(deserialize_via_json(&val)?))
-                        }
-                        "AWS" | "GCP" => Err(serde::de::Error::custom(format!(
-                            "revocation variant `{t}` does not take content"
-                        ))),
-                        other => Err(serde::de::Error::unknown_variant(other, VARIANTS)),
-                    };
-                }
-                match t.as_str() {
-                    "AWS" => Ok(Revocation::AWS),
-                    "GCP" => Ok(Revocation::GCP),
-                    "Betterleaks" | "Http" | "HttpMultiStep" => {
-                        Err(serde::de::Error::missing_field("content"))
-                    }
-                    other => Err(serde::de::Error::unknown_variant(other, VARIANTS)),
-                }
-            }
-        }
-
-        deserializer.deserialize_map(Visitor)
-    }
-}
-
 impl Revocation {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "Revocation")?;
+        let tag = jv::req_str(&mut obj, "type")?;
+        let content = obj.remove("content");
+        match tag.as_str() {
+            "AWS" | "GCP" => {
+                if let Some(c) = content
+                    && !c.is_null()
+                {
+                    return Err(format!("revocation variant `{tag}` does not take content"));
+                }
+                Ok(if tag == "AWS" { Self::AWS } else { Self::GCP })
+            }
+            "Betterleaks" => {
+                let c = content.ok_or_else(|| "missing field `content`".to_string())?;
+                let parsed = BetterleaksValidation::from_json_value(c)?;
+                if !parsed.expr_semantics.is_legacy() {
+                    return Err("expr_semantics applies to validation and analysis".to_string());
+                }
+                Ok(Self::Betterleaks(parsed))
+            }
+            "Http" => {
+                let c = content.ok_or_else(|| "missing field `content`".to_string())?;
+                let mut payload = jv::expect_obj(c, "Http revocation")?;
+                // Check auth before parsing credentials so malformed auth still produces a
+                // credential-free error.
+                if let Some(auth) = payload.remove("auth")
+                    && !auth.is_null()
+                {
+                    return Err("OAuth2 auth is supported for validation only".to_string());
+                }
+                Ok(Self::Http(HttpValidation {
+                    request: jv::req_field(&mut payload, "request", HttpRequest::from_json_value)?,
+                    multipart: jv::opt_field(
+                        &mut payload,
+                        "multipart",
+                        MultipartConfig::from_json_value,
+                    )?,
+                    auth: None,
+                }))
+            }
+            "HttpMultiStep" => {
+                let c = content.ok_or_else(|| "missing field `content`".to_string())?;
+                Ok(Self::HttpMultiStep(HttpMultiStepRevocation::from_json_value(c)?))
+            }
+            other => Err(format!("unknown Revocation variant `{other}`")),
+        }
+    }
+
     /// Redact literal OAuth2 credentials even in programmatically built actions.
     /// Loading rule files rejects revocation auth; inspection must also be safe
     /// for Rust callers that construct `Revocation::Http` directly.
@@ -992,94 +1024,61 @@ impl Revocation {
     }
 }
 
-impl<'de> Deserialize<'de> for BetterleaksValidation {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        enum Expression {
-            Ast(BetterleaksExpr),
-            Source(String),
-        }
+fn expr_semantics_from_json(
+    value: serde_json::Value,
+) -> std::result::Result<BetterleaksExprSemantics, String> {
+    match jv::expect_str(value, "expr_semantics")?.as_str() {
+        "legacy" => Ok(BetterleaksExprSemantics::Legacy),
+        "betterleaks" => Ok(BetterleaksExprSemantics::Betterleaks),
+        other => Err(format!("unknown expr_semantics `{other}`")),
+    }
+}
 
-        impl<'de> Deserialize<'de> for Expression {
-            fn deserialize<D2: serde::Deserializer<'de>>(
-                deserializer: D2,
-            ) -> std::result::Result<Self, D2::Error> {
-                struct Visitor;
-                impl<'de> serde::de::Visitor<'de> for Visitor {
-                    type Value = Expression;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a Betterleaks expression string or AST map")
-                    }
-                    fn visit_str<E: serde::de::Error>(
-                        self,
-                        v: &str,
-                    ) -> std::result::Result<Self::Value, E> {
-                        Ok(Expression::Source(v.to_owned()))
-                    }
-                    fn visit_string<E: serde::de::Error>(
-                        self,
-                        v: String,
-                    ) -> std::result::Result<Self::Value, E> {
-                        Ok(Expression::Source(v))
-                    }
-                    fn visit_map<A: serde::de::MapAccess<'de>>(
-                        self,
-                        map: A,
-                    ) -> std::result::Result<Self::Value, A::Error> {
-                        deserialize_betterleaks_expr_map(map).map(Expression::Ast)
-                    }
-                }
-                deserializer.deserialize_any(Visitor)
-            }
-        }
-
-        #[derive(Deserialize)]
-        struct Content {
-            #[cfg(debug_assertions)]
-            #[serde(default)]
-            source: String,
-            expression: Expression,
-            #[serde(default)]
-            expr_semantics: BetterleaksExprSemantics,
-            analyze: Option<Expression>,
-            #[serde(default)]
-            components: BTreeMap<String, String>,
-            #[serde(default)]
-            capabilities: BetterleaksCapabilities,
-        }
-
-        let content = Content::deserialize(deserializer)?;
-        #[cfg(debug_assertions)]
-        let source = if content.source.is_empty() {
-            match &content.expression {
-                Expression::Source(source) => source.clone(),
-                Expression::Ast(_) => String::new(),
-            }
-        } else {
-            content.source
+impl BetterleaksValidation {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "BetterleaksValidation")?;
+        let expr_semantics = match obj.remove("expr_semantics") {
+            None => BetterleaksExprSemantics::default(),
+            Some(v) => expr_semantics_from_json(v)?,
         };
-        let parse = |expression| -> std::result::Result<BetterleaksExpr, D::Error> {
-            match expression {
-                Expression::Ast(expression) => Ok(expression),
-                Expression::Source(source) => {
-                    let expression = crate::betterleaks::parse_custom_provider_expression(
-                        &source,
-                        content.expr_semantics,
-                    )
-                    .map_err(serde::de::Error::custom)?;
-                    BetterleaksExpr::from_json_value(expression).map_err(serde::de::Error::custom)
+        let parse_expr = |raw: serde_json::Value| -> std::result::Result<BetterleaksExpr, String> {
+            match raw {
+                serde_json::Value::String(source) => {
+                    crate::betterleaks::parse_custom_provider_expr(&source, expr_semantics)
+                        .map_err(|e| e.to_string())
                 }
+                other => BetterleaksExpr::from_json_value(other),
             }
+        };
+        let raw_expr =
+            obj.remove("expression").ok_or_else(|| "missing field `expression`".to_string())?;
+        #[cfg(debug_assertions)]
+        let source = {
+            let explicit = match obj.remove("source") {
+                None => String::new(),
+                Some(v) => jv::expect_str(v, "source")?,
+            };
+            if explicit.is_empty() { raw_expr.as_str().unwrap_or("").to_owned() } else { explicit }
+        };
+        let expression = parse_expr(raw_expr)?;
+        let analyze = match obj.remove("analyze") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(parse_expr(v)?),
+        };
+        let components = jv::opt_str_map(&mut obj, "components")?;
+        let capabilities = match obj.remove("capabilities") {
+            None => BetterleaksCapabilities::default(),
+            Some(v) => BetterleaksCapabilities::from_json_value(v)?,
         };
         Ok(Self {
             #[cfg(debug_assertions)]
             source,
-            expression: parse(content.expression)?,
-            expr_semantics: content.expr_semantics,
-            analyze: content.analyze.map(parse).transpose()?,
-            components: content.components,
-            capabilities: content.capabilities,
+            expression,
+            expr_semantics,
+            analyze,
+            components,
+            capabilities,
         })
     }
 }
@@ -1088,14 +1087,22 @@ impl<'de> Deserialize<'de> for BetterleaksValidation {
 ///
 /// This allows up to 2 steps where the first step can extract values
 /// (e.g., an ID) from its response, which are then used in the second step.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct HttpMultiStepRevocation {
     /// Sequential steps to execute (minimum 1, maximum 2).
     pub steps: Vec<RevocationStep>,
 }
 
+impl HttpMultiStepRevocation {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "HttpMultiStepRevocation")?;
+        Ok(Self { steps: jv::req_vec(&mut obj, "steps", RevocationStep::from_json_value)? })
+    }
+}
+
 /// A single step in a multi-step revocation process.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct RevocationStep {
     /// Human-readable name for this step (e.g., "lookup_id", "delete").
     #[serde(default)]
@@ -1112,6 +1119,19 @@ pub struct RevocationStep {
     /// Keys are variable names (uppercase), values are extraction patterns.
     #[serde(default)]
     pub extract: Option<BTreeMap<String, ResponseExtractor>>,
+}
+
+impl RevocationStep {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "RevocationStep")?;
+        Ok(Self {
+            name: jv::opt_str(&mut obj, "name")?,
+            request: jv::req_field(&mut obj, "request", HttpRequest::from_json_value)?,
+            multipart: jv::opt_field(&mut obj, "multipart", MultipartConfig::from_json_value)?,
+            extract: jv::opt_option_map(&mut obj, "extract", ResponseExtractor::from_json_value)?,
+        })
+    }
 }
 
 /// Describes how to extract a value from an HTTP response.
@@ -1136,61 +1156,23 @@ pub enum ResponseExtractor {
     StatusCode,
 }
 
-impl<'de> Deserialize<'de> for ResponseExtractor {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = ResponseExtractor;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a ResponseExtractor map")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                use serde::de::Error;
-                let mut kind: Option<String> = None;
-                let mut path: Option<String> = None;
-                let mut pattern: Option<String> = None;
-                let mut name: Option<String> = None;
-                while let Some(k) = map.next_key::<String>()? {
-                    match k.as_str() {
-                        "type" => kind = Some(map.next_value()?),
-                        "path" => path = Some(map.next_value()?),
-                        "pattern" => pattern = Some(map.next_value()?),
-                        "name" => name = Some(map.next_value()?),
-                        _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-                match kind.as_deref() {
-                    Some("JsonPath") => Ok(ResponseExtractor::JsonPath {
-                        path: path.ok_or_else(|| Error::missing_field("path"))?,
-                    }),
-                    Some("Regex") => Ok(ResponseExtractor::Regex {
-                        pattern: pattern.ok_or_else(|| Error::missing_field("pattern"))?,
-                    }),
-                    Some("Header") => Ok(ResponseExtractor::Header {
-                        name: name.ok_or_else(|| Error::missing_field("name"))?,
-                    }),
-                    Some("Body") => Ok(ResponseExtractor::Body),
-                    Some("StatusCode") => Ok(ResponseExtractor::StatusCode),
-                    Some(other) => {
-                        Err(Error::custom(format!("unknown ResponseExtractor type `{other}`")))
-                    }
-                    None => Err(Error::missing_field("type")),
-                }
-            }
+impl ResponseExtractor {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "ResponseExtractor")?;
+        match jv::req_str(&mut obj, "type")?.as_str() {
+            "JsonPath" => Ok(Self::JsonPath { path: jv::req_str(&mut obj, "path")? }),
+            "Regex" => Ok(Self::Regex { pattern: jv::req_str(&mut obj, "pattern")? }),
+            "Header" => Ok(Self::Header { name: jv::req_str(&mut obj, "name")? }),
+            "Body" => Ok(Self::Body),
+            "StatusCode" => Ok(Self::StatusCode),
+            other => Err(format!("unknown ResponseExtractor type `{other}`")),
         }
-        deserializer.deserialize_map(Visitor)
     }
 }
 
 /// Specifies that a rule depends on a variable from another rule.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct DependsOnRule {
     /// Try ranked credential candidates against an explicitly supported fixed-endpoint validator.
     /// Endpoint dependencies must never opt in. Defaults to strict association.
@@ -1206,8 +1188,22 @@ pub struct DependsOnRule {
     pub within: Option<String>,
 }
 
+impl DependsOnRule {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "DependsOnRule")?;
+        Ok(Self {
+            verify_candidates: jv::opt_bool(&mut obj, "verify_candidates", false)?,
+            rule_id: jv::req_str(&mut obj, "rule_id")?,
+            variable: jv::req_str(&mut obj, "variable")?,
+            optional: jv::opt_bool(&mut obj, "optional", false)?,
+            within: jv::opt_str(&mut obj, "within")?,
+        })
+    }
+}
+
 /// Specifies character type requirements for matched secrets.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct PatternRequirements {
     /// Minimum number of digits required (0-9)
     #[serde(default)]
@@ -1232,8 +1228,24 @@ pub struct PatternRequirements {
     pub checksum: Option<ChecksumRequirement>,
 }
 
+impl PatternRequirements {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "PatternRequirements")?;
+        Ok(Self {
+            min_digits: jv::opt_usize(&mut obj, "min_digits")?,
+            min_uppercase: jv::opt_usize(&mut obj, "min_uppercase")?,
+            min_lowercase: jv::opt_usize(&mut obj, "min_lowercase")?,
+            min_special_chars: jv::opt_usize(&mut obj, "min_special_chars")?,
+            special_chars: jv::opt_str(&mut obj, "special_chars")?,
+            ignore_if_contains: jv::opt_option_vec_str(&mut obj, "ignore_if_contains")?,
+            checksum: jv::opt_field(&mut obj, "checksum", ChecksumRequirement::from_json_value)?,
+        })
+    }
+}
+
 /// Defines a checksum validation strategy for a matched pattern.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct ChecksumRequirement {
     /// Template describing how to extract the checksum from the match.
     pub actual: ChecksumActual,
@@ -1244,14 +1256,37 @@ pub struct ChecksumRequirement {
     pub skip_if_missing: bool,
 }
 
+impl ChecksumRequirement {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "ChecksumRequirement")?;
+        Ok(Self {
+            actual: jv::req_field(&mut obj, "actual", ChecksumActual::from_json_value)?,
+            expected: jv::req_str(&mut obj, "expected")?,
+            skip_if_missing: jv::opt_bool(&mut obj, "skip_if_missing", false)?,
+        })
+    }
+}
+
 /// Describes how to extract the checksum value from a match.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct ChecksumActual {
     /// Liquid template used to compute the checksum from the match.
     pub template: String,
     /// Optional capture group that must be present before evaluating the checksum.
     #[serde(default)]
     pub requires_capture: Option<String>,
+}
+
+impl ChecksumActual {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "ChecksumActual")?;
+        Ok(Self {
+            template: jv::req_str(&mut obj, "template")?,
+            requires_capture: jv::opt_str(&mut obj, "requires_capture")?,
+        })
+    }
 }
 
 /// Contextual information available when validating pattern requirements.
@@ -1265,9 +1300,120 @@ pub struct PatternRequirementContext<'a> {
     pub full_match: &'a [u8],
 }
 
+/// Meta-regex contextual information available when validating pattern requirements
+/// without compiling a `regex::bytes::Regex`.
+#[derive(Clone, Copy)]
+pub struct MetaPatternRequirementContext<'a> {
+    /// Compiled meta-regex matcher associated with the rule.
+    pub matcher: &'a crate::meta_matcher::MetaMatcher,
+    /// Captures for the current match.
+    pub captures: &'a regex_automata::util::captures::Captures,
+    /// Full input buffer referenced by `captures`.
+    pub haystack: &'a [u8],
+    /// Full bytes matched by the rule (capture group 0).
+    pub full_match: &'a [u8],
+}
+
+const IGNORE_CONTAINS_AUTOMATON_MIN_TERMS: usize = 8;
+
+const fn build_ascii_byte_table(chars: &str) -> [bool; 128] {
+    let mut table = [false; 128];
+    let bytes = chars.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 128 {
+            table[b as usize] = true;
+        }
+        i += 1;
+    }
+    table
+}
+
+#[derive(Debug, Clone)]
+struct CachedIgnoreContains {
+    /// Snapshot of the original `ignore_if_contains` vector so mutated public
+    /// `Rule.syntax` never uses a stale matcher.
+    source_terms: Vec<String>,
+    /// Non-empty trimmed original terms in declaration order.
+    trimmed: Vec<String>,
+    /// Pre-lowercased trimmed terms (only populated when non-ASCII matching may run).
+    lowered: Vec<String>,
+    all_ascii: bool,
+    ascii_ac: Option<aho_corasick::AhoCorasick>,
+    unicode_ac: Option<aho_corasick::AhoCorasick>,
+}
+
+impl CachedIgnoreContains {
+    fn build(source_terms: &[String]) -> Self {
+        let trimmed: Vec<String> = source_terms
+            .iter()
+            .filter_map(|term| {
+                let t = term.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            })
+            .collect();
+        let all_ascii = trimmed.iter().all(|term| term.is_ascii());
+        let ascii_ac = (all_ascii && trimmed.len() >= IGNORE_CONTAINS_AUTOMATON_MIN_TERMS)
+            .then(|| {
+                aho_corasick::AhoCorasickBuilder::new()
+                    .ascii_case_insensitive(true)
+                    .build(&trimmed)
+                    .ok()
+            })
+            .flatten();
+        let lowered: Vec<String> = trimmed.iter().map(|term| term.to_lowercase()).collect();
+        let unicode_ac = (lowered.len() >= IGNORE_CONTAINS_AUTOMATON_MIN_TERMS)
+            .then(|| aho_corasick::AhoCorasick::new(&lowered).ok())
+            .flatten();
+        Self {
+            source_terms: source_terms.to_vec(),
+            trimmed,
+            lowered,
+            all_ascii,
+            ascii_ac,
+            unicode_ac,
+        }
+    }
+
+    fn first_matching_term(&self, input: &[u8]) -> Option<String> {
+        if self.trimmed.is_empty() {
+            return None;
+        }
+        // Only take the ASCII byte fast path when both input and terms are pure ASCII;
+        // non-ASCII inputs can lowercase into ASCII (e.g., Kelvin sign 'K' -> 'k').
+        if self.all_ascii && input.is_ascii() {
+            if let Some(ac) = &self.ascii_ac
+                && !ac.is_match(input)
+            {
+                return None;
+            }
+            return self
+                .trimmed
+                .iter()
+                .find(|term| {
+                    crate::betterleaks_filter::ascii_contains_ignore_case(input, term.as_bytes())
+                })
+                .cloned();
+        }
+        let lowercase_input = String::from_utf8_lossy(input).to_lowercase();
+        if let Some(ac) = &self.unicode_ac
+            && !ac.is_match(lowercase_input.as_bytes())
+        {
+            return None;
+        }
+        self.trimmed.iter().zip(self.lowered.iter()).find_map(|(original, lowered)| {
+            memchr::memmem::find(lowercase_input.as_bytes(), lowered.as_bytes())
+                .is_some()
+                .then(|| original.clone())
+        })
+    }
+}
+
 impl PatternRequirements {
     /// Default special characters if none are specified
     const DEFAULT_SPECIAL_CHARS: &'static str = "!@#$%^&*()_+-=[]{}|;:'\",.<>?/\\`~";
+    const DEFAULT_SPECIAL_TABLE: [bool; 128] = build_ascii_byte_table(Self::DEFAULT_SPECIAL_CHARS);
 
     /// Validates whether the given byte slice meets the character requirements.
     /// Returns the validation outcome, including whether the match should be ignored
@@ -1278,66 +1424,183 @@ impl PatternRequirements {
         context: Option<PatternRequirementContext<'_>>,
         respect_ignore_if_contains: bool,
     ) -> PatternValidationResult {
-        // Convert to string (lossy for non-UTF8)
-        let s = String::from_utf8_lossy(input);
+        self.validate_with_cached_ignore(input, context, respect_ignore_if_contains, None)
+    }
 
-        // Check digit requirement
-        if let Some(min_digits) = self.min_digits {
-            let digit_count = s.chars().filter(|c| c.is_ascii_digit()).count();
-            if digit_count < min_digits {
+    fn validate_with_cached_ignore(
+        &self,
+        input: &[u8],
+        context: Option<PatternRequirementContext<'_>>,
+        respect_ignore_if_contains: bool,
+        cached_ignore: Option<&CachedIgnoreContains>,
+    ) -> PatternValidationResult {
+        self.validate_with_context(
+            input,
+            respect_ignore_if_contains,
+            cached_ignore,
+            context.map(|ctx| {
+                (
+                    ctx.full_match,
+                    move |name: &str| ctx.captures.name(name).is_some(),
+                    move |globals: &mut liquid::Object| {
+                        for name in ctx.regex.capture_names().flatten() {
+                            if let Some(capture) = ctx.captures.name(name) {
+                                let value = String::from_utf8_lossy(capture.as_bytes()).to_string();
+                                globals.insert(name.to_owned(), Value::scalar(value.clone()));
+                                globals.insert(name.to_ascii_uppercase(), Value::scalar(value));
+                            }
+                        }
+                    },
+                )
+            }),
+        )
+    }
+
+    /// Validates whether the given byte slice meets the character requirements using
+    /// a [`MetaPatternRequirementContext`].
+    pub fn validate_meta(
+        &self,
+        input: &[u8],
+        context: Option<MetaPatternRequirementContext<'_>>,
+        respect_ignore_if_contains: bool,
+    ) -> PatternValidationResult {
+        self.validate_meta_with_cached_ignore(input, context, respect_ignore_if_contains, None)
+    }
+
+    fn validate_meta_with_cached_ignore(
+        &self,
+        input: &[u8],
+        context: Option<MetaPatternRequirementContext<'_>>,
+        respect_ignore_if_contains: bool,
+        cached_ignore: Option<&CachedIgnoreContains>,
+    ) -> PatternValidationResult {
+        self.validate_with_context(
+            input,
+            respect_ignore_if_contains,
+            cached_ignore,
+            context.map(|ctx| {
+                (
+                    ctx.full_match,
+                    move |name: &str| ctx.captures.get_group_by_name(name).is_some(),
+                    move |globals: &mut liquid::Object| {
+                        for name in ctx.matcher.capture_names().flatten() {
+                            if let Some(span) = ctx.captures.get_group_by_name(name) {
+                                let value =
+                                    String::from_utf8_lossy(&ctx.haystack[span.start..span.end])
+                                        .to_string();
+                                globals.insert(name.to_owned(), Value::scalar(value.clone()));
+                                globals.insert(name.to_ascii_uppercase(), Value::scalar(value));
+                            }
+                        }
+                    },
+                )
+            }),
+        )
+    }
+
+    fn validate_with_context<HasCapture, InsertCaptures>(
+        &self,
+        input: &[u8],
+        respect_ignore_if_contains: bool,
+        cached_ignore: Option<&CachedIgnoreContains>,
+        context: Option<(&[u8], HasCapture, InsertCaptures)>,
+    ) -> PatternValidationResult
+    where
+        HasCapture: Fn(&str) -> bool,
+        InsertCaptures: FnOnce(&mut liquid::Object),
+    {
+        let need_digits = self.min_digits.unwrap_or(0);
+        let need_upper = self.min_uppercase.unwrap_or(0);
+        let need_lower = self.min_lowercase.unwrap_or(0);
+        let need_special = self.min_special_chars.unwrap_or(0);
+
+        let special_chars_str =
+            self.special_chars.as_deref().unwrap_or(Self::DEFAULT_SPECIAL_CHARS);
+        let ascii_special_table = if need_special > 0 && special_chars_str.is_ascii() {
+            Some(if self.special_chars.is_none() {
+                Self::DEFAULT_SPECIAL_TABLE
+            } else {
+                build_ascii_byte_table(special_chars_str)
+            })
+        } else {
+            None
+        };
+
+        // Single-pass ASCII byte count avoids UTF-8 decoding and repeated character scans;
+        // UTF-8 continuation bytes and U+FFFD are never ASCII, so counts are exact.
+        if need_digits > 0 || need_upper > 0 || need_lower > 0 || ascii_special_table.is_some() {
+            let mut digits = 0usize;
+            let mut upper = 0usize;
+            let mut lower = 0usize;
+            let mut special = 0usize;
+            for &b in input {
+                if b < 128 {
+                    if b.is_ascii_digit() {
+                        digits += 1;
+                    } else if b.is_ascii_uppercase() {
+                        upper += 1;
+                    } else if b.is_ascii_lowercase() {
+                        lower += 1;
+                    }
+                    if let Some(table) = &ascii_special_table
+                        && table[b as usize]
+                    {
+                        special += 1;
+                    }
+                }
+            }
+            if digits < need_digits
+                || upper < need_upper
+                || lower < need_lower
+                || (ascii_special_table.is_some() && special < need_special)
+            {
                 return PatternValidationResult::Failed;
             }
         }
 
-        // Check uppercase requirement
-        if let Some(min_uppercase) = self.min_uppercase {
-            let uppercase_count = s.chars().filter(|c| c.is_ascii_uppercase()).count();
-            if uppercase_count < min_uppercase {
-                return PatternValidationResult::Failed;
-            }
-        }
-
-        // Check lowercase requirement
-        if let Some(min_lowercase) = self.min_lowercase {
-            let lowercase_count = s.chars().filter(|c| c.is_ascii_lowercase()).count();
-            if lowercase_count < min_lowercase {
-                return PatternValidationResult::Failed;
-            }
-        }
-
-        // Check special character requirement
-        if let Some(min_special) = self.min_special_chars {
-            let special_chars =
-                self.special_chars.as_deref().unwrap_or(Self::DEFAULT_SPECIAL_CHARS);
-            let special_count = s.chars().filter(|c| special_chars.contains(*c)).count();
-            if special_count < min_special {
+        // Non-ASCII custom special character requirement fallback.
+        if need_special > 0 && ascii_special_table.is_none() {
+            let s = String::from_utf8_lossy(input);
+            let special_count = s.chars().filter(|c| special_chars_str.contains(*c)).count();
+            if special_count < need_special {
                 return PatternValidationResult::Failed;
             }
         }
 
         // Check ignore-if-contains requirement
         if respect_ignore_if_contains && let Some(ignore_terms) = self.ignore_if_contains.as_ref() {
-            let lowercase_input = s.to_lowercase();
-            if let Some(matched_term) = ignore_terms
-                .iter()
-                .filter_map(|term| {
+            let matched_term = if let Some(cached) = cached_ignore {
+                cached.first_matching_term(input)
+            } else if input.is_ascii() && ignore_terms.iter().all(|term| term.is_ascii()) {
+                ignore_terms.iter().find_map(|term| {
                     let trimmed = term.trim();
-                    if trimmed.is_empty() { None } else { Some((trimmed, trimmed.to_lowercase())) }
+                    (!trimmed.is_empty()
+                        && crate::betterleaks_filter::ascii_contains_ignore_case(
+                            input,
+                            trimmed.as_bytes(),
+                        ))
+                    .then(|| trimmed.to_owned())
                 })
-                .find_map(|(original, lowered)| {
-                    if lowercase_input.contains(&lowered) {
-                        Some(original.to_string())
-                    } else {
-                        None
+            } else {
+                let lowercase_input = String::from_utf8_lossy(input).to_lowercase();
+                ignore_terms.iter().find_map(|term| {
+                    let trimmed = term.trim();
+                    if trimmed.is_empty() {
+                        return None;
                     }
+                    let lowered = trimmed.to_lowercase();
+                    memchr::memmem::find(lowercase_input.as_bytes(), lowered.as_bytes())
+                        .is_some()
+                        .then(|| trimmed.to_owned())
                 })
-            {
+            };
+            if let Some(matched_term) = matched_term {
                 return PatternValidationResult::IgnoredBySubstring { matched_term };
             }
         }
 
         if let Some(checksum) = &self.checksum {
-            let Some(ctx) = context else {
+            let Some((full_match, has_capture, insert_captures)) = context else {
                 return if checksum.skip_if_missing {
                     PatternValidationResult::Passed
                 } else {
@@ -1346,7 +1609,7 @@ impl PatternRequirements {
             };
 
             if let Some(required) = checksum.actual.requires_capture.as_deref()
-                && ctx.captures.name(required).is_none()
+                && !has_capture(required)
             {
                 return if checksum.skip_if_missing {
                     PatternValidationResult::Passed
@@ -1356,30 +1619,23 @@ impl PatternRequirements {
             }
 
             let mut globals = object!({
-                "MATCH": s.to_string(),
-                "FULL_MATCH": String::from_utf8_lossy(ctx.full_match).to_string(),
+                "MATCH": String::from_utf8_lossy(input).into_owned(),
+                "FULL_MATCH": String::from_utf8_lossy(full_match).to_string(),
             });
-
-            for name in ctx.regex.capture_names().flatten() {
-                if let Some(capture) = ctx.captures.name(name) {
-                    let value = String::from_utf8_lossy(capture.as_bytes()).to_string();
-                    globals.insert(name.to_owned().into(), Value::scalar(value.clone()));
-                    globals.insert(name.to_ascii_uppercase().into(), Value::scalar(value));
-                }
-            }
+            insert_captures(&mut globals);
 
             let actual =
                 match render_pattern_requirement_template(&checksum.actual.template, &globals) {
                     Ok(rendered) => rendered,
                     Err(error) => {
-                        debug!(field = "actual", "{error}");
+                        debug!("{error} field={}", "actual");
                         return PatternValidationResult::Failed;
                     }
                 };
             let expected = match render_pattern_requirement_template(&checksum.expected, &globals) {
                 Ok(rendered) => rendered,
                 Err(error) => {
-                    debug!(field = "expected", "{error}");
+                    debug!("{error} field={}", "expected");
                     return PatternValidationResult::Failed;
                 }
             };
@@ -1424,7 +1680,7 @@ pub enum PatternValidationResult {
 
 /// Configuration for HTTP validation. This contains a request configuration
 /// and an optional multipart configuration.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct HttpValidation {
     pub request: HttpRequest,
     pub multipart: Option<MultipartConfig>,
@@ -1433,12 +1689,24 @@ pub struct HttpValidation {
     pub auth: Option<Box<HttpValidationAuth>>,
 }
 
+impl HttpValidation {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "HttpValidation")?;
+        Ok(Self {
+            request: jv::req_field(&mut obj, "request", HttpRequest::from_json_value)?,
+            multipart: jv::opt_field(&mut obj, "multipart", MultipartConfig::from_json_value)?,
+            auth: jv::opt_field(&mut obj, "auth", HttpValidationAuth::from_json_value)?
+                .map(Box::new),
+        })
+    }
+}
+
 /// Maximum additional HTTP environments attempted after the primary.
 pub const MAX_HTTP_FALLBACKS: usize = 2;
 
 /// An explicit alternative environment. Validation and revocation reuse are independent opt-ins.
-#[derive(Debug, Serialize, Deserialize, PartialEq, PartialOrd, Clone)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Serialize, PartialEq, PartialOrd, Clone)]
 pub struct HttpFallback {
     /// Unique environment identifier; `primary` is reserved.
     pub id: String,
@@ -1466,6 +1734,31 @@ pub struct HttpFallback {
 }
 
 impl HttpFallback {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "HttpFallback")?;
+        let out = Self {
+            id: jv::req_str(&mut obj, "id")?,
+            reuse_primary_validation_logic: jv::opt_bool(
+                &mut obj,
+                "reuse_primary_validation_logic",
+                false,
+            )?,
+            url: jv::opt_str(&mut obj, "url")?,
+            validation: jv::opt_field(&mut obj, "validation", Validation::from_json_value)?,
+            reuse_primary_revocation_logic: jv::opt_bool(
+                &mut obj,
+                "reuse_primary_revocation_logic",
+                false,
+            )?,
+            revocation_url: jv::opt_str(&mut obj, "revocation_url")?,
+            revocation_urls: jv::opt_vec_str(&mut obj, "revocation_urls")?,
+            revocation: jv::opt_field(&mut obj, "revocation", Revocation::from_json_value)?,
+        };
+        jv::deny_unknown(&obj, "HttpFallback")?;
+        Ok(out)
+    }
+
     fn resolved_revocation<'a>(
         &'a self,
         primary: Option<&Revocation>,
@@ -1525,16 +1818,25 @@ impl HttpFallback {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct HttpValidationAuth {
     pub oauth2: OAuth2Config,
 }
 
+impl HttpValidationAuth {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "HttpValidationAuth")?;
+        let out =
+            Self { oauth2: jv::req_field(&mut obj, "oauth2", OAuth2Config::from_json_value)? };
+        jv::deny_unknown(&obj, "HttpValidationAuth")?;
+        Ok(out)
+    }
+}
+
 /// OAuth2 password-grant authentication for an explicitly configured verifier.
 /// Values are operator configuration, never templates populated from findings.
-#[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct OAuth2Config {
     pub token_endpoint: String,
     #[serde(default = "default_token_header")]
@@ -1542,12 +1844,26 @@ pub struct OAuth2Config {
     pub ropc: OAuth2PasswordCredentials,
 }
 
+impl OAuth2Config {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "OAuth2Config")?;
+        let token_endpoint = jv::req_str(&mut obj, "token_endpoint")?;
+        let token_header = match obj.remove("token_header") {
+            None => default_token_header(),
+            Some(v) => jv::expect_str(v, "token_header")?,
+        };
+        let ropc = jv::req_field(&mut obj, "ropc", OAuth2PasswordCredentials::from_json_value)?;
+        jv::deny_unknown(&obj, "OAuth2Config")?;
+        Ok(Self { token_endpoint, token_header, ropc })
+    }
+}
+
 fn default_token_header() -> String {
     "Authorization".into()
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct OAuth2PasswordCredentials {
     #[serde(default)]
     pub username: Option<String>,
@@ -1566,6 +1882,25 @@ pub struct OAuth2PasswordCredentials {
     pub scope: Option<String>,
 }
 
+impl OAuth2PasswordCredentials {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "OAuth2PasswordCredentials")?;
+        let out = Self {
+            username: jv::opt_str(&mut obj, "username")?,
+            username_env: jv::opt_str(&mut obj, "username_env")?,
+            password: jv::opt_str(&mut obj, "password")?,
+            password_env: jv::opt_str(&mut obj, "password_env")?,
+            client_id: jv::req_str(&mut obj, "client_id")?,
+            client_secret: jv::opt_str(&mut obj, "client_secret")?,
+            client_secret_env: jv::opt_str(&mut obj, "client_secret_env")?,
+            scope: jv::opt_str(&mut obj, "scope")?,
+        };
+        jv::deny_unknown(&obj, "OAuth2PasswordCredentials")?;
+        Ok(out)
+    }
+}
+
 impl fmt::Debug for OAuth2Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OAuth2Config").finish_non_exhaustive()
@@ -1582,9 +1917,17 @@ impl fmt::Debug for OAuth2PasswordCredentials {
 ///
 /// This is intended for services that are gRPC-only (HTTP/2 + trailers),
 /// such as Modal's control plane.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct GrpcValidation {
     pub request: GrpcRequest,
+}
+
+impl GrpcValidation {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "GrpcValidation")?;
+        Ok(Self { request: jv::req_field(&mut obj, "request", GrpcRequest::from_json_value)? })
+    }
 }
 
 /// Configuration for a single gRPC unary request.
@@ -1594,7 +1937,7 @@ pub struct GrpcValidation {
 ///   `https://api.modal.com/modal.client.ModalClientModal/ContainerHello`
 /// - `headers` can include custom auth headers, content-type, etc.
 /// - `body` is sent as raw bytes; YAML `\u0000` escapes are supported.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct GrpcRequest {
     pub url: String,
     #[serde(default)]
@@ -1605,9 +1948,26 @@ pub struct GrpcRequest {
     pub response_matcher: Option<Vec<ResponseMatcher>>,
 }
 
+impl GrpcRequest {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "GrpcRequest")?;
+        Ok(Self {
+            url: jv::req_str(&mut obj, "url")?,
+            headers: jv::opt_str_map(&mut obj, "headers")?,
+            body: jv::opt_str(&mut obj, "body")?,
+            response_matcher: jv::opt_option_vec(
+                &mut obj,
+                "response_matcher",
+                ResponseMatcher::from_json_value,
+            )?,
+        })
+    }
+}
+
 /// Configuration for an HTTP request used for validation.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
-#[serde(try_from = "HttpRequestDefinition", into = "HttpRequestDefinition")]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[serde(into = "HttpRequestDefinition")]
 pub struct HttpRequest {
     pub method: String,
     /// Primary URL template. YAML also accepts an ordered, nonempty list of URLs.
@@ -1624,6 +1984,45 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "HttpRequest")?;
+        let method = jv::req_str(&mut obj, "method")?;
+        let (url, fallback_urls) = match obj.remove("url") {
+            Some(serde_json::Value::String(u)) => (u, Vec::new()),
+            Some(serde_json::Value::Array(arr)) => {
+                let mut urls = Vec::with_capacity(arr.len());
+                for item in arr {
+                    urls.push(jv::expect_str(item, "url")?);
+                }
+                if urls.is_empty() {
+                    return Err("HTTP url list must contain at least one endpoint".to_string());
+                }
+                if urls.iter().any(|u| u.trim().is_empty()) {
+                    return Err("HTTP url list cannot contain an empty endpoint".to_string());
+                }
+                let first = urls.remove(0);
+                (first, urls)
+            }
+            Some(_) => return Err("expected a URL string or sequence of URL strings".to_string()),
+            None => return Err("missing field `url`".to_string()),
+        };
+        Ok(Self {
+            method,
+            url,
+            fallback_urls,
+            headers: jv::opt_str_map(&mut obj, "headers")?,
+            body: jv::opt_str(&mut obj, "body")?,
+            response_matcher: jv::opt_option_vec(
+                &mut obj,
+                "response_matcher",
+                ResponseMatcher::from_json_value,
+            )?,
+            multipart: jv::opt_field(&mut obj, "multipart", MultipartConfig::from_json_value)?,
+            response_is_html: jv::opt_bool(&mut obj, "response_is_html", false)?,
+        })
+    }
+
     /// URL templates in their configured order, including the primary URL.
     pub fn urls(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.url.as_str()).chain(self.fallback_urls.iter().map(String::as_str))
@@ -1637,44 +2036,7 @@ enum HttpRequestUrls {
     Multiple(Vec<String>),
 }
 
-impl<'de> Deserialize<'de> for HttpRequestUrls {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = HttpRequestUrls;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a URL string or sequence of URL strings")
-            }
-            fn visit_str<E: serde::de::Error>(
-                self,
-                v: &str,
-            ) -> std::result::Result<Self::Value, E> {
-                Ok(HttpRequestUrls::Single(v.to_owned()))
-            }
-            fn visit_string<E: serde::de::Error>(
-                self,
-                v: String,
-            ) -> std::result::Result<Self::Value, E> {
-                Ok(HttpRequestUrls::Single(v))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut urls = Vec::new();
-                while let Some(u) = seq.next_element()? {
-                    urls.push(u);
-                }
-                Ok(HttpRequestUrls::Multiple(urls))
-            }
-        }
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct HttpRequestDefinition {
     method: String,
     url: HttpRequestUrls,
@@ -1682,42 +2044,9 @@ struct HttpRequestDefinition {
     headers: BTreeMap<String, String>,
     #[serde(default)]
     body: Option<String>,
-    #[serde(default)]
     response_matcher: Option<Vec<ResponseMatcher>>,
-    #[serde(default)]
     multipart: Option<MultipartConfig>,
-    #[serde(default = "default_false")]
     response_is_html: bool,
-}
-
-impl TryFrom<HttpRequestDefinition> for HttpRequest {
-    type Error = &'static str;
-
-    fn try_from(definition: HttpRequestDefinition) -> std::result::Result<Self, Self::Error> {
-        let (url, fallback_urls) = match definition.url {
-            HttpRequestUrls::Single(url) => (url, Vec::new()),
-            HttpRequestUrls::Multiple(mut urls) => {
-                if urls.is_empty() {
-                    return Err("HTTP url list must contain at least one endpoint");
-                }
-                if urls.iter().any(|url| url.trim().is_empty()) {
-                    return Err("HTTP url list cannot contain an empty endpoint");
-                }
-                let url = urls.remove(0);
-                (url, urls)
-            }
-        };
-        Ok(Self {
-            method: definition.method,
-            url,
-            fallback_urls,
-            headers: definition.headers,
-            body: definition.body,
-            response_matcher: definition.response_matcher,
-            multipart: definition.multipart,
-            response_is_html: definition.response_is_html,
-        })
-    }
 }
 
 impl From<HttpRequest> for HttpRequestDefinition {
@@ -1742,13 +2071,21 @@ impl From<HttpRequest> for HttpRequestDefinition {
 }
 
 /// Configuration for multipart HTTP requests.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct MultipartConfig {
     pub parts: Vec<MultipartPart>,
 }
 
+impl MultipartConfig {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "MultipartConfig")?;
+        Ok(Self { parts: jv::req_vec(&mut obj, "parts", MultipartPart::from_json_value)? })
+    }
+}
+
 /// Configuration for a single multipart part.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct MultipartPart {
     pub name: String,
     #[serde(rename = "type")]
@@ -1758,12 +2095,33 @@ pub struct MultipartPart {
     pub content_type: Option<String>,
 }
 
+impl MultipartPart {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "MultipartPart")?;
+        Ok(Self {
+            name: jv::req_str(&mut obj, "name")?,
+            part_type: jv::req_str(&mut obj, "type")?,
+            content: jv::req_str(&mut obj, "content")?,
+            content_type: jv::opt_str(&mut obj, "content_type")?,
+        })
+    }
+}
+
 // ── wrapper with deny_unknown_fields ───────────────────────────
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
 pub struct ReportResponseData {
-    #[serde(default = "default_true")]
     report_response: bool,
+}
+
+impl ReportResponseData {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "ReportResponseData")?;
+        let report_response = jv::opt_bool(&mut obj, "report_response", true)?;
+        jv::deny_unknown(&obj, "ReportResponseData")?;
+        Ok(Self { report_response })
+    }
 }
 
 /// Describes how to match HTTP responses.
@@ -1774,24 +2132,19 @@ pub enum ResponseMatcher {
     WordMatch {
         r#type: String,
         words: Vec<String>,
-        #[serde(default = "default_false")]
         match_all_words: bool,
-        #[serde(default = "default_false")]
         negative: bool, // true = “fail if the pattern *does* appear”
     },
     StatusMatch {
         r#type: String,
         status: Vec<u16>,
-        #[serde(default = "default_false")]
         match_all_status: bool,
-        #[serde(default = "default_false")]
         negative: bool, // true = “fail if the status *does* match”
     },
     HeaderMatch {
         r#type: String,        // "HeaderMatch"
         header: String,        // e.g. "content-type"
         expected: Vec<String>, // one or more acceptable tokens
-        #[serde(default = "default_false")]
         match_all_values: bool,
     },
     JsonValid {
@@ -1805,102 +2158,100 @@ pub enum ResponseMatcher {
     ReportResponse(ReportResponseData),
 }
 
-impl<'de> Deserialize<'de> for ResponseMatcher {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = ResponseMatcher;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a ResponseMatcher map")
+impl ResponseMatcher {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "ResponseMatcher")?;
+        let opt_bool_present = |obj: &mut jv::Obj, key: &str| match obj.remove(key) {
+            None => Ok(None),
+            Some(serde_json::Value::Bool(b)) => Ok(Some(b)),
+            Some(_) => Err(format!("expected boolean for `{key}`")),
+        };
+        let kind = match obj.remove("type") {
+            None => None,
+            Some(v) => Some(jv::expect_str(v, "type")?),
+        };
+        let words = match obj.remove("words") {
+            None => None,
+            Some(v) => Some(jv::expect_vec_str(v, "words")?),
+        };
+        let match_all_words = opt_bool_present(&mut obj, "match_all_words")?;
+        let status = match obj.remove("status") {
+            None => None,
+            Some(serde_json::Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let code = item
+                        .as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .ok_or_else(|| "invalid status code in ResponseMatcher".to_string())?;
+                    out.push(code);
+                }
+                Some(out)
             }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                use serde::de::Error;
-                let mut kind: Option<String> = None;
-                let mut words: Option<Vec<String>> = None;
-                let mut match_all_words: Option<bool> = None;
-                let mut status: Option<Vec<u16>> = None;
-                let mut match_all_status: Option<bool> = None;
-                let mut negative: Option<bool> = None;
-                let mut header: Option<String> = None;
-                let mut expected: Option<Vec<String>> = None;
-                let mut match_all_values: Option<bool> = None;
-                let mut report_response: Option<bool> = None;
-                let mut has_unknown = false;
+            Some(_) => return Err("expected array of u16 for `status`".to_string()),
+        };
+        let match_all_status = opt_bool_present(&mut obj, "match_all_status")?;
+        let negative = opt_bool_present(&mut obj, "negative")?;
+        let header = match obj.remove("header") {
+            None => None,
+            Some(v) => Some(jv::expect_str(v, "header")?),
+        };
+        let expected = match obj.remove("expected") {
+            None => None,
+            Some(v) => Some(jv::expect_vec_str(v, "expected")?),
+        };
+        let match_all_values = opt_bool_present(&mut obj, "match_all_values")?;
+        let report_response = opt_bool_present(&mut obj, "report_response")?;
+        let has_unknown = !obj.is_empty();
 
-                while let Some(k) = map.next_key::<String>()? {
-                    match k.as_str() {
-                        "type" => kind = Some(map.next_value()?),
-                        "words" => words = Some(map.next_value()?),
-                        "match_all_words" => match_all_words = Some(map.next_value()?),
-                        "status" => status = Some(map.next_value()?),
-                        "match_all_status" => match_all_status = Some(map.next_value()?),
-                        "negative" => negative = Some(map.next_value()?),
-                        "header" => header = Some(map.next_value()?),
-                        "expected" => expected = Some(map.next_value()?),
-                        "match_all_values" => match_all_values = Some(map.next_value()?),
-                        "report_response" => report_response = Some(map.next_value()?),
-                        _ => {
-                            has_unknown = true;
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-
-                if let Some(r#type) = kind {
-                    if let Some(words) = words {
-                        return Ok(ResponseMatcher::WordMatch {
-                            r#type,
-                            words,
-                            match_all_words: match_all_words.unwrap_or(false),
-                            negative: negative.unwrap_or(false),
-                        });
-                    }
-                    if let Some(status) = status {
-                        return Ok(ResponseMatcher::StatusMatch {
-                            r#type,
-                            status,
-                            match_all_status: match_all_status.unwrap_or(false),
-                            negative: negative.unwrap_or(false),
-                        });
-                    }
-                    if let (Some(header), Some(expected)) = (header, expected) {
-                        return Ok(ResponseMatcher::HeaderMatch {
-                            r#type,
-                            header,
-                            expected,
-                            match_all_values: match_all_values.unwrap_or(false),
-                        });
-                    }
-                    if r#type == "XmlValid" {
-                        return Ok(ResponseMatcher::XmlValid { r#type });
-                    }
-                    return Ok(ResponseMatcher::JsonValid { r#type });
-                }
-
-                if !has_unknown
-                    && words.is_none()
-                    && match_all_words.is_none()
-                    && status.is_none()
-                    && match_all_status.is_none()
-                    && negative.is_none()
-                    && header.is_none()
-                    && expected.is_none()
-                    && match_all_values.is_none()
-                {
-                    return Ok(ResponseMatcher::ReportResponse(ReportResponseData {
-                        report_response: report_response.unwrap_or(true),
-                    }));
-                }
-
-                Err(Error::custom("data did not match any variant of ResponseMatcher"))
+        if let Some(r#type) = kind {
+            if let Some(words) = words {
+                return Ok(Self::WordMatch {
+                    r#type,
+                    words,
+                    match_all_words: match_all_words.unwrap_or(false),
+                    negative: negative.unwrap_or(false),
+                });
             }
+            if let Some(status) = status {
+                return Ok(Self::StatusMatch {
+                    r#type,
+                    status,
+                    match_all_status: match_all_status.unwrap_or(false),
+                    negative: negative.unwrap_or(false),
+                });
+            }
+            if let (Some(header), Some(expected)) = (header, expected) {
+                return Ok(Self::HeaderMatch {
+                    r#type,
+                    header,
+                    expected,
+                    match_all_values: match_all_values.unwrap_or(false),
+                });
+            }
+            if r#type == "XmlValid" {
+                return Ok(Self::XmlValid { r#type });
+            }
+            return Ok(Self::JsonValid { r#type });
         }
-        deserializer.deserialize_map(Visitor)
+
+        if !has_unknown
+            && words.is_none()
+            && match_all_words.is_none()
+            && status.is_none()
+            && match_all_status.is_none()
+            && negative.is_none()
+            && header.is_none()
+            && expected.is_none()
+            && match_all_values.is_none()
+        {
+            return Ok(Self::ReportResponse(ReportResponseData {
+                report_response: report_response.unwrap_or(true),
+            }));
+        }
+
+        Err("data did not match any variant of ResponseMatcher".to_string())
     }
 }
 
@@ -1964,6 +2315,7 @@ impl FromStr for Confidence {
     }
 }
 
+#[cfg(feature = "schemars")]
 impl JsonSchema for Confidence {
     fn schema_name() -> Cow<'static, str> {
         "Confidence".into()
@@ -1986,18 +2338,15 @@ impl Serialize for Confidence {
     }
 }
 
-impl<'de> Deserialize<'de> for Confidence {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+impl Confidence {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        jv::expect_str(value, "confidence")?.parse().map_err(|e: anyhow::Error| e.to_string())
     }
 }
 
 /// The syntactic representation of a rule.
-#[derive(Serialize, Deserialize, Debug, PartialEq, PartialOrd, Clone)]
+#[derive(Serialize, Debug, PartialEq, PartialOrd, Clone)]
 pub struct RuleSyntax {
     /// Human-readable name of the rule.
     pub name: String,
@@ -2030,23 +2379,18 @@ pub struct RuleSyntax {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub betterleaks_secret_group: Option<usize>,
     /// Whether a successful validator may establish that this finding is an active credential.
-    #[serde(default = "default_true")]
     pub authoritative: bool,
     /// Legacy v1 matching-engine hint.
     ///
     /// Kingfisher v2 retains this field for custom-rule deserialization compatibility but ignores
-    /// its value: every rule uses Vectorscan for candidate detection and is then confirmed by the
-    /// exact Rust regex for capture extraction.
-    #[serde(default = "default_true")]
+    /// its value: every rule uses the pure-Rust prefilter gate for candidate detection and is
+    /// then confirmed by the exact Rust regex for capture extraction.
     pub vectorscan_compatible: bool,
     /// Minimum Shannon entropy required.
-    #[serde(default)]
     pub min_entropy: f32,
     /// Confidence level of the rule.
-    #[serde(default)]
     pub confidence: Confidence,
     /// Whether the rule is visible to end-users.
-    #[serde(default = "default_true")]
     pub visible: bool,
     /// Example inputs that should match.
     #[serde(default)]
@@ -2260,7 +2604,7 @@ impl RuleSyntax {
             if primary.request.fallback_urls.len() > MAX_HTTP_FALLBACKS {
                 static WARN_LEGACY_URL_LIMIT: std::sync::Once = std::sync::Once::new();
                 WARN_LEGACY_URL_LIMIT.call_once(|| {
-                    tracing::warn!("HTTP validation uses only the first three URLs in legacy URL lists (primary and two fallbacks); additional URLs are ignored");
+                    log::warn!("HTTP validation uses only the first three URLs in legacy URL lists (primary and two fallbacks); additional URLs are ignored");
                 });
             }
             for url in primary.request.fallback_urls.iter().take(MAX_HTTP_FALLBACKS) {
@@ -2308,6 +2652,9 @@ impl RuleSyntax {
 
     /// Returns the rule pattern with comments removed.
     pub fn uncommented_pattern(&self) -> Cow<'_, str> {
+        if !self.pattern.contains('#') {
+            return Cow::Borrowed(&self.pattern);
+        }
         RULE_COMMENTS_PATTERN.replace_all(&self.pattern, "")
     }
 
@@ -2321,10 +2668,16 @@ impl RuleSyntax {
     }
 
     /// Helper to build a path regex with the same size cap as rule patterns.
-    pub(crate) fn build_path_regex(pattern: &str) -> Result<Regex> {
-        regex::RegexBuilder::new(pattern)
+    pub(crate) fn build_path_regex(pattern: &str) -> Result<regex::bytes::Regex> {
+        regex::bytes::RegexBuilder::new(pattern)
             .size_limit(Self::REGEX_SIZE_LIMIT)
             .build()
+            .or_else(|_| {
+                regex::bytes::RegexBuilder::new(pattern)
+                    .unicode(false)
+                    .size_limit(Self::REGEX_SIZE_LIMIT)
+                    .build()
+            })
             .context("Failed to build path regex")
     }
 
@@ -2335,9 +2688,9 @@ impl RuleSyntax {
 
     /// Return whether this rule is eligible for the supplied source path.
     pub fn matches_path(&self, path: &str) -> bool {
-        self.path
-            .as_deref()
-            .is_none_or(|pattern| Self::build_path_regex(pattern).is_ok_and(|re| re.is_match(path)))
+        self.path.as_deref().is_none_or(|pattern| {
+            Self::build_path_regex(pattern).is_ok_and(|re| re.is_match(path.as_bytes()))
+        })
     }
 
     /// Return the imported Betterleaks filter expression, if present.
@@ -2420,68 +2773,103 @@ impl RuleSyntax {
         let path = path.as_ref();
         let contents = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read file: {}", path.display()))?;
-        enum RuleSyntaxDocument {
-            Sequence(Vec<RuleSyntax>),
-            Mapped { rules: Vec<RuleSyntax> },
-        }
-
-        impl<'de> Deserialize<'de> for RuleSyntaxDocument {
-            fn deserialize<D: serde::Deserializer<'de>>(
-                deserializer: D,
-            ) -> std::result::Result<Self, D::Error> {
-                struct Visitor;
-                impl<'de> serde::de::Visitor<'de> for Visitor {
-                    type Value = RuleSyntaxDocument;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a sequence of rules or a mapping with a `rules` key")
+        let parse_doc = |value: serde_json::Value| -> std::result::Result<Vec<RuleSyntax>, String> {
+            match value {
+                serde_json::Value::Array(arr) => {
+                    let mut rules = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        rules.push(RuleSyntax::from_json_value(item)?);
                     }
-                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                        self,
-                        mut seq: A,
-                    ) -> std::result::Result<Self::Value, A::Error> {
-                        let mut rules = Vec::new();
-                        while let Some(rule) = seq.next_element()? {
-                            rules.push(rule);
-                        }
-                        Ok(RuleSyntaxDocument::Sequence(rules))
-                    }
-                    fn visit_map<A: serde::de::MapAccess<'de>>(
-                        self,
-                        map: A,
-                    ) -> std::result::Result<Self::Value, A::Error> {
-                        let mut raw = crate::rules::RawRules::deserialize(
-                            serde::de::value::MapAccessDeserializer::new(map),
-                        )?;
-                        raw.expand_global_filters();
-                        Ok(RuleSyntaxDocument::Mapped { rules: raw.rules })
-                    }
+                    Ok(rules)
                 }
-                deserializer.deserialize_any(Visitor)
+                serde_json::Value::Object(_) => {
+                    let mut raw = crate::rules::RawRules::from_json_value(value)?;
+                    raw.expand_global_filters();
+                    Ok(raw.rules)
+                }
+                _ => {
+                    Err("expected a sequence of rules or a mapping with a `rules` key".to_string())
+                }
             }
-        }
-
-        let (parsed, _) = crate::rules::parse_rule_document::<RuleSyntaxDocument>(
-            contents.as_bytes(),
-        )
-        .map_err(|(msg, loc)| {
-            let context =
-                loc.map_or(String::new(), |(line, col)| format!(" at line {line} column {col}"));
-            anyhow!("Failed to parse YAML from {}{}: {}", path.display(), context, msg)
-        })?;
-
-        let rules = match parsed {
-            RuleSyntaxDocument::Sequence(rules) => rules,
-            RuleSyntaxDocument::Mapped { rules } => rules,
         };
+
+        let (rules, _) =
+            crate::rules::parse_rule_document_with(contents.as_bytes(), false, parse_doc).map_err(
+                |(msg, loc)| {
+                    let context = loc.map_or(String::new(), |(line, col)| {
+                        format!(" at line {line} column {col}")
+                    });
+                    anyhow!("Failed to parse YAML from {}{}: {}", path.display(), context, msg)
+                },
+            )?;
+
         for rule in &rules {
             rule.warn_if_invalid_checksum_templates();
         }
         Ok(rules)
     }
+
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "RuleSyntax")?;
+        let confidence = match obj.remove("confidence") {
+            None => Confidence::default(),
+            Some(v) => Confidence::from_json_value(v)?,
+        };
+        let depends_on_rule = match obj.remove("depends_on_rule") {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if item.is_null() {
+                        out.push(None);
+                    } else {
+                        out.push(Some(DependsOnRule::from_json_value(item)?));
+                    }
+                }
+                out
+            }
+            Some(_) => return Err("expected array for `depends_on_rule`".to_string()),
+        };
+        Ok(Self {
+            name: jv::req_str(&mut obj, "name")?,
+            id: jv::req_str(&mut obj, "id")?,
+            pattern: jv::req_str(&mut obj, "pattern")?,
+            specificity: jv::opt_i64(&mut obj, "specificity", 0)?,
+            tags: jv::opt_vec_str(&mut obj, "tags")?,
+            keywords: jv::opt_vec_str(&mut obj, "keywords")?,
+            betterleaks_path_only: jv::opt_bool(&mut obj, "betterleaks_path_only", false)?,
+            path: jv::opt_str(&mut obj, "path")?,
+            betterleaks_filter: jv::opt_field(
+                &mut obj,
+                "betterleaks_filter",
+                BetterleaksExpr::from_json_value,
+            )?,
+            betterleaks_secret_group: jv::opt_usize(&mut obj, "betterleaks_secret_group")?,
+            authoritative: jv::opt_bool(&mut obj, "authoritative", true)?,
+            vectorscan_compatible: jv::opt_bool(&mut obj, "vectorscan_compatible", true)?,
+            min_entropy: jv::opt_f32(&mut obj, "min_entropy", 0.0)?,
+            confidence,
+            visible: jv::opt_bool(&mut obj, "visible", true)?,
+            examples: jv::opt_vec_str(&mut obj, "examples")?,
+            negative_examples: jv::opt_vec_str(&mut obj, "negative_examples")?,
+            references: jv::opt_vec_str(&mut obj, "references")?,
+            validation: jv::opt_field(&mut obj, "validation", Validation::from_json_value)?,
+            revocation: jv::opt_field(&mut obj, "revocation", Revocation::from_json_value)?,
+            fallbacks: jv::opt_vec(&mut obj, "fallbacks", HttpFallback::from_json_value)?,
+            depends_on_rule,
+            pattern_requirements: jv::opt_field(
+                &mut obj,
+                "pattern_requirements",
+                PatternRequirements::from_json_value,
+            )?,
+            tls_mode: jv::opt_field(&mut obj, "tls_mode", TlsMode::from_json_value)?,
+        })
+    }
 }
 
 /// A rule combines its syntactic definition with computed metadata.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone)]
 pub struct Rule {
     pub syntax: RuleSyntax,
     finding_sha1_fingerprint: String,
@@ -2489,7 +2877,7 @@ pub struct Rule {
     visible: bool,
     #[serde(skip)]
     allow_internal_ips: bool,
-    #[serde(skip, default = "default_runtime_minimum_confidence")]
+    #[serde(skip)]
     runtime_minimum_confidence: Confidence,
     #[serde(skip)]
     runtime_dependency_helper: bool,
@@ -2497,10 +2885,67 @@ pub struct Rule {
     #[serde(skip)]
     runtime_helper_visibility: Option<(bool, bool)>,
     #[serde(skip)]
-    path_regex: OnceLock<(String, Option<Regex>)>,
+    path_regex: OnceLock<(String, Option<regex::bytes::Regex>)>,
     #[serde(skip)]
-    keyword_regex: OnceLock<(Vec<String>, Option<regex::bytes::Regex>)>,
+    keyword_regex: OnceLock<(Vec<String>, Option<aho_corasick::AhoCorasick>)>,
+    #[serde(skip)]
+    ignore_if_contains_matcher: OnceLock<CachedIgnoreContains>,
 }
+
+impl Rule {
+    #[inline(never)]
+    pub(crate) fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let mut obj = jv::expect_obj(value, "Rule")?;
+        Ok(Self {
+            syntax: jv::req_field(&mut obj, "syntax", RuleSyntax::from_json_value)?,
+            finding_sha1_fingerprint: jv::req_str(&mut obj, "finding_sha1_fingerprint")?,
+            min_entropy: jv::req_f32(&mut obj, "min_entropy")?,
+            visible: jv::req_bool(&mut obj, "visible")?,
+            allow_internal_ips: false,
+            runtime_minimum_confidence: Confidence::Low,
+            runtime_dependency_helper: false,
+            runtime_helper_visibility: None,
+            path_regex: OnceLock::new(),
+            keyword_regex: OnceLock::new(),
+            ignore_if_contains_matcher: OnceLock::new(),
+        })
+    }
+}
+
+impl_deserialize_from_json_value!(
+    TlsMode,
+    Validation,
+    BetterleaksValidation,
+    BetterleaksCapabilities,
+    BetterleaksAccessMap,
+    BetterleaksAccessMapHandler,
+    BetterleaksRevocationBindings,
+    BetterleaksExpr,
+    EthereumValidation,
+    Revocation,
+    HttpMultiStepRevocation,
+    RevocationStep,
+    ResponseExtractor,
+    DependsOnRule,
+    PatternRequirements,
+    ChecksumRequirement,
+    ChecksumActual,
+    HttpValidation,
+    HttpFallback,
+    HttpValidationAuth,
+    OAuth2Config,
+    OAuth2PasswordCredentials,
+    GrpcValidation,
+    GrpcRequest,
+    HttpRequest,
+    MultipartConfig,
+    MultipartPart,
+    ReportResponseData,
+    ResponseMatcher,
+    Confidence,
+    RuleSyntax,
+    Rule,
+);
 
 impl PartialEq for Rule {
     fn eq(&self, other: &Self) -> bool {
@@ -2513,10 +2958,6 @@ impl PartialEq for Rule {
             && self.runtime_dependency_helper == other.runtime_dependency_helper
             && self.runtime_helper_visibility == other.runtime_helper_visibility
     }
-}
-
-fn default_runtime_minimum_confidence() -> Confidence {
-    Confidence::Low
 }
 
 impl Rule {
@@ -2532,8 +2973,49 @@ impl Rule {
             runtime_helper_visibility: None,
             path_regex: OnceLock::new(),
             keyword_regex: OnceLock::new(),
+            ignore_if_contains_matcher: OnceLock::new(),
             syntax,
         }
+    }
+
+    fn cached_ignore_if_contains(&self) -> Option<&CachedIgnoreContains> {
+        let ignore_terms =
+            self.syntax.pattern_requirements.as_ref()?.ignore_if_contains.as_ref()?;
+        let cached = self
+            .ignore_if_contains_matcher
+            .get_or_init(|| CachedIgnoreContains::build(ignore_terms));
+        (cached.source_terms == *ignore_terms).then_some(cached)
+    }
+
+    /// Validates this rule's `pattern_requirements` using the rule's lazily cached
+    /// SIMD `ignore_if_contains` matcher when configured.
+    pub fn validate_pattern_requirements(
+        &self,
+        input: &[u8],
+        context: Option<PatternRequirementContext<'_>>,
+        respect_ignore_if_contains: bool,
+    ) -> PatternValidationResult {
+        let Some(reqs) = self.syntax.pattern_requirements.as_ref() else {
+            return PatternValidationResult::Passed;
+        };
+        let cached =
+            if respect_ignore_if_contains { self.cached_ignore_if_contains() } else { None };
+        reqs.validate_with_cached_ignore(input, context, respect_ignore_if_contains, cached)
+    }
+
+    /// Meta-regex counterpart to [`Self::validate_pattern_requirements`].
+    pub fn validate_pattern_requirements_meta(
+        &self,
+        input: &[u8],
+        context: Option<MetaPatternRequirementContext<'_>>,
+        respect_ignore_if_contains: bool,
+    ) -> PatternValidationResult {
+        let Some(reqs) = self.syntax.pattern_requirements.as_ref() else {
+            return PatternValidationResult::Passed;
+        };
+        let cached =
+            if respect_ignore_if_contains { self.cached_ignore_if_contains() } else { None };
+        reqs.validate_meta_with_cached_ignore(input, context, respect_ignore_if_contains, cached)
     }
 
     /// Returns a reference to the rule's syntax.
@@ -2560,33 +3042,34 @@ impl Rule {
         if bytes.len() <= 256 || self.syntax.keywords.is_empty() {
             return self.matches_keywords_uncached(bytes);
         }
-        let (keywords, ascii_regex) = self.keyword_regex.get_or_init(|| {
-            let patterns = self
+        let (keywords, ascii_ac) = self.keyword_regex.get_or_init(|| {
+            let patterns: Vec<&str> = self
                 .syntax
                 .keywords
                 .iter()
                 .filter(|keyword| keyword.is_ascii())
-                .map(|keyword| regex::escape(keyword))
-                .collect::<Vec<_>>();
+                .map(String::as_str)
+                .collect();
             let compiled = (!patterns.is_empty())
                 .then(|| {
-                    regex::bytes::RegexBuilder::new(&patterns.join("|"))
-                        .case_insensitive(true)
-                        .unicode(false)
-                        .build()
+                    aho_corasick::AhoCorasickBuilder::new()
+                        .ascii_case_insensitive(true)
+                        .build(&patterns)
                         .ok()
                 })
                 .flatten();
             (self.syntax.keywords.clone(), compiled)
         });
         if keywords == &self.syntax.keywords
-            && let Some(regex) = ascii_regex
+            && let Some(matcher) = ascii_ac
         {
             // Preserve the existing Unicode lowercase/lossy-UTF-8 semantics rather
-            // than letting regex Unicode folding widen ASCII-only keyword matches.
-            return regex.is_match(bytes)
+            // than letting Unicode folding widen ASCII-only keyword matches.
+            return matcher.is_match(bytes)
                 || keywords.iter().filter(|keyword| !keyword.is_ascii()).any(|keyword| {
-                    String::from_utf8_lossy(bytes).to_lowercase().contains(&keyword.to_lowercase())
+                    let lower = keyword.to_lowercase();
+                    let haystack = String::from_utf8_lossy(bytes).to_lowercase();
+                    memchr::memmem::find(haystack.as_bytes(), lower.as_bytes()).is_some()
                 });
         }
         // Public syntax can change after the cache is initialized. Compilation
@@ -2601,11 +3084,11 @@ impl Rule {
                     return true;
                 }
                 if keyword.is_ascii() {
-                    bytes
-                        .windows(keyword.len())
-                        .any(|window| window.eq_ignore_ascii_case(keyword.as_bytes()))
+                    crate::betterleaks_filter::ascii_contains_ignore_case(bytes, keyword.as_bytes())
                 } else {
-                    String::from_utf8_lossy(bytes).to_lowercase().contains(&keyword.to_lowercase())
+                    let lower = keyword.to_lowercase();
+                    let haystack = String::from_utf8_lossy(bytes).to_lowercase();
+                    memchr::memmem::find(haystack.as_bytes(), lower.as_bytes()).is_some()
                 }
             })
     }
@@ -2721,6 +3204,26 @@ impl Rule {
         self.syntax.pattern_requirements.as_ref()
     }
 
+    /// Validate and populate the cached path regex so startup does not discard
+    /// a compiled regex only to recompile it on first match.
+    pub(crate) fn validate_and_cache_path_regex(&self) -> Result<()> {
+        let Some(pattern) = self.syntax.path.as_deref() else {
+            return Ok(());
+        };
+        if let Some((cached_pattern, cached_regex)) = self.path_regex.get()
+            && cached_pattern == pattern
+        {
+            return if cached_regex.is_some() {
+                Ok(())
+            } else {
+                RuleSyntax::build_path_regex(pattern).map(|_| ())
+            };
+        }
+        let regex = RuleSyntax::build_path_regex(pattern)?;
+        let _ = self.path_regex.set((pattern.to_owned(), Some(regex)));
+        Ok(())
+    }
+
     /// Return whether this rule is eligible for the supplied source path.
     pub fn matches_path(&self, path: &str) -> bool {
         let Some(pattern) = self.syntax.path.as_deref() else {
@@ -2734,7 +3237,7 @@ impl Rule {
             // Preserve that behavior rather than using a stale compiled restriction.
             return self.syntax.matches_path(path);
         }
-        regex.as_ref().is_some_and(|regex| regex.is_match(path))
+        regex.as_ref().is_some_and(|regex| regex.is_match(path.as_bytes()))
     }
 
     /// Return the imported Betterleaks filter expression, if present.
@@ -3638,6 +4141,71 @@ rules:
             reqs.validate(b"value-ignoreme", None, false),
             PatternValidationResult::Passed
         ));
+    }
+
+    #[test]
+    fn test_rule_cached_ignore_if_contains_preserves_order_unicode_and_mutation() {
+        let terms: Vec<String> = vec![
+            "  ", "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "changeme",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut syntax = RuleSyntax::new("acme.ignore-cache", "Ignore cache", "token");
+        syntax.pattern_requirements = Some(PatternRequirements {
+            min_digits: Some(1),
+            min_uppercase: Some(1),
+            min_lowercase: Some(1),
+            min_special_chars: Some(1),
+            special_chars: None,
+            ignore_if_contains: Some(terms),
+            checksum: None,
+        });
+        let mut rule = Rule::new(syntax);
+        assert!(rule.ignore_if_contains_matcher.get().is_none());
+
+        // Non-matching candidate triggers lazy Aho-Corasick build and passes.
+        assert_eq!(
+            rule.validate_pattern_requirements(b"ValidSecret9!", None, true),
+            PatternValidationResult::Passed
+        );
+        let cached = rule.ignore_if_contains_matcher.get().expect("matcher should be cached");
+        assert!(cached.ascii_ac.is_some());
+
+        // Declaration order is preserved even when a later-listed term appears earlier in the input.
+        assert_eq!(
+            rule.validate_pattern_requirements(b"ChangeMe1!_BETA", None, true),
+            PatternValidationResult::IgnoredBySubstring { matched_term: "beta".to_string() }
+        );
+
+        // Non-ASCII Kelvin sign 'K' lowercases to 'k', matching ASCII term 'k' via Unicode fallback.
+        let mut k_syntax = RuleSyntax::new("acme.kelvin", "Kelvin", "token");
+        k_syntax.pattern_requirements = Some(PatternRequirements {
+            min_digits: None,
+            min_uppercase: None,
+            min_lowercase: None,
+            min_special_chars: None,
+            special_chars: None,
+            ignore_if_contains: Some(vec!["k".to_string()]),
+            checksum: None,
+        });
+        let k_rule = Rule::new(k_syntax);
+        assert_eq!(
+            k_rule.validate_pattern_requirements("K".as_bytes(), None, true),
+            PatternValidationResult::IgnoredBySubstring { matched_term: "k".to_string() }
+        );
+
+        // Mutating public syntax invalidates the cached matcher.
+        rule.syntax.pattern_requirements.as_mut().unwrap().ignore_if_contains =
+            Some(vec!["replacement".to_string()]);
+        assert_eq!(
+            rule.validate_pattern_requirements(b"ChangeMe1!_BETA", None, true),
+            PatternValidationResult::Passed
+        );
+        assert_eq!(
+            rule.validate_pattern_requirements(b"Ab1!_REPLACEMENT", None, true),
+            PatternValidationResult::IgnoredBySubstring { matched_term: "replacement".to_string() }
+        );
     }
 
     #[test]

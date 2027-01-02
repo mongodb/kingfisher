@@ -1,10 +1,11 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use reqwest::{Client, Url, header};
-use tracing::{debug, warn};
-
-use crate::cli::commands::access_map::AccessMapArgs;
+use kingfisher_scanner::validation::{
+    http_client::{Client, Url, header},
+    limits::timeout_sync,
+};
+use log::{debug, warn};
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ProviderMetadata,
@@ -20,6 +21,7 @@ const MAX_ACTIVITY_RESPONSE_BYTES: usize = 128 * 1024;
 const MAX_ENUMERATION_PAGES: u32 = 50;
 const ENUMERATION_PAGE_SIZE: u32 = 50;
 
+#[derive(Clone)]
 struct GiteaActivityCredential {
     username: String,
     token_id: u64,
@@ -61,15 +63,10 @@ struct GiteaOrg {
     full_name: Option<String>,
 }
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let path = args
-        .credential_path
-        .as_deref()
-        .ok_or_else(|| anyhow!("Gitea access-map requires a validated token from scan results"))?;
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read Gitea token from {}", path.display()))?;
+#[inline(never)]
+pub(super) fn map_access_from_credential_str(raw: &str) -> Result<AccessMapResult> {
     let (token, api_url, activity) = parse_gitea_credentials(raw.trim())?;
-    map_access_with_options(&token, &api_url, activity.as_ref()).await
+    map_access_with_options(&token, &api_url, activity.as_ref())
 }
 
 fn parse_gitea_credentials(raw: &str) -> Result<(String, Url, Option<GiteaActivityCredential>)> {
@@ -124,24 +121,24 @@ fn parse_gitea_credentials(raw: &str) -> Result<(String, Url, Option<GiteaActivi
     Ok((token.trim().to_owned(), api_url, activity))
 }
 
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_at(token, DEFAULT_GITEA_API).await
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+    map_access_from_token_at(token, DEFAULT_GITEA_API)
 }
 
-pub async fn map_access_from_token_at(token: &str, api_endpoint: &str) -> Result<AccessMapResult> {
+pub fn map_access_from_token_at(token: &str, api_endpoint: &str) -> Result<AccessMapResult> {
     let api_url = crate::provider_endpoints::access_map_api_url("gitea", api_endpoint)?;
-    map_access_with_options(token, &api_url, None).await
+    map_access_with_options(token, &api_url, None)
 }
 
-async fn map_access_with_options(
+fn map_access_with_options(
     token: &str,
     api_url: &Url,
     activity: Option<&GiteaActivityCredential>,
 ) -> Result<AccessMapResult> {
-    map_access_with_options_and_limit(token, api_url, activity, MAX_ENUMERATION_PAGES).await
+    map_access_with_options_and_limit(token, api_url, activity, MAX_ENUMERATION_PAGES)
 }
 
-async fn map_access_with_options_and_limit(
+fn map_access_with_options_and_limit(
     token: &str,
     api_url: &Url,
     activity: Option<&GiteaActivityCredential>,
@@ -152,7 +149,7 @@ async fn map_access_with_options_and_limit(
     let observed_last_used =
         if let Some(config) = activity.filter(|config| config.audit_password != token) {
             // Gitea updates the PAT's usage during authentication, including mapper requests.
-            fetch_token_last_used(&client, api_url, token, config).await
+            fetch_token_last_used(&client, api_url, token, config)
         } else {
             None
         };
@@ -165,8 +162,7 @@ async fn map_access_with_options_and_limit(
         "Gitea access-map: failed to fetch user info",
         "Gitea access-map: user lookup failed with",
         "Gitea access-map: invalid user JSON",
-    )
-    .await?;
+    )?;
     let user = GiteaUser {
         login: super::json_string(&user_val, "login")
             .ok_or_else(|| anyhow!("Gitea access-map: invalid user JSON"))?,
@@ -208,7 +204,7 @@ async fn map_access_with_options_and_limit(
     }
 
     // Enumerate organizations.
-    let (orgs, org_note) = list_user_orgs(&client, api_url, token, max_pages).await;
+    let (orgs, org_note) = list_user_orgs(&client, api_url, token, max_pages);
     if let Some(note) = org_note {
         risk_notes.push(note);
     }
@@ -230,7 +226,7 @@ async fn map_access_with_options_and_limit(
     }
 
     // Enumerate accessible repositories.
-    let (repos, repo_note) = list_accessible_repos(&client, api_url, token, max_pages).await;
+    let (repos, repo_note) = list_accessible_repos(&client, api_url, token, max_pages);
     if let Some(note) = repo_note {
         risk_notes.push(note);
     }
@@ -338,18 +334,19 @@ async fn map_access_with_options_and_limit(
     })
 }
 
-async fn fetch_token_last_used(
+fn fetch_token_last_used(
     client: &Client,
     api_url: &Url,
     token: &str,
     config: &GiteaActivityCredential,
 ) -> Option<String> {
-    match tokio::time::timeout(
-        ACTIVITY_TIMEOUT,
-        read_token_activity(client, api_url, token, config),
-    )
-    .await
-    {
+    let client = client.clone();
+    let api_url = api_url.clone();
+    let token = token.to_owned();
+    let config = config.clone();
+    match timeout_sync(ACTIVITY_TIMEOUT, move || {
+        read_token_activity(&client, &api_url, &token, &config)
+    }) {
         Ok(Ok(last_used_at)) => last_used_at,
         Ok(Err(err)) => {
             debug!("Gitea access-map: token activity unavailable: {err}");
@@ -362,7 +359,7 @@ async fn fetch_token_last_used(
     }
 }
 
-async fn read_token_activity(
+fn read_token_activity(
     client: &Client,
     api_url: &Url,
     token: &str,
@@ -377,13 +374,12 @@ async fn read_token_activity(
 
     let mut entries_seen = 0;
     for page in 1..=MAX_ACTIVITY_PAGES {
-        let mut response = client
+        let response = client
             .get(endpoint.clone())
             .query(&[("limit", ACTIVITY_PAGE_SIZE.to_string()), ("page", page.to_string())])
             .basic_auth(&config.audit_username, Some(&config.audit_password))
             .header(header::ACCEPT, "application/json")
             .send()
-            .await
             .context("Gitea token activity request failed")?;
         let status = response.status();
         ensure!(status.is_success(), "Gitea token activity lookup returned HTTP {status}");
@@ -392,16 +388,9 @@ async fn read_token_activity(
             .headers()
             .get("x-total-count")
             .and_then(|value| value.to_str().ok().and_then(|value| value.parse::<usize>().ok()));
-        let mut bytes = Vec::new();
-        while let Some(chunk) =
-            response.chunk().await.context("Could not read Gitea token activity")?
-        {
-            ensure!(
-                chunk.len() <= MAX_ACTIVITY_RESPONSE_BYTES.saturating_sub(bytes.len()),
-                "Gitea token activity response exceeded its size limit"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = response
+            .read_limited(MAX_ACTIVITY_RESPONSE_BYTES)
+            .context("Could not read Gitea token activity")?;
         let val = super::parse_json_value(&bytes, "Invalid Gitea token activity JSON")?;
         let arr = val.as_array().ok_or_else(|| anyhow!("Invalid Gitea token activity JSON"))?;
         let mut entries = Vec::with_capacity(arr.len());
@@ -446,7 +435,7 @@ fn gitea_last_used(entry: &GiteaListedToken, token: &str) -> Option<String> {
     Some(crate::util::format_rfc3339_auto_si(last_used))
 }
 
-async fn list_accessible_repos(
+fn list_accessible_repos(
     client: &Client,
     api_url: &Url,
     token: &str,
@@ -475,9 +464,7 @@ async fn list_accessible_repos(
         let (status, headers, body) = match super::send_for_bytes(
             req,
             "Gitea access-map: failed to list repositories",
-        )
-        .await
-        {
+        ) {
             Ok(resp) => resp,
             Err(err) => {
                 let note = if page == 1 {
@@ -576,7 +563,7 @@ async fn list_accessible_repos(
     (repos, None)
 }
 
-async fn list_user_orgs(
+fn list_user_orgs(
     client: &Client,
     api_url: &Url,
     token: &str,
@@ -605,9 +592,7 @@ async fn list_user_orgs(
         let (status, headers, body) = match super::send_for_bytes(
             req,
             "Gitea access-map: failed to list organizations",
-        )
-        .await
-        {
+        ) {
             Ok(resp) => resp,
             Err(err) => {
                 let note = if page == 1 {
@@ -731,7 +716,6 @@ mod endpoint_tests {
         }
         let result =
             map_access_from_token_at("test-token", &format!("{}/team/api/v1", server.uri()))
-                .await
                 .unwrap();
         assert_eq!(result.identity.id, "member");
         assert_eq!(server.received_requests().await.unwrap().len(), 3);
@@ -827,9 +811,8 @@ mod endpoint_tests {
                     .await;
             }
             let api_url = Url::parse(&format!("{}/team/api/v1/", server.uri())).unwrap();
-            let result = map_access_with_options("fake-token-12345678", &api_url, Some(&config))
-                .await
-                .unwrap();
+            let result =
+                map_access_with_options("fake-token-12345678", &api_url, Some(&config)).unwrap();
             assert_eq!(result.identity.id, owner);
             assert_eq!(result.token_details.unwrap().last_used_at.as_deref(), expected);
             assert_eq!(
@@ -866,8 +849,7 @@ mod endpoint_tests {
             .await;
 
         let api_url = Url::parse(&format!("{}/api/v1/", server.uri())).unwrap();
-        let failed =
-            map_access_with_options_and_limit("test-token", &api_url, None, 5).await.unwrap();
+        let failed = map_access_with_options_and_limit("test-token", &api_url, None, 5).unwrap();
         assert!(
             failed.risk_notes.iter().any(|n| n.contains("organization enumeration failed")),
             "risk_notes: {:?}",
@@ -911,8 +893,7 @@ mod endpoint_tests {
             .await;
 
         let api_url = Url::parse(&format!("{}/api/v1/", server.uri())).unwrap();
-        let partial =
-            map_access_with_options_and_limit("test-token", &api_url, None, 5).await.unwrap();
+        let partial = map_access_with_options_and_limit("test-token", &api_url, None, 5).unwrap();
         assert_eq!(
             partial.resources.iter().filter(|r| r.resource_type == "repository").count(),
             ENUMERATION_PAGE_SIZE as usize
@@ -940,8 +921,7 @@ mod endpoint_tests {
             .await;
 
         let api_url = Url::parse(&format!("{}/api/v1/", server.uri())).unwrap();
-        let capped =
-            map_access_with_options_and_limit("test-token", &api_url, None, 1).await.unwrap();
+        let capped = map_access_with_options_and_limit("test-token", &api_url, None, 1).unwrap();
         assert!(capped.risk_notes.iter().any(|n| n.contains("stopped after 1 pages")));
         assert_eq!(super::super::assessment::assess_for_test(&capped).coverage, "partial");
     }

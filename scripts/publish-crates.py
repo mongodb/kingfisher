@@ -155,9 +155,7 @@ def notice_sources(name):
                       "data/wordfreq-LICENSE.txt", "data/wordfreq-NOTICE.md"))
     elif name == "kingfisher-bin":
         paths.extend(("NOTICE", "third-party/cli/THIRD_PARTY_NOTICES",
-                      "third-party/aws-inventory/LICENSE", "third-party/aws-inventory/NOTICE",
-                      "third-party/kingfisher-vectorscan/NOTICE", "third-party/kingfisher-vectorscan/LICENSE-VECTORSCAN",
-                      "third-party/kingfisher-vectorscan/LICENSE-APACHE", "third-party/kingfisher-vectorscan/LICENSE-MIT"))
+                      "third-party/aws-inventory/LICENSE", "third-party/aws-inventory/NOTICE"))
     return {path: ROOT / package / path for path in paths}
 
 

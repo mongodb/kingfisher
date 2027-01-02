@@ -1,12 +1,7 @@
-use std::time::Duration;
-
-use anyhow::{Context, Result};
-use kingfisher_scanner::validation::limits::{ResourceConnectTimeout, ResourceTimeout};
-use reqwest::{Client, header};
+use anyhow::Result;
+use kingfisher_scanner::validation::http_client::{Client, header};
+use log::warn;
 use serde_json::Value;
-use tracing::warn;
-
-use crate::{cli::commands::access_map::AccessMapArgs, validation::GLOBAL_USER_AGENT};
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
@@ -16,32 +11,16 @@ use super::{
 
 const PINECONE_API: &str = "https://api.pinecone.io";
 
-pub async fn map_access(args: &AccessMapArgs) -> Result<AccessMapResult> {
-    let token = super::read_credential_file(
-        args,
-        "Pinecone token",
-        "Pinecone access-map requires a validated API key from scan results",
-    )?;
-
-    map_access_from_token(&token).await
+pub fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
+    map_access_from_token_at(token, PINECONE_API)
 }
 
-pub async fn map_access_from_token(token: &str) -> Result<AccessMapResult> {
-    map_access_from_token_at(token, PINECONE_API).await
-}
-
-async fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessMapResult> {
-    let client = Client::builder()
-        .user_agent(GLOBAL_USER_AGENT.as_str())
-        .redirect(reqwest::redirect::Policy::none())
-        .resource_connect_timeout(Duration::from_secs(10))
-        .resource_timeout(Duration::from_secs(30))
-        .build()
-        .context("Failed to build Pinecone HTTP client")?;
+fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessMapResult> {
+    let client = super::build_http_client("Pinecone", None)?;
     let api_base = api_base.trim_end_matches('/');
 
-    let indexes = fetch_indexes(&client, api_base, token).await?;
-    let collections = fetch_collections(&client, api_base, token).await.unwrap_or_else(|err| {
+    let indexes = fetch_indexes(&client, api_base, token)?;
+    let collections = fetch_collections(&client, api_base, token).unwrap_or_else(|err| {
         warn!("Pinecone access-map: collection enumeration failed: {err}");
         Vec::new()
     });
@@ -195,7 +174,7 @@ async fn map_access_from_token_at(token: &str, api_base: &str) -> Result<AccessM
     })
 }
 
-async fn fetch_indexes(client: &Client, api_base: &str, token: &str) -> Result<Vec<Value>> {
+fn fetch_indexes(client: &Client, api_base: &str, token: &str) -> Result<Vec<Value>> {
     let req = client
         .get(format!("{api_base}/indexes"))
         .header("Api-Key", token)
@@ -206,19 +185,18 @@ async fn fetch_indexes(client: &Client, api_base: &str, token: &str) -> Result<V
         "Pinecone access-map: failed to GET /indexes",
         "Pinecone access-map: /indexes lookup failed with",
         "Pinecone access-map: invalid /indexes JSON",
-    )
-    .await?;
+    )?;
     Ok(json_array(&body, "indexes").to_vec())
 }
 
-async fn fetch_collections(client: &Client, api_base: &str, token: &str) -> Result<Vec<Value>> {
+fn fetch_collections(client: &Client, api_base: &str, token: &str) -> Result<Vec<Value>> {
     let req = client
         .get(format!("{api_base}/collections"))
         .header("Api-Key", token)
         .header(header::ACCEPT, "application/json")
         .header("X-Pinecone-API-Version", "2025-10");
     let (status, _, bytes) =
-        super::send_for_bytes(req, "Pinecone access-map: failed to GET /collections").await?;
+        super::send_for_bytes(req, "Pinecone access-map: failed to GET /collections")?;
     if !status.is_success() {
         warn!("Pinecone access-map: /collections returned HTTP {status}");
         return Ok(Vec::new());
@@ -276,7 +254,7 @@ mod tests {
             .mount(&destination)
             .await;
 
-        assert!(map_access_from_token_at("pcsk_secret_key", &origin.uri()).await.is_err());
+        assert!(map_access_from_token_at("pcsk_secret_key", &origin.uri()).is_err());
         assert!(destination.received_requests().await.unwrap().is_empty());
     }
 }

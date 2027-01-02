@@ -221,22 +221,25 @@ impl DetailsReporter {
 
         // Columns are UTF-16 code units, the SARIF default, so `columnKind` is omitted.
         let mut run = json!({"tool": tool, "results": sarif_results});
-        let mut props = BTreeMap::new();
+        let mut props = serde_json::Map::new();
         if let Some(access_map) = envelope.access_map {
-            props.insert("access_map".to_string(), serde_json::to_value(access_map)?);
+            props.insert(
+                "access_map".to_string(),
+                serde_json::Value::Array(access_map.iter().map(AccessMapEntry::to_json).collect()),
+            );
         }
         if let Some(audit) = envelope.audit {
-            props.insert("repository_audit".to_string(), serde_json::to_value(audit)?);
+            props.insert("repository_audit".to_string(), audit.to_json());
         }
         if !props.is_empty() {
-            run["properties"] = serde_json::to_value(props)?;
+            run["properties"] = serde_json::Value::Object(props);
         }
         let sarif = json!({
             "version": "2.1.0",
             "$schema": SARIF_SCHEMA_URL,
             "runs": [run]
         });
-        serde_json::to_writer_pretty(&mut *writer, &sarif)?;
+        kingfisher_core::json_de::write_json(&mut *writer, &sarif, true)?;
         writeln!(writer)?;
         Ok(())
     }

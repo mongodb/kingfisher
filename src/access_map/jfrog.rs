@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use jiff::Timestamp;
-use reqwest::{Client, Url, header};
-use tracing::debug;
+use kingfisher_scanner::validation::http_client::{self, Client, Url, header};
+use log::debug;
 
 pub(super) const LAST_USED_SOURCE: &str = "JFrog Access token activity";
 const CLIENT_TIMEOUT_SECS: u64 = 20;
@@ -14,8 +14,8 @@ pub(super) fn is_loopback_http(url: &Url) -> bool {
 }
 
 /// Validate a JFrog instance URL before sending any bearer token to it.
-pub(super) async fn validate_instance_url(base_url: &str, allow_internal_ips: bool) -> Result<Url> {
-    super::validate_https_instance_url("JFrog", base_url, allow_internal_ips).await
+pub(super) fn validate_instance_url(base_url: &str, allow_internal_ips: bool) -> Result<Url> {
+    super::validate_https_instance_url("JFrog", base_url, allow_internal_ips)
 }
 
 pub(super) fn endpoint_url(base_url: &Url, segments: &[&str]) -> Result<Url> {
@@ -39,18 +39,18 @@ pub(super) fn build_client(allow_internal_ips: bool, loopback_http: bool) -> Res
 }
 
 /// Runs before the mapper's own requests so they cannot replace the timestamp being read.
-pub(super) async fn fetch_token_last_used(
+pub(super) fn fetch_token_last_used(
     client: &Client,
     token: &str,
     base_url: &Url,
 ) -> Option<String> {
-    fetch_token_usage(client, token, base_url).await.unwrap_or_else(|err| {
+    fetch_token_usage(client, token, base_url).unwrap_or_else(|err| {
         debug!("JFrog access-map: token activity unavailable: {err}");
         None
     })
 }
 
-async fn fetch_token_usage(client: &Client, token: &str, base_url: &Url) -> Result<Option<String>> {
+fn fetch_token_usage(client: &Client, token: &str, base_url: &Url) -> Result<Option<String>> {
     let url = endpoint_url(base_url, &["access", "api", "v1", "tokens", "me"])?;
     let response = client
         .get(url)
@@ -58,8 +58,7 @@ async fn fetch_token_usage(client: &Client, token: &str, base_url: &Url) -> Resu
         .header(header::ACCEPT, "application/json")
         .timeout(ACTIVITY_TIMEOUT)
         .send()
-        .await
-        .map_err(reqwest::Error::without_url)
+        .map_err(http_client::Error::without_url)
         .context("JFrog token activity request failed")?;
     let status = response.status();
     ensure!(status.is_success(), "JFrog token activity lookup returned HTTP {status}");
@@ -67,8 +66,7 @@ async fn fetch_token_usage(client: &Client, token: &str, base_url: &Url) -> Resu
         response,
         super::MAX_ACCESS_MAP_RESPONSE_BYTES,
         "Invalid JFrog token activity JSON",
-    )
-    .await?;
+    )?;
     let v = super::parse_json_value(&bytes, "Invalid JFrog token activity JSON")?;
 
     Ok(super::json_i64(&v, "last_used")
@@ -119,11 +117,9 @@ mod tests {
             &server.uri(),
             true,
         )
-        .await
         .unwrap();
         let xray =
             xray::map_access_from_token_and_url_with_policy("example-token", &server.uri(), true)
-                .await
                 .unwrap();
         for result in [artifactory, xray] {
             assert_eq!(
@@ -163,7 +159,6 @@ mod tests {
             &server.uri(),
             true,
         )
-        .await
         .unwrap();
         assert_eq!(result.identity.id, "example");
         assert!(result.token_details.unwrap().last_used_at.is_none());
@@ -186,13 +181,11 @@ mod tests {
 
         for bad_url in cases {
             assert!(
-                artifactory::map_access_from_token_and_url("example-token", &bad_url)
-                    .await
-                    .is_err(),
+                artifactory::map_access_from_token_and_url("example-token", &bad_url).is_err(),
                 "artifactory should reject {bad_url}"
             );
             assert!(
-                xray::map_access_from_token_and_url("example-token", &bad_url).await.is_err(),
+                xray::map_access_from_token_and_url("example-token", &bad_url).is_err(),
                 "xray should reject {bad_url}"
             );
         }
@@ -225,12 +218,10 @@ mod tests {
                 &server.uri(),
                 true
             )
-            .await
             .is_err()
         );
         let xray_err =
             xray::map_access_from_token_and_url_with_policy("secret-token", &server.uri(), true)
-                .await
                 .unwrap_err()
                 .to_string();
         assert!(

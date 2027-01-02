@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD as b64};
-use reqwest::{Client, Url, header};
+use kingfisher_scanner::validation::http_client::{Client, Url, header};
+use log::warn;
 use serde_json::Value;
-use tracing::warn;
 
 use super::{
     AccessMapResult, AccessSummary, AccessTokenDetails, PermissionSummary, ResourceExposure,
@@ -61,7 +61,7 @@ fn parse_repos(val: &Value, err: &str) -> Result<Vec<AzureDevopsRepo>> {
         .collect()
 }
 
-pub async fn map_access_from_token(token: &str, organization: &str) -> Result<AccessMapResult> {
+pub fn map_access_from_token(token: &str, organization: &str) -> Result<AccessMapResult> {
     let org = normalize_org(organization);
     if org.is_empty() {
         return Err(anyhow!("Azure DevOps access-map requires a valid organization name"));
@@ -70,7 +70,7 @@ pub async fn map_access_from_token(token: &str, organization: &str) -> Result<Ac
     let client = super::build_http_client("Azure DevOps", None)?;
     let auth_header = build_auth_header(token)?;
 
-    let (profile, scopes, user_data) = match fetch_profile(&client, auth_header.clone()).await {
+    let (profile, scopes, user_data) = match fetch_profile(&client, auth_header.clone()) {
         Ok(value) => value,
         Err(err) => {
             warn!("Azure DevOps access-map: profile lookup failed: {err}");
@@ -86,10 +86,9 @@ pub async fn map_access_from_token(token: &str, organization: &str) -> Result<Ac
             )
         }
     };
-    let pat_details =
-        fetch_pat_details(&client, &org, auth_header.clone(), &profile, &scopes).await;
-    let projects = list_projects(&client, &org, auth_header.clone()).await?;
-    let repos = list_repositories(&client, &org, auth_header.clone(), &projects).await?;
+    let pat_details = fetch_pat_details(&client, &org, auth_header.clone(), &profile, &scopes);
+    let projects = list_projects(&client, &org, auth_header.clone())?;
+    let repos = list_repositories(&client, &org, auth_header.clone(), &projects)?;
 
     let identity_id = profile
         .email_address
@@ -113,7 +112,7 @@ pub async fn map_access_from_token(token: &str, organization: &str) -> Result<Ac
     let mut permissions = PermissionSummary::default();
     let mut risk_notes = Vec::new();
 
-    let mut seen_repos = std::collections::BTreeSet::new();
+    let mut seen_repos = std::collections::HashSet::new();
     for repo in &repos {
         let risk = if repo.is_disabled { Severity::Low } else { Severity::Medium };
         let reason = if repo.is_disabled {
@@ -145,8 +144,7 @@ pub async fn map_access_from_token(token: &str, organization: &str) -> Result<Ac
         });
     }
 
-    permissions.read_only.sort();
-    permissions.read_only.dedup();
+    kingfisher_core::sort_dedup(&mut permissions.read_only);
 
     let severity = derive_severity(&projects, &repos);
 
@@ -255,7 +253,7 @@ struct AzureDevopsUserData {
     email: Option<String>,
 }
 
-async fn fetch_profile(
+fn fetch_profile(
     client: &Client,
     auth_header: header::HeaderValue,
 ) -> Result<(AzureDevopsProfile, Vec<String>, AzureDevopsUserData)> {
@@ -263,8 +261,7 @@ async fn fetch_profile(
     let (status, headers, body) = super::send_for_bytes(
         client.get(profile_url).header(header::AUTHORIZATION, auth_header),
         "Azure DevOps access-map: failed to fetch user profile",
-    )
-    .await?;
+    )?;
 
     if !status.is_success() {
         return Err(anyhow!("Azure DevOps access-map: profile lookup failed with HTTP {status}"));
@@ -318,7 +315,7 @@ fn parse_user_data(value: Option<&header::HeaderValue>) -> AzureDevopsUserData {
     }
 }
 
-async fn fetch_pat_details(
+fn fetch_pat_details(
     client: &Client,
     organization: &str,
     auth_header: header::HeaderValue,
@@ -326,7 +323,7 @@ async fn fetch_pat_details(
     scopes: &[String],
 ) -> Option<AzureDevopsPat> {
     let subject_descriptor =
-        fetch_subject_descriptor(client, organization, auth_header.clone(), profile).await?;
+        fetch_subject_descriptor(client, organization, auth_header.clone(), profile)?;
     let mut url = Url::parse(&format!(
         "https://vssps.dev.azure.com/{organization}/_apis/tokenadmin/personalaccesstokens/"
     ))
@@ -342,7 +339,6 @@ async fn fetch_pat_details(
         "Azure DevOps access-map: PAT lookup failed with",
         "Azure DevOps access-map: invalid PAT JSON",
     )
-    .await
     .ok()?;
 
     let pats: Vec<AzureDevopsPat> = parse_list_value(&payload, "")
@@ -359,7 +355,7 @@ async fn fetch_pat_details(
     select_matching_pat(&pats, scopes, profile.id.as_deref())
 }
 
-async fn fetch_subject_descriptor(
+fn fetch_subject_descriptor(
     client: &Client,
     organization: &str,
     auth_header: header::HeaderValue,
@@ -403,7 +399,6 @@ async fn fetch_subject_descriptor(
                 .header(header::AUTHORIZATION, auth_header.clone()),
             "Azure DevOps access-map: failed to fetch identity",
         )
-        .await
         .ok()?;
 
         if !status.is_success() {
@@ -458,8 +453,7 @@ fn select_matching_pat(
         .collect();
 
     let mut desired_scopes = scopes.to_vec();
-    desired_scopes.sort();
-    desired_scopes.dedup();
+    kingfisher_core::sort_dedup(&mut desired_scopes);
 
     if !desired_scopes.is_empty() {
         let scope_matches: Vec<&AzureDevopsPat> = candidates
@@ -467,8 +461,7 @@ fn select_matching_pat(
             .copied()
             .filter(|pat| {
                 let mut pat_scopes = parse_pat_scopes(pat.scope.as_deref());
-                pat_scopes.sort();
-                pat_scopes.dedup();
+                kingfisher_core::sort_dedup(&mut pat_scopes);
                 if pat_scopes.is_empty() {
                     return false;
                 }
@@ -484,7 +477,7 @@ fn select_matching_pat(
     candidates.into_iter().max_by_key(|pat| pat.valid_from.as_deref().unwrap_or_default()).cloned()
 }
 
-async fn list_repositories(
+fn list_repositories(
     client: &Client,
     organization: &str,
     auth_header: header::HeaderValue,
@@ -499,8 +492,7 @@ async fn list_repositories(
             .header(header::ACCEPT, "application/json")
             .header(header::AUTHORIZATION, auth_header.clone()),
         "Azure DevOps access-map: failed to list repositories",
-    )
-    .await?;
+    )?;
 
     let mut repos = if status.is_success() {
         let payload = super::parse_json_value(&body, "Azure DevOps access-map: invalid repo JSON")?;
@@ -526,7 +518,6 @@ async fn list_repositories(
             project_name,
             auth_header.clone(),
         )
-        .await
         .unwrap_or_else(|err| {
             warn!(
                 "Azure DevOps access-map: project repo enumeration failed for {project_name}: {err}"
@@ -539,7 +530,7 @@ async fn list_repositories(
     Ok(repos)
 }
 
-async fn list_project_repositories(
+fn list_project_repositories(
     client: &Client,
     organization: &str,
     project: &str,
@@ -556,12 +547,11 @@ async fn list_project_repositories(
         "Azure DevOps access-map: failed to list project repositories",
         "Azure DevOps access-map: project repository enumeration failed with",
         "Azure DevOps access-map: invalid repo JSON",
-    )
-    .await?;
+    )?;
     parse_repos(&payload, "Azure DevOps access-map: invalid repo JSON")
 }
 
-async fn list_projects(
+fn list_projects(
     client: &Client,
     organization: &str,
     auth_header: header::HeaderValue,
@@ -575,8 +565,7 @@ async fn list_projects(
             .header(header::ACCEPT, "application/json")
             .header(header::AUTHORIZATION, auth_header),
         "Azure DevOps access-map: failed to list projects",
-    )
-    .await?;
+    )?;
 
     if !status.is_success() {
         warn!("Azure DevOps access-map: project enumeration failed with HTTP {status}");

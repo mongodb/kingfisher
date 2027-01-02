@@ -4,11 +4,11 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use anyhow::Result;
-use rayon::prelude::*;
-use tracing::debug;
+use log::debug;
 
 /// Expands directory inputs into scan roots and discovered repositories.
 ///
@@ -24,9 +24,21 @@ pub(super) fn expand_repo_roots(
     input_roots: &[PathBuf],
     exclude_globset: Option<&std::sync::Arc<globset::GlobSet>>,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    expand_repo_roots_with_threads(
+        input_roots,
+        exclude_globset,
+        crate::util::current_scan_threads(),
+    )
+}
+
+fn expand_repo_roots_with_threads(
+    input_roots: &[PathBuf],
+    exclude_globset: Option<&std::sync::Arc<globset::GlobSet>>,
+    threads: usize,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut scan_roots = Vec::new();
     let mut repo_roots = Vec::new();
-    let parallel = rayon::current_num_threads() > 1;
+    let threads = threads.max(1);
 
     for root in input_roots {
         if is_symlink(root) {
@@ -45,12 +57,12 @@ pub(super) fn expand_repo_roots(
 
         let mut found = Vec::new();
         let non_repo_content =
-            find_repo_roots_in_dir(root, exclude_globset, false, parallel, &mut found);
+            find_repo_roots_in_dir(root, exclude_globset, false, threads, &mut found);
         if found.is_empty() {
             scan_roots.push(root.clone());
             continue;
         }
-        found.sort();
+        kingfisher_core::sort_stable(&mut found);
         repo_roots.extend(found.iter().cloned());
         scan_roots.append(&mut found);
         if non_repo_content {
@@ -81,7 +93,7 @@ fn find_repo_roots_in_dir(
     dir: &Path,
     exclude_globset: Option<&std::sync::Arc<globset::GlobSet>>,
     check_for_repo: bool,
-    parallel: bool,
+    threads: usize,
     repos: &mut Vec<PathBuf>,
 ) -> bool {
     // Children are deferred until we know whether their parent is a repository.
@@ -147,32 +159,44 @@ fn find_repo_roots_in_dir(
         repos.push(dir.to_owned());
         return false;
     }
-    if parallel && child_dirs.len() > 1 {
+    if threads > 1 && child_dirs.len() > 1 {
         // Split at the first sibling directories. Each worker keeps a local
         // result and traverses its assigned subtrees serially.
-        let (mut discovered, has_loose_content) = child_dirs
-            .into_par_iter()
-            .fold(
-                || (Vec::new(), false),
-                |(mut found, mut loose), child| {
-                    loose |=
-                        find_repo_roots_in_dir(&child, exclude_globset, true, false, &mut found);
+        let worker_count = threads.min(child_dirs.len());
+        let queue = Mutex::new(child_dirs.into_iter());
+        let (mut discovered, has_loose_content) = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(scope.spawn(|| {
+                    let mut found = Vec::new();
+                    let mut loose = false;
+                    loop {
+                        // Release the queue before walking the subtree so other
+                        // workers can claim siblings while filesystem I/O runs.
+                        let Some(child) = queue.lock().unwrap().next() else {
+                            break;
+                        };
+                        loose |=
+                            find_repo_roots_in_dir(&child, exclude_globset, true, 1, &mut found);
+                    }
                     (found, loose)
-                },
-            )
-            .reduce(
-                || (Vec::new(), false),
-                |(mut found, loose), (mut others, other_loose)| {
-                    found.append(&mut others);
-                    (found, loose || other_loose)
-                },
-            );
+                }));
+            }
+            let mut all_found = Vec::new();
+            let mut any_loose = false;
+            for handle in handles {
+                let (mut found, loose) = handle.join().expect("repo-root worker panicked");
+                all_found.append(&mut found);
+                any_loose |= loose;
+            }
+            (all_found, any_loose)
+        });
         repos.append(&mut discovered);
         non_repo_content |= has_loose_content;
     } else {
         for child in child_dirs {
             non_repo_content |=
-                find_repo_roots_in_dir(&child, exclude_globset, true, parallel, repos);
+                find_repo_roots_in_dir(&child, exclude_globset, true, threads, repos);
         }
     }
     non_repo_content
@@ -202,10 +226,9 @@ mod tests {
         fs::create_dir_all(last.join(".git"))?;
         fs::create_dir_all(first.join(".git"))?;
         fs::write(workspace.join("loose.txt"), b"content")?;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
 
         let (scan_roots, repo_roots) =
-            pool.install(|| expand_repo_roots(std::slice::from_ref(&root), None))?;
+            expand_repo_roots_with_threads(std::slice::from_ref(&root), None, 2)?;
 
         assert_eq!(scan_roots, [first.clone(), last.clone(), root]);
         assert_eq!(repo_roots, [first, last]);

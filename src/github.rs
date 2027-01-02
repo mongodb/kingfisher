@@ -1,20 +1,20 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use crate::progress::{ProgressBar, ProgressStyle};
 use anyhow::{Context, Result};
-use indicatif::{ProgressBar, ProgressStyle};
+use http::{StatusCode, header::HeaderMap};
 use jiff::{SignedDuration, Timestamp};
-use reqwest::StatusCode;
-use reqwest::header::HeaderMap;
-use serde::Deserialize;
+use kingfisher_core::json_de::{self, Obj};
+use kingfisher_core::url::Url;
+use kingfisher_scanner::validation::{http_client, limits};
+use log::{info, warn};
 use serde_json::Value;
-use tracing::{info, warn};
-use url::Url;
 
 use crate::{
     findings_store, git_url::GitUrl, github_auth::GitHubAuth, validation::GLOBAL_USER_AGENT,
@@ -23,43 +23,85 @@ use std::str::FromStr;
 
 pub(crate) mod retry;
 
-#[derive(Deserialize)]
 struct GitHubContributor {
     login: Option<String>,
 }
 
-#[derive(Deserialize)]
+impl GitHubContributor {
+    fn from_value(v: Value) -> Result<Self> {
+        let mut obj = Obj::from_value(v)?;
+        Ok(Self { login: obj.opt_str("login")? })
+    }
+}
+
 struct GitHubRepo {
-    #[serde(default)]
     id: Option<u64>,
     clone_url: String,
     fork: bool,
 }
 
-#[derive(Deserialize)]
+impl GitHubRepo {
+    fn from_value(v: Value) -> Result<Self> {
+        let mut obj = Obj::from_value(v)?;
+        Ok(Self {
+            id: obj.opt_u64("id")?,
+            clone_url: obj.req_str("clone_url")?,
+            fork: obj.req_bool("fork")?,
+        })
+    }
+}
+
 struct GitHubGist {
     git_pull_url: String,
 }
 
-#[derive(Deserialize)]
+impl GitHubGist {
+    fn from_value(v: Value) -> Result<Self> {
+        let mut obj = Obj::from_value(v)?;
+        Ok(Self { git_pull_url: obj.req_str("git_pull_url")? })
+    }
+}
+
 struct GitHubOrg {
     login: String,
 }
 
-#[derive(Deserialize)]
+impl GitHubOrg {
+    fn from_value(v: Value) -> Result<Self> {
+        let mut obj = Obj::from_value(v)?;
+        Ok(Self { login: obj.req_str("login")? })
+    }
+}
+
 struct GitHubEvent {
-    #[serde(rename = "type")]
     event_type: String,
     repo: GitHubEventRepo,
     payload: Value,
     created_at: String,
 }
 
-#[derive(Deserialize)]
+impl GitHubEvent {
+    fn from_value(v: Value) -> Result<Self> {
+        let mut obj = Obj::from_value(v)?;
+        Ok(Self {
+            event_type: obj.req_str("type")?,
+            repo: GitHubEventRepo::from_value(obj.req_val("repo")?)?,
+            payload: obj.req_val("payload")?,
+            created_at: obj.req_str("created_at")?,
+        })
+    }
+}
+
 struct GitHubEventRepo {
-    #[serde(default)]
     id: Option<u64>,
     name: String,
+}
+
+impl GitHubEventRepo {
+    fn from_value(v: Value) -> Result<Self> {
+        let mut obj = Obj::from_value(v)?;
+        Ok(Self { id: obj.opt_u64("id")?, name: obj.req_str("name")? })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -274,14 +316,14 @@ fn targets_from_event(api_base: &Url, event: GitHubEvent) -> Vec<GitHubEventScan
 fn collapse_redundant_event_targets(
     targets: Vec<GitHubEventScanTarget>,
 ) -> Vec<GitHubEventScanTarget> {
-    let mut by_repo: BTreeMap<GitUrl, Vec<GitHubEventScanSelector>> = BTreeMap::new();
+    let mut by_repo: HashMap<GitUrl, Vec<GitHubEventScanSelector>> = HashMap::new();
     for target in targets {
         by_repo.entry(target.repo_url).or_default().push(target.selector);
     }
 
     let mut collapsed = Vec::new();
     for (repo_url, mut selectors) in by_repo {
-        selectors.sort();
+        crate::util::sort_stable_by(&mut selectors, Ord::cmp);
         selectors.dedup();
         if selectors.iter().any(|selector| matches!(selector, GitHubEventScanSelector::Repository))
         {
@@ -297,11 +339,11 @@ fn collapse_redundant_event_targets(
             );
         }
     }
-    collapsed.sort();
+    crate::util::sort_stable_by(&mut collapsed, Ord::cmp);
     collapsed
 }
-fn create_github_client(ignore_certs: bool) -> Result<Arc<reqwest::Client>> {
-    let mut client_builder = reqwest::Client::builder();
+fn create_github_client(ignore_certs: bool) -> Result<Arc<http_client::Client>> {
+    let mut client_builder = http_client::Client::builder();
     if ignore_certs {
         client_builder = client_builder.danger_accept_invalid_certs(ignore_certs);
     }
@@ -318,29 +360,28 @@ fn normalize_api_base(api_url: &Url) -> Url {
     base
 }
 
-pub(crate) async fn github_get(
-    client: &reqwest::Client,
+pub(crate) fn github_get(
+    client: &http_client::Client,
     url: Url,
     auth: &GitHubAuth,
     action: &str,
-) -> Result<reqwest::Response> {
+) -> Result<http_client::Response> {
     retry::send_with_request(
-        || async {
+        || {
             // A quota reset can outlast an installation token. Resolve authentication
             // for every attempt so a resumed request never replays an expired token.
-            let token = auth.token(client).await?;
+            let token = auth.token(client)?;
             let req = client.get(url.clone()).header("User-Agent", GLOBAL_USER_AGENT.as_str());
             Ok(if let Some(token) = token { req.bearer_auth(token) } else { req })
         },
         action,
     )
-    .await
 }
 
-async fn ensure_github_success(
-    mut resp: reqwest::Response,
+fn ensure_github_success(
+    mut resp: http_client::Response,
     action: &str,
-) -> Result<reqwest::Response> {
+) -> Result<http_client::Response> {
     if resp.status().is_success() {
         return Ok(resp);
     }
@@ -349,7 +390,7 @@ async fn ensure_github_success(
     let url = resp.url().clone();
     warn_on_rate_limit("GitHub", status, action);
 
-    let mut body = match retry::read_body_prefix(&mut resp, 512).await {
+    let mut body = match retry::read_body_prefix(&mut resp, 512) {
         Ok(body) => String::from_utf8_lossy(&body).into_owned(),
         Err(error) => format!("<cannot read response body: {error}>"),
     };
@@ -368,7 +409,7 @@ fn is_github_soft_limit_status(status: StatusCode) -> bool {
 }
 
 fn github_next_link(headers: &HeaderMap) -> Option<Url> {
-    let raw = headers.get(reqwest::header::LINK)?.to_str().ok()?;
+    let raw = headers.get(http::header::LINK)?.to_str().ok()?;
     raw.split(',').find_map(|part| {
         let (url_part, params) = part.trim().split_once(';')?;
         if !params.split(';').any(|param| param.trim() == "rel=\"next\"") {
@@ -396,8 +437,8 @@ fn check_github_pagination(
     Ok(())
 }
 
-async fn fetch_github_orgs(
-    client: &reqwest::Client,
+fn fetch_github_orgs(
+    client: &http_client::Client,
     api_base: &Url,
     auth: &GitHubAuth,
 ) -> Result<Vec<String>> {
@@ -412,13 +453,15 @@ async fn fetch_github_orgs(
     while let Some(url) = next_url {
         check_github_pagination(api_base, &url, &mut seen_pages, "organizations")?;
         let resp = ensure_github_success(
-            github_get(client, url, auth, "listing organizations").await?,
+            github_get(client, url, auth, "listing organizations")?,
             "listing organizations",
-        )
-        .await?;
+        )?;
         next_url = github_next_link(resp.headers());
         let page_orgs: Vec<GitHubOrg> =
-            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
+            json_de::from_slice_array(&crate::util::read_response_bytes(resp)?)?
+                .into_iter()
+                .map(GitHubOrg::from_value)
+                .collect::<Result<_>>()?;
         if page_orgs.is_empty() {
             break;
         }
@@ -429,8 +472,8 @@ async fn fetch_github_orgs(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_github_repos(
-    client: &reqwest::Client,
+fn fetch_github_repos(
+    client: &http_client::Client,
     api_base: &Url,
     path: &str,
     repo_type: &str,
@@ -450,10 +493,12 @@ async fn fetch_github_repos(
             .append_pair("type", repo_type)
             .append_pair("sort", "created")
             .append_pair("direction", "desc");
-        let resp =
-            ensure_github_success(github_get(client, url, auth, action).await?, action).await?;
+        let resp = ensure_github_success(github_get(client, url, auth, action)?, action)?;
         let page_repos: Vec<GitHubRepo> =
-            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
+            json_de::from_slice_array(&crate::util::read_response_bytes(resp)?)?
+                .into_iter()
+                .map(GitHubRepo::from_value)
+                .collect::<Result<_>>()?;
         if page_repos.is_empty() {
             break;
         }
@@ -471,8 +516,8 @@ async fn fetch_github_repos(
 }
 
 /// Enumerate clone URLs so gists use the same history scanner as repositories.
-async fn fetch_github_gist_urls(
-    client: &reqwest::Client,
+fn fetch_github_gist_urls(
+    client: &http_client::Client,
     api_base: &Url,
     username: &str,
     auth: &GitHubAuth,
@@ -490,13 +535,15 @@ async fn fetch_github_gist_urls(
     while let Some(url) = next_url {
         check_github_pagination(api_base, &url, &mut seen_pages, "gists")?;
         let resp = ensure_github_success(
-            github_get(client, url, auth, "listing user gists").await?,
+            github_get(client, url, auth, "listing user gists")?,
             "listing user gists",
-        )
-        .await?;
+        )?;
         next_url = github_next_link(resp.headers());
         let gists: Vec<GitHubGist> =
-            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
+            json_de::from_slice_array(&crate::util::read_response_bytes(resp)?)?
+                .into_iter()
+                .map(GitHubGist::from_value)
+                .collect::<Result<_>>()?;
         if gists.is_empty() {
             break;
         }
@@ -508,7 +555,7 @@ async fn fetch_github_gist_urls(
     Ok(urls)
 }
 
-pub async fn enumerate_contributor_repo_urls(
+pub fn enumerate_contributor_repo_urls(
     repo_url: &GitUrl,
     github_api_url: &Url,
     ignore_certs: bool,
@@ -527,11 +574,10 @@ pub async fn enumerate_contributor_repo_urls(
         repo_filter,
         &mut |_, _| Ok(()),
     )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
+pub(crate) fn enumerate_contributor_repo_urls_with_metadata(
     repo_url: &GitUrl,
     github_api_url: &Url,
     ignore_certs: bool,
@@ -543,7 +589,8 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
 ) -> Result<Vec<String>> {
     let (_, owner, repo) = parse_repo(repo_url).context("invalid GitHub repo URL")?;
     let exclude_set = build_exclude_matcher(exclude_repos);
-    let client = reqwest::Client::builder().danger_accept_invalid_certs(ignore_certs).build()?;
+    let client =
+        http_client::Client::builder().danger_accept_invalid_certs(ignore_certs).build()?;
     let auth = GitHubAuth::from_env(github_api_url, ignore_certs)?;
     let api_base = normalize_api_base(github_api_url);
 
@@ -555,14 +602,17 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
             .join(&format!("repos/{owner}/{repo}/contributors"))
             .context("Failed to build GitHub contributors URL")?;
         url.query_pairs_mut().append_pair("per_page", "100").append_pair("page", &page.to_string());
-        let resp = github_get(&client, url, &auth, "listing contributors").await?;
+        let resp = github_get(&client, url, &auth, "listing contributors")?;
         if is_github_soft_limit_status(resp.status()) {
             warn_on_rate_limit("GitHub", resp.status(), "listing contributors");
             break;
         }
-        let resp = ensure_github_success(resp, "listing contributors").await?;
+        let resp = ensure_github_success(resp, "listing contributors")?;
         let contributors: Vec<GitHubContributor> =
-            serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
+            json_de::from_slice_array(&crate::util::read_response_bytes(resp)?)?
+                .into_iter()
+                .map(GitHubContributor::from_value)
+                .collect::<Result<_>>()?;
         if contributors.is_empty() {
             break;
         }
@@ -585,7 +635,7 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
     );
 
     let mut repo_urls = Vec::new();
-    let mut repository_ids = BTreeMap::new();
+    let mut repository_ids = HashMap::new();
     let mut total_repo_count = 0usize;
     for login in contributor_logins {
         if let Some(total_limit) = total_limit
@@ -615,14 +665,17 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
                 .append_pair("type", "all")
                 .append_pair("sort", "updated")
                 .append_pair("direction", "desc");
-            let resp = github_get(&client, url, &auth, "listing user repositories").await?;
+            let resp = github_get(&client, url, &auth, "listing user repositories")?;
             if is_github_soft_limit_status(resp.status()) {
                 warn_on_rate_limit("GitHub", resp.status(), "listing user repositories");
                 break;
             }
-            let resp = ensure_github_success(resp, "listing user repositories").await?;
+            let resp = ensure_github_success(resp, "listing user repositories")?;
             let repos: Vec<GitHubRepo> =
-                serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
+                json_de::from_slice_array(&crate::util::read_response_bytes(resp)?)?
+                    .into_iter()
+                    .map(GitHubRepo::from_value)
+                    .collect::<Result<_>>()?;
             if repos.is_empty() {
                 break;
             }
@@ -660,7 +713,7 @@ pub(crate) async fn enumerate_contributor_repo_urls_with_metadata(
         progress.inc(1);
     }
 
-    repo_urls.sort();
+    crate::util::sort_stable_by(&mut repo_urls, Ord::cmp);
     repo_urls.dedup();
     progress.finish_and_clear();
     for url in &repo_urls {
@@ -714,7 +767,7 @@ fn build_contributor_progress_bar(
     }
 }
 
-pub async fn enumerate_public_event_targets(
+pub fn enumerate_public_event_targets(
     users: &[String],
     lookback_hours: u64,
     github_url: Url,
@@ -733,11 +786,10 @@ pub async fn enumerate_public_event_targets(
         progress,
         &mut |_, _| Ok(()),
     )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn enumerate_public_event_targets_with_metadata(
+pub(crate) fn enumerate_public_event_targets_with_metadata(
     users: &[String],
     lookback_hours: u64,
     github_url: Url,
@@ -758,7 +810,7 @@ pub(crate) async fn enumerate_public_event_targets_with_metadata(
     let cutoff = Timestamp::now()
         - SignedDuration::from_hours(lookback_hours.min(i64::MAX as u64 / 3600) as i64);
     let mut targets = Vec::new();
-    let mut repository_ids = BTreeMap::new();
+    let mut repository_ids = HashMap::new();
 
     for username in users {
         let mut seen_pages = HashSet::new();
@@ -773,13 +825,15 @@ pub(crate) async fn enumerate_public_event_targets_with_metadata(
         while let Some(url) = next_url {
             check_github_pagination(&api_base, &url, &mut seen_pages, "public events")?;
             let resp = ensure_github_success(
-                github_get(&client, url, &auth, "listing public user events").await?,
+                github_get(&client, url, &auth, "listing public user events")?,
                 "listing public user events",
-            )
-            .await?;
+            )?;
             next_url = github_next_link(resp.headers());
             let events: Vec<GitHubEvent> =
-                serde_json::from_slice(&crate::util::read_response_bytes(resp).await?)?;
+                json_de::from_slice_array(&crate::util::read_response_bytes(resp)?)?
+                    .into_iter()
+                    .map(GitHubEvent::from_value)
+                    .collect::<Result<_>>()?;
             if events.is_empty() {
                 break;
             }
@@ -817,7 +871,7 @@ pub(crate) async fn enumerate_public_event_targets_with_metadata(
 
     let mut targets = collapse_redundant_event_targets(targets);
     if let Some(limit) = repo_clone_limit {
-        let mut seen_repos = BTreeSet::new();
+        let mut seen_repos = HashSet::new();
         targets.retain(|target| {
             if seen_repos.contains(&target.repo_url) {
                 return true;
@@ -830,7 +884,7 @@ pub(crate) async fn enumerate_public_event_targets_with_metadata(
         });
     }
 
-    let mut emitted_repositories = BTreeSet::new();
+    let mut emitted_repositories = HashSet::new();
     for target in &targets {
         if emitted_repositories.insert(&target.repo_url)
             && let Some(id) = repository_ids.get(&target.repo_url)
@@ -842,22 +896,21 @@ pub(crate) async fn enumerate_public_event_targets_with_metadata(
     Ok(targets)
 }
 
-pub async fn enumerate_repo_urls(
+pub fn enumerate_repo_urls(
     repo_specifiers: &RepoSpecifiers,
-    github_url: url::Url,
+    github_url: Url,
     ignore_certs: bool,
     progress: Option<&mut ProgressBar>,
 ) -> Result<Vec<String>> {
     enumerate_repo_urls_streaming(repo_specifiers, github_url, ignore_certs, progress, &mut |_| {
         Ok(())
     })
-    .await
 }
 
 /// Emit repositories as API pages arrive, before discovery of subsequent sources.
-pub async fn enumerate_repo_urls_streaming(
+pub fn enumerate_repo_urls_streaming(
     repo_specifiers: &RepoSpecifiers,
-    github_url: url::Url,
+    github_url: Url,
     ignore_certs: bool,
     progress: Option<&mut ProgressBar>,
     on_repo: &mut (dyn FnMut(&str) -> Result<()> + Send),
@@ -869,13 +922,12 @@ pub async fn enumerate_repo_urls_streaming(
         progress,
         &mut |url, _| on_repo(url),
     )
-    .await
 }
 
 /// Preserve repository IDs from the same API page that supplies each clone URL.
-pub(crate) async fn enumerate_repo_urls_with_metadata(
+pub(crate) fn enumerate_repo_urls_with_metadata(
     repo_specifiers: &RepoSpecifiers,
-    github_url: url::Url,
+    github_url: Url,
     ignore_certs: bool,
     mut progress: Option<&mut ProgressBar>,
     on_repo: &mut (dyn FnMut(&str, Option<u64>) -> Result<()> + Send),
@@ -898,23 +950,21 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
             &auth,
             "listing user repositories",
             &mut emit,
-        )
-        .await?;
+        )?;
         repo_urls.extend(repos.into_iter().filter_map(|repo| {
             let clone_url = repo.clone_url;
             if should_exclude_repo(&clone_url, &exclude_set) { None } else { Some(clone_url) }
         }));
         if repo_specifiers.include_gists {
-            repo_urls.extend(
-                fetch_github_gist_urls(&client, &api_base, username, &auth, &mut emit).await?,
-            );
+            repo_urls
+                .extend(fetch_github_gist_urls(&client, &api_base, username, &auth, &mut emit)?);
         }
         if let Some(progress) = progress.as_mut() {
             progress.inc(1);
         }
     }
     let orgs = if repo_specifiers.all_organizations {
-        fetch_github_orgs(&client, &api_base, &auth).await?
+        fetch_github_orgs(&client, &api_base, &auth)?
     } else {
         repo_specifiers.organization.clone()
     };
@@ -928,8 +978,7 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
             &auth,
             "listing organization repositories",
             &mut emit,
-        )
-        .await?;
+        )?;
         repo_urls.extend(repos.into_iter().filter_map(|repo| {
             let clone_url = repo.clone_url;
             if should_exclude_repo(&clone_url, &exclude_set) { None } else { Some(clone_url) }
@@ -938,12 +987,12 @@ pub(crate) async fn enumerate_repo_urls_with_metadata(
             progress.inc(1);
         }
     }
-    repo_urls.sort();
+    crate::util::sort_stable_by(&mut repo_urls, Ord::cmp);
     repo_urls.dedup();
     Ok(repo_urls)
 }
 #[allow(clippy::too_many_arguments)]
-pub async fn list_repositories(
+pub fn list_repositories(
     api_url: Url,
     ignore_certs: bool,
     progress_enabled: bool,
@@ -972,7 +1021,7 @@ pub async fn list_repositories(
         ProgressBar::hidden()
     };
     let repo_urls =
-        enumerate_repo_urls(&repo_specifiers, api_url, ignore_certs, Some(&mut progress)).await?;
+        enumerate_repo_urls(&repo_specifiers, api_url, ignore_certs, Some(&mut progress))?;
     // Print repositories
     for url in repo_urls {
         println!("{}", url);
@@ -980,9 +1029,17 @@ pub async fn list_repositories(
     Ok(())
 }
 
+fn url_host_port(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
+}
+
 fn parse_repo(repo_url: &GitUrl) -> Option<(String, String, String)> {
     let url = Url::parse(repo_url.as_str()).ok()?;
-    let host = url[url::Position::BeforeHost..url::Position::AfterPort].to_string();
+    let host = url_host_port(&url)?;
     let mut segments = url.path_segments()?;
     let owner = segments.next()?.to_string();
     let mut repo = segments.next()?.to_string();
@@ -994,7 +1051,7 @@ fn parse_repo(repo_url: &GitUrl) -> Option<(String, String, String)> {
 
 fn repository_id_lookup_url(repo_url: &GitUrl, api_url: &Url) -> Option<(String, Url)> {
     let repo = Url::parse(repo_url.as_str()).ok()?;
-    let host = repo[url::Position::BeforeHost..url::Position::AfterPort].to_ascii_lowercase();
+    let host = url_host_port(&repo)?.to_ascii_lowercase();
     let configured_host = clone_host_for_api(api_url)?;
     if !host.eq_ignore_ascii_case(&configured_host) {
         return None;
@@ -1023,7 +1080,7 @@ fn repository_id_lookup_url(repo_url: &GitUrl, api_url: &Url) -> Option<(String,
 
 /// Best-effort enrichment for explicitly requested repositories. Discovery already
 /// supplies IDs from its listing responses and needs no additional API requests.
-pub(crate) async fn fetch_repository_id(
+pub(crate) fn fetch_repository_id(
     repo_url: &GitUrl,
     github_api_url: &Url,
     ignore_certs: bool,
@@ -1032,27 +1089,27 @@ pub(crate) async fn fetch_repository_id(
         return Ok(None);
     };
     let timeout = Duration::from_secs(5);
-    tokio::time::timeout(timeout, async {
-        let auth = GitHubAuth::from_env(github_api_url, ignore_certs)?;
+    let github_api_url = github_api_url.clone();
+    limits::timeout_sync(timeout, move || {
+        let auth = GitHubAuth::from_env(&github_api_url, ignore_certs)?;
         if !auth.allows_clone_host(&host) {
             return Ok(None);
         }
-        let client = reqwest::Client::builder()
+        let client = http_client::Client::builder()
             .danger_accept_invalid_certs(ignore_certs)
             .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(http_client::redirect::Policy::none())
             .build()
             .context("Failed to build GitHub repository metadata client")?;
-        let token = auth.token(&client).await?;
+        let token = auth.token(&client)?;
         let request = client.get(url).header("User-Agent", GLOBAL_USER_AGENT.as_str());
         let request = if let Some(token) = token { request.bearer_auth(token) } else { request };
         // Optional metadata must not inherit the discovery retry/rate-limit wait budget.
-        Ok(match crate::git_host::repository_id_response(request, "id").await? {
+        Ok(match crate::git_host::repository_id_response(request, "id")? {
             Some(crate::git_host::RepositoryId::Numeric(id)) => Some(id),
             _ => None,
         })
     })
-    .await
     .context("GitHub repository metadata lookup timed out")?
 }
 
@@ -1193,8 +1250,8 @@ impl ArtifactBudget {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn export_gist_detail(
-    client: &reqwest::Client,
+fn export_gist_detail(
+    client: &http_client::Client,
     api_base: &Url,
     auth: &GitHubAuth,
     host: &str,
@@ -1210,13 +1267,12 @@ async fn export_gist_detail(
         percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC).collect();
     let url =
         api_base.join(&format!("gists/{encoded_id}")).context("Failed to build GitHub gist URL")?;
-    let resp = github_get(client, url, auth, "fetching gist").await?;
+    let resp = github_get(client, url, auth, "fetching gist")?;
     if !resp.status().is_success() {
         return Ok(());
     }
     let detail_bytes =
-        crate::util::read_response_bytes_limited(resp, crate::util::ARTIFACT_RESPONSE_MAX_BYTES)
-            .await?;
+        crate::util::read_response_bytes_limited(resp, crate::util::ARTIFACT_RESPONSE_MAX_BYTES)?;
     let detail: Value = serde_json::from_slice(&detail_bytes)?;
     let gist_url = artifact_html_url(&detail, fallback_gist_url(host, id));
     let Some(files) = detail.get("files").and_then(|v| v.as_object()) else {
@@ -1246,20 +1302,16 @@ async fn export_gist_detail(
                     } else {
                         let resp_res = if raw_url.origin() == api_base.origin() {
                             github_get(client, raw_url, auth, "fetching truncated gist raw_url")
-                                .await
                         } else {
                             client
                                 .get(raw_url)
                                 .header("User-Agent", GLOBAL_USER_AGENT.as_str())
                                 .send()
-                                .await
                                 .map_err(anyhow::Error::from)
                         };
                         match resp_res {
                             Ok(r) if r.status().is_success() => {
-                                match crate::util::read_response_bytes_limited(r, per_file_cap)
-                                    .await
-                                {
+                                match crate::util::read_response_bytes_limited(r, per_file_cap) {
                                     Ok(raw_bytes) => Some(raw_bytes),
                                     Err(err) => {
                                         warn!(
@@ -1318,7 +1370,7 @@ async fn export_gist_detail(
     Ok(())
 }
 
-pub async fn fetch_repo_items(
+pub fn fetch_repo_items(
     repo_url: &GitUrl,
     github_api_url: &Url,
     ignore_certs: bool,
@@ -1327,10 +1379,10 @@ pub async fn fetch_repo_items(
 ) -> Result<Vec<PathBuf>> {
     let (host, owner, repo) = parse_repo(repo_url).context("invalid GitHub repo URL")?;
     let client = kingfisher_scanner::validation::limits::ResourceTimeout::resource_timeout(
-        reqwest::Client::builder(),
+        http_client::Client::builder(),
         std::time::Duration::from_secs(30),
     )
-    .redirect(reqwest::redirect::Policy::none())
+    .redirect(http_client::redirect::Policy::none())
     .danger_accept_invalid_certs(ignore_certs)
     .build()?;
     let api_base = normalize_api_base(github_api_url);
@@ -1354,15 +1406,14 @@ pub async fn fetch_repo_items(
             .append_pair("state", "all")
             .append_pair("per_page", "100")
             .append_pair("page", &page.to_string());
-        let resp = github_get(&client, url, &auth, "listing repository issues").await?;
+        let resp = github_get(&client, url, &auth, "listing repository issues")?;
         if !resp.status().is_success() {
             break;
         }
         let body = crate::util::read_response_bytes_limited(
             resp,
             crate::util::ARTIFACT_RESPONSE_MAX_BYTES,
-        )
-        .await?;
+        )?;
         let issues: Vec<Value> = serde_json::from_slice(&body)?;
         if issues.is_empty() {
             break;
@@ -1409,15 +1460,14 @@ pub async fn fetch_repo_items(
             .join(&format!("users/{owner}/gists"))
             .context("Failed to build GitHub user gists URL")?;
         url.query_pairs_mut().append_pair("per_page", "100").append_pair("page", &page.to_string());
-        let resp = github_get(&client, url, &auth, "listing user gists").await?;
+        let resp = github_get(&client, url, &auth, "listing user gists")?;
         if !resp.status().is_success() {
             break;
         }
         let body = crate::util::read_response_bytes_limited(
             resp,
             crate::util::ARTIFACT_RESPONSE_MAX_BYTES,
-        )
-        .await?;
+        )?;
         let gists: Vec<Value> = serde_json::from_slice(&body)?;
         if gists.is_empty() {
             break;
@@ -1440,8 +1490,7 @@ pub async fn fetch_repo_items(
                     &gists_dir,
                     datastore,
                     &mut budget,
-                )
-                .await?;
+                )?;
             }
         }
         if new_in_page == 0 {
@@ -1454,7 +1503,7 @@ pub async fn fetch_repo_items(
     }
 
     // Private gists for authenticated user if they own the repo
-    if !budget.exhausted && auth.token(&client).await?.is_some() {
+    if !budget.exhausted && auth.token(&client)?.is_some() {
         page = 1;
         let mut seen_auth_pages: HashSet<[u8; 32]> = HashSet::new();
         while page <= crate::util::ARTIFACT_MAX_PAGES && !budget.exhausted {
@@ -1463,15 +1512,14 @@ pub async fn fetch_repo_items(
             url.query_pairs_mut()
                 .append_pair("per_page", "100")
                 .append_pair("page", &page.to_string());
-            let resp = github_get(&client, url, &auth, "listing authenticated gists").await?;
+            let resp = github_get(&client, url, &auth, "listing authenticated gists")?;
             if !resp.status().is_success() {
                 break;
             }
             let body = crate::util::read_response_bytes_limited(
                 resp,
                 crate::util::ARTIFACT_RESPONSE_MAX_BYTES,
-            )
-            .await?;
+            )?;
             if !seen_auth_pages.insert(*blake3::hash(&body).as_bytes()) {
                 warn!(
                     "GitHub authenticated gists pagination repeated a previous page at page {page}; stopping"
@@ -1501,8 +1549,7 @@ pub async fn fetch_repo_items(
                         &gists_dir,
                         datastore,
                         &mut budget,
-                    )
-                    .await?;
+                    )?;
                 }
             }
             page += 1;
@@ -1524,7 +1571,7 @@ mod tests {
     #[test]
     fn repository_ids_preserve_numeric_values_and_allow_missing_metadata() {
         let id = 9_007_199_254_740_993_u64;
-        let repo: GitHubRepo = serde_json::from_value(json!({
+        let repo = GitHubRepo::from_value(json!({
             "id": id,
             "clone_url": "https://github.com/acme/repo.git",
             "fork": true,
@@ -1532,13 +1579,13 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(repo.id, Some(id));
-        let repo: GitHubRepo = serde_json::from_value(json!({
+        let repo = GitHubRepo::from_value(json!({
             "clone_url": "https://github.com/acme/repo.git", "fork": false
         }))
         .unwrap();
         assert_eq!(repo.id, None);
-        let event_repo: GitHubEventRepo =
-            serde_json::from_value(json!({"id": id, "name": "acme/repo"})).unwrap();
+        let event_repo =
+            GitHubEventRepo::from_value(json!({"id": id, "name": "acme/repo"})).unwrap();
         assert_eq!(event_repo.id, Some(id));
     }
 
@@ -1626,10 +1673,13 @@ mod tests {
                         GitUrl::from_str(&format!("{}/acme/repo.git", server.uri())).unwrap();
                     let id = tokio::time::timeout(
                         Duration::from_secs(2),
-                        fetch_repository_id(&repo, &api, false),
+                        tokio::task::spawn_blocking(move || {
+                            fetch_repository_id(&repo, &api, false)
+                        }),
                     )
                     .await
                     .expect("optional metadata must not wait for a rate-limit reset")
+                    .unwrap()
                     .unwrap();
                     assert_eq!(id, expected);
                 }
@@ -1654,7 +1704,7 @@ mod tests {
             .mount(&other)
             .await;
         let repo = GitUrl::from_str(&format!("{}/acme/repo.git", server.uri())).unwrap();
-        let id = temp_env::async_with_vars(
+        let id = temp_env::with_vars(
             [
                 ("KF_GITHUB_TOKEN", Some("repository-secret")),
                 ("KF_GITHUB_APP_ID", None),
@@ -1662,9 +1712,8 @@ mod tests {
                 ("KF_GITHUB_APP_PRIVATE_KEY", None),
                 ("KF_GITHUB_APP_PRIVATE_KEY_PATH", None),
             ],
-            fetch_repository_id(&repo, &Url::parse(&server.uri()).unwrap(), false),
+            || fetch_repository_id(&repo, &Url::parse(&server.uri()).unwrap(), false),
         )
-        .await
         .unwrap();
         assert_eq!(id, None);
         assert!(other.received_requests().await.unwrap().is_empty());
@@ -1707,7 +1756,7 @@ mod tests {
             exclude_repos: vec!["acme/skip".into()],
         };
         let mut emitted = Vec::new();
-        let urls = temp_env::async_with_vars(
+        let urls = temp_env::with_vars(
             [
                 ("KF_GITHUB_TOKEN", None::<&str>),
                 ("KF_GITHUB_APP_ID", None),
@@ -1715,18 +1764,19 @@ mod tests {
                 ("KF_GITHUB_APP_PRIVATE_KEY", None),
                 ("KF_GITHUB_APP_PRIVATE_KEY_PATH", None),
             ],
-            enumerate_repo_urls_with_metadata(
-                &specs,
-                Url::parse(&server.uri()).unwrap(),
-                false,
-                None,
-                &mut |url, id| {
-                    emitted.push((url.to_string(), id));
-                    Ok(())
-                },
-            ),
+            || {
+                enumerate_repo_urls_with_metadata(
+                    &specs,
+                    Url::parse(&server.uri()).unwrap(),
+                    false,
+                    None,
+                    &mut |url, id| {
+                        emitted.push((url.to_string(), id));
+                        Ok(())
+                    },
+                )
+            },
         )
-        .await
         .unwrap();
         assert_eq!(
             emitted,
@@ -1747,7 +1797,7 @@ mod tests {
             .map(|(name, id)| {
                 json!({
                     "type": "CreateEvent", "repo": {"name": name, "id": id},
-                    "payload": {"ref_type": "repository"},
+                    "payload": {"ref_type":"repository"},
                     "created_at": crate::util::format_rfc3339_secs(Timestamp::now())
                 })
             })
@@ -1758,7 +1808,7 @@ mod tests {
             .mount(&server)
             .await;
         let mut emitted = Vec::new();
-        let targets = temp_env::async_with_vars(
+        let targets = temp_env::with_vars(
             [
                 ("KF_GITHUB_TOKEN", None::<&str>),
                 ("KF_GITHUB_APP_ID", None),
@@ -1766,21 +1816,22 @@ mod tests {
                 ("KF_GITHUB_APP_PRIVATE_KEY", None),
                 ("KF_GITHUB_APP_PRIVATE_KEY_PATH", None),
             ],
-            enumerate_public_event_targets_with_metadata(
-                &["alice".into()],
-                24,
-                Url::parse(&server.uri()).unwrap(),
-                false,
-                &["acme/excluded".into()],
-                Some(1),
-                None,
-                &mut |repo, id| {
-                    emitted.push((repo.to_string(), id));
-                    Ok(())
-                },
-            ),
+            || {
+                enumerate_public_event_targets_with_metadata(
+                    &["alice".into()],
+                    24,
+                    Url::parse(&server.uri()).unwrap(),
+                    false,
+                    &["acme/excluded".into()],
+                    Some(1),
+                    None,
+                    &mut |repo, id| {
+                        emitted.push((repo.to_string(), id));
+                        Ok(())
+                    },
+                )
+            },
         )
-        .await
         .unwrap();
         assert_eq!(targets.len(), 1);
         assert_eq!(emitted, [(format!("{}/acme/first.git", server.uri()), 123)]);
@@ -1820,7 +1871,7 @@ mod tests {
                 exclude_repos: vec![],
             };
             let mut emitted = Vec::new();
-            let urls = temp_env::async_with_vars(
+            let urls = temp_env::with_vars(
                 [
                     ("KF_GITHUB_TOKEN", None::<&str>),
                     ("KF_GITHUB_APP_ID", None),
@@ -1828,30 +1879,31 @@ mod tests {
                     ("KF_GITHUB_APP_PRIVATE_KEY", None),
                     ("KF_GITHUB_APP_PRIVATE_KEY_PATH", None),
                 ],
-                enumerate_repo_urls_with_metadata(
-                    &specs,
-                    Url::parse(&server.uri()).unwrap(),
-                    false,
-                    None,
-                    &mut |url, id| {
-                        emitted.push((url.to_string(), id));
-                        Ok(())
-                    },
-                ),
+                || {
+                    enumerate_repo_urls_with_metadata(
+                        &specs,
+                        Url::parse(&server.uri()).unwrap(),
+                        false,
+                        None,
+                        &mut |url, id| {
+                            emitted.push((url.to_string(), id));
+                            Ok(())
+                        },
+                    )
+                },
             )
-            .await
             .unwrap();
             assert_eq!(urls, vec![expected_url.to_string()]);
             assert_eq!(emitted, vec![(expected_url.to_string(), expected_id)]);
         }
     }
 
-    async fn fetch_test_orgs(
-        client: &reqwest::Client,
+    fn fetch_test_orgs(
+        client: &http_client::Client,
         base: &Url,
         token: Option<&str>,
     ) -> Result<Vec<String>> {
-        temp_env::async_with_vars(
+        temp_env::with_vars(
             [
                 ("KF_GITHUB_TOKEN", token),
                 ("KF_GITHUB_APP_ID", None),
@@ -1859,12 +1911,11 @@ mod tests {
                 ("KF_GITHUB_APP_PRIVATE_KEY", None),
                 ("KF_GITHUB_APP_PRIVATE_KEY_PATH", None),
             ],
-            async {
+            || {
                 let auth = GitHubAuth::from_env(base, false)?;
-                fetch_github_orgs(client, base, &auth).await
+                fetch_github_orgs(client, base, &auth)
             },
         )
-        .await
     }
 
     #[tokio::test]
@@ -1899,7 +1950,7 @@ mod tests {
                     .await;
                 let base = Url::parse(&format!("{}/api/v3/", server.uri())).unwrap();
                 let result = if events {
-                    temp_env::async_with_vars(
+                    temp_env::with_vars(
                         [
                             ("KF_GITHUB_TOKEN", Some("pagination-secret")),
                             ("KF_GITHUB_APP_ID", None),
@@ -1907,21 +1958,21 @@ mod tests {
                             ("KF_GITHUB_APP_PRIVATE_KEY", None),
                             ("KF_GITHUB_APP_PRIVATE_KEY_PATH", None),
                         ],
-                        enumerate_public_event_targets(
-                            &["alice".into()],
-                            24,
-                            base,
-                            false,
-                            &[],
-                            None,
-                            None,
-                        ),
+                        || {
+                            enumerate_public_event_targets(
+                                &["alice".into()],
+                                24,
+                                base,
+                                false,
+                                &[],
+                                None,
+                                None,
+                            )
+                        },
                     )
-                    .await
                     .map(|_| ())
                 } else {
-                    fetch_test_orgs(&reqwest::Client::new(), &base, Some("pagination-secret"))
-                        .await
+                    fetch_test_orgs(&http_client::Client::new(), &base, Some("pagination-secret"))
                         .map(|_| ())
                 };
                 let error = result.unwrap_err();
@@ -1960,7 +2011,7 @@ mod tests {
             .mount(&server)
             .await;
         let base = Url::parse(&format!("{}/api/v3/", server.uri())).unwrap();
-        let organizations = fetch_test_orgs(&reqwest::Client::new(), &base, None).await.unwrap();
+        let organizations = fetch_test_orgs(&http_client::Client::new(), &base, None).unwrap();
         assert_eq!(organizations, ["first", "second"]);
     }
 
@@ -2020,7 +2071,7 @@ mod tests {
         let repo_url = GitUrl::from_str(&format!("{}/alice/repo.git", server.uri())).unwrap();
         let api_url = Url::parse(&format!("{}/api/v3/", server.uri())).unwrap();
 
-        let dirs = temp_env::async_with_vars(
+        let dirs = temp_env::with_vars(
             [
                 ("KF_GITHUB_TOKEN", None::<&str>),
                 ("KF_GITHUB_APP_ID", None),
@@ -2028,9 +2079,8 @@ mod tests {
                 ("KF_GITHUB_APP_PRIVATE_KEY", None),
                 ("KF_GITHUB_APP_PRIVATE_KEY_PATH", None),
             ],
-            fetch_repo_items(&repo_url, &api_url, false, dir.path(), &ds),
+            || fetch_repo_items(&repo_url, &api_url, false, dir.path(), &ds),
         )
-        .await
         .unwrap();
 
         assert_eq!(dirs.len(), 1);
@@ -2070,36 +2120,47 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn api_error_reporting_stops_at_its_body_prefix_without_draining_the_stream() {
-        use futures::StreamExt;
-        let stream =
-            futures::stream::once(std::future::ready(Ok::<_, std::io::Error>(vec![b'x'; 513])))
-                .chain(futures::stream::pending());
-        let response = http::Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .body(reqwest::Body::wrap_stream(stream))
-            .unwrap()
-            .into();
-        let error = tokio::time::timeout(
-            Duration::from_secs(10),
-            ensure_github_success(response, "testing bounded error reporting"),
-        )
-        .await
+    #[test]
+    fn api_error_reporting_stops_at_its_body_prefix_without_draining_the_stream() {
+        struct PrefixThenHang {
+            prefix: std::io::Cursor<Vec<u8>>,
+            rx: std::sync::mpsc::Receiver<()>,
+        }
+        impl std::io::Read for PrefixThenHang {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.prefix.read(dst)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                let _ = self.rx.recv();
+                Ok(0)
+            }
+        }
+        let (_hold, rx) = std::sync::mpsc::channel();
+        let response = http_client::Response::from_reader(
+            StatusCode::BAD_REQUEST,
+            HeaderMap::new(),
+            Url::parse("http://test.invalid/").unwrap(),
+            PrefixThenHang { prefix: std::io::Cursor::new(vec![b'x'; 513]), rx },
+        );
+        let error = limits::timeout_sync(Duration::from_secs(10), move || {
+            ensure_github_success(response, "testing bounded error reporting")
+        })
         .expect("error reporting must not drain an infinite body")
         .unwrap_err();
+        drop(_hold);
         assert!(error.to_string().contains("HTTP 400"));
         assert!(error.to_string().ends_with(&"x".repeat(512)));
     }
 
-    #[tokio::test]
-    async fn api_error_body_is_truncated_at_a_utf8_boundary() {
+    #[test]
+    fn api_error_body_is_truncated_at_a_utf8_boundary() {
         let response = http::Response::builder()
             .status(StatusCode::FORBIDDEN)
             .body(format!("{}é", "x".repeat(511)))
             .unwrap()
             .into();
-        let error = ensure_github_success(response, "testing error reporting").await.unwrap_err();
+        let error = ensure_github_success(response, "testing error reporting").unwrap_err();
         assert!(error.to_string().ends_with(&"x".repeat(511)));
     }
 
@@ -2191,7 +2252,7 @@ mod tests {
     fn github_next_link_parses_next_relation() {
         let mut headers = HeaderMap::new();
         headers.insert(
-            reqwest::header::LINK,
+            http::header::LINK,
             r#"<https://api.github.com/organizations?since=42>; rel="next", <https://api.github.com/organizations?since=1>; rel="first""#
                 .parse()
                 .unwrap(),
@@ -2205,7 +2266,7 @@ mod tests {
     fn github_next_link_returns_none_without_next_relation() {
         let mut headers = HeaderMap::new();
         headers.insert(
-            reqwest::header::LINK,
+            http::header::LINK,
             r#"<https://api.github.com/organizations?since=1>; rel="first""#.parse().unwrap(),
         );
 
