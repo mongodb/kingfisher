@@ -309,6 +309,35 @@ impl<'a> ValidationEngine<'a> {
         self
     }
 
+    #[cfg(feature = "__cli-internals")]
+    #[doc(hidden)]
+    pub fn cancel(self, cancel: Option<Arc<super::limits::CancelSignal>>) -> Self {
+        self.with_cancel(cancel)
+    }
+
+    fn with_attempt_cancel(&self, cancel: Arc<super::limits::CancelSignal>) -> Self {
+        Self {
+            client: self.client,
+            credential_uri_client: self.credential_uri_client,
+            parser: self.parser,
+            timeout: self.timeout,
+            retries: self.retries,
+            http_fallbacks: self.http_fallbacks,
+            http_request_gate: self.http_request_gate,
+            max_response_bytes: self.max_response_bytes,
+            allow_internal_ips: self.allow_internal_ips,
+            use_lax_tls: self.use_lax_tls,
+            oauth2_tokens: self.oauth2_tokens.clone(),
+            host_scheduler: self.host_scheduler.clone(),
+            cancel: Some(cancel),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        super::limits::is_current_cancelled()
+            || self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+    }
+
     fn to_owned_config(
         &self,
         cancel: Option<Arc<super::limits::CancelSignal>>,
@@ -415,17 +444,20 @@ impl<'a> ValidationEngine<'a> {
         let _close_queue = CloseQueueOnDrop(&queue);
         let worker_queue = Arc::clone(&queue);
         let worker_queue_panic = Arc::clone(&queue);
+        let worker_cancel = owned.cancel.clone();
         std::thread::spawn(move || {
             super::limits::set_worker_deadline(deadline);
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let channel_gate = ChannelGate(Arc::clone(&worker_queue));
-                let result = owned.as_engine(Some(&channel_gate)).validate_direct_sync(
-                    &rule_owned,
-                    &globals_owned,
-                    deadline,
-                );
-                (worker_queue, result)
-            }));
+            let outcome = super::limits::with_cancel_scope(worker_cancel, || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let channel_gate = ChannelGate(Arc::clone(&worker_queue));
+                    let result = owned.as_engine(Some(&channel_gate)).validate_direct_sync(
+                        &rule_owned,
+                        &globals_owned,
+                        deadline,
+                    );
+                    (worker_queue, result)
+                }))
+            });
             match outcome {
                 Ok((q, result)) => {
                     let _ = q.push(GateWorkerEvent::Done(Box::new(result)));
@@ -459,21 +491,32 @@ impl<'a> ValidationEngine<'a> {
             Ok(validation) => validation,
             Err(result) => return *result,
         };
+        let (attempt_cancel, _parent_guard) = match &self.cancel {
+            Some(parent) => super::limits::CancelSignal::child_of(parent),
+            None => (super::limits::CancelSignal::new_ephemeral(), None),
+        };
+        if attempt_cancel.is_cancelled() {
+            return ValidationResult::unavailable(ValidationReason::RequestFailed);
+        }
         let policy = self.network_limits();
         let timeout = self.timeout.unwrap_or_default();
         if timeout.is_zero() || policy.no_timeouts {
-            return policy.sync_scope(|| self.dispatch(rule, validation, globals, None));
+            let engine = self.with_attempt_cancel(Arc::clone(&attempt_cancel));
+            return super::limits::with_cancel_scope(Some(attempt_cancel), || {
+                policy.sync_scope(|| engine.dispatch(rule, validation, globals, None))
+            });
         }
         let deadline = super::limits::bounded_deadline(Some(Instant::now() + timeout));
-        let cancel = self.cancel.clone().unwrap_or_default();
-        let owned = self.to_owned_config(Some(Arc::clone(&cancel)));
+        let owned = self.to_owned_config(Some(Arc::clone(&attempt_cancel)));
         let rule_owned = rule.clone();
         let globals_owned = globals.clone();
+        let parent_cancel = self.cancel.as_ref();
         let Some(gate) = self.http_request_gate else {
             return policy.sync_scope(|| {
-                match super::limits::run_with_timeout_and_cancel(
+                match super::limits::run_with_timeout_and_cancel_ext(
                     deadline,
-                    Some(&cancel),
+                    Some(&attempt_cancel),
+                    parent_cancel.is_some(),
                     move || {
                         let validation = rule_owned
                             .syntax()
@@ -490,7 +533,7 @@ impl<'a> ValidationEngine<'a> {
                 ) {
                     Ok(result) => result,
                     Err(super::limits::WaitAbort::TimedOut) => {
-                        cancel.cancel();
+                        attempt_cancel.cancel();
                         ValidationResult::unavailable(ValidationReason::DeadlineExceeded)
                     }
                     Err(super::limits::WaitAbort::Cancelled) => {
@@ -501,19 +544,29 @@ impl<'a> ValidationEngine<'a> {
         };
         let queue = Arc::new(GateEventQueue::new());
         let _close_queue = CloseQueueOnDrop(&queue);
+        let close_on_cancel_queue = Arc::clone(&queue);
+        let _cancel_queue_guard = attempt_cancel.register_wakeup(move || {
+            close_on_cancel_queue.close();
+        });
+        if attempt_cancel.is_cancelled() {
+            return ValidationResult::unavailable(ValidationReason::RequestFailed);
+        }
         let worker_queue = Arc::clone(&queue);
         let worker_queue_panic = Arc::clone(&queue);
-        std::thread::spawn(move || {
+        let worker_cancel = Arc::clone(&attempt_cancel);
+        let handle = std::thread::spawn(move || {
             super::limits::set_worker_deadline(deadline);
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let channel_gate = ChannelGate(Arc::clone(&worker_queue));
-                let result = owned.as_engine(Some(&channel_gate)).validate_direct_sync(
-                    &rule_owned,
-                    &globals_owned,
-                    deadline,
-                );
-                (worker_queue, result)
-            }));
+            let outcome = super::limits::with_cancel_scope(Some(worker_cancel), || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let channel_gate = ChannelGate(Arc::clone(&worker_queue));
+                    let result = owned.as_engine(Some(&channel_gate)).validate_direct_sync(
+                        &rule_owned,
+                        &globals_owned,
+                        deadline,
+                    );
+                    (worker_queue, result)
+                }))
+            });
             match outcome {
                 Ok((q, result)) => {
                     let _ = q.push(GateWorkerEvent::Done(Box::new(result)));
@@ -523,26 +576,53 @@ impl<'a> ValidationEngine<'a> {
                 }
             }
         });
-        policy.sync_scope(|| {
-            loop {
-                let Some(event) = queue.recv_until(deadline) else {
-                    cancel.cancel();
-                    return ValidationResult::unavailable(ValidationReason::DeadlineExceeded);
-                };
-                match event {
-                    GateWorkerEvent::Done(result) => return *result,
-                    GateWorkerEvent::Panicked(payload) => std::panic::resume_unwind(payload),
-                    GateWorkerEvent::Gate(reply) => {
-                        if !gate.wait_sync_until(deadline) {
-                            cancel.cancel();
-                            return ValidationResult::unavailable(
-                                ValidationReason::DeadlineExceeded,
-                            );
+        super::limits::with_cancel_scope(Some(Arc::clone(&attempt_cancel)), || {
+            policy.sync_scope(|| {
+                loop {
+                    if attempt_cancel.is_cancelled() {
+                        queue.close();
+                        if parent_cancel.is_some() {
+                            let _ = handle.join();
                         }
-                        let _ = reply.send(());
+                        return ValidationResult::unavailable(ValidationReason::RequestFailed);
+                    }
+                    let Some(event) = queue.recv_until(deadline) else {
+                        attempt_cancel.cancel();
+                        queue.close();
+                        if parent_cancel.is_some_and(|p| p.is_cancelled()) {
+                            let _ = handle.join();
+                            return ValidationResult::unavailable(ValidationReason::RequestFailed);
+                        }
+                        return ValidationResult::unavailable(ValidationReason::DeadlineExceeded);
+                    };
+                    match event {
+                        GateWorkerEvent::Done(result) => {
+                            let _ = handle.join();
+                            return *result;
+                        }
+                        GateWorkerEvent::Panicked(payload) => {
+                            let _ = handle.join();
+                            std::panic::resume_unwind(payload);
+                        }
+                        GateWorkerEvent::Gate(reply) => {
+                            if !gate.wait_sync_until(deadline) {
+                                attempt_cancel.cancel();
+                                queue.close();
+                                if parent_cancel.is_some_and(|p| p.is_cancelled()) {
+                                    let _ = handle.join();
+                                    return ValidationResult::unavailable(
+                                        ValidationReason::RequestFailed,
+                                    );
+                                }
+                                return ValidationResult::unavailable(
+                                    ValidationReason::DeadlineExceeded,
+                                );
+                            }
+                            let _ = reply.send(());
+                        }
                     }
                 }
-            }
+            })
         })
     }
 
@@ -737,6 +817,9 @@ impl<'a> ValidationEngine<'a> {
         let mut inactive = None;
         let mut inconclusive = None;
         for (index, (id, config)) in configurations.iter().enumerate() {
+            if self.is_cancelled() {
+                return ValidationResult::unavailable(ValidationReason::RequestFailed);
+            }
             if remaining_budget(deadline).is_none() {
                 return ValidationResult::unavailable(ValidationReason::DeadlineExceeded);
             }
@@ -810,12 +893,18 @@ impl<'a> ValidationEngine<'a> {
         deadline: Option<Instant>,
     ) -> (ValidationResult, bool) {
         for attempt in 0..=self.retries {
+            if self.is_cancelled() {
+                return (ValidationResult::unavailable(ValidationReason::RequestFailed), true);
+            }
             let Some(request_timeout) = remaining_budget(deadline) else {
                 return (ValidationResult::unavailable(ValidationReason::DeadlineExceeded), true);
             };
             // Rebuild multipart requests rather than cloning their non-cloneable stream.
             let (result, fast_failed, deadline_exhausted) =
                 self.http_once(config, url_template, globals, request_timeout, deadline);
+            if self.is_cancelled() {
+                return (ValidationResult::unavailable(ValidationReason::RequestFailed), true);
+            }
             if deadline_exhausted {
                 return (result, true);
             }
@@ -836,7 +925,9 @@ impl<'a> ValidationEngine<'a> {
             {
                 return (ValidationResult::unavailable(ValidationReason::DeadlineExceeded), true);
             }
-            std::thread::sleep(backoff);
+            if !super::limits::sleep_until_cancellable(Instant::now() + backoff) {
+                return (ValidationResult::unavailable(ValidationReason::RequestFailed), true);
+            }
         }
         unreachable!("the inclusive retry range always executes")
     }
@@ -981,8 +1072,15 @@ impl<'a> ValidationEngine<'a> {
             builder = builder.header(header::CONTENT_TYPE, content_type).body(body);
         }
         if let Some(gate) = self.http_request_gate
-            && !gate.wait_sync_until(None)
+            && !gate.wait_sync_until(deadline)
         {
+            if self.is_cancelled() {
+                return (
+                    ValidationResult::unavailable(ValidationReason::RequestFailed),
+                    true,
+                    true,
+                );
+            }
             return (
                 ValidationResult::unavailable(ValidationReason::DeadlineExceeded),
                 false,
@@ -1041,6 +1139,13 @@ impl<'a> ValidationEngine<'a> {
                 ok
             }
             Err(FetchError::Send(error)) => {
+                if self.is_cancelled() {
+                    return (
+                        ValidationResult::unavailable(ValidationReason::RequestFailed),
+                        true,
+                        true,
+                    );
+                }
                 let tripped = if let Some(scheduler) = &self.host_scheduler {
                     scheduler.record_http_error(&url, &error);
                     !scheduler.check_host(&url)
@@ -1076,6 +1181,13 @@ impl<'a> ValidationEngine<'a> {
                 );
             }
             Err(FetchError::Body(status, error)) => {
+                if self.is_cancelled() {
+                    return (
+                        ValidationResult::unavailable(ValidationReason::RequestFailed),
+                        true,
+                        true,
+                    );
+                }
                 if let Some(scheduler) = &self.host_scheduler {
                     scheduler.record_success(&url);
                 }

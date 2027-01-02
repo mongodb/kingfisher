@@ -3,7 +3,7 @@
 //! A scope follows the future across executor threads. Spawned threads/tasks must be
 //! scoped explicitly; unrelated concurrent callers retain their own defaults.
 use std::{
-    cell::{Cell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
     cmp::Reverse,
     collections::{BinaryHeap, VecDeque},
     fmt,
@@ -1256,14 +1256,17 @@ struct CancelState {
     waiters: Vec<(u64, Box<dyn FnOnce() + Send>)>,
 }
 
-/// Cooperative cancellation signal shared between an async wrapper and its
-/// blocking synchronous worker thread(s).
+/// Cooperative cancellation signal shared between an async wrapper or
+/// coordinator and its blocking synchronous worker thread(s).
+#[doc(hidden)]
 #[derive(Default)]
-pub(crate) struct CancelSignal {
+pub struct CancelSignal {
+    ephemeral: bool,
     state: Mutex<CancelState>,
 }
 
-pub(crate) struct CancelWaiterGuard<'a> {
+#[doc(hidden)]
+pub struct CancelWaiterGuard<'a> {
     signal: &'a CancelSignal,
     id: u64,
 }
@@ -1275,17 +1278,35 @@ impl Drop for CancelWaiterGuard<'_> {
 }
 
 impl CancelSignal {
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
+    pub(crate) fn new_ephemeral() -> Arc<Self> {
+        Arc::new(Self { ephemeral: true, state: Mutex::default() })
+    }
+
+    /// Create a short-lived child signal that cancels when `parent` cancels
+    /// without propagating local timeouts back to `parent`.
+    pub(crate) fn child_of(parent: &Arc<Self>) -> (Arc<Self>, Option<CancelWaiterGuard<'_>>) {
+        let child = Self::new_ephemeral();
+        let child_for_parent = Arc::clone(&child);
+        match parent.register_wakeup(move || child_for_parent.cancel()) {
+            Some(guard) => (child, Some(guard)),
+            None => {
+                child.cancel();
+                (child, None)
+            }
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
         self.state.lock().cancelled
     }
 
     /// Register a wakeup closure that acquires the waiter's own condition-variable
     /// mutex before calling `notify_all()`, eliminating lost-wakeup races.
-    pub(crate) fn register_wakeup(
+    pub fn register_wakeup(
         &self,
         wake: impl FnOnce() + Send + 'static,
     ) -> Option<CancelWaiterGuard<'_>> {
@@ -1299,7 +1320,22 @@ impl CancelSignal {
         Some(CancelWaiterGuard { signal: self, id })
     }
 
-    pub(crate) fn cancel(&self) {
+    /// Register a wakeup that stays active for the lifetime of an ephemeral
+    /// per-attempt signal (returns `false` if already cancelled).
+    pub(crate) fn register_attempt_wakeup(&self, wake: impl FnOnce() + Send + 'static) -> bool {
+        let mut state = self.state.lock();
+        if state.cancelled {
+            return false;
+        }
+        if self.ephemeral {
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            state.waiters.push((id, Box::new(wake)));
+        }
+        true
+    }
+
+    pub fn cancel(&self) {
         let waiters = {
             let mut state = self.state.lock();
             state.cancelled = true;
@@ -1309,6 +1345,75 @@ impl CancelSignal {
             wake();
         }
     }
+}
+
+thread_local! {
+    static WORKER_CANCEL: RefCell<Option<Arc<CancelSignal>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn current_cancel_signal() -> Option<Arc<CancelSignal>> {
+    WORKER_CANCEL.with(|cell| cell.borrow().clone())
+}
+
+#[doc(hidden)]
+pub fn is_current_cancelled() -> bool {
+    WORKER_CANCEL.with(|cell| cell.borrow().as_ref().is_some_and(|c| c.is_cancelled()))
+}
+
+#[doc(hidden)]
+pub fn with_cancel_scope<R>(cancel: Option<Arc<CancelSignal>>, work: impl FnOnce() -> R) -> R {
+    struct CancelScopeGuard(Option<Arc<CancelSignal>>);
+    impl Drop for CancelScopeGuard {
+        fn drop(&mut self) {
+            WORKER_CANCEL.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = WORKER_CANCEL.with(|cell| cell.replace(cancel));
+    let _guard = CancelScopeGuard(previous);
+    work()
+}
+
+/// Sleep until `target` unless the active thread-local [`CancelSignal`] fires first.
+/// Returns `true` if `target` was reached, or `false` if cancelled.
+#[doc(hidden)]
+pub fn sleep_until_cancellable(target: Instant) -> bool {
+    let Some(signal) = current_cancel_signal() else {
+        if let Some(rem) = target.checked_duration_since(Instant::now()) {
+            std::thread::sleep(rem);
+        }
+        return true;
+    };
+    sleep_until_with_cancel(target, &signal)
+}
+
+pub(crate) fn sleep_until_with_cancel(target: Instant, signal: &Arc<CancelSignal>) -> bool {
+    if signal.is_cancelled() {
+        return false;
+    }
+    if Instant::now() >= target {
+        return true;
+    }
+    let woken = Arc::new(Mutex::new(false));
+    let cv = Arc::new(Condvar::new());
+    let wake_flag = Arc::clone(&woken);
+    let wake_cv = Arc::clone(&cv);
+    let Some(_guard) = signal.register_wakeup(move || {
+        let mut g = wake_flag.lock();
+        *g = true;
+        wake_cv.notify_all();
+    }) else {
+        return false;
+    };
+    let mut guard = woken.lock();
+    while !*guard {
+        if signal.is_cancelled() {
+            return false;
+        }
+        if cv.wait_until(&mut guard, target).timed_out() {
+            return !signal.is_cancelled();
+        }
+    }
+    false
 }
 
 pub(crate) struct CancelOnDrop(pub(crate) Arc<CancelSignal>);
@@ -1323,6 +1428,7 @@ impl Drop for CancelOnDrop {
 fn run_with_timeout_and_cancel_erased(
     deadline: Option<Instant>,
     cancel: Option<&Arc<CancelSignal>>,
+    join_on_cancel: bool,
     work: Box<dyn FnOnce() + Send>,
 ) -> Result<(), WaitAbort> {
     if cancel.is_some_and(|c| c.is_cancelled()) {
@@ -1351,34 +1457,52 @@ fn run_with_timeout_and_cancel_erased(
     };
     let worker_slot = Arc::clone(&slot);
     let worker_cv = Arc::clone(&cv);
-    std::thread::spawn(move || {
+    let worker_cancel = cancel.cloned();
+    let handle = std::thread::spawn(move || {
         set_worker_deadline(deadline);
-        let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || policy.sync_scope(work)));
+        let outcome = with_cancel_scope(worker_cancel, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || policy.sync_scope(work)))
+        });
         *worker_slot.lock() = Some(outcome);
         worker_cv.notify_all();
     });
     let mut guard = slot.lock();
     loop {
         if let Some(outcome) = guard.take() {
+            drop(guard);
+            drop(_waiter);
+            let _ = handle.join();
             return match outcome {
                 Ok(()) => Ok(()),
                 Err(payload) => std::panic::resume_unwind(payload),
             };
         }
         if cancel.is_some_and(|c| c.is_cancelled()) {
+            drop(guard);
+            drop(_waiter);
+            if join_on_cancel {
+                let _ = handle.join();
+            }
             return Err(WaitAbort::Cancelled);
         }
         match deadline {
             Some(deadline) => {
                 if cv.wait_until(&mut guard, deadline).timed_out() {
                     if let Some(outcome) = guard.take() {
+                        drop(guard);
+                        drop(_waiter);
+                        let _ = handle.join();
                         return match outcome {
                             Ok(()) => Ok(()),
                             Err(payload) => std::panic::resume_unwind(payload),
                         };
                     }
                     if cancel.is_some_and(|c| c.is_cancelled()) {
+                        drop(guard);
+                        drop(_waiter);
+                        if join_on_cancel {
+                            let _ = handle.join();
+                        }
                         return Err(WaitAbort::Cancelled);
                     }
                     return Err(WaitAbort::TimedOut);
@@ -1396,6 +1520,15 @@ pub(crate) fn run_with_timeout_and_cancel<T: Send + 'static>(
     cancel: Option<&Arc<CancelSignal>>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, WaitAbort> {
+    run_with_timeout_and_cancel_ext(deadline, cancel, false, work)
+}
+
+pub(crate) fn run_with_timeout_and_cancel_ext<T: Send + 'static>(
+    deadline: Option<Instant>,
+    cancel: Option<&Arc<CancelSignal>>,
+    join_on_cancel: bool,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, WaitAbort> {
     if deadline.is_none() && cancel.is_none() {
         return Ok(work());
     }
@@ -1404,6 +1537,7 @@ pub(crate) fn run_with_timeout_and_cancel<T: Send + 'static>(
     run_with_timeout_and_cancel_erased(
         deadline,
         cancel,
+        join_on_cancel,
         Box::new(move || {
             let value = work();
             *worker_slot.lock() = Some(value);

@@ -231,7 +231,7 @@ fn read_path(r: &mut dyn Read) -> Result<PathBuf> {
     {
         use std::os::windows::ffi::OsStringExt as _;
         let bytes = read_bytes(r)?;
-        ensure!(bytes.len() % 2 == 0, "Invalid UTF-16 path length in spill");
+        anyhow::ensure!(bytes.len() % 2 == 0, "Invalid UTF-16 path length in spill");
         let units: Vec<u16> =
             bytes.chunks_exact(2).map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]])).collect();
         Ok(PathBuf::from(std::ffi::OsString::from_wide(&units)))

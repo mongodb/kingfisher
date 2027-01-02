@@ -709,22 +709,48 @@ impl InFlightValidation {
         self.condvar.notify_all();
     }
 
-    fn wait_until(&self, deadline: Option<Instant>) -> bool {
+    fn wait_until_or_cancel(
+        self: &Arc<Self>,
+        deadline: Option<Instant>,
+        cancel: Option<&Arc<kingfisher_scanner::__cli_internals::validation_cancel::CancelSignal>>,
+    ) -> Result<bool, ValidationAbort> {
         if self.completed.load(Ordering::Acquire) {
-            return true;
+            return Ok(true);
         }
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(ValidationAbort::Canceled);
+        }
+        let _cancel_guard = match cancel {
+            Some(signal) => {
+                let this = Arc::clone(self);
+                match signal.register_wakeup(move || {
+                    let _g = this.state.lock();
+                    this.condvar.notify_all();
+                }) {
+                    Some(guard) => Some(guard),
+                    None => return Err(ValidationAbort::Canceled),
+                }
+            }
+            None => None,
+        };
         let mut guard = self.state.lock();
         while !*guard {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err(ValidationAbort::Canceled);
+            }
             match deadline {
                 Some(d) => {
                     if self.condvar.wait_until(&mut guard, d).timed_out() {
-                        return *guard;
+                        if cancel.is_some_and(|c| c.is_cancelled()) {
+                            return Err(ValidationAbort::Canceled);
+                        }
+                        return Ok(*guard);
                     }
                 }
                 None => self.condvar.wait(&mut guard),
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -970,7 +996,6 @@ pub(crate) fn validate_scan_match(
         validation_timeout,
         validation_retries,
         rate_limiter,
-        None,
         provider_endpoints,
         max_body_len,
         None,
@@ -986,86 +1011,85 @@ pub(crate) fn validate_scan_match_with_cancel(
     validation_timeout: Duration,
     validation_retries: u32,
     rate_limiter: Option<&crate::validation_rate_limit::ValidationRateLimiter>,
-    rate_limiter_arc: Option<Arc<crate::validation_rate_limit::ValidationRateLimiter>>,
     provider_endpoints: &ProviderEndpointOverrides,
     max_body_len: usize,
-    cancel: Option<&crossbeam_channel::Receiver<()>>,
+    cancel: Option<&Arc<kingfisher_scanner::__cli_internals::validation_cancel::CancelSignal>>,
 ) {
-    if cancel.is_some_and(is_cancel_signaled) {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
         return;
     }
     // Cover ordinary checks and candidate searches alike, including cache and
     // rate-limit waits before the shared engine starts the provider request.
-    NetworkLimits {
-        no_timeouts: validation_timeout.is_zero(),
-        unlimited_response: clients.unlimited_response,
-        unlimited_results: clients.unlimited_results,
-    }
-    .sync_scope(|| {
-        if candidates::ready_with_fallbacks(m, clients.http_fallbacks) {
-            candidates::run(m, validation_timeout, |mut attempt, remaining| {
-                // Preserve endpoint inputs for generated commands on cache hits as well
-                // as misses. Fixed validation URLs may still use these in headers/body.
-                let mut globals = Object::new();
-                populate_globals_from_captures(
-                    &mut globals,
-                    &utils::process_captures(&attempt.captures),
-                );
-                for dep in attempt.rule.syntax().depends_on_rule.iter().flatten() {
-                    let name = dep.variable.to_uppercase();
-                    if name != "TOKEN"
-                        && let Some(value) = attempt.dependent_captures.get(&name)
-                    {
-                        globals.insert(name, Value::scalar(value.clone()));
-                    }
-                }
-                hydrate_endpoint_globals_for_rule(attempt.rule.id(), &mut globals);
-                provider_endpoints.apply_scan_overrides(&mut globals);
-                for name in endpoint_var_names() {
-                    if let Some(value) = globals.get(*name).and_then(|v| v.as_scalar()) {
+    kingfisher_scanner::__cli_internals::validation_cancel::with_cancel_scope(
+        cancel.cloned(),
+        || {
+            NetworkLimits {
+                no_timeouts: validation_timeout.is_zero(),
+                unlimited_response: clients.unlimited_response,
+                unlimited_results: clients.unlimited_results,
+            }
+            .sync_scope(|| {
+                if candidates::ready_with_fallbacks(m, clients.http_fallbacks) {
+                    candidates::run(m, validation_timeout, |mut attempt, remaining| {
+                        // Preserve endpoint inputs for generated commands on cache hits as well
+                        // as misses. Fixed validation URLs may still use these in headers/body.
+                        let mut globals = Object::new();
+                        populate_globals_from_captures(
+                            &mut globals,
+                            &utils::process_captures(&attempt.captures),
+                        );
+                        for dep in attempt.rule.syntax().depends_on_rule.iter().flatten() {
+                            let name = dep.variable.to_uppercase();
+                            if name != "TOKEN"
+                                && let Some(value) = attempt.dependent_captures.get(&name)
+                            {
+                                globals.insert(name, Value::scalar(value.clone()));
+                            }
+                        }
+                        hydrate_endpoint_globals_for_rule(attempt.rule.id(), &mut globals);
+                        provider_endpoints.apply_scan_overrides(&mut globals);
+                        for name in endpoint_var_names() {
+                            if let Some(value) = globals.get(*name).and_then(|v| v.as_scalar()) {
+                                attempt
+                                    .dependent_captures
+                                    .entry((*name).to_string())
+                                    .or_insert_with(|| value.to_kstr().to_string());
+                            }
+                        }
+                        validate_resolved_match(
+                            &mut attempt,
+                            parser,
+                            clients,
+                            missing_dependencies,
+                            remaining,
+                            validation_retries,
+                            rate_limiter,
+                            provider_endpoints,
+                            max_body_len,
+                            cancel,
+                        );
                         attempt
-                            .dependent_captures
-                            .entry((*name).to_string())
-                            .or_insert_with(|| value.to_kstr().to_string());
-                    }
+                    });
+                } else {
+                    validate_resolved_match(
+                        m,
+                        parser,
+                        clients,
+                        missing_dependencies,
+                        validation_timeout,
+                        validation_retries,
+                        rate_limiter,
+                        provider_endpoints,
+                        max_body_len,
+                        cancel,
+                    );
                 }
-                validate_resolved_match(
-                    &mut attempt,
-                    parser,
-                    clients,
-                    missing_dependencies,
-                    remaining,
-                    validation_retries,
-                    rate_limiter,
-                    rate_limiter_arc.clone(),
-                    provider_endpoints,
-                    max_body_len,
-                    cancel,
-                );
-                attempt
             });
-        } else {
-            validate_resolved_match(
-                m,
-                parser,
-                clients,
-                missing_dependencies,
-                validation_timeout,
-                validation_retries,
-                rate_limiter,
-                rate_limiter_arc,
-                provider_endpoints,
-                max_body_len,
-                cancel,
-            );
-        }
-    });
+        },
+    );
 }
 
-fn is_cancel_signaled(cancel: &crossbeam_channel::Receiver<()>) -> bool {
-    !matches!(cancel.try_recv(), Err(crossbeam_channel::TryRecvError::Empty))
-}
-
+#[derive(Debug)]
 enum ValidationAbort {
     TimedOut,
     Canceled,
@@ -1081,12 +1105,11 @@ fn validate_resolved_match(
     validation_timeout: Duration,
     validation_retries: u32,
     rate_limiter: Option<&crate::validation_rate_limit::ValidationRateLimiter>,
-    rate_limiter_arc: Option<Arc<crate::validation_rate_limit::ValidationRateLimiter>>,
     provider_endpoints: &ProviderEndpointOverrides,
     max_body_len: usize,
-    cancel: Option<&crossbeam_channel::Receiver<()>>,
+    cancel: Option<&Arc<kingfisher_scanner::__cli_internals::validation_cancel::CancelSignal>>,
 ) {
-    if cancel.is_some_and(is_cancel_signaled) {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
         return;
     }
     if matches!(m.rule.syntax().validation, Some(Validation::Betterleaks(_)))
@@ -1129,7 +1152,6 @@ fn validate_resolved_match(
             deadline,
             validation_retries,
             rate_limiter,
-            rate_limiter_arc,
             provider_endpoints,
             max_body_len,
             cancel,
@@ -1184,10 +1206,9 @@ fn timed_validate_single_match(
     deadline: Option<Instant>,
     validation_retries: u32,
     rate_limiter: Option<&crate::validation_rate_limit::ValidationRateLimiter>,
-    rate_limiter_arc: Option<Arc<crate::validation_rate_limit::ValidationRateLimiter>>,
     provider_endpoints: &ProviderEndpointOverrides,
     max_body_len: usize,
-    cancel: Option<&crossbeam_channel::Receiver<()>>,
+    cancel: Option<&Arc<kingfisher_scanner::__cli_internals::validation_cancel::CancelSignal>>,
 ) -> Result<(), ValidationAbort> {
     // Select the appropriate HTTP client based on rule's TLS mode and internal-IP policy
     let rule_tls_mode = m.rule.tls_mode();
@@ -1256,10 +1277,7 @@ fn timed_validate_single_match(
             }
             break;
         };
-        if cancel.is_some_and(is_cancel_signaled) {
-            return Err(ValidationAbort::Canceled);
-        }
-        if !wait.wait_until(deadline) {
+        if !wait.wait_until_or_cancel(deadline, cancel)? {
             return Err(ValidationAbort::TimedOut);
         }
         // Owner finished. Re-check VALIDATION_CACHE on the next iteration; if
@@ -1365,8 +1383,15 @@ fn timed_validate_single_match(
             && !matches!(validation, Validation::Http(_) | Validation::Betterleaks(_))
             && !limiter.wait_for_rule_until(m.rule.id(), deadline)
         {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err(ValidationAbort::Canceled);
+            }
             return Err(ValidationAbort::TimedOut);
         }
+    }
+
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(ValidationAbort::Canceled);
     }
 
     let remaining_timeout = match deadline {
@@ -1377,89 +1402,29 @@ fn timed_validate_single_match(
         None => Duration::ZERO,
     };
 
-    let mut result =
-        if let Some(cancel_rx) = cancel {
-            if is_cancel_signaled(cancel_rx) {
-                return Err(ValidationAbort::Canceled);
-            }
-            let client = client.clone();
-            let cred_uri_client =
-                clients.credential_uri_client_policy(rule_tls_mode, allow_internal_ips).clone();
-            let parser = parser.clone();
-            let oauth2_tokens = clients.oauth2_tokens.clone();
-            let host_scheduler = clients.host_scheduler.clone();
-            let http_fallbacks = clients.http_fallbacks;
-            let max_response_bytes = if clients.unlimited_response { 0 } else { 1 << 20 };
-            let rule = Arc::clone(&m.rule);
-            let globals_owned = globals;
-            let policy = NetworkLimits::current();
-            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
-            std::thread::spawn(move || {
-                let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    policy.sync_scope(|| {
-                        let http_gate =
-                            rate_limiter_arc.as_ref().map(|limiter| limiter.http_gate(rule.id()));
-                        kingfisher_scanner::validation::ValidationEngine::new(&client, &parser)
-                            .oauth2_token_cache(oauth2_tokens)
-                            .host_scheduler(host_scheduler)
-                            .credential_uri_client(&cred_uri_client)
-                            .timeout(remaining_timeout)
-                            .retries(validation_retries)
-                            .http_fallbacks(http_fallbacks)
-                            .http_request_gate(http_gate.as_ref().map(|gate| {
-                                gate as &dyn kingfisher_scanner::validation::engine::HttpRequestGate
-                            }))
-                            .max_response_bytes(max_response_bytes)
-                            .allow_internal_ips(allow_internal_ips)
-                            .use_lax_tls(use_lax_tls)
-                            .validate_sync(&rule, &globals_owned)
-                    })
-                }));
-                let _ = done_tx.send(outcome);
-            });
-            let timeout_rx = deadline
-                .map(|d| crossbeam_channel::after(d.saturating_duration_since(Instant::now())));
-            let outcome = if let Some(timeout_rx) = timeout_rx {
-                crossbeam_channel::select_biased! {
-                    recv(done_rx) -> res => match res {
-                        Ok(outcome) => outcome,
-                        Err(_) => return Err(ValidationAbort::Canceled),
-                    },
-                    recv(cancel_rx) -> _ => return Err(ValidationAbort::Canceled),
-                    recv(timeout_rx) -> _ => return Err(ValidationAbort::TimedOut),
-                }
-            } else {
-                crossbeam_channel::select_biased! {
-                    recv(done_rx) -> res => match res {
-                        Ok(outcome) => outcome,
-                        Err(_) => return Err(ValidationAbort::Canceled),
-                    },
-                    recv(cancel_rx) -> _ => return Err(ValidationAbort::Canceled),
-                }
-            };
-            match outcome {
-                Ok(res) => res,
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        } else {
-            let http_gate = rate_limiter.map(|limiter| limiter.http_gate(m.rule.id()));
-            kingfisher_scanner::validation::ValidationEngine::new(client, parser)
-                .oauth2_token_cache(clients.oauth2_tokens.clone())
-                .host_scheduler(clients.host_scheduler.clone())
-                .credential_uri_client(
-                    clients.credential_uri_client_policy(rule_tls_mode, allow_internal_ips),
-                )
-                .timeout(remaining_timeout)
-                .retries(validation_retries)
-                .http_fallbacks(clients.http_fallbacks)
-                .http_request_gate(http_gate.as_ref().map(|gate| {
-                    gate as &dyn kingfisher_scanner::validation::engine::HttpRequestGate
-                }))
-                .max_response_bytes(if clients.unlimited_response { 0 } else { 1 << 20 })
-                .allow_internal_ips(allow_internal_ips)
-                .use_lax_tls(use_lax_tls)
-                .validate_sync(&m.rule, &globals)
-        };
+    let http_gate = rate_limiter.map(|limiter| limiter.http_gate(m.rule.id()));
+    let mut result = kingfisher_scanner::validation::ValidationEngine::new(client, parser)
+        .oauth2_token_cache(clients.oauth2_tokens.clone())
+        .host_scheduler(clients.host_scheduler.clone())
+        .credential_uri_client(
+            clients.credential_uri_client_policy(rule_tls_mode, allow_internal_ips),
+        )
+        .timeout(remaining_timeout)
+        .retries(validation_retries)
+        .http_fallbacks(clients.http_fallbacks)
+        .http_request_gate(
+            http_gate
+                .as_ref()
+                .map(|gate| gate as &dyn kingfisher_scanner::validation::engine::HttpRequestGate),
+        )
+        .max_response_bytes(if clients.unlimited_response { 0 } else { 1 << 20 })
+        .allow_internal_ips(allow_internal_ips)
+        .use_lax_tls(use_lax_tls)
+        .cancel(cancel.cloned())
+        .validate_sync(&m.rule, &globals);
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(ValidationAbort::Canceled);
+    }
     if let Some(timer) = timer {
         timer.finish(result.outcome);
     }
@@ -2511,7 +2476,9 @@ mod tests {
             // Simulate a scan-boundary cache clear while a waiter is listening on old_state.
             let old_state_for_waiter = Arc::clone(&old_state);
             let waiter = std::thread::spawn(move || {
-                old_state_for_waiter.wait_until(Some(Instant::now() + Duration::from_secs(1)))
+                old_state_for_waiter
+                    .wait_until_or_cancel(Some(Instant::now() + Duration::from_secs(1)), None)
+                    .unwrap()
             });
             clear_validation_caches();
             assert!(old_state.completed.load(Ordering::Acquire));

@@ -78,6 +78,12 @@ pub mod __cli_internals {
     pub mod candidate_verification {
         pub use crate::validation::candidates::*;
     }
+    #[cfg(feature = "validation")]
+    pub mod validation_cancel {
+        pub use crate::validation::limits::{
+            CancelSignal, is_current_cancelled, sleep_until_cancellable, with_cancel_scope,
+        };
+    }
 
     /// Internal CLI tree-diff adapter; no blob reads or rename detection.
     #[cfg(feature = "git")]

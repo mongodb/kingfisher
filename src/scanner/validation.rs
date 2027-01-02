@@ -941,7 +941,7 @@ pub(crate) struct StreamingValidator {
     seen: Arc<Mutex<FxHashSet<String>>>,
     stop_accepting: Arc<AtomicBool>,
     permits: Arc<SyncSemaphore>,
-    cancel_tx: Option<crossbeam_channel::Sender<()>>,
+    cancel: Arc<kingfisher_scanner::__cli_internals::validation_cancel::CancelSignal>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -961,10 +961,11 @@ impl StreamingValidator {
         let queue = StreamQueue::new(STREAMING_VALIDATION_QUEUE_CAPACITY);
         let seen = Arc::new(Mutex::new(FxHashSet::default()));
         let stop_accepting = Arc::new(AtomicBool::new(false));
-        let (cancel_tx, cancel_rx) = crossbeam_channel::bounded::<()>(0);
+        let cancel = kingfisher_scanner::__cli_internals::validation_cancel::CancelSignal::new();
 
         let queue_worker = queue.clone();
         let worker_permits = Arc::clone(&permits);
+        let worker_cancel = Arc::clone(&cancel);
         let clients = clients.ensure_scan_run();
 
         let handle = std::thread::Builder::new()
@@ -1014,7 +1015,7 @@ impl StreamingValidator {
                     let rate_limiter = rate_limiter.clone();
                     let provider_endpoints = provider_endpoints.clone();
                     let empty_missing = Arc::clone(&empty_missing);
-                    let cancel_rx = cancel_rx.clone();
+                    let cancel = Arc::clone(&worker_cancel);
                     if let Ok(worker) = std::thread::Builder::new()
                         .name("kf-stream-val-worker".to_string())
                         .spawn(move || {
@@ -1028,10 +1029,9 @@ impl StreamingValidator {
                                     validation_timeout,
                                     validation_retries,
                                     rate_limiter.as_deref(),
-                                    rate_limiter.clone(),
                                     &provider_endpoints,
                                     max_body_len,
-                                    Some(&cancel_rx),
+                                    Some(&cancel),
                                 );
                             });
                         })
@@ -1046,14 +1046,7 @@ impl StreamingValidator {
             })
             .expect("failed to spawn streaming validation thread");
 
-        Self {
-            queue,
-            seen,
-            stop_accepting,
-            permits,
-            cancel_tx: Some(cancel_tx),
-            handle: Some(handle),
-        }
+        Self { queue, seen, stop_accepting, permits, cancel, handle: Some(handle) }
     }
 
     pub(crate) fn sender(&self) -> StreamingValidationSender {
@@ -1087,14 +1080,13 @@ impl StreamingValidator {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-        drop(self.cancel_tx.take());
     }
 
     /// Aborts any in-flight background validations and awaits their shutdown so
     /// no task can access or mutate global validation caches after returning.
     pub(crate) fn cancel_and_join(mut self) {
         self.stop_accepting.store(true, Ordering::Release);
-        drop(self.cancel_tx.take());
+        self.cancel.cancel();
         self.queue.cancel();
         if let Ok(mut seen) = self.seen.lock() {
             seen.clear();
@@ -1109,7 +1101,7 @@ impl StreamingValidator {
 impl Drop for StreamingValidator {
     fn drop(&mut self) {
         self.stop_accepting.store(true, Ordering::Release);
-        drop(self.cancel_tx.take());
+        self.cancel.cancel();
         self.queue.cancel();
         if let Ok(mut seen) = self.seen.lock() {
             seen.clear();
@@ -3819,6 +3811,125 @@ rules:
         .expect("cancel_and_join must abort and drain in-flight tasks promptly")?;
 
         server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_validator_cancel_and_join_stops_provider_socket_under_no_timeouts() -> Result<()> {
+        use std::io::Read;
+
+        let _cache_lock = crate::validation::VALIDATION_CACHE_TEST_LOCK.read();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
+        let (closed_tx, closed_rx) = crossbeam_channel::bounded::<()>(1);
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept client");
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).expect("read request");
+                if n == 0 {
+                    let _ = closed_tx.send(());
+                    return;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = started_tx.send(());
+            // Hold the connection open until the client shuts down/closes the socket.
+            loop {
+                match socket.read(&mut chunk) {
+                    Ok(0) | Err(_) => {
+                        let _ = closed_tx.send(());
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let parser = liquid::ParserBuilder::with_stdlib().build()?;
+        let clients =
+            crate::validation::ValidationClients::new(crate::cli::global::TlsMode::Strict, true)?;
+        let permits = Arc::new(SyncSemaphore::new(4));
+        let streaming = StreamingValidator::spawn(
+            parser,
+            clients,
+            Arc::clone(&permits),
+            None,
+            Arc::new(ProviderEndpointOverrides::default()),
+            Duration::ZERO,
+            0,
+            1024,
+            limits::NetworkLimits { no_timeouts: true, ..Default::default() },
+        );
+
+        let yaml = format!(
+            r#"
+rules:
+  - id: custom.streaming.cancel.notimeouts
+    name: Streaming Cancel No-Timeouts Test
+    pattern: '(tok_cancel_nt_[A-Za-z0-9]+)'
+    validation:
+      type: Http
+      content:
+        request:
+          method: GET
+          url: "http://{address}/hang"
+          response_matcher:
+            - type: StatusMatch
+              status: [200]
+"#
+        );
+        let rules = kingfisher_rules::Rules::from_paths_and_contents(
+            [(std::path::Path::new("streaming-cancel-nt.yml"), yaml.as_bytes())],
+            kingfisher_rules::Confidence::Low,
+        )?;
+        let rule = Arc::new(Rule::new(rules.into_iter().next().unwrap()));
+        let mut om = make_owned_blob_match();
+        om.rule = rule;
+        om.captures = SerializableCaptures {
+            captures: smallvec![SerializableCapture {
+                name: Some(intern("TOKEN")),
+                match_number: 1,
+                start: 0,
+                end: 17,
+                value: "tok_cancel_nt_123".into(),
+            }],
+        };
+        let om_check = om.clone();
+
+        let sender = streaming.sender();
+        assert!(sender.tx.try_send(om).is_ok(), "queue should accept finding");
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("streaming task should send HTTP request under --no-timeouts");
+
+        // Cancelling under --no-timeouts must shut down the in-flight socket and
+        // join the validation worker before releasing permits and returning.
+        let started_cancel = std::time::Instant::now();
+        streaming.cancel_and_join();
+        assert!(
+            started_cancel.elapsed() < Duration::from_secs(2),
+            "cancel_and_join must abort and join --no-timeouts validation promptly, took {:?}",
+            started_cancel.elapsed()
+        );
+
+        closed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("provider server must observe the cancelled client socket close");
+
+        assert_eq!(permits.available_permits(), 4, "all permits must be released after join");
+        assert!(
+            !crate::validation::is_validation_cached_or_in_flight(&om_check, false),
+            "cancelled validation must leave neither cache nor IN_FLIGHT entries behind"
+        );
+
+        server.join().expect("server thread exited cleanly");
         Ok(())
     }
 }

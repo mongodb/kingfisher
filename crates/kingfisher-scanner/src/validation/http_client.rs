@@ -10,7 +10,10 @@ use std::{
     net::{SocketAddr, TcpStream},
     pin::Pin,
     str::FromStr,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -29,7 +32,7 @@ use ureq::{
         resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver as UreqResolver},
         transport::{
             Buffers, ConnectProxyConnector, ConnectionDetails, Connector, DefaultConnector, Either,
-            LazyBuffers, NextTimeout, TcpConnector, Transport, TransportAdapter,
+            LazyBuffers, NextTimeout, ShutdownHandle, TcpConnector, Transport, TransportAdapter,
         },
     },
 };
@@ -195,6 +198,9 @@ pub fn connect_tcp_with_timeout(
     let deadline = effective.map(|d| Instant::now() + d);
     let mut last_err = None;
     for &addr in addrs {
+        if super::limits::is_current_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "validation cancelled"));
+        }
         let stream = match deadline {
             Some(end) => {
                 let remaining = end.saturating_duration_since(Instant::now());
@@ -208,6 +214,26 @@ pub fn connect_tcp_with_timeout(
         match stream {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
+                if let Some(signal) = super::limits::current_cancel_signal() {
+                    if signal.is_cancelled() {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "validation cancelled",
+                        ));
+                    }
+                    if let Ok(shutdown_copy) = s.try_clone()
+                        && !signal.register_attempt_wakeup(move || {
+                            let _ = shutdown_copy.shutdown(std::net::Shutdown::Both);
+                        })
+                    {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "validation cancelled",
+                        ));
+                    }
+                }
                 return Ok(s);
             }
             Err(err) => last_err = Some(err),
@@ -1320,14 +1346,16 @@ impl ClientBuilder {
         let built_cfg = cfg.build();
         let make_agent = |resolver: Box<dyn UreqResolver>| -> Agent {
             if let Some(rustls_cfg) = merged_rustls_config {
-                let connector =
+                let connector = CancellableConnector(
                     ().chain(ConnectProxyConnector::default())
                         .chain(TcpConnector::default())
                         .chain(CustomRustlsConnector { config: rustls_cfg })
-                        .chain(CoalescingConnector);
+                        .chain(CoalescingConnector),
+                );
                 Agent::with_parts(built_cfg, connector, BoxedUreqResolver(resolver))
             } else {
-                let connector = DefaultConnector::default().chain(CoalescingConnector);
+                let connector =
+                    CancellableConnector(DefaultConnector::default().chain(CoalescingConnector));
                 Agent::with_parts(built_cfg, connector, BoxedUreqResolver(resolver))
             }
         };
@@ -1425,7 +1453,14 @@ impl UreqResolver for BoxedUreqResolver {
         config: &ureq::config::Config,
         timeout: NextTimeout,
     ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
-        self.0.resolve(uri, config, timeout)
+        if super::limits::is_current_cancelled() {
+            return Err(cancelled_ureq_error());
+        }
+        let res = self.0.resolve(uri, config, timeout)?;
+        if super::limits::is_current_cancelled() {
+            return Err(cancelled_ureq_error());
+        }
+        Ok(res)
     }
 }
 
@@ -1619,6 +1654,172 @@ impl<In: Transport> Connector<In> for CoalescingConnector {
         chained: Option<In>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
         Ok(chained.map(|inner| CoalescingTransport { inner, pending: Vec::new() }))
+    }
+}
+
+fn cancelled_ureq_error() -> ureq::Error {
+    ureq::Error::Io(io::Error::new(io::ErrorKind::Interrupted, "validation cancelled"))
+}
+
+fn shutdown_handles(handles: &Arc<Mutex<Vec<Weak<dyn ShutdownHandle>>>>) {
+    let to_shutdown: Vec<_> = {
+        let mut guard = handles.lock();
+        std::mem::take(&mut *guard).into_iter().filter_map(|w| w.upgrade()).collect()
+    };
+    for handle in to_shutdown {
+        handle.shutdown();
+    }
+}
+
+fn register_cancel_shutdown<'a>(
+    signal: Option<&'a Arc<super::limits::CancelSignal>>,
+    handles: &Arc<Mutex<Vec<Weak<dyn ShutdownHandle>>>>,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<Option<super::limits::CancelWaiterGuard<'a>>, ureq::Error> {
+    let Some(signal) = signal else {
+        return Ok(None);
+    };
+    let h = Arc::clone(handles);
+    let c = Arc::clone(cancelled);
+    match signal.register_wakeup(move || {
+        c.store(true, Ordering::Release);
+        shutdown_handles(&h);
+    }) {
+        Some(guard) => Ok(Some(guard)),
+        None => {
+            cancelled.store(true, Ordering::Release);
+            shutdown_handles(handles);
+            Err(cancelled_ureq_error())
+        }
+    }
+}
+
+fn with_cancel_guard<T>(
+    handles: &Arc<Mutex<Vec<Weak<dyn ShutdownHandle>>>>,
+    cancelled: &Arc<AtomicBool>,
+    op: impl FnOnce() -> Result<T, ureq::Error>,
+) -> Result<T, ureq::Error> {
+    let signal = super::limits::current_cancel_signal();
+    if cancelled.load(Ordering::Acquire) || signal.as_ref().is_some_and(|s| s.is_cancelled()) {
+        cancelled.store(true, Ordering::Release);
+        shutdown_handles(handles);
+        return Err(cancelled_ureq_error());
+    }
+    let _guard = register_cancel_shutdown(signal.as_ref(), handles, cancelled)?;
+    let res = op();
+    if cancelled.load(Ordering::Acquire) || signal.as_ref().is_some_and(|s| s.is_cancelled()) {
+        cancelled.store(true, Ordering::Release);
+        shutdown_handles(handles);
+        return Err(cancelled_ureq_error());
+    }
+    res
+}
+
+/// Wraps a `ureq` connector chain to capture each underlying socket's
+/// `ShutdownHandle` and interrupt blocked handshakes or I/O immediately when
+/// the active thread-local [`super::limits::CancelSignal`] fires.
+#[derive(Debug)]
+struct CancellableConnector<C>(C);
+
+struct CancellableTransport<In> {
+    inner: In,
+    handles: Arc<Mutex<Vec<Weak<dyn ShutdownHandle>>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl<In: fmt::Debug> fmt::Debug for CancellableTransport<In> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancellableTransport")
+            .field("inner", &self.inner)
+            .field("cancelled", &self.cancelled.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl<In: Transport> Transport for CancellableTransport<In> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        with_cancel_guard(&self.handles, &self.cancelled, || {
+            self.inner.transmit_output(amount, timeout)
+        })
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        with_cancel_guard(&self.handles, &self.cancelled, || self.inner.await_input(timeout))
+    }
+
+    fn maybe_await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        with_cancel_guard(&self.handles, &self.cancelled, || self.inner.maybe_await_input(timeout))
+    }
+
+    fn is_open(&mut self) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+type ShutdownRegistrar =
+    Arc<dyn Fn(Weak<dyn ShutdownHandle>) -> Result<(), ureq::Error> + Send + Sync>;
+
+impl<In: Transport, C: Connector<In>> Connector<In> for CancellableConnector<C> {
+    type Out = CancellableTransport<C::Out>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let signal = super::limits::current_cancel_signal();
+        if signal.as_ref().is_some_and(|s| s.is_cancelled()) {
+            return Err(cancelled_ureq_error());
+        }
+        let handles: Arc<Mutex<Vec<Weak<dyn ShutdownHandle>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let orig_register = Arc::clone(&details.register_shutdown);
+        let reg_handles = Arc::clone(&handles);
+        let reg_cancelled = Arc::clone(&cancelled);
+        let register_shutdown: ShutdownRegistrar = Arc::new(move |handle| {
+            (orig_register)(handle.clone())?;
+            if reg_cancelled.load(Ordering::Acquire) {
+                if let Some(h) = handle.upgrade() {
+                    h.shutdown();
+                }
+                return Err(cancelled_ureq_error());
+            }
+            reg_handles.lock().push(handle);
+            if reg_cancelled.load(Ordering::Acquire) {
+                shutdown_handles(&reg_handles);
+                return Err(cancelled_ureq_error());
+            }
+            Ok(())
+        });
+
+        let _guard = register_cancel_shutdown(signal.as_ref(), &handles, &cancelled)?;
+        let wrapped = ConnectionDetails {
+            uri: details.uri,
+            addrs: details.addrs.clone(),
+            config: details.config,
+            request_level: details.request_level,
+            resolver: details.resolver,
+            now: details.now,
+            timeout: details.timeout,
+            current_time: Arc::clone(&details.current_time),
+            run_connector: Arc::clone(&details.run_connector),
+            register_shutdown,
+        };
+        let connected = self.0.connect(&wrapped, chained);
+        if cancelled.load(Ordering::Acquire) || signal.as_ref().is_some_and(|s| s.is_cancelled()) {
+            cancelled.store(true, Ordering::Release);
+            shutdown_handles(&handles);
+            return Err(cancelled_ureq_error());
+        }
+        Ok(connected?.map(|inner| CancellableTransport { inner, handles, cancelled }))
     }
 }
 

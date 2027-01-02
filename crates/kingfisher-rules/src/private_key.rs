@@ -1742,7 +1742,7 @@ pub(crate) fn is_test_private_key(secret: &str, fragment_raw: &str) -> bool {
     is_test_private_key_inner(secret, fragment_raw, false)
 }
 
-/// Bounded raw-byte-window variant of [`is_test_private_key`] that avoids
+/// Bounded raw-byte-window variant of `is_test_private_key` that avoids
 /// UTF-8 converting `blob_bytes` when no inline certificate marker exists
 /// within `±128 KiB` of `match_span` (and converts only that window when one does).
 #[cfg_attr(not(any(test, feature = "__scanner-internals")), allow(dead_code))]
