@@ -2001,7 +2001,8 @@ mod tests {
         git(&repo_dir, &["gc", "--aggressive"]);
 
         let tree_id =
-            ObjectId::from_hex(git(&repo_dir, &["rev-parse", "HEAD^{tree}"]).as_bytes()).unwrap();
+            ObjectId::from_hex(git(&repo_dir, &["show", "-s", "--format=%T", "HEAD"]).as_bytes())
+                .unwrap();
         let excluded_blob_id = ObjectId::from_hex(
             git(&repo_dir, &["rev-parse", "HEAD:tests/nested/deep/only_in_tests.txt"]).as_bytes(),
         )

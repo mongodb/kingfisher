@@ -99,13 +99,13 @@ fn from_untyped_json(value: &RawValue, depth: usize) -> Result<Value> {
                 where
                     A: serde::de::MapAccess<'de>,
                 {
-                    let mut out = ObjectMap::new();
+                    let mut entries = Vec::with_capacity(access.size_hint().unwrap_or(0));
                     while let Some((key, raw)) = access.next_entry::<String, &RawValue>()? {
                         let parsed =
                             from_untyped_json(raw, self.0).map_err(serde::de::Error::custom)?;
-                        out.insert(key, parsed);
+                        entries.push((key, parsed));
                     }
-                    Ok(out)
+                    Ok(ObjectMap::from_entries(entries))
                 }
             }
 
@@ -266,5 +266,28 @@ mod tests {
         );
         assert!(decode(encoded, false).is_err());
         assert!(decode(r#"["\ud800",]"#, true).is_err());
+    }
+
+    #[test]
+    fn upstream_json_keeps_last_duplicate_key_and_handles_reverse_sorted_objects() {
+        let dup = decode(r#"{"b":1,"a":2,"b":3,"a":4,"c":5}"#, true).unwrap();
+        assert_eq!(encode(&dup, true).unwrap(), "{\n  \"a\": 4,\n  \"b\": 3,\n  \"c\": 5\n}");
+
+        let mut payload = String::from("{");
+        for idx in (0..20_000).rev() {
+            if idx != 19_999 {
+                payload.push(',');
+            }
+            write!(&mut payload, "\"k{idx:05}\":{idx}").unwrap();
+        }
+        payload.push('}');
+
+        let decoded = decode(&payload, true).unwrap();
+        let Value::Object(map) = decoded else {
+            panic!("expected decoded JSON object");
+        };
+        assert_eq!(map.len(), 20_000);
+        assert_eq!(map.get("k00000"), Some(&Value::Float(0.0)));
+        assert_eq!(map.get("k19999"), Some(&Value::Float(19_999.0)));
     }
 }

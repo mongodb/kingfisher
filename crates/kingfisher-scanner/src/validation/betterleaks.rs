@@ -63,6 +63,27 @@ impl ObjectMap {
         Self(Vec::new())
     }
 
+    #[inline(never)]
+    fn from_entries(mut entries: Vec<(String, Value)>) -> Self {
+        if entries.len() > 1 {
+            // `sort_by` is stable, so duplicate keys remain in input order and keeping
+            // the last entry in each equal-key run matches repeated insertion semantics.
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut write = 0;
+            for read in 0..entries.len() {
+                if read + 1 < entries.len() && entries[read].0 == entries[read + 1].0 {
+                    continue;
+                }
+                if write != read {
+                    entries.swap(write, read);
+                }
+                write += 1;
+            }
+            entries.truncate(write);
+        }
+        Self(entries)
+    }
+
     #[inline]
     fn len(&self) -> usize {
         self.0.len()
@@ -359,11 +380,9 @@ impl Value {
                 Self::Array(values.into_iter().map(Self::from_json).collect())
             }
             JsonValue::Object(values) => {
-                let mut map = ObjectMap::new();
-                for (key, value) in values {
-                    map.insert(key, Self::from_json(value));
-                }
-                Self::Object(map)
+                let entries =
+                    values.into_iter().map(|(key, value)| (key, Self::from_json(value))).collect();
+                Self::Object(ObjectMap::from_entries(entries))
             }
         }
     }
